@@ -14028,6 +14028,9 @@ pub const DocumentExtractionOcrConfig = struct {
     detector: ?DocumentExtractionReaderConfig = null,
     /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     content_aware: ?bool = null,
+    /// Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
+    preserve_from: ?[]const u8 = null,
+    recovery_render: ?DocumentExtractionRenderConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -14043,6 +14046,8 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "recovery_generator", "recovery_generator", true },
         .{ "detector", "detector", true },
         .{ "content_aware", "content_aware", true },
+        .{ "preserve_from", "preserve_from", true },
+        .{ "recovery_render", "recovery_render", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14101,6 +14106,14 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.content_aware) |value| {
             try jw.objectField("content_aware");
+            try jw.write(value);
+        }
+        if (self.preserve_from) |value| {
+            try jw.objectField("preserve_from");
+            try jw.write(value);
+        }
+        if (self.recovery_render) |value| {
+            try jw.objectField("recovery_render");
             try jw.write(value);
         }
         try jw.endObject();
@@ -61862,6 +61875,36 @@ pub const StoreRootEnrollmentRequest = struct {
     identity: StoreRootEnrollmentIdentity,
     /// Ed25519 proof-of-possession signature in lowercase hex.
     signature: []const u8,
+    /// Decimal u128 incarnation of the former root to fence. The replacement proof binds this incarnation to the new root.
+    replaces_root: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "identity", "identity", false },
+        .{ "signature", "signature", false },
+        .{ "replaces_root", "replaces_root", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("identity");
+        try jw.write(self.identity);
+        try jw.objectField("signature");
+        try jw.write(self.signature);
+        if (self.replaces_root) |value| {
+            try jw.objectField("replaces_root");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const SuccessMessage = struct {

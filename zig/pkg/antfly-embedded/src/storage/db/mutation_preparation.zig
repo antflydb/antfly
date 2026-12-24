@@ -1069,7 +1069,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn validatePreparedEnrichments(self: anytype, a: Allocator, packet: execution_resources.PreparedEnrichments, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
             if (packet.schema_version != S.ownerField(self, "core").*.index_manager.activeSchemaVersion()) return error.VersionConflict;
-            if (!packet.supportedVersion() or !std.mem.eql(u8, &packet.catalog_digest, &(plan.artifact_catalogs orelse return error.ArtifactCatalogDrift).digest())) return error.VersionConflict;
+            try requirePreparedEnrichmentCatalog(self, a, packet, plan);
             var txn = try S.ownerField(self, "core").*.store.beginProbeTxn();
             defer txn.abort();
             const publication = @import("artifact_publication.zig");
@@ -1094,7 +1094,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn restorePreparedEnrichmentsForRows(self: anytype, a: Allocator, req: types.BatchRequest, extracted: []const mapper.ExtractedWrite, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, packet: execution_resources.PreparedEnrichments) !PrecomputedGeneratedBatch {
             if (packet.mode == .seeds) return restoreSeedPreparation(a, req, plan, packet);
-            if (!packet.supportedVersion() or !std.mem.eql(u8, &packet.catalog_digest, &(plan.artifact_catalogs orelse return error.VersionConflict).digest())) return error.VersionConflict;
+            try requirePreparedEnrichmentCatalog(self, a, packet, plan);
             if (!@import("commit_requirements.zig").catalogSupportedFor(plan.*, if (packet.version == 1) .replay_v1 else .admission)) return error.InvalidBatchRequest;
             var budget = try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes);
             var supplied: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
@@ -1120,6 +1120,34 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try @import("commit_requirements.zig").validateOutputBounds(packet.artifact_writes, packet.artifact_deletes);
             try validatePreparedKeys(a, plan, packet);
             return restorePreparedEnrichments(a, packet);
+        }
+
+        fn requirePreparedEnrichmentCatalog(self: anytype, alloc: Allocator, packet: execution_resources.PreparedEnrichments, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
+            // Seed-effect packets have their own version. Apply the same
+            // catalog binding and key validation as for legacy packets.
+            if (!packet.supportedVersion()) return error.VersionConflict;
+            if (plan.artifact_catalogs) |catalogs| {
+                if (std.mem.eql(u8, &packet.catalog_digest, &catalogs.digest())) return;
+            }
+            if (packet.mode != .direct) return error.VersionConflict;
+            const authority = packet.authority orelse return error.VersionConflict;
+            const inventory = @import("artifact_inventory.zig");
+            var txn = try S.ownerField(self, "core").*.store.beginProbeTxn();
+            defer txn.abort();
+            if (!std.meta.eql(try @import("artifact_publication.zig").authority(&txn), packet.authority)) return error.VersionConflict;
+            var ordered = (try inventory.load(alloc, &txn)) orelse return error.VersionConflict;
+            defer ordered.deinit();
+            const command = ordered.value.command;
+            if (!std.mem.eql(u8, &command.namespace, &authority.namespace) or command.binding.epoch != authority.epoch or
+                !std.mem.eql(u8, &command.binding.digest, &authority.catalog_digest)) return error.VersionConflict;
+            // An ordered definition can precede this voter's local write plan.
+            // Leave the entry pending while the owner loads that catalog.
+            const local_digest = plan.publicationCatalogDigest(&txn) catch |err| switch (err) {
+                error.EnrichmentSourceChanged => return error.StorageReadTemporarilyUnavailable,
+                else => return err,
+            };
+            if (!std.mem.eql(u8, &local_digest, &authority.catalog_digest)) return error.StorageReadTemporarilyUnavailable;
+            return error.VersionConflict;
         }
 
         /// A leader's seed preparation ran no producer: its output is the
@@ -1352,7 +1380,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc: Allocator,
             req: types.BatchRequest,
             extracted: []const mapper.ExtractedWrite,
-            precompute_mode: GeneratedPrecomputeMode,
+            requested_mode: GeneratedPrecomputeMode,
             opts: *const execution_resources.BatchExecutionOptions,
             preplanned: ?*const GeneratedBatchWritePlan,
             generated_memo: ?*GeneratedEmbeddingMemo,
@@ -1360,6 +1388,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const force_generated_artifact_names = opts.force_generated_artifact_names;
             const selection = opts.extraction_selection;
             const capture_packet = opts.seed_preparation != null or opts.preparation_capture != null;
+            // A synchronous wait does not authorize a voter to run providers
+            // inline. Local output would lack the ordered acceptance proof and
+            // selected generation head needed by replay after a cold restart.
+            // Keep explicit direct preparation and supplied seeds intact.
+            const precompute_mode: GeneratedPrecomputeMode = if (requested_mode == .all and
+                S.ownerField(self, "local_execution").*.artifact_publication_dispatcher != null)
+                .none
+            else
+                requested_mode;
             if (generated_memo) |memo| if (memo.context) |context| try context.check();
             if (precompute_mode == .direct) _ = try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes);
             if (precompute_mode != .direct and preplanned == null and !S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets()) {
@@ -1680,7 +1717,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const upstream = request.upstream_artifact_name;
                     const reads_inventory = precompute_mode == .all and request.kind == .asset and upstream.len != 0 and
                         (pinned.local_coverage.label_inputs.contains(upstream) or pinned.local_coverage.needsInventory(upstream));
-                    const precompute = !reads_inventory and try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
+                    // A synchronous replacement cannot verify the previous PDF publication
+                    // or replay human repairs. Let the ordered collector own these producers.
+                    const retained = request.kind == .asset and try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json);
+                    if (retained and precompute_mode == .direct) return error.CommitRequirementFailed;
+                    const precompute = !retained and !reads_inventory and try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
                     var reprocess_snapshot: @import("enrichment/document_extraction_completion.zig").Snapshot = .{};
                     var force_extraction = false;
                     const only_incomplete_assets = selection == .incomplete or selection == .needs_review or selection == .page_digests;
@@ -1701,6 +1742,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             };
                             defer if (manifest) |raw| alloc.free(raw);
                             if (manifest) |raw| reprocess_snapshot = try @import("enrichment/document_extraction_completion.zig").snapshot(alloc, raw);
+                            if (retained) try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(self, "core").*, request.doc_key, requestArtifactName(request), request.producer_json, reprocess_snapshot.generation, false);
                             if (selection == .page_digests) {
                                 if (!reprocess_snapshot.canRepairDigests()) return error.OcrResumeRequiresFullReprocess;
                             } else if (selection == .needs_review) {

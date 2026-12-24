@@ -18,5 +18,5 @@ pub const antfly_sources = @import("source_owner_physical.zig");
 test {
     _ = @import("antfly_local_sources").storage_db_artifact_producer_readiness;
     _ = @import("api/indexes.zig");
-    _ = @import("metadata/storage/raft_apply_store.zig");
+    _ = @import("metadata/storage/apply_store.zig");
 }

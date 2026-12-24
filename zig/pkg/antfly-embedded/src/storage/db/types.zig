@@ -527,6 +527,11 @@ pub const BatchRequest = struct {
     /// effect-free controls never acquire a document revision envelope.
     pub fn admittedDocumentVersionScheme(self: @This(), revisions_supported: bool) DocumentVersionScheme {
         if (self.document_version_scheme != .admit_current) return self.document_version_scheme;
+        // Logical replication grants bind the original prepare, including
+        // its document-version scheme.
+        if (self.transaction) |command| if (command == .prepare and
+            (command.prepare.publication_capture != null or command.prepare.replication_source_permit != null))
+            return self.document_version_scheme;
         // Planned graph cleanup carries only independently guarded internal
         // retirement keys. Its hint never authorizes user row deletion.
         const row_effects = !self.graph_endpoint_cleanup and (self.writes.len != 0 or self.deletes.len != 0 or self.transforms.len != 0);
@@ -2080,6 +2085,9 @@ pub const ScanResult = struct {
 };
 
 pub const DocumentArtifactReprocessShardResume = struct {
+    /// A job deferred before the first admitted page. Preserve the original
+    /// scan semantics even when the bound is the empty identifier.
+    initial_bound: ?bool = null,
     group_id: ?u64 = null,
     next_key: []const u8,
     limit: u32 = 0,
@@ -2127,6 +2135,8 @@ pub const QualitySummary = struct {
 pub const ArtifactReprocessSelection = enum { all, incomplete, needs_review, preview_review, page_digests };
 
 pub const DocumentArtifactTableReprocessRequest = struct {
+    /// Coordinator only. A job can persist unadmitted shards for another pass.
+    defer_unassigned: bool = false,
     // Internal owner-wire flag. Both bounds carry the same nonempty ID so
     // dropping the flag can only narrow the selection to an empty range.
     exact: bool = false,
@@ -2145,6 +2155,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
+            if (comptime std.mem.eql(u8, name, "defer_unassigned")) continue;
             const emit = if (comptime std.mem.eql(u8, name, "exact")) self.exact else if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else if (comptime std.mem.eql(u8, name, "reasons")) self.reasons.len != 0 else true;
             if (emit) {
                 try writer.objectField(name);
@@ -2167,6 +2178,9 @@ pub const DocumentArtifactReprocessFailure = struct {
 };
 
 pub const DocumentArtifactReprocessShardCursor = struct {
+    /// A job deferred before the first admitted page. Preserve the original
+    /// scan semantics even when the bound is the empty identifier.
+    initial_bound: ?bool = null,
     group_id: ?u64 = null,
     next_key: []u8,
     scanned: usize = 0,
@@ -4285,6 +4299,13 @@ pub const GraphSearchResult = struct {
     }
 };
 
+/// A table-catalog decision, fenced by the physical index incarnation.
+pub const GraphMetricControl = struct {
+    incarnation: u64,
+    revision: u64,
+    paused: bool,
+};
+
 pub const GraphMetricStatus = struct {
     name: []u8,
     state: graph_mod.GraphIndex.GraphMetricState = .not_ready,
@@ -5440,6 +5461,12 @@ pub const ArtifactRepairRunOptions = struct {
     /// Absolute local catalog-admission deadline in the source routing clock.
     /// Background admission must not consume the quantum waiting for metadata.
     admission_deadline_ns: ?u64 = null,
+    /// Called synchronously after descriptor lookup, before acquiring the
+    /// writer. The scheduler can start its build slice on its own clock.
+    descriptor_admitted: ?struct {
+        ptr: *anyopaque,
+        begin: *const fn (*anyopaque) void,
+    } = null,
     /// Restrict a local schema-migration quantum to its exact index. Unrelated
     /// durable repairs retain their existing scheduler and ownership policy.
     target_index_name: ?[]const u8 = null,
@@ -6795,6 +6822,8 @@ pub fn validateContextDependencyCommand(req: BatchRequest) !void {
         }
     }
 }
+
+pub const validateResolverReviewCommand = @import("resolver_review.zig").validateRequest;
 
 /// A LEANN record is a standalone private command: it carries no other
 /// effect, so replicas never apply part of a batch.

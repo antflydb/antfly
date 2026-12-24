@@ -411,6 +411,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) anyerror!void {
             self.preparation_context = opts.preparation_context;
             if (opts.preparation_context) |context| try context.check();
+            // Validate and resolve the original transform exactly once, in
+            // the engine that applies it. A substituted request has lost
+            // the transform paths that establish seed-only ownership.
+            if (comptime @import("../engine_selection.zig").enabled) {
+                prepared_row_allocator.captureIoDomain();
+                return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, incoming_req, profile, opts, generated_memo, prepared_row_allocator });
+            }
             var decoded_prepared = if (incoming_req.prepared_enrichments_json) |json|
                 try std.json.parseFromSlice(execution_resources.PreparedEnrichments, S.ownerField(self, "alloc").*, json, .{ .allocate = .alloc_always })
             else
@@ -424,7 +431,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (seeds_packet == (req.commit_requires == .direct_enrichments)) return error.InvalidBatchRequest;
                 // A transaction's seeds packet is consumed at its resolution.
                 if (seeds_packet and req.transaction != null) return error.InvalidBatchRequest;
+                if (!seeds_packet and packet.value.seed_only_documents.len != 0) return error.InvalidBatchRequest;
                 if (opts.transaction_resolution == null) {
+                    if (seeds_packet) try @import("artifact_seeds.zig").validateSeedOnlyDocuments(S.ownerField(self, "alloc").*, req, packet.value.seed_only_documents);
                     req.writes = packet.value.writes;
                     req.deletes = packet.value.deletes;
                     req.transforms = &.{};
@@ -433,10 +442,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
-            if (comptime @import("../engine_selection.zig").enabled) {
-                prepared_row_allocator.captureIoDomain();
-                return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, req, profile, opts, generated_memo, prepared_row_allocator });
-            }
             @setEvalBranchQuota(100_000);
             const maintenance_contract = @import("relational/indexes/maintenance_contract.zig");
             var maintenance_attempted = false;
@@ -1356,6 +1361,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 } else try @import("../source_producer_policy.zig").Store.requirePhysical(preparation_alloc, &producer_read, @import("online_source_contract.zig").namespaceBytes(S.ownerField(self, "core").*.identity_namespace), S.ownerField(self, "core").*.root_generation, producer);
             }
 
+            var dag_merge_copy: ?@import("../artifact_input_capture.zig").DagMergeCopy = null;
             var merge_page_value: ?[]u8 = null;
             defer if (merge_page_value) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_source_catalog_value: ?[]u8 = null;
@@ -1417,6 +1423,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 return;
                             },
                             .apply => |next| {
+                                if (req.merge_page.?.tail) |tail| if (tail == .finish and tail.finish.adoption_end != null) {
+                                    var read = try S.ownerField(self, "core").*.store.beginReadTxn();
+                                    defer read.abort();
+                                    try @import("merge_proof_adoption.zig").validateCompletion(&read, progress.value, tail.finish);
+                                };
                                 if (req.merge_page.?.chunk != null) {
                                     const expected = opts.merge_chunk_expected_progress orelse return error.InvalidMergePage;
                                     if (!std.mem.eql(u8, &expected, &@import("merge_page_chunks.zig").checksum(page_raw.?))) return error.MergePageSequenceGap;
@@ -1433,6 +1444,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     const expected = try @import("online_integrity_shadow.zig").cleanup(cleanup_arena.allocator(), &cleanup_scan, donor, req.merge_page.?.after);
                                     if (expected.effects.len != req.merge_page.?.integrity.len or expected.exhausted != req.merge_page.?.exhausted) return error.InvalidMergePage;
                                     for (expected.effects, req.merge_page.?.integrity) |left, right| if (!std.mem.eql(u8, left.key, right.key) or right.value != null) return error.InvalidMergePage;
+                                }
+                                if (next.source.dag_enrollment) |enrollment| {
+                                    if (!enrollment.authority().eql(next.receiver_namespace)) {
+                                        if (opts.ordered_apply_receipt == null or opts.transaction_resolution != null)
+                                            return error.InvalidMergePage;
+                                        dag_merge_copy = .{
+                                            .source = next.source,
+                                            .receiver = next.receiver_namespace,
+                                            .transition_id = next.transition_id,
+                                        };
+                                    }
                                 }
                                 merge_page_value = try pages.encode(S.ownerField(self, "alloc").*, next);
                             },
@@ -2498,6 +2520,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         while (keys.next()) |key| preparation_alloc.free(key.*);
                         skipped.deinit(preparation_alloc);
                     }
+                    // A prepared seed-only transform also has a resolved
+                    // document intent. Retire its lock and commit its effects
+                    // without applying the literal row again in the manager.
+                    if (opts.transaction_resolution != null and relationalColumns(self) == null)
+                        try artifact_only.appendSlice(preparation_alloc, seed_only);
                     for (seed_only) |document| {
                         const store_key = try encodeStoreLookupKeyAlloc(self, preparation_alloc, document);
                         skipped.put(preparation_alloc, store_key, {}) catch |err| {
@@ -3673,6 +3700,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var page_progress = if (page_raw) |value| try pages.decode(S.ownerField(self, "alloc").*, value) else null;
                 defer if (page_progress) |*value| value.deinit();
                 const page_plan = try pages.checkpointPlan(merge_existing_state, plan.state, checkpoint, if (page_progress) |value| value.value else null);
+                const has_dag_source = if (checkpoint.page_source) |source| source.dag_enrollment != null else false;
+                const has_dag_progress = if (page_progress) |value| value.value.source.dag_enrollment != null else false;
+                if (has_dag_source or has_dag_progress) {
+                    // Checking for pending DAG activation needs a cursor.
+                    // The apply lock keeps this read at the checkpoint cut.
+                    var dag_read = try S.ownerField(self, "core").*.store.beginReadTxn();
+                    defer dag_read.abort();
+                    try pages.requireDagCheckpoint(S.ownerField(self, "alloc").*, &dag_read, checkpoint, if (page_progress) |value| value.value else null, S.ownerField(self, "core").*.identity_namespace, .materialized);
+                }
                 switch (page_plan) {
                     .unchanged => {},
                     .clear => {
@@ -4926,6 +4962,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     else
                         opts.ordered_history_commit_time_ns,
                     if (opts.checked_native_atomic == null and opts.prepared_commit_disposition != null) &opts.prepared_commit_disposition.?.deferred_source else null,
+                    dag_merge_copy,
                 ) catch |err| {
                     if (opts.prepared_commit_disposition) |d| {
                         if (d.deferred_source != null) {

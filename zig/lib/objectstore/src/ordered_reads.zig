@@ -42,7 +42,7 @@ pub const Read = struct {
             .if_match_etag = self.etag,
             .skip_metadata_probe = true,
             // Some gateways ignore Range. Keep every body bounded anyway.
-            .max_response_bytes = responseLimit(std.math.cast(usize, self.length) orelse return error.ResponseTooLarge),
+            .max_response_bytes = std.math.cast(usize, self.length) orelse return error.ResponseTooLarge,
             .cancellation = cancellation,
         }) catch |err| {
             // The range starts past the end of an object that shrank.
@@ -54,28 +54,23 @@ pub const Read = struct {
             if (result.response_range) |range| {
                 if (range.offset != self.offset or range.total != expected) return error.PreconditionFailed;
             } else {
-                var metadata = try store.statObject(bucket, self.key);
+                var metadata = try store.statObjectWithOptions(bucket, self.key, .{ .cancellation = cancellation });
                 defer metadata.deinit(store.allocator);
                 if (metadata.content_length != expected) return error.PreconditionFailed;
             }
         }
-        if (result.body.len > self.length) return error.ResponseTooLarge;
-        if (result.body.len < self.length) return error.ShortObjectRead;
+        if (result.body.len != self.length) return error.ShortObjectRead;
         return result;
     }
 };
 
-/// The limit for a body of a known size. HTTP clients also apply it to error
-/// responses, whose status is lost when they do not fit.
-pub fn responseLimit(expected: usize) usize {
-    return @max(expected, 64 * 1024);
-}
-
 const max_window = 32;
 
 /// Calls `context.consume(index, body)` for every read, in order and never
-/// concurrently. Bodies held at a time stay within the transfer memory budget,
-/// unless a single read is larger.
+/// concurrently. `ResponseTooLarge` does not prove that an object changed: HTTP
+/// clients also return it for a long error page, such as that of a proxy. Bodies
+/// held at a time stay within the transfer memory budget, unless a single read is
+/// larger.
 pub fn forEach(store: *client_mod.Client, bucket: []const u8, reads: []const Read, cancellation: ?types.CancellationToken, context: anytype) !void {
     var start: usize = 0;
     while (start < reads.len) {
@@ -156,8 +151,7 @@ const TestStore = struct {
     const concurrent_vtable: client_mod.Client.VTable = blk: {
         var result: client_mod.Client.VTable = undefined;
         result.get_object = get;
-        result.stat_object = stat;
-        result.stat_object_with_options = null;
+        result.stat_object_with_options = stat;
         result.supports_concurrent_requests = true;
         result.request_io = requestIo;
         break :blk result;
@@ -168,8 +162,9 @@ const TestStore = struct {
         return self.io;
     }
 
-    fn stat(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8) !types.ObjectMetadata {
+    fn stat(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8, opts: types.StatOptions) !types.ObjectMetadata {
         const self: *TestStore = @ptrCast(@alignCast(raw));
+        if (opts.cancellation == null) return error.MissingCancellation;
         _ = self.stats.fetchAdd(1, .monotonic);
         const bucket = try alloc.dupe(u8, "b");
         errdefer alloc.free(bucket);
@@ -256,11 +251,12 @@ test "ordered reads check the object size without a metadata request" {
     try std.testing.expectError(error.PreconditionFailed, forEach(&store, "b", reads[1..], null, &sink));
 
     // Stores that do not report the size are asked for it.
+    var signal: std.atomic.Value(bool) = .init(false);
     fake.total = null;
     sink = .{};
-    try forEach(&store, "b", &reads, null, &sink);
+    try forEach(&store, "b", &reads, .fromAtomic(&signal), &sink);
     try std.testing.expectEqual(4, fake.stats.load(.monotonic));
     for (&reads) |*read| read.object_size = 99;
     sink = .{};
-    try std.testing.expectError(error.PreconditionFailed, forEach(&store, "b", &reads, null, &sink));
+    try std.testing.expectError(error.PreconditionFailed, forEach(&store, "b", &reads, .fromAtomic(&signal), &sink));
 }

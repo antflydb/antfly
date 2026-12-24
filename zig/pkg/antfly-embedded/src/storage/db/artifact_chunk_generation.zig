@@ -278,7 +278,9 @@ pub const PreparedAppend = struct {
     /// Pages are bounded; one oversized member may use the existing command cap.
     pub fn init(alloc: std.mem.Allocator, plan: *const Plan, previous: State, payloads: []const []const u8) !PreparedAppend {
         if (previous.retiring or !std.meta.eql(previous.spec, plan.spec) or payloads.len == 0 or payloads.len > 128 or payloads.len > plan.spec.output.count -| previous.progress.count) return error.InvalidBatchRequest;
-        _ = try State.decode(&previous.encode());
+        // The previous checkpoint comes from the append command. Reject an
+        // invalid claim without classifying it as corrupt durable state.
+        _ = State.decode(&previous.encode()) catch return error.InvalidBatchRequest;
         var bytes: usize = 0;
         const key_bytes = std.math.add(usize, plan.row_prefix.len, 4) catch return error.InvalidBatchRequest;
         for (payloads) |value| {
@@ -409,6 +411,8 @@ test "ordered artifact inventory generation pages charge physical keys as well a
 /// after selecting it. Non-chunk artifacts retain their ordinary lookup path.
 /// The returned bytes are borrowed from the transaction, not from the plan.
 pub fn readMember(alloc: std.mem.Allocator, txn: anytype, logical_key: []const u8) !?[]const u8 {
+    if (keys.isDocumentUnitArtifactRecordKey(logical_key))
+        return @import("artifact_extraction_generation.zig").readUnit(alloc, txn, logical_key);
     var input = try captureInput(alloc, txn, logical_key);
     defer input.deinit();
     return input.value;
@@ -429,6 +433,7 @@ pub const MemberReader = struct {
     }
     pub fn override(self: *MemberReader, txn: anytype, logical: []const u8, physical_value: ?[]const u8) !?[]const u8 {
         const a = self.arena.allocator();
+        if (keys.isDocumentUnitArtifactRecordKey(logical)) return readMember(a, txn, logical);
         if (keys.mediaWindowIndex(logical)) |index| {
             const parent = (try readMember(a, txn, logical)) orelse return null;
             return try @import("../../chunking/chunk.zig").mediaWindowPayloadAlloc(a, parent, index);

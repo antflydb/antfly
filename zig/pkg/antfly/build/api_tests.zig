@@ -729,6 +729,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const api_storage_authority_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/api_storage_authority_test_root.zig"),
         .target = target,
+        .strip = antfly_test_mod.strip,
         .optimize = optimize,
     });
     test_imports.configure(b, api_storage_authority_test_mod, true);
@@ -744,6 +745,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "public table backup handler exposes non-retryable fenced outcomes",
             "backup fence headers require a complete canonical fence",
             "fenced backup forwarding treats post-send transport failure as ambiguous",
+            "hosted backup fanout makes ambiguous publication dominate ordered failures",
             "cluster backup APIs require named connections",
             "cluster backup vtable preserves request context and canceled ingress stops before parsing",
             "cluster backup format defaults portable and preserves explicit native",
@@ -788,6 +790,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "table backup retry preserves the retained ambiguous generation",
             "table backup retry reclaims an eligible reservation and admits the new generation",
             "cluster backup attempt markers reject overlapping cleanup identities",
+            "deadline-fenced cluster cleanup retires table writer tombstones",
             "stale owned cluster backup attempt retains generation fences and retires authoritative head",
             "expired recovery preserves an oversized remote commit record",
             "cluster backup reservation heartbeat fences premature and stale recovery",
@@ -846,7 +849,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     api_session_maintenance_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const retained_quota_tests = b.addTest(.{
         .root_module = api_session_maintenance_test_mod,
-        .filters = &.{ "httpx multi batch route uses the batch commit hook", "retained quota", "api http server routes table batches through the batch commit hook", "api http client preserves public batch retry safety classifications", "internal routed batch preserves typed validation across the HTTP forwarding hop", "typed routed batch preserves forwarding cancellation and identity conflicts", "httpx antfly reads preserve availability and terminal failures" },
+        .filters = &.{ "read admission bounds forwarded timeouts", "read admission preserves the tighter", "read admission never downgrades", "stateless retry requires evidence", "transport failure preserves possible delivery", "httpx multi batch route uses the batch commit hook", "retained quota", "api http server routes table batches through the batch commit hook", "api http client preserves public batch retry safety classifications", "api http point lookup retries bounded local readiness races", "internal routed batch preserves typed validation across the HTTP forwarding hop", "typed routed batch preserves forwarding cancellation and identity conflicts", "httpx antfly reads preserve availability and terminal failures" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-retained-quota-test", "Run retained-effects pressure outcome and retry contracts").dependOn(&addFilteredTestRunArtifact(b, retained_quota_tests).step);
@@ -868,6 +871,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api session maintenance recovers crash window after durable 2pc commit",
             "api session maintenance skips live commit execution and acknowledgement",
             "session maintenance activation follows current range leadership without follower RPCs",
+            "api session maintenance fences publication and resets subscription state across terms",
             "api session maintenance schedules on the shared executor clock",
             "api http server serves status using control metadata without diagnostic transfers",
             "transaction commit execution yields through caller io and preserves ownership on cancellation",
@@ -1123,7 +1127,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     api_transactions_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const fk_validation_transactions = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
-        .filters = &.{"foreign key validation"},
+        .filters = &.{ "foreign key validation", "distributed txn MATCH PARTIAL diagnostic", "distributed txn CHECK activation" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const fk_validation_run = addFilteredTestRunArtifact(b, fk_validation_transactions);
@@ -1189,7 +1193,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("provisioned-native-history-test", "Verify provisioned native history identity, resident leases and writer reopen").dependOn(&b.addRunArtifact(native_history_root_tests).step);
     const ordered_history_tests = b.addTest(.{ .root_module = write_implementation_module, .filters = &.{ "ordered history consumer", "history page wire", "history grant wire" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("ordered-history-consumer-test", "Verify atomic Raft retention outcomes, replay, rejection and reopen").dependOn(&b.addRunArtifact(ordered_history_tests).step);
-    const artifact_policy_local_filters = &.{ "enrichment shorthand local PUT", "privacy reprocess continuations" };
+    const artifact_policy_local_filters = &.{ "enrichment shorthand local PUT", "privacy reprocess continuations", "privacy reprocess transport", "artifact replay defers" };
     const artifact_policy_local_tests = b.addTest(.{
         .root_module = write_implementation_module,
         .filters = artifact_policy_local_filters,
@@ -1248,6 +1252,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "DistributedEntitySink overwrites the redirect for a merged tombstone",
             "DistributedEntitySink records a cross-table redirect",
             "DistributedEntitySink atomic promotion batch prefers stateless batch commit",
+            "DistributedEntitySink keeps a rejected scoped promotion out of ordinary commit",
             "DistributedEntitySink commits a re-key across pinned physical tables atomically",
             "DistributedEntitySink batch commit remains compatible with transaction-only sources",
             "DistributedEntitySink atomic mode fails closed when unsupported",
@@ -1289,6 +1294,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn bounds unresolved coordinator decision retries",
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
             "distributed txn participant fanout is bounded and concurrent",
+            "distributed txn scoped follower redelivery",
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
             "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
             "distributed txn bulk acknowledgement codec owns bounded participant identities and restore authority",
@@ -1401,6 +1407,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .name = "api-table-read-tests",
         .root_module = api_table_reads_docid_test_mod,
         .filters = &.{
+            "distributed txn native read-index absence",
             "global lists rebuild",
             "remote group query",
             "requiresCoordinatorFusion gates",
@@ -1499,6 +1506,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api query contract serializes hydrated unit ancestor for direct unit hits",
             "table read distributed sorted merge uses catalog runtime schema and rejects incomplete shard windows",
             "provisioned standby read gate permits stale reads and routes non-stale reads to primary",
+            "graph projection routes preserve stale reads",
+            "provisioned routed searches require derived visibility before admission",
+            "provisioned searches and scans never weaken failed read index to stale",
             "provisioned local query reuses resident generation without readonly open",
             "provisioned auxiliary reads publish resident databases outside read admission",
             "provisioned graph hydrate completes consistency before resident read admission",
@@ -1735,7 +1745,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&api_internal_batch_outcome_tests.run(b).step);
     const api_aborted_prepare_unavailability_tests = b.addTest(.{
         .root_module = api_table_writes_docid_test_mod,
-        .filters = &.{ "distributed txn coordinator aborts only participants that may have begun", "distributed txn coordinator never aborts after durable commit decision" },
+        .filters = &.{
+            "distributed txn coordinator aborts only participants that may have begun",
+            "distributed txn coordinator never aborts after durable commit decision",
+            "distributed txn retries an ambiguous coordinator decision under the same id",
+            "distributed txn bounds unresolved coordinator decision retries",
+            "distributed txn propagates one absolute deadline through ambiguous decision recovery",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-aborted-prepare-unavailability-test", "Run durable-abort retryability classification regression")
@@ -1984,6 +2000,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     evaluation_graph_step.dependOn(&evaluation_public_graph.step);
     evaluation_graph_step.dependOn(&evaluation_distributed_graph.step);
     const run_api_table_writes_docid_tests = @import("linked_tests.zig").runPair(b, api_table_writes_docid_tests, write_implementation_tests);
+    const follower_recovery_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{
+        "distributed txn scoped follower redelivery",
+        "distributed txn abort fanout",
+        "distributed txn coordinator never aborts after durable commit decision",
+    });
+    follower_recovery_run.addArg("--require-no-skips");
+    b.step("antfly-api-follower-recovery-test", "Check participant decision delivery and durable recovery obligations").dependOn(&follower_recovery_run.step);
     const graph_atomic_lane_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{ "raft single-group fast path retains ordinary graph transforms and rejects protected effects", "single group write cancels inside catalog capture" });
     graph_atomic_lane_run.addArg("--require-no-skips");
     b.step("antfly-api-graph-atomic-lane-test", "Qualify captured-owner atomic graph dispatch and protected-effect guards").dependOn(&graph_atomic_lane_run.step);
@@ -2532,7 +2555,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const sql_rewrite_receipt_tests = @import("linked_tests.zig").add(b, .{
         .name = "sql-rewrite-receipt-tests",
         .root_module = api_backup_restore_test_mod,
-        .filters = &.{ "SQL DDL readiness retries transient observations without replaying the declaration", "SQL rewrite response retains admitted and uncertain restore handles", "SQL DDL receipt status distinguishes unknown admission", "SQL UUID prepared CREATE TABLE commits and replays catalog topology only on execute", "relational UUID preparation canonicalizes before durable row and index extraction", "relational UUID ingress shares canonical typed bytes and semantic hash", "initial foreign-key create distinguishes unknown admission from accepted work", "primary key schema lowering rejects deferred timing and empty keys", "relational primary keys cannot defer enforcement", "restore immutable rewrite failures are terminal but transport pressure is retryable", "httpx restore owner accepts bounded rewrite source chunks above legacy control limit" },
+        .filters = &.{ "SQL catalog DDL readiness retries transient observations without replaying the declaration", "SQL rewrite response retains admitted and uncertain restore handles", "SQL DDL receipt status distinguishes unknown admission", "SQL UUID prepared CREATE TABLE commits and replays catalog topology only on execute", "relational UUID preparation canonicalizes before durable row and index extraction", "relational UUID ingress shares canonical typed bytes and semantic hash", "initial foreign-key create distinguishes unknown admission from accepted work", "primary key schema lowering retains deferred timing and rejects empty keys", "relational primary keys retain deferred enforcement timing", "restore immutable rewrite failures are terminal but transport pressure is retryable", "httpx restore owner accepts bounded rewrite source chunks above legacy control limit" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-sql-rewrite-receipt-test", "Run SQL rewrite receipt and unknown-admission response regression")
@@ -2707,6 +2730,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "mounted SQL original indexed mutations publish UUID owners and preserve predicate membership across restart",
             "mounted SQL original named arbiters distinguish constraints from indexes and retain cold enforcement",
             "SQL catalog lifecycle retries only explicit definite DDL nonadmission",
+            "DDL relation lookup respects implicit and explicit temporary namespace order",
             "SQL sequence intent cannot fall back to physical resource creation before activation",
             "SQL sequence intent producer",
             "mounted SQL original sequence declarations preserve allocated counters ownership and all cold rows",
@@ -3211,13 +3235,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lifetime_contract_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-native-session-contract-test", "Verify captured native lifetime ownership and row-free durable session recovery").dependOn(&lifetime_contract_run.step);
     const lifetime_original_filter = "mounted SQL original native TEMP and UNLOGGED lifetimes preserve owner isolation population rollback and clean restart";
-    const lifetime_original_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ lifetime_original_filter, "SQL catalog lifecycle retries only explicit definite DDL nonadmission", "SQL catalog ordinary connectionless generated constraints use native namespace name admission", "SQL relation lifetime native fast paths retain owner authority by declining both Raft and local shortcuts", "SQL relation lifetime published native restore control authenticates current CABI image while normal reads remain fenced", "metadata runtime retries authority loss from control rounds", "SQL snapshot cohort owner requires body bound authority and keeps ordinary wire unchanged for SQL relation lifetime", "SQL relation lifetime maintenance captures exact native image route and refuses descriptor substitution", "SQL relation lifetime routed maintenance bounds HTTP timeout by inherited native deadline", "API kernel ABI rejects mismatched context and function-table prefixes", "SQL relation lifetime public participants bind native catalog descriptors before owner signing", "SQL command producer native ingress discovers one database enrolls exact owners and never reissues a body", "SQL relation lifetime background pending controls rejoin only the current live TEMP owner", "SQL command producer native shutdown drains only current issuer and retains unknown custody across cold reopen", "API kernel SQL shutdown validates deadline authority before handle access and forwards the exact lifecycle", "API kernel combined privacy profile rejects34 and mismatched types before borrowed inputs", "SQL shutdown joins main pgwire ingress before source retirement and backend teardown", "SQL relation lifetime scoped cleanup drives only an admitted exact child and rejects substituted custody before owner effects", "SQL relation lifetime standalone cleanup keeps metadata leadership and exact retained TEMP ancestor authority", "SQL relation lifetime retirement capture rejects stale reserved heads before manifest selection", "SQL relation lifetime retirement capture binds bounded catalog bytes descriptor namespace and exact request", "SQL relation lifetime reserved native planner captures once without generic reads or live connection owner", "SQL relation lifetime retirement capture metadata cache releases many owner catalogs with an arena caller", "SQL relation lifetime retirement delivery preserves the exact captured native owner and range without fresh Raft lookup", "SQL relation lifetime captured retirement delivery selects exact native store without Raft rediscovery", "SQL relation lifetime table retirement preparation requires exact private authority before owner capture", "httpx private schema preparation retirement alternative binds service authority scope and budget", "table retirement preparation transport reuses strict private schema route without replay", "SQL relation lifetime native atomic mutation preserves checked intent without a first participant decision", "SQL relation lifetime unconstrained readiness requires actual initialized image and accepts current schema evolution", "SQL relation lifetime remote status reads sign exact captured body and reject foreign owner or generation" });
+    const lifetime_original_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ lifetime_original_filter, "DDL relation lookup respects implicit and explicit temporary namespace order", "SQL catalog lifecycle retries only explicit definite DDL nonadmission", "SQL catalog ordinary connectionless generated constraints use native namespace name admission", "SQL relation lifetime native fast paths retain owner authority by declining both Raft and local shortcuts", "SQL relation lifetime published native restore control authenticates current CABI image while normal reads remain fenced", "metadata runtime retries authority loss from control rounds", "SQL snapshot cohort owner requires body bound authority and keeps ordinary wire unchanged for SQL relation lifetime", "SQL relation lifetime maintenance captures exact native image route and refuses descriptor substitution", "SQL relation lifetime routed maintenance bounds HTTP timeout by inherited native deadline", "API kernel ABI rejects mismatched context and function-table prefixes", "SQL relation lifetime public participants bind native catalog descriptors before owner signing", "SQL command producer native ingress discovers one database enrolls exact owners and never reissues a body", "SQL relation lifetime background pending controls rejoin only the current live TEMP owner", "SQL command producer native shutdown drains only current issuer and retains unknown custody across cold reopen", "API kernel SQL shutdown validates deadline authority before handle access and forwards the exact lifecycle", "API kernel combined privacy profile rejects34 and mismatched types before borrowed inputs", "SQL shutdown joins main pgwire ingress before source retirement and backend teardown", "SQL relation lifetime scoped cleanup drives only an admitted exact child and rejects substituted custody before owner effects", "SQL relation lifetime standalone cleanup keeps metadata leadership and exact retained TEMP ancestor authority", "SQL relation lifetime retirement capture rejects stale reserved heads before manifest selection", "SQL relation lifetime retirement capture binds bounded catalog bytes descriptor namespace and exact request", "SQL relation lifetime reserved native planner captures once without generic reads or live connection owner", "SQL relation lifetime retirement capture metadata cache releases many owner catalogs with an arena caller", "SQL relation lifetime retirement delivery preserves the exact captured native owner and range without fresh Raft lookup", "SQL relation lifetime captured retirement delivery selects exact native store without Raft rediscovery", "SQL relation lifetime table retirement preparation requires exact private authority before owner capture", "httpx private schema preparation retirement alternative binds service authority scope and budget", "table retirement preparation transport reuses strict private schema route without replay", "SQL relation lifetime native atomic mutation preserves checked intent without a first participant decision", "SQL relation lifetime unconstrained readiness requires actual initialized image and accepts current schema evolution", "SQL relation lifetime remote status reads sign exact captured body and reject foreign owner or generation" });
     lifetime_original_run.addArg("--require-no-skips");
     const lifetime_original_inventory = b.addRunArtifact(sql_owner_lifecycle_tests);
     lifetime_original_inventory.addArg("--list-tests");
     const lifetime_original_audit = b.addSystemCommand(&.{"python3"});
     lifetime_original_audit.addFileArg2(b.path("tools/audit_test_selection.py"), .{ .make_absolute = true });
-    lifetime_original_audit.addArgs(&.{ "--filter", lifetime_original_filter, "--filter", "SQL catalog lifecycle retries only explicit definite DDL nonadmission", "--filter", "SQL catalog ordinary connectionless generated constraints use native namespace name admission", "--filter", "SQL relation lifetime native fast paths retain owner authority by declining both Raft and local shortcuts", "--filter", "SQL relation lifetime published native restore control authenticates current CABI image while normal reads remain fenced", "--filter", "metadata runtime retries authority loss from control rounds", "--filter", "SQL snapshot cohort owner requires body bound authority and keeps ordinary wire unchanged for SQL relation lifetime", "--filter", "SQL relation lifetime maintenance captures exact native image route and refuses descriptor substitution", "--filter", "SQL relation lifetime routed maintenance bounds HTTP timeout by inherited native deadline", "--filter", "API kernel ABI rejects mismatched context and function-table prefixes", "--filter", "SQL relation lifetime public participants bind native catalog descriptors before owner signing", "--filter", "SQL command producer native ingress discovers one database enrolls exact owners and never reissues a body", "--filter", "SQL relation lifetime background pending controls rejoin only the current live TEMP owner", "--filter", "SQL command producer native shutdown drains only current issuer and retains unknown custody across cold reopen", "--filter", "API kernel SQL shutdown validates deadline authority before handle access and forwards the exact lifecycle", "--filter", "API kernel combined privacy profile rejects34 and mismatched types before borrowed inputs", "--filter", "SQL shutdown joins main pgwire ingress before source retirement and backend teardown", "--filter", "SQL relation lifetime scoped cleanup drives only an admitted exact child and rejects substituted custody before owner effects", "--filter", "SQL relation lifetime standalone cleanup keeps metadata leadership and exact retained TEMP ancestor authority", "--filter", "SQL relation lifetime retirement capture rejects stale reserved heads before manifest selection", "--filter", "SQL relation lifetime retirement capture binds bounded catalog bytes descriptor namespace and exact request", "--filter", "SQL relation lifetime reserved native planner captures once without generic reads or live connection owner", "--filter", "SQL relation lifetime retirement capture metadata cache releases many owner catalogs with an arena caller", "--filter", "SQL relation lifetime retirement delivery preserves the exact captured native owner and range without fresh Raft lookup", "--filter", "SQL relation lifetime captured retirement delivery selects exact native store without Raft rediscovery", "--filter", "SQL relation lifetime table retirement preparation requires exact private authority before owner capture", "--filter", "httpx private schema preparation retirement alternative binds service authority scope and budget", "--filter", "table retirement preparation transport reuses strict private schema route without replay", "--filter", "SQL relation lifetime native atomic mutation preserves checked intent without a first participant decision", "--filter", "SQL relation lifetime unconstrained readiness requires actual initialized image and accepts current schema evolution", "--filter", "SQL relation lifetime remote status reads sign exact captured body and reject foreign owner or generation", "--inventory" });
+    lifetime_original_audit.addArgs(&.{ "--filter", lifetime_original_filter, "--filter", "DDL relation lookup respects implicit and explicit temporary namespace order", "--filter", "SQL catalog lifecycle retries only explicit definite DDL nonadmission", "--filter", "SQL catalog ordinary connectionless generated constraints use native namespace name admission", "--filter", "SQL relation lifetime native fast paths retain owner authority by declining both Raft and local shortcuts", "--filter", "SQL relation lifetime published native restore control authenticates current CABI image while normal reads remain fenced", "--filter", "metadata runtime retries authority loss from control rounds", "--filter", "SQL snapshot cohort owner requires body bound authority and keeps ordinary wire unchanged for SQL relation lifetime", "--filter", "SQL relation lifetime maintenance captures exact native image route and refuses descriptor substitution", "--filter", "SQL relation lifetime routed maintenance bounds HTTP timeout by inherited native deadline", "--filter", "API kernel ABI rejects mismatched context and function-table prefixes", "--filter", "SQL relation lifetime public participants bind native catalog descriptors before owner signing", "--filter", "SQL command producer native ingress discovers one database enrolls exact owners and never reissues a body", "--filter", "SQL relation lifetime background pending controls rejoin only the current live TEMP owner", "--filter", "SQL command producer native shutdown drains only current issuer and retains unknown custody across cold reopen", "--filter", "API kernel SQL shutdown validates deadline authority before handle access and forwards the exact lifecycle", "--filter", "API kernel combined privacy profile rejects34 and mismatched types before borrowed inputs", "--filter", "SQL shutdown joins main pgwire ingress before source retirement and backend teardown", "--filter", "SQL relation lifetime scoped cleanup drives only an admitted exact child and rejects substituted custody before owner effects", "--filter", "SQL relation lifetime standalone cleanup keeps metadata leadership and exact retained TEMP ancestor authority", "--filter", "SQL relation lifetime retirement capture rejects stale reserved heads before manifest selection", "--filter", "SQL relation lifetime retirement capture binds bounded catalog bytes descriptor namespace and exact request", "--filter", "SQL relation lifetime reserved native planner captures once without generic reads or live connection owner", "--filter", "SQL relation lifetime retirement capture metadata cache releases many owner catalogs with an arena caller", "--filter", "SQL relation lifetime retirement delivery preserves the exact captured native owner and range without fresh Raft lookup", "--filter", "SQL relation lifetime captured retirement delivery selects exact native store without Raft rediscovery", "--filter", "SQL relation lifetime table retirement preparation requires exact private authority before owner capture", "--filter", "httpx private schema preparation retirement alternative binds service authority scope and budget", "--filter", "table retirement preparation transport reuses strict private schema route without replay", "--filter", "SQL relation lifetime native atomic mutation preserves checked intent without a first participant decision", "--filter", "SQL relation lifetime unconstrained readiness requires actual initialized image and accepts current schema evolution", "--filter", "SQL relation lifetime remote status reads sign exact captured body and reject foreign owner or generation", "--inventory" });
     lifetime_original_audit.addFileArg2(lifetime_original_inventory.captureStdErr(.{}), .{ .make_absolute = true });
     lifetime_original_run.step.dependOn(&lifetime_original_audit.step);
     b.step("antfly-api-sql-native-lifetime-test", "Qualify original TEMP and UNLOGGED SQL through authenticated native owners and clean recovery").dependOn(&lifetime_original_run.step);
@@ -3504,6 +3528,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .strip = false,
     });
     test_imports.configureConsumer(b, hosted_initial_fk_test_mod);
+    hosted_initial_fk_test_mod.addImport("quepaxa", antfly_imports.quepaxa);
     hosted_initial_fk_test_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
     hosted_initial_fk_test_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
     hosted_initial_fk_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
@@ -3688,6 +3713,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "backup manifest validation rejects ambiguous or unbound artifacts",
             "canonical repository file adapter streams blobs and compare-and-swaps refs",
             "remote repository coordinator fences a resumed stale owner",
+            "owned cluster manifest rejects takeover and finishes a remote publication decision",
+            "remote repository coordinator preserves publication across takeover and lost replies",
             "repository remote verification accepts only full-object SHA-256 proofs",
             "backup manifest cancellation prevents late publication",
             "backup root publication cancellation leaves no visible control record",

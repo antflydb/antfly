@@ -16,14 +16,15 @@
 """Cross-table context sources on multi-shard tables over the public API.
 
 The producer echoes its rendered input, so each artifact shows exactly which
-context it was built from. Both tables span several Raft groups, so source
-notices cross groups and tables, resolution uses the routed read path, and
-rebuilds come from the leader-only maintenance job.
+context it was built from. Source notices cross replication groups
+and tables. Resolution uses routed reads and the shard worker rebuilds
+the dependent artifact.
 """
 
 from __future__ import annotations
 
 import json
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,17 @@ from uuid import uuid4
 import pytest
 import requests
 from helpers import start_http_server, wait_until
+from test_backup_restore import (
+    _batch_cluster_docs_when_writable,
+    _create_cluster_table_when_admitted,
+    _quepaxa_backend,
+    both_replication_backends,
+)
+from test_backup_restore import (
+    three_by_three_backup_cluster as backup_cluster_fixture,
+)
+
+three_by_three_backup_cluster = backup_cluster_fixture
 
 NUM_SHARDS = 3
 
@@ -42,6 +54,7 @@ class EchoGenerator:
     def __init__(self) -> None:
         self.inputs: list[str] = []
         self.errors: list[Exception] = []
+        self.first_reply_sent = threading.Event()
         self.lock = threading.Lock()
         outer = self
 
@@ -63,6 +76,8 @@ class EchoGenerator:
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+                self.wfile.flush()
+                outer.first_reply_sent.set()
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = start_http_server(self.server)
@@ -174,6 +189,340 @@ def _status(response) -> int:
     if isinstance(response, requests.Response):
         return response.status_code
     return getattr(response, "status_code", 0)
+
+
+@both_replication_backends
+def test_hosted_enrichment_rejects_late_result_after_worker_handoff(
+    three_by_three_backup_cluster, echo_generator, monkeypatch
+):
+    _check_late_result(three_by_three_backup_cluster, echo_generator, monkeypatch)
+
+
+@both_replication_backends
+def test_hosted_enrichment_rejects_prior_generation_on_same_node(
+    three_by_three_backup_cluster, echo_generator, monkeypatch
+):
+    _check_late_result(
+        three_by_three_backup_cluster,
+        echo_generator,
+        monkeypatch,
+        return_to_author=True,
+    )
+
+
+def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author=False):
+    table = "enrichment_handoff"
+    cluster._enroll_store_roots()
+    started = threading.Event()
+    replacement = threading.Event()
+    release_first = threading.Event()
+    release_next = threading.Event()
+    original = echo_generator.reply
+
+    def hold_result(body):
+        with echo_generator.lock:
+            first = not started.is_set()
+            (started if first else replacement).set()
+        assert (release_first if first else release_next).wait(60)
+        content = body["messages"][1]
+        prompt = json.loads(content["content"])
+        for item in prompt["items"]:
+            item["input"] = "former worker" if first else "current worker"
+        content["content"] = json.dumps(prompt)
+        return original(body)
+
+    monkeypatch.setattr(echo_generator, "reply", hold_result)
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda table=table: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        (group,) = topology[1]
+        path = f"/tables/{table}"
+        config = _enrichment(echo_generator, {})
+        del config["context_sources"]
+        session.put(
+            f"{cluster.data_api_urls[0]}{path}/artifacts/brief/enrichment",
+            json=config,
+            timeout=30,
+        ).raise_for_status()
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+
+        def wait_owner(excluded=None):
+            return cluster.wait_for_group_work_owner(
+                session, table, group, snapshot=snapshot, excluded=excluded
+            )
+
+        former = wait_owner()
+        if return_to_author:
+            identity, initial = cluster.group_work_assignment(
+                session, table, group, snapshot, former
+            )
+        try:
+            _batch_cluster_docs_when_writable(
+                cluster, session, table, inserts={"row": {"body": "same revision"}}
+            )
+            assert started.wait(30), cluster.debug_logs()
+            assert wait_owner() == former
+            process = cluster.data_procs[former]
+            process.send_signal(signal.SIGSTOP)
+            try:
+                successor = wait_owner(former)
+                assert replacement.wait(25), cluster.debug_logs()
+                assert not echo_generator.first_reply_sent.is_set()
+            finally:
+                process.send_signal(signal.SIGCONT)
+            if return_to_author:
+                successor = cluster.return_group_work_to(
+                    session, table, group, snapshot, former, successor
+                )
+                current_identity, renewed = cluster.group_work_assignment(
+                    session, table, group, snapshot, former, previous=initial
+                )
+                assert identity == current_identity
+                assert initial < renewed
+                assert not echo_generator.first_reply_sent.is_set()
+            release_first.set()
+            assert echo_generator.first_reply_sent.wait(5)
+            assert not echo_generator.errors
+            assert wait_owner() == successor
+
+            def matches(voter, expected):
+                response = session.get(
+                    f"{cluster.data_api_urls[voter]}{path}/documents/row",
+                    params={"fields": "_artifacts.brief", "consistency": "read_index"},
+                    timeout=10,
+                )
+                if response.status_code in (503, 504):
+                    return False
+                response.raise_for_status()
+                value = (
+                    response.json().get("_artifacts", {}).get("brief", {}).get("value")
+                )
+                if isinstance(value, str):
+                    value = json.loads(value)
+                statement = value.get("statement") if isinstance(value, dict) else None
+                assert statement != "former worker", response.text
+                return statement == expected
+
+            # The input revision never changes. Only ownership can invalidate
+            # the old result. Observe the row before allowing a fresh result.
+            for voter in range(len(cluster.data_procs)):
+                assert wait_until(
+                    lambda voter=voter: matches(voter, None), timeout_s=10
+                ), cluster.debug_logs()
+            release_next.set()
+            for voter in range(len(cluster.data_procs)):
+                assert wait_until(
+                    lambda voter=voter: matches(voter, "current worker"), timeout_s=60
+                ), (echo_generator.errors, cluster.debug_logs())
+        finally:
+            release_first.set()
+            release_next.set()
+
+
+@both_replication_backends
+@pytest.mark.parametrize("cold", [False, True], ids=["live", "cold-majority"])
+def test_hosted_context_maintenance_rebuilds_from_another_shard(
+    three_by_three_backup_cluster, echo_generator, cold
+):
+    cluster = three_by_three_backup_cluster
+    source = "context_source"
+    dependent = "context_dependent"
+    base = cluster.data_api_urls[0]
+    cluster._enroll_store_roots()
+    with requests.Session() as session, requests.Session() as recovered_session:
+        for table in (source, dependent):
+            _create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 1}
+            )
+            assert wait_until(
+                lambda table=table: cluster.fully_replicated_topology(
+                    table, shard_count=1
+                ),
+                timeout_s=90,
+            ), cluster.debug_logs()
+        registered = session.put(
+            f"{base}/tables/{dependent}/artifacts/brief/enrichment",
+            json=_enrichment(
+                echo_generator,
+                {
+                    "orgs": {
+                        "query": {
+                            "table": source,
+                            "filter_query": {
+                                "field": "org",
+                                "term": {"$source": "/org"},
+                            },
+                        },
+                        "fields": ["title"],
+                        "max_documents": 10,
+                    }
+                },
+            ),
+            timeout=30,
+        )
+        registered.raise_for_status()
+
+        def write_title(title, *, recovered=False):
+            _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                source,
+                inserts={"org": {"org": "acme", "title": title}},
+                offline_data=(0,) if recovered else (),
+                offline_metadata=0 if recovered else None,
+            )
+
+        last_output = {}
+
+        def output_contains(origin, title, *, excludes=""):
+            try:
+                response = session.get(
+                    f"{origin}/tables/{dependent}/documents/person",
+                    params={"fields": "_artifacts.brief", "consistency": "read_index"},
+                    timeout=10,
+                )
+            except requests.ConnectionError as exc:
+                if session is not recovered_session:
+                    raise
+                # Only the read-only convergence probe can retry a reset.
+                # An unexpected process exit must fail immediately.
+                cluster.assert_processes_alive(offline_metadata=0, offline_data=(0,))
+                last_output[origin] = str(exc)
+                return False
+            if response.status_code in (404, 503, 504):
+                last_output[origin] = (response.status_code, response.text[:256])
+                return False
+            response.raise_for_status()
+            value = response.json().get("_artifacts", {}).get("brief", {}).get("value")
+            if isinstance(value, str):
+                value = json.loads(value)
+            statement = value.get("statement", "") if isinstance(value, dict) else ""
+            last_output[origin] = (response.status_code, statement[:512])
+            return title in statement and (not excludes or excludes not in statement)
+
+        write_title("Acme Alpha")
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            dependent,
+            inserts={"person": {"org": "acme", "body": "person one"}},
+        )
+        assert wait_until(lambda: output_contains(base, "Acme Alpha"), timeout_s=90), (
+            last_output,
+            echo_generator.inputs,
+            echo_generator.errors,
+            cluster.debug_logs(),
+        )
+        if cold:
+            # The new source mutation must discover the original dependency
+            # without another write to the dependent or the original gateway.
+            # Drop connections to the old processes before reusing their ports.
+            session.close()
+            cluster.restart_cold_majority(metadata=True)
+            cluster.restart_cold_majority(metadata=False)
+            session = recovered_session
+            base = cluster.data_api_urls[1]
+
+        # The publisher can be current while another voter missed promotion
+        # of the dependency intent. Check every surviving gateway.
+        survivors = cluster.data_api_urls[1:] if cold else cluster.data_api_urls
+        write_title("Acme Beta", recovered=cold)
+        last_output.clear()
+
+        def all_updated():
+            # Observe every survivor on each poll even when the first one
+            # is stale. Only results from the same poll can satisfy the check.
+            updated = [
+                output_contains(origin, "Acme Beta", excludes="Acme Alpha")
+                for origin in survivors
+            ]
+            return all(updated)
+
+        assert wait_until(all_updated, timeout_s=90), (
+            last_output,
+            echo_generator.inputs,
+            echo_generator.errors,
+            cluster.debug_logs(),
+        )
+
+        artifacts = f"{base}/tables/{dependent}/artifacts"
+
+        def listed():
+            response = session.get(artifacts, timeout=10)
+            response.raise_for_status()
+            catalog = response.json()
+            assert catalog["table_name"] == dependent
+            return {item["name"]: item["kind"] for item in catalog["artifacts"]}
+
+        assert listed()["brief"] == "asset"
+        last_pending = {}
+
+        def current_dependencies(origin):
+            response = session.get(
+                f"{origin}/tables/{dependent}/documents/person/artifacts/brief/dependencies",
+                params={"freshness": "require_current", "wait_timeout_ms": 5000},
+                timeout=10,
+            )
+            if (
+                response.status_code == 503
+                and response.text.strip()
+                == "dependency state temporarily unavailable; retry"
+            ):
+                last_pending[origin] = response.text
+                return None
+            if response.status_code == 409:
+                last_pending[origin] = response.json()
+                assert last_pending[origin]["error"] == "artifact_not_current"
+                return None
+            response.raise_for_status()
+            return response.json()
+
+        fingerprints = set()
+        for voter in survivors:
+            current = wait_until(
+                lambda voter=voter: current_dependencies(voter), timeout_s=60
+            )
+            assert current is not None, (
+                voter,
+                last_pending.get(voter),
+                cluster.debug_logs(),
+            )
+            assert current["current"] is True
+            freshness = current["freshness"]
+            assert freshness["state"] == "current"
+            # Both generations were served. A voter that skipped the first
+            # promotion must not pass by publishing Beta as its first version.
+            assert freshness["version"] >= 2, (voter, freshness)
+            fingerprint = freshness["input_fingerprint"]
+            assert any(
+                version["version"] == freshness["version"]
+                and version["input_fingerprint"] == fingerprint
+                for version in current["versions"]
+            ), (voter, current)
+            fingerprints.add(fingerprint)
+            assert [
+                (item["name"], item["tracking"]) for item in current["sources"]
+            ] == [("orgs", "live")]
+        assert len(fingerprints) == 1, fingerprints
+        impact = session.post(
+            f"{base}/tables/{source}/dependencies/impact",
+            json={"key": "org", "limit": 50},
+            timeout=30,
+        )
+        impact.raise_for_status()
+        assert any(
+            row.get("table") == dependent
+            and row["key"] == "person"
+            and row["artifact"] == "brief"
+            for row in impact.json()["dependents"]
+        )
+        removed = session.delete(f"{artifacts}/brief/enrichment", timeout=30)
+        removed.raise_for_status()
+        assert wait_until(lambda: "brief" not in listed(), timeout_s=30)
 
 
 def test_cross_table_context_sources_follow_source_changes(
@@ -431,6 +780,88 @@ def test_cross_table_context_sources_follow_source_changes(
     time.sleep(2.0)
     assert echo_generator.calls_for("person one") == acme_calls
     assert not echo_generator.errors, echo_generator.errors
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft"}, id="raft"),
+        _quepaxa_backend(data_voters=4),
+    ],
+    indirect=True,
+)
+def test_forwarded_enrichment_wait_reports_committed_pending(
+    three_by_three_backup_cluster, echo_generator, monkeypatch
+):
+    cluster = three_by_three_backup_cluster
+    table = f"forwarded_visibility_{uuid4().hex[:8]}"
+    base = cluster.data_api_urls[0]
+    with requests.Session() as client:
+        _create_cluster_table_when_admitted(cluster, client, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        _, groups = topology
+        (group,) = groups
+        enrichment = _enrichment(echo_generator, {})
+        del enrichment["context_sources"]
+        registered = client.put(
+            f"{base}/tables/{table}/artifacts/brief/enrichment",
+            json=enrichment,
+            timeout=30,
+        )
+        assert registered.ok, registered.text
+        _batch_cluster_docs_when_writable(
+            cluster, client, table, inserts={"warm": {"body": "warm"}}
+        )
+        assert wait_until(lambda: echo_generator.calls_for("warm"), timeout_s=60)
+
+        release = threading.Event()
+        original_reply = echo_generator.reply
+
+        def blocked_reply(body):
+            assert release.wait(timeout=20), "test did not release the generator"
+            return original_reply(body)
+
+        monkeypatch.setattr(echo_generator, "reply", blocked_reply)
+        if cluster.backend == "quepaxa":
+            snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+            proposing_nodes = {
+                int(intent["record"]["local_node_id"])
+                for intent in snapshot["placement_intents"]
+                if int(intent["record"]["group_id"]) == group
+            }
+            assert len(proposing_nodes) == 3
+        else:
+            leader = cluster.wait_for_group_leader(group)
+            proposing_nodes = {int(leader["leader_store_id"])}
+        forwarder = next(
+            index
+            for index, node in enumerate(cluster.data_node_ids)
+            if node not in proposing_nodes
+        )
+        forwarder_url = cluster.data_api_urls[forwarder]
+        try:
+            response = client.post(
+                f"{forwarder_url}/tables/{table}/batch",
+                headers={"X-Antfly-Timeout-Ms": "2500"},
+                json={
+                    "inserts": {"pending": {"body": "blocked"}},
+                    "sync_level": "enrichments",
+                },
+                timeout=10,
+            )
+            assert response.status_code == 202, (response.text, cluster.debug_logs())
+            assert response.json()["status"] == "committed_pending"
+        finally:
+            release.set()
+        row = client.get(f"{base}/tables/{table}/documents/pending", timeout=10)
+        row.raise_for_status()
+        assert row.json()["body"] == "blocked"
 
 
 def test_distributed_context_source_admission(stateful_api, echo_generator):

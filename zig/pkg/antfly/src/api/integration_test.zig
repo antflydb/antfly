@@ -2835,6 +2835,10 @@ test "public api standalone-like integration backs up drops and restores a table
         // placement as a colocated replica-root responsibility.
         .observe_local_replica_root = true,
         .api_server_cfg = .{
+            .node_config = &node_config,
+            .deployment_mode = .distributed,
+            .setting_authority_secret = "backup-test-setting-authority-v1",
+            .setting_authority_issuer = "backup-test",
             .internal_service_secret = internal_service_secret,
             .internal_service_issuer = internal_service_issuer,
             .internal_service_auth_capability = "v1; mode=enforce",
@@ -2883,6 +2887,8 @@ test "public api standalone-like integration backs up drops and restores a table
             // both processes happen to live in this test binary.
             .deployment_mode = .distributed,
             .node_config = &node_config,
+            .setting_authority_secret = "backup-test-setting-authority-v1",
+            .setting_authority_issuer = "backup-test",
             .internal_service_secret = internal_service_secret,
             .internal_service_issuer = internal_service_issuer,
             .internal_service_auth_capability = "v1; mode=enforce",
@@ -3018,7 +3024,10 @@ test "public api standalone-like integration backs up drops and restores a table
     const lifecycle_reads_after_drop = data_server.remoteMetadataLifecycleLinearizableReadsForTest();
     try std.testing.expect(lifecycle_reads_after_drop > lifecycle_reads_before_drop);
 
-    const restore_uri = try raft_routes.Routes.join(std.testing.allocator, base_uri, "/db/v1/tables/docs/restore");
+    // The metadata public listener owns the replicated restore job and
+    // dispatches validation and staging to the data owner. Keep ordinary
+    // table traffic on the data listener across the restore.
+    const restore_uri = try raft_routes.Routes.join(std.testing.allocator, metadata_api, "/db/v1/tables/docs/restore");
     defer std.testing.allocator.free(restore_uri);
     var restore_resp = try executor.executor().execute(std.testing.allocator, .{
         .method = .POST,
@@ -3027,6 +3036,8 @@ test "public api standalone-like integration backs up drops and restores a table
         .body = transfer_body,
     });
     defer restore_resp.deinit(std.testing.allocator);
+    if (restore_resp.status != 202)
+        std.debug.print("standalone-like restore status={d} body={s}\n", .{ restore_resp.status, restore_resp.body });
     try std.testing.expectEqual(@as(u16, 202), restore_resp.status);
     var accepted_restore = try parseJsonBodyIgnoreUnknown(
         struct {
@@ -3041,7 +3052,7 @@ test "public api standalone-like integration backs up drops and restores a table
     const restore_job_uri = try std.fmt.allocPrint(
         std.testing.allocator,
         "{s}/db/v1/restore/jobs/{s}",
-        .{ base_uri, accepted_restore.value.job_id },
+        .{ metadata_api, accepted_restore.value.job_id },
     );
     defer std.testing.allocator.free(restore_job_uri);
 

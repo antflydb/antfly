@@ -959,7 +959,7 @@ test "native manifest copies invalidate only the projections with a bad artifact
     try tmp.dir.createDirPath(io, "source/snap/indexes");
     for ([_]struct { []const u8, []const u8 }{
         .{ "catalog", "data" },      .{ "indexes/good", "data" },  .{ "indexes/changed", "dat4" },
-        .{ "indexes/short", "dat" }, .{ "indexes/long", "data5" },
+        .{ "indexes/short", "dat" }, .{ "indexes/long", "data5" }, .{ "indexes/empty", "" },
     }) |file| {
         const key = try std.fmt.allocPrint(alloc, "backups/snap/{s}", .{file[0]});
         defer alloc.free(key);
@@ -990,16 +990,16 @@ test "native manifest copies invalidate only the projections with a bad artifact
             .physical_primary = true,
         };
         try copies.add(.{ .path = "catalog", .size_bytes = 4, .sha256 = &good, .role = .metadata, .projection_name = "" });
-        for ([_][]const u8{ "changed", "good", "short", "missing", "long" }) |projection| {
+        for ([_][]const u8{ "changed", "good", "short", "missing", "long", "empty" }) |projection| {
             var path: [32]u8 = undefined;
             const relative = try alloc.dupe(u8, try std.fmt.bufPrint(&path, "indexes/{s}", .{projection}));
             defer alloc.free(relative);
             try copies.add(.{ .path = relative, .size_bytes = 4, .sha256 = &good, .role = .projection, .projection_name = projection });
             try copies.flush();
         }
-        const expected = [_]db_mod.native_backup.InvalidProjectionReason{ .integrity_mismatch, .integrity_mismatch, .missing_artifact, .integrity_mismatch };
+        const expected = [_]db_mod.native_backup.InvalidProjectionReason{ .integrity_mismatch, .integrity_mismatch, .missing_artifact, .integrity_mismatch, .integrity_mismatch };
         try std.testing.expectEqual(expected.len, generation.invalid_projections.items.len);
-        for (expected, [_][]const u8{ "changed", "short", "missing", "long" }, generation.invalid_projections.items) |reason, projection, invalid| {
+        for (expected, [_][]const u8{ "changed", "short", "missing", "long", "empty" }, generation.invalid_projections.items) |reason, projection, invalid| {
             try std.testing.expectEqualStrings(projection, invalid.name);
             try std.testing.expectEqual(reason, invalid.reason);
         }
@@ -1022,6 +1022,19 @@ test "native manifest copies invalidate only the projections with a bad artifact
             var buffer: [8]u8 = undefined;
             try std.testing.expectEqualStrings("data", try tmp.dir.readFile(io, path, &buffer));
         }
+
+        if (location.* == .file) continue;
+        // A long error page is not evidence of a corrupt artifact.
+        var vtable = location.remote.client.vtable.*;
+        vtable.get_object = struct {
+            fn get(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: object_storage.GetOptions) !object_storage.GetResult {
+                return error.ResponseTooLarge;
+            }
+        }.get;
+        location.remote.client.vtable = &vtable;
+        try copies.add(.{ .path = "indexes/good", .size_bytes = 4, .sha256 = &good, .role = .projection, .projection_name = "good" });
+        try std.testing.expectError(error.ResponseTooLarge, copies.flush());
+        try std.testing.expect(!generation.projectionInvalid("good"));
     }
 }
 

@@ -8252,6 +8252,8 @@ export interface components {
             identity: components["schemas"]["StoreRootEnrollmentIdentity"];
             /** @description Ed25519 proof-of-possession signature in lowercase hex. */
             signature: string;
+            /** @description Decimal u128 incarnation of the former root to fence. The replacement proof binds this incarnation to the new root. */
+            replaces_root?: string;
         };
         /**
          * @description Execute one SQL statement. Parameters are positional (`$1`, `$2`, ...),
@@ -19593,6 +19595,9 @@ export interface components {
             detector?: components["schemas"]["DocumentExtractionReaderConfig"];
             /** @description Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default. */
             content_aware?: boolean;
+            /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review. */
+            preserve_from?: string;
+            recovery_render?: components["schemas"]["DocumentExtractionRenderConfig"];
         };
         /** @description Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN. */
         CloudflareSTTConfig: {

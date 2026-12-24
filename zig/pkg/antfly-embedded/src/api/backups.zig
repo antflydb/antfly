@@ -1494,12 +1494,16 @@ pub const RemoteBackupStore = struct {
         expected_sha256: []const u8,
         cancellation: CancellationToken,
     ) !void {
+        // One more byte than expected shows that the object is too large. Do not
+        // infer that from ResponseTooLarge, which a long error page also causes.
         var object = self.client.getObject(self.bucket, key, .{
+            .range = .{ .offset = 0, .length = expected_size + 1 },
             .skip_metadata_probe = true,
-            .max_response_bytes = object_storage.ordered_reads.responseLimit(expected_size),
+            .max_response_bytes = expected_size + 1,
             .cancellation = objectCancellationToken(cancellation),
         }) catch |err| switch (err) {
-            error.ResponseTooLarge => return error.BackupArtifactIntegrityMismatch,
+            // An empty object has no such range.
+            error.InvalidRange => return error.BackupArtifactIntegrityMismatch,
             else => return err,
         };
         defer object.deinit(self.client.allocator);

@@ -435,6 +435,7 @@ pub fn load(alloc: std.mem.Allocator, store: anytype, table_id: u64, schema: sch
         else => return err,
     };
     defer alloc.free(bytes);
+    errdefer std.log.debug("policy bundle validation failed table={d} schema={d}", .{ table_id, schema.version });
     return try Installed.init(alloc, bytes, table_id, schema);
 }
 

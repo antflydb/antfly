@@ -109,6 +109,7 @@ pub const Consumed = struct {
     }
 
     pub fn digest(self: Consumed) !Digest {
+        if (self.proof.quepaxa_prefix) |cut| if (!cut.covers(self.position)) return error.InvalidPrivateIndexClaimReceipt;
         if (self.ordinal == 0 or (self.proof.authority == .native) != (self.position == .native) or
             !nonzero(&self.metadata_incarnation) or !nonzero(&self.binding_digest) or
             !nonzero(&self.batch_digest) or !nonzero(&self.decision_digest) or
@@ -271,6 +272,11 @@ pub const SourceRecord = struct {
         if (json.len == 0 or json.len > delivery.max_wire_bytes) return error.InvalidCatalogRecord;
         return std.mem.concat(alloc, u8, &.{ &try head.encode(), &try signed.data.source.encode(), &signed.data.header.bytes, &.{ 0, 0, 0, 0 }, json });
     }
+    /// Source and completion JSON is stored canonically after the fixed header.
+    pub fn hasQuePaxaPrefix(bytes: []const u8) bool {
+        return bytes.len > prefix_len and std.mem.indexOf(u8, bytes[prefix_len..], "\"quepaxa_prefix\":") != null;
+    }
+
     pub const Prefix = struct { head: Head, binding: jobs.Binding, header: Source.Header, completion: ?Consumed, signed_bytes: []const u8 };
     /// Bounded completion lookup never reparses all target delivery proofs.
     /// The owner directory independently anchors the complete retained bytes.
@@ -382,10 +388,24 @@ pub const Status = struct {
             equal(head.batch_digest, request.signed.data.header.digest()) and equal(head.logical_digest, try request.signed.data.logicalDigest());
     }
 };
-pub const Request = struct { signed: delivery.Signed, consumed: ?Consumed = null };
+pub const Request = struct {
+    signed: delivery.Signed,
+    consumed: ?Consumed = null,
+
+    pub fn decoderVersion(self: Request) u16 {
+        const protocol = @import("../topology_protocol.zig");
+        const consumed_prefix = if (self.consumed) |consumed| consumed.proof.quepaxa_prefix != null else false;
+        return if (self.signed.hasQuePaxaPrefix() or consumed_prefix) protocol.quepaxa_index_delivery_version else protocol.index_delivery_version;
+    }
+};
 pub const CompletionRequest = struct {
     query: Query,
     consumed: Consumed,
+    pub fn decoderVersion(self: CompletionRequest) u16 {
+        const protocol = @import("../topology_protocol.zig");
+        return if (self.consumed.proof.quepaxa_prefix != null) protocol.quepaxa_index_delivery_version else protocol.index_delivery_version;
+    }
+
     pub fn validate(self: CompletionRequest) !void {
         try self.query.validate();
         try self.consumed.verify();

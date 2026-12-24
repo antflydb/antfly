@@ -26801,6 +26801,11 @@ components:
           type: string
           pattern: ^[0-9a-f]{128}$
           description: Ed25519 proof-of-possession signature in lowercase hex.
+        replaces_root:
+          type: string
+          pattern: ^[1-9][0-9]{0,38}$
+          description: Decimal u128 incarnation of the former root to fence. The replacement proof binds
+            this incarnation to the new root.
     SQLRequest:
       type: object
       additionalProperties: false
@@ -46289,6 +46294,12 @@ components:
           description: Opt in to conservative PDF text detection before automatic OCR. Skip verified blank
             or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled
             by default.
+        preserve_from:
+          type: string
+          description: Frozen PDF producer to preserve verified literal OCR during a grounded migration.
+            Requires a pinned reader. Disagreements require review.
+        recovery_render:
+          $ref: '#/components/schemas/DocumentExtractionRenderConfig'
     CloudflareSTTConfig:
       type: object
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
