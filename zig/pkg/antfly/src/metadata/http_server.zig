@@ -2944,7 +2944,7 @@ pub const MetadataHttpServer = struct {
         try server.post("/internal/v1/system-catalog", httpx.Handler.bind(self, metadataSystemCatalog));
         // Population plans use the same catalog authority with a larger body
         // budget than the ordinary catalog envelope.
-        try server.postWithBodyLimit(routes.Routes.internal_query_population_job, @import("query_population_job.zig").max_command_bytes, httpx.Handler.bind(self, metadataQueryPopulationJob));
+        try self.registerQueryPopulationJob(server);
     }
 
     pub fn registerSchemaValidation(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -3138,8 +3138,6 @@ pub const MetadataHttpServer = struct {
     }
 
     pub fn registerChangefeedState(self: *MetadataHttpServer, server: *httpx.Server) !void {
-        const pg_publication = @import("pg_publication.zig");
-        try server.postWithBodyLimit(pg_publication.path, pg_publication.max_transport_bytes, httpx.Handler.bind(self, metadataPgPublication));
         const feeds = @import("../api/changefeed_metadata.zig");
         try server.postWithBodyLimit(feeds.path, feeds.max_wire_bytes, httpx.Handler.bind(self, metadataChangefeedState));
     }
