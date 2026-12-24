@@ -2510,6 +2510,11 @@ protected rows stay unavailable through a data restart until the original
 policy is installed. Reissuing selected grants must leave withdrawn tenants
 without access. These scenarios use the same engine at both ends.
 
+The QuePaxa replacement scenario tests a cold majority consisting of
+the replacement voter and one surviving voter. With the other survivor
+offline, the replacement must serve the original tenant's rows and deny
+an ungranted tenant before the full group rejoins.
+
 The distributed backup tests update, insert, and delete indexed documents
 after capturing a three-shard backup. After a cold restart, Raft and QuePaxa
 restore the checkpoint's rows and full-text results on every gateway. A

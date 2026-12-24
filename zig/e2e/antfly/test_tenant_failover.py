@@ -6745,8 +6745,7 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
     old = c._data_node_command
 
     def successor(node, api, peer):
-        assert node == 6
-        return old(7, api, peer)
+        return old(7 if node == 6 else node, api, peer)
 
     _stop(c, False, 2)
     monkeypatch.setattr(c, "_data_node_command", successor)
@@ -6816,19 +6815,31 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
         return seen == {(group, node) for group in expected for node in (4, 5, 7)}
 
     assert wait_until(active, timeout_s=150, interval_s=0.5), latest
-    assert wait_until(lambda: _ranked_access(endpoints[2], 2), timeout_s=45)
-    for tenant, status in (("t1", 200), ("ungranted", 403)):
-        response = requests.post(
-            endpoints[2] + "/sql",
-            headers=_headers(tenant, "tenant_docs"),
-            json={"statement": "SELECT account, label FROM tenant_docs"},
-            timeout=15,
-        )
-        assert response.status_code == status, response.text[:200]
-        if status == 200:
-            assert response.json()["rows"] == [["t1", "t1"]]
-        else:
-            assert "rows" not in response.json()
+
+    def check_replacement_access():
+        assert wait_until(lambda: _ranked_access(endpoints[2], 2), timeout_s=45)
+        for tenant, status in (("t1", 200), ("ungranted", 403)):
+            response = requests.post(
+                endpoints[2] + "/sql",
+                headers=_headers(tenant, "tenant_docs"),
+                json={"statement": "SELECT account, label FROM tenant_docs"},
+                timeout=15,
+            )
+            assert response.status_code == status, response.text[:200]
+            if status == 200:
+                assert response.json()["rows"] == [["t1", "t1"]]
+            else:
+                assert "rows" not in response.json()
+
+    check_replacement_access()
+    # Neither an in-memory owner nor the two surviving predecessor disks
+    # can satisfy a quorum here. Node 7 must reopen its successor epoch at
+    # node 6's address and serve the original policy and rows with node 5.
+    c.restart_cold_majority(metadata=False, voters=(1, 2))
+    check_replacement_access()
+    c.restart_crashed_node(metadata=False, index=0)
+    assert wait_until(active, timeout_s=90, interval_s=0.5), latest
+    c.assert_processes_alive()
 
 
 @pytest.mark.parametrize("tenant_cluster", [_quepaxa_case("quepaxa")], indirect=True)
