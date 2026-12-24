@@ -20213,9 +20213,20 @@ test "schema validation publication rejects foreign classical enrollments in sna
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
     var txn = try store.store.beginWriteTxn();
     defer txn.abort();
-    try txn.put(key, try std.json.Stringify.valueAlloc(scratch, signer, .{}));
+    // A padded but otherwise valid identity must not pass snapshot or
+    // standby admission if a historical proof reader cannot decode it.
+    const encoded = try std.json.Stringify.valueAlloc(scratch, signer, .{});
+    const limit = store_root_enrollment.Identity.max_record_bytes;
+    var padded: [limit + 1]u8 = @splat(' ');
+    @memcpy(padded[0..encoded.len], encoded);
+    try txn.put(key, padded[0..limit]);
     _ = try store.buildMetadataSnapshotTxn(scratch, &txn, group, null);
     try std.testing.expect(!try store.validateHotStandbyRootEnrollments(&txn));
+    try std.testing.expectEqualDeep(signer, (try store.storeRootEnrollmentTxn(&txn, group, signer)).?);
+    try txn.put(key, &padded);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.storeRootEnrollmentTxn(&txn, group, signer));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, store.buildMetadataSnapshotTxn(scratch, &txn, group, null));
+    try std.testing.expectError(error.InvalidMetadataHACheckpoint, store.validateHotStandbyRootEnrollments(&txn));
     var foreign = signer;
     foreign.metadata_incarnation = @splat('f');
     try txn.put(key, try std.json.Stringify.valueAlloc(scratch, foreign, .{}));
@@ -26088,10 +26099,7 @@ pub const ApplyStore = struct {
     fn verifyNativeRestorePqMarkerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, parent: []const u8, marker: []const u8) !void {
         const activation = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_restore.version());
         const raw = (try stagingGet(txn, parent)) orelse return error.StoreRootEnrollmentChanged;
-        var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, self.alloc, raw, .{});
-        defer parsed.deinit();
-        const enrolled = parsed.value;
-        try enrolled.validate();
+        const enrolled = try store_root_enrollment.Identity.decodeRecord(self.alloc, raw);
         var buf: [256]u8 = undefined;
         if (!std.meta.eql(activation.incarnation, enrolled.metadata_incarnation) or
             !std.mem.eql(u8, parent, try store_root_enrollment.key(&buf, group, enrolled.store_id, enrolled.root_incarnation)) or
@@ -26167,10 +26175,7 @@ pub const ApplyStore = struct {
         try identity.validate();
         var key_buf: [256]u8 = undefined;
         const bytes = (try stagingGet(txn, try store_root_enrollment.key(&key_buf, group_id, identity.store_id, identity.root_incarnation))) orelse return null;
-        var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, self.alloc, bytes, .{});
-        defer parsed.deinit();
-        if (!parsed.value.matchesClaim(identity)) return error.StoreRootEnrollmentChanged;
-        return parsed.value;
+        return try identity.confirmedIdentity(self.alloc, bytes);
     }
 
     fn storeRootPqKeyTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, enrolled: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
@@ -71377,10 +71382,7 @@ fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: any
         if (parent.len != prefix.len + 16 + 1 + 32 or try ApplyStore.relationOptional(values, parent) == null) return error.InvalidMetadataSnapshot;
         return;
     }
-    var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, row.value, .{});
-    defer parsed.deinit();
-    const id = parsed.value;
-    try id.validate();
+    const id = try store_root_enrollment.Identity.decodeRecord(alloc, row.value);
     var buf: [256]u8 = undefined;
     if (!std.mem.eql(u8, row.key, try store_root_enrollment.key(&buf, group, id.store_id, id.root_incarnation))) return error.InvalidMetadataSnapshot;
     // Live enrollment always checks the metadata incarnation. Recovery must
@@ -71417,11 +71419,9 @@ fn retainsRootEnrollment(alloc: std.mem.Allocator, key: []const u8, previous: []
     if (std.mem.eql(u8, previous, next)) return true;
     const parent = store_root_enrollment.recordParent(key) orelse return false;
     if (key.len != parent.len) return false;
-    var prior = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, previous, .{});
-    defer prior.deinit();
-    var replacement = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, next, .{});
-    defer replacement.deinit();
-    return replacement.value.matchesClaim(prior.value);
+    const prior = try store_root_enrollment.Identity.decodeRecord(alloc, previous);
+    const replacement = try store_root_enrollment.Identity.decodeRecord(alloc, next);
+    return replacement.matchesClaim(prior);
 }
 
 /// Never let a snapshot remove the original verifier for an already
@@ -71744,10 +71744,7 @@ fn consensusClaim(incarnation: [32]u8, member: initial_placement.Genesis.Member)
 fn snapshotConsensusEnrollment(a: std.mem.Allocator, group: u64, values: *const std.StringHashMapUnmanaged([]const u8), store_id: u64, root_incarnation: u128) !store_root_enrollment.Identity {
     var buf: [256]u8 = undefined;
     const bytes = values.get(try store_root_enrollment.key(&buf, group, store_id, root_incarnation)) orelse return error.InvalidMetadataSnapshot;
-    const parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, a, bytes, .{});
-    defer parsed.deinit();
-    const identity = parsed.value;
-    try identity.validate();
+    const identity = try store_root_enrollment.Identity.decodeRecord(a, bytes);
     if (identity.store_id != store_id or identity.root_incarnation != root_incarnation) return error.InvalidMetadataSnapshot;
     // validateSnapshotRootEnrollment already checked every pin against its
     // verifier and metadata incarnation in this same immutable row map.

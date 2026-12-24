@@ -74,7 +74,7 @@ const PublicRows = struct {
     previous: [128]u8 = undefined,
     len: usize = 0,
     pending: ?[32]u8 = null,
-    value: [4096]u8 = undefined,
+    value: [enrollment.Identity.max_record_bytes]u8 = undefined,
 
     fn consume(self: *PublicRows, a: std.mem.Allocator, input: *std.Io.Reader, row: *const Row, report: *Report) ![]const u8 {
         const parent = row.parent() orelse return invalid;
@@ -83,10 +83,7 @@ const PublicRows = struct {
         try input.readSliceAll(bytes);
         if (parent.len == row.key_len) {
             if (self.pending != null) return invalid;
-            var parsed = try std.json.parseFromSlice(enrollment.Identity, a, bytes, .{});
-            defer parsed.deinit();
-            const id = parsed.value;
-            try id.validate();
+            const id = try enrollment.Identity.decodeRecord(a, bytes);
             const group = try std.fmt.parseInt(u64, parent["metadata:".len..][0..16], 16);
             var buf: [128]u8 = undefined;
             if (!std.mem.eql(u8, parent, try enrollment.key(&buf, group, id.store_id, id.root_incarnation))) return invalid;

@@ -129,18 +129,26 @@ pub const Identity = struct {
         _ = try self.confirmedIdentity(a, bytes);
     }
 
-    /// Return a value copy from the pinned catalog. A historical claim can
-    /// predate enrollment, so only the catalog can supply the verifier ID.
-    pub fn confirmedIdentity(self: Identity, a: std.mem.Allocator, bytes: []const u8) !Identity {
-        if (bytes.len == 0 or bytes.len > 4096) return error.StoreRootEnrollmentChanged;
-        const confirmed = std.json.parseFromSlice(Identity, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = 4096 }) catch |err|
+    pub const max_record_bytes = 4096;
+
+    /// Snapshot admission, standby replay and historical verification must
+    /// accept the same bounded enrollment records. Return a value copy before
+    /// the next read can invalidate the transaction's borrowed bytes.
+    pub fn decodeRecord(a: std.mem.Allocator, bytes: []const u8) !Identity {
+        if (bytes.len == 0 or bytes.len > max_record_bytes) return error.StoreRootEnrollmentChanged;
+        const confirmed = std.json.parseFromSlice(Identity, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = max_record_bytes }) catch |err|
             return if (err == error.OutOfMemory) err else error.StoreRootEnrollmentChanged;
         defer confirmed.deinit();
-        // Agreement between two copies of a malformed identity cannot
-        // establish a physical signer, even for a pre-promotion receipt.
         confirmed.value.validate() catch return error.StoreRootEnrollmentChanged;
-        if (!confirmed.value.matchesClaim(self)) return error.StoreRootEnrollmentChanged;
         return confirmed.value;
+    }
+
+    /// A historical claim can predate enrollment, so only the catalog can
+    /// supply the verifier ID.
+    pub fn confirmedIdentity(self: Identity, a: std.mem.Allocator, bytes: []const u8) !Identity {
+        const confirmed = try decodeRecord(a, bytes);
+        if (!confirmed.matchesClaim(self)) return error.StoreRootEnrollmentChanged;
+        return confirmed;
     }
 
     /// Construct a range owner only after confirming the exact current store

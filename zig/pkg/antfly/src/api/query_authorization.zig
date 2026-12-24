@@ -319,6 +319,7 @@ pub const ForeignReads = struct {
     arena: std.heap.ArenaAllocator,
     original: ?types.GraphTableReadAuthorizer,
     tables: std.StringArrayHashMapUnmanaged(Table) = .empty,
+    admitted_owners: std.StringHashMapUnmanaged(void) = .empty,
     projections: std.HashMapUnmanaged(Projection, types.RecordedContextAudience, Projection.Context, 80) = .empty,
 
     const Table = struct {
@@ -384,11 +385,14 @@ pub const ForeignReads = struct {
         } else if (result.allowed) {
             const a = self.arena.allocator();
             const key = try a.dupe(u8, logical);
+            const physical = if (result.physical_table_name) |name| try a.dupe(u8, name) else key;
+            try self.admitted_owners.ensureUnusedCapacity(a, 1);
             try self.tables.put(a, key, .{
-                .physical = if (result.physical_table_name) |name| try a.dupe(u8, name) else key,
+                .physical = physical,
                 .requires_document = result.requires_document_admission,
                 .filter = if (result.filter_query_json) |filter| try a.dupe(u8, filter) else null,
             });
+            self.admitted_owners.putAssumeCapacity(physical, {});
         }
         return result;
     }
@@ -401,6 +405,9 @@ pub const ForeignReads = struct {
 
     fn project(ctx: ?*const anyopaque, physical: []const u8, fields: []const []const u8) anyerror!types.RecordedContextAudience {
         const self: *ForeignReads = @ptrCast(@alignCast(@constCast(ctx.?)));
+        // A projection callback checks artifact sources. It may assume the
+        // target itself has a row grant in this attempt's release checks.
+        if (!self.admitted_owners.contains(physical)) return error.Forbidden;
         const audience = try self.original.?.authorizeProjection(physical, fields);
         // An attempt may revisit a projection during hydration or its own
         // release check. Always ask for fresh admission, retaining one immutable
@@ -499,18 +506,28 @@ test "artifact graph expansion rechecks foreign ownership rows and borrowed audi
     var reads = ForeignReads.init(a, .{ .ctx = &fixture, .authorize_table = Fixture.grant, .authorize_projection = Fixture.projection });
     defer reads.deinit();
     const scoped = reads.authorizer().?;
+    try std.testing.expectError(error.Forbidden, scoped.authorizeProjection("table:4", &.{"brief"}));
+    fixture.allowed = false;
+    var denied = try scoped.authorize(a, "targets");
+    defer denied.deinit(a);
+    try std.testing.expect(!denied.allowed);
+    try std.testing.expectError(error.Forbidden, scoped.authorizeProjection("table:4", &.{"brief"}));
+    try std.testing.expect(reads.empty());
+    fixture.allowed = true;
     for (0..2) |_| {
         var grant = try scoped.authorize(a, "targets");
         defer grant.deinit(a);
         try std.testing.expect(grant.allowed);
     }
+    try std.testing.expectError(error.Forbidden, scoped.authorizeProjection("targets", &.{"brief"}));
+    try std.testing.expectError(error.Forbidden, scoped.authorizeProjection("table:5", &.{"brief"}));
     var fields = [_][]const u8{"brief"};
     const first = try scoped.authorizeProjection("table:4", &fields);
     const second = try scoped.authorizeProjection("table:4", &.{"brief"});
     try std.testing.expectEqual(1, reads.projections.count());
     fields[0] = "changed";
     try reads.revalidate(a);
-    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
     fixture.source[2] = '2';
     try std.testing.expectEqualStrings("t:1", first.allowed_source_ids[0]);
     try std.testing.expectEqualStrings("t:1", second.allowed_source_ids[0]);
