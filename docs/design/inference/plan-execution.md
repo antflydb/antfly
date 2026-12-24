@@ -3850,8 +3850,34 @@ has them. Which boundaries of a layer can go without changing a bit:
   attention stage into its reduce past one split of 32 keys, the gate
   into the projection of the per-layer input.
 
-The two foldable boundaries are about 0.26 ms, 2% of a token: 11.3 ms
-against llama.cpp's 11.14 to 11.18, not ahead.
+The two foldable boundaries are about 0.26 ms, 2% of a token by removal.
+Both were then built, and neither moves the frame.
+
+- The norm pair is one kernel, `antfly_rms_add_scale_rms_simd4_f32_256`:
+  each norm with the reduction it has alone, at 256 threads, with a
+  barrier between. The executor offers the next layer's row to the block
+  and the layer after takes it. E4B encodes 44 of them a token and E2B
+  45; ids unchanged on the four prompts of both.
+- The block's one-row page store takes a rotation the executor leaves
+  for it and runs `antfly_qkv_head_rms_rope_f16_pages_sg32`, the kernel
+  the A4B MoE layer already used, for every geometry the fused head
+  kernel serves (the encoder had 16 query heads and two geometries
+  written in). Q is rotated in place, no F32 K or V row is written, and
+  any other route through the block runs the rotation first. 24 seeds a
+  token go on E4B and 15 on E2B; ids unchanged on the four prompts of
+  both.
+
+Frame device time, Debug, head layers not streamed, 122 frames a run,
+each run paired with the base run beside it: the norm pair -0.02 ms over
+nine pairs on E4B (from -0.14 to +0.14) and -0.04 over four on E2B; the
+page store -0.01 over seven pairs on E4B (from -0.09 to +0.14) and 0.00
+over two on E2B. The base itself moved between 11.31 and 11.67 ms with
+the host over the same hour. So what a dispatch costs here is the
+dependent stage it carries, not the dispatch: a kernel that still runs
+two reductions one after the other waits as two kernels did, and taking
+a kernel out measured its work and its stage together. Neither is on
+this branch (`plan-2106-metalreq-fold-b`, `plan-2106-metalreq-fold-c`
+hold them); E4B stays at 11.3 ms against llama.cpp's 11.14 to 11.18.
 
 ### The greedy head's proxy
 
@@ -3908,6 +3934,38 @@ wrong way round so that only the bound keeps the winner, and a best
 score under the absolute allowance, where all 262,144 rows are rescored;
 and that the derived state is the proxy, two floats a row and the
 limits.
+
+A proxy that reads fewer columns was measured offline and not built.
+Rotating the hidden space by the eigenvectors of the head's Gram matrix
+(2,560 by 2,560, descending) keeps `x.w` exact, and a proxy of the first
+k rotated columns is bounded by the tail norms of the row and of the
+state. It needs the head's spectrum to decay, and it does not: the
+first 320 directions hold 40% of the energy, 640 52%, 960 63%, 1,280
+72%, 1,920 88% (the first one 13%; condition number 1.8e3). Over 1,152
+final hidden states of E4B (the short prompt with two 512-token
+generations, the 815- and 3,482-token prompts with 64 and 61 tokens;
+`|x|` 241 and the top logit 39.9 at the median, logits 6.0 wide):
+
+| k | row tail / row | state tail / state | product | rows rescored, 4-bit kept part (median, p99) | 8-bit kept part (median, p99) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 320 | 0.787 | 0.882 | 0.694 | 255,715, 262,144 | 255,641, 257,331 |
+| 640 | 0.701 | 0.813 | 0.570 | 255,638, 258,795 | 255,460, 255,758 |
+| 960 | 0.620 | 0.743 | 0.461 | 255,564, 255,993 | 255,190, 255,691 |
+| 1,280 | 0.537 | 0.671 | 0.360 | 255,505, 255,726 | 254,955, 255,531 |
+| 1,920 | 0.351 | 0.496 | 0.174 | 254,762, 255,575 | 158,974, 254,684 |
+
+The same simulation gives the Q4_0 proxy a median of 5, a p90 of 101, a
+p99 of 388 and a maximum of 653 on those states, which is what the
+runtime counts. Its bound is 5.0% of `|w||x|`; the truncated one is 17%
+at three quarters of the width and 36% at half, so nearly every row
+survives at any k. The
+state is no more concentrated in the leading directions than the rows
+are. What it would have cost: 45 to 270 MB of proxy at 4 bits (85 to 510
+at 8) and 25 MB for the basis; 15 s once in F64 through Accelerate (Gram
+5.8, eigenvectors 1.3, rotating the table 7.5); one 2,560-square product
+a token, with a rounding allowance of about `12 u` a component if it is
+summed as a tree. E2B's states were not captured. The head keeps the
+Q4_0 proxy.
 
 A4B's head is 11 Q6_K blocks wide (2,816), so the width check sends it
 to the full table (`q6_k_linear_1x_reduce_nbodd`). Bringing it under
@@ -4156,7 +4214,8 @@ A4B's footprint after the long phase and its peak (MB): 2,878 to 2,913 /
   is a chain of 583 dispatches at the weight rows' memory rate with
   about 2 ms of waiting between them; see Where an E4B decode step
   spends its device time; a three-bit proxy for the greedy head was
-  built and dropped, and two kernel folds worth 0.26 ms are not built),
+  built and dropped, a rotated truncated one measured and not built, and
+  two kernel folds were built and did not move the frame),
   E2B's image
   request 1%, all on a device-bound decode step or host work around the
   vision tower. A4B's long request is 6% behind llama.cpp's fast state
