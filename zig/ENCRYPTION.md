@@ -3203,6 +3203,13 @@ their distinct values. These checks exercise routed API reads. They do not prove
 replica. The separate signed cold-worker case passed with a retained
 verifier for an already admitted job under a newer active policy.
 
+The stripped Debug CLI `8e15385819ce` passed all five cases locally with
+OpenSSL 3.5.9. Both coordinators completed the dual-signature drill. The
+metadata case reconciled both retained generations with local recovery
+receipts and confirmed that only the original generation still depended
+on the retiring key. The native lifecycle cases covered unsigned recovery
+and signed recovery with a cold worker. Provider checks used local fixtures.
+
 Run these checks from `zig/` with the packaged CLI, OpenSSL 3.5 or later
 and its matching shared library. Set `ANTFLY_PQ_OPENSSL` to the executable
 and `ANTFLY_PQ_OPENSSL_LIBRARY` to the absolute libcrypto path. Require
