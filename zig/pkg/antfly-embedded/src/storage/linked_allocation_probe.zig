@@ -203,8 +203,13 @@ pub const Probe = struct {
 
     fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
         const self: *Probe = @ptrCast(@alignCast(ctx));
-        if (!self.backing.rawResize(buf, alignment, len, ra)) return false;
+        // A shrink below the address tag granularity can immediately
+        // recycle the rest of the first 256 bytes on a different worker.
         const origin = self.forgetOrigin(buf.ptr, buf.len);
+        if (!self.backing.rawResize(buf, alignment, len, ra)) {
+            self.accountOrigin(buf.ptr, buf.len, origin);
+            return false;
+        }
         self.accountOrigin(buf.ptr, len, origin);
         self.record(buf.ptr, len, true);
         self.record(buf.ptr, buf.len, false);
@@ -289,6 +294,28 @@ test "linked owner allocation probe keeps origin across nested lifetimes and spi
     try std.testing.expectEqual(65536, probe.snapshot().origin_missed);
     _ = probe.forgetOrigin(ptr, 65536);
     try std.testing.expectEqual(0, probe.snapshot().origin_missed);
+}
+
+test "linked owner allocation probe preserves the allocating scope across failed resize" {
+    var arena: [66000]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&arena);
+    var probe: Probe = .{ .backing = fixed.allocator() };
+    try probe.enableOrigins(std.testing.allocator);
+    defer probe.releaseOrigins(std.testing.allocator);
+    const a = probe.allocator();
+    const block = blk: {
+        const scope = Probe.enter(.checkpoint);
+        defer scope.leave();
+        break :blk try a.alloc(u8, 65536);
+    };
+    const scope = Probe.enter(.query);
+    defer scope.leave();
+    try std.testing.expect(!a.resize(block, 70000));
+    try std.testing.expectEqual(65536, probe.snapshot().origins[4]);
+    try std.testing.expect(a.resize(block, 32));
+    try std.testing.expectEqual(0, probe.snapshot().origins[4]);
+    a.free(block[0..32]);
+    try std.testing.expectEqual(0, probe.snapshot().live);
 }
 
 test "linked owner allocation probe accounts for changes across classes and threads" {
