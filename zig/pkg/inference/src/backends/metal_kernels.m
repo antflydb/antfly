@@ -2218,6 +2218,9 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLComputePipelineState> q4_0_paired_weight_views_pipeline;
     id<MTLComputePipelineState> routed_prefill_pipelines[20];
     id<MTLComputePipelineState> dense_q4_pair_matrix_pipeline;
+    id<MTLComputePipelineState> q4_0_pair_f32_tile_pipeline;
+    // 0 until asked, 1 on, 2 off.
+    uint8_t q4_0_pair_f32_tile_mode;
     id<MTLBuffer> routed_prefill_directory;
     BOOL routed_prefill_packed_rows_reported;
     BOOL routed_prefill_packed_activation_reported;
@@ -12708,7 +12711,21 @@ static NSString *antfly_metal_shader_source(void) {
            "        base[(index / 64u) * pitch + index % 64u] = scratch[index];\n"
            "}\n"
            "\n"
-           "template<bool Routed> inline void q4_0_pair_project(\n"
+           "inline void q4_0_decode_tile(device const antfly_block_q4_0 *block, short il, thread half4x4 &tile) {\n"
+           "    antfly_dequantize_q4_0_4x4_half(block, il, tile);\n"
+           "}\n"
+           "\n"
+           "// The same sixteen weights unrounded: a 4-bit value times an F16 scale has\n"
+           "// at most fifteen significant bits.\n"
+           "inline void q4_0_decode_tile(device const antfly_block_q4_0 *block, short il, thread float4x4 &tile) {\n"
+           "    const float scale = float(block->d);\n"
+           "    ANTFLY_FOR_UNROLL(short i = 0; i < 16; ++i) {\n"
+           "        const uchar packed = block->qs[i];\n"
+           "        tile[i / 4][i % 4] = float(int(il ? packed >> 4u : packed & 15u) - 8) * scale;\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           "template<bool Routed, typename Tile = half> inline void q4_0_pair_project(\n"
            "    device const float *input, device const uchar *first, device const uchar *second,\n"
            "    device float *first_output, device float *second_output, uint in_dim, uint out_dim,\n"
            "    uint row_blocks, uint first_row, uint col, uint nr, device const uint *route_rows,\n"
@@ -12719,9 +12736,10 @@ static NSString *antfly_metal_shader_source(void) {
            "    const uint offset = (col + tid / 2u) * row_blocks * 18u;\n"
            "    device const antfly_block_q4_0 *a = (device const antfly_block_q4_0 *)(first + offset);\n"
            "    device const antfly_block_q4_0 *b = (device const antfly_block_q4_0 *)(second + offset);\n"
-           "    threadgroup half *wa = (threadgroup half *)scratch;\n"
-           "    threadgroup half *xx = (threadgroup half *)(scratch + 4096);\n"
-           "    threadgroup half *wb = (threadgroup half *)(scratch + 8192);\n"
+           "    // Two 64 x 32 weight tiles around one 32 x 32 input tile.\n"
+           "    threadgroup Tile *wa = (threadgroup Tile *)scratch;\n"
+           "    threadgroup Tile *xx = (threadgroup Tile *)(scratch + 2048u * sizeof(Tile));\n"
+           "    threadgroup Tile *wb = (threadgroup Tile *)(scratch + 4096u * sizeof(Tile));\n"
            "    simdgroup_float8x8 acc_a[8], acc_b[8];\n"
            "    for (ushort i = 0; i < 8; ++i) {\n"
            "        acc_a[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
@@ -12729,9 +12747,9 @@ static NSString *antfly_metal_shader_source(void) {
            "    }\n"
            "    const short il = short(tid % 2u);\n"
            "    for (uint block = 0; block < row_blocks; ++block) {\n"
-           "        half4x4 da, db;\n"
-           "        antfly_dequantize_q4_0_4x4_half(a + block, il, da);\n"
-           "        antfly_dequantize_q4_0_4x4_half(b + block, il, db);\n"
+           "        matrix<Tile, 4, 4> da, db;\n"
+           "        q4_0_decode_tile(a + block, il, da);\n"
+           "        q4_0_decode_tile(b + block, il, db);\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        ANTFLY_FOR_UNROLL(short i = 0; i < 16; ++i) {\n"
            "            const uint slot = 64u * (8u * (2u * il + i / 8) + tid / 16u) + 8u * (i % 8) + (tid / 2u) % 8u;\n"
@@ -12739,10 +12757,10 @@ static NSString *antfly_metal_shader_source(void) {
            "            wb[slot] = db[i / 4][i % 4];\n"
            "        }\n"
            "        const uint input_slot = 64u * (4u * (tid % 4u) + tid / 32u) + 8u * ((tid / 4u) % 8u);\n"
-           "        *(threadgroup half2x4 *)(xx + input_slot) = (half2x4)(*(device const float2x4 *)(input_lane + block * 32u));\n"
+           "        *(threadgroup matrix<Tile, 2, 4> *)(xx + input_slot) = (matrix<Tile, 2, 4>)(*(device const float2x4 *)(input_lane + block * 32u));\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        ANTFLY_FOR_UNROLL(short k = 0; k < 4; ++k) {\n"
-           "            simdgroup_half8x8 w[4], x[2];\n"
+           "            simdgroup_matrix<Tile, 8, 8> w[4], x[2];\n"
            "            const uint wslot = 512u * k + 256u * (simd % 2u);\n"
            "            const uint xslot = 256u * k + 128u * (simd / 2u);\n"
            "            simdgroup_barrier(mem_flags::mem_none);\n"
@@ -12787,6 +12805,19 @@ static NSString *antfly_metal_shader_source(void) {
            "    const uint row = group.y * 32u;\n"
            "    if (row >= p.rows) return;\n"
            "    q4_0_pair_project<false>(input, first, second, first_output, second_output,\n"
+           "        p.in_dim, p.out_dim, p.row_blocks, row, group.x * 64u,\n"
+           "        min(32u, p.rows - row), nullptr, scratch, tid, simd);\n"
+           "}\n"
+           "\n"
+           "kernel void q4_0_f32_dense_pair_f32_tile_32x64(\n"
+           "    device const float *input [[buffer(0)]], device const uchar *first [[buffer(1)]],\n"
+           "    device const uchar *second [[buffer(2)]], device float *first_output [[buffer(3)]],\n"
+           "    device float *second_output [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]],\n"
+           "    threadgroup char *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]],\n"
+           "    ushort simd [[simdgroup_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint row = group.y * 32u;\n"
+           "    if (row >= p.rows) return;\n"
+           "    q4_0_pair_project<false, float>(input, first, second, first_output, second_output,\n"
            "        p.in_dim, p.out_dim, p.row_blocks, row, group.x * 64u,\n"
            "        min(32u, p.rows - row), nullptr, scratch, tid, simd);\n"
            "}\n"
@@ -28345,6 +28376,31 @@ static id<MTLComputePipelineState> antfly_metal_q4_0_ordered_pair_pipeline(antfl
     return runtime->q4_0_ordered_pair_pipeline;
 }
 
+// The F32-tile pair keeps the one-row pair's operands (unrounded activations,
+// weights exact in F32) and changes only the order its F32 sums are taken in.
+// That is enough to move a greedy token that two candidates nearly tie for,
+// so it is off unless ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE=1 or the
+// runtime's owner asks for it; chunks then stay on the ordered pair, which
+// repeats the one-row sums bit for bit.
+int antfly_metal_configure_q4_pair_f32_tile(antfly_metal_decode_runtime *runtime, int enable) {
+    if (runtime == NULL) return -1;
+    runtime->q4_0_pair_f32_tile_mode = enable ? 1 : 2;
+    return 0;
+}
+
+static id<MTLComputePipelineState> antfly_metal_q4_0_pair_f32_tile_pipeline(antfly_metal_decode_runtime *runtime) {
+    if (runtime->q4_0_pair_f32_tile_mode == 0) {
+        runtime->q4_0_pair_f32_tile_mode =
+            antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE")) ? 1 : 2;
+    }
+    if (runtime->q4_0_pair_f32_tile_mode != 1 || !runtime->apple_simdgroup_device) return nil;
+    if (runtime->q4_0_pair_f32_tile_pipeline == nil) {
+        runtime->q4_0_pair_f32_tile_pipeline = antfly_metal_make_pipeline(
+            runtime->device, runtime->library, @"q4_0_f32_dense_pair_f32_tile_32x64");
+    }
+    return runtime->q4_0_pair_f32_tile_pipeline;
+}
+
 static void antfly_metal_prepare_grouped_q4_projection(antfly_metal_decode_runtime *runtime) {
     if (runtime->q4_0_mm_sg_aligned_tail_pipeline != nil &&
         runtime->q4_0_grouped_projection_pipeline == nil) {
@@ -32677,19 +32733,29 @@ static int antfly_metal_encode_quant_matmul_generic_pair_on_encoder(
     const size_t second_out_dim = descriptor->second_out_dim != 0 ? descriptor->second_out_dim : descriptor->out_dim;
     if (antfly_metal_prepare_quant_matmul_accesses(runtime, descriptor, failure_code) != 0) return failure_code;
 
-    if (runtime->grouped_flash_prefill && descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_0 &&
+    // Many rows through two Q4_0 matrices can take a 32 x 64 matrix tile a
+    // threadgroup, both operands staged in threadgroup memory. The F16 tile
+    // rounds the activations and the weights as the single projections do;
+    // the F32 tile rounds neither, so its sums are the one-row pair's up to
+    // F32 summation order. Each is opt-in outside the chunks qualified on it.
+    if (descriptor->format == ANTFLY_METAL_QUANT_FORMAT_Q4_0 &&
         descriptor->input_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
         descriptor->output_dtype == ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32 &&
-        second_out_dim == descriptor->out_dim && descriptor->rows >= 128 && descriptor->out_dim % 64 == 0 &&
-        runtime->device.maxThreadgroupMemoryLength >= 12288 &&
-        antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_Q4_PAIR_SIMDGROUP",
-            antfly_metal_resident_long_prefill_chunk(descriptor->rows))) {
-        if (!runtime->dense_q4_pair_matrix_pipeline)
+        second_out_dim == descriptor->out_dim && descriptor->rows >= 128 && descriptor->out_dim % 64 == 0) {
+        const BOOL f16_tile = runtime->grouped_flash_prefill &&
+            runtime->device.maxThreadgroupMemoryLength >= 12288 &&
+            antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_Q4_PAIR_SIMDGROUP",
+                antfly_metal_resident_long_prefill_chunk(descriptor->rows));
+        if (f16_tile && !runtime->dense_q4_pair_matrix_pipeline)
             runtime->dense_q4_pair_matrix_pipeline =
                 antfly_metal_make_pipeline(runtime->device, runtime->library, @"q4_0_f32_dense_pair_32x64");
-        id<MTLComputePipelineState> pair = runtime->dense_q4_pair_matrix_pipeline;
-        if (pair.threadExecutionWidth == 32 && pair.maxTotalThreadsPerThreadgroup >= 128 &&
-            pair.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength - 12288) {
+        const NSUInteger scratch_bytes = f16_tile ? 12288 : 24576;
+        id<MTLComputePipelineState> pair = f16_tile
+            ? runtime->dense_q4_pair_matrix_pipeline
+            : (descriptor->fallback_pipeline == nil ? antfly_metal_q4_0_pair_f32_tile_pipeline(runtime) : nil);
+        if (pair != nil && pair.threadExecutionWidth == 32 && pair.maxTotalThreadsPerThreadgroup >= 128 &&
+            runtime->device.maxThreadgroupMemoryLength >= scratch_bytes &&
+            pair.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength - scratch_bytes) {
             antfly_metal_linear_params params = {
                 .rows = (uint32_t)descriptor->rows, .in_dim = (uint32_t)descriptor->in_dim,
                 .out_dim = (uint32_t)descriptor->out_dim,
@@ -32700,11 +32766,11 @@ static int antfly_metal_encode_quant_matmul_generic_pair_on_encoder(
                 descriptor->weight_buffer, descriptor->weight_offset, descriptor->second_weight_buffer,
                 descriptor->second_weight_offset, descriptor->output_buffer, descriptor->output_offset,
                 descriptor->second_output_buffer, descriptor->second_output_offset, &params, sizeof(params));
-            [encoder setThreadgroupMemoryLength:12288 atIndex:0];
+            [encoder setThreadgroupMemoryLength:scratch_bytes atIndex:0];
             antfly_metal_dispatch_threadgroups(encoder,
                 MTLSizeMake(descriptor->out_dim / 64, (descriptor->rows + 31) / 32, 1), MTLSizeMake(128, 1, 1));
             runtime->q4_0_pair += 1;
-            if (!runtime->dense_q4_pair_matrix_reported) {
+            if (f16_tile && !runtime->dense_q4_pair_matrix_reported) {
                 fprintf(stderr, "metal_prefill_q4_pair_simdgroup: rows=%zu in=%zu out=%zu\n",
                     descriptor->rows, descriptor->in_dim, descriptor->out_dim);
                 runtime->dense_q4_pair_matrix_reported = YES;
@@ -43222,6 +43288,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     runtime->q4_0_mm_sg_unrolled_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_pipeline = nil;
     runtime->dense_q4_pair_matrix_pipeline = nil;
+    runtime->q4_0_pair_f32_tile_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_m64_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_tail_pipeline = nil;
     runtime->q4_0_grouped_projection_pipeline = nil;

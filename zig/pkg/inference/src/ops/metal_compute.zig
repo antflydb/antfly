@@ -44602,6 +44602,89 @@ test "metal_compute: Q4_0 prefill pair keeps its two-chain block order bit for b
     }
 }
 
+test "metal_compute: Q4_0 F32-tile pair sums unrounded activations" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+
+    // 141 rows end in a ragged 13-row tile; 128 is the first row count the
+    // matrix tile takes.
+    const Shape = struct { rows: usize, in_dim: usize, out_dim: usize };
+    const shapes = [_]Shape{
+        .{ .rows = 141, .in_dim = 160, .out_dim = 64 },
+        .{ .rows = 128, .in_dim = 1024, .out_dim = 128 },
+    };
+    const format = @backingInt(metal_runtime_mod.MetalQuantFormat.q4_0);
+    for (shapes, 0..) |shape, shape_index| {
+        errdefer std.debug.print("F32-tile Q4_0 pair: rows={d} in={d} out={d}\n", .{ shape.rows, shape.in_dim, shape.out_dim });
+        const case = QuantRowGemvCase{ .format = .q4_0, .in_dim = shape.in_dim, .out_dim = shape.out_dim, .pair = true };
+        const first_slot = shape_index * 2;
+        var raw: [2][]u8 = undefined;
+        var prepared: usize = 0;
+        defer for (raw[0..prepared]) |bytes| allocator.free(bytes);
+        for (0..2) |index| {
+            raw[index] = try quantRowGemvTestWeight(allocator, case, @intCast(0x2f6e2b1 +% first_slot * 31 +% index));
+            prepared += 1;
+            try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_prepare_quantized_linear_slot(runtime, format, first_slot + index, raw[index].ptr, raw[index].len, shape.in_dim, shape.out_dim));
+        }
+        const input = try allocator.alloc(f32, shape.rows * shape.in_dim);
+        defer allocator.free(input);
+        for (input, 0..) |*value, index| value.* = @sin(@as(f32, @floatFromInt(index)) * 0.37) * 0.5 + @cos(@as(f32, @floatFromInt(index)) * 0.011) * 3.0;
+        var outputs: [4][]f32 = undefined;
+        var allocated: usize = 0;
+        defer for (outputs[0..allocated]) |output| allocator.free(output);
+        for (0..4) |index| {
+            outputs[index] = try allocator.alloc(f32, shape.rows * shape.out_dim);
+            allocated += 1;
+            @memset(outputs[index], std.math.nan(f32));
+        }
+        // Off, these rows take the ordered pair; on, the matrix tile.
+        for (0..2) |tile| {
+            try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_configure_q4_pair_f32_tile(runtime, @intCast(tile)));
+            try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.antfly_metal_decode_runtime_apply_quantized_linear_pair_slots(runtime, format, first_slot, first_slot + 1, input.ptr, shape.rows, shape.in_dim, shape.out_dim, outputs[2 * tile].ptr, outputs[2 * tile + 1].ptr));
+        }
+        const row_bytes = shape.in_dim / 32 * 18;
+        var reordered: usize = 0;
+        for (0..2) |index| {
+            for (0..shape.rows) |row| {
+                const x = input[row * shape.in_dim ..][0..shape.in_dim];
+                for (0..shape.out_dim) |out| {
+                    const raw_row = raw[index][out * row_bytes ..][0..row_bytes];
+                    const ordered = outputs[index][row * shape.out_dim + out];
+                    try std.testing.expectEqual(@as(u32, @bitCast(orderedQ4PairReference(raw_row, x))), @as(u32, @bitCast(ordered)));
+                    // The exact sum of the unrounded products, and their
+                    // magnitude. An F32 sum in any order stays well inside
+                    // 1e-6 of the magnitude; activations rounded to F16 do
+                    // not (4e-6 and more at these widths).
+                    var exact: f64 = 0;
+                    var magnitude: f64 = 0;
+                    for (0..shape.in_dim / 32) |block| {
+                        const bytes = raw_row[block * 18 ..][0..18];
+                        const scale: f64 = @as(f16, @bitCast(std.mem.readInt(u16, bytes[0..2], .little)));
+                        for (0..32) |k| {
+                            const packed_byte = bytes[2 + (k & 15)];
+                            const nibble: i32 = if (k < 16) packed_byte & 15 else packed_byte >> 4;
+                            const product = @as(f64, @floatFromInt(nibble - 8)) * scale * x[block * 32 + k];
+                            exact += product;
+                            magnitude += @abs(product);
+                        }
+                    }
+                    const tiled = outputs[2 + index][row * shape.out_dim + out];
+                    try std.testing.expect(@abs(@as(f64, tiled) - exact) <= 1e-6 * magnitude);
+                    if (@as(u32, @bitCast(tiled)) != @as(u32, @bitCast(ordered))) reordered += 1;
+                }
+            }
+        }
+        // The two kernels are different programs: some sums differ in order.
+        try std.testing.expect(reordered != 0);
+    }
+}
+
 test "metal_compute: paged decode attention matches native on Gemma qLen1 f32 cache shape" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
