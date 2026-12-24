@@ -78,6 +78,16 @@ CATALOG_APP = int.from_bytes(b"AFMCATL1", "big")
 CATALOG_STORES = {"wal": "wal", "metadata": "metadata/metadata-apply-store"}
 
 
+def catalog_role(owner):
+    """Classify a catalog owner independently of a retained disk's location."""
+    parts = owner.split("/") if isinstance(owner, str) else []
+    if len(parts) != 6 or parts[3] != str(CATALOG_GROUP):
+        return None
+    if parts[0] in ("quepaxa-wal", "quepaxa-metadata"):
+        return parts[0].removeprefix("quepaxa-")
+    return None
+
+
 def catalog_targets(node, incarnation):
     """Derive the epoch-one WAL and projection owners from the voter roster."""
     _validate_voter(node, incarnation)

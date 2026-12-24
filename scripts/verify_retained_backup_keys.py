@@ -1415,7 +1415,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
             if report["format"] != fmt:
                 return {"status": "unverified", "reason": "unexpected_format"}
             EnvelopeDependency.check_directory_policy(
-                report, path=Path(os.path.abspath(source_path)).parent
+                report,
+                path=Path(os.path.abspath(source_path)).parent,
+                owner=copy["owner"],
             )
             source = report
             object_id, key = source["store_id"], source["wrapping_key_id"]

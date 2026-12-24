@@ -1376,3 +1376,16 @@ def test_unrelated_archive_directory_has_no_replica_role():
         EnvelopeDependency.check_replica_policy(
             dict(report(1), index_format=enrollment), "archive/unrelated/wal"
         )
+
+
+def test_catalog_owner_requires_primary_enrollment_on_detached_disk():
+    from recovery.key_dependency import EnvelopeDependency
+    from recovery.quepaxa import catalog_targets
+
+    for target in catalog_targets(1, "54" * 32):
+        path = "retained/voter-1/" + target.role
+        EnvelopeDependency.check_replica_policy(report(1), path, owner=target.owner)
+        with pytest.raises(ValueError, match="primary enrollment"):
+            EnvelopeDependency.check_replica_policy(
+                dict(report(1), index_format="graph"), path, owner=target.owner
+            )

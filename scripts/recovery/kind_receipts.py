@@ -96,7 +96,7 @@ def _verify_targets(index, node, targets):
             or row.get("envelope_cipher") != "aes256-gcm"
         ):
             raise ValueError("missing store or wrong successor key")
-        EnvelopeDependency.check_replica_policy(row, path)
+        EnvelopeDependency.check_replica_policy(row, path, owner=owner)
         # The kind fixtures provision the default directory envelope suite.
         EnvelopeDependency.read(
             row,

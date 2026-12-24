@@ -19,6 +19,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
+from .quepaxa import catalog_role
 from .replica_directories import (
     group_projection,
     replica_table_path,
@@ -391,7 +392,7 @@ class EnvelopeDependency:
     recovery: str
 
     @staticmethod
-    def check_replica_policy(row, path):
+    def check_replica_policy(row, path, *, owner=None):
         """Match enrollment to an independently constructed replica directory."""
         if (
             row.get("index_format") not in ("primary", "graph")
@@ -403,10 +404,11 @@ class EnvelopeDependency:
         directory, table = replica_table_path(path)
         if table and row["index_format"] != "graph":
             raise ValueError("indexed replica requires graph enrollment")
-        # A generic archive can have arbitrary directory names. Only match
-        # independently known voter layouts, never an arbitrary nested WAL.
+        # Generic archive names are arbitrary. Use the authenticated owner
+        # for detached catalogs and the native layout for mounted replicas.
         if (
-            directory == "wal"
+            catalog_role(owner) is not None
+            or directory == "wal"
             or replica_wal_path(directory)
             or re.search(
                 r"(?:^|/)(?:api-transaction-sessions|data-apply-store|"
@@ -418,15 +420,15 @@ class EnvelopeDependency:
             raise ValueError("standalone replica requires primary enrollment")
 
     @classmethod
-    def check_directory_policy(cls, row, *, path):
+    def check_directory_policy(cls, row, *, path, owner=None):
         """Validate a full verify-directory-key receipt before summarizing it."""
         if row.get("format") != "directory_key":
             raise ValueError("invalid directory protection policy")
-        cls.check_replica_policy(row, path)
+        cls.check_replica_policy(row, path, owner=owner)
 
     @classmethod
     def directory_receipt(cls, row, *, owner, path):
-        cls.check_directory_policy(row, path=path)
+        cls.check_directory_policy(row, path=path, owner=owner)
         for field, width in (("store_id", 32), ("sha256", 64)):
             value = row.get(field)
             if not isinstance(value, str) or not re.fullmatch(

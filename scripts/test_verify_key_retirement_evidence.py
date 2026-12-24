@@ -13478,17 +13478,25 @@ def test_fleet_pins_consensus_owners_before_first_restart(
         if backend == "raft":
             return f"antfly/data-raft/wal/v1/{node:032x}/17/{node}"
         if backend == "catalog":
-            return catalog_targets(node, "61" * 32)[1].owner
+            return catalog_targets(node, "61" * 32)[0].owner
         if backend == "agent":
             return f"quepaxa-metadata/{'61' * 32}/10/{2**63 + 2}/3/{node}"
         return f"quepaxa-wal/{'61' * 32}/0/17/1/{node}"
 
     _, _, document, reconcile = rolling_plan
-    _bind_live_owners(voter_plan, {f"live-{n}": owner(n) for n in (1, 2, 3)})
+    if backend == "catalog":
+        _pair_catalog_voter(voter_plan, None)
+        document["final"]["cluster-1"]["live_inputs"]["1"]["stores"] = deepcopy(
+            document["voters"][0]["stores"]
+        )
+    else:
+        _bind_live_owners(voter_plan, {f"live-{n}": owner(n) for n in (1, 2, 3)})
     assert reconcile()["status"] == evidence.CLEAR
     # Every digest, receipt and key agrees. The approved identity must still
     # match the consensus node, even on a voter whose restart is pending.
-    _bind_live_owners(voter_plan, {"live-3": owner(4)})
+    _bind_live_owners(
+        voter_plan, {"live-1" if backend == "catalog" else "live-3": owner(4)}
+    )
     assert reconcile()["status"] == evidence.UNVERIFIED
     document["voters"] = []
     document["final"] = {}
@@ -14062,6 +14070,115 @@ def test_retained_table_in_separate_inventory(
         else:
             with pytest.raises(ValueError, match="retained table owner"):
                 roster.bind_member(member, paths, owners, parent)
+
+
+def _pair_catalog_voter(voter_plan, omit):
+    from recovery.quepaxa import catalog_targets
+
+    plan, reports, receipts, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    copies = {row["ref"]: row for row in documents["copies"]}
+    report = reports["local"]
+    report["directory_envelope_coverage"][0]["envelope_count"] += 1
+    audited = {row["ref"]: row for row in report["copies"]}
+    recovery = plan["voter_recovery"]
+    member = recovery["roster"][0]
+    retained = []
+    for target in catalog_targets(1, "61" * 32):
+        ref = "live-1" if target.role == "wal" else "generation"
+        copies[ref].update(
+            path=f"replica/1/{target.path}/directory.key", owner=target.owner
+        )
+        if target.role == omit:
+            retained.append(ref)
+            member["stores"].pop(ref, None)
+            receipts[0]["stores"].pop(ref, None)
+        else:
+            row = audited[ref]
+            row["wrapping_key_id"] = "new"
+            member["stores"][ref] = row["wrapping_key_id"]
+            receipts[0]["stores"][ref] = dict(
+                store_id=row["object_id"],
+                wrapping_key_id=row["wrapping_key_id"],
+                envelope_sha256=row["expected_sha256"],
+            )
+    recovery["retained_directories"] = {"local": retained} if retained else {}
+    inventory.write_text(json.dumps(documents))
+    _bind_live_owners(voter_plan, {})
+
+
+@pytest.mark.parametrize("omit", [None, "wal", "metadata"])
+def test_fleet_requires_both_catalog_stores(voter_plan, omit):
+    _pair_catalog_voter(voter_plan, omit)
+    _, _, _, _, publish, now = voter_plan
+    outcome = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if omit:
+        assert outcome["status"] == evidence.UNVERIFIED
+        assert (
+            "incomplete live QuePaxa catalog recovery"
+            in outcome["fleet"]["voter_recovery"]["reason"]
+        )
+        assert "dependency_manifest" not in outcome
+    else:
+        assert outcome["status"] == evidence.CLEAR
+        assert outcome["fleet"]["voter_recovery"]["store_count"] == 4
+
+
+@pytest.mark.parametrize("role", ["wal", "metadata"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "retained",
+        "other_scope",
+        "mixed_disk",
+        "swapped",
+        "wrong_owner",
+        "duplicate",
+        "standalone_duplicate",
+        "renamed_both",
+    ],
+)
+def test_catalog_recovery_binds_native_siblings(tmp_path, role, fault):
+    from recovery.quepaxa import catalog_targets
+    from recovery.replica_roster import LiveReplicaOwners
+
+    disk = tmp_path / "catalog"
+    targets = catalog_targets(4, "61" * 32)
+    paths = {item.role: disk / item.path / "directory.key" for item in targets}
+    owners = {item.role: item.owner for item in targets}
+    roster = LiveReplicaOwners()
+    member = dict(
+        cluster="one", voter="4", scope_id="local", stores=dict.fromkeys(paths, "key")
+    )
+    if fault in ("retained", "other_scope"):
+        del member["stores"][role]
+        if fault == "other_scope":
+            roster.index_scope("retained", {role: paths.pop(role)}, tmp_path, owners)
+    if fault == "duplicate":
+        roster.index_scope("archive", {role: paths[role]}, tmp_path, owners)
+    if fault == "mixed_disk":
+        paths[role] = tmp_path / "backup" / paths[role].relative_to(disk)
+    if fault == "swapped":
+        paths["wal"], paths["metadata"] = paths["metadata"], paths["wal"]
+    if fault == "wrong_owner":
+        owners[role] = "unrelated"
+    if fault == "renamed_both":
+        paths = {key: disk / ("saved-" + key) / "directory.key" for key in paths}
+    if fault == "standalone_duplicate":
+        paths["alias"] = paths[role]
+    else:
+        roster.index_scope("local", paths, tmp_path, owners)
+    if fault == "none":
+        assert roster.bind_member(member, paths, owners, tmp_path) == {
+            "wal": 4,
+            "metadata": 4,
+        }
+    else:
+        with pytest.raises(ValueError):
+            roster.bind_member(member, paths, owners, tmp_path)
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])

@@ -23,7 +23,7 @@ from pathlib import Path
 from .evidence import canonical_json_sha256, enrollment_envelopes
 from .key_dependency import validate_wal_owner
 from .replica_directories import replica_table_path, replica_wal_path, table_owners
-from .quepaxa import CATALOG_APP, CATALOG_GROUP, Shard
+from .quepaxa import CATALOG_APP, CATALOG_GROUP, CATALOG_STORES, Shard, catalog_role
 
 
 class VoterReportsPending(ValueError):
@@ -343,6 +343,21 @@ def _require_data_owner(directory, owner):
         raise ValueError("expected data session owner")
 
 
+def _catalog_directory(directory, owner):
+    """Recognize a native main-catalog path after validating the consensus owner."""
+    role = catalog_role(owner)
+    if role is None:
+        return None
+    for expected, path in CATALOG_STORES.items():
+        suffix = Path(path).parts
+        if directory.parts[-len(suffix) :] != suffix:
+            continue
+        if role != expected:
+            raise ValueError("QuePaxa catalog owner differs from physical role")
+        return directory.parents[len(suffix) - 1].absolute(), role
+    raise ValueError("unrecognized live QuePaxa catalog directory")
+
+
 def _live_siblings(disk, groups):
     """Only the active generation of each currently served group is live."""
     yield disk / "data-apply-store"
@@ -504,6 +519,8 @@ class LiveReplicaOwners:
         node = planned_node(member)
         root_id = member.get("data_root_id")
         disk = None
+        catalog = None
+        catalog_roles = set()
         tables = {}
         table_backends = {}
         groups = set()
@@ -535,6 +552,29 @@ class LiveReplicaOwners:
                 raise ValueError("historical directory in live voter roster")
             verified = self.record(member, owner)
             _require_data_owner(directory, owner)
+            location = _catalog_directory(directory, owner)
+            if location is not None:
+                root, role = location
+                if catalog is not None and root != catalog:
+                    raise ValueError("mixed QuePaxa catalog roots")
+                catalog = root
+                catalog_roles.add(role)
+                if self._indexed_scopes:
+                    unique = self._directories.get(directory.absolute()) == (
+                        member.get("scope_id"),
+                        ref,
+                    )
+                else:
+                    unique = (
+                        sum(
+                            (inventory_dir / path).absolute()
+                            == directory.absolute() / "directory.key"
+                            for path in paths.values()
+                        )
+                        == 1
+                    )
+                if not unique:
+                    raise ValueError("ambiguous QuePaxa catalog directory")
             if verified is not None:
                 bound[ref] = verified
             journal = directory.name == "change_journal"
@@ -605,6 +645,9 @@ class LiveReplicaOwners:
                 bind_root(root, directory.parents[len(relative) - 1])
                 bound[ref] = node
 
+        if catalog is not None:
+            if catalog_roles != CATALOG_STORES.keys():
+                raise ValueError("incomplete live QuePaxa catalog recovery")
         if root_id is not None:
             key = (member["cluster"], root_id)
             if key in self.roots:
@@ -647,10 +690,12 @@ class LiveReplicaOwners:
                     raise ValueError("ambiguous retained table directory")
                 identity = member["cluster"], member["voter"]
                 self.history_refs.setdefault(identity, set()).add((scope, ref))
-        if disk is not None:
-            # A single native data directory is one voter even when its
-            # groups, envelope IDs and recovery scopes are all distinct.
-            key = (member["cluster"], disk.absolute())
+        # Each native root belongs to one voter even when its groups,
+        # envelope IDs and recovery scopes are all distinct.
+        for root in (catalog, disk):
+            if root is None:
+                continue
+            key = (member["cluster"], root.absolute())
             if key in self.replica_directories:
                 raise ValueError("replica directory claimed by multiple voters")
             self.replica_directories.add(key)

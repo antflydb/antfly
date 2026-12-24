@@ -729,9 +729,13 @@ claim the same group, voter and role. Each live group must use one
 consensus backend across WAL, projection and table-only inventories.
 QuePaxa members of one group must
 agree on its incarnation, application and epoch. A voter's WAL and metadata
-projection must use the same epoch. Distinct agent groups may use their
-own incarnations. Opaque owner labels still require the exact store ID,
-envelope digest and key from the audited inventory.
+projection must use the same epoch. For a native QuePaxa catalog voter,
+include both `wal` and `metadata/metadata-apply-store` under the same
+replica root in the live recovery receipt. A rewrapped disk copy can
+preserve the original owner and store IDs. Recover both stores from
+one copy and list the other copy separately as retained. Distinct
+agent groups may use their own incarnations. Opaque owner labels still
+require the exact store ID, envelope digest and key from the audited inventory.
 
 For data voters, pin `data_root_id` on each roster member to the 32 lowercase
 hex characters from the approved root identity. The verifier can also
