@@ -312,7 +312,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "commit requirements",
             "http handler honors public serverless sync levels",
             "public table create index preserves permanent inference budget",
-            "public artifact enrichment preserves permanent inference budget",
+            "public artifact enrichment preserves",
             "PDF embedding input public contract",
             "public table query returns hierarchy validation pointers",
             "embedding validation failures share",
