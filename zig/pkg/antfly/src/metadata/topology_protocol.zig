@@ -510,9 +510,8 @@ pub const native_restore_manifest_required_version: u16 = 323;
 pub const managed_initial_wrapping_keys_version: u16 = 324;
 /// A managed replica can reserve a successor wrapping-key rotation.
 pub const managed_file_rotation_version: u16 = 325;
-/// Managed-file rotations can durably commit to a signed cutover.
-pub const managed_file_rotation_cutover_version: u16 = 326;
-/// Cutover decisions can carry an enrolled ML-DSA-87 countersignature.
+/// Version 326 is reserved. Managed cutover decisions require an
+/// enrolled ML-DSA-87 countersignature.
 pub const managed_file_rotation_cutover_pq_version: u16 = 327;
 /// A fenced rotation can submit its decision after restarting the same root.
 pub const managed_file_rotation_resumable_version: u16 = 328;

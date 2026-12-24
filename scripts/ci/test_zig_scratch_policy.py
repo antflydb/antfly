@@ -541,7 +541,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("metadata/managed_replica_cohort.zig", "verify", "root"),
                 ("metadata/managed_table_file.zig", "verifyEnrollment", "root"),
                 ("metadata/managed_table_file.zig", "countersignRead", "root"),
-                *[("metadata/managed_table_file.zig", "verify", "root")] * 3,
+                *[("metadata/managed_table_file.zig", "verify", "root")] * 2,
                 ("metadata/native_primary_readiness.zig", "verifyEnrolled", "root"),
                 ("metadata/owner_root_attestation.zig", "verify", "root"),
                 ("metadata/detached_proof.zig", "verify", "root"),
@@ -1020,15 +1020,9 @@ class HybridProofPolicy(unittest.TestCase):
                         flow.index(checks),
                     )
 
-    def test_only_retained_installations_can_omit_countersignatures(self):
+    def test_managed_installations_always_bind_the_enrolled_verifier(self):
         root = ROOT / "antfly/src/metadata"
         codec = (root / "detached_proof.zig").read_text()
-        self.assertTrue(
-            function_flow(codec, "admitInstallation").endswith(
-                "{if(mode==.retainedandencoded.*==null)returnnull;"
-                "returnFamily.install.admit(publicorelsereturnerror.Forbidden,encoded);}"
-            )
-        )
         self.assertIn(
             "if(public)|key|returntryself.require(key,encoded);",
             function_flow(codec, "admit"),
@@ -1041,16 +1035,33 @@ class HybridProofPolicy(unittest.TestCase):
         managed = (root / "managed_table_file.zig").read_text()
         self.assertIn(
             "tryself.root.verify(digest);"
-            "constevidence=tryproofs.admitInstallation(mode,public,&self.mldsa87)orelsereturn;"
+            "constevidence=proofs.Family.install.bind(publicorelsereturnerror.Forbidden,&self.mldsa87);"
             "tryevidence.verify(&tryself.root.commitment(digest));",
             function_flow(managed, "verifyEnrollment"),
+        )
+        offer = managed.split("pub const ReservationOffer = struct", 1)[1]
+        self.assertIn(
+            "proofs.Family.offer.bind(publicorelsereturnerror.Forbidden,&self.mldsa87)",
+            function_flow(offer, "verifyEnrollment"),
+        )
+        self.assertIn(
+            "tryack.countersign(pq);returnack;", function_flow(managed, "fromOwner")
+        )
+        self.assertIn(
+            "tryrotation.requireHybridProofs();",
+            function_flow(managed, "verifyRotationState"),
         )
         store = (root / "storage/apply_store.zig").read_text()
         self.assertIn(
             "constverifier=tryself.storeRootPqKeyTxn(txn,group_id,enrolled);"
-            "trycommand.acknowledge.installed.verifyEnrollment(verifier,if(observe).retainedelse.fresh);",
+            "trycommand.acknowledge.installed.verifyEnrollment(verifier);",
             function_flow(store, "checkManagedTableFileTxn"),
         )
+
+        for method in ("verifyManagedLiveFile", "verifyManagedFileRecord"):
+            self.assertIn(
+                "entry.installed.?.verifyEnrollment(", function_flow(store, method)
+            )
 
     def test_native_recovery_routes_do_not_use_metadata_issuer_addresses(self):
         api = ROOT / "antfly/src/api"

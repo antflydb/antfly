@@ -27829,7 +27829,7 @@ pub const ApplyStore = struct {
         _ = try entry.installed.?.verify(a, current, registration, plan.policy_id, plan.policy_digest, plan.expected);
         if (entry.hasHybridInstallation() or entry.hasHybridRotationProofs()) {
             const verifier = (try @import("../hybrid_proof.zig").retainedRootVerifier(a, txn, group, plan.identity, true)) orelse return error.InvalidCatalogRecord;
-            if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier, .retained);
+            if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier);
             try entry.verifyHybridRotationProofs(a, verifier);
         }
         return true;
@@ -30806,7 +30806,7 @@ pub const ApplyStore = struct {
             const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, plan.identity)) orelse return error.StoreRootEnrollmentChanged;
             const verifier = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
             // Observation below also requires exact equality with durable evidence.
-            try command.acknowledge.installed.verifyEnrollment(verifier, if (observe) .retained else .fresh);
+            try command.acknowledge.installed.verifyEnrollment(verifier);
         }
         if (command == .commit_rotation) {
             const commit = command.commit_rotation;
@@ -30818,10 +30818,8 @@ pub const ApplyStore = struct {
             }
             const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, plan.identity)) orelse return error.StoreRootEnrollmentChanged;
             const verifier = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
-            if (commit.proof.hybrid != null) {
-                const reporter = if (observe and commit.intent.rotation.resume_cutover) commit.proof.reporter else current.reporter_incarnation;
-                try commit.proof.verifyHybrid(a, commit.intent, reporter, current.root_generation, verifier orelse return error.Forbidden);
-            } else if (!observe) return error.Forbidden;
+            const reporter = if (observe and commit.intent.rotation.resume_cutover) commit.proof.reporter else current.reporter_incarnation;
+            try commit.proof.verifyHybrid(a, commit.intent, reporter, current.root_generation, verifier orelse return error.Forbidden);
         }
         switch (command) {
             inline .confirm_rotation_selection, .confirm_rotation_cancel_recovery => |ack| {
@@ -30830,10 +30828,8 @@ pub const ApplyStore = struct {
                 const installed = original.value.installed orelse return error.StoreRootEnrollmentChanged;
                 const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, plan.identity)) orelse return error.StoreRootEnrollmentChanged;
                 const verifier = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
-                if (ack.proof.hybrid != null) {
-                    const reporter = if (observe) ack.proof.reporter else current.reporter_incarnation;
-                    try ack.proof.verifyHybrid(a, ack.intent, reporter, installed.root.root_generation, verifier orelse return error.Forbidden);
-                } else if (!observe) return error.Forbidden;
+                const reporter = if (observe) ack.proof.reporter else current.reporter_incarnation;
+                try ack.proof.verifyHybrid(a, ack.intent, reporter, installed.root.root_generation, verifier orelse return error.Forbidden);
             },
             else => {},
         }
@@ -31074,7 +31070,7 @@ pub const ApplyStore = struct {
             }
         }
         if (entry.hasHybridInstallation()) {
-            try entry.installed.?.verifyEnrollment(verifier, .retained);
+            try entry.installed.?.verifyEnrollment(verifier);
         }
         if (ticket_entry.rotation != null and entry.hasHybridRotationProofs())
             try entry.verifyHybridRotationProofs(a, verifier);
@@ -31328,7 +31324,7 @@ pub const ApplyStore = struct {
         if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidCatalogRecord;
         const verifier = try @import("../hybrid_proof.zig").retainedRootVerifier(a, reader, group, identity, entry.hasHybridInstallation() or entry.hasHybridRotationProofs());
         if (verifier) |public| {
-            if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(public, .retained);
+            if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(public);
             try entry.verifyHybridRotationProofs(a, public);
         }
         if (plan.cohort_digest != null) {
@@ -80559,16 +80555,18 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     try std.testing.expectEqualStrings(reservation, decoded.apply_managed_table_file);
     const file: keys.ManagedFileProof = .{ .file_id = plan.expected.file_id, .tag = keys.ManagedFileProof.tagFor(.installed, secret, binding, plan.expected.file_id) };
     const root: local.storage_db_root_signing_identity.State = .{ .seed = seed, .root_incarnation = identity.root_incarnation, .public_key = pubkey };
-    var ack: managed_file.Acknowledgment = .{ .file = file, .root = .{ .identity = identity, .reporter_incarnation = 13, .authority = .{ .raft = 5 }, .root_generation = try local.storage_db_root_signing_identity.attestedRootGeneration(7), .signature = undefined } };
+    var ack: managed_file.Acknowledgment = .{ .mldsa87 = undefined, .file = file, .root = .{ .identity = identity, .reporter_incarnation = 13, .authority = .{ .raft = 5 }, .root_generation = try local.storage_db_root_signing_identity.attestedRootGeneration(7), .signature = undefined } };
     ack.root = try ack.root.sign(root, file.installedDigest());
-    const confirm: managed_file.Command = .{ .acknowledge = .{ .plan = plan, .installed = ack } };
-    const acknowledgment = try std.json.Stringify.valueAlloc(scratch, confirm, .{});
     const enrollment_http = @import("../../api/store_root_enrollment_http.zig");
     const pq_seed: [32]u8 = @splat(211);
     const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
     const pq: StoreRootSigning.PqIdentity = .{ .seed = pq_seed, .root_incarnation = identity.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
-    var hybrid = confirm;
-    try hybrid.acknowledge.installed.countersign(&pq);
+    try ack.countersign(&pq);
+    const hybrid: managed_file.Command = .{ .acknowledge = .{ .plan = plan, .installed = ack } };
+    // Keep the encoded length and alphabet so this reaches signature verification.
+    var confirm = hybrid;
+    confirm.acknowledge.installed.mldsa87[0] = if (ack.mldsa87[0] == 'a') 'b' else 'a';
+    const acknowledgment = try std.json.Stringify.valueAlloc(scratch, confirm, .{});
     const hybrid_bytes = try std.json.Stringify.valueAlloc(scratch, hybrid, .{});
     {
         var store = try ApplyStore.init(a, .{ .root_dir = path });
@@ -80668,10 +80666,10 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     try values.put(scratch, addrs[3], rows[3].value);
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
 
-    // The apply lane must also ignore a stale proposal that raced enrollment.
+    // A proposal with an invalid countersignature cannot replace the durable receipt.
     try restored.applyStandaloneCommand(group, .{ .apply_managed_table_file = acknowledgment });
     _ = try restored.managedTableFileControlJson(scratch, group, .{ .observe = hybrid });
-    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, restored.managedTableFileControlJson(a, group, .{ .observe = confirm }));
+    try std.testing.expectError(error.Forbidden, restored.managedTableFileControlJson(a, group, .{ .observe = confirm }));
 
     // Standalone journals can have no SQL relation marker. A seed must
     // still authenticate the second signature against this physical root.
@@ -104877,7 +104875,7 @@ fn runManagedHiddenTableRecovery() !void {
         try rotation_reader.fenceCohortRotation(a, io, rotation.plan, verified_rotation_selection, rotation_hard_state);
     }
     var bad_commit = commit_cutover;
-    bad_commit.commit_rotation.proof.hybrid.?.signature[0] ^= 1;
+    bad_commit.commit_rotation.proof.hybrid.signature[0] ^= 1;
     try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(a, group, .{ .preflight = bad_commit }));
     bad_commit = commit_cutover;
     bad_commit.commit_rotation.intent.rotation.wrapping_sha256[0] ^= 1;
@@ -104932,7 +104930,6 @@ fn runManagedHiddenTableRecovery() !void {
         .serving_snapshot = serving_snapshot,
         .commit = &commit_cutover,
         .rotation_request = rotation_request,
-        .signing_root = &cutover_root,
     });
 }
 
@@ -105207,14 +105204,14 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     try committed_request.countersign(.provision, &pq);
     const committed_bytes = try store.managedFileProvisionTicketJson(scratch, group, committed_request);
     const committed = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, committed_bytes, .{});
-    try std.testing.expect(committed.entry.hasHybridRotationCutover());
-    try std.testing.expect(committed.entry.hasHybridRotationSelection());
+    try std.testing.expect(committed.entry.hasRotationCutover());
+    try std.testing.expect(committed.entry.hasRotationSelection());
     try std.testing.expectEqual(header.reporter_incarnation, committed.entry.rotation.?.cutover.?.reporter);
     const ack: managed_file.Command = .{ .confirm_rotation_selection = .{ .intent = next, .proof = committed.entry.rotation.?.completion.selected } };
     const ack_status = try store.managedTableFileControlJson(scratch, group, .{ .observe = ack });
     try std.testing.expectEqual(.rotation_selected, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, ack_status, .{})).phase);
     var tampered = ack;
-    tampered.confirm_rotation_selection.proof.hybrid.?.mldsa87.?[0] ^= 1;
+    tampered.confirm_rotation_selection.proof.hybrid.mldsa87.?[0] ^= 1;
     try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(scratch, group, .{ .preflight = tampered }));
     const snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(snapshot);
@@ -105228,7 +105225,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
 
     const durable_bootstrap = try restored.managedRaftBootstrapTicketJson(scratch, group, request);
     const durable_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, durable_bootstrap, .{});
-    try std.testing.expect(durable_boot.file.entry.hasHybridRotationSelection());
+    try std.testing.expect(durable_boot.file.entry.hasRotationSelection());
     // Remove the marker and then replay an authentic older marker from
     // the same physical root. Neither may make the old primary eligible.
     const saved_marker = "rotation-selection-test-saved.afse";
@@ -105299,7 +105296,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replica.Replica.resumeFencedRotation(a, io, fixture.node, pending_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{}));
     const successor_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, request);
     const successor_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, successor_bytes, .{});
-    try std.testing.expect(successor_boot.file.entry.hasHybridRotationSelection());
+    try std.testing.expect(successor_boot.file.entry.hasRotationSelection());
     try std.testing.expectEqual(successor.rotation, successor_boot.file.entry.committedRotation().?);
     try replica.Replica.resumeFencedRotation(a, io, fixture.node, successor_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{});
     var final_owner = try replica.Replica.openSelectedBootstrap(a, io, fixture.node, successor_boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, successor_selection);
@@ -105359,12 +105356,12 @@ fn testCancelManagedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, i
     const recovered_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, recovered_bytes, .{});
     try std.testing.expectEqual(null, recovered_boot.file.entry.liveRotationWork());
     const recovery_proof = recovered_boot.file.entry.rotation.?.completion.cancel_recovered;
-    try std.testing.expect(recovery_proof.hybrid != null);
+    try std.testing.expect(recovery_proof.hybrid.mldsa87 != null);
     const recovery_command: managed_file.Command = .{ .confirm_rotation_cancel_recovery = .{ .intent = fixture.intent, .proof = recovery_proof } };
     const recovery_status = try fixture.store.managedTableFileControlJson(scratch, group, .{ .observe = recovery_command });
     try std.testing.expectEqual(.rotation_cancel_recovered, (try std.json.parseFromSliceLeaky(managed_file.Status, scratch, recovery_status, .{})).phase);
     var tampered_recovery = recovery_command;
-    tampered_recovery.confirm_rotation_cancel_recovery.proof.hybrid.?.mldsa87.?[0] ^= 1;
+    tampered_recovery.confirm_rotation_cancel_recovery.proof.hybrid.mldsa87.?[0] ^= 1;
     try std.testing.expectError(error.Forbidden, fixture.store.managedTableFileControlJson(scratch, group, .{ .preflight = tampered_recovery }));
     try std.testing.expectError(error.InvalidMetadataSnapshot, cancelled_boot.file.entry.requireSnapshotRetainsRotation(recovered_boot.file.entry));
     {
@@ -105410,24 +105407,19 @@ fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Alloc
     serving_snapshot: []const u8,
     commit: *const managed_file.Command,
     rotation_request: managed_file.TicketRequest,
-    signing_root: *const StoreRootSigning.State,
 }) !void {
     const rotation = fixture.commit.commit_rotation.intent;
     const group = rotation.plan.group.metadata_group_id;
-    const cutover_root = fixture.signing_root.*;
     const hybrid_root = try std.fmt.allocPrint(scratch, "{s}-hybrid-cutover", .{fixture.root});
     var hybrid_store = try ApplyStore.init(a, .{ .root_dir = hybrid_root });
     defer hybrid_store.deinit();
     try std.testing.expect(try hybrid_store.snapshotBuilder().installSnapshot(a, group, 31, fixture.serving_snapshot));
     const hybrid_commit = fixture.commit.*;
-    var unsigned_commit = hybrid_commit;
-    unsigned_commit.commit_rotation.proof = try managed_file.RotationCutover.sign(a, rotation, hybrid_commit.commit_rotation.proof.reporter, cutover_root);
-    try std.testing.expectError(error.Forbidden, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = unsigned_commit }));
     var tampered_hybrid = hybrid_commit;
-    tampered_hybrid.commit_rotation.proof.hybrid.?.mldsa87 = null;
+    tampered_hybrid.commit_rotation.proof.hybrid.mldsa87 = null;
     try std.testing.expectError(error.Forbidden, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = tampered_hybrid }));
     tampered_hybrid = hybrid_commit;
-    tampered_hybrid.commit_rotation.proof.hybrid.?.mldsa87.?[0] ^= 1;
+    tampered_hybrid.commit_rotation.proof.hybrid.mldsa87.?[0] ^= 1;
     try std.testing.expectError(error.Forbidden, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = tampered_hybrid }));
     _ = try hybrid_store.managedTableFileControlJson(scratch, group, .{ .preflight = hybrid_commit });
     try hybrid_store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, hybrid_commit, .{}) });
@@ -105442,7 +105434,7 @@ fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Alloc
     try std.testing.expectEqualStrings(committed_status, try recovered_hybrid.managedTableFileControlJson(scratch, group, .{ .observe = hybrid_commit }));
     const hybrid_ticket_bytes = try recovered_hybrid.managedFileProvisionTicketJson(scratch, group, fixture.rotation_request);
     const hybrid_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, hybrid_ticket_bytes, .{});
-    try std.testing.expect(hybrid_ticket.entry.hasHybridRotationCutover());
+    try std.testing.expect(hybrid_ticket.entry.hasRotationCutover());
 
     const hybrid_rows = try decodeMetadataSnapshotAlloc(a, hybrid_snapshot);
     defer freeMetadataSnapshotRows(a, hybrid_rows);
@@ -105453,10 +105445,10 @@ fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Alloc
         if (std.mem.eql(u8, row.key, cutover_address)) break row;
     } else return error.TestUnexpectedResult;
     var modified_entry = hybrid_ticket.entry;
-    modified_entry.rotation.?.cutover.?.hybrid.?.mldsa87.?[0] ^= 1;
+    modified_entry.rotation.?.cutover.?.hybrid.mldsa87.?[0] ^= 1;
     modified_row.value = try std.json.Stringify.valueAlloc(scratch, modified_entry, .{});
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, modified_rows));
-    modified_entry.rotation.?.cutover = unsigned_commit.commit_rotation.proof;
+    modified_entry.rotation.?.cutover.?.hybrid.mldsa87 = null;
     modified_row.value = try std.json.Stringify.valueAlloc(scratch, modified_entry, .{});
     try std.testing.expectError(error.Forbidden, managed_file.validateStored(a, group, cutover_address, modified_row.value));
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, modified_rows));

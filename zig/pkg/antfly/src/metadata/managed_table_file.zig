@@ -51,15 +51,7 @@ const EncodedSignature = proofs.EncodedSignature;
 pub const Acknowledgment = struct {
     file: keys.ManagedFileProof,
     root: RootProof,
-    mldsa87: ?EncodedSignature = null,
-
-    pub fn nativeJsonSkipField(self: *const Acknowledgment, comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
-    }
-
-    pub fn jsonStringify(self: Acknowledgment, writer: anytype) @TypeOf(writer.*).Error!void {
-        try enrollment.writeFields(self, writer);
-    }
+    mldsa87: EncodedSignature,
 
     // Bind the exact classical signature, physical placement and authenticated
     // file receipt. The verifier comes from metadata, never from the receipt.
@@ -70,16 +62,16 @@ pub const Acknowledgment = struct {
         self.mldsa87 = try proofs.Family.install.sign(pq, &try self.root.commitment(digest));
     }
 
-    pub fn verifyEnrollment(self: *const Acknowledgment, public: ?*const signing.PqPublicKey, mode: proofs.InstallationMode) !void {
+    pub fn verifyEnrollment(self: *const Acknowledgment, public: ?*const signing.PqPublicKey) !void {
         const digest = self.file.installedDigest();
         try self.root.verify(digest);
-        const evidence = try proofs.admitInstallation(mode, public, &self.mldsa87) orelse return;
+        const evidence = proofs.Family.install.bind(public orelse return error.Forbidden, &self.mldsa87);
         try evidence.verify(&try self.root.commitment(digest));
     }
 
     /// Read the selected native file and field wrappers through their mounted
     /// providers before using the enrolled local store's private signer.
-    pub fn fromOwner(a: std.mem.Allocator, owner: Owner, operator_secret: []const u8, current: Placement, observed_registration: []const u8, policy_id: [16]u8, policy_digest: [32]u8, expected: keys.ManagedFileExpectation, signing_root: local.storage_db_root_signing_identity.State) !Acknowledgment {
+    pub fn fromOwner(a: std.mem.Allocator, owner: Owner, operator_secret: []const u8, current: Placement, observed_registration: []const u8, policy_id: [16]u8, policy_digest: [32]u8, expected: keys.ManagedFileExpectation, signing_root: local.storage_db_root_signing_identity.State, pq: *const signing.PqIdentity) !Acknowledgment {
         const binding_value = try current.binding(a, observed_registration, policy_id, policy_digest);
         const receipt = switch (owner) {
             inline else => |table| try table.signedEnrollment(operator_secret),
@@ -88,7 +80,9 @@ pub const Acknowledgment = struct {
         try file.verify(.installed, operator_secret, binding_value);
         try expected.confirm(binding_value, file);
         const unsigned: RootProof = .{ .identity = current.identity, .reporter_incarnation = current.reporter_incarnation, .authority = .{ .raft = current.replica_id }, .root_generation = current.root_generation, .signature = undefined };
-        return .{ .file = file, .root = try unsigned.sign(signing_root, file.installedDigest()) };
+        var ack: Acknowledgment = .{ .file = file, .root = try unsigned.sign(signing_root, file.installedDigest()), .mldsa87 = undefined };
+        try ack.countersign(pq);
+        return ack;
     }
 
     /// Identify the signed installation evidence without exposing the
@@ -98,7 +92,7 @@ pub const Acknowledgment = struct {
         hash.update("antfly/managed-table/rotation-predecessor/v1\x00");
         hash.update(&self.file.installedDigest());
         hash.update(&self.root.signature);
-        if (self.mldsa87) |*signature| hash.update(signature);
+        hash.update(&self.mldsa87);
         return hash.finalResult();
     }
 
@@ -233,25 +227,16 @@ pub const OfferRequest = struct {
         };
         try plan.validate();
         const digest = try ReservationOffer.digest(a, plan);
-        var result: ReservationOffer = .{ .plan = plan, .signature = try root.sign(&digest) };
-        const message = countersignatureMessage(digest, result.signature, signer.key_id);
-        result.mldsa87 = try proofs.Family.offer.sign(signer, &message);
-        return result;
+        const signature = try root.sign(&digest);
+        const message = countersignatureMessage(digest, signature, signer.key_id);
+        return .{ .plan = plan, .signature = signature, .mldsa87 = try proofs.Family.offer.sign(signer, &message) };
     }
 };
 
 pub const ReservationOffer = struct {
     plan: Plan,
     signature: [64]u8,
-    mldsa87: ?EncodedSignature = null,
-
-    pub fn nativeJsonSkipField(self: *const ReservationOffer, comptime name: []const u8) bool {
-        return std.mem.eql(u8, name, "mldsa87") and self.mldsa87 == null;
-    }
-
-    pub fn jsonStringify(self: ReservationOffer, writer: anytype) @TypeOf(writer.*).Error!void {
-        try enrollment.writeFields(self, writer);
-    }
+    mldsa87: EncodedSignature,
 
     pub fn command(self: ReservationOffer) Command {
         return .{ .reserve_offer = self };
@@ -260,7 +245,7 @@ pub const ReservationOffer = struct {
     pub fn verifyEnrollment(self: *const ReservationOffer, a: std.mem.Allocator, public: ?*const signing.PqPublicKey) !void {
         const hash = try digest(a, self.plan);
         signing.verify(self.plan.identity.public_key, &hash, self.signature) catch return error.Forbidden;
-        const evidence = try proofs.Family.offer.admit(public, &self.mldsa87) orelse return;
+        const evidence = proofs.Family.offer.bind(public orelse return error.Forbidden, &self.mldsa87);
         try evidence.verify(&countersignatureMessage(hash, self.signature, evidence.keyId()));
     }
 
@@ -787,39 +772,21 @@ pub const RotationCutover = RotationProof("antfly/managed-table/rotation-cutover
 pub const RotationSelection = RotationProof("antfly/managed-table/rotation-selection/v1", .selection);
 pub const RotationCancellation = RotationProof("antfly/managed-table/rotation-cancellation/v1", .cancellation);
 
-fn RotationProof(comptime legacy_domain: []const u8, comptime family: proofs.Family) type {
+fn RotationProof(comptime domain: []const u8, comptime family: proofs.Family) type {
     const HybridProof = @import("owner_root_attestation.zig").Proof(family);
     return struct {
         const Self = @This();
 
         reporter: u64,
-        signature: ?[64]u8 = null,
-        hybrid: ?HybridProof = null,
-
-        pub fn nativeJsonSkipField(self: Self, comptime field: []const u8) bool {
-            return (std.mem.eql(u8, field, "signature") and self.signature == null) or
-                (std.mem.eql(u8, field, "hybrid") and self.hybrid == null);
-        }
-
-        pub fn jsonStringify(self: Self, stream: anytype) @TypeOf(stream.*).Error!void {
-            try enrollment.writeFields(self, stream);
-        }
+        hybrid: HybridProof,
 
         fn digest(a: std.mem.Allocator, intent: RotationCommand, reporter: u64) ![32]u8 {
             const encoded = try std.json.Stringify.valueAlloc(a, .{ .intent = intent, .reporter = reporter }, .{});
             defer a.free(encoded);
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
-            hash.update(legacy_domain ++ "\x00");
+            hash.update(domain ++ "\x00");
             hash.update(encoded);
             return hash.finalResult();
-        }
-
-        pub fn sign(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, root: local.storage_db_root_signing_identity.State) !Self {
-            try intent.plan.validate();
-            try intent.rotation.validate(intent.plan);
-            if (reporter == 0 or root.root_incarnation != intent.plan.identity.root_incarnation or
-                !std.mem.eql(u8, &root.public_key, &intent.plan.identity.public_key)) return error.StoreRootEnrollmentChanged;
-            return .{ .reporter = reporter, .signature = try root.sign(&try digest(a, intent, reporter)) };
         }
 
         pub fn signHybrid(a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, root: signing.State, pq: *const signing.PqIdentity) !Self {
@@ -841,17 +808,13 @@ fn RotationProof(comptime legacy_domain: []const u8, comptime family: proofs.Fam
         fn verify(self: Self, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: ?*const signing.PqPublicKey) !void {
             if (self.reporter == 0 or self.reporter != reporter) return error.StoreRootEnrollmentChanged;
             const logical = try digest(a, intent, reporter);
-            if (self.hybrid) |proof| {
-                if (self.signature != null or proof.mldsa87 == null or
-                    !std.meta.eql(proof.identity, intent.plan.identity.legacy()) or proof.reporter_incarnation != reporter or
-                    proof.replica_id != intent.plan.replica_id or proof.root_generation != generation) return error.Forbidden;
-                if (public) |verifier| {
-                    proof.verifyPq(verifier, logical) catch return error.Forbidden;
-                } else proof.verify(logical) catch return error.Forbidden;
-            } else {
-                if (public != null) return error.Forbidden;
-                signing.verify(intent.plan.identity.public_key, &logical, self.signature orelse return error.Forbidden) catch return error.Forbidden;
-            }
+            const proof = self.hybrid;
+            if (proof.mldsa87 == null or !std.meta.eql(proof.identity, intent.plan.identity.legacy()) or
+                proof.reporter_incarnation != reporter or proof.replica_id != intent.plan.replica_id or
+                proof.root_generation != generation) return error.Forbidden;
+            if (public) |verifier| {
+                proof.verifyPq(verifier, logical) catch return error.Forbidden;
+            } else proof.verify(logical) catch return error.Forbidden;
         }
 
         pub fn verifyHybrid(self: Self, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: *const signing.PqPublicKey) !void {
@@ -887,19 +850,16 @@ pub const RotationState = struct {
         if (state.request.previous_selected_sequence != null) return protocol.managed_file_successive_rotation_version;
         if (state.request.confirm_selection or state.completion == .selected) return protocol.managed_file_rotation_selection_version;
         if (state.request.resume_cutover) return protocol.managed_file_rotation_resumable_version;
-        if (state.cutover) |*proof| return if (proof.hybrid != null)
-            protocol.managed_file_rotation_cutover_pq_version
-        else
-            protocol.managed_file_rotation_cutover_version;
+        if (state.cutover != null) return protocol.managed_file_rotation_cutover_pq_version;
         return protocol.managed_file_rotation_version;
     }
 
     fn requireHybridProofs(self: *const RotationState) !void {
-        if (self.cutover) |proof| if (proof.hybrid == null) return error.Forbidden;
+        if (self.cutover) |proof| if (proof.hybrid.mldsa87 == null) return error.Forbidden;
         switch (self.completion) {
             .none => {},
-            .selected => |proof| if (proof.hybrid == null) return error.Forbidden,
-            .cancel_recovered => |proof| if (proof.hybrid == null) return error.Forbidden,
+            .selected => |proof| if (proof.hybrid.mldsa87 == null) return error.Forbidden,
+            .cancel_recovered => |proof| if (proof.hybrid.mldsa87 == null) return error.Forbidden,
         }
     }
 
@@ -965,7 +925,7 @@ pub const Command = union(enum) {
     confirm_rotation_selection: struct { intent: RotationCommand, proof: RotationSelection },
 
     pub fn proofProtocolVersion(self: Command) ?u16 {
-        if (self == .reserve_offer or (self == .acknowledge and self.acknowledge.installed.mldsa87 != null))
+        if (self == .reserve_offer or self == .acknowledge)
             return RootProof.hybrid_policy.?.version();
         return self.rotationProtocolVersion();
     }
@@ -1053,7 +1013,6 @@ pub const Entry = struct {
                     (rotation.request.cut_term != previous.request.cut_term or
                         !std.crypto.timing_safe.eql([32]u8, rotation.request.manifest_sha256, previous.request.manifest_sha256))))
                 return error.StoreRootEnrollmentChanged;
-            if (previous.completion.selected.hybrid != null) try rotation.requireHybridProofs();
             break :digest try previous.selectionDigest(a);
         } else digest: {
             if (rotation.request.previous_selected_sequence != null) return error.StoreRootEnrollmentChanged;
@@ -1067,26 +1026,23 @@ pub const Entry = struct {
     fn verifyRotationState(self: Entry, a: std.mem.Allocator, rotation: RotationState, public: ?*const signing.PqPublicKey) !void {
         try rotation.request.validate(self.plan);
         const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
-        // A hybrid installation proves enrollment preceded both retained rotations.
-        // A classical installation may predate enrollment, even on a PQ-enabled restore.
-        if (installed.mldsa87 != null) try rotation.requireHybridProofs();
+        try rotation.requireHybridProofs();
         if (rotation.cancel_recovery_requested and (!rotation.cancelled or !rotation.request.live))
             return error.StoreRootEnrollmentChanged;
         if (rotation.completion == .cancel_recovered) {
             const proof = rotation.completion.cancel_recovered;
             if (!rotation.cancel_recovery_requested) return error.StoreRootEnrollmentChanged;
-            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, proof.reporter, installed.root.root_generation, if (proof.hybrid != null) public else null);
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, proof.reporter, installed.root.root_generation, public);
         }
         if (rotation.cutover) |proof| {
             if (rotation.cancelled) return error.StoreRootEnrollmentChanged;
             const reporter = if (rotation.request.resume_cutover) proof.reporter else installed.root.reporter_incarnation;
-            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, reporter, installed.root.root_generation, if (proof.hybrid != null) public else null);
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, reporter, installed.root.root_generation, public);
         }
         if (rotation.completion == .selected) {
             const proof = rotation.completion.selected;
-            if (!rotation.request.confirm_selection or rotation.cutover == null or
-                (rotation.cutover.?.hybrid != null and proof.hybrid == null)) return error.StoreRootEnrollmentChanged;
-            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, proof.reporter, installed.root.root_generation, if (proof.hybrid != null) public else null);
+            if (!rotation.request.confirm_selection or rotation.cutover == null) return error.StoreRootEnrollmentChanged;
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, proof.reporter, installed.root.root_generation, public);
         }
     }
 
@@ -1124,19 +1080,6 @@ pub const Entry = struct {
 
     pub fn hasRotationCutover(self: Entry) bool {
         return self.committedRotation() != null;
-    }
-
-    pub fn hasHybridRotationCutover(self: Entry) bool {
-        const state = self.rotation orelse return false;
-        const proof = state.cutover orelse return false;
-        return proof.hybrid != null;
-    }
-
-    pub fn hasHybridRotationSelection(self: Entry) bool {
-        const state = self.rotation orelse return false;
-        if (state.completion != .selected) return false;
-        const proof = state.completion.selected;
-        return proof.hybrid != null;
     }
 
     pub fn hasRotationSelection(self: Entry) bool {
@@ -1199,16 +1142,13 @@ pub const Entry = struct {
     }
 
     pub fn hasHybridInstallation(self: *const Entry) bool {
-        return self.installed != null and self.installed.?.mldsa87 != null;
+        return self.installed != null;
     }
 
     pub fn hasHybridRotationProofs(self: Entry) bool {
-        if (self.hasHybridRotationCutover() or self.hasHybridRotationSelection()) return true;
-        if (self.rotation) |state| {
-            if (state.completion == .cancel_recovered and state.completion.cancel_recovered.hybrid != null) return true;
-        }
-        const previous = self.previous_selection orelse return false;
-        return previous.cutover.?.hybrid != null or previous.completion.selected.hybrid != null;
+        if (self.previous_selection != null) return true;
+        const state = self.rotation orelse return false;
+        return state.cutover != null or state.completion != .none;
     }
 
     pub fn verifyHybridRotationProofs(self: Entry, a: std.mem.Allocator, public: *const signing.PqPublicKey) !void {
@@ -1233,17 +1173,9 @@ pub const Entry = struct {
                 (old_head.cancel_recovery_requested and !new_head.cancel_recovery_requested) or
                 (old_head.completion == .cancel_recovered and !std.meta.eql(old_head.completion, new_head.completion))))
             return error.InvalidMetadataSnapshot;
-        // Recovery can be the first countersigned proof after enrollment.
-        // The next reservation drops that receipt, even when there has never
-        // been a committed cutover. Only earlier selections can be classical.
-        if (old_head.completion == .cancel_recovered and old_head.completion.cancel_recovered.hybrid != null and
-            new_head.request.sequence > old_head.request.sequence)
-        {
-            new_head.requireHybridProofs() catch return error.InvalidMetadataSnapshot;
+        if (old_head.completion == .cancel_recovered and new_head.request.sequence > old_head.request.sequence) {
             if (self.previous_selection) |previous| {
                 if (previous.request.sequence == old_head.request.sequence) return error.InvalidMetadataSnapshot;
-                if (previous.request.sequence > old_head.request.sequence)
-                    previous.requireHybridProofs() catch return error.InvalidMetadataSnapshot;
             }
         }
         const old = old_committed orelse return;
@@ -1257,15 +1189,6 @@ pub const Entry = struct {
                 return error.InvalidMetadataSnapshot;
         } else if (retained.request.cut_index < old.request.cut_index or retained.request.cut_term < old.request.cut_term) {
             return error.InvalidMetadataSnapshot;
-        }
-        // Enrollment can first appear at selection. Preserve that exact
-        // historical cutover, but require both proofs for every later
-        // rotation, including a selection skipped by this replica.
-        if (old.cutover.?.hybrid != null or (old.completion == .selected and old.completion.selected.hybrid != null)) {
-            if (retained.request.sequence > old.request.sequence)
-                retained.requireHybridProofs() catch return error.InvalidMetadataSnapshot;
-            if (new_head.request.sequence > old.request.sequence)
-                new_head.requireHybridProofs() catch return error.InvalidMetadataSnapshot;
         }
     }
 
@@ -1469,7 +1392,10 @@ test "managed table file acknowledgment authenticates the physical owner and cur
     const path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "replica.aflite" });
     const table = try storage.Table.provision(a, io, path, cfg);
     defer table.close();
-    const ack = try Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, owner_root);
+    const pq_seed: [32]u8 = @splat(19);
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .root_incarnation = identity.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
+    const ack = try Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, owner_root, &pq);
     try std.testing.expectEqual(reserved.file_id, try ack.verify(a, placement, observed, policy.id, digest, expected));
     var obsolete = placement;
     obsolete.replica_id += 1;
@@ -1482,23 +1408,17 @@ test "managed table file acknowledgment authenticates the physical owner and cur
     try std.testing.expectError(error.InvalidGenerationPublication, forged.verify(a, placement, observed, policy.id, digest, expected));
     var changed = owner_root;
     changed.root_incarnation += 1;
-    try std.testing.expectError(error.InvalidGenerationPublication, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, changed));
+    try std.testing.expectError(error.InvalidGenerationPublication, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, changed, &pq));
     const plan: Plan = .{ .identity = identity, .group = placement.group, .replica_id = placement.replica_id, .primary_policy = @splat(17), .policy_id = policy.id, .policy_digest = digest, .expected = expected };
     {
-        const pq_seed: [32]u8 = @splat(19);
-        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
-        const pq: signing.PqIdentity = .{ .root_incarnation = identity.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
-        try std.testing.expectError(error.Forbidden, ack.verifyEnrollment(null, .fresh));
-        try ack.verifyEnrollment(&public, .retained);
-        try std.testing.expectError(error.Forbidden, ack.verifyEnrollment(&public, .fresh));
-        const legacy = try std.json.Stringify.valueAlloc(scratch, ack, .{});
-        try std.testing.expect(std.mem.indexOf(u8, legacy, "mldsa87") == null);
+        try std.testing.expectError(error.Forbidden, ack.verifyEnrollment(null));
+        const incomplete = try std.json.Stringify.valueAlloc(scratch, .{ .root = ack.root, .file = ack.file }, .{});
+        try std.testing.expectError(error.MissingField, std.json.parseFromSliceLeaky(Acknowledgment, scratch, incomplete, .{}));
         var hybrid = ack;
-        try hybrid.countersign(&pq);
-        try hybrid.verifyEnrollment(&public, .fresh);
-        try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(null, .retained));
+        try hybrid.verifyEnrollment(&public);
+        try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(null));
         const other = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(20))).public_key.toBytes();
-        try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&other, .retained));
+        try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&other));
 
         const assignment: OfferRequest = .{
             .scope = .{
@@ -1522,13 +1442,16 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         var changed_registration = assignment;
         changed_registration.slot.identity.root_incarnation += 1;
         try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.verify(a, changed_registration, &public));
-        var unsigned = decoded;
-        unsigned.mldsa87 = null;
-        try std.testing.expectError(error.Forbidden, unsigned.verify(a, assignment, &public));
+        const missing_signature = try std.json.Stringify.valueAlloc(scratch, .{ .plan = decoded.plan, .signature = decoded.signature }, .{});
+        try std.testing.expectError(error.MissingField, std.json.parseFromSliceLeaky(ReservationOffer, scratch, missing_signature, .{}));
+        try std.testing.expectError(error.Forbidden, decoded.verifyEnrollment(a, null));
+        var damaged = decoded;
+        damaged.mldsa87[0] ^= 1;
+        try std.testing.expectError(error.Forbidden, damaged.verify(a, assignment, &public));
         changed_registration = assignment;
         changed_registration.pq_key_id = null;
-        try std.testing.expect(unsigned.command() == .reserve_offer);
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, unsigned.verify(a, changed_registration, null));
+        try std.testing.expect(decoded.command() == .reserve_offer);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.verify(a, changed_registration, null));
         try std.testing.expectError(error.StoreRootEnrollmentChanged, changed_registration.offer(a, secret, owner_root, &pq));
 
         const command: Command = .{ .acknowledge = .{ .plan = plan, .installed = hybrid } };
@@ -1537,8 +1460,8 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         const retained: Entry = .{ .plan = plan, .installed = hybrid };
         var key_buf: [192]u8 = undefined;
         const parsed = try validateStored(a, plan.group.metadata_group_id, try plan.key(&key_buf), try std.json.Stringify.valueAlloc(scratch, retained, .{}));
-        try parsed.installed.?.verifyEnrollment(&public, .retained);
-        const downgraded: Entry = .{ .plan = plan, .installed = ack };
+        try parsed.installed.?.verifyEnrollment(&public);
+        const downgraded: Entry = .{ .plan = plan, .installed = null };
         try std.testing.expectError(error.InvalidMetadataSnapshot, downgraded.requireSnapshotRetainsRotation(parsed));
 
         // Reconstruct the first rotation from cold storage with no prior snapshot.
@@ -1548,7 +1471,8 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         const group = cohort_plan.group.metadata_group_id;
         const reporter = hybrid.root.reporter_incarnation;
         const generation = hybrid.root.root_generation;
-        for ([_]Acknowledgment{ ack, hybrid }) |installation| {
+        {
+            const installation = hybrid;
             const intent: RotationCommand = .{ .plan = cohort_plan, .rotation = .{
                 .sequence = 1,
                 .predecessor_sha256 = installation.rotationPredecessorDigest(),
@@ -1562,42 +1486,32 @@ test "managed table file acknowledgment authenticates the physical owner and cur
             } };
             var entry: Entry = .{ .plan = cohort_plan, .installed = installation, .rotation = .{
                 .request = intent.rotation,
-                .cutover = try RotationCutover.sign(a, intent, reporter, owner_root),
+                .cutover = try RotationCutover.signHybrid(a, intent, reporter, generation, owner_root, &pq),
             } };
             const protocol = @import("topology_protocol.zig");
             var first = intent;
             first.rotation.live = false;
             first.rotation.confirm_selection = false;
             first.rotation.resume_cutover = false;
-            for ([_]bool{ false, true }) |countersigned| {
-                const proof = if (countersigned)
-                    try RotationCutover.signHybrid(a, first, reporter, generation, owner_root, &pq)
-                else
-                    try RotationCutover.sign(a, first, reporter, owner_root);
+            {
+                const proof = try RotationCutover.signHybrid(a, first, reporter, generation, owner_root, &pq);
                 const commit: Command = .{ .commit_rotation = .{ .intent = first, .proof = proof } };
                 var replay: Entry = .{ .plan = cohort_plan, .installed = installation, .rotation = commit.rotationState() };
-                const minimum = if (countersigned) protocol.managed_file_rotation_cutover_pq_version else protocol.managed_file_rotation_cutover_version;
+                const minimum = protocol.managed_file_rotation_cutover_pq_version;
                 try std.testing.expectEqual(minimum, commit.rotationProtocolVersion().?);
                 try std.testing.expectEqual(minimum, replay.rotationProtocolVersion().?);
                 replay.previous_selection = .{ .request = intent.rotation };
                 try std.testing.expectEqual(protocol.managed_file_live_rotation_version, replay.rotationProtocolVersion().?);
             }
-            const classical = try std.json.Stringify.valueAlloc(scratch, entry, .{});
-            if (installation.mldsa87 == null) {
-                _ = try validateStored(a, group, address, classical);
-            } else {
-                try std.testing.expectError(error.Forbidden, validateStored(a, group, address, classical));
-                entry.rotation.?.cutover = try RotationCutover.signHybrid(a, intent, reporter, generation, owner_root, &pq);
-            }
+            var incomplete_entry = entry;
+            incomplete_entry.rotation.?.cutover.?.hybrid.mldsa87 = null;
+            try std.testing.expectError(error.Forbidden, validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, incomplete_entry, .{})));
             entry.rotation.?.completion = .{ .selected = try RotationSelection.signHybrid(a, intent, reporter, generation, owner_root, &pq) };
             const selected = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
             try selected.verifyHybridRotationProofs(a, &public);
             try std.testing.expectError(error.Forbidden, selected.verifyHybridRotationProofs(a, &other));
 
-            if (installation.mldsa87 == null) {
-                // Enrollment between cutover and selection permits the first
-                // classical cutover, but no later one, even when a snapshot
-                // skips the entire intervening rotation.
+            {
                 var middle = intent;
                 middle.rotation.previous_selected_sequence = intent.rotation.sequence;
                 middle.rotation.sequence += 1;
@@ -1606,14 +1520,12 @@ test "managed table file acknowledgment authenticates the physical owner and cur
                 try pending.validateRotation(a);
                 try pending.requireSnapshotRetainsRotation(selected);
                 for ([_]bool{ false, true }) |countersigned| {
-                    const retained_state: RotationState = .{
+                    var retained_state: RotationState = .{
                         .request = middle.rotation,
-                        .cutover = if (countersigned)
-                            try RotationCutover.signHybrid(a, middle, reporter, generation, owner_root, &pq)
-                        else
-                            try RotationCutover.sign(a, middle, reporter, owner_root),
+                        .cutover = try RotationCutover.signHybrid(a, middle, reporter, generation, owner_root, &pq),
                         .completion = .{ .selected = try RotationSelection.signHybrid(a, middle, reporter, generation, owner_root, &pq) },
                     };
+                    if (!countersigned) retained_state.cutover.?.hybrid.mldsa87 = null;
                     var latest = middle;
                     latest.rotation.previous_selected_sequence = middle.rotation.sequence;
                     latest.rotation.sequence += 1;
@@ -1622,12 +1534,13 @@ test "managed table file acknowledgment authenticates the physical owner and cur
                         .request = latest.rotation,
                         .cutover = try RotationCutover.signHybrid(a, latest, reporter, generation, owner_root, &pq),
                     } };
-                    const parsed_next = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, incoming, .{}));
-                    try parsed_next.verifyHybridRotationProofs(a, &public);
+                    const incoming_bytes = try std.json.Stringify.valueAlloc(scratch, incoming, .{});
                     if (countersigned) {
+                        const parsed_next = try validateStored(a, group, address, incoming_bytes);
+                        try parsed_next.verifyHybridRotationProofs(a, &public);
                         try parsed_next.requireSnapshotRetainsRotation(selected);
                     } else {
-                        try std.testing.expectError(error.InvalidMetadataSnapshot, parsed_next.requireSnapshotRetainsRotation(selected));
+                        try std.testing.expectError(error.Forbidden, validateStored(a, group, address, incoming_bytes));
                     }
                 }
             }
@@ -1636,48 +1549,17 @@ test "managed table file acknowledgment authenticates the physical owner and cur
                 .request = intent.rotation,
                 .cancelled = true,
                 .cancel_recovery_requested = true,
-                .completion = .{ .cancel_recovered = try RotationCancellation.sign(a, intent, reporter, owner_root) },
+                .completion = .{ .cancel_recovered = try RotationCancellation.signHybrid(a, intent, reporter, generation, owner_root, &pq) },
             };
-            const cancelled = try std.json.Stringify.valueAlloc(scratch, entry, .{});
-            if (installation.mldsa87 == null) {
-                _ = try validateStored(a, group, address, cancelled);
-                entry.rotation.?.completion = .{ .cancel_recovered = try RotationCancellation.signHybrid(a, intent, reporter, generation, owner_root, &pq) };
-                const recovered = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
-                try recovered.verifyHybridRotationProofs(a, &public);
-
-                // A classical installation followed by a hybrid cancellation
-                // has no committed cutover to establish the verification floor.
-                var successor = intent;
-                successor.rotation.sequence += 1;
-                entry.rotation = .{ .request = successor.rotation };
-                try entry.requireSnapshotRetainsRotation(recovered);
-                entry.rotation.?.cutover = try RotationCutover.sign(a, successor, reporter, owner_root);
-                const classical_next = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
-                try std.testing.expectError(error.InvalidMetadataSnapshot, classical_next.requireSnapshotRetainsRotation(recovered));
-
-                entry.rotation.?.completion = .{ .selected = try RotationSelection.signHybrid(a, successor, reporter, generation, owner_root, &pq) };
-                entry.previous_selection = entry.rotation;
-                successor.rotation.previous_selected_sequence = successor.rotation.sequence;
-                successor.rotation.sequence += 1;
-                successor.rotation.predecessor_sha256 = try entry.previous_selection.?.selectionDigest(a);
-                entry.rotation = .{ .request = successor.rotation };
-                const skipped = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
-                try skipped.verifyHybridRotationProofs(a, &public);
-                try std.testing.expectError(error.InvalidMetadataSnapshot, skipped.requireSnapshotRetainsRotation(recovered));
-                entry.previous_selection.?.cutover = try RotationCutover.signHybrid(a, .{ .plan = cohort_plan, .rotation = entry.previous_selection.?.request }, reporter, generation, owner_root, &pq);
-                entry.rotation.?.request.predecessor_sha256 = try entry.previous_selection.?.selectionDigest(a);
-                const forward = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
-                try forward.verifyHybridRotationProofs(a, &public);
-                try forward.requireSnapshotRetainsRotation(recovered);
-            } else {
-                try std.testing.expectError(error.Forbidden, validateStored(a, group, address, cancelled));
-                entry.rotation.?.completion = .{ .cancel_recovered = try RotationCancellation.signHybrid(a, intent, reporter, generation, owner_root, &pq) };
-                const recovered = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
-                try recovered.verifyHybridRotationProofs(a, &public);
-            }
+            incomplete_entry = entry;
+            incomplete_entry.rotation.?.completion.cancel_recovered.hybrid.mldsa87 = null;
+            const cancelled = try std.json.Stringify.valueAlloc(scratch, incomplete_entry, .{});
+            try std.testing.expectError(error.Forbidden, validateStored(a, group, address, cancelled));
+            const recovered = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
+            try recovered.verifyHybridRotationProofs(a, &public);
         }
-        hybrid.mldsa87.?[0] ^= 1;
-        try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&public, .retained));
+        hybrid.mldsa87[0] ^= 1;
+        try std.testing.expectError(error.Forbidden, hybrid.verifyEnrollment(&public));
     }
     const journal_path = try std.fs.path.joinZ(scratch, &.{ std.fs.path.dirname(disk.path).?, "metadata" });
     {
@@ -1721,5 +1603,5 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         try std.testing.expectError(error.StoreRootEnrollmentChanged, requireInstalled(a, &txn, plan, stale, observed));
     }
     try tmp.dir.deleteFile(io, "fields.json");
-    try std.testing.expectError(error.Unavailable, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, owner_root));
+    try std.testing.expectError(error.Unavailable, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, owner_root, &pq));
 }

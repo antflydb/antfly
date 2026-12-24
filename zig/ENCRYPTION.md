@@ -478,10 +478,10 @@ evidence framing.
 
 For optional detached signatures, `Family.admit` pairs the verifier and
 signature only when both are present. It rejects a missing signature for an
-enrolled fresh proof and an unexpected signature without a verifier. The
-installation reader can also accept a retained classical acknowledgment
-that predates enrollment. A retained countersignature always requires its
-verifier. Required hybrid receipts use `Family.require` or bind a mandatory
+enrolled fresh proof and an unexpected signature without a verifier.
+Managed file installation acknowledgments always carry an ML-DSA-87
+signature. Admission, observation and recovery bind it to the enrolled
+physical root verifier. Required hybrid receipts use `Family.require` or bind a mandatory
 signature directly. The evidence borrows the key and signature until
 verification. Run `zig build antfly-metadata-proof-policy-test -Dstrip=true`
 from `zig/` to check the policy and historical receipt cases.
@@ -10181,30 +10181,19 @@ rotation at the same checkpoint only for the same cut and manifest.
 Cold startup uses the recorded sequence to locate the generation and
 checks its authenticated wrappers before admitting the primary. A later
 selection must retain a valid rotation sequence and wrapping digest.
-Metadata decoder 326 supports a cutover decision signed by the enrolled
-replica owner using its existing Ed25519 store-root identity. The proof
-binds the live reporter, installed replica,
-reservation sequence, cut, sealed manifest, and successor wrapping digest.
-The metadata transaction checks the live installation and accepts either
-cancellation or cutover for that reservation. It accepts an exact retry
-of the committed decision. Decoder 327 requires an ML-DSA-87
-countersignature when the replica's root has an enrolled verifier. Reads
-of hybrid decisions verify the signature against that enrollment, and
-metadata recovery checks the decision against the verifier in the
-snapshot. A recipient that has applied a hybrid cutover retains the exact
-decision across later snapshot installs. Even on a cold restore with no
-previous snapshot, an installation countersigned by ML-DSA-87 requires
-hybrid proofs for every retained cutover, selection and cancellation
-recovery receipt. This includes the previous selection. A replica retaining
-a countersigned cancellation also checks later reservations and any
-intervening selection for hybrid proofs when installing a snapshot.
-On a classical installation this comparison needs the older receipt.
-A cold restore cannot infer the previous cancellation after it is gone.
-A countersigned selection also requires hybrid proofs for subsequent
-rotations, including intervening rotations retained by a newer snapshot.
-This applies even when the original cutover predates enrollment.
-Historical decisions signed
-before ML-DSA enrollment remain readable. The rotation fence records the
+Managed file installation requires topology protocol 340 and an enrolled
+ML-DSA-87 verifier. The replica owner signs the installation receipt with
+its Ed25519 store root and countersigns the commitment with ML-DSA-87.
+The rotation proof binds the live reporter, installed replica, reservation
+sequence, cut, sealed manifest and successor wrapping digest. Metadata
+accepts cancellation or cutover and allows an exact retry of the decision.
+
+Live reads and cold recovery require hybrid proofs for every retained
+cutover, selection and cancellation recovery receipt, including the
+previous selection. A snapshot must preserve an applied decision and
+provide the matching enrolled verifier even on a new recipient.
+
+The rotation fence records the
 prepared successor and the retiring owner's exact committed Raft state in
 the sealed selection file. The range fence stops local progress and peer
 admission at that cut. On startup, the mount path can resolve the fence

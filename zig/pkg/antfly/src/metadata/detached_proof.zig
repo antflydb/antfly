@@ -229,15 +229,6 @@ pub const Family = enum {
     }
 };
 
-/// A stored installation can predate enrollment. Only its historical
-/// reader may accept a classical receipt with a currently enrolled verifier.
-pub const InstallationMode = enum { fresh, retained };
-
-pub fn admitInstallation(mode: InstallationMode, public: ?*const signing.PqPublicKey, encoded: *const ?EncodedSignature) !?Family.Evidence {
-    if (mode == .retained and encoded.* == null) return null;
-    return Family.install.admit(public orelse return error.Forbidden, encoded);
-}
-
 test "detached proof families preserve wire domains and reject substitution" {
     const families = comptime std.meta.tags(Family).*;
     for (families, 0..) |family, i| {

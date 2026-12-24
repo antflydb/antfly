@@ -603,9 +603,7 @@ pub const Node = struct {
         };
         var pq = try self.enrolledSigner(a, io, root.root_incarnation, ticket.installation_pq_key_id);
         defer std.crypto.secureZero(u8, &pq.seed);
-        var ack = try managed_file.Acknowledgment.fromOwner(a, owner, secret, current, registration, plan.policy_id, plan.policy_digest, plan.expected, root);
-        try ack.countersign(&pq);
-        return ack;
+        return managed_file.Acknowledgment.fromOwner(a, owner, secret, current, registration, plan.policy_id, plan.policy_digest, plan.expected, root, &pq);
     }
 };
 
