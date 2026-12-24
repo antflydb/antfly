@@ -516,15 +516,33 @@ def write_identified_batch(batch_url, group, key, count, payload, attempts, retr
 
 
 def exercise_public_cutover_traffic(
-    group, writer, reader, cutover, *, operation="relocation", clients=4, warm_seconds=0
+    group,
+    writer,
+    reader,
+    cutover,
+    *,
+    operation="relocation",
+    clients=4,
+    warm_seconds=0,
+    receipts=None,
 ):
     batch_url = writer + "/db/v1/tables/placed/batch"
     keys = [f"{operation}-{client}" for client in range(clients)]
 
+    if receipts is not None:
+        for key in keys:
+            assert key not in receipts
+            receipts[key] = []
+
     def write(key, count, payload, attempts, retries):
-        return write_identified_batch(
+        result = write_identified_batch(
             batch_url, group, key, count, payload, attempts, retries
         )
+        if receipts is not None:
+            # Only one client owns each counter, including its initial insert.
+            assert len(receipts[key]) == count
+            receipts[key].append((payload, result))
+        return result
 
     for key in keys:
         result = write(
@@ -5106,6 +5124,7 @@ def assert_initial_placement(
     read_voters=1,
     voter_rejoin=False,
     voter_replacement=None,
+    replacement_count=8,
     snapshot_repair_mib=0,
     snapshot_repair_pressure=False,
     snapshot_repair_relay=False,
@@ -9446,10 +9465,47 @@ def assert_initial_placement(
                 donor_voter, leaving = second_replacement, witness
                 activations = [ready, second_ready]
                 acknowledged = {}
+                cutover_receipts = {}
+
+                def check_cold_history(api, retry_count):
+                    assert_original_receipt(api)
+                    status, body = json_request(
+                        api + batch_path, "POST", retry_batch, headers=retry_headers
+                    )
+                    assert status == 201 and json.loads(body) == replayed_receipts[0], (
+                        status,
+                        body,
+                    )
+                    assert_mixed_document(
+                        api, retry_key, retry_count, indexed=False, cold=True
+                    )
+                    assert cutover_receipts.keys() == acknowledged.keys()
+                    for key, count in acknowledged.items():
+                        assert len(cutover_receipts[key]) == count + 1
+                        assert_mixed_document(api, key, count, indexed=False, cold=True)
+                        for sequence, (payload, expected) in enumerate(
+                            cutover_receipts[key]
+                        ):
+                            status, body = json_request(
+                                api + batch_path,
+                                "POST",
+                                payload,
+                                headers={
+                                    "Idempotency-Key": f"{group}:{key}-{sequence}"
+                                },
+                            )
+                            assert status == 201 and json.loads(body) == expected, (
+                                key,
+                                sequence,
+                                status,
+                                body,
+                                expected,
+                            )
+                        assert_mixed_document(api, key, count, indexed=False, cold=True)
+
                 # Advance through multiple generations of previously fresh
                 # donors. Every cold recovery must retain the entire history.
-                replacements = 8
-                for epoch in range(3, replacements + 1):
+                for epoch in range(3, replacement_count + 1):
                     incoming = 106 + (epoch - 3)
                     stores = register_data_root(incoming)
                     next_roster = [
@@ -9495,6 +9551,7 @@ def assert_initial_placement(
                         stores[leaving]["api_url"],
                         replace_voter,
                         operation=f"placement-churn-{epoch}",
+                        receipts=cutover_receipts,
                     )
                     activations.append(cut)
                     acknowledged.update(counts)
@@ -9542,41 +9599,7 @@ def assert_initial_placement(
                         checkpoint_dir / "quepaxa-results-prefix.v1", archived
                     )
                     for voter in quorum:
-                        api = stores[voter]["api_url"]
-                        assert_original_receipt(api)
-                        status, body = json_request(
-                            api + batch_path, "POST", retry_batch, headers=retry_headers
-                        )
-                        assert (
-                            status == 201 and json.loads(body) == replayed_receipts[0]
-                        ), (
-                            status,
-                            body,
-                        )
-                        assert_mixed_document(
-                            api, retry_key, 1, indexed=False, cold=True
-                        )
-                        for key, count in acknowledged.items():
-                            assert_mixed_document(
-                                api, key, count, indexed=False, cold=True
-                            )
-                            increment = increment_cutover_counter(key)
-                            for sequence in range(1, count + 1):
-                                status, body = json_request(
-                                    api + batch_path,
-                                    "POST",
-                                    increment,
-                                    headers={
-                                        "Idempotency-Key": f"{group}:{key}-{sequence}"
-                                    },
-                                )
-                                assert (
-                                    status == 201
-                                    and json.loads(body)["transformed"] == 1
-                                ), (key, sequence, status, body)
-                            assert_mixed_document(
-                                api, key, count, indexed=False, cold=True
-                            )
+                        check_cold_history(stores[voter]["api_url"], 1)
                     assert len(activations) == epoch
                     print(
                         f"Cold quorum verified {epoch} activations and "
@@ -9593,10 +9616,7 @@ def assert_initial_placement(
                     stores, (returning, donor_voter), read_path
                 )
                 for voter in (returning, donor_voter):
-                    api = recovered[voter]["api_url"]
-                    assert_original_receipt(api)
-                    for key, count in acknowledged.items():
-                        assert_mixed_document(api, key, count, indexed=False, cold=True)
+                    check_cold_history(recovered[voter]["api_url"], 1)
                 # Force the repaired voter to carry a new acknowledged write
                 # into a different cold majority without its repair donor.
                 fresh_headers = {"Idempotency-Key": f"{group}:after-late-repair"}
@@ -9616,7 +9636,7 @@ def assert_initial_placement(
                 )
                 for voter in (other, returning):
                     api = final[voter]["api_url"]
-                    assert_mixed_document(api, retry_key, 2, indexed=False, cold=True)
+                    check_cold_history(api, 2)
                     status, payload = json_request(
                         api + batch_path, "POST", retry_batch, headers=fresh_headers
                     )
@@ -9627,12 +9647,12 @@ def assert_initial_placement(
                     assert_mixed_document(api, retry_key, 2, indexed=False, cold=True)
                 print(
                     f"Returning voter {returning} formed a cold quorum with "
-                    f"{donor_voter} after missing {replacements - 2} live cutovers "
+                    f"{donor_voter} after missing {replacement_count - 2} live cutovers "
                     f"and recovered its next write with {other} after donor loss",
                     flush=True,
                 )
                 print(
-                    f"{replacements} replacements preserved exact receipts and every acknowledged increment on cold majorities",
+                    f"{replacement_count} replacements preserved exact receipts and every acknowledged increment on cold majorities",
                     flush=True,
                 )
             return
@@ -12499,7 +12519,12 @@ if __name__ == "__main__":
         dest="voter_replacement",
         action="store_const",
         const="repeated-compacted",
-        help="Verify compacted retirement and cold recovery across eight voter replacements",
+        help="Verify compacted retirement and cold recovery across repeated voter replacements",
+    )
+    parser.add_argument(
+        "--replacement-count",
+        type=int,
+        help="Total cutovers for --repeated-compacted-voter-replacement (default 8, minimum 3)",
     )
     qualification.add_argument(
         "--resume-voter-replacement",
@@ -12758,6 +12783,12 @@ if __name__ == "__main__":
         help="Sample data and metadata voter CPU and RSS during --mixed-rows (requires psutil)",
     )
     args = parser.parse_args()
+    if args.replacement_count is not None and (
+        args.voter_replacement != "repeated-compacted" or args.replacement_count < 3
+    ):
+        parser.error(
+            "--replacement-count requires --repeated-compacted-voter-replacement and at least 3 cutovers"
+        )
     if (
         args.snapshot_receiver_binary
         and args.voter_replacement != "live-snapshot-repair"
@@ -13149,6 +13180,7 @@ if __name__ == "__main__":
                 read_concurrency=args.mixed_read_concurrency,
                 read_voters=args.mixed_read_voters,
                 voter_rejoin=args.voter_rejoin,
+                replacement_count=args.replacement_count or 8,
                 snapshot_repair_mib=args.snapshot_repair_mib,
                 snapshot_repair_pressure=args.snapshot_repair_pressure,
                 snapshot_repair_relay=args.snapshot_repair_relay,
