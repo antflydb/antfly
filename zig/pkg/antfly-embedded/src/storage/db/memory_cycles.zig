@@ -314,6 +314,10 @@ const Sample = struct {
     source_heap: ?u64 = null,
     source_wal: ?u64 = null,
     payloads: ?u64 = null,
+    source_sessions: ?u64 = null,
+    collection_deferrals: ?u64 = null,
+    collection_mark_rows: ?u64 = null,
+    collection_bytes_written: ?u64 = null,
     collections: ?u64 = null,
     obsolete: ?u64 = null,
     lsm_memory: u64 = 0,
@@ -402,6 +406,10 @@ const Fixture = struct {
             .source_heap = if (source) |src| src.heap_bytes else null,
             .source_wal = if (source) |src| src.active_wal_bytes else null,
             .payloads = if (source) |src| src.retained_payloads else null,
+            .source_sessions = if (source) |src| src.active_sessions else null,
+            .collection_deferrals = if (source) |src| src.collection_deferrals else null,
+            .collection_mark_rows = if (source) |src| src.collection_mark_rows else null,
+            .collection_bytes_written = if (source) |src| src.collection_bytes_written else null,
             .collections = if (source) |src| src.collections else null,
             .obsolete = if (source) |src| src.obsolete_payload_debt_bytes else null,
             .lsm_memory = self.manager.sliceStats(.lsm_in_memory_state).used_bytes,
@@ -582,6 +590,53 @@ const Fixture = struct {
     }
 };
 
+fn finishCollection(db: anytype, rows: usize, cycle: usize) !void {
+    // Sync can start a bounded mark. An admitted cleanup reader can still
+    // be finishing, even with no new writes. Join only this DB's cleanup
+    // queue outside the apply lock, never revoke a live snapshot.
+    db.backend_runtime.durable_jobs.drainOwner(db.repair_cleanup_owner_id);
+    const start = platform.time.monotonicNs();
+    var last: ?[4]u64 = null;
+    var stalled: usize = 0;
+    var busy: usize = 0;
+    var turns: usize = 0;
+    while (true) {
+        const stats = (db.sourceVectorStats() catch |err| switch (err) {
+            error.StorageBusy => {
+                busy += 1;
+                if (platform.time.monotonicNs() -| start >= 30 * std.time.ns_per_s) {
+                    std.debug.print("memory_collection_busy cycle={} snapshots={} calls={}\n", .{ cycle, busy, turns });
+                    return error.StorageBusy;
+                }
+                platform.time.yieldBriefly();
+                continue;
+            },
+        }) orelse return error.MissingSourceStore;
+        if (stats.retained_payloads <= rows) return;
+        const point = [4]u64{ stats.retained_payloads, stats.collection_mark_rows, stats.collection_bytes_written, stats.collections };
+        if (last != null and std.meta.eql(last.?, point)) {
+            stalled += 1;
+        } else {
+            stalled = 0;
+            last = point;
+        }
+        if (stalled >= 1024 or platform.time.monotonicNs() -| start >= 30 * std.time.ns_per_s) {
+            std.debug.print("memory_collection_stalled cycle={} calls={} stalled={} busy={} readers={} deferrals={} marked={} written={} retained={} obsolete={}\n", .{
+                cycle,                      turns,                          stalled,                 busy,                              stats.active_sessions, stats.collection_deferrals,
+                stats.collection_mark_rows, stats.collection_bytes_written, stats.retained_payloads, stats.obsolete_payload_debt_bytes,
+            });
+            return error.CollectionDidNotFinish;
+        }
+        turns += 1;
+        // A completed cut may predate the final batch. Require the next
+        // sample to prove the live-only bound, even after a successful call.
+        if (!try db.collectSourceVectorGarbage() and stalled != 0) {
+            if (stats.active_sessions != 0) db.backend_runtime.durable_jobs.drainOwner(db.repair_cleanup_owner_id);
+            platform.time.yieldBriefly();
+        }
+    }
+}
+
 pub fn run(comptime DB: type, path: []const u8) !void {
     const rows = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_ROWS") orelse 128;
     const cycles = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_CYCLES") orelse 3;
@@ -645,16 +700,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_SYNC")) {
                 const collect = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_COLLECT");
                 try db.sync(collect);
-                if (collect and dense) {
-                    // A full sync may initiate an incremental mark. Finish it
-                    // before measuring the retained, live-only population.
-                    for (0..1024) |_| {
-                        const stats = (try db.sourceVectorStats()) orelse return error.MissingSourceStore;
-                        if (stats.retained_payloads <= rows) break;
-                        if (try db.collectSourceVectorGarbage()) break;
-                        platform.time.yieldBriefly();
-                    } else return error.CollectionDidNotFinish;
-                }
+                if (collect and dense) try finishCollection(&db, rows, cycle);
             }
             try f.sample(&db, cycle, "consolidated", null);
             // Exercise the manager's ordinary deadlines. A bounded final
