@@ -6770,6 +6770,8 @@ pub const DataServer = struct {
     distributed_read_http_executor: ?*antfly.common.http.IoHttpExecutor = null,
     lsm_maintenance_mutex: std.atomic.Mutex = .unlocked,
     lsm_maintenance_future: ?std.Io.Future(void) = null,
+    pressure_future: ?std.Io.Future(void) = null,
+    pressure_ticking: std.atomic.Value(bool) = .init(false),
     dense_publication_future: ?std.Io.Future(void) = null,
     publication_exit_test: if (@import("builtin").is_test) std.atomic.Value(bool) else void = if (@import("builtin").is_test) .init(false) else {},
     dense_publication_rounds: std.atomic.Value(u64) = .init(0),
@@ -13500,13 +13502,20 @@ pub const DataServer = struct {
             .maintenance => &self.maintenance_worker_lease,
             .store_report => &self.store_report_worker_lease,
         };
-        if (slot.* == null) slot.* = try (try self.ensureBackendRuntime()).acquireWorkers(.{
-            .capacity = switch (lane) {
-                // Builder and completed-publication consumer must progress independently.
-                .maintenance => 2,
-                .store_report => 1,
-            },
-        });
+        if (slot.* == null) {
+            const runtime = try self.ensureBackendRuntime();
+            // Reserve the optional sampler through the same bounded executor.
+            // Keep two independent slots for the builder and publication even
+            // when there is no room for the third.
+            const required: usize = if (lane == .maintenance) 2 else 1;
+            if (lane == .maintenance and self.provisioned_storage.resource_manager.monitorFilePressure()) {
+                slot.* = runtime.acquireWorkers(.{ .capacity = required + 1 }) catch |err| switch (err) {
+                    error.WorkerCapacityExceeded => null,
+                    else => return err,
+                };
+            }
+            if (slot.* == null) slot.* = try runtime.acquireWorkers(.{ .capacity = required });
+        }
         return slot.*.?.io();
     }
 
@@ -13571,6 +13580,11 @@ pub const DataServer = struct {
                 self.dense_publication_future = null;
             }
             self.lsm_maintenance_future = try io.concurrent(lsmMaintenanceWorkerMain, .{self});
+            // Optional sampling must never deny a required publication or
+            // maintenance worker. A saturated executor retains inline ticks.
+            if (self.maintenance_worker_lease.?.capacity > 2) {
+                self.pressure_future = io.concurrent(filePressureWorkerMain, .{self}) catch null;
+            }
         }
     }
 
@@ -13688,6 +13702,8 @@ pub const DataServer = struct {
             signal.notify();
             future.cancel(io);
             self.lsm_maintenance_future = null;
+            if (self.pressure_future) |*worker| worker.cancel(io);
+            self.pressure_future = null;
             self.dense_publication_future.?.cancel(io);
             self.dense_publication_future = null;
             self.detachLinkedCheckpointConsumer();
@@ -13785,6 +13801,32 @@ pub const DataServer = struct {
         return (err == error.Canceled or err == error.Cancelled) and self.lsmMaintenanceWorkerStopping();
     }
 
+    fn tickReadPressure(self: *DataServer) void {
+        const resources = &self.provisioned_storage.resource_manager;
+        if ((resources.post_ingest_read_trim or resources.rss_trim or resources.monitorFilePressure()) and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
+            // Only the manager that owns the block cache observes both
+            // foreground sessions and the corresponding write epoch.
+            if (comptime linked_storage) {
+                if (self.kernel_owner_source) |source| _ = source.trimDuringQueries();
+            } else {
+                _ = resources.trimDuringQueries();
+            }
+        }
+    }
+
+    // A compaction can spend minutes in filesystem calls. Keep the owner
+    // pressure decision current even if no other maintenance can progress.
+    // The manager rate-limits samples and rejects overlapping trim attempts.
+    fn filePressureWorkerMain(self: *DataServer) void {
+        const io = self.maintenance_worker_lease.?.io();
+        self.pressure_ticking.store(true, .release);
+        defer self.pressure_ticking.store(false, .release);
+        while (!self.lsmMaintenanceWorkerStopping()) {
+            self.tickReadPressure();
+            io.sleep(.fromMilliseconds(1000), .awake) catch return;
+        }
+    }
+
     fn lsmMaintenanceWorkerMain(self: *DataServer) void {
         var consecutive_lock_deferrals: usize = 0;
         while (!self.lsmMaintenanceWorkerStopping()) {
@@ -13793,18 +13835,7 @@ pub const DataServer = struct {
                 self.sleepLsmMaintenanceWorker();
                 continue;
             }
-            // Use the existing worker tick. Do not wake unrelated compactions
-            // just because foreground searches prevent a normal idle trim.
-            const resources = &self.provisioned_storage.resource_manager;
-            if ((resources.post_ingest_read_trim or resources.rss_trim or resources.monitorFilePressure()) and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
-                // Only the manager that owns the block cache observes both
-                // foreground sessions and the corresponding write epoch.
-                if (comptime linked_storage) {
-                    if (self.kernel_owner_source) |source| _ = source.trimDuringQueries();
-                } else {
-                    _ = resources.trimDuringQueries();
-                }
-            }
+            if (!self.pressure_ticking.load(.acquire)) self.tickReadPressure();
             // Consume accepted work only when its retry boundary is eligible.
             const woke = self.lsm_maintenance_wake.swap(false, .acq_rel);
             if (!woke and !self.backgroundMaintenanceDue(now_ns)) {
@@ -61902,6 +61933,7 @@ fn consumerTests() type {
             server.vector_block_maintenance_next_eligible_ns.store(100, .release);
             try std.testing.expect(!server.resourcePressureDefersMaintenanceWake(100));
 
+            manager.lifetimes.io_signal = true;
             // Completed publications have a joined consumer independent of the
             // pressure-deferred LSM task. An empty round must not start a build.
             server.lsm_maintenance_next_eligible_ns.store(0, .release);
@@ -61910,7 +61942,9 @@ fn consumerTests() type {
             try std.testing.expect(server.dense_publication_future != null);
             server.provisioned_storage.resource_manager.dense_checkpoint_ready.notify();
             const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-            while (server.dense_publication_rounds.load(.acquire) == 0) {
+            try std.testing.expectEqual(3, server.maintenance_worker_lease.?.capacity);
+            try std.testing.expect(server.pressure_future != null);
+            while (!server.pressure_ticking.load(.acquire) or server.dense_publication_rounds.load(.acquire) == 0) {
                 if (platform_time.monotonicNs() >= deadline) return error.TestUnexpectedResult;
                 try std.testing.io.sleep(.fromMilliseconds(1), .awake);
             }
@@ -61931,6 +61965,8 @@ fn consumerTests() type {
             try server.startLsmMaintenanceWorker();
             try std.testing.expect(server.lsm_maintenance_future == null);
             try std.testing.expect(server.dense_publication_future == null);
+            try std.testing.expect(server.pressure_future == null);
+            try std.testing.expect(!server.pressure_ticking.load(.acquire));
             try std.testing.expect(server.maintenance_worker_lease != null);
             // Producers can finish after this consumer shuts down, without retaining
             // a dead I/O runtime or a callback into the DataServer.

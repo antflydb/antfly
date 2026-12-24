@@ -932,6 +932,20 @@ controlled. Use `antfly_memory_*_total` to distinguish pressure samples,
 admission decisions and skipped, ineffective or successful trim attempts.
 Compare these counters across the same process lifetime.
 
+For the pressure experiments, the data server reserves a third maintenance
+worker slot when capacity allows. The sampler runs once a second even if a
+checkpoint occupies the LSM worker. When the third slot is unavailable,
+sampling stays on the LSM worker. The owner gate still applies and reading
+cache blocks never opens procfs. After ten seconds without a new sample,
+cache misses resume normal admission, scratch returns to its ordinary limit,
+and fault-rate gauges return to zero. Two fresh high intervals are needed
+after a long gap before pressure can restrict admission again.
+
+To detect a stalled sampler, compare the pressure decision totals at the
+start and end of each long read pass. Check whether first-touch bypasses
+continued to climb while all the decision counters stayed unchanged. Include
+pre-restart repetitions and compare the same ordered results after recovery.
+
 During owner diagnostics, `antfly_probe_medium_*_bytes` and
 `antfly_probe_large_*_bytes` group live requests by the allocating
 thread's active scope. Nested reads override the outer label. A
