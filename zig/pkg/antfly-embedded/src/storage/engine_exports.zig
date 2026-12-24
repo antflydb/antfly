@@ -2595,11 +2595,24 @@ fn getDescriptor() callconv(.c) *const engine.Descriptor {
 }
 const pipeline_metrics = @import("antfly_platform").document_pipeline_metrics;
 
+// The server owns the allocator wrapper, while the engine owns these
+// thread-local scopes and process counters in native split builds.
+fn allocationScope() callconv(.c) u8 {
+    return @backingInt(@import("linked_allocation_probe.zig").Probe.current);
+}
+
+fn postingMemorySnapshot(out: *[6]u64) callconv(.c) void {
+    const hbc = @import("hbc_adapter.zig");
+    out.* = hbc.postingMemory() ++ [_]u64{ hbc.hotPostingBytes(), hbc.retainedWorkspaceBytes() };
+}
+
 fn pipelineMetricsSnapshot(out: *pipeline_metrics.Snapshot) callconv(.c) void {
     out.* = pipeline_metrics.snapshot();
 }
 
 comptime {
+    @export(&allocationScope, .{ .name = "antfly_storage_engine_allocation_scope_v1", .visibility = .hidden });
+    @export(&postingMemorySnapshot, .{ .name = "antfly_storage_engine_posting_memory_v1", .visibility = .hidden });
     @export(&pipelineMetricsSnapshot, .{ .name = "antfly_storage_engine_pipeline_metrics_v1", .visibility = .hidden });
     for (@typeInfo(engine.VTable).@"struct".field_names) |name| {
         const Accessor = struct {

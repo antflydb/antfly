@@ -15849,6 +15849,19 @@ pub const DB = struct {
         return artifact;
     }
 
+    /// Only consult the other archive in split native builds. The caller
+    /// already includes local counters and owns the probe for this context.
+    pub fn physicalAllocationScope() ?*const fn () callconv(.c) u8 {
+        if (comptime storage_engine.enabled) return &storage_engine.antfly_storage_engine_allocation_scope_v1;
+        return null;
+    }
+
+    pub fn physicalPostingMemory() [6]u64 {
+        var bytes: [6]u64 = @splat(0);
+        if (comptime storage_engine.enabled) storage_engine.antfly_storage_engine_posting_memory_v1(&bytes);
+        return bytes;
+    }
+
     /// Metrics recorded by replay belong to the physical engine, which is
     /// independently compiled in native server builds.
     pub fn mergePhysicalPipelineMetrics(output: *@import("antfly_platform").document_pipeline_metrics.Snapshot) !void {

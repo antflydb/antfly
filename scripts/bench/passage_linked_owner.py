@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exercise allocation scopes in the split Linux server using only generated data."""
+
+import argparse
+import base64
+import hashlib
+import http.client
+import json
+import os
+import random
+import re
+import secrets
+import subprocess
+import time
+from pathlib import Path
+
+SCOPES = (
+    "ingestion",
+    "dense_replay",
+    "text_replay",
+    "checkpoint",
+    "query",
+    "lsm_read",
+    "source",
+)
+
+
+def sample(text):
+    values = {}
+    for line in text.splitlines():
+        name, _, value = line.partition(" ")
+        if re.fullmatch(
+            r"antfly_(?:probe_(?:medium|large)_[a-z_]+_bytes|probe_unclassified_bytes|"
+            r"dense_probe_(?:enabled|live_bytes|small_bytes|medium_bytes|large_bytes)|"
+            r"dense_(?:hot_posting|idle_workspace)_bytes|posting_live_(?:roots|blob_bytes))",
+            name,
+        ):
+            if name in values or not value.isdigit():
+                raise ValueError("invalid counter " + name)
+            values[name] = int(value)
+    if values.get("antfly_dense_probe_enabled") != 1:
+        raise ValueError("linked allocation probe unavailable")
+    categories = ("medium", "large")
+    named = 0
+    for size in categories:
+        for key in SCOPES:
+            named += values[f"antfly_probe_{size}_{key}_bytes"]
+    total = sum(values[f"antfly_dense_probe_{s}_bytes"] for s in categories)
+    other = sum(values[f"antfly_probe_{s}_other_bytes"] for s in categories)
+    missed = values["antfly_probe_unclassified_bytes"]
+    return {
+        "by_scope": {
+            scope: sum(
+                values[f"antfly_probe_{size}_{scope}_bytes"] for size in categories
+            )
+            for scope in SCOPES
+        },
+        "live": values["antfly_dense_probe_live_bytes"],
+        "medium": values["antfly_dense_probe_medium_bytes"],
+        "large": values["antfly_dense_probe_large_bytes"],
+        "named": named,
+        "other": other,
+        "missed": missed,
+        "skew": total - named - other - missed,
+        "posting": values["antfly_dense_hot_posting_bytes"],
+        "idle_workspace": values["antfly_dense_idle_workspace_bytes"],
+        "roots": values["antfly_posting_live_roots"],
+        "blobs": values["antfly_posting_live_blob_bytes"],
+    }
+
+
+def run(args, dense):
+    def docker(*parts, **kwargs):
+        return subprocess.check_output(
+            ["docker", "--context", args.context, *parts], text=True, **kwargs
+        ).strip()
+
+    secret = secrets.token_urlsafe(32)
+    auth = "Basic " + base64.b64encode(("admin:" + secret).encode()).decode()
+    image = docker("image", "inspect", "-f", "{{.Id}}", "busybox:1.36")
+    container = docker(
+        "create",
+        "--memory",
+        "3g",
+        "--cpus",
+        "4",
+        "--ulimit",
+        "nofile=65536:65536",
+        "-e",
+        "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD",
+        "-e",
+        "ANTFLY_BENCH_OWNER_ALLOCATIONS=1",
+        "-p",
+        "127.0.0.1::8080",
+        "-p",
+        "127.0.0.1::4200",
+        image,
+        "/antfly",
+        "standalone",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8080",
+        "--auth",
+        "true",
+        "--health",
+        "true",
+        "--health-port",
+        "4200",
+        "--data-dir",
+        "/data",
+        env=dict(os.environ, ANTFLY_BOOTSTRAP_ADMIN_PASSWORD=secret),
+    )
+    try:
+        docker("cp", str(args.binary.resolve()), container + ":/antfly")
+        docker("start", container)
+        ports = {}
+        for port in (8080, 4200):
+            address = docker("port", container, f"{port}/tcp")
+            if not re.fullmatch(r"127\.0\.0\.1:\d+", address):
+                raise ValueError("expected loopback port")
+            ports[port] = int(address.split(":")[1])
+
+        def request(path, obj=None):
+            health = path == "/metrics"
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", ports[4200 if health else 8080], timeout=60
+            )
+            try:
+                conn.request(
+                    "GET" if obj is None else "POST",
+                    path,
+                    None if obj is None else json.dumps(obj).encode(),
+                    {}
+                    if health
+                    else {"Authorization": auth, "Content-Type": "application/json"},
+                )
+                r = conn.getresponse()
+                if not 200 <= r.status < 300:
+                    raise RuntimeError(f"HTTP {r.status}")
+                return sample(r.read().decode()) if health else json.loads(r.read())
+            finally:
+                conn.close()
+
+        def wait_for(check):
+            end = time.monotonic() + args.timeout
+            while time.monotonic() < end:
+                if check():
+                    return
+                time.sleep(1)
+            raise TimeoutError("startup or indexing deadline")
+
+        def up():
+            try:
+                request("/db/v1/tables")
+                return True
+            except (OSError, http.client.HTTPException, RuntimeError):
+                return False
+
+        wait_for(up)
+        table = "/db/v1/tables/memprobe"
+        schema = {
+            "type": "object",
+            "additionalProperties": True,
+            "properties": {
+                "body": {"type": "string", "x-antfly-field": {"type": "text"}}
+            },
+        }
+        info = request(
+            table,
+            {
+                "num_shards": 1,
+                "schema": {
+                    "default_type": "default",
+                    "document_schemas": {"default": {"schema": schema}},
+                },
+            },
+        )
+        names = ["full_text_index_v" + str(info["schema"]["version"])]
+        if dense:
+            names.append("vec")
+            request(
+                table + "/indexes/vec",
+                {
+                    "type": "embeddings",
+                    "dimension": 768,
+                    "external": True,
+                    "distance_metric": "cosine",
+                    "quantization_bits": 4,
+                },
+            )
+
+        def ready():
+            return all(
+                request(table + "/indexes/" + name)["status"]["total_indexed"]
+                == args.rows
+                for name in names
+            )
+
+        rng = random.Random(17)
+        timeline = {}
+        for start in range(0, args.rows, 128):
+            docs = {}
+            for k in range(start, start + 128):
+                doc = {"body": ("sample passage " + str(k) + " ") * 44}
+                if dense:
+                    doc["_embeddings"] = {
+                        "vec": [round(rng.uniform(-1, 1), 4) for _ in range(768)]
+                    }
+                docs[str(k)] = doc
+            result = request(table + "/batch", {"inserts": docs, "sync_level": "write"})
+            if result.get("status") != "committed":
+                raise ValueError("missing acknowledgement")
+            if (start + 128) % 4096 == 0:
+                timeline[str(start + 128)] = request("/metrics")
+        wait_for(ready)
+        # Allow the server's normal stats sampler to observe each boundary.
+        time.sleep(12)
+        timeline["indexed"] = request("/metrics")
+        for _ in range(args.polls):
+            if not ready():
+                raise ValueError("indexed count changed without a write")
+        time.sleep(12)
+        timeline["idle"] = request("/metrics")
+        return timeline
+    finally:
+        docker("rm", "-f", "-v", container)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("binary", type=Path)
+    p.add_argument("--context", default="default")
+    p.add_argument("--rows", type=int, default=16384)
+    p.add_argument("--polls", type=int, default=64)
+    p.add_argument("--timeout", type=int, default=180)
+    p.add_argument("--require-attribution", action="store_true")
+    args = p.parse_args()
+    if not (
+        4096 <= args.rows <= 65536
+        and args.rows % 128 == 0
+        and 0 <= args.polls <= 1000
+        and args.timeout > 0
+    ):
+        p.error(
+            "expected 4096–65536 rows in whole 128-row batches, 0–1000 polls and positive timeout"
+        )
+    with args.binary.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    for dense in (False, True):
+        series = run(args, dense)
+        print(
+            json.dumps(
+                {
+                    "dense": dense,
+                    "sha256": digest,
+                    "rows": args.rows,
+                    "polls": args.polls,
+                    "bytes_and_counts": series,
+                }
+            ),
+            flush=True,
+        )
+        if (
+            dense
+            and args.require_attribution
+            and not any(x["named"] for x in series.values())
+        ):
+            raise SystemExit("no named allocation scope observed on the dense path")
+
+
+if __name__ == "__main__":
+    main()

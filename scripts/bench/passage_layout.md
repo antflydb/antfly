@@ -960,3 +960,26 @@ was 275–278 MiB with packing and 319–329 MiB without it. By cycle three
 the ranges overlapped at 679–757 and 680–807 MiB respectively. Both
 orders returned to zero tracked bytes on close. Use these as a reason
 to check reclamation across cycles before considering a default change.
+
+### Check allocation scopes in the linked Linux server
+
+Use Python 3.11+, a local Docker context with the matching platform and a local
+busybox:1.36 image. Run from the repository root with the stripped static Linux
+binary. This uses two disposable containers in sequence and only synthetic data.
+
+```sh
+python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
+  --rows 8192 --polls 64 --require-attribution
+```
+
+Compare text alone and text plus four-bit dense replay. Both arms wait for every
+index to reach the inserted row count, repeat status calls without writing, then
+sample idle memory. The check fails if the dense arm never reports any named
+scope. This catches split builds that read the wrong thread-local context.
+
+The allocation probe classifies requested bytes above 32 KiB by their scope at
+allocation. Small allocations contribute to live bytes only. Other means a
+tracked allocation outside a named scope. Missed counts bytes the bounded table
+could not tag. Concurrent samples can have nonzero skew. Posting and workspace
+counters overlap these totals. Compare with anonymous RSS separately and keep
+instrumentation out of timing controls.

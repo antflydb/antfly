@@ -1,0 +1,77 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import unittest
+
+from passage_linked_owner import SCOPES, sample
+
+
+def metrics():
+    values = {
+        "dense_probe_enabled": 1,
+        "dense_probe_live_bytes": 659,
+        "dense_probe_small_bytes": 9,
+        "dense_probe_medium_bytes": 620,
+        "dense_probe_large_bytes": 30,
+        "probe_unclassified_bytes": 2,
+        "dense_hot_posting_bytes": 20,
+        "dense_idle_workspace_bytes": 23,
+        "posting_live_roots": 6,
+        "posting_live_blob_bytes": 102,
+    }
+    for size in ("medium", "large"):
+        for name in (*SCOPES, "other"):
+            values[f"probe_{size}_{name}_bytes"] = 0
+    values.update(
+        probe_medium_dense_replay_bytes=600,
+        probe_large_dense_replay_bytes=12,
+        probe_large_text_replay_bytes=18,
+        probe_medium_other_bytes=18,
+    )
+    return "".join(f"antfly_{key} {value}\n" for key, value in values.items())
+
+
+class LinkedOwnerTest(unittest.TestCase):
+    def test_scope_and_unknowns(self):
+        r = sample(metrics())
+        self.assertEqual(r["by_scope"]["dense_replay"], 612)
+        self.assertEqual(
+            (r["named"], r["other"], r["missed"], r["skew"]), (630, 18, 2, 0)
+        )
+        self.assertEqual(
+            (r["posting"], r["idle_workspace"], r["roots"], r["blobs"]),
+            (20, 23, 6, 102),
+        )
+
+    def test_skew_is_not_assigned_to_a_scope(self):
+        self.assertEqual(
+            sample(metrics().replace("medium_bytes 620", "medium_bytes 619"))["skew"],
+            -1,
+        )
+
+    def test_unavailable_and_duplicate(self):
+        for text in (
+            metrics().replace("enabled 1", "enabled 0"),
+            metrics() * 2,
+            metrics().replace("roots 6", "roots -1"),
+        ):
+            with self.assertRaises(ValueError):
+                sample(text)
+        with self.assertRaises(KeyError):
+            sample(metrics().replace("probe_large_checkpoint_bytes", "unknown"))
+
+
+if __name__ == "__main__":
+    unittest.main()
