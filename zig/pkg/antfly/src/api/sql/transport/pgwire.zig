@@ -1923,10 +1923,13 @@ pub const Adapter = struct {
         // Neither a startup username nor database name creates authority.
         if (self.server.tenantProfile()) |profile| if (!profile.pgwire_reads) return error.Unauthorized;
         const manager = self.server.cfg.user_manager;
-        if (username.len == 0 or username.len > 256 or password.len > (if (std.mem.eql(u8, username, trusted_principal_username)) max_trusted_principal_bytes else @as(usize, 4096))) return error.Unauthorized;
-        const credential = if (std.mem.eql(u8, username, trusted_principal_username)) blk: {
+        const trusted = std.mem.eql(u8, username, trusted_principal_username);
+        const oauth = self.server.cfg.oauth_verifier != null and (std.mem.eql(u8, username, "__antfly_oauth__") or std.mem.eql(u8, username, "__antfly_oauth_sasl__"));
+        const limit: usize = if (trusted) max_trusted_principal_bytes else if (oauth) wire.max_oauth_token_bytes else 4096;
+        if (username.len == 0 or username.len > 256 or password.len > limit) return error.Unauthorized;
+        const credential = if (trusted) blk: {
             break :blk try Credential.authenticateTrusted(alloc, self.server, manager, password);
-        } else if (self.server.cfg.oauth_verifier != null and (std.mem.eql(u8, username, "__antfly_oauth__") or std.mem.eql(u8, username, "__antfly_oauth_sasl__"))) blk: {
+        } else if (oauth) blk: {
             break :blk try Credential.authenticateOAuth(alloc, self.server, password);
         } else try Credential.authenticate(alloc, manager orelse return error.Unauthorized, username, password);
         errdefer Credential.release(credential, alloc);
@@ -3610,6 +3613,11 @@ const Credential = struct {
     }
 
     fn grantRevision(self: *const Credential) u64 {
+        if (self.oauth_revision) |revision| {
+            const admitted = self.trusted_identity orelse return 0;
+            const mapped = admitted.oauth_policy orelse return 0;
+            return if (mapped.watch.current()) revision else 0;
+        }
         return if (self.manager) |m| m.authorization_revision.load(.acquire) else 0;
     }
 

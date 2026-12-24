@@ -16,6 +16,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
+import { runWithTransaction } from "@better-auth/core/context";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { scim } from "@better-auth/scim";
 import { sso } from "@better-auth/sso";
@@ -288,6 +289,25 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
       user: { id: account },
       provider: { providerId: "provider", organizationId: "org" },
     });
+    // A rejected user deletion and a later rollback in an outer transaction
+    // must leave the database projection and native account untouched.
+    const beforeDelete = changes.length;
+    database.exec(`CREATE TRIGGER reject_delete BEFORE DELETE ON user
+      BEGIN SELECT RAISE(ABORT,'delete rejected'); END`);
+    try {
+      await expect(ctx.internalAdapter.deleteUser(account)).rejects.toThrow();
+    } finally {
+      database.exec("DROP TRIGGER reject_delete");
+    }
+    await expect(
+      runWithTransaction(ctx.adapter, async () => {
+        await ctx.internalAdapter.deleteUser(account);
+        throw Error("cancel deletion");
+      })
+    ).rejects.toThrow("cancel deletion");
+    expect(await ctx.internalAdapter.findUserById(account)).toBeTruthy();
+    expect(await enterprise.flush()).toBe(0);
+    expect(changes).toHaveLength(beforeDelete);
     // A rolled back SSO login must publish nothing.
     const n = changes.length;
     await expect(
@@ -451,6 +471,15 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     expect(changes.slice(operations)).toContain("revoke_credentials");
     // Ordinary session logout also records the intent before the delete.
     const logout = await ctx.internalAdapter.createSession(account);
+    database.exec(`CREATE TRIGGER reject_logout BEFORE DELETE ON session
+      BEGIN SELECT RAISE(ABORT,'logout rejected'); END`);
+    try {
+      await expect(ctx.internalAdapter.deleteSession(logout.token)).rejects.toThrow();
+    } finally {
+      database.exec("DROP TRIGGER reject_logout");
+    }
+    expect(await ctx.internalAdapter.findSession(logout.token)).toBeTruthy();
+    expect(await replica.flush(account)).toBe(0);
     unavailable = true;
     await expect(ctx.internalAdapter.deleteSession(logout.token)).rejects.toThrow();
     expect(await ctx.internalAdapter.findSession(logout.token)).toBeNull();
@@ -514,6 +543,18 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
     );
     expect(changes).toContain("deactivate_user");
     await expect(grant()).rejects.toThrow();
+
+    // Once deletion commits, a new worker can deliver the disable even if
+    // the original request lost access to Antfly after committing.
+    await replay(true);
+    await enterprise.flush(account);
+    unavailable = true;
+    await expect(ctx.internalAdapter.deleteUser(account)).rejects.toThrow();
+    expect(await ctx.internalAdapter.findUserById(account)).toBeNull();
+    unavailable = false;
+    const afterDelete = changes.length;
+    await replica.flush(account);
+    expect(changes.slice(afterDelete)).toContain("deactivate_user");
   } finally {
     database.close();
   }

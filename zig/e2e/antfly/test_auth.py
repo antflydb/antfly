@@ -2055,7 +2055,11 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
             "issuer": "https://id.example",
             "audience": "antfly",
             "jwks_file": str(jwks),
-            "mappings": [{"group": "engineering", "role": role}],
+            "mappings": [{"group": "engineering", "role": role}]
+            + [
+                {"group": "engineering", "role": f"role:additional-{i}"}
+                for i in range(128)
+            ],
             "attributes": ["attr_region"],
             "table_grants": [
                 {"role": role, "table": table, "operation": "read"}
@@ -2252,13 +2256,14 @@ def test_standalone_oauth_role_and_rotation(tmp_path):
                     == 401
                 )
 
+                wide = (tmp_path / "wide.jwt").read_text()
                 for mode in ["explicit", "discovery"]:
                     subprocess.run(
                         [str(helper), mode],
                         env={
                             **os.environ,
                             "PGPORT": str(pg_port),
-                            "ANTFLY_TEST_TOKEN": token,
+                            "ANTFLY_TEST_TOKEN": wide,
                         },
                         check=True,
                         timeout=15,
@@ -2373,11 +2378,27 @@ def test_standalone_oauth_transactions(tmp_path):
         def ids(conn):
             return conn.execute("SELECT id FROM tx_rows ORDER BY id").fetchall()
 
+        wide = (tmp_path / "wide.jwt").read_text()
+        assert 4096 < len(wide) <= 16384
+        assert requests.get(
+            server.url + "/auth/v1/me",
+            headers={"Authorization": "Bearer " + wide},
+            timeout=15,
+        ).ok
+        with connect(wide) as reader:
+            assert ids(reader) == []
         with connect(token) as writer, connect(token) as observer:
             writer.execute("INSERT INTO tx_rows (id,region) VALUES (1,'west')")
             assert ids(writer) == [(1,)]
             assert ids(observer) == []
             observer.rollback()
+            # Unrelated native changes must leave a staged OAuth write valid.
+            admin.post("/auth/v1/users/admin/api-keys", {"name": "integration-only"})
+            admin.post("/auth/v1/users/unrelated", {"password": "password123"})
+            admin.put(
+                "/auth/v1/subjects/role:unrelated/row-filters/tx_rows",
+                {"term": {"region": "north"}},
+            )
             writer.commit()
             assert ids(observer) == [(1,)]
             observer.commit()

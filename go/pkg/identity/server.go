@@ -519,7 +519,7 @@ func (s *Service) prepareToken(ctx context.Context, d Device, refreshing bool) (
 		return Identity{}, "", ErrInvalidGrant
 	}
 	token, err := s.issuer.Issue(user, client, issued)
-	if err != nil || token == "" || len(token) > 4096 {
+	if err != nil || token == "" || len(token) > MaxAccessTokenBytes {
 		return Identity{}, "", ErrUnavailable
 	}
 	return user, token, nil

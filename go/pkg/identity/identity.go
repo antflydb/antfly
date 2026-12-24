@@ -92,6 +92,9 @@ func (i Issuer) PublicKey() jose.JSONWebKey {
 	return k
 }
 
+// MaxAccessTokenBytes is the raw bearer budget shared by HTTP and pgwire.
+const MaxAccessTokenBytes = 16 << 10
+
 const Lifetime = 5 * time.Minute
 
 func (i Issuer) Issue(user Identity, client string, now time.Time) (string, error) {

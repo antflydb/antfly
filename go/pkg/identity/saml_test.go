@@ -239,7 +239,32 @@ func TestSAMLDeviceAssertion(t *testing.T) {
 			t.Fatal("refresh family survived replay", err)
 		}
 	}
+	// Exercise the portable issuer with realistic, high-cardinality claims.
+	var wide string
+	if cfg.DirectoryFile != "" {
+		groups := make([]string, 100)
+		for i := range groups {
+			groups[i] = RandomID()
+		}
+		s.assignments.Manual = map[string][]string{d.UserID: groups}
+		_, wide, err = s.prepareToken(t.Context(), *d, false)
+		if err != nil || len(wide) <= 4096 || len(wide) > MaxAccessTokenBytes {
+			t.Fatalf("wide access token length %d: %v", len(wide), err)
+		}
+		for i := range groups {
+			groups[i] += RandomID() + RandomID() + RandomID()
+		}
+		if _, _, err := s.prepareToken(t.Context(), *d, false); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("oversized access token: %v", err)
+		}
+		delete(s.assignments.Manual, d.UserID)
+	}
 	if path := os.Getenv("ANTFLY_TEST_FIXTURE_DIR"); path != "" {
+		if wide != "" {
+			if err := os.WriteFile(filepath.Join(path, "wide.jwt"), []byte(wide), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		jwks := httptest.NewRecorder()
 		s.ServeHTTP(jwks, httptest.NewRequest("GET", "/jwks", nil))
 		if jwks.Code != 200 {

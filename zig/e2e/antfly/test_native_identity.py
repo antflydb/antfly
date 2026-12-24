@@ -191,6 +191,10 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
         admin.post(
             "/sql", {"statement": "CREATE TABLE managed_rows (id BIGINT PRIMARY KEY)"}
         )
+        admin.create_table("private_rows")
+        listing = AuthApi(server.api_url, server)
+        listing.s.headers.update(auth)
+        assert [table["name"] for table in listing.get("/tables")] == ["managed_rows"]
         change = {
             "expected_revision": response.json()["revision"],
             "operation_id": secrets.token_hex(16),
@@ -248,6 +252,9 @@ def test_managed_identity_across_issuer_replicas(tmp_path):
             stale = requests.get(server.url + "/auth/v1/me", headers=auth, timeout=5)
             assert stale.status_code == 401
             assert stale.headers["X-Antfly-Auth-Error"] == "stale_authorization"
+            assert (
+                listing.request_raw("GET", "/tables").status_code == stale.status_code
+            )
             with pytest.raises(psycopg.OperationalError, match="authorization changed"):
                 connect()
             assert guarded_observation(guard) == 409

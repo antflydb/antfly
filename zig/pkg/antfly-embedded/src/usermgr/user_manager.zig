@@ -531,14 +531,118 @@ pub const UserManager = struct {
     // or policy write, including a multi-step write that fails partway through.
     authorization_revision: std.atomic.Value(u64) = .init(1),
     mapped_policy: ?*MappedPolicy = null,
+    mapped_revision: std.atomic.Value(u64) = .init(1),
+    watch_mutex: std.Io.Mutex = .init,
+    watched: std.StringHashMapUnmanaged(struct { refs: usize, changed: u64 }) = .empty,
     lifecycle_hook: ?AuthLifecycleHook = null,
 
     fn finishAuthorizationWrite(self: *UserManager, io: std.Io) void {
-        const retired = self.mapped_policy;
-        self.mapped_policy = null;
+        self.finishSubjectWrite(io, null);
+    }
+
+    // Writers hold mutation_mutex before watch_mutex. Readers never take
+    // mutation_mutex while watching, even when checking a managed binding.
+    fn finishSubjectWrite(self: *UserManager, io: std.Io, subject: ?[]const u8) void {
+        var retired: ?*MappedPolicy = null;
+        if (subject) |name| {
+            if (MappedPolicy.roleName(name) or std.mem.startsWith(u8, name, "oauth:")) {
+                retired = self.mapped_policy;
+                self.mapped_policy = null;
+                self.watch_mutex.lockUncancelable(io);
+                const revision = self.mapped_revision.load(.monotonic) + 1;
+                if (self.watched.getPtr(name)) |entry| entry.changed = revision;
+                self.mapped_revision.store(revision, .release);
+                self.watch_mutex.unlock(io);
+            }
+        }
         _ = self.authorization_revision.fetchAdd(1, .release);
         self.mutation_mutex.unlock(io);
         if (retired) |graph| graph.release();
+    }
+
+    // Intern only live dependencies. A write costs one lookup regardless of
+    // fanout. An unchanged admission costs one atomic revision check. After a
+    // write each admission checks its own closure once, including missing
+    // roots, transitive parents and the reserved local username. A change
+    // followed by a revert still retires the old admission.
+    pub const MappedWatch = struct {
+        manager: *UserManager,
+        names: [][]const u8,
+        revision: u64,
+        checked: std.atomic.Value(u64),
+        refs: std.atomic.Value(usize) = .init(1),
+
+        pub fn current(self: *MappedWatch) bool {
+            const manager = self.manager;
+            if (self.checked.load(.acquire) == manager.mapped_revision.load(.acquire)) return true;
+            var receiver = manager.io_borrow.receive() catch @panic("invalid UserManager executor");
+            const io = receiver.io();
+            manager.watch_mutex.lockUncancelable(io);
+            defer manager.watch_mutex.unlock(io);
+            const latest = manager.mapped_revision.load(.monotonic);
+            for (self.names) |name| {
+                if (manager.watched.get(name).?.changed > self.revision) return false;
+            }
+            self.checked.store(latest, .release);
+            return true;
+        }
+
+        pub fn retain(self: *MappedWatch) void {
+            _ = self.refs.fetchAdd(1, .monotonic);
+        }
+
+        pub fn release(self: *MappedWatch) void {
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            const manager = self.manager;
+            var receiver = manager.io_borrow.receive() catch @panic("invalid UserManager executor");
+            const io = receiver.io();
+            manager.watch_mutex.lockUncancelable(io);
+            manager.unwatch(self.names);
+            manager.watch_mutex.unlock(io);
+            manager.alloc.free(self.names);
+            manager.alloc.destroy(self);
+        }
+    };
+
+    fn unwatch(self: *UserManager, names: []const []const u8) void {
+        for (names) |name| {
+            const entry = self.watched.getPtr(name).?;
+            entry.refs -= 1;
+            if (entry.refs == 0) {
+                std.debug.assert(self.watched.remove(name));
+                self.alloc.free(name);
+            }
+        }
+    }
+
+    pub fn watchMapped(self: *UserManager, revision: u64, username: []const u8, roles: []const []const u8) !*MappedWatch {
+        const watch = try self.alloc.create(MappedWatch);
+        errdefer self.alloc.destroy(watch);
+        const names = try self.alloc.alloc([]const u8, roles.len + 1);
+        errdefer self.alloc.free(names);
+        var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
+        const io = receiver.io();
+        self.watch_mutex.lockUncancelable(io);
+        defer self.watch_mutex.unlock(io);
+        // Close the race between resolving the graph and subscribing.
+        if (self.mapped_revision.load(.monotonic) != revision) return error.StaleAuthorization;
+        var registered: usize = 0;
+        errdefer self.unwatch(names[0..registered]);
+        for (names, 0..) |*slot, i| {
+            const name = if (i == 0) username else roles[i - 1];
+            if (self.watched.getEntry(name)) |entry| {
+                entry.value_ptr.refs += 1;
+                slot.* = entry.key_ptr.*;
+            } else {
+                const owned = try self.alloc.dupe(u8, name);
+                errdefer self.alloc.free(owned);
+                try self.watched.putNoClobber(self.alloc, owned, .{ .refs = 1, .changed = revision });
+                slot.* = owned;
+            }
+            registered += 1;
+        }
+        watch.* = .{ .manager = self, .names = names, .revision = revision, .checked = .init(revision) };
+        return watch;
     }
 
     pub fn setLifecycleHook(self: *UserManager, hook: ?AuthLifecycleHook) void {
@@ -631,6 +735,8 @@ pub const UserManager = struct {
     }
 
     pub fn deinit(self: *UserManager) void {
+        std.debug.assert(self.watched.count() == 0);
+        self.watched.deinit(self.alloc);
         if (self.mapped_policy) |graph| graph.release();
         self.enforcer.deinit();
         var it = self.users.iterator();
@@ -676,7 +782,9 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.finishAuthorizationWrite(io);
+        const present = self.users.contains(username);
+        const count = self.enforcer.policies.items.len;
+        defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
         return try self.createUserWithMetadataUnlocked(username, password, initial_policies, metadata_json);
     }
 
@@ -874,7 +982,7 @@ pub const UserManager = struct {
         for (roots) |root| {
             if (!MappedPolicy.roleName(root) or self.users.contains(root)) return error.Unauthorized;
         }
-        const revision = self.authorization_revision.load(.acquire);
+        const revision = self.mapped_revision.load(.acquire);
         if (self.mapped_policy == null) self.mapped_policy = try MappedPolicy.build(self, revision);
         const graph = self.mapped_policy.?;
         std.debug.assert(graph.revision == revision);
@@ -973,7 +1081,9 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.finishAuthorizationWrite(io);
+        const present = self.users.contains(username);
+        const count = self.enforcer.policies.items.len;
+        defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
         const instance_id = self.user_instances.get(username) orelse return error.UserNotFound;
         if (self.personal_grant_revoker) |revoker| {
             if (!revoker.revoke_fn(revoker.ptr, instance_id)) return error.PersonalGrantRevocationFailed;
@@ -1032,7 +1142,8 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.finishAuthorizationWrite(io);
+        const count = self.enforcer.policies.items.len;
+        defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len) subject else null);
         return try self.addPermissionToSubjectUnlocked(subject, permission);
     }
 
@@ -1183,7 +1294,8 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.finishAuthorizationWrite(io);
+        const count = self.enforcer.policies.items.len;
+        defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len) subject else null);
         return try self.addRoleToSubjectUnlocked(subject, role);
     }
 
@@ -1206,7 +1318,8 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.finishAuthorizationWrite(io);
+        const count = self.enforcer.policies.items.len;
+        defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len) subject else null);
         return try self.removeRoleFromSubjectUnlocked(subject, role);
     }
 
@@ -1569,13 +1682,22 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.finishAuthorizationWrite(io);
-        return try self.setSubjectRowFilterUnlocked(subject, table, filter_json);
+        var changed = false;
+        defer self.finishSubjectWrite(io, if (changed) subject else null);
+        return try self.setSubjectRowFilterUnlocked(subject, table, filter_json, &changed);
     }
 
-    fn setSubjectRowFilterUnlocked(self: *UserManager, subject: []const u8, table: []const u8, filter_json: []const u8) !void {
+    fn setSubjectRowFilterUnlocked(self: *UserManager, subject: []const u8, table: []const u8, filter_json: []const u8, changed: ?*bool) !void {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{});
         parsed.deinit();
+        if (changed) |dirty| {
+            for (self.enforcer.policies.items) |rule| {
+                if (rule.fields.len >= 3 and std.mem.eql(u8, rule.ptype, "p2") and
+                    std.mem.eql(u8, rule.fields[0], subject) and std.mem.eql(u8, rule.fields[1], table) and
+                    std.mem.eql(u8, rule.fields[2], filter_json)) return;
+            }
+            dirty.* = true;
+        }
         _ = try self.enforcer.removeFilteredNamedPolicy("p2", 0, &.{ subject, table });
         _ = try self.enforcer.addNamedPolicy("p2", &.{ subject, table, filter_json });
         try self.reachLifecycle(.{ .phase = .row_filter_changed, .username = subject });
@@ -1587,14 +1709,15 @@ pub const UserManager = struct {
         self.mutation_mutex.lockUncancelable(io);
         defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
-        try self.setSubjectRowFilterUnlocked(username, table, filter_json);
+        try self.setSubjectRowFilterUnlocked(username, table, filter_json, null);
     }
 
     pub fn removeSubjectRowFilter(self: *UserManager, subject: []const u8, table: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.finishAuthorizationWrite(io);
+        const count = self.enforcer.policies.items.len;
+        defer self.finishSubjectWrite(io, if (count != self.enforcer.policies.items.len) subject else null);
         return try self.removeSubjectRowFilterUnlocked(subject, table);
     }
 
@@ -2815,6 +2938,20 @@ test "usermgr mapped policy snapshots traverse shared roles once and survive con
     try std.testing.expect(old == same);
     try std.testing.expectError(error.Unauthorized, old.resolve(scratch, &.{"role:other"}));
     try std.testing.expectError(error.Unauthorized, manager.acquireMappedPolicy("oauth:subject", &.{"local-user"}));
+    const watch = try manager.watchMapped(old.revision, "oauth:subject", (try old.resolve(scratch, roots)).roles);
+    defer watch.release();
+    var unrelated = try manager.createUser("unrelated", "password123", &.{});
+    defer unrelated.deinit(a);
+    const cached = try manager.acquireMappedPolicy("oauth:subject", roots);
+    defer cached.release();
+    try std.testing.expect(cached == old);
+    try manager.setSubjectRowFilter("group:shared", "docs", "{\"tenant\":1}");
+    try manager.addRoleToSubject("role:other", "group:elsewhere");
+    try std.testing.expect(watch.current());
+    try std.testing.expectError(error.StaleAuthorization, manager.watchMapped(old.revision, "oauth:subject", roots));
+    try manager.addRoleToSubject("group:shared", "role:extra");
+    try manager.removeRoleFromSubject("group:shared", "role:extra");
+    try std.testing.expect(!watch.current());
     // The reader owns a reference, not the mutation mutex or live policy
     // strings. Removing the edges and filter must not change this snapshot.
     try manager.removeRoleFromSubject("role:a", "group:shared");
@@ -2823,7 +2960,7 @@ test "usermgr mapped policy snapshots traverse shared roles once and survive con
     const current = try manager.acquireMappedPolicy("oauth:subject", roots);
     defer current.release();
     try std.testing.expect(old.revision != current.revision);
-    try std.testing.expectEqual(manager.authorization_revision.load(.acquire), current.revision);
+    try std.testing.expectEqual(manager.mapped_revision.load(.acquire), current.revision);
     const original = try old.resolve(scratch, roots);
     try std.testing.expectEqual(3, original.roles.len);
     try std.testing.expectEqualStrings("group:shared", original.roles[1]);

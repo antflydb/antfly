@@ -3420,7 +3420,8 @@ pub const Session = struct {
 fn oauthBearer(cursor: *Cursor) ![]const u8 {
     if (!std.mem.eql(u8, try cursor.string(), "OAUTHBEARER")) return error.ProtocolViolation;
     const len = try cursor.int(u32);
-    if (len > 16384) return error.ProtocolViolation;
+    // Reserve space for GS2, host, port and SASL framing independently.
+    if (len > backend.max_oauth_token_bytes + 1024) return error.ProtocolViolation;
     const response = try cursor.take(len);
     if (!std.mem.startsWith(u8, response, "n,,\x01") or !std.mem.endsWith(u8, response, "\x01\x01") or response.len < 6) return error.ProtocolViolation;
     var fields = std.mem.splitScalar(u8, response[4 .. response.len - 2], 1);
@@ -3435,6 +3436,7 @@ fn oauthBearer(cursor: *Cursor) ![]const u8 {
         } else if (!std.mem.startsWith(u8, field, "host=") and !std.mem.startsWith(u8, field, "port=")) return error.ProtocolViolation;
     }
     const token = result orelse return error.ProtocolViolation;
+    if (token.len > backend.max_oauth_token_bytes) return error.ProtocolViolation;
     return token;
 }
 

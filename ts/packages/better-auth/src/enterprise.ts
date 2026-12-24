@@ -504,6 +504,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     if (failures.length) throw new AggregateError(failures, "Antfly identity maintenance pending");
   }
   async function clearSessions(tx: Database, userId: string) {
+    tx = underlying.get(tx) ?? tx;
     for (const table of ["session", "oauthAccessToken", "oauthRefreshToken"]) {
       await tx.deleteMany({ model: table, where: [field("userId", userId)] });
     }
@@ -514,6 +515,84 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       await clearSessions(tx, userId);
     });
     await flush(userId);
+  }
+
+  // Better Auth can invoke a delete directly, or via an ambient transaction.
+  // A before hook may be followed by a veto or a failing SQL statement. Put
+  // the outbox write inside the adapter operation in both cases. After hooks
+  // only deliver committed work. Explicit offboarding uses the raw adapter.
+  const underlying = new WeakMap<Database, Database>();
+  function withDeletions(adapter: DBAdapter): DBAdapter {
+    function wrap(base: DBTransactionAdapter, run: DBAdapter["transaction"]): DBTransactionAdapter {
+      const wrapped: DBTransactionAdapter = {
+        ...base,
+        async delete(input) {
+          if (input.model !== "user" && input.model !== "session") return base.delete(input);
+          await run(async (tx) => {
+            const deleted = await tx.consumeOne<{ id: string; userId: string }>(input);
+            if (!deleted) return;
+            if (input.model === "user") await stageDeactivation(tx, deleted.id);
+            else await stage(tx, deleted.userId, "revoke", false, []);
+          });
+        },
+        async deleteMany(input) {
+          if (input.model !== "session" && input.model !== "user") return base.deleteMany(input);
+          return run(async (tx) => {
+            const [filter] = input.where;
+            // Account-wide logout needs just one write even for many sessions.
+            if (
+              input.model === "session" &&
+              input.where.length === 1 &&
+              filter?.field === "userId" &&
+              (filter.operator ?? "eq") === "eq" &&
+              typeof filter.value === "string"
+            ) {
+              const count = await tx.deleteMany(input);
+              if (count) await stage(tx, filter.value, "revoke", false, []);
+              return count;
+            }
+            // Drain broad filters in bounded batches. Guard each deletion by
+            // the selected IDs and reject concurrent changes to the batch.
+            let count = 0;
+            for (;;) {
+              const rows = await tx.findMany<{ id: string; userId: string }>({
+                ...input,
+                select: input.model === "session" ? ["id", "userId"] : ["id"],
+                limit: 256,
+                sortBy: { field: "id", direction: "asc" },
+              });
+              if (!rows.length) return count;
+              const removed = await tx.deleteMany({
+                model: input.model,
+                where: [
+                  ...input.where,
+                  { field: "id", operator: "in", value: rows.map((r) => r.id) },
+                ],
+              });
+              if (removed !== rows.length) throw conflict;
+              count += removed;
+              if (input.model === "user") {
+                for (const row of rows) await stageDeactivation(tx, row.id);
+              } else {
+                for (const userId of new Set(rows.map((r) => r.userId))) {
+                  await stage(tx, userId, "revoke", false, []);
+                }
+              }
+              if (rows.length < 256) return count;
+            }
+          });
+        },
+      };
+      underlying.set(wrapped, base);
+      return wrapped;
+    }
+    const wrapped = {
+      ...wrap(adapter, (fn) => adapter.transaction(fn)),
+      transaction: <R>(fn: (tx: DBTransactionAdapter) => Promise<R>) =>
+        adapter.transaction((tx) => fn(wrap(tx, (work) => work(tx)))),
+    };
+    underlying.set(wrapped, adapter);
+    return wrapped;
   }
 
   const plugin = {
@@ -540,13 +619,11 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     init(ctx) {
       db = ctx.adapter;
       return {
+        context: { adapter: withDeletions(db) },
         options: {
           databaseHooks: {
             session: {
               delete: {
-                before: async (session) => {
-                  await stage(database(), session.userId, "revoke", false, []);
-                },
                 after: async (session) => {
                   await flush(session.userId);
                 },
@@ -554,8 +631,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             },
             user: {
               delete: {
-                before: async (user) => {
-                  await deactivate(user.id);
+                after: async (user) => {
+                  await flush(user.id);
                 },
               },
             },
@@ -585,13 +662,15 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     },
   } satisfies BetterAuthPlugin;
 
+  async function stageDeactivation(tx: Database, userId: string) {
+    const source = o.scim ? "scim" : "sso";
+    await stage(tx, userId, source, false, []);
+    if (o.sso && o.scim) await stage(tx, userId, "sso", false, []);
+    await clearSessions(tx, userId);
+  }
+
   async function deactivate(userId: string) {
-    await database().transaction(async (tx) => {
-      const source = o.scim ? "scim" : "sso";
-      await stage(tx, userId, source, false, []);
-      if (o.sso && o.scim) await stage(tx, userId, "sso", false, []);
-      await clearSessions(tx, userId);
-    });
+    await database().transaction((tx) => stageDeactivation(tx, userId));
     await flush(userId);
   }
 

@@ -16,6 +16,7 @@
 //! Direct OAuth access tokens. The caller owns a bounded request arena.
 //! Never use token fields for key discovery or accept gateway capabilities.
 const std = @import("std");
+const max_token_bytes = @import("../oauth_limits.zig").max_token_bytes;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 const Mapping = struct { group: []const u8, role: []const u8 };
@@ -291,7 +292,7 @@ pub const Verifier = struct {
     // until signature verification and the subsequent catalog binding.
     pub fn select(self: Verifier, a: Allocator, token: []const u8) !Verifier {
         if (self.others.len == 0) return self;
-        if (token.len > 16384) return error.Unauthorized;
+        if (token.len > max_token_bytes) return error.Unauthorized;
         var parts = std.mem.splitScalar(u8, token, '.');
         _ = parts.next();
         const payload = try decode(a, parts.next() orelse return error.Unauthorized);
@@ -310,7 +311,7 @@ pub const Verifier = struct {
     }
 
     pub fn verify(self: Verifier, a: Allocator, token: []const u8, now: i64) !Identity {
-        if (token.len > 16384) return error.Unauthorized;
+        if (token.len > max_token_bytes) return error.Unauthorized;
         const started = std.Io.Timestamp.now(self.io, .awake);
         const h = try readHeader(a, std.mem.sliceTo(token, '.'));
         const key = if (self.config.jwks_file) |path|
@@ -354,7 +355,7 @@ fn verifyToken(a: Allocator, c: Config, keys: []const u8, token: []const u8, now
 }
 
 fn verifySelected(a: Allocator, c: Config, index: *const RoleIndex, key: VerificationKey, token: []const u8, now: i64) !Identity {
-    if (token.len > 16384) return error.Unauthorized;
+    if (token.len > max_token_bytes) return error.Unauthorized;
     var parts = std.mem.splitScalar(u8, token, '.');
     const h = parts.next() orelse return error.Unauthorized;
     const p = parts.next() orelse return error.Unauthorized;

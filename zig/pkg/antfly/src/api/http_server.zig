@@ -2271,9 +2271,9 @@ pub const AuthenticatedIdentity = struct {
         // A managed read may wait for Raft. Check the local policy and
         // expiration again after the wait, without holding the manager lock.
         const clock = @import("antfly_platform").time;
-        if (clock.realtimeNs() / std.time.ns_per_s >= o.expires or o.manager.authorization_revision.load(.acquire) != o.revision) return false;
+        if (clock.realtimeNs() / std.time.ns_per_s >= o.expires or !o.watch.current()) return false;
         const binding = o.binding orelse return true;
-        return binding.current() and o.manager.authorization_revision.load(.acquire) == o.revision and clock.realtimeNs() / std.time.ns_per_s < o.expires;
+        return binding.current() and o.watch.current() and clock.realtimeNs() / std.time.ns_per_s < o.expires;
     }
     const Destination = struct {
         provider: stored_destination_authorization.External,
@@ -2312,6 +2312,7 @@ pub const AuthenticatedIdentity = struct {
     // trusted gateway claims, or treated as a native password login.
     oauth_policy: ?struct {
         binding: ?@import("identity_store.zig").Binding = null,
+        watch: *usermgr.UserManager.MappedWatch,
         manager: *usermgr.UserManager,
         revision: u64,
         expires: i64,
@@ -2361,6 +2362,7 @@ pub const AuthenticatedIdentity = struct {
     }
 
     pub fn deinit(self: *AuthenticatedIdentity, alloc: std.mem.Allocator) void {
+        if (self.oauth_policy) |mapped| mapped.watch.release();
         for (self.catalog_aliases) |alias| {
             alloc.free(alias.logical);
             alloc.free(alias.physical);
@@ -10180,11 +10182,15 @@ pub const ApiHttpServer = struct {
         }
         if (policy.permissions.items.len == 0) return error.Unauthorized;
         var identity = try cloneAuthenticatedIdentity(self.alloc, verified.username, verified.credential, policy.permissions.items, policy.filters, verified.metadata, policy.roles);
-        identity.oauth_policy = .{ .binding = binding, .manager = manager, .revision = graph.revision, .expires = verified.expires };
-        if (!identity.oauthCurrent()) {
-            identity.deinit(self.alloc);
-            return error.Unauthorized;
-        }
+        errdefer identity.deinit(self.alloc);
+        identity.oauth_policy = .{
+            .binding = binding,
+            .manager = manager,
+            .watch = try manager.watchMapped(graph.revision, verified.username, policy.roles),
+            .revision = graph.revision,
+            .expires = verified.expires,
+        };
+        if (!identity.oauthCurrent()) return error.Unauthorized;
         _ = verifier.cache.accepted.fetchAdd(1, .monotonic);
         return .{ .identity = identity, .expires = verified.expires, .revision = graph.revision };
     }
@@ -27028,6 +27034,10 @@ pub const ApiHttpServer = struct {
         return result.body;
     }
     pub fn encodeCatalogTablePage(self: *ApiHttpServer, context: api_operation.RequestContext, request: system_catalog.TableList, identity: ?AuthenticatedIdentity) !EncodedCatalogPage {
+        // A managed binding requires a linearizable read. Pin the immutable
+        // permission set for the page, then revalidate after projection so a
+        // revocation discards the entire page. Native checks remain live.
+        if (identity) |id| if (!id.oauthCurrent()) return error.Forbidden;
         var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
@@ -27045,7 +27055,7 @@ pub const ApiHttpServer = struct {
             var selected: std.ArrayListUnmanaged(metadata_table_manager.TableRecord) = .empty;
             for (listing.entries) |entry| {
                 const key = try (system_catalog.Target{ .database = request.database, .namespace = request.namespace, .table = entry.name }).resourceNameAlloc(arena);
-                if (!try tablePermissionCurrentlyAllowed(identity, key, .read)) continue;
+                if (!try catalogTableReadable(identity, key)) continue;
                 try selected.append(arena, entry.table);
                 try labels.put(arena, entry.table.name, entry.name);
             }
@@ -27074,10 +27084,13 @@ pub const ApiHttpServer = struct {
         }.less);
         try context.ensureActive();
         const encoded = try std.json.Stringify.valueAlloc(arena, listed, .{ .emit_null_optional_fields = false });
-        return .{ .body = try self.projectForeignKeyNames(self.alloc, context, encoded), .cursor = next_cursor };
+        const body = try self.projectForeignKeyNames(self.alloc, context, encoded);
+        errdefer self.alloc.free(body);
+        if (identity) |id| if (!id.oauthCurrent()) return error.Forbidden;
+        return .{ .body = body, .cursor = next_cursor };
     }
 
-    pub fn selectCatalogTables(arena: std.mem.Allocator, snapshot: metadata_api.AdminSnapshot, state: system_catalog.State, database: []const u8, namespace_name: []const u8, prefix: ?[]const u8, identity: ?AuthenticatedIdentity) !struct { snapshot: metadata_api.AdminSnapshot, labels: std.StringHashMapUnmanaged([]const u8) } {
+    fn selectCatalogTables(arena: std.mem.Allocator, snapshot: metadata_api.AdminSnapshot, state: system_catalog.State, database: []const u8, namespace_name: []const u8, prefix: ?[]const u8, identity: ?AuthenticatedIdentity) !struct { snapshot: metadata_api.AdminSnapshot, labels: std.StringHashMapUnmanaged([]const u8) } {
         const namespace = try state.namespaceFor(database, namespace_name);
         var bindings = std.AutoHashMapUnmanaged(u64, system_catalog.Resource).empty;
         for (state.resources) |resource| {
@@ -27099,13 +27112,20 @@ pub const ApiHttpServer = struct {
             };
             if (prefix) |value| if (!std.mem.startsWith(u8, name, value)) continue;
             const key = try (system_catalog.Target{ .database = database, .namespace = namespace_name, .table = name }).resourceNameAlloc(arena);
-            if (!try tablePermissionCurrentlyAllowed(identity, key, .read)) continue;
+            if (!try catalogTableReadable(identity, key)) continue;
             try tables.append(arena, table);
             try labels.put(arena, table.name, name);
         }
         var selected = snapshot;
         selected.tables = try tables.toOwnedSlice(arena);
         return .{ .snapshot = selected, .labels = labels };
+    }
+
+    fn catalogTableReadable(identity: ?AuthenticatedIdentity, key: []const u8) !bool {
+        if (identity) |id| {
+            if (id.oauth_policy != null) return permissionsAllow(id.permissions, .table, key, .read);
+        }
+        return tablePermissionCurrentlyAllowed(identity, key, .read);
     }
 
     pub fn bindCatalogTransaction(self: *ApiHttpServer, alloc: std.mem.Allocator, context: api_operation.RequestContext, request: *transactions_api.OwnedTransactionCommitRequest, identity: *?AuthenticatedIdentity) !void {
@@ -65435,6 +65455,7 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
         owned.destination = .{ .provider = d.provider, .principal = principal, .tables = try cloneOwnedStrings(alloc, d.tables) };
     }
     owned.oauth_policy = value.oauth_policy;
+    if (owned.oauth_policy) |mapped| mapped.watch.retain();
     owned.trusted_changefeed_owner = value.trusted_changefeed_owner;
     owned.gateway_policy = value.gateway_policy;
     owned.tenant_session = try alloc.dupe(u8, value.tenant_session);
