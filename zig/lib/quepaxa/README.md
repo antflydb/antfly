@@ -1970,6 +1970,18 @@ removal after pinning, and stale pages after progress collection. This
 change prevents the observed divergence on fresh installs. It does not
 repair counters that already diverged in earlier builds.
 
+The [December 24 stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-24-137-debug-macos-arm64.json)
+passed 274 cases in 7,744.32 seconds with recovery enabled. The combined
+executable had SHA-256
+`3131c93f3bbe2376b9d8233eef28526c75421dba14147e33fcdd9dd777ce5b31`.
+Both engines passed the same 137 workflows, including cold lock ownership,
+grouped-source recovery and changefeed history pressure. The coverage
+gate recorded 241 successful route pairs and eight rejection-only pairs.
+The fixtures were loaded at `2dceb856c1`. A separate rerun at `962853233f`
+injected a worker routing refusal before anonymous schema rewrite on
+Raft, QuePaxa and mixed metadata/data clusters. All three still required
+an authorization denial before the authenticated rewrite could run.
+
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed
 resolver progress. A cold savepoint test also received a precommit abort.
