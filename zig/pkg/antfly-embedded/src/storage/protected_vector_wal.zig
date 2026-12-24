@@ -44,6 +44,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const Verification = struct {
     sha256: [32]u8,
+    checkpoint_at_eof: ?bool,
     aes256_gcm_records: u64,
 };
 
@@ -56,6 +57,7 @@ const Audit = struct {
     // Physical scans may need to confirm a CURRENT prefix even when
     // subsequent appends have advanced the active file beyond that cut.
     pending_prefix: ?usize = null,
+    checkpoint_at_eof: ?bool = null,
     hash: ?Sha256 = Sha256.init(.{}),
     counts: CipherCounts = .{},
     cancellation: Cancellation = .none,
@@ -115,6 +117,7 @@ pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.
     if (audit.pending_prefix != null or result.wire_bytes != size or size == 0) return error.InvalidVectorWalExtent;
     return .{
         .sha256 = audit.hash.?.finalResult(),
+        .checkpoint_at_eof = audit.checkpoint_at_eof,
         .aes256_gcm_records = audit.counts.aes256_gcm_records,
     };
 }
@@ -178,7 +181,12 @@ fn readBacking(a: Allocator, scope: *const cipher.Protection, source: Backing, f
         if (collect) try payload.appendSlice(a, frame.payload);
         logical += header.len;
         if (audit) |report| {
-            if (report.pending_prefix == logical) report.pending_prefix = null;
+            if (report.pending_prefix == logical) {
+                report.pending_prefix = null;
+                // The prefix must end at an authenticated frame boundary.
+                // Later frames still require writer recovery before retirement.
+                report.checkpoint_at_eof = physical + size == file_size;
+            }
         }
         physical += size;
     }

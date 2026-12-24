@@ -36,6 +36,7 @@ from recovery.index_controls import (
     SECONDARY_INDEX_VERSION,
     check_detached_indexes,
     checkpoint_members,
+    has_checkpoint_probe,
     native_member,
     journal_envelopes,
     secondary_members,
@@ -447,6 +448,7 @@ def _collect_vectors(
     files = native_vector_files(primary)
     linked = {}
     empty_active = set()
+    active = set()
     rows = {}
     for path, identity in sorted(files.items()):
         item = dict(
@@ -478,6 +480,11 @@ def _collect_vectors(
         for member, descriptor in checkpoint_members(
             path, identity, report, include_empty_active=True
         ):
+            if (
+                "committed_bytes" in descriptor
+                and descriptor["generation"] == report["active_extent"]["generation"]
+            ):
+                active.add(member)
             if descriptor.get("committed_bytes") == 0:
                 empty_active.add(member)
                 continue
@@ -512,7 +519,7 @@ def _collect_vectors(
                 length = linked[path][1]["committed_bytes"]
             # A later append cannot acquire a commitment from a prefix scan.
             item["committed_bytes"] = length
-            report = _probe(
+            probe = (
                 binary,
                 key_root,
                 owner,
@@ -520,14 +527,29 @@ def _collect_vectors(
                 item,
                 "index-wal",
                 str(item["generation"]),
-                str(length),
             )
+            try:
+                report = _probe(*probe, str(length))
+            except subprocess.CalledProcessError:
+                # Diagnose only. A prefix probe can never produce an inventory
+                # receipt, even if another process just published a new cut.
+                if path in active:
+                    physical = _probe(*probe, "--checkpoint-prefix", str(length))
+                    if (
+                        physical.get("checkpoint_prefix") == length
+                        and physical.get("checkpoint_at_eof") is False
+                        and "committed_bytes" not in physical
+                    ):
+                        raise ValueError(
+                            f"active vector WAL needs writer recovery: {path}"
+                        ) from None
+                raise
             if (
                 type(report.get("committed_bytes")) is not int
                 or report["committed_bytes"] != length
                 or type(report.get("generation")) is not int
                 or report.get("generation") != item["generation"]
-                or "checkpoint_prefix" in report
+                or has_checkpoint_probe(report)
             ):
                 raise ValueError("expected exact WAL extent")
             item["sha256"] = report["sha256"]

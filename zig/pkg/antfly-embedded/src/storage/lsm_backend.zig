@@ -12765,6 +12765,16 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(i64, first.len), prefix_audit.value.object.get("checkpoint_prefix").?.integer);
                 try std.testing.expectEqualStrings(parsed.value.object.get("sha256").?.string, prefix_audit.value.object.get("sha256").?.string);
                 try std.testing.expectEqual(@as(i64, 2), prefix_audit.value.object.get("aes256_gcm_records").?.integer);
+                try std.testing.expect(!prefix_audit.value.object.get("checkpoint_at_eof").?.bool);
+                try std.testing.expect(!audit.value.object.contains("checkpoint_at_eof"));
+                try std.testing.expect(!parsed.value.object.contains("checkpoint_at_eof"));
+                prefix_request.checkpoint_prefix = first.len + second.len;
+                const covered_report = try backups.verifyDirectoryIndexWal(a, io, prefix_request, 4096);
+                defer a.free(covered_report);
+                const covered = try std.json.parseFromSlice(std.json.Value, a, covered_report, .{});
+                defer covered.deinit();
+                try std.testing.expect(covered.value.object.get("checkpoint_at_eof").?.bool);
+                try std.testing.expect(!covered.value.object.contains("committed_bytes"));
                 prefix_request.committed_bytes = first.len;
                 try std.testing.expectError(error.InvalidArgument, backups.verifyDirectoryIndexWal(a, io, prefix_request, 4096));
                 prefix_request.committed_bytes = null;

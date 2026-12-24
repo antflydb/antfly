@@ -904,8 +904,11 @@ using the positive active length from the authenticated `CURRENT`. The
 verifier checks that N ends on an authenticated frame boundary and
 authenticates all subsequent frames through EOF. A torn tail fails.
 The resulting `directory_index_wal_frames` receipt includes
-`checkpoint_prefix` and conveys no commitment for later appends. It cannot
-satisfy the retirement inventory. Sealed extents require exact lengths.
+`checkpoint_prefix` and `checkpoint_at_eof`. A false value means the
+checkpoint covers only a prefix. Recover through the writer, fence the
+replica again and repeat the inventory. Even when the flag is true, the
+physical scan cannot satisfy retirement. The collector always requires
+a successful exact-length check before exporting a WAL receipt.
 
 For one stopped table primary, collect the vector checkpoints, secondary
 indexes and inherited change journal together. The collector also works
@@ -1149,7 +1152,9 @@ and session storage controls alongside the independent journal controls.
 Pin each approved plan and completion receipt in the fleet scope's
 `voter_rotations` list. See the [rotation procedure](../../zig/ENCRYPTION.md#resuming-a-stopped-data-voters-primary-key-rotation)
 for the required roots and evidence. Use separate scopes for retained or
-unavailable copies. A verified rotation does not establish quorum recovery.
+unavailable copies. To retire a predecessor, include `voter_recovery` in a
+version 4 or later fleet plan. Bind each rotated root to a live member's
+`data_root_id` and verify every successor envelope after cold restart.
 
 For an ordinary `raft_snapshot`, supply the trusted `transfer_scope`
 and `--snapshot-transfer-keyring` in addition to the WAL recovery key.

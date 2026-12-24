@@ -1878,6 +1878,7 @@ def test_identical_directory_artifacts_across_rewraps(
         "unknown_records",
         "boolean_records",
         "physical_prefix",
+        "physical_end",
         "active_as_retained",
         "different_wal_directory",
         "different_block_directory",
@@ -1988,6 +1989,8 @@ def test_replay_control_against_retained_members(change):
         del wal["wal_cipher_counts"]
     elif change == "unknown_records":
         wal["wal_cipher_counts"] = {"unknown": 1}
+    elif change == "physical_end":
+        wal["checkpoint_at_eof"] = True
     elif change == "physical_prefix":
         wal["checkpoint_prefix"] = 64
     elif change == "active_as_retained":
@@ -8575,8 +8578,10 @@ def test_mounted_orphan_index_requires_its_generation_envelope(tmp_path, relativ
 
 
 def test_mounted_snapshot_bounds_directory_walk(tmp_path):
-    (tmp_path / "member").touch()
-    args = ({tmp_path: "restored"}, {"restored"}, {})
+    root = tmp_path / "restored"
+    root.mkdir()
+    (root / "member").touch()
+    args = ({root: "restored"}, {"restored"}, {})
     with pytest.raises(ValueError, match="scan limit"):
         evidence.verify_mounted_files(*args, max_entries=1)
     assert evidence.verify_mounted_files(*args, max_entries=2)["checked_entries"] == 2

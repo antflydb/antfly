@@ -1473,6 +1473,7 @@ def test_directory_source_control_requires_original_name(
         ("wrong_length", "index_control_extent_mismatch"),
         ("frames_only", "index_control_extent_mismatch"),
         ("physical_prefix", "index_control_extent_mismatch"),
+        ("physical_end", "index_control_extent_mismatch"),
         ("wrong_store", "index_control_extent_mismatch"),
         ("wrong_wal_cipher", "index_control_extent_mismatch"),
         ("wrong_segment_cipher", "index_control_segment_mismatch"),
@@ -1676,6 +1677,8 @@ def test_index_control_requires_authenticated_member_inventory(
                 committed_bytes=copy["committed_bytes"],
                 aes256_gcm_records=1,
             )
+            if mode == "physical_end":
+                report["checkpoint_at_eof"] = True
             if mode == "physical_prefix":
                 report["checkpoint_prefix"] = copy["committed_bytes"]
             if mode == "frames_only":

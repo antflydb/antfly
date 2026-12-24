@@ -1519,9 +1519,14 @@ def checkpoint_members(path, identity, report, *, include_empty_active=False):
             yield wal_member_path(path, identity["kind"], extent["generation"]), extent
 
 
+def has_checkpoint_probe(report):
+    """Prefix observations are physical evidence only, even at EOF."""
+    return "checkpoint_prefix" in report or "checkpoint_at_eof" in report
+
+
 def validated_index_wal_counts(report):
     """A committed index extent always contains authenticated records."""
-    if "checkpoint_prefix" in report:
+    if has_checkpoint_probe(report):
         raise ValueError("physical index WAL prefix cannot prove retirement")
     counts = report.get("wal_cipher_counts")
     if (

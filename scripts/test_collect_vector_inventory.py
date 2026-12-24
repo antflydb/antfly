@@ -29,7 +29,10 @@ import verify_retained_backup_keys as retention
 from recovery.snapshots import SnapshotPaths, verify_mounted_files
 
 
-@pytest.mark.parametrize("fault", [None, "orphan", "missing", "prefix", "changed"])
+@pytest.mark.parametrize(
+    "fault",
+    [None, "orphan", "missing", "prefix", "changed", "tail", "bad_prefix", "extra_end"],
+)
 def test_source_checkpoint_collection(tmp_path, monkeypatch, fault):
     root = tmp_path.resolve()
     primary = root / "table"
@@ -62,7 +65,19 @@ def test_source_checkpoint_collection(tmp_path, monkeypatch, fault):
                     dict(generation=2, shard=4, admission_checksum=2, logical_bytes=12)
                 ],
             )
+        if fault in ("tail", "bad_prefix"):
+            if args == ("7", "54"):
+                raise subprocess.CalledProcessError(1, [command])
+            assert args == ("7", "--checkpoint-prefix", "54")
+            return dict(
+                report,
+                generation=7,
+                checkpoint_prefix=54,
+                checkpoint_at_eof=fault != "tail",
+            )
         assert command == "index-wal" and args == ("7", "54")
+        if fault == "extra_end":
+            report["checkpoint_at_eof"] = True
         if fault == "changed":
             ring.write_bytes(b"replacement")
         if fault == "prefix":
@@ -70,8 +85,17 @@ def test_source_checkpoint_collection(tmp_path, monkeypatch, fault):
         return dict(report, generation=7, committed_bytes=54)
 
     monkeypatch.setattr(collector, "_verify_index_file", probe)
+    if fault == "bad_prefix":
+        with pytest.raises(subprocess.CalledProcessError):
+            collector.collect(binary, primary, "primary", ring)
+        return
     if fault:
-        with pytest.raises(ValueError, match="WAL|missing vector|inputs changed"):
+        diagnostic = (
+            "active vector WAL needs writer recovery"
+            if fault == "tail"
+            else "WAL|missing vector|inputs changed"
+        )
+        with pytest.raises(ValueError, match=diagnostic):
             collector.collect(binary, primary, "primary", ring)
         return
     manifest = collector.collect(

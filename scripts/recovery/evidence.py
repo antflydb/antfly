@@ -476,7 +476,16 @@ class RecoveryReceiptIndex:
         # Classification is not evidence of a successful cold reopen.
         row["directory_use"] = "retained"
 
-    def voter(self, ref, receipt, report_sha256, final, *, node_id=None):
+    def voter(
+        self,
+        ref,
+        receipt,
+        report_sha256,
+        final,
+        *,
+        node_id=None,
+        rotation_plan_sha256=None,
+    ):
         store = receipt["stores"][ref]
         row = self._take("voter_recovery", {"ref": ref}, store["envelope_sha256"])
         row["directory_use"] = "live_voter"
@@ -490,6 +499,8 @@ class RecoveryReceiptIndex:
         }
         if node_id is not None:
             proof["node_id"] = node_id
+        if rotation_plan_sha256 is not None:
+            proof["rotation_plan_sha256"] = rotation_plan_sha256
         if final is not None:
             proof["membership_sha256"] = final["membership_sha256"]
             restart_membership = receipt["restart"]["membership_sha256"]

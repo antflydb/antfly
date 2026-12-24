@@ -80,6 +80,7 @@ def test_dense_audit_accounts_for_payloads_without_current(
                 "kind": "hbc_posting",
                 "generation": 1,
                 "checkpoint_prefix": 1,
+                "checkpoint_at_eof": True,
                 "aes256_gcm_records": 1,
             }
         generation = 7 if path == segment else 0
@@ -133,6 +134,7 @@ def test_dense_postings_use_physical_index_names(tmp_path, monkeypatch, probe_ar
                 kind="hbc_posting",
                 generation=1,
                 checkpoint_prefix=1,
+                checkpoint_at_eof=True,
                 aes256_gcm_records=1,
             )
         return dict(
@@ -384,6 +386,9 @@ def test_index_lsm_matches_receipt_to_physical_file(
         "admission_checksum",
         "generation",
         "committed_bytes",
+        "tail",
+        "missing_end",
+        "invalid_end",
         "wrong_prefix",
         "missing_prefix",
         "extra_commit",
@@ -460,8 +465,16 @@ def test_vector_audit_verifies_sealed_active_and_retained_files(
         if generation == 3:
             assert args == (kind, "3", "--checkpoint-prefix", "8")
             report = dict(
-                kind=kind, generation=3, checkpoint_prefix=8, aes256_gcm_records=2
+                kind=kind,
+                generation=3,
+                checkpoint_prefix=8,
+                checkpoint_at_eof=fault != "tail",
+                aes256_gcm_records=2,
             )
+            if fault == "missing_end":
+                del report["checkpoint_at_eof"]
+            if fault == "invalid_end":
+                report["checkpoint_at_eof"] = 1
             if fault == "wrong_prefix":
                 report["checkpoint_prefix"] = 7
             if fault == "missing_prefix":
@@ -478,9 +491,10 @@ def test_vector_audit_verifies_sealed_active_and_retained_files(
         return report
 
     monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
-    if fault:
+    if fault and fault != "tail":
         with pytest.raises(ValueError, match="member|segment|WAL"):
             encrypted_indexes.verify_dense_postings(*probe_args, "dense")
     else:
-        encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+        pending = encrypted_indexes.verify_dense_postings(*probe_args, "dense")
+        assert (store / "wal-3.afvw" in pending) == (fault == "tail")
         assert seen == {path.name for path in store.iterdir()}

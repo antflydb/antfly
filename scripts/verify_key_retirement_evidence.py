@@ -31,6 +31,8 @@ the location specified in the independently pinned destruction registry.
 For stopped-voter rotation, use a dedicated local scope with voter_rotations,
 key_dependency_version 1 and fleet-wide require_audit_pins. Pin both the
 approved plan and final completion document for every rotated voter.
+Targeting a predecessor requires live recovery of every rotated root,
+including its session and change-journal envelopes.
 Version 4 also reconciles cold recovery of the planned live directory stores
 against an independently pinned operator report. List every other retained
 directory_key under voter_recovery.retained_directories by scope ID.
@@ -718,6 +720,7 @@ class FleetEvidence:
         self.envelope_bindings = []
         self.directory_paths = {}
         self.directory_owners = {}
+        self.rotated_voters = {}
         self.restored_from = None
         self.snapshot_paths = SnapshotPaths()
 
@@ -1909,9 +1912,16 @@ def match_voter_recovery(
     if not isinstance(retained, dict):
         raise ValueError("invalid retained directory classification")
     remaining, indexes = {}, {}
+    planned_by_scope = {}
+    for member in planned.values():
+        planned_by_scope.setdefault(member["scope_id"], []).append(member)
     for scope, (entry, report, scan) in reports.items():
         if entry["audit"] != LOCAL:
             continue
+        if scan.rotated_voters:
+            voter_rotation.require_live_roster(
+                scan.rotated_voters, planned_by_scope.get(scope, ())
+            )
         remaining[scope] = set(scan.directory_paths)
         indexes[scope] = audited_directory_stores(entry, report, scan)
     retained_count = 0
@@ -2026,10 +2036,14 @@ def match_voter_recovery(
             for copy in report["copies"]:
                 if copy["ref"] in refs:
                     scan.receipts.retained(copy)
-        for (cluster, _), receipt in observed.items():
-            index = reports[receipt["scope_id"]][2].receipts
+        for identity, receipt in observed.items():
+            scan = reports[receipt["scope_id"]][2]
+            index = scan.receipts
             if index is not None:
-                final = document["final"][cluster] if rolling else None
+                final = document["final"][identity[0]] if rolling else None
+                rotation = scan.rotated_voters.get(
+                    planned[identity].get("data_root_id")
+                )
                 for ref in receipt["stores"]:
                     index.voter(
                         ref,
@@ -2037,6 +2051,7 @@ def match_voter_recovery(
                         recovery["sha256"],
                         final,
                         node_id=consensus_nodes.get((receipt["scope_id"], ref)),
+                        rotation_plan_sha256=rotation.plan_sha256 if rotation else None,
                     )
     return result
 
@@ -2942,11 +2957,13 @@ def reconcile(
                     roster.observe_supplements(entry, sources)
                     match_destruction_records(entry, report, sources, result, roster)
                     if rotation_members is not None:
-                        result["voter_rotations"] = voter_rotation.reconcile(
-                            entry,
-                            rotation_members,
-                            report,
-                            lambda path: roster.read(path, sources),
+                        result["voter_rotations"], fleet.rotated_voters = (
+                            voter_rotation.reconcile(
+                                entry,
+                                rotation_members,
+                                report,
+                                lambda path: roster.read(path, sources),
+                            )
                         )
                         rotation_members.clear()
                     if "managed_directories" in entry:
@@ -3159,6 +3176,25 @@ def reconcile(
                 row["status"] = UNVERIFIED
         fleet_result[name] = {**outcome, "sha256": recovery["sha256"]}
     statuses = {result["status"] for result in results.values()}
+    # A version 3 dependency inventory can identify the successor, but
+    # retirement of any predecessor also needs post-audit cold recovery.
+    if "voter_recovery" not in recoveries and has_fleet:
+        used, unknown = retiring.application(
+            rotation.predecessor
+            for _, _, scan in reports.values()
+            for rotation in scan.rotated_voters.values()
+        )
+        if used or unknown:
+            fleet_result["voter_recovery"] = {
+                "status": UNVERIFIED,
+                "reason": "retiring a rotated predecessor requires cold voter recovery",
+            }
+            statuses.add(UNVERIFIED)
+            for row in (
+                *fleet_result["keys"],
+                *fleet_result.get("archive_ciphers", ()),
+            ):
+                row["status"] = UNVERIFIED
     if any(fleet_result[name]["status"] == UNVERIFIED for name in recoveries):
         statuses.add(UNVERIFIED)
     status = (

@@ -4575,7 +4575,7 @@ def _audit_index_inventory(
         )
         return
     if unbound:
-        # A crash can leave complete appends after a zero-length checkpoint.
+        # A crash can leave complete appends beyond the checkpoint.
         # Their frame scans passed, but only writer replay can commit them.
         assert candidate.returncode == 2 and not candidate.stdout
         assert any(
@@ -6906,13 +6906,17 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             # already has a committed prefix. Fence those appends through
             # the writer before pinning the exact extent of the lost disk.
             audit(outgoing)
-            cluster.restart_crashed_nodes(metadata=False, indices=[outgoing - 4])
-            assert check(original, docs) == chunks
-            assert provider.stats() == cut
-            lost = cluster.data_procs[outgoing - 4]
-            lost.kill()
-            lost.wait(timeout=10)
-            assert not audit(outgoing)
+            for _ in range(3):
+                cluster.restart_crashed_nodes(metadata=False, indices=[outgoing - 4])
+                assert check(original, docs) == chunks
+                assert provider.stats() == cut
+                lost = cluster.data_procs[outgoing - 4]
+                lost.kill()
+                lost.wait(timeout=10)
+                pending = audit(outgoing)
+                if not pending:
+                    break
+            assert not pending, pending
             directories = []
             stores = _assert_table_protection(
                 cluster,
@@ -7082,12 +7086,16 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         # Recover the active tails on every voter before the exact-extent
         # inventory. Frame authentication alone cannot establish commitment.
         stop_and_audit()
-        cluster.restart_crashed_nodes(
-            metadata=False, indices=[n - 4 for n in successors]
-        )
-        assert check(successors, docs | fresh) == updated
-        assert provider.stats() == cut
-        assert not stop_and_audit()
+        for _ in range(3):
+            cluster.restart_crashed_nodes(
+                metadata=False, indices=[n - 4 for n in successors]
+            )
+            assert check(successors, docs | fresh) == updated
+            assert provider.stats() == cut
+            pending = stop_and_audit()
+            if not pending:
+                break
+        assert not pending, pending
         inventories = []
         for node in successors:
             root = cluster.data_volumes[node - 4] / f"data-{node}-replicas"
@@ -7098,7 +7106,7 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
                     == receipt["sha256"]
                 )
             inventories.append(json.loads(inspect("--inventory-profile", "rotated")))
-        _audit_replacement_primaries(
+        cold_plan = _audit_replacement_primaries(
             cluster, inventories, successor, lost_scope, graph=graph
         )
         cluster.restart_crashed_nodes(
@@ -7106,6 +7114,7 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         )
         assert check(successors, docs | fresh) == updated
         assert not cluster.data_volumes[outgoing - 4].exists()
+        _verify_rotated_recovery(cluster, cold_plan, successor, successors, lost_scope)
     return cut
 
 
@@ -7207,8 +7216,12 @@ def _assert_graph_and_text_inventory(copies):
     } == {"graph_forward", "graph_reverse"}
 
 
-def _audit_rotated_copies(cluster, copies, roots, successor, key_id):
-    manifest = cluster.root / "rotated-primaries.json"
+def _audit_rotated_copies(
+    cluster, copies, roots, successor, key_id, *, predecessor=False
+):
+    manifest = cluster.root / (
+        "predecessor.json" if predecessor else "rotated-primaries.json"
+    )
     manifest.write_text(json.dumps(dict(version=1, copies=copies)))
     profiles = cluster.root / "rotated-primary-profiles.json"
     profiles.write_text(json.dumps({"rotated": {"keyring": str(successor)}}))
@@ -7230,10 +7243,14 @@ def _audit_rotated_copies(cluster, copies, roots, successor, key_id):
         capture_output=True,
         timeout=120,
     )
-    assert result.returncode == 1, (result.stderr, result.stdout[:1024])
+    assert result.returncode == (0 if predecessor else 1), (
+        result.stderr,
+        result.stdout[:1024],
+    )
     report = json.loads(result.stdout)
     assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
-        (row["ref"] for row in copies), "requires_key"
+        (row["ref"] for row in copies),
+        "verified_other_key" if predecessor else "requires_key",
     )
     return manifest, report
 
@@ -7271,6 +7288,155 @@ def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *,
     assert {row["resource_index"] for row in rotated_key["resources"]} == set(
         range(len(copies))
     )
+    return _prepare_rotated_recovery(cluster, copies, roots, successor)
+
+
+def _prepare_rotated_recovery(cluster, copies, roots, successor):
+    # Audit the predecessor while the stores are fenced. Clearance must
+    # wait until a subsequent restart under the successor alone.
+    predecessors = {
+        json.loads((cluster.root / f"rotation-{root.parent.name}.json").read_bytes())[
+            "current"
+        ]["id"]
+        for root in roots
+        if root.name == "api-transaction-sessions"
+    }
+    (prior,) = predecessors
+    manifest, report = _audit_rotated_copies(
+        cluster, copies, roots, successor, prior, predecessor=True
+    )
+    return _check_voter_fleet(manifest, roots, report, [prior], 2, rotated=True)
+
+
+def _verify_rotated_recovery(cluster, plan, successor, voters, lost_scope=None):
+    """Called only after cold restart, quorum progress and direct local reads."""
+    settings = json.loads(plan.read_bytes())
+    (scope,) = settings["scopes"]
+    inventory = json.loads((plan.parent / scope["inventory"]).read_bytes())
+    keys = {
+        Path(item["path"]): item
+        for item in inventory["copies"]
+        if item["format"] == "directory_key"
+    }
+    by_node = {f"data-{node}-replicas": node for node in voters}
+    roster, observations, expected = [], [], {}
+    cluster_id = (
+        cluster.catalog_incarnation
+        if cluster.backend == "quepaxa"
+        else cluster.root.name
+    )
+    for pin in scope["voter_rotations"]:
+        root = Path(pin["root"])
+        node = by_node.pop(root.name)
+        approved = json.loads((plan.parent / pin["plan"]).read_bytes())
+        key_id = approved["successor"]["id"]
+        member = dict(
+            cluster=cluster_id,
+            voter=str(node),
+            scope_id=scope["id"],
+            rollout=scope["inventory_sha256"],
+        )
+        opened = {}
+        for name in approved["stores"]:
+            directory = root / name
+            item = keys.pop(directory / "directory.key")
+            receipt = _verify_directory_key(
+                cluster.cli_binary, directory, item["owner"], successor, key_id
+            )
+            ref = item["ref"]
+            opened[ref] = dict(
+                store_id=receipt["store_id"],
+                wrapping_key_id=key_id,
+                envelope_sha256=receipt["sha256"],
+            )
+            expected[ref] = (node, pin["plan_sha256"])
+        roster.append(
+            dict(
+                **member,
+                data_root_id=approved["root_id"],
+                stores=dict.fromkeys(opened, key_id),
+            )
+        )
+        observations.append(
+            dict(
+                **member,
+                stores=opened,
+                inventory_sha256=scope["inventory_sha256"],
+                cold_reopen=True,
+                local_read=True,
+                quorum_healthy=True,
+                recovered_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+        )
+    assert not keys and not by_node
+    evidence = plan.parent / "rotated-recovery.json"
+    evidence.write_text(json.dumps(dict(version=1, voters=observations)))
+    settings.update(
+        version=4,
+        voter_recovery=dict(
+            roster=roster,
+            path=evidence.name,
+            sha256=file_sha256(evidence).hex(),
+        ),
+    )
+
+    def verify(document, code):
+        path = plan.parent / "rotated-recovery-plan.json"
+        path.write_text(json.dumps(document))
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+                path,
+                "--dependency-manifest",
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        assert result.returncode == code, (result.stderr, result.stdout[:2000])
+        return json.loads(result.stdout)
+
+    verified = verify(settings, 0)
+    assert verified["fleet"]["voter_recovery"]["store_count"] == len(expected)
+    (manifest,) = verified["dependency_manifest"]["scopes"]
+    assert {
+        item["resource"]["ref"]: (
+            item["voter_recovery"]["node_id"],
+            item["voter_recovery"]["rotation_plan_sha256"],
+        )
+        for item in manifest["resources"]
+        if item["resource"]["format"] == "directory_key"
+    } == expected
+
+    # An entire rotated store cannot be reclassified as historical to
+    # avoid reporting its cold reopen, even with matching receipt pins.
+    partial = json.loads(json.dumps(settings))
+    member = partial["voter_recovery"]["roster"][0]
+    session = next(ref for ref in member["stores"] if "api-transaction-sessions" in ref)
+    del member["stores"][session]
+    partial["voter_recovery"]["retained_directories"] = {scope["id"]: [session]}
+    incomplete = json.loads(evidence.read_bytes())
+    del incomplete["voters"][0]["stores"][session]
+    omitted = plan.parent / "partial-recovery.json"
+    omitted.write_text(json.dumps(incomplete))
+    partial["voter_recovery"].update(
+        path=omitted.name, sha256=file_sha256(omitted).hex()
+    )
+    rejected = verify(partial, 2)
+    assert "dependency_manifest" not in rejected
+    assert "approved voter rotation" in rejected["fleet"]["voter_recovery"]["reason"]
+
+    if lost_scope is not None:
+        started, lost = lost_scope
+        settings["not_before"] = min(started, settings["not_before"])
+        settings["scopes"].append(lost)
+        settings["fleet_retiring_keys"] = sorted(
+            set(settings["fleet_retiring_keys"] + lost["retiring_keys"])
+        )
+        blocked = verify(settings, 2)
+        assert "dependency_manifest" not in blocked
+        assert blocked["fleet"]["unverified_scopes"] == ["lost"]
 
 
 def _exercise_raft_replacement(
@@ -8382,6 +8548,14 @@ def _check_voter_fleet(
         timeout=30,
     )
     assert fleet.returncode == expected, (fleet.stderr, fleet.stdout)
+    if rotated and expected == 2:
+        blocked = json.loads(fleet.stdout)
+        assert (
+            blocked["status"] == "unverified" and "dependency_manifest" not in blocked
+        )
+        assert blocked["fleet"]["unverified_scopes"] == []
+        assert "cold voter recovery" in blocked["fleet"]["voter_recovery"]["reason"]
+        return plan
     dependencies = json.loads(fleet.stdout)["dependency_manifest"]
     assert dependencies["plan_sha256"] == hashlib.sha256(plan.read_bytes()).hexdigest()
     (scope,) = dependencies["scopes"]

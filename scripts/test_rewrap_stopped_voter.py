@@ -1258,5 +1258,60 @@ def test_fleet_replays_approved_voter_rotation(voter, fault):
         with pytest.raises((KeyError, ValueError)):
             verify()
     else:
-        (summary,) = verify()
+        (summary,), rotations = verify()
+        live = rotations[summary["root_id"]]
+        assert live.refs == {
+            row["ref"] for row in copies if row["format"] == "directory_key"
+        }
+        assert (live.predecessor, live.successor) == ("old", "new")
         assert summary["stores"] == 5 and summary["plan_sha256"] == final["plan_sha256"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "relabel",
+        "missing",
+        "duplicate",
+        "unknown",
+        "omitted",
+        "key",
+        "unbound",
+        "node",
+    ],
+)
+def test_rotation_recovery_requires_every_live_store(fault):
+    from recovery.voter_rotation import RotatedVoter, require_live_roster
+
+    rotations = {}
+    members = []
+    for node in (4, 5):
+        root = f"{node:02x}" * 16
+        refs = frozenset(f"{node}/{role}" for role in ("sessions", "table", "journal"))
+        rotations[root] = RotatedVoter("old", "new", f"{node:02x}" * 32, refs)
+        members.append(
+            dict(voter=str(node), data_root_id=root, stores=dict.fromkeys(refs, "new"))
+        )
+    if fault is None:
+        require_live_roster(rotations, members[::-1])
+        return
+    first = members[0]
+    if fault == "relabel":
+        first["voter"] = "named"
+    elif fault == "missing":
+        members.pop()
+    elif fault == "duplicate":
+        members.append(first)
+    elif fault == "unknown":
+        first["data_root_id"] = "cc" * 16
+    elif fault == "omitted":
+        del first["stores"]["4/journal"]
+    elif fault == "key":
+        first["stores"]["4/sessions"] = "old"
+    elif fault == "unbound":
+        del first["data_root_id"]
+    elif fault == "node":
+        first["node_id"] = 5
+    with pytest.raises(ValueError):
+        require_live_roster(rotations, members)

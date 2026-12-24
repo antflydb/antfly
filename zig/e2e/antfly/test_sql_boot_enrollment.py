@@ -1615,6 +1615,7 @@ def _rewrap_replacement_primaries(cluster, node, groups):
         _assert_independent_journals,
         _audit_rotated_copies,
         _check_voter_fleet,
+        _prepare_rotated_recovery,
         _raft_wal_directories,
         _rewrap_stopped_groups,
         _verify_directory_key,
@@ -1700,7 +1701,7 @@ def _rewrap_replacement_primaries(cluster, node, groups):
         )
         _verify_directory_key(cluster.cli_binary, directory, owner, new, None)
         _verify_directory_key(cluster.cli_binary, directory, owner + "0", ring, None)
-    return setting, str(new)
+    return setting, str(new), _prepare_rotated_recovery(cluster, copies, roots, new)
 
 
 @pytest.mark.parametrize(
@@ -1896,7 +1897,7 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
                 proc.wait(timeout=10)
         # Rotate only the incoming replica. Neither primary nor change
         # journal can fall back to the original key during quorum recovery.
-        setting, new = _rewrap_replacement_primaries(
+        setting, new, cold_plan = _rewrap_replacement_primaries(
             cluster, incoming, (group, receipt["binding"]["shard_id"])
         )
         live = (index, cluster.data_node_ids.index(survivor))
@@ -1932,6 +1933,9 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
             topology,
             docs | fresh,
         )
+        from test_backup_restore import _verify_rotated_recovery
+
+        _verify_rotated_recovery(cluster, cold_plan, Path(new), {incoming})
         close_owner()
         markers = [item["body"].encode() for item in (docs | fresh).values()]
         markers += [base64.b64encode(item) for item in markers]

@@ -12404,6 +12404,22 @@ A stale completion or missing store blocks the dependency manifest even if
 the inventory and audit agree. Keep inaccessible disks and historical
 copies in separate scopes. These receipts verify rewrap coverage only.
 
+To check a predecessor key for retirement, use fleet plan version 4 or
+later with `voter_recovery`. The verifier checks the fleet's targets
+against each pinned rotation's previous key, including unresolved KMS
+aliases. A version 3 dependency report can identify the successor. It
+cannot clear a targeted predecessor without live recovery evidence.
+
+For each rotated root, set the roster member's `data_root_id` to the
+rotation plan's `root_id`. Use the numeric voter ID or a named voter
+with an explicit `node_id`. List every rotated envelope reference
+under `stores` with its successor key. A session, table or journal from
+this roster cannot be reclassified under `retained_directories`. The
+operator must observe cold reopen, a local read and quorum health after
+the inventory audit. The dependency manifest links each live envelope's
+recovery observation to its `rotation_plan_sha256`. A rolling rollout
+also needs its per-step process and membership evidence.
+
 Restart the voter with the successor primary keyring. Verify membership,
 quorum reads, local rows and affected indexes before stopping another
 voter. Rewrapping preserves the data keys. It leaves the consensus WAL,
@@ -12411,7 +12427,7 @@ apply projections, snapshots, retained copies and inaccessible disks
 under their own key policies. A completed rewrap does not authorize
 retirement. Include all those dependencies in the fleet inventory.
 
-Local qualification used the stripped Debug CLI `ea9d14e5f0ce` and
+Local qualification used the stripped Debug CLI `2d6db291c15d` and
 disposable encrypted APFS volumes. The [lost-volume test](e2e/antfly/test_backup_restore.py)
 passed for generated and chunked vector indexes on Raft and QuePaxa.
 The generated-vector cases rotate all three voters after replacement.
@@ -12426,7 +12442,12 @@ publish any committed appends beyond the previous checkpoint. It compares
 the nine envelope digests with the rotation receipts and reconciles the
 three session and three table roots, including vector files, against
 the fleet dependency manifest. The fleet verifier replays all three
-approved plans and completions. In the chunked cases a mismatched
+approved plans and completions. The live scope alone blocks predecessor
+retirement until a version 4 recovery report covers all nine envelopes.
+The drill independently reopens each with the successor key and checks
+the rotation plan digest on every live directory receipt. Moving a
+session to the retained list invalidates recovery even with updated
+report digests. In the chunked cases a mismatched
 completion digest also blocked the manifest while preserving the observed
 key dependencies. Adding the inaccessible disk must keep
 both key decisions unverified and suppress the complete manifest.
@@ -14278,7 +14299,10 @@ logical lengths and shards. The [shared control reader](../scripts/recovery/inde
 also binds mounted inventory paths to each checkpoint's physical directory.
 Sealed WALs must end at the exact committed length. For a nonempty active
 prefix, `--checkpoint-prefix N` checks the boundary and authenticates all
-later appends without assigning them committed status.
+later appends without assigning them committed status. The frame verifier
+reports `checkpoint_at_eof` from the authenticated boundary during that
+same pass. When the value is false, the physical audit returns the WAL
+path for writer recovery. An exact inventory still rejects the suffix.
 Repair directories can retain nonempty WALs after a control advances.
 For these files the [physical frame check](../docs/reference/backup-preflight.md)
 authenticates the generation, offsets and contents through EOF. It does
@@ -17389,7 +17413,7 @@ mounted directories before restarting the voter.
 The boot drill creates both UNLOGGED images after enrollment and
 checks that repeating enrollment preserves the verifier and first receipt.
 
-**Replacement data voter.** Stripped Debug CLI `ea9d14e5f0ce` passed
+**Replacement data voter.** Stripped Debug CLI `2d6db291c15d` passed
 `test_enrolled_owner_becomes_encrypted_replacement_voter` on encrypted
 APFS with Raft and QuePaxa. Each cluster used three metadata voters and
 four data nodes. The incoming data voter already owned an ML-DSA-87
@@ -17400,6 +17424,9 @@ report still required the successor key for every inventoried resource
 and that neither marker verified under the opposite WAL mode. It then
 restarted only two data nodes. That quorum recovered the existing
 document and committed another. The SQL row, pin and root survived.
+For the incoming voter scope, the version 4 verifier cleared the
+predecessor only after the cold restart and successor-only verification
+of all five envelopes. This result excludes other voters and retained copies.
 The test scanned the stopped incoming node's data, replica and snapshot
 directories for both document markers in raw and base64 form.
 

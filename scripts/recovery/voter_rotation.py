@@ -18,10 +18,12 @@
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from .evidence import table_owners, unique_fields
 from .key_dependency import EnvelopeDependency
+from .replica_roster import planned_node
 
 DIGEST = re.compile("[0-9a-f]{64}")
 
@@ -126,6 +128,32 @@ def _controls(store, mode, key, members, receipts):
             raise ValueError("voter control differs from approved store")
 
 
+@dataclass(frozen=True)
+class RotatedVoter:
+    predecessor: str
+    successor: str
+    plan_sha256: str
+    refs: frozenset[str]
+
+
+def require_live_roster(rotations, members):
+    """One complete, live recovery observation must cover each rotated root."""
+    remaining = dict(rotations)
+    for member in members:
+        node = planned_node(member)
+        voter = remaining.pop(member.get("data_root_id"), None)
+        if (
+            node is None
+            or not 0 < node < 2**64
+            or voter is None
+            or member["stores"].keys() != voter.refs
+            or any(key != voter.successor for key in member["stores"].values())
+        ):
+            raise ValueError("recovery member differs from approved voter rotation")
+    if remaining:
+        raise ValueError("rotated voter missing from live recovery")
+
+
 def reconcile(entry, copies, report, read):
     """Require an exact set of active roots and independently audited stores."""
     members = {Path(item["path"]): item for item in copies}
@@ -136,14 +164,15 @@ def reconcile(entry, copies, report, read):
     ):
         raise ValueError("expected unique live voter members")
     receipts = {row["ref"]: row for row in report["copies"]}
-    roots, keys, identities, stores = set(), set(), set(), set()
+    roots, keys, stores = set(), set(), set()
+    rotations = {}
     summaries = []
     for pin in entry["voter_rotations"]:
         plan = _document(pin, "plan", read)
         final = _document(pin, "completion", read)
         owners = _owners(plan)
         if (
-            plan["root_id"] in identities
+            plan["root_id"] in rotations
             or type(final["version"]) is not int
             or final["version"] != 1
             or final["plan_sha256"] != pin["plan_sha256"]
@@ -155,8 +184,8 @@ def reconcile(entry, copies, report, read):
             )
         ):
             raise ValueError("incomplete or repeated voter rotation")
-        identities.add(plan["root_id"])
         root = Path(pin["root"])
+        refs = set()
         for name, owner in owners.items():
             store = root / name
             path = store / "directory.key"
@@ -186,6 +215,7 @@ def reconcile(entry, copies, report, read):
                 or row["key_dependency"] != after["key_dependency"]
             ):
                 raise ValueError("voter rotation differs from audited envelope")
+            refs.add(key["ref"])
             stores.add(row["object_id"])
             keys.add(path)
             if store.name != "change_journal":
@@ -193,6 +223,12 @@ def reconcile(entry, copies, report, read):
             elif mode["kind"] != plan["storage_modes"][str(Path(name).parent)]["kind"]:
                 raise ValueError("inconsistent voter table and journal modes")
             _controls(store, mode, key, members, receipts)
+        rotations[plan["root_id"]] = RotatedVoter(
+            plan["current"]["id"],
+            plan["successor"]["id"],
+            pin["plan_sha256"],
+            frozenset(refs),
+        )
         summaries.append(
             dict(
                 root_id=plan["root_id"],
@@ -209,4 +245,4 @@ def reconcile(entry, copies, report, read):
         or any(not any(str(p) in roots for p in path.parents) for path in members)
     ):
         raise ValueError("rotated voter coverage differs from approved roster")
-    return summaries
+    return summaries, rotations

@@ -366,7 +366,12 @@ def verify_dense_postings(binary, primary, owner, ring, name, *additional):
                 *(("--index-name", index) if index else ()),
             )
             if (
-                type(report.get("checkpoint_prefix")) is not type(prefix)
+                (
+                    prefix is not None
+                    and type(report.get("checkpoint_at_eof")) is not bool
+                )
+                or (prefix is None and "checkpoint_at_eof" in report)
+                or type(report.get("checkpoint_prefix")) is not type(prefix)
                 or report.get("checkpoint_prefix") != prefix
                 or type(report.get("committed_bytes")) is not type(length)
                 or report.get("committed_bytes") != length
@@ -374,8 +379,10 @@ def verify_dense_postings(binary, primary, owner, ring, name, *additional):
                 or report["aes256_gcm_records"] <= 0
             ):
                 raise ValueError(f"invalid authenticated WAL coverage: {path}")
-    # These generations authenticated through EOF but lack a CURRENT
-    # commitment. A separate retirement inventory must account for them.
+            if prefix is not None and not report["checkpoint_at_eof"]:
+                unbound.add(path)
+    # Physical verification covers all frames. The writer must still
+    # publish the committed cut for an active suffix before retirement.
     return unbound
 
 

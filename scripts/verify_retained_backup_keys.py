@@ -61,6 +61,7 @@ from recovery.index_controls import (
     WAL_RECEIPTS,
     VectorInventory,
     directory_scope_members,
+    has_checkpoint_probe,
     index_control_members,
     native_member,
     posting_authority,
@@ -503,7 +504,7 @@ def verify_directory_artifact(
             type(report["size_bytes"]) is not int
             or report["size_bytes"] != initial.st_size
             or (is_wal and bool(sum(counts.values())) != bool(initial.st_size))
-            or (is_index_wal and (not initial.st_size or "checkpoint_prefix" in report))
+            or (is_index_wal and (not initial.st_size or has_checkpoint_probe(report)))
             or ((is_index_control or is_source_control) and not initial.st_size)
             or (is_index and not initial.st_size)
             or (

@@ -321,6 +321,7 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
         .generation = request.generation,
         .committed_bytes = request.committed_bytes,
         .checkpoint_prefix = request.checkpoint_prefix,
+        .checkpoint_at_eof = verified.checkpoint_at_eof,
         .index_name = request.index_name,
         .size_bytes = artifact.file_stat.size,
         .sha256 = std.fmt.bytesToHex(verified.sha256, .lower),
