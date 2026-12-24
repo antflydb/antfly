@@ -3015,6 +3015,8 @@ def test_standby_promotion_preserves_context_vectors(
 def test_standby_promotion_preserves_artifact_source_access(
     ha_cluster, monkeypatch, echo_generator
 ):
+    from index_alias_qualification import swap
+
     cluster = ha_cluster
     api = _setup_context_standby(cluster, monkeypatch, echo_generator)
     api.post(
@@ -3067,6 +3069,8 @@ def test_standby_promotion_preserves_artifact_source_access(
         "highlight": {"fields": ["statement"]},
         "limit": 10,
     }
+
+    alias = {**ranked, "full_text_index": "live"}
 
     def traversal(key):
         return {
@@ -3186,6 +3190,10 @@ def test_standby_promotion_preserves_artifact_source_access(
                 "protected" in fragment["text"].lower()
                 for fragment in hit["_highlights"]["statement"]
             )
+        through_alias = client.post("/tables/outputs/query", alias)["responses"][0]
+        assert {
+            hit["_id"]: hit["_highlights"] for hit in through_alias["hits"]["hits"]
+        } == {hit["_id"]: hit["_highlights"] for hit in hits}
         # Query the replacement term itself. Hydrating a stale posting from
         # the latest document could also return the updated source text.
         response = client.request_raw("POST", "/tables/outputs/query", json=refreshed)
@@ -3238,12 +3246,29 @@ def test_standby_promotion_preserves_artifact_source_access(
                     assert item["brief"] == expected
         return True
 
+    def check_reports(client, *, allowed):
+        for key in documents:
+            report = client.request_raw(
+                "GET", f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
+            )
+            if allowed:
+                assert report.status_code == 200, report.text
+                expected_versions = 2 if key == "current" else 1
+                assert len(report.json()["versions"]) == expected_versions
+            else:
+                assert report.status_code == 403, report.text
+                assert (
+                    '"versions"' not in report.text and "protected" not in report.text
+                )
+
     def denied_derived(client):
         public = client.post("/tables/outputs/query", public_anchor)["responses"][0]
         assert [hit["_id"] for hit in public["hits"]["hits"]] == ["seeded"], public
         assert "protected title" not in json.dumps(public)
         for query in (
             ranked,
+            alias,
+            {**alias, "count": True, "limit": 0},
             refreshed,
             projected,
             evaluated,
@@ -3265,15 +3290,12 @@ def test_standby_promotion_preserves_artifact_source_access(
         assert _wait_until(lambda: derived_ready(client), timeout=30)
         for key in documents:
             assert projection(client, key) == accepted[key], key
-            report = client.get(
-                f"/tables/outputs/documents/{key}/artifacts/brief/dependencies"
-            )
-            expected_versions = 2 if key == "current" else 1
-            assert len(report["versions"]) == expected_versions, report
+        check_reports(client, allowed=True)
         # An ordinary reader with both table grants must retain access
         # even when the original generator is offline after promotion.
         _as(client, "both_tables", "both_tables")
         assert derived_ready(client)
+        check_reports(client, allowed=True)
         for key in documents:
             assert projection(client, key) == accepted[key], key
         _as(client, "filtered", "filtered")
@@ -3283,11 +3305,13 @@ def test_standby_promotion_preserves_artifact_source_access(
         for key in ("stale", "denied"):
             assert projection(client, key) == {"body": key}
         _as(client, "owner_only", "owner_only")
+        check_reports(client, allowed=False)
         denied_derived(client)
         for key in documents:
             assert projection(client, key) == {"body": key}
 
     publish(documents[:1], replicated=False)
+    swap(api.s, api.url, "outputs", "brief_search", "seed-brief")
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection
     )
@@ -3339,6 +3363,7 @@ def test_standby_promotion_preserves_artifact_source_access(
     )
 
     def denied(client):
+        check_reports(client, allowed=False)
         denied_derived(client)
         for key in documents:
             assert projection(client, key) == {"body": key}

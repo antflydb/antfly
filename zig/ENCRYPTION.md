@@ -13014,7 +13014,7 @@ clear its key dependencies.
 
 #### Derived access on encrypted volumes, Raft and QuePaxa
 
-Run the 24 mounted-volume, 35 encrypted Raft and 18 encrypted QuePaxa
+Run the 24 mounted-volume, 36 encrypted Raft and 20 encrypted QuePaxa
 cases with the packaged CLI.
 
 ```sh
@@ -13039,6 +13039,21 @@ generation. The reader retains access to the public document. An immediate
 regrant permits a fresh request while the in-flight answer stays blocked.
 All eight model-call cases passed on stripped Debug CLI `8e15385819ce`,
 including regular and streaming responses on both storage configurations.
+
+The [ranked context tests](e2e/antfly/test_context_sources_auth.py) include
+a two-hop traversal whose start and end remain readable while the middle
+node is hidden. They also rank a generated note and use the result to
+generate a second artifact. A reader with both source grants can read
+the first result. The descendant stays hidden because a generated ranking
+index lacks a complete record of its contributing sources. After a cold
+restart the tests revoke each source grant separately and recheck the
+same bearer key, including highlights and dependency reports.
+
+The [standby promotion test](e2e/antfly/test_standby.py) binds a search
+alias before seeding. It checks the alias against the physical index on
+both sides of promotion, including highlighted fragments. It also checks
+that a revoked reader cannot obtain a count or dependency history while
+public fields remain readable.
 
 Each run selects the full fixture variant and checks its exact inventory.
 New cases require an inventory update. The volume run requires mounted

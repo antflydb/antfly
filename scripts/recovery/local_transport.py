@@ -182,7 +182,10 @@ def derived_matrix(backend):
             "graph_target_rechecks_its_own_artifact_sources",
         )
     }
+    ranked_case = "ranked_snapshot_descendant_requires_unfiltered_source_access"
+    inherited = ("graph", "generated_index")
     if backend == "encrypted-quepaxa":
+        replicated[ranked_case] = tuple(f"{backend}-{source}" for source in inherited)
         for name in (
             "artifact_vector_search_requires_source_access",
             "generated_graph_and_ranked_index_recheck_source_grants",
@@ -226,12 +229,10 @@ def derived_matrix(backend):
                 "live",
                 "generated_hit",
                 "generated_document",
-                "graph",
+                *inherited,
             )
         )
-    variants["ranked_snapshot_descendant_requires_unfiltered_source_access"] = tuple(
-        f"{backend}-{source}" for source in ranked
-    )
+    variants[ranked_case] = tuple(f"{backend}-{source}" for source in ranked)
     return {
         "test_context_sources_auth": {
             f"test_{name}": values for name, values in variants.items()

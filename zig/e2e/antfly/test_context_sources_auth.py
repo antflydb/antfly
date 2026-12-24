@@ -1452,6 +1452,9 @@ def test_artifact_row_filter_checks_bound_source_image(
         ("encrypted-raft", "generated_hit"),
         ("encrypted-raft", "generated_document"),
         ("encrypted-raft", "graph"),
+        ("encrypted-quepaxa", "graph"),
+        ("encrypted-raft", "generated_index"),
+        ("encrypted-quepaxa", "generated_index"),
     ],
     indirect=["derived_artifact_auth_api"],
 )
@@ -1462,33 +1465,25 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.create_table(
-        "ranked_inputs",
-        {
-            "num_shards": 1,
-            "indexes": {"titles": {"type": "full_text", "field": "title"}},
-        },
-    )
+
+    def create_ranked_table(name, index, field):
+        definition = {"type": "full_text", "field": field}
+        if isinstance(api, _QuePaxaArtifactApi):
+            # An uncertain create can only be reconciled against observable
+            # table options. Admit the physical index separately.
+            _ProjectionTable(api, name, 1, False).create_index(index, definition)
+        else:
+            api.create_table(name, {"num_shards": 1, "indexes": {index: definition}})
+
+    create_ranked_table("ranked_inputs", "titles", "title")
     api.create_table("ranked_outputs", {"num_shards": 1})
-    api.create_table(
-        "ranked_descendants",
-        {
-            "num_shards": 1,
-            "indexes": {"public_search": {"type": "full_text", "field": "statement"}},
-        },
-    )
+    create_ranked_table("ranked_descendants", "public_search", "statement")
     mixed = predicate in ("document", "live")
-    generated = predicate in ("generated_hit", "generated_document")
+    generated = predicate in ("generated_hit", "generated_document", "generated_index")
     graph = predicate == "graph"
     multiple = generated or mixed or graph or predicate in ("multiple", "partial")
     if multiple:
-        api.create_table(
-            "ranked_articles",
-            {
-                "num_shards": 1,
-                "indexes": {"titles": {"type": "full_text", "field": "title"}},
-            },
-        )
+        create_ranked_table("ranked_articles", "titles", "title")
         articles = {
             "article": {
                 "org": "one",
@@ -1503,7 +1498,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             )
             for start, target in (("start", "middle"), ("middle", "article")):
                 articles[start] = {
-                    "org": "two",
+                    "org": "two" if start == "middle" else "one",
                     "_edges": {"links": {"cites": [{"target": target}]}},
                 }
         api.batch_write(
@@ -1526,6 +1521,14 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 },
             ),
         )
+        if predicate == "generated_index":
+            api.post(
+                "/tables/ranked_inputs/indexes/notes",
+                {
+                    "type": "full_text",
+                    "sources": [{"artifact": "note", "field": "statement"}],
+                },
+            )
     # When filtering, a higher-scoring hit from another organization must
     # be removed before the limit. The reader still needs the whole corpus.
     other_title = (
@@ -1576,7 +1579,28 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             ),
             timeout=30,
         ), api._server.debug_logs()
-        if predicate == "generated_hit":
+        if predicate == "generated_index":
+            ranking.update(
+                full_text_index="notes",
+                full_text_search={"field": "statement", "match": "moon"},
+            )
+            del ranking["filter_query"]
+
+            def note_ready():
+                response = api.request_raw(
+                    "POST",
+                    "/tables/ranked_inputs/query",
+                    json={k: v for k, v in ranking.items() if k != "table"},
+                )
+                if response.status_code == 503:
+                    return False
+                assert response.status_code == 200, response.text
+                return response.json()["responses"][0]["hits"]["hits"]
+
+            hits = _wait_until(note_ready, timeout=30)
+            assert hits and "moon reference article" in str(hits[0]["_source"]), hits
+            sources["ranked"]["fields"] = ["statement"]
+        elif predicate == "generated_hit":
             sources["ranked"]["fields"].append("_artifacts.note")
         else:
             sources["details"] = {
@@ -1644,9 +1668,14 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             "sync_level": "enrichments",
         },
     )
+    ranked_marker = (
+        "moon reference article"
+        if predicate == "generated_index"
+        else "horizon visible member"
+    )
     assert _wait_until(
         lambda: (
-            "horizon visible member"
+            ranked_marker
             in (_statement(api, "ranked_outputs", "origin", "brief") or "")
         ),
         timeout=30,
@@ -1789,19 +1818,28 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             == expected_status
         )
 
-    # A non-simple field name cannot establish a primary-only proof.
+    # Neither an indirect field nor a generated index proves primary-only ranking.
     # Inherited audiences must then deny even an administrator.
-    unproven = predicate in ("unproven", "partial")
+    unproven = predicate in ("unproven", "partial", "generated_index")
     check_unfiltered = assert_ranked_denied if unproven else assert_ranked_allowed
     assert _wait_until(
         lambda: any(
             "public descendant" in prompt
-            and "horizon visible member" in prompt
+            and ranked_marker in prompt
             and (not multiple or "moon reference article" in prompt)
             for prompt in echo_generator.inputs
         ),
         timeout=30,
     ), api._server.debug_logs()
+
+    def check_origin_access(allowed):
+        visible = api.get(origin + "?fields=body,_artifacts")
+        assert visible["body"] == "ranked source"
+        if allowed:
+            assert ranked_marker in str(visible["_artifacts"]["brief"])
+            assert api.get(origin_report)["versions"]
+        else:
+            assert "brief" not in visible.get("_artifacts", {})
 
     filtered_table = (
         "ranked_articles" if mixed or generated or graph else "ranked_inputs"
@@ -1809,7 +1847,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     warmed_reader_filter = f"/auth/v1/users/{unfiltered}/row-filters/{filtered_table}"
     for restart in (False, True):
         if restart:
-            api._server.restart()
+            _restart_artifact_cluster(api)
         _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
         if isinstance(api, _EncryptedArtifactApi):
             corpora = [f"srv:{api.get('/tables/ranked_inputs')['table_id']}"]
@@ -1859,12 +1897,13 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             # Explicit source grants are checked before returning a report.
             # Without an attested audience the digest itself is withheld.
             assert_digest_hidden(expected_status=404 if unproven else 403)
+            if predicate == "generated_index" or graph:
+                check_origin_access(False)
             assert api.request_raw("GET", origin_report).status_code == 403
         _as(api, unfiltered, unfiltered)
         if not restart:
             check_unfiltered()
-            assert "brief" in api.get(origin + "?fields=body,_artifacts")["_artifacts"]
-            assert api.get(origin_report)["versions"]
+            check_origin_access(True)
             _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
             api.put(
                 warmed_reader_filter,
@@ -1874,7 +1913,10 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         assert_ranked_denied()
         if mixed or generated or graph:
             if graph:
-                # The final hit is readable but the path through "middle" is hidden.
+                # Both endpoints are readable. Only the intermediate node is hidden.
+                assert (
+                    api.get("/tables/ranked_articles/documents/start")["org"] == "one"
+                )
                 assert (
                     api.get("/tables/ranked_articles/documents/article")["title"]
                     == "moon reference article"
@@ -1885,6 +1927,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                     ).status_code
                     == 404
                 )
+            check_origin_access(False)
             assert_digest_hidden()
             assert api.request_raw("GET", origin_report).status_code == 404
         _as(api, reader, reader)
@@ -1898,16 +1941,61 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             == 404
         )
         assert_digest_hidden()
-        original_visible = api.get(origin + "?fields=body,_artifacts")
-        assert original_visible["body"] == "ranked source"
-        assert "brief" not in original_visible.get("_artifacts", {})
+        check_origin_access(False)
         assert api.request_raw("GET", origin_report).status_code == 404
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     removed = api.request_raw("DELETE", warmed_reader_filter)
     assert removed.status_code in (200, 204), removed.text
     _as(api, unfiltered, unfiltered)
+    check_origin_access(True)
     check_unfiltered()
+
+    if predicate == "generated_index" or graph:
+        # Warm a bearer key after recovery, then revoke each input separately.
+        # Neither operation changes the reader's grant on either destination.
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        token = api.post(f"/auth/v1/users/{unfiltered}/api-keys", {"name": "inherited"})
+        permissions = f"/auth/v1/users/{unfiltered}/permissions"
+
+        def read_as_key(allowed):
+            api.s.headers["Authorization"] = f"Bearer {token['encoded']}"
+            check_origin_access(allowed)
+            if allowed:
+                check_unfiltered()
+            else:
+                assert_ranked_denied()
+                assert api.request_raw("GET", origin_report).status_code == 403
+                assert_digest_hidden(expected_status=404 if unproven else 403)
+            if predicate == "generated_index":
+                query = {k: v for k, v in ranking.items() if k != "table"}
+                query["highlight"] = {"fields": ["statement"]}
+                result = api.request_raw(
+                    "POST", "/tables/ranked_inputs/query", json=query
+                )
+                if allowed:
+                    assert result.status_code == 200, result.text
+                    _assert_artifact_highlight(result.json(), "visible", "note", "moon")
+                else:
+                    assert result.status_code == 403, result.text
+                    assert (
+                        "_highlights" not in result.text and "moon" not in result.text
+                    )
+
+        read_as_key(True)
+        for source_table in ("ranked_articles", "ranked_inputs"):
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            removed = api.request_raw(
+                "DELETE", f"{permissions}?resource={source_table}&resourceType=table"
+            )
+            assert removed.status_code == 204, removed.text
+            read_as_key(False)
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            api.post(
+                permissions,
+                {"resource": source_table, "resource_type": "table", "type": "read"},
+            )
+            read_as_key(True)
 
 
 @pytest.fixture(params=("directory", "encrypted-volume"))
