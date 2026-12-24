@@ -164,16 +164,31 @@ def verify_index_lsm(binary, primary, owner, ring, name, scope, subdir=""):
     _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir)
 
 
+def _index_owner(path, primaries):
+    # A repair shadow inherits its table's envelope. A frozen checkpoint
+    # nested below that table has an independent owner even if the caller
+    # supplied only the live primary for this physical probe.
+    return next(
+        (
+            parent
+            for parent in path.parents
+            if parent in primaries or frozen_checkpoint(parent)
+        ),
+        None,
+    )
+
+
 def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
     verify = partial(_verify_index_file, binary, primary, owner, ring, name)
     stores = [
         path / subdir
         for path in primary.rglob(f"indexes/{name}")
-        if (path / subdir / "wal").is_dir() or (path / subdir / "runs").is_dir()
+        if _index_owner(path, {primary}) == primary
+        and ((path / subdir / "wal").is_dir() or (path / subdir / "runs").is_dir())
     ]
     if not stores:
         raise ValueError(f"missing {scope} index store: {primary}")
-    verified = 0
+    verified = set()
     # A cold follower may have flushed all WAL segments into immutable runs.
     for store in stores:
         if not (store / "wal.protection").is_file():
@@ -222,7 +237,8 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
             if not valid_cipher_count(records) or bool(size) != bool(records):
                 raise ValueError(f"invalid WAL record count: {path}")
             wal.segment(identity, size, records)
-            verified += records
+            if records:
+                verified.add(store)
         wal.verify()
         runs = sorted((store / "runs").glob("*.tbl"))
         for path in runs:
@@ -244,9 +260,10 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
                 lsm_scope=scope,
                 index_cipher="aes256-gcm",
             )
-            verified += 1
+            verified.add(store)
     if not verified:
         raise ValueError(f"no authenticated {scope} index data: {primary}")
+    return verified
 
 
 def _require_fields(report, path, **expected):
@@ -266,13 +283,11 @@ def partition_vector_files(paths, primaries):
             continue
         if not path.is_file():
             raise ValueError("expected a regular index member")
-        for primary in path.parents:
-            if primary in primaries:
-                break
-            if frozen_checkpoint(primary):
-                raise ValueError("missing frozen vector primary")
-        else:
+        primary = _index_owner(path, primaries)
+        if primary is None:
             raise ValueError(f"vector outside declared table primary: {path}")
+        if primary not in primaries:
+            raise ValueError("missing frozen vector primary")
         if identity.get("kind", "").startswith("hbc_posting"):
             identity["index_name"] = posting_index_name(path.relative_to(primary))
         grouped.setdefault(primary, {})[path] = identity
@@ -402,27 +417,49 @@ def verify_dense_postings(binary, primary, owner, ring, name, *additional):
 
 @_stable_index_scan
 def verify_graph_files(binary, primary, owner, ring, name="links"):
+    roots = []
     for direction in ("forward", "reverse"):
-        _verify_index_lsm(
+        stores = _verify_index_lsm(
             binary, primary, owner, ring, name, f"graph_{direction}", direction
         )
+        roots.append({store.parent for store in stores})
+    if roots[0].isdisjoint(roots[1]):
+        raise ValueError("graph directions belong to different generations")
+
+
+def _text_generations(primaries, name):
+    for primary in primaries:
+        if any(p in primaries for p in primary.parents):
+            continue  # The outer walk covers nested roots exactly once.
+        for path in primary.rglob(f"indexes/{name}/segments/*.seg"):
+            yield _index_owner(path, primaries), path
 
 
 def text_segments(primary, name="full_text_index_v0"):
-    # Published repair generations can live outside the original indexes root.
-    return sorted(primary.rglob(f"indexes/{name}/segments/*.seg"))
+    # A single-key probe authenticates only the primary and its repair shadows.
+    return sorted(
+        path for owner, path in _text_generations({primary}, name) if owner == primary
+    )
 
 
 def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
     """Match every physical text generation to exactly one inventory entry."""
     expected = {}
-    for primary in primaries:
-        segments = text_segments(primary, name)
-        if not segments:
-            raise ValueError(f"missing text segments: {primary}")
-        for path in segments:
-            expected[path] = primary / "directory.key"
+    primaries = set(primaries)
+    found = set()
+    for owner, path in _text_generations(primaries, name):
+        found.add(owner)
+        expected[path] = owner / "directory.key"
+    if missing := primaries - found:
+        raise ValueError(f"missing text segments: {next(iter(missing))}")
+    # A caller checking live primaries may also discover retained copies.
+    # Require the independently inventoried parent for each of them.
+    retained = {owner / "directory.key" for owner in found - primaries}
     for row in copies:
+        if "disposition" in row:
+            continue
+        if row.get("format") == "directory_key":
+            retained.discard(Path(row["path"]))
         if row.get("kind") != "text_segment" or row.get("index_name") != name:
             continue
         path = Path(row["path"])
@@ -435,6 +472,8 @@ def verify_text_inventory(primaries, copies, name="full_text_index_v0"):
             format="directory_index_artifact",
             artifact_id=int(path.stem),
         )
+    if retained:
+        raise ValueError("missing retained text envelope")
     if expected:
         raise ValueError(f"missing text segment in inventory: {next(iter(expected))}")
 

@@ -1985,3 +1985,103 @@ def test_overlapping_mount_cannot_complete_vector_inventory(tmp_path, fault):
     else:
         with pytest.raises(ValueError, match="physical primary scope|audited primary"):
             check()
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_text_inventory_distinguishes_nested_frozen_owner(tmp_path, staged):
+    from recovery.encrypted_indexes import text_segments, verify_text_inventory
+
+    table = tmp_path / ("table-db.restore-stage-1-a" if staged else "table-db")
+    frozen = table / ("frozen-archive-" + "af" * 32)
+    copies = []
+    for owner in (table, frozen):
+        for root in (owner, owner / ".repair-shadow-2-1"):
+            segment = root / "indexes/body/segments/1.seg"
+            segment.parent.mkdir(parents=True)
+            segment.write_bytes(b"fixture")
+            copies.append(
+                dict(
+                    format="directory_index_artifact",
+                    kind="text_segment",
+                    artifact_id=1,
+                    index_name="body",
+                    path=str(segment),
+                    envelope=str(owner / "directory.key"),
+                )
+            )
+    assert set(text_segments(table, "body")) == {
+        Path(row["path"]) for row in copies[:2]
+    }
+    assert set(text_segments(frozen, "body")) == {
+        Path(row["path"]) for row in copies[2:]
+    }
+    for roots in ([table, frozen], [frozen, table]):
+        verify_text_inventory(roots, copies, "body")
+    with pytest.raises(ValueError, match="missing retained text envelope"):
+        verify_text_inventory([table], copies, "body")
+    copies.append(dict(format="directory_key", path=str(frozen / "directory.key")))
+    verify_text_inventory([table], copies, "body")
+    changed = [*copies]
+    changed[2] = dict(copies[2], disposition="destroyed")
+    with pytest.raises(ValueError, match="missing text segment in inventory"):
+        verify_text_inventory([table], changed, "body")
+    changed[2] = dict(copies[2], envelope=str(table / "directory.key"))
+    with pytest.raises(ValueError, match="unexpected text segment or envelope"):
+        verify_text_inventory([table], changed, "body")
+    for row in copies[:2]:
+        Path(row["path"]).unlink()
+    with pytest.raises(ValueError, match="missing text segments"):
+        verify_text_inventory([table], copies[2:], "body")
+
+
+@pytest.mark.parametrize("other", ["shadow", "frozen"])
+def test_graph_probe_requires_both_directions_in_one_physical_generation(
+    tmp_path, monkeypatch, other
+):
+    from recovery import encrypted_indexes
+
+    binary, ring = tmp_path / "antfly", tmp_path / "keyring"
+    binary.touch()
+    ring.touch()
+    owner = tmp_path / "table-db"
+    alternate = owner / (
+        ".repair-shadow-1-0" if other == "shadow" else "frozen-archive-" + "ab" * 32
+    )
+
+    def lane(root, direction):
+        store = root / "indexes/links" / direction
+        (store / "runs").mkdir(parents=True)
+        (store / "wal.protection").write_bytes(bytes(64))
+        (store / "runs/1.tbl").touch()
+
+    lane(owner, "forward")
+    lane(alternate, "reverse")
+    seen = []
+
+    def verify(binary, primary, expected, ring, name, command, path, *args):
+        seen.append(path)
+        if command == "manifest":
+            return dict(
+                format="directory_manifest_artifact",
+                kind="wal_protection",
+                lsm_scope=args[4],
+                index_name=name,
+                sequence=0,
+                manifest_id=0,
+                aes256_gcm_frames=0,
+            )
+        return dict(
+            format="directory_index_artifact",
+            kind="lsm_run",
+            lsm_scope=args[4],
+            index_name=name,
+            artifact_id=1,
+            index_cipher="aes256-gcm",
+        )
+
+    monkeypatch.setattr(encrypted_indexes, "_verify_index_file", verify)
+    with pytest.raises(ValueError, match="different generations|missing graph_reverse"):
+        encrypted_indexes.verify_graph_files(binary, owner, "table", ring)
+    lane(owner, "reverse")
+    encrypted_indexes.verify_graph_files(binary, owner, "table", ring)
+    assert any(path.is_relative_to(alternate) for path in seen) == (other == "shadow")
