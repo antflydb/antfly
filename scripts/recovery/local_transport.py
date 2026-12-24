@@ -134,6 +134,11 @@ OWNER_CASES = {
 
 VERIFIER_FOCUS = "checkpoint-verifier-archive"
 VERIFIER_ARCHIVE = {
+    "test_sql_boot_enrollment": {
+        "test_raft_hybrid_enrollment_preserves_pq_pin_across_restart": (None,),
+        "test_standalone_boot_refuses_missing_enrolled_signer": (None,),
+        "test_sql_boot_preserves_enrolled_verifier_across_restart_and_crash": (None,),
+    },
     "test_cli": {"test_released_store_root_proof_status_only": (None,)},
     "test_checkpoint_verifier_archive": {
         "test_checkpoint_verifier_archive_roundtrip": (None,),

@@ -12867,8 +12867,11 @@ ranked snapshot projections.
 
 #### Offline enrollment recovery
 
-Both local server suites require six packaged checkpoint verifier cases
-and the released v0.3.10 store-root status case.
+Both local server suites require the six packaged checkpoint verifier
+cases, the released v0.3.10 store-root status case and three enrollment
+cases. The latter verify that the Raft hybrid pin survives restart,
+standalone startup refuses a missing enrolled signer and SQL boot
+preserves the verifier through a clean restart and a crash.
 Run them separately from the repository root with the following command.
 
 ```sh
@@ -12876,7 +12879,8 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus checkpoint-verifier-archive --binary zig/zig-out/bin/antfly
 ```
 
-Stripped Debug CLI `8e15385819ce` passed all seven cases on macOS.
+Stripped Debug CLI `ba371f7ed1e8` passed all ten cases on macOS.
+CLI `8e15385819ce` passed the seven archive and status cases.
 Earlier CLIs `52d48993609d` and `6abe72794353` passed the six checkpoint cases.
 The cases reconstruct synthetic enrollment checkpoints, verify the original
 digest, reject invalid pairs and preserve activation boundaries and physical

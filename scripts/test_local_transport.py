@@ -156,8 +156,8 @@ def test_require_historical_verifier_evidence(tmp_path, missing):
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 38),
-        (local.SIGNED_SERVER, 40),
+        (local.SERVER, 41),
+        (local.SIGNED_SERVER, 43),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
@@ -294,7 +294,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
     report = local.qualify(*tools)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
-    assert len(report["passed"]) == 39
+    assert len(report["passed"]) == 42
     assert "signed_recovery" not in report
     assert report["sha256"]["released"] == tools[3]
 
@@ -349,7 +349,7 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
         return
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
-    assert len(report["passed"]) == 41
+    assert len(report["passed"]) == 44
     assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
         assert (
@@ -397,7 +397,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
         ("encrypted-raft-derived-grants", 33, {"antfly"}),
         ("encrypted-derived-grants", 22, {"antfly"}),
-        ("checkpoint-verifier-archive", 7, {"antfly"}),
+        ("checkpoint-verifier-archive", 10, {"antfly"}),
         ("encrypted-replica-recovery", 39, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
