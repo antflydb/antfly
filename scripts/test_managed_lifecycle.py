@@ -1826,12 +1826,13 @@ def test_fleet_rejects_aliased_embedded_roots(tmp_path, monkeypatch, target):
     assert not list(state.iterdir())
 
 
-@pytest.mark.parametrize("target", ["left/embedded/tables", "state"])
+@pytest.mark.parametrize("target", ["left/embedded/tables", "state", "state/members"])
 @pytest.mark.parametrize("during_step", [False, True])
 def test_fleet_migration_checks_table_mounts(
     tmp_path, monkeypatch, target, during_step
 ):
     import managed_fleet
+    from recovery import lifecycle
 
     call, _, state = mock_fleet(tmp_path)
     source = tmp_path / "source"
@@ -1862,7 +1863,25 @@ def test_fleet_migration_checks_table_mounts(
     step = Mock(side_effect=mount)
     monkeypatch.setattr(managed_fleet.Member, "step", step)
     if not during_step:
+        if target == "state/members":
+            # Resume after the coordinator created its private member directory.
+            initial = dict(
+                version=1,
+                operation="fleet",
+                phase="planned",
+                cursor=0,
+                plan_sha256=call("--dry-run")["plan_sha256"],
+            )
+            control = state / "fleet.json"
+            saved = lifecycle._checkpoint_bytes(
+                initial, (tmp_path / "secret").read_bytes()
+            )
+            control.write_bytes(saved)
+            control.chmod(0o600)
+            (state / "members").mkdir(mode=0o700)
         mount()
+        with pytest.raises(ValueError, match="duplicate or nested|keep fleet state"):
+            call("--dry-run")
     with pytest.raises(ValueError, match="duplicate or nested|keep fleet state"):
         call()
     if during_step:
@@ -1870,7 +1889,11 @@ def test_fleet_migration_checks_table_mounts(
         assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
     else:
         step.assert_not_called()
-        assert not list(state.iterdir())
+        if target == "state/members":
+            assert control.read_bytes() == saved
+            assert not list((state / "members").iterdir())
+        else:
+            assert not list(state.iterdir())
 
 
 def test_fleet_approval_and_progress_bind_embedded_directory(tmp_path, monkeypatch):
@@ -3047,3 +3070,68 @@ def test_fleet_rechecks_configured_mount_and_target_at_publication(
         call()
     assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
     step.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [[], ["open"], ["open", "configure"], ["open", "configure", "advance", "close"]],
+    ids=["before-open", "before-configure", "before-advance", "after-close"],
+)
+@pytest.mark.parametrize("replace", ["checkpoint", "parent"])
+def test_offline_resume_rechecks_receipt_after_authority_scan(
+    tmp_path, monkeypatch, previous, replace
+):
+    from contextlib import contextmanager
+    from recovery import lifecycle
+
+    parent = tmp_path / "state"
+    parent.mkdir()
+    path = parent / "operation.json"
+    plan = rotation()
+    store = {"directory": "fixture"}
+    secret = secrets.token_bytes(32)
+    saved = lifecycle._checkpoint_bytes(
+        lifecycle._initial(plan, "rotate", store), secret
+    )
+    path.write_bytes(saved)
+    path.chmod(0o600)
+    db, af = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    calls = []
+
+    @contextmanager
+    def open_store(*args, **kwargs):
+        calls.append("open")
+        yield db
+        calls.append("close")
+
+    af.open.side_effect = open_store
+    db.configure_protected_tables.side_effect = lambda *a, **k: calls.append(
+        "configure"
+    )
+    monkeypatch.setattr(lifecycle, "advance", lambda *a, **k: calls.append("advance"))
+
+    def check():
+        if calls == previous:
+            if replace == "parent":
+                parent.rename(tmp_path / "old")
+                parent.mkdir()
+            copy = parent / "copy"
+            copy.write_bytes(saved)
+            copy.chmod(0o600)
+            copy.replace(path)
+
+    with pytest.raises(
+        ValueError, match="checkpoint (directory )?changed before resume"
+    ):
+        lifecycle.advance_offline(
+            tmp_path / "store",
+            {},
+            {},
+            plan,
+            path,
+            operator_secret=secret,
+            store=store,
+            check_current=check,
+        )
+    assert calls == previous

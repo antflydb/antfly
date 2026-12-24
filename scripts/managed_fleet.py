@@ -294,7 +294,7 @@ def run(argv=None):
         occupied = set()
         for member in members:
             member.store.check(occupied)
-        if state_identity in occupied:
+        if not state_mounts.isdisjoint(occupied):
             raise ValueError("keep fleet state separate from stores")
         lifecycle.check_fleet_directory(state, state_info)
         if not os.path.samestat(args.state_dir.stat(), state_info):
@@ -303,7 +303,7 @@ def run(argv=None):
     fd = os.open(state, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
         state_info = os.fstat(fd)
-        state_identity = (state_info.st_dev, state_info.st_ino)
+        state_mounts = {(state_info.st_dev, state_info.st_ino)}
         if state_info.st_uid != os.geteuid() or state_info.st_mode & 0o077:
             raise ValueError("expected private fleet state directory")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -369,6 +369,14 @@ def run(argv=None):
             or info.st_mode & 0o077
         ):
             raise ValueError("invalid fleet checkpoint directory")
+        if info is not None:
+            # The members directory can be a separate bind mount. Exclude
+            # it from every store, including newly created migration roots.
+            member_mount = (info.st_dev, info.st_ino)
+            if member_mount in state_mounts:
+                raise ValueError("aliased fleet checkpoint directories")
+            state_mounts.add(member_mount)
+            check()
 
         cursor = progress["cursor"]
         phase = progress["phase"]

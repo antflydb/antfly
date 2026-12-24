@@ -920,6 +920,9 @@ def advance_offline(
     def admit():
         checkpoint_pin.check(before_resume=True)
         check_current()
+        # The authority scan can block on other mounts. Recheck the
+        # receipt before crossing the SDK boundary or returning after close.
+        checkpoint_pin.check(before_resume=True)
 
     with open_offline(directory, mount, options, operator_secret, admit) as db:
         return advance(
