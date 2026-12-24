@@ -89,8 +89,7 @@ pub const Activation = struct {
 
     pub fn verifyContribution(proof: *const Contribution, pin: [32]u8, purpose: Purpose, transcript: []const u8, classical: [64]u8) !void {
         const public = proof[0..public_size];
-        if (!std.crypto.timing_safe.eql([32]u8, signing.pqKeyId(public), pin)) return error.Forbidden;
-        try family(purpose).verifyRaw(public, &message(transcript, classical, pin), proof[public_size..]);
+        try family(purpose).verifyPinned(pin, public, &message(transcript, classical, pin), proof[public_size..]);
     }
     pub const Protocol = enum { protected_wal, operation_wal, no_match_wal };
 
@@ -615,6 +614,8 @@ test "managed conditional decoder activation requires every enrolled voter in th
         const decoded = try Activation.decode(encoded);
         try std.testing.expectEqual(protocol, decoded.challenge.protocol);
         try decoded.verifyPinned(challenge.cohort_digest, challenge.term, &voters, &pins);
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verifyPinned(challenge.cohort_digest, challenge.term, &voters, &.{ pins[1], pins[0] }));
+        try std.testing.expectError(error.Forbidden, Activation.verifyContribution(&contributions[0], pins[0], .request, &transcript, signatures[0]));
         try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verifyPinned(challenge.cohort_digest, 20, &voters, &pins));
         try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verifyPinned(@splat(5), challenge.term, &voters, &pins));
         try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verifyPinned(challenge.cohort_digest, challenge.term, &voters, pins[0..1]));

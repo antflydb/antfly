@@ -47,6 +47,7 @@ test {
     _ = @import("storage/metadata_raft_apply_client.zig").consumer_tests;
     _ = @import("raft/host.zig");
     _ = @import("data/managed_replica.zig");
+    _ = @import("data/managed_row_log.zig");
     _ = @import("data/runtime.zig");
     _ = @import("raft/transport/managed_cohort.zig");
     _ = @import("raft/transport/managed_snapshot_peer.zig");

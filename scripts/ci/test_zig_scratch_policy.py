@@ -1564,6 +1564,15 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("for(cut.writer_pins)|pin|hash.update(&pin)", native)
         for name in ("acceptOpen", "establish", "acceptEnvelope"):
             self.assertIn("verifyPeerProof(", function_flow(link, name))
+        rows = (root / "data/managed_row_log.zig").read_text()
+        self.assertIn(
+            "tryfamily(purpose).verifyPinned(pin,public,&message(transcript,classical,pin),proof[public_size..]);",
+            function_flow(rows, "verifyContribution"),
+        )
+        self.assertIn(
+            "verifyContribution(contribution,pin,.approval,&transcript,signature)catchreturnerror.InvalidManagedApplyIdentity;",
+            function_flow(rows, "verifyPinned"),
+        )
         for name in ("acceptRowActivation", "collectRowActivation"):
             flow = function_flow(link, name)
             self.assertIn("verifyContribution(", flow)
