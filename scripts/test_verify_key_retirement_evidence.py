@@ -2628,6 +2628,7 @@ def describe_managed_table(table, generation):
     from recovery.key_dependency import primary_identity
 
     table["file_id"] = f"{generation:032x}"
+    table.setdefault("policy_id", f"{generation + 100:032x}")
     details = table["key_dependencies"] = {
         "kind": "document" if table["table"] == "documents" else "relational",
         "primary_binding": f"{generation:064x}",
@@ -6453,6 +6454,9 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
             tables=tables,
         )
         assert repin() == evidence.CLEAR
+        policy = tables[0].pop("policy_id")
+        assert repin() == evidence.UNVERIFIED
+        tables[0]["policy_id"] = policy
         pin["probe_count"] = recovery["verified_probe_count"] = 2**64
         with pytest.raises(ValueError, match="invalid managed recovery probe count"):
             repin()
@@ -7067,6 +7071,9 @@ def test_pinned_managed_s3_drill_replaces_summary_for_exact_version(
         assert verify(dict(report, **{key: value}))["status"] == evidence.UNVERIFIED, (
             key
         )
+    changed = deepcopy(report)
+    changed["managed_restore"]["tables"][0]["unexpected"] = True
+    assert verify(changed)["status"] == evidence.UNVERIFIED
     changed = deepcopy(report)
     describe_managed_table(changed["managed_restore"]["tables"][0], 3)
     assert verify(changed)["status"] == evidence.UNVERIFIED

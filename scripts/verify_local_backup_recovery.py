@@ -33,7 +33,7 @@ from recovery.authority import read_pinned
 from recovery.archives import (
     managed_table_inventory,
     valid_lite_recovery,
-    validate_local_managed_restore,
+    validate_managed_restore,
 )
 from recovery.drills import (
     ArchiveRecovery,
@@ -309,7 +309,7 @@ def verify(options):
     for row, copy, prepared in pending:
         scan = recover_copy(options, prepared, observed)
         if copy["format"] == "managed_afe":
-            validate_local_managed_restore(scan, copy)
+            validate_managed_restore(scan, copy)
             row["managed_restore"] = scan
         else:
             if not valid_lite_recovery(scan):

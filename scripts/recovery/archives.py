@@ -237,22 +237,12 @@ def match_archive_payload(pin, report, copy):
     }
     if managed:
         recovery = report["managed_restore"]
+        validate_managed_restore(recovery, pin)
         if (
             "lite_restore" in report
             or archive["payload_format"] != "managed_embedded"
-            or not isinstance(recovery, dict)
             or recovery["checks_sha256"] != pin["managed_checks_sha256"]
-            or not valid_cipher_count(recovery["verified_probe_count"])
             or recovery["verified_probe_count"] != pin["probe_count"]
-            or managed_table_inventory(
-                {
-                    "tables": [
-                        row["table"] for row in evidence_rows(recovery["tables"])
-                    ],
-                    "ordinary_tables": recovery["ordinary_tables"],
-                }
-            )
-            != managed_table_inventory(pin)
         ):
             raise ValueError("managed restore differs from pinned checks or tables")
         retained.update(
@@ -275,7 +265,7 @@ def match_archive_payload(pin, report, copy):
     return archive, retained, lite["file_protection"]
 
 
-def validate_local_managed_restore(managed, inventory):
+def validate_managed_restore(managed, inventory):
     """Check the cold-read proof before publication and again on fleet replay."""
     if not isinstance(managed, dict) or managed.keys() != {
         "checks_sha256",
@@ -283,7 +273,7 @@ def validate_local_managed_restore(managed, inventory):
         "tables",
         "ordinary_tables",
     }:
-        raise ValueError("invalid local managed restore")
+        raise ValueError("invalid managed restore")
     rows = evidence_rows(managed["tables"])
     observed = managed_table_inventory(
         {
@@ -308,7 +298,7 @@ def validate_local_managed_restore(managed, inventory):
             "key_dependencies",
             *MANAGED_CIPHERS,
         }:
-            raise ValueError("incomplete local managed table scan")
+            raise ValueError("incomplete managed table scan")
         for role in PRIMARY_CIPHERS:
             managed_suites(row, role, True, flat=True)
     managed_descriptors(rows, required=True)
@@ -327,7 +317,7 @@ def managed_checks_binding(managed):
 
 
 def local_managed_bindings(managed, retained):
-    validate_local_managed_restore(
+    validate_managed_restore(
         managed,
         {
             "tables": [row["table"] for row in retained["tables"]],

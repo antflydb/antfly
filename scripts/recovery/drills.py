@@ -52,6 +52,7 @@ from recovery.archives import (
     managed_dependencies,
     valid_archive_size,
     valid_lite_recovery,
+    validate_managed_restore,
 )
 from recovery.key_dependency import (
     archive_ciphers,
@@ -501,6 +502,13 @@ def restore_managed_archive(
             profile,
             checks=checks,
         )
+        managed = {
+            "checks_sha256": checks_sha256,
+            "verified_probe_count": len(config["probes"]),
+            "tables": tables,
+            "ordinary_tables": config.get("ordinary_tables", []),
+        }
+        validate_managed_restore(managed, config)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         raise VerificationError(
             "could not verify protected rows in the retained archive"
@@ -509,12 +517,7 @@ def restore_managed_archive(
     observed.extend(recovery_sources)
     return {
         "archive": archive_evidence(protection, suites),
-        "managed_restore": {
-            "checks_sha256": checks_sha256,
-            "verified_probe_count": len(config["probes"]),
-            "tables": tables,
-            "ordinary_tables": config.get("ordinary_tables", []),
-        },
+        "managed_restore": managed,
     }
 
 
