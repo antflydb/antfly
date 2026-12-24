@@ -12378,6 +12378,32 @@ committed length from file size. Pin the inventory and audit report
 separately in the fleet plan. Set `require_audit_pins` to `true` and
 provide `report_sha256` for every scope. Repeat collection after new writes.
 
+For a stopped-voter rotation, retain the exact JSON from the final
+`rewrapped` inspection alongside the approved version 2 plan. Use a
+dedicated local scope in the fleet plan with `key_dependency_version: 1`
+and `require_audit_pins: true` at the fleet level. Include every rotated
+voter in the scope's `voter_rotations` list. Each entry has this shape.
+
+```json
+{
+  "root": "/data/data-4-replicas",
+  "plan": "voter-4-plan.json",
+  "plan_sha256": "<approved plan SHA-256>",
+  "completion": "voter-4-completed.json",
+  "completion_sha256": "<final inspection SHA-256>"
+}
+```
+
+The two document paths are relative to the fleet plan. The root is the
+absolute physical replica path recorded in the inventory. Include exactly
+the session and table roots of these voters in `directory_envelope_roots`.
+The verifier reconstructs owners from the backend, root identity and group
+IDs. It compares the predecessor and successor store IDs, policy and key
+descriptors, and checks the audited storage markers and current WAL controls.
+A stale completion or missing store blocks the dependency manifest even if
+the inventory and audit agree. Keep inaccessible disks and historical
+copies in separate scopes. These receipts verify rewrap coverage only.
+
 Restart the voter with the successor primary keyring. Verify membership,
 quorum reads, local rows and affected indexes before stopping another
 voter. Rewrapping preserves the data keys. It leaves the consensus WAL,
@@ -12385,7 +12411,7 @@ apply projections, snapshots, retained copies and inaccessible disks
 under their own key policies. A completed rewrap does not authorize
 retirement. Include all those dependencies in the fleet inventory.
 
-Local qualification used the stripped Debug CLI `8e0f23c14403` and
+Local qualification used the stripped Debug CLI `ea9d14e5f0ce` and
 disposable encrypted APFS volumes. The [lost-volume test](e2e/antfly/test_backup_restore.py)
 passed for generated and chunked vector indexes on Raft and QuePaxa.
 The generated-vector cases rotate all three voters after replacement.
@@ -12399,7 +12425,10 @@ Before taking each exact inventory, the drill reopens writers to
 publish any committed appends beyond the previous checkpoint. It compares
 the nine envelope digests with the rotation receipts and reconciles the
 three session and three table roots, including vector files, against
-the fleet dependency manifest. Adding the inaccessible disk must keep
+the fleet dependency manifest. The fleet verifier replays all three
+approved plans and completions. In the chunked cases a mismatched
+completion digest also blocked the manifest while preserving the observed
+key dependencies. Adding the inaccessible disk must keep
 both key decisions unverified and suppress the complete manifest.
 The drill changes membership between voter rotations. Each envelope
 rewrite still requires a stopped voter and stable membership.

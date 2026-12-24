@@ -1656,7 +1656,9 @@ def _rewrap_replacement_primaries(cluster, node, groups):
     _assert_independent_journals(
         copies, {row["ref"]: row for row in report["copies"]}, unlogged=cache
     )
-    dependencies = _check_voter_fleet(manifest, roots, report, ["next"], 1)
+    dependencies = _check_voter_fleet(
+        manifest, roots, report, ["next"], 1, rotated=True
+    )
     assert len(dependencies["scopes"][0]["resources"]) == len(copies)
     for row in copies:
         if row.get("kind") not in ("unlogged_protection", "wal_protection"):

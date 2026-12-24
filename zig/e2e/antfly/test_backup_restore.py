@@ -7167,7 +7167,9 @@ def _rewrap_stopped_groups(cluster, root, groups, ring, successor):
     invoke("--max-envelopes", "1")
     partial = json.loads(invoke())
     assert len(partial["pending"]) == count - 1
-    final = json.loads(invoke("--max-envelopes", str(count - 1)))
+    completion = cluster.root / f"rotation-{root.name}-completed.json"
+    completion.write_bytes(invoke("--max-envelopes", str(count - 1)))
+    final = json.loads(completion.read_bytes())
     assert final["phase"] == "rewrapped" and not final["pending"]
     assert json.loads(invoke("--max-envelopes", str(count))) == final
     for name, row in final["stores"].items():
@@ -7261,7 +7263,7 @@ def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *,
     )
     _assert_independent_journals(copies, {row["ref"]: row for row in report["copies"]})
     dependencies = _check_voter_fleet(
-        manifest, roots, report, ["replacement"], 1, lost_scope=lost_scope
+        manifest, roots, report, ["replacement"], 1, lost_scope=lost_scope, rotated=True
     )
     assert len(dependencies["scopes"][0]["resources"]) == len(copies)
     (rotated_key,) = dependencies["key_index"]
@@ -8304,12 +8306,31 @@ def _check_voter_fleet(
     *,
     transfer_scope=None,
     lost_scope=None,
+    rotated=False,
 ):
     # Verify that the independently pinned inventory and receipt set yield
     # the same retirement decision when consumed by the fleet verifier.
     audit_file = inventory.parent / f"{inventory.stem}-audit.json"
     audit_file.write_text(json.dumps(report))
     plan = inventory.parent / f"{inventory.stem}-plan.json"
+    rotations = []
+    if rotated:
+        for root in roots:
+            if root.name != "api-transaction-sessions":
+                continue
+            replica = root.parent
+            approved = inventory.parent / f"rotation-{replica.name}.json"
+            completed = inventory.parent / f"rotation-{replica.name}-completed.json"
+            rotations.append(
+                dict(
+                    root=str(replica),
+                    plan=approved.name,
+                    plan_sha256=file_sha256(approved).hex(),
+                    completion=completed.name,
+                    completion_sha256=file_sha256(completed).hex(),
+                )
+            )
+        assert rotations
     plan.write_text(
         json.dumps(
             {
@@ -8324,6 +8345,7 @@ def _check_voter_fleet(
                     {
                         "id": "voter",
                         "audit": "retained-backup-keys",
+                        **({"voter_rotations": rotations} if rotated else {}),
                         "key_dependency_version": 1,
                         **(
                             {"raft_snapshot_transfer_scopes": [transfer_scope]}
@@ -8367,6 +8389,27 @@ def _check_voter_fleet(
         scope["inventory_sha256"] == hashlib.sha256(inventory.read_bytes()).hexdigest()
     )
     assert scope["report_sha256"] == hashlib.sha256(audit_file.read_bytes()).hexdigest()
+    if rotated:
+        assert {r["plan_sha256"] for r in scope["voter_rotations"]} == {
+            r["plan_sha256"] for r in rotations
+        }
+        # Even an otherwise valid inventory cannot stand in for the
+        # independently approved, resumable rotation of every voter.
+        stale = json.loads(plan.read_bytes())
+        stale["scopes"][0]["voter_rotations"][0]["completion_sha256"] = "0" * 64
+        stale_path = inventory.parent / "stale-rotation.json"
+        stale_path.write_text(json.dumps(stale))
+        rejected = subprocess.run(
+            [*fleet.args[:3], stale_path, "--dependency-manifest"],
+            capture_output=True,
+            timeout=30,
+        )
+        assert rejected.returncode == 2, rejected.stderr
+        incomplete = json.loads(rejected.stdout)
+        assert incomplete["status"] == "unverified"
+        assert "dependency_manifest" not in incomplete
+        assert incomplete["fleet"]["unverified_scopes"] == ["voter"]
+        assert all(key["dependencies"] for key in incomplete["fleet"]["keys"])
     if lost_scope is not None:
         # The live inventory can account for every new envelope and still
         # lack authority to retire either key across the whole fleet.

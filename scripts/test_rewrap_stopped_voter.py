@@ -40,18 +40,17 @@ def voter(tmp_path, monkeypatch, request):
     for group in [51, 57]:
         table = root / f"group-{group}" / "table-db"
         paths.extend([table, table / "change_journal"])
-    journal_controls = set()
+    store_controls = set()
     for i, path in enumerate(paths):
         path.mkdir(parents=True)
         (path / "wal.protection").write_bytes(bytes(64))
         (path / "directory.key").write_bytes(bytes([i, 0]))
         (path / "wal").mkdir()
         (path / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
+        store_controls.update([path / "wal.protection", path / "wal/index"])
         if path.name == "change_journal":
             (path / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
-            journal_controls.update(
-                path / name for name in ("wal.protection", "wal/index", "manifest.bin")
-            )
+            store_controls.add(path / "manifest.bin")
         if path.name == "table-db":
             (path.parent / "table-directory-key.enrolled").touch()
             (path.parent / "table-db.antfly-generation.lock").touch()
@@ -169,7 +168,7 @@ def voter(tmp_path, monkeypatch, request):
         writes=writes,
         command=command,
         root=root,
-        journal_controls=journal_controls,
+        store_controls=store_controls,
     )
 
 
@@ -469,8 +468,8 @@ def test_inventory_requires_verified_successor_and_no_writes(voter):
         for row in manifest["copies"]
         if row["format"] == "directory_manifest_artifact"
     ]
-    assert len(manifest["copies"]) == 5 + len(voter.journal_controls)
-    assert {Path(row["path"]) for row in controls} == voter.journal_controls
+    assert len(manifest["copies"]) == 5 + len(voter.store_controls)
+    assert {Path(row["path"]) for row in controls} == voter.store_controls
     assert len(voter.writes) == 5
     for item, path in zip(keys, voter.paths, strict=True):
         assert item["path"] == str(path / "directory.key")
@@ -543,7 +542,7 @@ def test_inventory_binds_vectors_to_rewrapped_table(voter, monkeypatch, fault):
             rotate.run(command)
         return
     copies = rotate.run(command)["copies"]
-    assert len(copies) == 8 + len(voter.journal_controls)
+    assert len(copies) == 8 + len(voter.store_controls)
     by_path = {row["path"]: row for row in copies}
     parent = by_path[str(primary / "directory.key")]
     control = by_path[str(vectors / "CURRENT")]
@@ -639,7 +638,7 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
     monkeypatch.setattr(collector, "pin_inventory_file", pin)
     copies = rotate.run(command)["copies"]
     assert (
-        len([path for path in misses if path not in voter.journal_controls])
+        len([path for path in misses if path not in voter.store_controls])
         == len(expected) - 1
     )
     assert sum(path.suffix == ".seg" for path in misses) == 1
@@ -647,7 +646,7 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
         item["path"]: item.get("lsm_scope", item.get("kind"))
         for item in copies
         if item["format"] != "directory_key"
-        and Path(item["path"]) not in voter.journal_controls
+        and Path(item["path"]) not in voter.store_controls
     } == expected
     row = next(item for item in copies if item.get("lsm_scope") == "graph_reverse")
     if fault == "missing":
@@ -884,7 +883,7 @@ def test_stopped_inventory_binds_independent_journal_to_its_group(voter):
     verified = verify_mounted_files(
         {voter.root: "restored"}, {"restored"}, mounted.envelopes, inventory=mounted
     )
-    assert verified["verified_payloads"] == len(journals) * len(files)
+    assert verified["verified_payloads"] == len(journals) * len(files) + 6
 
     # A missing journal envelope must not cause replay to silently skip
     # its orphaned payloads after the volume is detached.
@@ -1158,7 +1157,7 @@ def test_remounted_secondary_coverage_requires_same_generation(voter, late):
             {voter.root: "restored"}, {"restored"}, mounted.envelopes, inventory=mounted
         )
 
-    assert check()["verified_payloads"] == 1 + len(voter.journal_controls)
+    assert check()["verified_payloads"] == 1 + len(voter.store_controls)
     if late == "segment":
         (segments / "2.seg").write_bytes(b"unlisted")
     elif late == "manifest":
@@ -1171,3 +1170,93 @@ def test_remounted_secondary_coverage_requires_same_generation(voter, late):
         )
     with pytest.raises(ValueError, match="index member|secondary index"):
         check()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_group",
+        "missing_session",
+        "pending",
+        "wrong_plan",
+        "other_key",
+        "other_store",
+        "other_owner",
+        "marker",
+        "missing_control",
+        "stale_completion",
+    ],
+)
+def test_fleet_replays_approved_voter_rotation(voter, fault):
+    import sys
+    from recovery import voter_rotation
+
+    final = rotate.run([*voter.command, "--max-envelopes", "5"])
+    copies = rotate.run(
+        [
+            *voter.command,
+            "--antfly",
+            sys.executable,
+            "--inventory-profile",
+            "rotated",
+        ]
+    )["copies"]
+    roots = [str(p) for p in voter.paths if p.name != "change_journal"]
+    if fault in ("missing_group", "missing_session"):
+        omitted = voter.paths[3 if fault == "missing_group" else 0]
+        roots.remove(str(omitted))
+        copies = [c for c in copies if not Path(c["path"]).is_relative_to(omitted)]
+    if fault == "missing_control":
+        copies = [c for c in copies if c["path"] != str(voter.paths[0] / "wal/index")]
+    rows = []
+    for item in copies:
+        envelope = Path(item.get("envelope", item["path"]))
+        store = final["stores"][str(envelope.parent.relative_to(voter.root))]
+        rows.append(
+            dict(
+                ref=item["ref"],
+                object_id=store["store_id"],
+                wrapping_key_id=store["wrapping_key_id"],
+                key_dependency=store["key_dependency"],
+            )
+        )
+    if fault == "pending":
+        final["pending"] = ["api-transaction-sessions"]
+    elif fault == "wrong_plan":
+        final["plan_sha256"] = "0" * 64
+    elif fault == "other_key":
+        rows[0]["wrapping_key_id"] = "other"
+    elif fault == "other_store":
+        rows[0]["object_id"] = "de" * 16
+    elif fault == "other_owner":
+        copies[0]["owner"] = "other"
+    elif fault == "marker":
+        next(c for c in copies if c.get("kind") == "wal_protection")["sha256"] = (
+            "0" * 64
+        )
+    completed = voter.plan.with_name("completed.json")
+    completed.write_text(json.dumps(final))
+    pin = dict(
+        root=str(voter.root),
+        plan=voter.plan.name,
+        plan_sha256=hashlib.sha256(voter.plan.read_bytes()).hexdigest(),
+        completion=completed.name,
+        completion_sha256=hashlib.sha256(completed.read_bytes()).hexdigest(),
+    )
+    voter_rotation.validate_pins([pin], voter.plan.parent, set())
+    if fault == "stale_completion":
+        completed.write_text(completed.read_text() + " ")
+    entry = dict(scope=dict(directory_envelope_roots=roots), voter_rotations=[pin])
+
+    def verify():
+        return voter_rotation.reconcile(
+            entry, copies, dict(copies=rows), Path.read_bytes
+        )
+
+    if fault:
+        with pytest.raises((KeyError, ValueError)):
+            verify()
+    else:
+        (summary,) = verify()
+        assert summary["stores"] == 5 and summary["plan_sha256"] == final["plan_sha256"]

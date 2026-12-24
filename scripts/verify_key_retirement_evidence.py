@@ -28,6 +28,9 @@ plan to combine their recovery with backup drills.
 For local inventories with destroyed copies, include destruction_records and
 destruction_records_sha256 on the version 3 scope. Preserve each receipt at
 the location specified in the independently pinned destruction registry.
+For stopped-voter rotation, use a dedicated local scope with voter_rotations,
+key_dependency_version 1 and fleet-wide require_audit_pins. Pin both the
+approved plan and final completion document for every rotated voter.
 Version 4 also reconciles cold recovery of the planned live directory stores
 against an independently pinned operator report. List every other retained
 directory_key under voter_recovery.retained_directories by scope ID.
@@ -59,7 +62,7 @@ from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
 
-from recovery import gcs_native, managed, tenant_backups
+from recovery import gcs_native, managed, tenant_backups, voter_rotation
 from recovery.archives import (
     archive_bindings,
     lite_scan_bindings,
@@ -335,6 +338,7 @@ def read_plan(raw, base):
     ids, paths, scopes = set(), set(), set()
     tenant_roots = set()
     managed_paths = set()
+    rotation_roots = set()
     required = {
         "id",
         "audit",
@@ -422,6 +426,17 @@ def read_plan(raw, base):
             ):
                 raise ValueError("invalid or missing retirement audit digest")
             expected = expected | {"report_sha256"}
+        if "voter_rotations" in entry:
+            if (
+                plan["version"] < 3
+                or entry.get("audit") != LOCAL
+                or not plan.get("require_audit_pins")
+                or entry.get("key_dependency_version") != 1
+                or not plan.get("fleet_retiring_keys")
+            ):
+                raise ValueError("voter rotations require pinned local fleet evidence")
+            voter_rotation.validate_pins(entry["voter_rotations"], base, rotation_roots)
+            expected = expected | {"voter_rotations"}
         if "managed_directories" in entry:
             if (
                 plan["version"] < 3
@@ -1504,6 +1519,7 @@ def match_local_inventory(
     inventory_dir=None,
     snapshot_paths=None,
     directory_owners=None,
+    rotation_members=None,
 ):
     copies = {row["ref"]: row for row in report["copies"]}
     expected = local_inventory(raw)
@@ -1644,6 +1660,8 @@ def match_local_inventory(
     reconcile_index_control_members(controls, members, inventory_dir)
     if any(row["status"] == UNVERIFIED for row in members):
         raise ValueError("retained index control membership differs from inventory")
+    if rotation_members is not None:
+        rotation_members.extend(expected)
     return bindings
 
 
@@ -1655,6 +1673,7 @@ def match_inventory(
     *,
     snapshot_paths=None,
     directory_owners=None,
+    rotation_members=None,
 ):
     """Replay each auditor's inventory parser after validating report uniqueness."""
     if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
@@ -1679,6 +1698,7 @@ def match_inventory(
             inventory_dir=entry["inventory"].parent,
             snapshot_paths=snapshot_paths,
             directory_owners=directory_owners,
+            rotation_members=rotation_members,
         )
     if mode in (EBS, S3):
         # The default is a dependency even if no resource has been created yet.
@@ -2083,6 +2103,9 @@ class EvidenceRoster:
         # from as-yet unverified reports.
         if "destruction_records" in scope:
             yield scope["destruction_records"]
+        for rotation in scope.get("voter_rotations", ()):
+            yield rotation["plan"]
+            yield rotation["completion"]
         for directory in scope.get("managed_directories", ()):
             yield directory["receipt"]
         for backup in scope.get("tenant_backups", ()):
@@ -2892,6 +2915,7 @@ def reconcile(
             ):
                 raise ValueError("native retirement requires a pinned inventory")
             if "inventory" in entry:
+                rotation_members = [] if "voter_rotations" in entry else None
                 bindings = match_inventory(
                     entry,
                     report,
@@ -2899,6 +2923,7 @@ def reconcile(
                     fleet.directory_paths
                     if "voter_recovery" in recoveries or "managed_directories" in entry
                     else None,
+                    rotation_members=rotation_members,
                     snapshot_paths=fleet.snapshot_paths if collect_mounts else None,
                     directory_owners=fleet.directory_owners
                     if "voter_recovery" in recoveries
@@ -2916,6 +2941,14 @@ def reconcile(
                     observed[identity] = sources
                     roster.observe_supplements(entry, sources)
                     match_destruction_records(entry, report, sources, result, roster)
+                    if rotation_members is not None:
+                        result["voter_rotations"] = voter_rotation.reconcile(
+                            entry,
+                            rotation_members,
+                            report,
+                            lambda path: roster.read(path, sources),
+                        )
+                        rotation_members.clear()
                     if "managed_directories" in entry:
                         result["managed_generations"] = managed.reconcile(
                             entry["managed_directories"],
@@ -3148,6 +3181,11 @@ def reconcile(
                     "inventory_sha256": results[identity]["inventory_sha256"],
                     "report_sha256": results[identity]["report_sha256"],
                     "resources": scan.resources,
+                    **(
+                        {"voter_rotations": results[identity]["voter_rotations"]}
+                        if "voter_rotations" in entry
+                        else {}
+                    ),
                     **(
                         {"restored_from": scan.restored_from}
                         if scan.restored_from

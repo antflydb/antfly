@@ -33,7 +33,6 @@ from recovery.evidence import (
     VerificationError,
     file_generation,
     pin_inventory_file,
-    table_owners,
     unique_fields,
     validate_data_root,
 )
@@ -42,6 +41,7 @@ from recovery.index_controls import WAL_RECEIPTS
 from recovery.key_dependency import EnvelopeDependency
 from recovery.native import verify_directory_control
 from recovery.retained_inventory import directory_envelope_members, inventory
+from recovery.voter_rotation import store_owners
 
 
 class InvalidRotation(ValueError):
@@ -136,18 +136,16 @@ def targets(root, backend, identity, groups, *, snapshots=None, roster=None):
         root, {checkpoint: file_generation(checkpoint.stat())}, {}, identity
     )
     session = root / "api-transaction-sessions"
-    selected = {session: f"antfly/data-sessions/v1/{identity}"}
+    selected = {
+        root / name: owner
+        for name, owner in store_owners(backend, identity, sorted(groups)).items()
+    }
     observed = voter_roster(root, groups)
     if roster is not None:
         roster.update(observed)
-    roots = [session]
-    for group in sorted(groups):
-        primary = root / f"group-{group}" / "table-db"
-        roots.append(primary)
-        selected[primary], selected[primary / "change_journal"] = table_owners(
-            backend, identity, group
-        )
-    for directory in roots:
+    for directory in selected:
+        if directory.name == "change_journal":
+            continue
         snapshot = directory_envelope_members(directory)
         if snapshots is not None:
             snapshots[directory] = snapshot
@@ -219,7 +217,7 @@ def storage_controls(path, pins):
     }
 
 
-def primary_inventory(args, root, selected, entries, snapshots):
+def primary_inventory(args, root, selected, entries, snapshots, controls):
     """Export only the rotated scope, never a claim about the entire voter."""
     binary = shutil.which(args.antfly)
     require(binary is not None, "missing recovery CLI")
@@ -244,6 +242,26 @@ def primary_inventory(args, root, selected, entries, snapshots):
             recovery_profile=args.inventory_profile,
         )
         copies.append(row)
+        # Secondary discovery already exports independent journal controls
+        # and both UNLOGGED markers. Include the other verified controls
+        # so a detached fleet audit can replay every planned mode.
+        if directory.name != "change_journal" and "wal_current" in controls[directory]:
+            for kind, (source, digest) in controls[directory].items():
+                copies.append(
+                    dict(
+                        ref=row["ref"] + "/" + str(source.relative_to(directory)),
+                        format="directory_manifest_artifact",
+                        path=str(source),
+                        sha256=digest,
+                        owner=owner,
+                        recovery_profile=args.inventory_profile,
+                        envelope=row["path"],
+                        envelope_sha256=row["sha256"],
+                        kind=kind,
+                        manifest_id=0,
+                        sequence=0,
+                    )
+                )
         if directory.name == "table-db":
             primaries[directory] = row
         elif directory.name == "change_journal":
@@ -446,7 +464,7 @@ def reconcile(args, root, fd):
     remaining = pending[args.max_envelopes :]
     if snapshots is not None:
         require(not remaining, "unfinished primary rotation")
-        manifest = primary_inventory(args, root, selected, entries, snapshots)
+        manifest = primary_inventory(args, root, selected, entries, snapshots, controls)
     current = {} if snapshots is not None else None
     require(
         targets(root, args.backend, args.root_id, args.group, snapshots=current)

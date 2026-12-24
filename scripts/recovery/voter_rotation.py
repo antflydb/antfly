@@ -1,0 +1,212 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Reconcile the approved stopped-voter roster with detached audit evidence."""
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+from .evidence import table_owners, unique_fields
+from .key_dependency import EnvelopeDependency
+
+DIGEST = re.compile("[0-9a-f]{64}")
+
+
+def validate_pins(pins, base, seen):
+    if not isinstance(pins, list) or not pins:
+        raise ValueError("missing voter rotation pins")
+    for pin in pins:
+        if not isinstance(pin, dict) or pin.keys() != {
+            "root",
+            "plan",
+            "plan_sha256",
+            "completion",
+            "completion_sha256",
+        }:
+            raise ValueError("invalid voter rotation pins")
+        root = Path(pin["root"])
+        if not root.is_absolute() or ".." in root.parts or root in seen:
+            raise ValueError("invalid or repeated voter rotation root")
+        seen.add(root)
+        for field in ("plan", "completion"):
+            if (
+                not isinstance(pin[field], str)
+                or not pin[field].strip()
+                or not DIGEST.fullmatch(pin[field + "_sha256"])
+            ):
+                raise ValueError("invalid voter rotation document pin")
+            pin[field] = (base / pin[field]).absolute()
+
+
+def _document(pin, field, read):
+    raw = read(pin[field])
+    if hashlib.sha256(raw).hexdigest() != pin[field + "_sha256"]:
+        raise ValueError("voter rotation document changed")
+    value = json.loads(raw, object_pairs_hook=unique_fields)
+    if not isinstance(value, dict):
+        raise ValueError("invalid voter rotation document")
+    return value
+
+
+def _owners(plan):
+    identity = plan["root_id"]
+    groups = plan["groups"]
+    if (
+        type(plan["version"]) is not int
+        or plan["version"] != 2
+        or not re.fullmatch("[0-9a-f]{32}", identity)
+        or not int(identity, 16)
+        or not isinstance(groups, list)
+        or not groups
+        or any(type(g) is not int or not 0 < g < 2**64 for g in groups)
+        or groups != sorted(set(groups))
+    ):
+        raise ValueError("invalid voter rotation roster")
+    for field in ("current", "successor"):
+        ring = plan[field]
+        if (
+            not isinstance(ring, dict)
+            or ring.keys() != {"id", "sha256"}
+            or not DIGEST.fullmatch(ring["sha256"])
+        ):
+            raise ValueError("invalid rotation keyring pin")
+    if plan["current"]["sha256"] == plan["successor"]["sha256"]:
+        raise ValueError("repeated rotation keyring")
+    return store_owners(plan["backend"], identity, groups)
+
+
+def store_owners(backend, identity, groups):
+    """Derive the same complete roster at execution and fleet verification."""
+    owners = {"api-transaction-sessions": f"antfly/data-sessions/v1/{identity}"}
+    for group in groups:
+        table = f"group-{group}/table-db"
+        owners[table], owners[table + "/change_journal"] = table_owners(
+            backend, identity, group
+        )
+    return owners
+
+
+def _controls(store, mode, key, members, receipts):
+    kind = mode["kind"]
+    if kind not in ("wal_protection", "unlogged_protection"):
+        raise ValueError("invalid voter storage mode")
+    expected = {store / "wal.protection": kind}
+    if kind == "wal_protection":
+        expected[store / "wal/index"] = "wal_current"
+    elif store.name == "api-transaction-sessions" or store / "wal/index" in members:
+        raise ValueError("unexpected unlogged voter store")
+    for path, control in expected.items():
+        item = members[path]
+        row = receipts[item["ref"]]
+        if (
+            item["format"] != "directory_manifest_artifact"
+            or item["kind"] != control
+            or "lsm_scope" in item
+            or item["envelope"] != key["path"]
+            or item["envelope_sha256"] != key["sha256"]
+            or item["owner"] != key["owner"]
+            or row["object_id"] != receipts[key["ref"]]["object_id"]
+            or row["wrapping_key_id"] != receipts[key["ref"]]["wrapping_key_id"]
+            or (control == kind and item["sha256"] != mode["sha256"])
+        ):
+            raise ValueError("voter control differs from approved store")
+
+
+def reconcile(entry, copies, report, read):
+    """Require an exact set of active roots and independently audited stores."""
+    members = {Path(item["path"]): item for item in copies}
+    if (
+        len(members) != len(copies)
+        or any("disposition" in item for item in copies)
+        or any(".." in path.parts for path in members)
+    ):
+        raise ValueError("expected unique live voter members")
+    receipts = {row["ref"]: row for row in report["copies"]}
+    roots, keys, identities, stores = set(), set(), set(), set()
+    summaries = []
+    for pin in entry["voter_rotations"]:
+        plan = _document(pin, "plan", read)
+        final = _document(pin, "completion", read)
+        owners = _owners(plan)
+        if (
+            plan["root_id"] in identities
+            or type(final["version"]) is not int
+            or final["version"] != 1
+            or final["plan_sha256"] != pin["plan_sha256"]
+            or final["phase"] != "rewrapped"
+            or final["pending"] != []
+            or any(
+                not isinstance(rows, dict) or rows.keys() != owners.keys()
+                for rows in (plan["stores"], plan["storage_modes"], final["stores"])
+            )
+        ):
+            raise ValueError("incomplete or repeated voter rotation")
+        identities.add(plan["root_id"])
+        root = Path(pin["root"])
+        for name, owner in owners.items():
+            store = root / name
+            path = store / "directory.key"
+            key = members[path]
+            row = receipts[key["ref"]]
+            mode = plan["storage_modes"][name]
+            after = final["stores"][name]
+            if not isinstance(after, dict) or not isinstance(
+                plan["stores"][name], dict
+            ):
+                raise ValueError("invalid voter rotation receipt")
+            dependency = EnvelopeDependency.directory_rotation(
+                plan["stores"][name],
+                after,
+                owner=owner,
+                path=store,
+                predecessor=plan["current"]["id"],
+                successor=plan["successor"]["id"],
+            )
+            if (
+                key["format"] != "directory_key"
+                or key["owner"] != owner
+                or key["sha256"] != after["sha256"]
+                or row["object_id"] != after["store_id"]
+                or row["object_id"] in stores
+                or row["wrapping_key_id"] != dependency.key_reference
+                or row["key_dependency"] != after["key_dependency"]
+            ):
+                raise ValueError("voter rotation differs from audited envelope")
+            stores.add(row["object_id"])
+            keys.add(path)
+            if store.name != "change_journal":
+                roots.add(str(store))
+            elif mode["kind"] != plan["storage_modes"][str(Path(name).parent)]["kind"]:
+                raise ValueError("inconsistent voter table and journal modes")
+            _controls(store, mode, key, members, receipts)
+        summaries.append(
+            dict(
+                root_id=plan["root_id"],
+                backend=plan["backend"],
+                stores=len(owners),
+                plan_sha256=pin["plan_sha256"],
+                completion_sha256=pin["completion_sha256"],
+            )
+        )
+    if (
+        roots != set(entry["scope"]["directory_envelope_roots"])
+        or keys
+        != {p for p, item in members.items() if item["format"] == "directory_key"}
+        or any(not any(str(p) in roots for p in path.parents) for path in members)
+    ):
+        raise ValueError("rotated voter coverage differs from approved roster")
+    return summaries

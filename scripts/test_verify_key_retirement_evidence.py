@@ -13441,3 +13441,50 @@ def test_live_roster_allows_historical_siblings_and_detached_copies(backend):
     assert LiveReplicaOwners().bind_member(voter, paths, owners) == dict.fromkeys(
         owners, 5
     )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["plan", "completion", "duplicate", "empty", "unpinned", "descriptors", "provider"],
+)
+def test_rotation_inputs_pinned_before_scope_reads(inventories, tmp_path, fault):
+    plan, _, write, _ = inventories
+    write()
+    plan["require_audit_pins"] = True
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            (tmp_path / entry["report"]).read_bytes()
+        ).hexdigest()
+    name = "s3" if fault == "provider" else "local"
+    scope = next(entry for entry in plan["scopes"] if entry["id"] == name)
+    scope["key_dependency_version"] = 1
+    pin = dict(root=str(tmp_path / "voter"))
+    for field in ("plan", "completion"):
+        path = tmp_path / f"voter-{field}.json"
+        path.write_bytes(b"{}")
+        pin[field] = path.name
+        pin[field + "_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    scope["voter_rotations"] = [pin]
+    if fault == "duplicate":
+        scope["voter_rotations"].append(pin)
+    elif fault == "empty":
+        scope["voter_rotations"].clear()
+    elif fault == "unpinned":
+        del plan["require_audit_pins"]
+        for entry in plan["scopes"]:
+            del entry["report_sha256"]
+    elif fault == "descriptors":
+        del scope["key_dependency_version"]
+    if fault not in ("plan", "completion"):
+        with pytest.raises(ValueError, match="rotation"):
+            evidence.read_plan(json.dumps(plan), tmp_path)
+        return
+    entries, *_ = evidence.read_plan(json.dumps(plan), tmp_path)
+    roster = evidence.EvidenceRoster(entries, {}, None)
+    local = next(entry for entry in entries if entry["id"] == "local")
+    observed = []
+    roster.observe_supplements(local, observed)
+    assert observed
+    replace_identical(tmp_path / pin[fault])
+    with pytest.raises(ValueError, match="inputs changed"):
+        roster.observe_supplements(local, [])

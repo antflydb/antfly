@@ -1143,6 +1143,14 @@ For standalone collection with `collect_vector_inventory.py`, pass
 Omit both options for inherited journals and sealed native snapshots.
 Regenerate the inventory, its verification report and trusted report pins together.
 
+For a stopped voter, export the rotated inventory with
+`rewrap_stopped_voter.py --inventory-profile`. This includes the primary
+and session storage controls alongside the independent journal controls.
+Pin each approved plan and completion receipt in the fleet scope's
+`voter_rotations` list. See the [rotation procedure](../../zig/ENCRYPTION.md#resuming-a-stopped-data-voters-primary-key-rotation)
+for the required roots and evidence. Use separate scopes for retained or
+unavailable copies. A verified rotation does not establish quorum recovery.
+
 For an ordinary `raft_snapshot`, supply the trusted `transfer_scope`
 and `--snapshot-transfer-keyring` in addition to the WAL recovery key.
 The local receipt separates the WAL's `envelope_cipher` from its frame
