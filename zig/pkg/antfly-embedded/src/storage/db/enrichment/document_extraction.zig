@@ -1502,6 +1502,61 @@ fn isUtf8Boundary(text: []const u8, offset: usize) bool {
         (offset == 0 or offset == text.len or text[offset] & 0xc0 != 0x80);
 }
 
+// Read only the final, machine-written suffix. A warning can also contain
+// arbitrary text or barcode evidence, which must survive a continuation.
+pub const RecoveryDiagnostic = struct {
+    start: usize,
+    cause: []const u8,
+    calls: u8,
+
+    pub fn terminalSkip(self: @This()) bool {
+        if (self.calls != 0) return false;
+        inline for (.{ "unsupported_geometry", "unsupported_reader_media", "attachment_limit", "unpinned_reader", "missing_reference" }) |reason| {
+            if (std.mem.eql(u8, self.cause, reason)) return true;
+        }
+        return false;
+    }
+
+    pub fn parse(warning: []const u8) ?@This() {
+        const prefix = "; region_recovery=";
+        const start = std.mem.lastIndexOf(u8, warning, prefix) orelse return null;
+        const tail = warning[start + prefix.len ..];
+        const mark = std.mem.indexOfScalar(u8, tail, ';') orelse return null;
+        const separator = "; region_calls=";
+        if (mark == 0 or !std.mem.startsWith(u8, tail[mark..], separator)) return null;
+        const digits = tail[mark + separator.len ..];
+        if (digits.len != 1 or !std.ascii.isDigit(digits[0])) return null;
+        return .{ .start = start, .cause = tail[0..mark], .calls = digits[0] - '0' };
+    }
+};
+
+// A failed invocation consumed its slot. Expiry between invocations
+// leaves the next slot untouched. The receipt counts logical crop slots
+// across attempts so repeated retries never shift a later box back to zero.
+pub fn retryRegion(warning: []const u8, calls: u8) ?u8 {
+    if (calls == 0 or calls > @import("ocr_region_recovery.zig").max_regions) return null;
+    const diagnostic = RecoveryDiagnostic.parse(warning) orelse return null;
+    if (diagnostic.calls != calls) return null;
+    if (std.mem.eql(u8, diagnostic.cause, "RecoveryWindowElapsed")) return calls;
+    inline for (.{ error.Timeout, error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.InferenceUpstreamRateLimited }) |err|
+        if (std.mem.eql(u8, diagnostic.cause, @errorName(err))) return calls - 1;
+    return null;
+}
+
+pub fn sameRotation(left: ?i32, right: ?i32) bool {
+    return @mod(left orelse 0, 360) == @mod(right orelse 0, 360);
+}
+
+pub fn validRecoveryGeometry(unit: Unit) bool {
+    const box = unit.page_bbox orelse return false;
+    for (box) |v| if (!std.math.isFinite(v)) return false;
+    return box[0] < box[2] and box[1] < box[3] and @mod(unit.page_rotation orelse 0, 90) == 0;
+}
+
+// The review histogram is a selection policy, independent of the persisted
+// quality taxonomy. Earlier publications counted even completed alternates.
+pub const review_selection_version = 2;
+
 /// Derived exclusively from retained unit evidence. No model result grants
 /// human verification, and a partial fragment review is never page approval.
 pub const PageQuality = struct {
@@ -1513,6 +1568,44 @@ pub const PageQuality = struct {
     pub fn retryReason(self: @This(), u: Unit) ?@import("../types.zig").ReviewReason {
         if (self.status != .needs_review or self.partial_review or u.tables_json != null or !u.ocr_attempted or u.page_number == null or self.reasons.len == 0) return null;
         return std.meta.stringToEnum(@import("../types.zig").ReviewReason, self.reasons[0]);
+    }
+
+    pub fn plainReviewReason(self: @This(), u: Unit) bool {
+        return switch (self.retryReason(u) orelse return false) {
+            .footer_only, .garbled_text, .table_fragment => true,
+            else => false,
+        };
+    }
+
+    pub fn reviewReason(self: @This(), u: Unit, version: u8) ?@import("../types.zig").ReviewReason {
+        const reason = self.retryReason(u) orelse return null;
+        if (version == 1) return reason;
+        // Legacy photo candidates still need one local projection against
+        // the verified native stamp. Quarantined prose alone cannot trigger
+        // a fresh reader guess, even when the original had no grounding.
+        if (std.mem.eql(u8, u.method, "ocr_photo_candidate") and !hasUncoveredDetection(u))
+            return if (legacyPhotoFooter(u) != null) reason else null;
+        if (hasReviewCrop(u) or (hasGeneratedFigure(u) and !hasLocalizedOmission(u))) return null;
+        if (u.grounded_page_json == null) return reason;
+        // Grounded review preserves the primary. Only an interrupted read
+        // can resume an alternate, never an accepted or rejected suggestion.
+        const detected = hasUncoveredDetection(u);
+        if (!detected and !self.plainReviewReason(u)) return reason;
+        if (detected and (!hasLocalizedOmission(u) or reason == .identifier_disagreement)) return null;
+        if (!validRecoveryGeometry(u) or (!detected and !hasMeaningfulOcrContent(u.text))) return null;
+        const warning = u.extraction_warning orelse "";
+        if (u.ocr_recovery) |receipt| {
+            const route: @FieldType(Recovery, "route") = if (detected) .detected else .quality_retry;
+            if (receipt.outcome != .failed or receipt.route != route or retryRegion(warning, receipt.calls) == null) return null;
+        } else {
+            if (hasGroundedCandidate(u)) return null;
+            if (RecoveryDiagnostic.parse(warning)) |skip| {
+                // A rolling upgrade can retain the diagnostic but omit
+                // the structured receipt. Never guess the crop cursor.
+                if (skip.calls != 0 or skip.terminalSkip()) return null;
+            }
+        }
+        return reason;
     }
 };
 
@@ -1758,6 +1851,24 @@ pub fn hasLocalizedOmission(u: Unit) bool {
     return std.mem.indexOf(u8, u.grounded_page_json orelse return false, "\"missing\":[[") != null;
 }
 
+// Legacy photo candidates ended with the retained stamp on its own
+// line. After projection the lone stamp cannot be projected again.
+pub fn legacyPhotoFooter(u: Unit) ?[]const u8 {
+    if (!std.mem.eql(u8, u.method, "ocr_photo_candidate") or u.tables_json != null or !u.ocr_used or u.text.len > 8192) return null;
+    if (@hasField(Unit, "page_review") and u.page_review != null) return null;
+    const trimmed = std.mem.trimEnd(u8, u.text, &std.ascii.whitespace);
+    const split = std.mem.lastIndexOfScalar(u8, trimmed, '\n') orelse return null;
+    return trimmed[split + 1 ..];
+}
+
+pub fn hasGroundedCandidate(u: Unit) bool {
+    return std.mem.indexOf(u8, u.grounded_page_json orelse return false, "\"candidates\":[{") != null;
+}
+
+pub fn hasGeneratedFigure(u: Unit) bool {
+    return std.mem.indexOf(u8, u.ocr_output_quality orelse "", "\"generated_figure\":true") != null;
+}
+
 pub fn hasReviewCrop(u: Unit) bool {
     return std.mem.indexOf(u8, u.ocr_output_quality orelse return false, "\"review_crop\":true") != null;
 }
@@ -1825,12 +1936,83 @@ pub const QualityCounts = struct {
             inline else => |v| @field(&self.summary, @tagName(v)) += 1,
         }
         if (q.partial_review) self.summary.partial_reviews += 1;
-        if (q.retryReason(unit)) |reason| {
+        if (q.reviewReason(unit, review_selection_version)) |reason| {
             self.summary.retryable_pages += 1;
             self.summary.by_reason[@backingInt(reason)] += 1;
         }
     }
 };
+
+test "content aware OCR separates grounded review quality from actionable retries" {
+    var unit = Unit{
+        .unit_id = @constCast("page:1"),
+        .unit_type = @constCast("page"),
+        .page_number = 1,
+        .page_bbox = .{ -19, -9.125, 864, 585.875 },
+        .page_rotation = 270,
+        .method = @constCast("ocr_text"),
+        .text = @constCast("| partial |"),
+        .extraction_status = @constCast("completed"),
+        .ocr_attempted = true,
+        .ocr_used = true,
+        .grounded_page_json = @constCast("{}"),
+        .ocr_output_quality = @constCast("{}"),
+    };
+    var counts = QualityCounts{};
+    const q = pageQuality(unit);
+    try std.testing.expect(q.reviewReason(unit, review_selection_version) == .table_fragment);
+    counts.record(unit);
+    unit.ocr_recovery = Recovery.init("alternate", 1, .quality_retry, .failed);
+    unit.extraction_warning = @constCast("; region_recovery=ReadModelLoadTimeout; region_calls=1");
+    counts.record(unit);
+    for ([_]@FieldType(Recovery, "outcome"){ .rejected, .review, .recovered, .partial }) |outcome| {
+        unit.ocr_recovery.?.outcome = outcome;
+        try std.testing.expect(q.reviewReason(unit, 1) == .table_fragment);
+        try std.testing.expect(q.reviewReason(unit, review_selection_version) == null);
+        try std.testing.expect(pageTasks(unit).?.ocr == .partial);
+        counts.record(unit);
+    }
+    unit.ocr_recovery = null;
+    unit.extraction_warning = @constCast("; region_recovery=unsupported_geometry; region_calls=0");
+    counts.record(unit);
+    try std.testing.expectEqual(7, counts.summary.needs_review);
+    for ([_][]const u8{
+        "; region_recovery=attachment_limit; region_calls=0",
+        "; region_recovery=unsupported_reader_media; region_calls=0",
+        "; region_recovery=reference_mismatch; region_calls=1",
+    }) |warning| {
+        unit.extraction_warning = @constCast(warning);
+        try std.testing.expect(q.reviewReason(unit, review_selection_version) == null);
+        try std.testing.expect(q.reviewReason(unit, 1) != null);
+    }
+    unit.extraction_warning = @constCast("; region_recovery=InferenceCapacityUnavailable; region_calls=0");
+    try std.testing.expect(q.reviewReason(unit, review_selection_version) != null);
+    unit.extraction_warning = null;
+    var quarantined = unit;
+    quarantined.grounded_page_json = null;
+    for ([_][]const u8{ "{\"review_crop\":true}", "{\"generated_figure\":true}" }) |quality| {
+        quarantined.ocr_output_quality = @constCast(quality);
+        const attention = pageQuality(quarantined);
+        try std.testing.expect(attention.status == .needs_review);
+        try std.testing.expect(attention.reviewReason(quarantined, review_selection_version) == null);
+        try std.testing.expect(attention.reviewReason(quarantined, 1) == .uncovered_text_regions);
+    }
+    try std.testing.expectEqual(2, counts.summary.retryable_pages);
+    try std.testing.expectEqual(2, counts.summary.by_reason[@backingInt(@import("../types.zig").ReviewReason.table_fragment)]);
+    try std.testing.expectEqual(0, counts.summary.selected(1));
+
+    for ([_]?i32{ null, 0, -90, 90, 180, 270, 450, -540 }) |rotation| {
+        unit.page_rotation = rotation;
+        try std.testing.expect(validRecoveryGeometry(unit));
+    }
+    unit.page_rotation = 359;
+    try std.testing.expect(!validRecoveryGeometry(unit));
+    unit.page_rotation = 0;
+    unit.page_bbox = .{ 1, 2, 1, 3 };
+    try std.testing.expect(!validRecoveryGeometry(unit));
+    unit.page_bbox = .{ 0, 1, std.math.inf(f64), 2 };
+    try std.testing.expect(!validRecoveryGeometry(unit));
+}
 
 test "OCR resume OCR quality distinguishes short text, footer risk and proven empty grids" {
     var u = Unit{ .text = @constCast("AB12345678"), .method = @constCast("pdf_text"), .unit_id = &.{}, .unit_type = @constCast("page"), .page_number = 1 };
