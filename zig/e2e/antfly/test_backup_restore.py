@@ -84,7 +84,7 @@ with pytest.MonkeyPatch.context() as patch:
     import collect_raft_snapshot_inventory as raft_inventory
     import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
-    from recovery.envelope_rotation import primary_control_inventory
+    from recovery.envelope_rotation import standalone_control_inventory
     from recovery.evidence import canonical_json_sha256, data_root_id
     from recovery.retained_inventory import directory_envelope_members
     from recovery.quepaxa_history import collect_archive
@@ -390,7 +390,8 @@ def _check_frozen_roster(
         if key["key_reference"] == "PRIMARY"
         for item in key["resources"]
     }
-    controls = _assert_primary_wal_controls(
+    _assert_replica_wal_controls(inventory["copies"], report)
+    controls = _assert_wal_controls(
         inventory["copies"], {row["ref"]: row for row in report["copies"]}
     )
     (cut,) = report["directory_envelope_coverage"]
@@ -4950,14 +4951,48 @@ def _rotate_stopped_index_stores(cluster, inventory, observed):
     return successors["primary"], {successors[role]: ids[role] for role in counts}
 
 
-def _assert_primary_wal_controls(copies, receipts=None, *, unlogged=None):
-    """Match every live primary control to its physical envelope and audit receipt."""
-    keys = {
-        Path(row["path"]).parent: row
-        for row in copies
-        if row["format"] == "directory_key"
-        and Path(row["path"]).parent.name in ("table-db", "api-transaction-sessions")
-    }
+def _is_replica_store(directory):
+    return (
+        directory.name == "data-apply-store"
+        or directory.parent.name == "data-apply-groups"
+        or directory.parts[-2:] == ("raft-log", "state-wal")
+        or (directory.name == "wal" and directory.parent.name.startswith("node-"))
+    )
+
+
+def _assert_replica_wal_controls(copies, report=None):
+    receipts = None if report is None else {row["ref"]: row for row in report["copies"]}
+    refs = _assert_wal_controls(copies, receipts, replica=True)
+    if report is not None:
+        paths = {row["ref"]: Path(row["path"]) for row in copies if row["ref"] in refs}
+        covered = set()
+        for cut in report["directory_envelope_coverage"]:
+            expected = {
+                ref for ref, path in paths.items() if path.is_relative_to(cut["path"])
+            }
+            assert cut.get("replica_wal_refs", []) == sorted(expected)
+            covered.update(expected)
+        assert covered == refs
+
+
+def _assert_wal_controls(copies, receipts=None, *, unlogged=None, replica=False):
+    """Match each stopped store control to its physical envelope and audit receipt."""
+    keys = {}
+    for row in copies:
+        if row["format"] != "directory_key" or row["owner"].startswith(
+            "quepaxa-history-archive/"
+        ):
+            continue
+        directory = Path(row["path"]).parent
+        if replica:
+            if not _is_replica_store(directory):
+                continue
+        elif directory.name != "api-transaction-sessions" and not re.fullmatch(
+            r"table-db(?:\.frozen-import-[0-9a-f]{64})?(?:\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+)?",
+            directory.name,
+        ):
+            continue
+        keys[directory] = row
     assert keys
     expected = {}
     for directory, key in keys.items():
@@ -5010,7 +5045,7 @@ def _assert_primary_wal_controls(copies, receipts=None, *, unlogged=None):
 
 def _assert_independent_journals(copies, receipts=None, *, unlogged=None):
     """Compare stopped replica journals with their own physical keys and files."""
-    _assert_primary_wal_controls(copies, receipts, unlogged=unlogged)
+    _assert_wal_controls(copies, receipts, unlogged=unlogged)
     keys = {
         Path(row["path"]).parent: row
         for row in copies
@@ -5275,6 +5310,7 @@ def _audit_index_inventory(
         Path(row["path"]).with_name("wal.protection")
         for row in envelopes
         if Path(row["path"]).parent.name in ("table-db", "api-transaction-sessions")
+        or _is_replica_store(Path(row["path"]).parent)
     )
     assert markers == {
         Path(item["path"]) for item in copies if item.get("kind") == "wal_protection"
@@ -5322,6 +5358,7 @@ def _audit_index_inventory(
     receipts = {row["ref"]: row for row in report["copies"]}
     assert len(receipts) == len(copies)
     _assert_independent_journals(copies, receipts)
+    _assert_replica_wal_controls(copies, report)
     manifest = _check_voter_fleet(
         inventory,
         roots,
@@ -9020,8 +9057,11 @@ def _audit_snapshot_keys(
     copies = json.loads(result.stdout)["copies"]
     refs = {Path(row["path"]): row["ref"] for row in copies}
     assert len(refs) == len(copies)
+    # Snapshot envelopes are independent. A WAL marker or index uses its
+    # directory's key even when the historical snapshot key has changed.
     for row in copies:
-        row["recovery_profile"] = "old" if Path(row["path"]) in old_paths else "new"
+        source = Path(row.get("envelope", row["path"]))
+        row["recovery_profile"] = "old" if source in old_paths else "new"
     inventory = new.parent / "snapshot-inventory.json"
     profiles = new.parent / "snapshot-profiles.json"
     profiles.write_text(
@@ -9064,6 +9104,15 @@ def _audit_snapshot_keys(
             row["status"] == "unverified"
             for row in incomplete["directory_envelope_coverage"]
         )
+        # One snapshot copy and a directory envelope cannot substitute
+        # for the current control on the same retained WAL.
+        head = voters[0][0] / "wal/index"
+        incomplete = audit([c for c in copies if Path(c["path"]) != head], 2)
+        assert [
+            row["path"]
+            for row in incomplete["directory_envelope_coverage"]
+            if row.get("reason") == "incomplete_replica_wal_controls"
+        ] == [str(roots[0])]
     expected = 1 if old_paths else 0
     report = audit(copies, expected)
     assert {
@@ -9071,7 +9120,13 @@ def _audit_snapshot_keys(
         for row in report["directory_envelope_coverage"]
     } == dict.fromkeys(roots, "verified")
     required = {c["ref"] for c in report["copies"] if c["status"] == "requires_key"}
-    assert required == {refs[path] for path in old_paths}
+    _assert_replica_wal_controls(copies, report)
+    assert required == {refs[path] for path in old_paths} | {
+        row["ref"]
+        for row in copies
+        if row["format"] == "directory_manifest_artifact"
+        and Path(row["envelope"]) in old_paths
+    }
 
     _check_voter_fleet(
         inventory, roots, report, ["test"], expected, transfer_scope=scope
@@ -9114,6 +9169,8 @@ def _audit_snapshot_keys(
         required_suites = {expected_envelope}
         if row["format"] == "directory_key":
             assert row["cipher_scope_complete"] is False
+        elif row["format"] == "directory_manifest_artifact":
+            assert row["manifest_cipher_counts"] == {"aes256-gcm": 0}
         elif row["format"] == "directory_wal_segment":
             assert "cipher_scope_complete" not in row
             assert row["envelope_sha256"] == segment_envelopes[row["ref"]]
@@ -10509,6 +10566,7 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                     )
 
             live_pins = {}
+            predecessors = set()
 
             def inspect():
                 transfers = 0
@@ -10582,6 +10640,10 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                         "PRIMARY",
                     )
 
+                    old_groups = _remaining_table_groups(
+                        replica, approved_groups, group
+                    )
+                    predecessors.update(replica / f"group-{old}" for old in old_groups)
                     live_pins.update(
                         _check_frozen_roster(
                             cluster,
@@ -10594,9 +10656,7 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                                 frozen / "change_journal": journal,
                                 **{manifest.parent: history for manifest in images},
                             },
-                            historical_groups=_remaining_table_groups(
-                                replica, approved_groups, group
-                            ),
+                            historical_groups=old_groups,
                             rotate_voter=True,
                         )
                     )
@@ -10642,10 +10702,17 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                     "SELECT amount FROM frozen_seed ORDER BY id"
                 ).fetchall() == [(85,), (55,)]
                 assert set(cluster.voter_primary_keyrings) == set(cluster.data_node_ids)
-                assert live_pins and all(
-                    file_sha256(path).hex() == digest
-                    for path, digest in live_pins.items()
-                )
+                # TRUNCATE can finish removing an obsolete group after restart.
+                # Only a fully removed, previously identified predecessor is
+                # exempt. Missing live files and partial removals still fail.
+                assert live_pins
+                for path, digest in live_pins.items():
+                    try:
+                        assert file_sha256(path).hex() == digest, path
+                    except FileNotFoundError:
+                        (obsolete,) = predecessors.intersection(path.parents)
+                        with pytest.raises(FileNotFoundError):
+                            obsolete.lstat()
         finally:
             cluster.stop()
     record_volume_evidence(request)
@@ -11863,6 +11930,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
             ]
             assert len(envelopes) == len(receipts) == 18
             _assert_independent_journals(manifest["copies"])
+            _assert_replica_wal_controls(manifest["copies"])
             if storage_mode == "document":
                 verify_text_inventory(
                     [stores[0][0] for stores in primary_stores], manifest["copies"]
@@ -12464,8 +12532,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     key = Path(row["path"])
                     if row["format"] != "directory_key":
                         continue
-                    if key.parent.name == "api-transaction-sessions":
-                        retirement_copies.extend(primary_control_inventory(row))
+                    retirement_copies.extend(standalone_control_inventory(row))
                     if key.parent.name not in ("table-db", "primary-lsm"):
                         continue
                     root = secondary_root(key)
@@ -13077,6 +13144,7 @@ def _check_restored_data_inventory(target, rosters, markers):
         for path, owner, ring, receipt in receipts
     }
     _assert_independent_journals(candidate["copies"])
+    _assert_replica_wal_controls(candidate["copies"])
     envelopes = [row for row in candidate["copies"] if row["format"] == "directory_key"]
     assert (
         len(envelopes)
@@ -16011,8 +16079,7 @@ def _lose_voter_volume(cluster, node, disk, stores, directories, *, graph=False)
     before = directory_envelope_members(replica, track_payloads=True)
     indexes = ReplicaIndexes(Path(cluster.cli_binary), rings)
     for envelope in list(copies):
-        if Path(envelope["path"]).parent.name == "api-transaction-sessions":
-            copies.extend(primary_control_inventory(envelope))
+        copies.extend(standalone_control_inventory(envelope))
     indexes.extend(copies, before[2], primaries)
     indexes.finish()
     if graph:
@@ -16031,6 +16098,7 @@ def _lose_voter_volume(cluster, node, disk, stores, directories, *, graph=False)
                 cluster.cli_binary,
                 "--keyring-profiles",
                 rings,
+                "--require-key-descriptors",
                 *(arg for key in sorted(key_ids) for arg in ("--retiring-key", key)),
                 "--directory-envelope-root",
                 replica,
@@ -16049,6 +16117,7 @@ def _lose_voter_volume(cluster, node, disk, stores, directories, *, graph=False)
         return coverage, report
 
     coverage, verified = audit(1, "retirement_dependency", "requires_key")
+    _assert_replica_wal_controls(copies, verified)
     _assert_independent_journals(
         copies, {row["ref"]: row for row in verified["copies"]}
     )

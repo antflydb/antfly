@@ -11876,6 +11876,15 @@ Here `$node_root` is `$replica/group-$group/node-$node`. The six live
 directory envelopes include the WAL, table and journal. Inventory any
 other groups separately and count shared root stores only once per disk.
 
+The Raft and QuePaxa collectors attach the enrollment marker, current
+WAL index and any checkpoint and replay indexes to each active consensus
+WAL and data apply envelope, including those on retained disks. An apply
+store uses its data key profile. The Raft WAL controls use the profile
+of the WAL envelope even when snapshot transfer keys rotate separately.
+Strict directory audits record these resources under `replica_wal_refs`.
+A snapshot receipt cannot stand in for a missing current WAL index.
+Sealed QuePaxa predecessor archives retain their own history inventory.
+
 The collector hashes a hard-linked generation once and lists every path.
 It checks the snapshot header against the active filename, reads the cut
 from the header for retained links and rechecks all roots after collection.
@@ -12402,7 +12411,10 @@ The command rejects a second ID for the same material.
 Review `retained_keyring` and `retained_stores` in the plan. The pin
 includes the file digest, active ID and, for a multi-key ring, a sorted
 `ids` list. Each receipt records the key that actually opened its envelope.
-Every batch verifies the original receipts and leaves history unchanged.
+For each mutable frozen import and its journal, `retained_wal_controls`
+pins the marker and, for logged stores, the head and any checkpoint and
+replay indexes. Every batch verifies these digests against the retained
+ring and leaves history unchanged.
 A changed ring, missing key, changed roster or unfinished restore stage
 blocks rotation. Keep all required historical keys available for recovery
 after switching live writers.
@@ -12526,7 +12538,11 @@ The verifier reconstructs owners from the backend, root identity and group
 IDs. It compares the predecessor and successor store IDs, policy and key
 descriptors, and checks the audited storage markers and WAL controls.
 The Raft and QuePaxa collectors include these controls for live table
-and API session stores, including those on retained disks. Strict audits
+and API session stores, including those on retained disks. Mutable
+frozen imports and restore staging directories retain their own table
+and journal controls. An unfinished stage blocks stopped-voter rotation.
+Sealed generation images and installed archives have no active WAL.
+Strict audits
 require a covering directory root and record the exact primary control
 references in `primary_wal_refs` for each root. Offline verification
 reconciles the list with the pinned inventory. A mounted recheck also
@@ -12534,8 +12550,12 @@ rejects newly added controls, including plaintext seek lists, even when
 another scope has a receipt for that file. Journal controls remain bound
 to the separate journal envelope in the secondary inventory.
 The stripped Debug CLI `0ab34c906454` passed local encrypted-volume drills
-for Raft frozen generation recovery, QuePaxa checkpoint replacement,
-document data-key rotation and cold graph recovery on both backends.
+for Raft frozen generation recovery and offline-voter catch-up, QuePaxa
+replay and checkpoint replacement, QuePaxa lost-volume recovery, document
+data-key rotation and cold graph recovery on both backends. A retained
+Raft snapshot could not clear a missing current WAL head. The frozen
+roster checks compared mutable WAL controls against the fleet manifest
+and reopened the rotated voters.
 The document rotation drill withheld a table WAL index and a session
 marker in separate audits. Each omission blocked retirement. Catalog
 and agent cold-recovery drills passed with the same binary.
@@ -18138,7 +18158,7 @@ no provider credentials. Run from the repository root with a local
 image built for the nodes. For Linux arm64 workers on Docker Desktop use
 
 ```sh
-(cd zig && zig build antfly --cache-dir ../.zig-cache --prefix-exe-dir bin/linux-arm64 \
+(cd zig && zig build antfly -j1 --prefix-exe-dir bin/linux-arm64 \
   -Dtarget=aarch64-linux-gnu -Doptimize=Debug -Dstrip=true -Dcpu=baseline \
   -Dmetal=false -Dcuda=false)
 binary_sha256=$(shasum -a 256 zig/zig-out/bin/linux-arm64/antfly | cut -d ' ' -f1)
@@ -18182,6 +18202,12 @@ derives each data root from its on-disk checkpoint and compares the owner
 and envelope hash with the rotation receipt. The volume report also
 links every source PVC to the rolling inventory and requires distinct
 replacement claims, physical volumes and sealed archive digests.
+
+The stripped Debug Linux arm64 binary `5215915b6271` passed catalog
+rotation and Lite recovery on a three-node kind cluster. The catalog
+drill interrupted each voter after the first rewrap, recovered with the
+successor and checked WAL controls for all six catalog stores. Both
+reports passed offline replay with the binary and report digests.
 
 The stripped Debug Linux arm64 binary with SHA-256 prefix
 `ac7a6f05c90b` passed the Lite drill on a three-node kind cluster with
@@ -18251,7 +18277,22 @@ source file and writer key before restoring with independent archive and
 destination keyrings. This exercises the cloud restore path after download.
 Provider identity, permissions and object retention require separate drills.
 
-The kind and offline rotation tools share the native envelope commands.
+The kind and offline rotation tools share the native envelope commands
+and WAL control registry. The kind drills use logged stores throughout.
+For each envelope the pod authenticates the marker and current WAL
+index, checks checkpoint and replay indexes when present, and rejects
+plaintext seek lists. It repeats those checks with the successor after
+each rewrap, including the first interrupted write. A renewed worker
+checks every store before any further writes.
+
+Live pod logs must supply the native control receipts bound to the
+corresponding envelope. Only the immutable rotation checkpoint can
+supply the compact map of control digests. The worker compares those
+digests before and after rotation. Offline replay checks each voter's
+`wal_controls_sha256` against the reported store paths and control
+digests. Keep the original report pinned independently. An internal
+consistency check cannot establish who produced the report.
+
 The kind pod making the first change checks every predecessor on its own
 mounts. After an interruption the next pod verifies each store with either
 its original ring or, after explicit key unavailability, its replacement.
