@@ -23,6 +23,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -47,6 +48,7 @@ from helpers import (
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
+    _precommit_batch_retry_delay,
     _quepaxa_backend,
     _replication_backends,
     _seed_cluster_docs_when_writable,
@@ -114,25 +116,37 @@ def test_distributed_catalog_renames_preserve_table_identity(
         assert len(created["shards"]) == 2
 
         def write_row(path, key, row):
-            response = session.post(
-                writer + path + "/batch",
-                json={"inserts": {key: row}, "sync_level": "full_index"},
-                timeout=10,
-            )
-            if (
-                response.status_code == 503
-                and response.text.strip() == "write unavailable"
-            ):
-                return False
-            assert response.ok, (
+            deadline = time.monotonic() + 30
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    pytest.fail(
+                        f"Batch admission deadline expired for {key}\n{cluster.debug_logs()}"
+                    )
+                # Never send an anonymous write again after a transport failure
+                # or an ambiguous reply. Only retry proven non-admission.
+                response = session.post(
+                    writer + path + "/batch",
+                    json={"inserts": {key: row}, "sync_level": "full_index"},
+                    timeout=min(10, remaining),
+                )
+                if response.ok:
+                    return
+                delay = _precommit_batch_retry_delay(response)
+                if (
+                    response.status_code == 503
+                    and response.text.strip() == "write unavailable"
+                ):
+                    delay = 0.25
+                if delay is None or delay >= deadline - time.monotonic():
+                    break
+                time.sleep(delay)
+            pytest.fail(
                 f"{response.status_code} {response.text}\n{cluster.debug_logs()}"
             )
-            return True
 
         for key, row in rows.items():
-            assert wait_until(
-                lambda: write_row(source, key, row), timeout_s=30, interval_s=0.25
-            ), cluster.debug_logs()
+            write_row(source, key, row)
         post(source + "/rename", {"name": "logs"})
         for statement in (
             "ALTER TABLE serving.logs RENAME TO archive",
@@ -193,9 +207,9 @@ def test_distributed_catalog_renames_preserve_table_identity(
             process.kill()
             process.wait(timeout=10)
         for base in cluster.data_api_urls[:2]:
-            assert wait_until(lambda: renamed_row_visible(base), timeout_s=30), (
-                cluster.debug_logs()
-            )
+            assert wait_until(
+                lambda base=base: renamed_row_visible(base), timeout_s=30
+            ), cluster.debug_logs()
             database_status = session.get(base + renamed_database, timeout=5)
             database_status.raise_for_status()
             assert database_status.json()["database_id"] == database_id
@@ -214,11 +228,7 @@ def test_distributed_catalog_renames_preserve_table_identity(
         assert result["table"] == f"{db}_renamed.reports.archive"
         assert {hit["_id"] for hit in result["hits"]["hits"]} == rows.keys()
         rows["0:event"] = {"title": "after rename"}
-        assert wait_until(
-            lambda: write_row(target, "0:event", rows["0:event"]),
-            timeout_s=30,
-            interval_s=0.25,
-        ), cluster.debug_logs()
+        write_row(target, "0:event", rows["0:event"])
         assert wait_until(
             lambda: renamed_row_visible(cluster.data_api_urls[1]), timeout_s=30
         ), cluster.debug_logs()
