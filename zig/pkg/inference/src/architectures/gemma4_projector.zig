@@ -4384,6 +4384,24 @@ fn imageLayerScratchBytes(cfg: Config, patches: usize) !usize {
 /// tower (estimate 676 MB) it gained nothing measurable for 390 MB.
 const chained_layer_scratch_limit: usize = 512 * 1024 * 1024;
 
+fn chainedLayerFits(cfg: Config, patches: usize, batch: usize) !bool {
+    const scratch = std.math.mul(usize, try imageLayerScratchBytes(cfg, patches), batch) catch return error.InvalidImageBatch;
+    return scratch <= chained_layer_scratch_limit;
+}
+
+test "a queued vision layer is bounded by its scratch estimate" {
+    // The 768-wide, 12-head generation tower at its largest image.
+    var cfg = embeddingGemma2ImageConfig();
+    try std.testing.expect(try chainedLayerFits(cfg, 2520, 1));
+    try std.testing.expect(!try chainedLayerFits(cfg, 2520, 2));
+    // The 1,152-wide, 16-head tower at the same image.
+    cfg.vision_hidden = 1152;
+    cfg.intermediate_size = 4304;
+    cfg.head_count = 16;
+    try std.testing.expect(!try chainedLayerFits(cfg, 2520, 1));
+    try std.testing.expect(try chainedLayerFits(cfg, 1024, 1));
+}
+
 fn visionLayerGroup(cfg: Config, patches: usize) !usize {
     // Preserve large-image support: grouping must not turn a fitting single
     // layer into a mandatory >512-MiB per-image reservation.
@@ -4988,7 +5006,7 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     // ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD=0 restores the wait; the
     // profile needs it, because it flushes at every phase.
     const chained = !can_group and cb.kind() == .metal and store.gguf != null and !store.metalDiffusionSource() and
-        batch * try imageLayerScratchBytes(cfg, geometry.grid_x * geometry.grid_y) <= chained_layer_scratch_limit and
+        try chainedLayerFits(cfg, geometry.grid_x * geometry.grid_y, batch) and
         !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
         platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD", true) and
         !platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE") and
