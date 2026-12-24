@@ -467,6 +467,7 @@ type corpusIndexOptions struct {
 	Grounding         bool
 	DetectorModel     string
 	PreserveFrom      string
+	CorrectionsField  string
 	RecoveryModel     string
 	Embedder          map[string]any
 	InferenceSecret   string
@@ -564,6 +565,10 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 				ocr["prompt"] = "grounding"
 				if options.PreserveFrom != "" {
 					ocr["preserve_from"] = options.PreserveFrom
+					if options.CorrectionsField != "" {
+						ocr["corrections_field"] = options.CorrectionsField
+						ocr["recovery_render"] = map[string]any{"dpi": 240, "resolution": "model_input", "max_dimension": 2880, "max_pixels": 6000000}
+					}
 				}
 			}
 			if options.DetectorModel != "" {
@@ -1175,7 +1180,7 @@ func corpusStatsCmd(args []string) error {
 // Graph unit content is indexed by the ordinary row index for graph seed search.
 func corpusTableSchema() map[string]any {
 	properties := map[string]any{}
-	for _, name := range []string{"url", "original_url", "filename", "mime_type", "version", "metadata", "ocr_reviews"} {
+	for _, name := range []string{"url", "original_url", "filename", "mime_type", "version", "metadata", "ocr_reviews", correctionField} {
 		properties[name] = map[string]any{"x-antfly-index": false}
 	}
 	properties["title"] = map[string]any{"type": "string"}

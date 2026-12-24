@@ -503,6 +503,123 @@ def _region_window_pdf(
     return _pdf_from_objects(objects + images)
 
 
+def test_pdf_transcript_edit_republishes_without_reader(
+    stateful_api, pdf_ocr_e2e_server
+):
+    from hashlib import sha256
+
+    server = pdf_ocr_e2e_server
+    server.whole_page_text = "AB12345678"
+    table = f"pdf_quality_{time.time_ns()}"
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "auto",
+        "content_aware": True,
+        "corrections_field": "page_edit",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@" + "a" * 40,
+            "api_url": server.reader_api_url,
+        },
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    artifact["name"] = DOCUMENT_UNITS_ARTIFACT
+    index = {
+        "type": "full_text",
+        "field": "text",
+        "sources": [{"artifact": DOCUMENT_UNITS_ARTIFACT}],
+    }
+    stateful_api.create_table(
+        table,
+        indexes={
+            "primary_text": {**index, "enrichments": [artifact]},
+            "other_text": index,
+        },
+    )
+    pdf = _region_window_pdf(1, footer=server.whole_page_text)
+    data = base64.b64encode(pdf).decode()
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "test.pdf",
+                "mime_type": "application/pdf",
+                "url": "data:application/pdf;base64," + data,
+                "version": "1",
+            }
+        },
+        sync_level="write",
+    )
+    path = _document_artifact_path(table, "pdf", DOCUMENT_UNITS_ARTIFACT)
+
+    def published():
+        try:
+            return stateful_api.get(path)
+        except requests.HTTPError:
+            return {}
+
+    def page():
+        response = stateful_api.post(
+            f"/tables/{table}/query",
+            {
+                "fields": ["text", "provenance"],
+                "order_by": [{"field": "_hierarchy.position", "desc": False}],
+                "hierarchy": {
+                    "children": {
+                        "parent": {"level": "source", "id": "pdf"},
+                        "level": "unit",
+                        "artifact": DOCUMENT_UNITS_ARTIFACT,
+                    }
+                },
+                "limit": 1,
+            },
+        )
+        return response["responses"][0]["hits"]["hits"][0]["_source"]
+
+    assert wait_until(lambda: published().get("unit_count") == 1, timeout_s=60)
+    old = page()
+    generation = published()["generation"]
+    reads = server.stats()["png_requests"]
+    assert reads and old["provenance"]["ocr_attempted"]
+    edit = {
+        "artifact": DOCUMENT_UNITS_ARTIFACT,
+        "generation": str(generation),
+        "page": 1,
+        "pdf_sha256": sha256(pdf).hexdigest(),
+        "text_sha256": sha256(old["text"].encode()).hexdigest(),
+        "event": "a" * 64,
+        "text": "reviewedlabel\n" + old["text"],
+    }
+    stateful_api.post(
+        f"/tables/{table}/batch",
+        {
+            "transforms": [
+                {
+                    "key": "pdf",
+                    "upsert": False,
+                    "operations": [{"op": "$set", "path": "page_edit", "value": edit}],
+                }
+            ],
+            "sync_level": "write",
+        },
+    )
+    assert wait_until(
+        lambda: published().get("generation") == generation + 1, timeout_s=60
+    ), published()
+    assert wait_until(lambda: page()["text"] == edit["text"], timeout_s=30)
+    proof = page()["provenance"]
+    assert proof["method"] == "reviewed_transcript"
+    assert proof["tasks"]["ocr"] == "partial"
+    assert proof["quality"]["human_verified"] is False
+    assert json.loads(proof["ocr_output_quality"])["correction"] == {
+        "generation": generation,
+        "event": edit["event"],
+        "text_sha256": edit["text_sha256"],
+    }
+    assert server.stats()["png_requests"] == reads
+
+
 def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
     server = pdf_ocr_e2e_server
     server.whole_page_text = "AB12345678"

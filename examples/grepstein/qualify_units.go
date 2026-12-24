@@ -72,7 +72,7 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 	return walkLiteralPages(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, expectedAttempts, requirePDFIdentity, failedPages, nil, nil, nil)
 }
 
-func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, review literalReview, visit func(int, string) error) (int, error) {
+func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, review literalReview, visit func(int, string) error, comparisons ...comparisonSet) (int, error) {
 	var expectedPDF string
 	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && (unitsArtifact != corpusUnits || visit != nil) {
 		uri, err := url.Parse(source)
@@ -103,6 +103,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
+			if unitsArtifact == correctedUnits {
+				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality")
+			}
 		}
 		if cursor != nil {
 			body["search_after"] = cursor
@@ -138,8 +141,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						Source    struct {
 							Text       *string `json:"text"`
 							Provenance struct {
-								Digest string `json:"source_sha256"`
-								Tasks  struct {
+								Receipt string `json:"ocr_output_quality"`
+								Digest  string `json:"source_sha256"`
+								Tasks   struct {
 									OCR string `json:"ocr"`
 								} `json:"tasks"`
 								Quality struct {
@@ -194,9 +198,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			if name := hit.Hierarchy.Artifact.Name; name != "" && name != unitsArtifact {
 				return 0, fmt.Errorf("%s: unit belongs to another producer", id)
 			}
-			// A pre-digest v1 page is usable solely as a reference. Its raw
+			// A pre-digest historical page is usable solely as a reference. Its raw
 			// manifest or independently verified locator must bind the same PDF.
-			legacy := unitsArtifact == corpusUnits && baseline != nil && baseline.PDFDigest == expectedPDF && unit.Provenance.Digest == ""
+			legacy := (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) && baseline != nil && baseline.PDFDigest == expectedPDF && unit.Provenance.Digest == ""
 			if expectedPDF != "" && unit.Provenance.Digest != expectedPDF && !legacy {
 				return 0, fmt.Errorf("%s: page %d differs from candidate PDF digest", id, units+1)
 			}
@@ -251,7 +255,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						attempts++
 					}
 				}
-				if !visual && unitsArtifact != corpusUnits {
+				if !visual && unitsArtifact != corpusUnits && !(baseline != nil && unitsArtifact == secondaryUnits) {
 					if unit.Provenance.Method == "ocr_photo_candidate" && !literalStamp.MatchString(strings.TrimSpace(text)) {
 						return 0, fmt.Errorf("%s: unverified photo candidate on page %d", id, units+1)
 					}
@@ -263,7 +267,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
 				}
 				if visit != nil {
-					if baseline != nil && unitsArtifact == corpusUnits && p.Method == "ocr_text" && p.Status == "completed" &&
+					if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) && p.Method == "ocr_text" && p.Status == "completed" &&
 						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed && p.Tasks.OCR == "completed" {
 						text = legacyLiteral(text)
 					}
@@ -271,14 +275,42 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						return 0, err
 					}
 				}
-				// Human verification can resolve only the literal quality flag. All
-				// independent source, task, stamp and baseline checks still apply.
+				var proof reviewProof
+				if unitsArtifact == correctedUnits && baseline == nil {
+					if p.Method == "reviewed_transcript" {
+						var receipt struct {
+							Correction correctionReceipt `json:"correction"`
+						}
+						if p.Status != "completed" || p.OCRUsed == nil || *p.OCRUsed || p.Tasks.OCR != "partial" || reason != "reviewed_transcript" ||
+							json.Unmarshal([]byte(p.Receipt), &receipt) != nil || !receipt.Correction.valid() {
+							return 0, fmt.Errorf("%s: invalid published correction", id)
+						}
+						proof.Correction = &receipt.Correction
+					} else if reason == "reviewed_transcript" {
+						return 0, fmt.Errorf("%s: missing published correction", id)
+					}
+					if len(comparisons) > 0 && comparisons[0].secondary != nil {
+						change, binding, err := comparisons[0].assess(units+1, text)
+						if err != nil {
+							return 0, err
+						}
+						proof.Comparison = binding
+						if change != "" {
+							proof.Change = change
+							if reason == "" {
+								reason = change
+							}
+						}
+					}
+				}
+				// A review resolves only the exact disputed evidence the
+				// reviewer saw. Source, stamp and structural checks stay hard.
 				if reason != "" {
 					blocked := fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
 					if review == nil || !canVerifyLiteral(*p.Attempted, p.Status, p.Tasks.OCR, p.Quality.Status, text) {
 						return 0, blocked
 					}
-					if err := review(units+1, text, reason); err != nil {
+					if err := review(units+1, text, reason, proof); err != nil {
 						return 0, fmt.Errorf("%w: %w", blocked, err)
 					}
 				}
@@ -418,7 +450,7 @@ func incompleteLiteral(attempted bool, task, quality string, reasons []string) s
 	if quality == "needs_review" {
 		for _, reason := range reasons {
 			switch reason {
-			case "literal_disagreement", "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review":
+			case "reviewed_transcript", "redaction_marker", "low_confidence", "literal_disagreement", "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review":
 				return reason
 			}
 		}

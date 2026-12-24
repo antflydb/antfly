@@ -72,6 +72,8 @@ func (fragment *reviewFragment) UnmarshalJSON(raw []byte) error {
 }
 
 type reviewCommand struct {
+	Transcript   string            `json:"transcript,omitempty"`
+	Acknowledge  bool              `json:"acknowledge_difference,omitempty"`
 	Verification *pageVerification `json:"verification,omitempty"`
 	Action       string            `json:"action"`
 	Version      string            `json:"version"`
@@ -287,11 +289,13 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			json.NewEncoder(w).Encode(map[string]any{"version": doc.Version, "row_version": version, "decision": historical})
 			return
 		}
+		var comparison reviewComparison
+		fragments := head
 		var candidate *pageVerification
 		var transcript, fragmentKey, fragmentVersion string
 		if artifact != "" {
 			fragmentKey, fragmentVersion = headKey, headVersion
-			candidate, transcript, err = inspectTranscript(readCtx, client, tableURL, id, artifact, doc, page, head)
+			candidate, transcript, err = inspectTranscript(readCtx, client, tableURL, id, artifact, doc, page, head, &comparison)
 			if err != nil {
 				var upstream *corpusHTTPError
 				if errors.As(err, &upstream) && upstream.StatusCode != http.StatusNotFound {
@@ -309,11 +313,16 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				return
 			}
 		}
+		pending := candidate != nil && artifact == correctedUnits && doc.Edit != nil && doc.Edit.Generation == candidate.Generation
 		if r.Method == "GET" {
 			response := map[string]any{"version": doc.Version, "row_version": version, "decision": head}
 			if candidate != nil {
 				response["verification"], response["text"] = candidate, transcript
-				response["verified"] = head.matches(candidate)
+				response["verified"] = head.matches(candidate) && !pending && !comparison.MissingFragment
+				if artifact == correctedUnits {
+					response["comparison"] = comparison
+					response["publication_pending"] = pending
+				}
 			}
 			json.NewEncoder(w).Encode(response)
 			return
@@ -326,11 +335,13 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			http.Error(w, "Invalid review or source version", 400)
 			return
 		}
-		if (candidate != nil) != (cmd.Action == "verify" || cmd.Action == "revoke") || candidate != nil && len(cmd.Fragments) != 0 {
+		if (candidate != nil) != (cmd.Action == "verify" || cmd.Action == "revoke" || cmd.Action == "correct") ||
+			candidate != nil && len(cmd.Fragments) != 0 || (cmd.Action == "correct") != (cmd.Transcript != "") ||
+			cmd.Acknowledge != (cmd.Action == "verify" && candidate != nil && candidate.Change != "") {
 			http.Error(w, "Invalid verification command", 400)
 			return
 		}
-		if cmd.Version != doc.Version || !reflect.DeepEqual(cmd.Verification, candidate) {
+		if pending || (comparison.MissingFragment && cmd.Action != "correct") || cmd.Version != doc.Version || !reflect.DeepEqual(cmd.Verification, candidate) {
 			conflict()
 			return
 		}
@@ -349,6 +360,14 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		writes := map[string]any{"inserts": map[string]any{headKey: event, eventKey: event}}
 		tables := map[string]any{journal: writes}
 		switch cmd.Action {
+		case "correct":
+			correction, err := event.replacement(transcript, fragments)
+			if err != nil || head.matches(candidate) {
+				http.Error(w, "Revoke verification first and include the full literal page, published fragments and original stamp.", 400)
+				return
+			}
+			op := map[string]any{"op": "$set", "path": correctionField, "value": correction}
+			tables[table] = map[string]any{"transforms": []any{map[string]any{"key": id, "upsert": false, "operations": []any{op}}}}
 		case "verify", "revoke":
 			if head.matches(candidate) != (cmd.Action == "revoke") {
 				conflict()
@@ -417,9 +436,10 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 }
 
 type reviewSource struct {
-	URL      string `json:"url"`
-	Version  string `json:"version"`
-	Mime     string `json:"mime_type"`
+	Edit     *transcriptEdit `json:"ocr_correction_v3_preserved"`
+	URL      string          `json:"url"`
+	Version  string          `json:"version"`
+	Mime     string          `json:"mime_type"`
 	Metadata struct {
 		First int `json:"page_start"`
 		Last  int `json:"page_end"`
@@ -582,7 +602,7 @@ func lookupReview(ctx context.Context, client *http.Client, tableURL, base, key 
 	var h http.Header
 	target := base + "/documents/" + url.PathEscape(key)
 	if base == tableURL {
-		target += "?fields=version,metadata,mime_type,url"
+		target += "?fields=version,metadata,mime_type,url," + correctionField
 	}
 	raw, e := corpusRequestHeaders(ctx, client, "GET", target, nil, nil, &h)
 	var apiErr *corpusHTTPError

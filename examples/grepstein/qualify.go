@@ -167,6 +167,7 @@ type literalIssue struct {
 type extractionQualification struct {
 	ReviewIssues       int                `json:"review_issues,omitempty"`
 	Baseline           string             `json:"baseline_units,omitempty"`
+	SecondaryCompared  int                `json:"v2_compared_pages,omitempty"`
 	Compared           int                `json:"compared_pages,omitempty"`
 	VerifiedPages      int                `json:"verified_literal_pages,omitempty"`
 	BaselineFailures   int                `json:"baseline_failed_pages,omitempty"`
@@ -249,7 +250,11 @@ func qualifyCmd(args []string) error {
 	q, err := scanPublication(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency, pipeline, issues == nil, false, baseline.units, issues)
 	if issues != nil {
 		if err == nil {
-			err = issues.Encode(map[string]any{"end": true, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": baseline.units})
+			end := map[string]any{"end": true, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": q.Baseline}
+			if pipeline.units == correctedUnits {
+				end["secondary_baseline"] = secondaryUnits
+			}
+			err = issues.Encode(end)
 		}
 		if closeErr := queueFile.Close(); err == nil {
 			err = closeErr
@@ -289,6 +294,12 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 
 func scanPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool, available bool, baseline string, queue *json.Encoder) (q extractionQualification, resultErr error) {
 	started := time.Now()
+	if pipeline.units == correctedUnits {
+		if baseline != "" && baseline != corpusUnits && baseline != secondaryUnits {
+			return q, fmt.Errorf("v3_preserved compares v1 and v2")
+		}
+		baseline = corpusUnits
+	}
 	q = extractionQualification{Baseline: baseline, UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
 	defer func() { q.Seconds = time.Since(started).Seconds() }()
 	if concurrency < 1 || concurrency > 32 {
@@ -393,6 +404,7 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 				}
 			}
 			q.Compared += result.Compared
+			q.SecondaryCompared += result.SecondaryCompared
 			q.VerifiedPages += result.VerifiedPages
 			q.BaselineFailures += result.BaselineFailures
 			q.RetainedFailures += result.RetainedFailures
@@ -478,7 +490,11 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if profile.Evidence == pdfPageEvidence && (!okFirst || !okLast || first < 1 || last < first || first != float64(int(first)) || last != float64(int(last))) {
 		return q, fmt.Errorf("%s: invalid PDF page inventory", record.ID)
 	}
-	current, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
+	sourceURL := tableURL + "/documents/" + url.PathEscape(record.ID) + "?fields=url,version"
+	if unitsArtifact == correctedUnits {
+		sourceURL += "," + correctionField
+	}
+	current, err := corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
 		return q, fmt.Errorf("%s: %w", record.ID, err)
 	}
@@ -521,6 +537,9 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 			hint = fmt.Sprintf(" (error=%q)", artifact.LastError)
 		}
 		return q, fmt.Errorf("%s: extraction generation %d failed%s", record.ID, artifact.Generation, hint)
+	}
+	if unitsArtifact == correctedUnits && correctionPending(doc, artifact.Generation) {
+		return q, fmt.Errorf("%s: transcript correction awaiting publication", record.ID)
 	}
 	if artifact.Source != source || artifact.Generation == 0 || artifact.Units == nil || *artifact.Units < 1 || (profile.Evidence == pdfPageEvidence && *artifact.Units != int(last-first+1)) {
 		return q, fmt.Errorf("%s: artifact source/generation/unit inventory is incomplete or changed", record.ID)
@@ -589,19 +608,22 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
 	}
 	var visit func(int, string) error
-	var reference *literalBaseline
-	if baseline != "" {
-		reference, err = loadLiteralBaseline(ctx, client, tableURL, record, profile, baseline, raw)
+	var comparisons comparisonSet
+	if baseline != "" || unitsArtifact == correctedUnits {
+		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw)
 		if err != nil {
 			return q, err
 		}
-		visit = reference.compare
-		if issues != nil {
-			visit = func(n int, text string) error {
-				if err := reference.compare(n, text); err != nil {
-					*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, "literal_regression"})
+		reference := comparisons.primary
+		if comparisons.secondary == nil {
+			visit = reference.compare
+			if issues != nil {
+				visit = func(n int, text string) error {
+					if err := reference.compare(n, text); err != nil {
+						*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, "literal_regression"})
+					}
+					return nil
 				}
-				return nil
 			}
 		}
 		q.BaselineFailures = reference.failures
@@ -610,28 +632,34 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	var receipts verificationChecks
 	var review literalReview
 	if profile.Evidence == pdfPageEvidence && reviewPipeline(strings.TrimPrefix(unitsArtifact, "document_units_")) && strings.HasPrefix(unitsArtifact, "document_units_") {
-		review = func(n int, text, reason string) error {
-			return receipts.check(ctx, client, tableURL, record.ID, version, raw, int(first), int(last), n, text, reason)
+		review = func(n int, text, reason string, proof reviewProof) error {
+			return receipts.check(ctx, client, tableURL, record.ID, version, raw, int(first), int(last), n, text, reason, proof)
 		}
 	}
 	if issues != nil {
 		check := review
-		review = func(n int, text, reason string) error {
-			if check == nil || check(n, text, reason) != nil {
+		review = func(n int, text, reason string, proof reviewProof) error {
+			if check == nil || check(n, text, reason, proof) != nil {
+				if proof.Change != "" && reason != proof.Change {
+					*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, proof.Change})
+				}
 				*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, reason})
 			}
 			return nil
 		}
 	}
-	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, q.OCRAttempted, true, failedPages, nil, review, visit)
+	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, q.OCRAttempted, true, failedPages, nil, review, visit, comparisons)
 	if err != nil {
 		return q, err
 	}
-	if reference != nil {
-		if err := reference.verify(ctx, client); err != nil {
+	if comparisons.primary != nil {
+		if err := comparisons.verify(ctx, client); err != nil {
 			return q, err
 		}
 		q.Compared = *artifact.Units
+		if comparisons.secondary != nil {
+			q.SecondaryCompared = q.Compared
+		}
 	}
 	// The unit cursor is retained, but it must also describe the current
 	// artifact generation rather than an accepted predecessor.
@@ -657,7 +685,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if after.Units == nil || *after.Units != *artifact.Units || after.Manifest != artifact.Manifest || after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
 		return q, fmt.Errorf("%s: native extraction changed during qualification", record.ID)
 	}
-	current, err = corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
+	current, err = corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
 		return q, err
 	}
@@ -668,7 +696,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if nested, ok := finalDoc["_source"].(map[string]any); ok {
 		finalDoc = nested
 	}
-	if finalDoc["url"] != source || finalDoc["version"] != version {
+	if (unitsArtifact == correctedUnits && correctionPending(finalDoc, artifact.Generation)) || finalDoc["url"] != source || finalDoc["version"] != version {
 		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
 	}
 	if profile.Evidence == pdfPageEvidence {

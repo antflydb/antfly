@@ -49,6 +49,8 @@ KEYWORD_ONLY_FIELDS = {
         "content_aware",
         "detector",
         "preserve_from",
+        "recovery_render",
+        "corrections_field",
     ),
 }
 

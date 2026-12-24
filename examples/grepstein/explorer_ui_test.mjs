@@ -63,7 +63,7 @@ function fixture(search) {
     calls.push({ url, options }); return search(url, options);
   } });
   vm.runInContext(readFileSync(new URL("./explorer.js", import.meta.url), "utf8"), context);
-  return { ids, calls, submit: () => ids.get("#search").onsubmit({ preventDefault() {} }) };
+  return { ids, calls, context, submit: () => ids.get("#search").onsubmit({ preventDefault() {} }) };
 }
 test("PDF and audio retain collection identity, safe text, page and temporal citations", async () => {
   const f = fixture(async () => reply({ responses: [
@@ -174,6 +174,8 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(!url.includes("secret"));
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
+    if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer",
+      comparison:{v1:"Original text",v2:"Second reading"}, verification:{generation:"5",change:"secondary_literal_regression"},decision:{event:"previous"}});
     if (url.includes("&pipeline=v3")) return reply({version:"fixture:1", row_version:"42", text:"Whole <script> page",
       verification:{generation:"9007199254740993",reason:"partial_review"}, decision:{event:""}});
     return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
@@ -192,6 +194,21 @@ test("review controls bind a decision to its source and never send a reviewer id
   await reviewButton("I verified the entire transcript").onclick();
   assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"verify",version:"fixture:1",row_version:"42",
     previous:"",verification:{generation:"9007199254740993",reason:"partial_review"}});
+  assert.equal(token.value, "");
+  token.value = "secret";
+  await reviewButton("Review full v3_preserved transcript").onclick();
+  assert.ok(reviewButton("Original text"));
+  assert.ok(reviewButton("Second reading"));
+  const field = descendants(panel).find(el => el.tagName === "textarea" && el.value === "Footer");
+  field.value = "Corrected page\nFooter";
+  const before = f.calls.length;
+  f.context.confirm = () => false;
+  await reviewButton("Publish corrected transcript").onclick();
+  assert.equal(f.calls.length, before);
+  f.context.confirm = () => true;
+  await reviewButton("Publish corrected transcript").onclick();
+  assert.deepEqual(JSON.parse(f.calls.at(-1).options.body), {action:"correct",transcript:field.value,version:"fixture:1",row_version:"47",
+    previous:"previous",verification:{generation:"5",change:"secondary_literal_regression"}});
   assert.equal(token.value, "");
   token.value = "secret";
   const fragments = [{text:"serial",bbox:[0,0,1,1]}];
