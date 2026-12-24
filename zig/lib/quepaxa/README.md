@@ -156,6 +156,12 @@ without finding a disagreement. With carry disabled the same bound yielded
 conflicting decisions at depth 14. This checks bounded agreement only.
 Run `make tla-check-quepaxa-retry-all-phases-later` from `zig/`.
 
+The [step 26 configuration](../../specs/tla/QuePaxaRetryAllPhasesExtended.cfg)
+exhausted the queue at depth 73 after generating 575,237,475 states and
+visiting 49,769,584 distinct states. TLC found no agreement violation
+within this bound. Disabling carry produced conflicting decisions at
+depth 14. Run `make tla-check-quepaxa-retry-all-phases-extended` from `zig/`.
+
 A separate [WAL regression](src/contracts.zig) repeats one schedule for
 64 consecutive rounds with lost replies, cold recorder reopens and late
 duplicates. Both backups retry their exact requests. When contention ends,
