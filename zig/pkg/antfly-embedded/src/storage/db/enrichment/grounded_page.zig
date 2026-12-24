@@ -321,12 +321,67 @@ pub fn reconcile(a: std.mem.Allocator, unit: *document.Unit) !void {
 const recovery = @import("ocr_region_recovery.zig");
 pub const Candidate = struct { box: PixelBox, text: []const u8 };
 pub fn plan(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8) !?recovery.Plan {
+    return planForRecovery(a, unit, w, h, limit, null, 0);
+}
+
+// Reuse the plan decoder. Runtime dispatch also binds the saved evidence
+// to the unit and the current recipe. Detector-only reads have no reader.
+pub fn planForRecovery(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8, config: ?document.Config, offset: u8) !?recovery.Plan {
     const raw = unit.grounded_page_json orelse return null;
     var decoded = try std.json.parseFromSlice(Page, a, raw, .{});
     defer decoded.deinit();
     const page = decoded.value;
-    if (page.width != w or page.height != h or page.missing.len == 0) return null;
-    return planBoxes(page.missing, w, h, limit);
+    if (page.version != 1 or page.width != w or page.height != h or page.missing.len == 0) return null;
+    if (config) |recipe| {
+        if (unit.ocr_rendered_width != w or unit.ocr_rendered_height != h or
+            (page.reader.len == 0 and page.detector.len == 0) or
+            (page.reader.len != 0 and !std.mem.eql(u8, page.reader, recipe.ocr_model)) or
+            (page.detector.len != 0 and !std.mem.eql(u8, page.detector, recipe.detector_model)) or
+            (page.detections.len != 0 and page.detector.len == 0) or
+            page.candidates.len > offset or
+            (page.candidates.len == 0) != (page.recovery_reader.len == 0) or
+            (page.candidates.len != 0 and !std.mem.eql(u8, page.recovery_reader, recipe.ocr_recovery_model))) return null;
+    }
+    const crops = planBoxes(page.missing, w, h, limit) orelse return null;
+    if (config != null) {
+        if (offset >= crops.count) return null;
+        // A rejected crop consumes a slot but leaves no candidate. Each
+        // retained box must match a distinct earlier slot, in plan order.
+        var next: usize = 0;
+        for (page.candidates) |candidate| {
+            while (next < offset and !std.meta.eql(candidate.box, crops.boxes[next].rasterBbox())) next += 1;
+            if (next == offset) return null;
+            next += 1;
+        }
+    }
+    return crops;
+}
+
+test "content aware OCR binds a recovery crop to the original raster and models" {
+    const a = std.testing.allocator;
+    var unit = document.Unit{ .unit_id = &.{}, .unit_type = @constCast("page"), .method = @constCast("pdf_text"), .text = &.{}, .page_rotation = 270, .ocr_rendered_width = 80, .ocr_rendered_height = 100 };
+    const config = document.Config{ .ocr_model = "primary", .detector_model = "detector", .ocr_recovery_model = "alternate" };
+    try save(a, &unit, .{ .width = 80, .height = 100, .reader = "primary", .detector = "detector", .missing = &.{ .{ 2, 3, 20, 15 }, .{ 45, 77, 77, 95 } } });
+    defer a.free(unit.grounded_page_json.?);
+    const initial = (try planForRecovery(a, unit, 80, 100, 2, config, 0)).?;
+    try std.testing.expectEqual(2, initial.count);
+    var stale = unit;
+    stale.ocr_rendered_width = 100;
+    try std.testing.expect(try planForRecovery(a, stale, 80, 100, 2, config, 0) == null);
+    inline for (.{ "ocr_model", "detector_model" }) |field| {
+        var changed = config;
+        @field(changed, field) = "different";
+        try std.testing.expect(try planForRecovery(a, unit, 80, 100, 2, changed, 0) == null);
+    }
+    try addReview(a, a, &unit, initial.boxes[0].rasterBbox(), "candidate", "alternate");
+    try std.testing.expect(try planForRecovery(a, unit, 80, 100, 2, config, 0) == null);
+    try std.testing.expect(try planForRecovery(a, unit, 80, 100, 2, config, 1) != null);
+    var changed = config;
+    changed.ocr_recovery_model = "different";
+    try std.testing.expect(try planForRecovery(a, unit, 80, 100, 2, changed, 1) == null);
+    try save(a, &unit, .{ .width = 80, .height = 100, .reader = "primary", .missing = &.{ .{ 2, 3, 20, 15 }, .{ 45, 77, 77, 95 } } });
+    try addReview(a, a, &unit, initial.boxes[1].rasterBbox(), "wrong slot", "alternate");
+    try std.testing.expect(try planForRecovery(a, unit, 80, 100, 2, config, 1) == null);
 }
 
 fn planBoxes(boxes: []const PixelBox, w: u32, h: u32, limit: u8) ?recovery.Plan {
