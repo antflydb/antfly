@@ -150,14 +150,37 @@ def group_quorums(stage, voters):
     return groups
 
 
-def membership_schedule(pin, voters):
-    """Validate future stages before advising even the first restart."""
+def membership_schedule(pin, voters, *, cluster):
+    """Admit the complete quorum and placement schedule before any restart."""
+    stages = _quorum_schedule(pin, voters)
+    if pin.get("membership_format") == PLACEMENT_FORMAT:
+        if any("outgoing" in group for group in pin["groups"].values()):
+            raise ValueError("placement schedule requires stable initial membership")
+        _check_placement_schedule(cluster, pin)
+    elif "placement" in pin:
+        raise ValueError("unexpected placement without catalog format")
+    elif "membership_format" in pin:
+        if pin["membership_format"] != "catalog-groups-v1":
+            raise ValueError("unsupported membership format")
+        # An external operator may pin opaque membership exports. The
+        # native drill records the catalog incarnation and exact group
+        # map, so verify even future joint stages before the first step.
+        for stage in (pin, *pin.get("membership_transitions", ())):
+            if stage["membership_sha256"] != digest([cluster, stage["groups"]]):
+                raise ValueError("membership export differs from rolling plan")
+    return stages
+
+
+def _quorum_schedule(pin, voters):
     stages = {0: [(pin, group_quorums(pin, voters))]}
     if "membership_transitions" not in pin:
         if "nonvoting" in pin:
             raise ValueError("nonvoting replicas require an audited handoff")
         return stages
     changes = pin["membership_transitions"]
+    optional = {"nonvoting"}
+    if pin.get("membership_format") == PLACEMENT_FORMAT:
+        optional.add("placement")
     if (
         not isinstance(changes, list)
         or not changes
@@ -172,7 +195,7 @@ def membership_schedule(pin, voters):
     for change in changes:
         if (
             not isinstance(change, dict)
-            or change.keys() - {"nonvoting"}
+            or change.keys() - optional
             != {"membership_sha256", "groups", "after_restarts"}
             or type(change["after_restarts"]) is not int
             or not next(reversed(stages)) <= change["after_restarts"] < len(voters)
@@ -212,7 +235,7 @@ def membership_schedule(pin, voters):
     if joint is not None:
         raise ValueError("unfinished joint membership")
     if any("nonvoting" in stage for stage in (pin, *changes)):
-        if pin.get("membership_format") != "catalog-groups-v1":
+        if pin.get("membership_format") not in ("catalog-groups-v1", PLACEMENT_FORMAT):
             raise ValueError("nonvoting replicas require catalog membership")
         # The physical inventory must cover the union of the actual
         # memberships. A permanent observer cannot stand in for a voter.
@@ -227,6 +250,37 @@ def membership_schedule(pin, voters):
         if assigned != voters:
             raise ValueError("unassigned replica in membership schedule")
     return stages
+
+
+def _check_placement_schedule(cluster, pin):
+    """Verify all stages before authorizing a restart, including a joint cut
+    completed between two restarts. The schedule already checks both quorums
+    and exactly one changing group per transition.
+    """
+    previous = None
+    latest = {}
+    for stage in (pin, *pin.get("membership_transitions", ())):
+        placement = stage.get("placement")
+        if stage["membership_sha256"] != placement_digest(
+            cluster, stage["groups"], placement
+        ):
+            raise ValueError("placements differ from rolling plan")
+        if previous is not None and placement["backend"] != previous["backend"]:
+            raise ValueError("backend changed during membership handoff")
+        for group, members in placement["generations"].items():
+            old = previous["generations"][group] if previous else {}
+            incoming = set(stage["groups"][group]["voters"])
+            for voter, generation in members.items():
+                if voter in old:
+                    # The reconciler assigns a previously unset generation
+                    # when a departing placement starts draining.
+                    draining = voter not in incoming and old[voter] == 0
+                    if not draining and generation != old[voter]:
+                        raise ValueError("placement changed for continuing voter")
+                elif generation <= latest.get((group, voter), -1):
+                    raise ValueError("returning voter reused a retired placement")
+                latest[group, voter] = generation
+        previous = placement
 
 
 def check_live_inputs(observed, expected, rings):
@@ -253,11 +307,51 @@ def handoff_time(value):
     return timestamp(value)
 
 
-def check_transition(proof, prior, target, processes, previous, now, *, started=None):
+def _check_committed_placements(observed, stage):
+    """Compare independent committed voter views with the approved placement.
+
+    Catalog intent alone cannot prove the outgoing side of a joint cut.
+    Require reports from the entire union, including outgoing-only voters.
+    """
+    placement = stage["placement"]
+    groups = stage["groups"]
+    if not isinstance(observed, dict) or observed.keys() != groups.keys():
+        raise ValueError("incomplete committed group inventory")
+    for name, config in groups.items():
+        incoming = set(config["voters"])
+        outgoing = set(config.get("outgoing", {}).get("voters", ()))
+        reports = observed[name]
+        if not isinstance(reports, dict) or reports.keys() != incoming | outgoing:
+            raise ValueError("incomplete committed voter inventory")
+        for voter, report in reports.items():
+            if (
+                not isinstance(report, dict)
+                or report.keys() != {"backend", "generation", "voters", "outgoing"}
+                or report["backend"] != placement["backend"]
+                or type(report["generation"]) is not int
+                or report["generation"] != placement["generations"][name][voter]
+                or string_set(report["voters"]) != incoming
+                or string_set(report["outgoing"]) != outgoing
+            ):
+                raise ValueError("committed voter placement differs from handoff")
+
+
+def check_transition(
+    proof,
+    prior,
+    target,
+    processes,
+    previous,
+    now,
+    *,
+    started=None,
+    placement_stage=None,
+):
     if (
         not isinstance(proof, dict)
         or proof.keys()
-        != {
+        != ({"committed_placements"} if placement_stage is not None else set())
+        | {
             "live_inputs",
             "from_membership_sha256",
             "membership_sha256",
@@ -273,6 +367,8 @@ def check_transition(proof, prior, target, processes, previous, now, *, started=
         or string_set(proof["local_reads"]) != processes.keys()
     ):
         raise ValueError("incomplete or stale membership handoff")
+    if placement_stage is not None:
+        _check_committed_placements(proof["committed_placements"], placement_stage)
     verified = handoff_time(proof["verified_at"])
     if not previous < verified <= now or (started is not None and verified >= started):
         raise ValueError("incomplete or stale membership handoff")
@@ -298,6 +394,7 @@ def verify_handoff(
             previous,
             now,
             started=started,
+            placement_stage=target if "placement" in target else None,
         )
         check_live_inputs(observation["live_inputs"], live, rings)
         prior = target["membership_sha256"]
@@ -639,24 +736,7 @@ def check_rolling_recovery(
             required.update(history_keys.get((cluster, voter), ()))
             if used or unknown or not required <= approved:
                 raise ValueError("invalid successor keyring for voter")
-        stages = membership_schedule(pin, voters)
-        if pin.get("membership_format") == PLACEMENT_FORMAT or "placement" in pin:
-            if (
-                pin.get("membership_format") != PLACEMENT_FORMAT
-                or "membership_transitions" in pin
-                or pin["membership_sha256"]
-                != placement_digest(cluster, pin["groups"], pin.get("placement"))
-            ):
-                raise ValueError("stable placements differ from rolling plan")
-        elif "membership_format" in pin:
-            if pin["membership_format"] != "catalog-groups-v1":
-                raise ValueError("unsupported membership format")
-            # An external operator may pin opaque membership exports. The
-            # native drill records the catalog incarnation and exact group
-            # map, so verify even future joint stages before the first step.
-            for stage in (pin, *pin.get("membership_transitions", ())):
-                if stage["membership_sha256"] != digest([cluster, stage["groups"]]):
-                    raise ValueError("membership export differs from rolling plan")
+        stages = membership_schedule(pin, voters, cluster=cluster)
         live = {v: audited_stores[cluster, v] for v in voters}
         stage, groups = stages[0][0]
         group_count += len(pin["groups"])

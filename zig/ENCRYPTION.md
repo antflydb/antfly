@@ -18463,7 +18463,13 @@ generation case and QuePaxa replacement by replay and checkpoint.
 Both backends also passed the generated vector index drill with a lost
 voter volume and rolling restarts. The failed disk remained a separate
 retirement dependency. These runs covered stable successor rosters.
-Scheduled joint handoffs require separate transition evidence.
+For scheduled joint handoffs, the fleet verifier checks each stage's
+placement digest and requires committed membership reports from the union
+of both voting sets. It checks both majorities during each restart and
+retains the approved reports in the checkpoint history by digest.
+Synthetic Raft and QuePaxa receipts cover a restart during joint consensus
+and a handoff completed between restarts. The stable snapshot adapter
+cannot supply a missing observation of the outgoing configuration.
 
 Require operator evidence of replacement-only recovery on every voter and a
 second round of direct reads after the final restart. Pin each voter's

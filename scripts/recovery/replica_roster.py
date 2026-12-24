@@ -148,7 +148,27 @@ def stable_catalog_membership(cluster, groups, snapshots, *, backend):
 PLACEMENT_FORMAT = "catalog-placements-v1"
 
 
-def _stable_groups(cluster, groups):
+def _catalog_voters(config):
+    if (
+        not isinstance(config, dict)
+        or config.keys() != {"voters", "quorum"}
+        or not isinstance(config["voters"], list)
+        or not config["voters"]
+        or any(
+            not isinstance(v, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", v)
+            or int(v) >= 2**64
+            for v in config["voters"]
+        )
+        or len(set(config["voters"])) != len(config["voters"])
+        or type(config["quorum"]) is not int
+        or config["quorum"] != len(config["voters"]) // 2 + 1
+    ):
+        raise ValueError("expected numeric consensus voters and majority quorum")
+    return config["voters"]
+
+
+def _catalog_groups(cluster, groups, *, joint=False):
     if (
         not isinstance(groups, dict)
         or not groups
@@ -163,27 +183,24 @@ def _stable_groups(cluster, groups):
             or not re.fullmatch(r"[1-9][0-9]{0,19}", name)
             or int(name) >= 2**64
             or not isinstance(group, dict)
-            or group.keys() != {"voters", "quorum"}
-            or not isinstance(group["voters"], list)
-            or not group["voters"]
-            or any(
-                not isinstance(v, str)
-                or not re.fullmatch(r"[1-9][0-9]{0,19}", v)
-                or int(v) >= 2**64
-                for v in group["voters"]
-            )
-            or len(set(group["voters"])) != len(group["voters"])
-            or type(group["quorum"]) is not int
-            or group["quorum"] != len(group["voters"]) // 2 + 1
         ):
-            raise ValueError("expected stable numeric consensus groups")
-        expected[int(name)] = list(map(int, group["voters"]))
+            raise ValueError("invalid numeric consensus group")
+        if joint and "outgoing" in group:
+            incoming = _catalog_voters(
+                {k: v for k, v in group.items() if k != "outgoing"}
+            )
+            outgoing = _catalog_voters(group["outgoing"])
+            if set(incoming) == set(outgoing):
+                raise ValueError("unchanged joint consensus voters")
+            expected[name] = set(incoming) | set(outgoing)
+        else:
+            expected[name] = set(_catalog_voters(group))
     return expected
 
 
 def placement_digest(cluster, groups, placement):
-    """Bind the stable membership to the backend and each placement lifetime."""
-    _stable_groups(cluster, groups)
+    """Bind each active voter to its placement, including outgoing voters."""
+    expected = _catalog_groups(cluster, groups, joint=True)
     if (
         not isinstance(placement, dict)
         or placement.keys() != {"backend", "generations"}
@@ -192,17 +209,17 @@ def placement_digest(cluster, groups, placement):
         or placement["generations"].keys() != groups.keys()
     ):
         raise ValueError("invalid catalog placement inventory")
-    for group, config in groups.items():
+    for group, voters in expected.items():
         generations = placement["generations"][group]
         if (
             not isinstance(generations, dict)
-            or generations.keys() != set(config["voters"])
+            or generations.keys() != voters
             or any(
                 type(generation) is not int or not 0 <= generation < 2**64
                 for generation in generations.values()
             )
         ):
-            raise ValueError("invalid stable catalog placement")
+            raise ValueError("invalid catalog placement")
     return canonical_json_sha256([PLACEMENT_FORMAT, cluster, groups, placement])
 
 
@@ -215,7 +232,10 @@ def stable_catalog_placements(cluster, groups, snapshots, *, backend):
     """
     if not isinstance(snapshots, list) or not snapshots:
         raise ValueError("missing membership observations")
-    expected = _stable_groups(cluster, groups)
+    expected = {
+        int(g): list(map(int, ids))
+        for g, ids in _catalog_groups(cluster, groups).items()
+    }
     pending = False
     first = None
     planned = {gid: set(voters) for gid, voters in expected.items()}

@@ -827,17 +827,17 @@ achievable with one voter offline. Use one rollout ID per cluster.
 }
 ```
 
-For a stable Raft or QuePaxa roster use `catalog-placements-v1`.
+For a placement-aware Raft or QuePaxa rollout use `catalog-placements-v1`.
 Pin each voter's relocation generation separately for every group, including
 zero. The [placement digest](../../scripts/recovery/replica_roster.py) is
 SHA-256 of the JSON array
 `["catalog-placements-v1", cluster_incarnation, groups, placement]`.
 The backend must agree with the independently audited directory owners.
-A changed generation requires a fresh plan even if the voter IDs stayed
-the same. The stable format excludes joint configurations and scheduled
-handoffs.
+An unplanned generation change requires a fresh plan even if the voter IDs
+stayed the same. Start with a stable configuration. Pin every planned
+transition before the first restart.
 
-For a group-only export or a planned handoff use `catalog-groups-v1` and
+For a group-only export use `catalog-groups-v1` and
 omit `placement`. This digest covers only `[cluster_incarnation, groups]`.
 It cannot identify a replacement that reuses the same voter ID.
 
@@ -902,8 +902,8 @@ Keep all stores and voters in scope throughout. Each stage must cover
 exactly the audited fleet. Changes to physical stores, keys, the group
 list or the fleet roster require a new plan and audits.
 
-For a single shard moving from voters 4, 5, 6 to 5, 6, 7, use
-`catalog-groups-v1` with all four replicas already provisioned and audited.
+For a single shard moving from voters 4, 5, 6 to 5, 6, 7, provision
+and audit all four replicas before starting.
 Add `"nonvoting": ["7"]` alongside the initial `groups`. Omit `nonvoting`
 in the joint stage, then add `"nonvoting": ["4"]` alongside the final
 `groups`. Each list must exactly cover replicas absent from every incoming
@@ -922,6 +922,15 @@ ends between two restarts, use the same count for the matching joint and
 stable entries. Change only one group at a time. Finish its transition
 before starting another. The verifier checks the full sequence before
 the first restart.
+
+For `catalog-placements-v1`, include the full `placement` map in
+each stage and compute its digest with that stage's groups. During joint
+consensus include everyone in either voter set, exactly once per group.
+Continuing voters retain their generation. A departing voter whose
+generation was zero may receive its first generation when draining.
+A returning voter must have a higher generation than its last placement
+in this group. All stages use the same backend. A restart cannot proceed
+if a future placement fails validation.
 
 At a `membership_transition` checkpoint, confirm the prior and target
 exports against the plan and wait for the target configuration to commit.
@@ -948,6 +957,31 @@ result using `--checkpoint-out`.
   }
 }
 ```
+
+For placement-aware plans add `committed_placements` to each transition
+object above. Collect each voter's committed view independently. Index
+reports by group ID and voter ID. For the joint group above, a complete
+field could look like this.
+
+```json
+{
+  "committed_placements": {
+    "7": {
+      "4": {"backend":"raft","generation":9,"voters":["5","6","7"],"outgoing":["4","5","6"]},
+      "5": {"backend":"raft","generation":0,"voters":["5","6","7"],"outgoing":["4","5","6"]},
+      "6": {"backend":"raft","generation":2,"voters":["5","6","7"],"outgoing":["4","5","6"]},
+      "7": {"backend":"raft","generation":10,"voters":["5","6","7"],"outgoing":["4","5","6"]}
+    }
+  }
+}
+```
+
+For the following stable stage omit voter 4 from this group's reports
+and use `"outgoing":[]` on voters 5, 6 and 7. Keep voter 4 in the live
+store checks. Include unchanged groups at every stage. A reporter must
+observe both configurations while the joint stage is committed. Never
+populate these reports from the planned membership. If the operator
+cannot observe both configurations, stop and collect a new stable audit.
 
 If the checkpoint includes `joint_membership_sha256`, submit an ordered
 array of two such objects for that cluster. The first must describe the

@@ -655,7 +655,7 @@ def test_membership_schedule_rejects_permanent_observer(handoff):
     for stage in [pin, *pin["membership_transitions"]]:
         stage.setdefault("nonvoting", []).append("e")
     with pytest.raises(ValueError, match="unassigned replica"):
-        membership_schedule(pin, set("abcde"))
+        membership_schedule(pin, set("abcde"), cluster="primary")
 
 
 @pytest.mark.parametrize("stage_index", [0, 1, 2])
@@ -1338,3 +1338,101 @@ def test_placement_generations_are_scoped_to_group_and_voter():
     del generations["7"]
     with pytest.raises(ValueError, match="placement inventory"):
         placement_digest(cluster, groups, placement)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "backend",
+        "missing_stage",
+        "continuing",
+        "lost_incoming",
+        "lost_outgoing",
+        "changed_incoming",
+        "unrelated",
+        "return_same",
+        "return_older",
+        "extra",
+        "boolean",
+        "bad_quorum",
+        "wrong_format",
+    ],
+)
+def test_placement_schedule_checks_future_generations_before_restart(backend, fault):
+    from recovery.rolling import membership_schedule
+    from recovery.replica_roster import PLACEMENT_FORMAT
+
+    original = dict(voters=["1", "2", "3"], quorum=2)
+    replacement = dict(voters=["2", "3", "4"], quorum=2)
+    fixed = dict(voters=["1", "2", "3", "4"], quorum=3)
+    stages = []
+    for i, (config, members) in enumerate(
+        [
+            (original, {"1": 0, "2": 2, "3": 3}),
+            (dict(replacement, outgoing=original), {"1": 5, "2": 2, "3": 3, "4": 4}),
+            (replacement, {"2": 2, "3": 3, "4": 4}),
+            (dict(original, outgoing=replacement), {"1": 6, "2": 2, "3": 3, "4": 4}),
+            (original, {"1": 6, "2": 2, "3": 3}),
+        ]
+    ):
+        stages.append(
+            dict(
+                groups={"17": deepcopy(config), "23": deepcopy(fixed)},
+                placement=dict(
+                    backend=backend,
+                    generations={"17": members, "23": {v: 0 for v in fixed["voters"]}},
+                ),
+            )
+        )
+        if i:
+            stages[-1]["after_restarts"] = (i + 1) // 2
+    pin, first, stable, second, final = stages
+    pin.update(
+        membership_format=PLACEMENT_FORMAT,
+        membership_transitions=stages[1:],
+        initial_processes={},
+        keyrings={},
+    )
+    joint = first["placement"]["generations"]["17"]
+    if fault == "backend":
+        first["placement"]["backend"] = "raft" if backend == "quepaxa" else "quepaxa"
+    elif fault == "continuing":
+        joint["2"] += 1
+    elif fault == "lost_incoming":
+        del joint["4"]
+    elif fault == "lost_outgoing":
+        del joint["1"]
+    elif fault == "changed_incoming":
+        stable["placement"]["generations"]["17"]["4"] += 1
+    elif fault == "unrelated":
+        second["placement"]["generations"]["23"]["4"] += 1
+    elif fault in {"return_same", "return_older"}:
+        for stage in (second, final):
+            stage["placement"]["generations"]["17"]["1"] = (
+                5 if fault == "return_same" else 4
+            )
+    elif fault == "extra":
+        stable["placement"]["generations"]["17"]["1"] = 5
+    elif fault == "boolean":
+        joint["1"] = True
+    elif fault == "bad_quorum":
+        first["groups"]["17"]["outgoing"]["quorum"] = 1
+    elif fault == "wrong_format":
+        pin["membership_format"] = "catalog-groups-v1"
+    for stage in stages:
+        stage["membership_sha256"] = digest(
+            [PLACEMENT_FORMAT, "prod", stage["groups"], stage["placement"]]
+        )
+    if fault == "missing_stage":
+        del second["placement"]
+
+    def validate():
+        membership_schedule(pin, set(fixed["voters"]), cluster="prod")
+
+    if fault == "none":
+        validate()
+    else:
+        with pytest.raises(ValueError):
+            validate()

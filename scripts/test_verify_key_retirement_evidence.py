@@ -13090,10 +13090,19 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
 
 
 @pytest.mark.parametrize("voter_plan", [4], indirect=True)
-@pytest.mark.parametrize("backend", [None, "raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "backend,placements",
+    [
+        (None, False),
+        ("raft", False),
+        ("quepaxa", False),
+        ("raft", True),
+        ("quepaxa", True),
+    ],
+)
 @pytest.mark.parametrize("between_restarts", [False, True])
 def test_membership_handoff_keeps_departing_replica_in_manifest(
-    voter_plan, rolling_plan, tmp_path, backend, between_restarts
+    voter_plan, rolling_plan, tmp_path, backend, placements, between_restarts
 ):
     plan, _, document, reconcile = rolling_plan
     pin = bind_rolling_processes(plan, document)
@@ -13101,6 +13110,20 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
     pin["keyrings"] = {v: ["new"] for v in order}
     original = dict(voters=order[:3], quorum=2)
     incoming = dict(voters=order[1:], quorum=2)
+
+    def bind_placement(stage):
+        group = stage["groups"]["17"]
+        current = set(group["voters"]) | set(
+            group.get("outgoing", {}).get("voters", [])
+        )
+        stage["placement"] = dict(
+            backend=backend, generations={"17": {v: int(v) for v in current}}
+        )
+        stage["membership_sha256"] = canonical_json_sha256(
+            ["catalog-placements-v1", "cluster-1", stage["groups"], stage["placement"]]
+        )
+        return stage["membership_sha256"]
+
     if backend is None:
         pin["groups"]["shard"] = original
     else:
@@ -13121,6 +13144,9 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
             nonvoting=[order[-1]],
         )
         pin["membership_sha256"] = canonical_json_sha256(["cluster-1", pin["groups"]])
+    if placements:
+        pin["membership_format"] = "catalog-placements-v1"
+        bind_placement(pin)
     previous = pin["membership_sha256"]
     stages = pin["membership_transitions"] = []
     processes = pin["initial_processes"].copy()
@@ -13141,6 +13167,8 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
             groups = {"17": shard}
             target = canonical_json_sha256(["cluster-1", groups])
         stages.append(dict(after_restarts=i, membership_sha256=target, groups=groups))
+        if placements:
+            target = bind_placement(stages[-1])
         if backend is not None and i == 2:
             stages[-1]["nonvoting"] = [order[0]]
         processes[order[i - 1]] = voters[i - 1]["restart"]["after_process"]
@@ -13159,6 +13187,18 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
                 live_inputs=live_inputs(),
             ),
         )
+        if placements:
+            voters[i]["restart"]["transition"]["committed_placements"] = {
+                "17": {
+                    v: dict(
+                        backend=backend,
+                        generation=int(v),
+                        voters=order[1:][::-1],
+                        outgoing=order[:3] if i == 1 else [],
+                    )
+                    for v in (order if i == 1 else order[1:])
+                }
+            }
         previous = target
     voters[-1]["restart"]["membership_sha256"] = previous
     first = voters[1]["restart"]["transition"]
@@ -13184,6 +13224,13 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
     )
     document.update(voters=voters[:1], final={})
     checkpoint = tmp_path / "progress.json"
+    if placements:
+        # Even a later cut is validated before the first restart decision.
+        for stage in stages:
+            generation = stage["placement"]["generations"]["17"]
+            generation["2"] += 1
+            assert reconcile(rotation_progress=True)["status"] == evidence.UNVERIFIED
+            generation["2"] -= 1
     cut = reconcile(rotation_progress=True)
     assert cut["clusters"]["cluster-1"]["next_check"] == "membership_transition"
     assert cut["clusters"]["cluster-1"]["expected_processes"] == first["processes"]
@@ -13191,6 +13238,28 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
     for i in (1,) if between_restarts else (1, 2):
         proof = voters[i]["restart"]["transition"]
         document["pending_transitions"] = {"cluster-1": deepcopy(proof)}
+        if placements:
+            pending = document["pending_transitions"]["cluster-1"]
+            for entry in pending if between_restarts else [pending]:
+                reports = entry["committed_placements"]["17"]
+                voter = next(iter(reports))
+                row = reports.pop(voter)
+                assert (
+                    reconcile(rotation_progress=True)["status"] == evidence.UNVERIFIED
+                )
+                reports[voter] = row
+                for field, changed in (
+                    ("backend", "raft" if backend == "quepaxa" else "quepaxa"),
+                    ("generation", True),
+                    ("voters", order[:3]),
+                    ("outgoing", [] if row["outgoing"] else order[:3]),
+                ):
+                    reports[voter] = {**row, field: changed}
+                    assert (
+                        reconcile(rotation_progress=True)["status"]
+                        == evidence.UNVERIFIED
+                    )
+                reports[voter] = row
         approved = reconcile(rotation_progress=True, resume_from=checkpoint)
         step = approved["clusters"]["cluster-1"]
         assert step["next_check"] == "before_restart"
