@@ -1515,6 +1515,7 @@ class ThreeByThreeBackupCluster:
         cli_binary: str | None = None,
         protect_primary: bool = False,
         protect_raft_transfer: bool = False,
+        transfer_key_id: str = "test",
         data_health: bool = False,
         protect_quepaxa_replica: bool = False,
         auth_enabled: bool | None = None,
@@ -1579,13 +1580,14 @@ class ThreeByThreeBackupCluster:
                     setting = f"ANTFLY_{backend.upper()}_{role}_KEYRING"
                     if self.process_env.get(setting):
                         continue
+                    key_id = transfer_key_id if role == "DATA_SNAPSHOT" else "test"
                     keyring = self.root / f"{role.lower()}-keyring.json"
                     keyring.touch(mode=0o600)
                     keyring.write_text(
                         json.dumps(
                             {
-                                "active": "test",
-                                "keys": [{"id": "test", "key": secrets.token_hex(32)}],
+                                "active": key_id,
+                                "keys": [{"id": key_id, "key": secrets.token_hex(32)}],
                             }
                         )
                     )
@@ -4284,7 +4286,11 @@ def _assert_quepaxa_table_protection(
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(protect_quepaxa_replica=True, owner_volume=True)],
+    [
+        _quepaxa_backend(
+            protect_quepaxa_replica=True, owner_volume=True, transfer_key_id="transfer"
+        )
+    ],
     indirect=True,
 )
 @pytest.mark.parametrize("backfill", [False, True])
@@ -4298,7 +4304,7 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch, backfill):
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image("raft-graph") as work:
-        for role in ("PRIMARY", "DATA", "WAL"):
+        for role in ("PRIMARY", "DATA", "WAL", "DATA_SNAPSHOT"):
             monkeypatch.delenv(f"ANTFLY_RAFT_{role}_KEYRING", raising=False)
         monkeypatch.setenv("TMPDIR", str(work))
         cluster = ThreeByThreeBackupCluster(
@@ -4307,6 +4313,7 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch, backfill):
             root_parent=work,
             protect_primary=True,
             protect_raft_transfer=True,
+            transfer_key_id="transfer",
             protect_raft_wal=True,
         )
         try:
@@ -4483,7 +4490,14 @@ def _assert_independent_journals(copies, receipts=None, *, unlogged=None):
 
 
 def _audit_index_inventory(
-    cluster, group, unbound, *, graph=False, sparse=False, interrupted=False
+    cluster,
+    group,
+    unbound,
+    *,
+    graph=False,
+    sparse=False,
+    interrupted=False,
+    rolling=False,
 ):
     """Collect from a stopped cohort, then authenticate every listed member."""
     scripts = REPO_ROOT.parent / "scripts"
@@ -4541,9 +4555,20 @@ def _audit_index_inventory(
                     voter,
                     "WAL",
                     "DATA_SNAPSHOT",
+                    "--apply-profile",
+                    voter,
+                    "DATA",
                 ]
             )
-            roots.extend([voter, primary])
+            roots.extend(
+                [
+                    voter,
+                    primary,
+                    root / "data-apply-store",
+                    root / f"data-apply-groups/group-{group}",
+                    root / "api-transaction-sessions",
+                ]
+            )
         else:
             app = int.from_bytes(
                 (voter / "quepaxa-applied.v1").read_bytes()[12:20], "little"
@@ -4598,7 +4623,7 @@ def _audit_index_inventory(
         member = dict(
             cluster="index-audit", voter=str(node), data_root_id=root_id, stores=paths
         )
-        assert len(paths) == (3 if raft else 6)
+        assert len(paths) == 6
         assert live.bind_member(member, paths, owners) == dict.fromkeys(paths, node)
     assert {
         Path(row["path"]) for row in copies if row.get("secondary_index_version") == 6
@@ -4734,6 +4759,14 @@ def _audit_index_inventory(
             receipt = receipts[item["ref"]]
             assert receipt["status"] == "requires_key", receipt
             assert receipt["wrapping_key_id"] == active_key, receipt
+    if rolling:
+        # Pin the stopped cut before allowing any successor to reopen it.
+        assert graph
+        args = list(verify.args)
+        args[args.index("--retiring-key") + 1] = "test"
+        prior = subprocess.run(args, capture_output=True, timeout=180)
+        assert prior.returncode == 0, (prior.stderr, prior.stdout[:1200])
+        (cluster.root / "index-predecessor-audit.json").write_bytes(prior.stdout)
     return {
         Path(item["path"]): receipts[item["ref"]]["target_sha256"]
         for item in copies
@@ -4838,7 +4871,13 @@ def _restart_index_voters(
         )
     staged = {}
     if verify is verify_graph_files:
-        pointers = _audit_index_inventory(cluster, group, unbound, graph=True)
+        pointers = _audit_index_inventory(
+            cluster,
+            group,
+            unbound,
+            graph=True,
+            rolling=previous is not None,
+        )
         if previous is None:
             staged = _interrupt_graph_controls(cluster, group, pointers)
     cluster.restart_crashed_nodes(
@@ -5074,6 +5113,9 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
             )
             check_edges(edge)
             _assert_group_local_rows(cluster, topology, destinations)
+        _roll_index_voters(
+            cluster, table, topology, destinations, lambda: check_edges(edge)
+        )
     if backfill:
         # Rotate the original table before creating additional stores so the
         # stopped-voter audit still accounts for the entire key inventory.
@@ -12215,11 +12257,134 @@ def _check_voter_retirement(
         recovered,
         recovery,
         plan,
-        stores,
-        ring,
+        {
+            node: {ref: (*store, ring) for ref, store in members.items()}
+            for node, members in stores.items()
+        },
+        approved_keys=[
+            "journal",
+            "metadata-next",
+            "projection",
+            "table-next",
+            "transfer",
+        ],
+        retained_dependency=True,
     )
     final = check(1, "--resume-from", checkpoint)
     assert final["voter_recovery"]["rolling"]["group_count"] == 1
+
+
+def _roll_index_voters(cluster, table, topology, documents, check_index):
+    """Reconcile the stopped audit with the live graph cohort at every restart."""
+    root = cluster.root
+    settings = json.loads((root / "vector-inventory-plan.json").read_bytes())
+    audit = root / "index-predecessor-audit.json"
+    receipts = {r["ref"]: r for r in json.loads(audit.read_bytes())["copies"]}
+    (scope,) = settings["scopes"]
+    scope.update(
+        report=audit.name,
+        report_sha256=file_sha256(audit).hex(),
+        retiring_keys=["test"],
+    )
+    copies = json.loads((root / scope["inventory"]).read_bytes())["copies"]
+    roles = json.loads((root / "vector-profiles.json").read_bytes())
+    roster, recovered, stores = [], [], {}
+    for node in cluster.data_node_ids:
+        disk = root / f"data-{node}-replicas"
+        member = dict(
+            cluster=root.name
+            if cluster.backend == "raft"
+            else cluster.catalog_incarnation,
+            voter=str(node),
+            rollout=str(next(iter(topology[1]))),
+            scope_id=scope["id"],
+        )
+        stores[node] = {}
+        opened = {}
+        for item in copies:
+            path = Path(item["path"])
+            if item["format"] != "directory_key" or not path.is_relative_to(disk):
+                continue
+            ref = item["ref"]
+            receipt = receipts[ref]
+            stores[node][ref] = (
+                path.parent,
+                item["owner"],
+                Path(roles[item["recovery_profile"]]["keyring"]),
+            )
+            opened[ref] = dict(
+                store_id=receipt["object_id"],
+                envelope_sha256=receipt["expected_sha256"],
+                wrapping_key_id=receipt["wrapping_key_id"],
+            )
+        assert len(opened) == 6
+        roster.append(
+            dict(
+                **member,
+                data_root_id=(disk / "root_identity.checkpoint")
+                .read_bytes()[12:28]
+                .hex(),
+                stores={ref: store["wrapping_key_id"] for ref, store in opened.items()},
+            )
+        )
+        recovered.append(
+            dict(
+                **member,
+                stores=opened,
+                inventory_sha256=scope["inventory_sha256"],
+                cold_reopen=True,
+                local_read=True,
+                quorum_healthy=True,
+            )
+        )
+    recovery = root / "index-restarts.json"
+    plan = root / "index-rolling-plan.json"
+    settings.update(
+        version=4,
+        fleet_retiring_keys=["test"],
+        voter_recovery=dict(roster=roster, path=recovery.name),
+    )
+    approved = [
+        "index-successor-data",
+        "index-successor-primary",
+        "index-successor-wal",
+        "transfer",
+    ]
+    if cluster.backend == "quepaxa":
+        approved.append("index-successor-metadata")
+    checkpoint = _roll_recovered_voters(
+        cluster,
+        table,
+        topology,
+        documents,
+        None,
+        settings,
+        recovered,
+        recovery,
+        plan,
+        stores,
+        approved_keys=sorted(approved),
+        retained_dependency=False,
+        check_index=check_index,
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+            "--resume-from",
+            checkpoint,
+            "--dependency-manifest",
+            plan,
+        ],
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, (result.stderr, result.stdout[:1500])
+    verified = json.loads(result.stdout)
+    assert verified["fleet"]["voter_recovery"]["store_count"] == 18
+    (manifest,) = verified["dependency_manifest"]["scopes"]
+    assert sum("voter_recovery" in item for item in manifest["resources"]) == 18
 
 
 def _roll_recovered_voters(
@@ -12233,14 +12398,18 @@ def _roll_recovered_voters(
     recovery,
     plan,
     stores,
-    ring,
+    *,
+    approved_keys,
+    retained_dependency,
+    check_index=None,
 ):
     """Drive each real restart from a freshly replayed operator checkpoint."""
     utc = "%Y-%m-%dT%H:%M:%SZ"
     nodes = cluster.data_node_ids
     order = list(map(str, nodes))
     (group,) = topology[1]
-    name = cluster.catalog_incarnation
+    raft = cluster.backend == "raft"
+    name = cluster.root.name if raft else cluster.catalog_incarnation
     groups = {str(group): {"voters": order, "quorum": 2}}
     membership = canonical_json_sha256([name, groups])
 
@@ -12251,23 +12420,34 @@ def _roll_recovered_voters(
             for node, proc in zip(nodes, cluster.data_procs, strict=True)
         }
 
+    def read(voters):
+        if expected is None:
+            indices = {i for i, node in enumerate(nodes) if node in voters}
+            _assert_group_local_rows(cluster, topology, documents, voters=indices)
+            return sorted(voters)
+        return _scan_restored_rows(
+            cluster, topology, documents, expected, voters=voters
+        )
+
     def scan():
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1) == topology,
             timeout_s=60,
         )
         assert _restore_rosters(cluster, topology[1], 3)[group] == set(nodes)
-        return list(
-            map(str, _scan_restored_rows(cluster, topology, documents, expected))
-        )
+        return list(map(str, read(set(nodes))))
 
     def verify_stores(node, receipt):
         assert receipt["voter"] == str(node)
         assert stores[node].keys() == receipt["stores"].keys()
         opened = {}
-        for ref, (path, owner) in stores[node].items():
+        for ref, (path, owner, keyring) in stores[node].items():
             verified = _verify_directory_key(
-                cluster.cli_binary, path, owner, ring, "table-next"
+                cluster.cli_binary,
+                path,
+                owner,
+                keyring,
+                receipt["stores"][ref]["wrapping_key_id"],
             )
             opened[ref] = {
                 "store_id": verified["store_id"],
@@ -12279,8 +12459,13 @@ def _roll_recovered_voters(
 
     def available():
         ids = []
-        for role in ("PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT", "METADATA"):
-            path = Path(cluster.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"])
+        roles = ["PRIMARY", "WAL", "DATA", "DATA_SNAPSHOT"]
+        if not raft:
+            roles.append("METADATA")
+        for role in roles:
+            path = Path(
+                cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_{role}_KEYRING"]
+            )
             ids.extend(entry["id"] for entry in json.loads(path.read_bytes())["keys"])
         return sorted(ids)
 
@@ -12292,10 +12477,7 @@ def _roll_recovered_voters(
             membership_format="catalog-groups-v1",
             membership_sha256=membership,
             initial_processes=processes(),
-            keyrings={
-                v: ["journal", "metadata-next", "projection", "table-next", "transfer"]
-                for v in order
-            },
+            keyrings={v: approved_keys for v in order},
         )
     }
     report = {"version": 2, "voters": [], "final": {}}
@@ -12326,7 +12508,7 @@ def _roll_recovered_voters(
         assert result.returncode == 3, (result.stdout, result.stderr)
         progress = json.loads(output.read_bytes())
         assert progress == json.loads(result.stdout)
-        assert progress["retained_dependency"] is True
+        assert progress["retained_dependency"] is retained_dependency
         checkpoint = output
         return progress["clusters"][name]
 
@@ -12336,36 +12518,43 @@ def _roll_recovered_voters(
         return stamp
 
     previous = ""
+    expected_processes = voter_plan["rolling"][name]["initial_processes"].copy()
     for index, (node, receipt) in enumerate(zip(nodes, recovered, strict=True)):
         step = advance()
         assert step["next_check"] == "before_restart" and step["voter"] == str(node)
         before = scan()
         proc = cluster.data_procs[index]
         assert step["expected_before_process"] == str(proc.pid)
-        before_processes = processes()
+        # Refuse a changed keyring or peer before stopping the next voter.
+        verify_stores(node, receipt)
+        keys = available()
+        assert keys == step["expected_available_keys"]
         started = later(previous)
+        before_processes = processes()
+        assert before_processes == expected_processes
         proc.kill()
         proc.wait(timeout=10)
         others = set(nodes) - {node}
-        during = _scan_restored_rows(
-            cluster, topology, documents, expected, voters=others
-        )
+        during = read(others)
         # Prove quorum service as well as local availability on both peers.
         _assert_group_local_rows(
             cluster,
             topology,
-            {"retained": documents["retained"]},
+            documents if expected is None else {"retained": documents["retained"]},
             voters=set(range(len(nodes))) - {index},
             consistency="read_index",
         )
         verify_stores(node, receipt)
-        keys = available()
-        assert keys == step["expected_available_keys"]
+        assert available() == keys
         cluster.assert_processes_alive(offline_data=(index,))
         cluster.restart_crashed_node(metadata=False, index=index)
         after = scan()
+        if check_index is not None:
+            check_index()
         verify_stores(node, receipt)
         assert available() == keys
+        expected_processes[str(node)] = str(cluster.data_procs[index].pid)
+        assert processes() == expected_processes
         previous = later(started)
         report["voters"].append(
             dict(

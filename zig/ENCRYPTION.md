@@ -11780,7 +11780,10 @@ for every old disk, including additional images of a current voter.
 Collect one Raft group at a time. The shared
 [roster check](../scripts/recovery/replica_roster.py) requires a retained
 disk for each listed former voter and never counts a retained image toward
-live membership. Verify each disk with `--directory-envelope-root`.
+live membership. Raft and QuePaxa roster checks allow retained images
+of the same voter to share a root identity. A different voter claiming
+that identity invalidates the inventory. Verify each disk with
+`--directory-envelope-root`.
 Reconcile the physical disk list independently before retirement.
 
 ```sh
@@ -11807,6 +11810,22 @@ When disks need different WAL and transfer keyrings, add
 Use historical profile names for retained copies even if their voter IDs
 match active voters. The verifier uses these names in the profile map
 instead of the two default keyring flags.
+
+For a full single-group voter inventory, supply `--members`, `--table`
+and `--voter-profiles` as above and add
+`--apply-profile "$node_root" data_current` for each live and retained
+disk. The [shared replica directory definitions](../scripts/recovery/replica_directories.py)
+bind the root and group apply stores to the data profile and transaction
+sessions to the primary profile. Include each of these directories as an
+additional `--directory-envelope-root` in the verification command.
+
+- `$replica/data-apply-store`
+- `$replica/data-apply-groups/group-$group`
+- `$replica/api-transaction-sessions`
+
+Here `$node_root` is `$replica/group-$group/node-$node`. The six
+directory envelopes include the WAL, table and journal. Inventory any
+other groups separately and count shared root stores only once per disk.
 
 The collector hashes a hard-linked generation once and lists every path.
 It checks the snapshot header against the active filename, reads the cut
@@ -14318,6 +14337,19 @@ identity, index enrollment and WAL policy. The kind and hosted catalog
 drills use the same checks. Each old keyring had to fail with
 `error.Unavailable`. The drills removed the original directory keyrings
 before authenticating the stopped index files and recovering the voters.
+
+Local CLI `2d6db291c15d` passed the four Raft and QuePaxa graph cases
+and the QuePaxa document and relational archive rotations on encrypted
+APFS in 227.25 seconds. The graph rotation drill also exercises serial
+recovery after the stopped rewrap. It inventories six directories per data voter, pins the successor
+key IDs and checks the running processes before each stop. Both surviving
+peers must serve local reads and read-index requests. Each restarted
+voter must reopen its original store IDs with the new keys. The drill
+checks both graph directions on all three APIs after each restart and
+resumes the fleet verifier from disk. The final dependency manifest must
+include a verified recovery receipt for all 18 data directories. This
+covers one stable group. Catalog rotation and voter replacement need
+their own evidence.
 
 Graph probes checked outgoing and incoming edges through every data API.
 The vector drills authenticated dense posting controls and segments and
