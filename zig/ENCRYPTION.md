@@ -144,9 +144,16 @@ store keys in scope without counting it toward a majority.
 A four-voter fixture covers
 checkpoint resume and final reconciliation. Live membership changes
 during rotation still require operational qualification.
-The checkpoint's `voter_key_index` maps successor keys to audited live
-stores and restart positions, including voters still awaiting recovery. Progress output
-always withholds retirement clearance. Use the completed checkpoint
+The checkpoint's `voter_key_index` maps wrapping keys to audited stores
+and restart positions, including voters still awaiting recovery. Rows with
+`retained: true` identify historical copies under a live group on that
+voter's disk. Use both the scope ID and reference to identify each copy.
+The verifier includes those keys in `required_keys` and checks the audit
+time of each contributing scope before the first restart. These checks
+also apply without a stopped-rotation plan. A detached copy on another
+disk remains in the retirement inventory and adds no restart requirement.
+Historical copies cannot satisfy a live read. Progress output always
+withholds retirement clearance. Use the completed checkpoint
 with the full fleet verifier before retiring a key.
 
 The local QuePaxa document and relational rotation drills passed with

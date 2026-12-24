@@ -2568,6 +2568,124 @@ def test_fleet_reconciles_live_siblings_before_retained_classification(
         assert "dependency_manifest" not in result
 
 
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("detached", [True, False])
+def test_rolling_restart_binds_frozen_keys_without_rotation_plan(
+    voter_plan, rolling_plan, tmp_path, backend, detached
+):
+    from recovery.evidence import table_owners
+
+    plan, reports, document, reconcile = rolling_plan
+    _, _, _, _, publish, _ = voter_plan
+    recovery = plan["voter_recovery"]
+    pin = recovery["rolling"]["cluster-1"]
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    assert "voter_rotations" not in scope
+    inventory = tmp_path / scope["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    root = "af" * 16
+    recovery["roster"][0]["data_root_id"] = root
+    wal = next(row for row in documents["copies"] if row["ref"] == "live-1")
+    if backend == "raft":
+        wal.update(
+            path="replica/1/group-17/node-1/raft-log/state-wal/directory.key",
+            owner=f"antfly/data-raft/wal/v1/{root}/17/1",
+        )
+        reports["local"]["directory_envelope_coverage"][0]["raft_snapshot_refs"] = []
+    else:
+        wal.update(
+            path="replica/1/group-17/node-1/wal/directory.key",
+            owner=f"quepaxa-wal/{'61' * 32}/7/17/1/1",
+        )
+    inventory.write_text(json.dumps(documents))
+    _bind_live_owners(voter_plan, {})
+
+    # The second inventory deliberately reuses the WAL reference. Physical
+    # placement ties the frozen copy to a voter.
+    disk = "detached" if detached else "replica/1"
+    archive = f"{disk}/group-17/table-db/frozen-archive-{'ab' * 32}"
+    frozen = table_owners(backend, root, 17, frozen=True)[0]
+    report = _add_offline_scope(voter_plan, archive, frozen)
+    report["copies"][0]["wrapping_key_id"] = "historical"
+    report["directory_envelope_coverage"][0]["secondary_index_sha256"] = (
+        evidence.secondary_commitment(
+            tmp_path / archive,
+            tmp_path,
+            json.loads((tmp_path / "offline.inventory.json").read_bytes())["copies"],
+            {"live-1": report["copies"][0]},
+        )
+    )
+    recovery["retained_directories"]["offline"] = ["live-1"]
+    plan["require_audit_pins"] = True
+    publish(document)
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            (tmp_path / entry["report"]).read_bytes()
+        ).hexdigest()
+
+    receipts, final = document["voters"], document["final"]
+    document.update(voters=[], final={})
+    if not detached:
+        blocked = reconcile(rotation_progress=True)
+        assert blocked["status"] == evidence.UNVERIFIED, blocked
+        assert "clusters" not in blocked
+        pin["keyrings"]["1"].append("historical")
+        receipts[0]["restart"]["available_keys"].append("historical")
+        final["cluster-1"]["live_inputs"]["1"]["available_keys"].append("historical")
+    progress = reconcile(rotation_progress=True)
+    assert progress["status"] == evidence.PROGRESS, progress
+    step = progress["clusters"]["cluster-1"]
+    assert step["voter"] == "1"
+    if detached:
+        assert step["required_keys"] == ["new"]
+        assert "historical" not in progress["voter_key_index"]
+    else:
+        assert step["required_keys"] == ["historical", "new"]
+        assert progress["voter_key_index"]["historical"] == [
+            dict(
+                cluster="cluster-1",
+                voter="1",
+                restart_index=0,
+                scope_id="offline",
+                ref="live-1",
+                store_id="ab" * 16,
+                envelope_sha256="aa" * 32,
+                retained=True,
+            )
+        ]
+    checkpoint = tmp_path / "frozen-progress.json"
+    checkpoint.write_text(json.dumps(progress))
+    document["voters"] = receipts[:1]
+    if not detached:
+        altered = deepcopy(progress)
+        altered["clusters"]["cluster-1"]["required_keys"].remove("historical")
+        checkpoint.write_text(json.dumps(altered))
+        with pytest.raises(ValueError, match="checkpoint"):
+            reconcile(rotation_progress=True, resume_from=checkpoint)
+        checkpoint.write_text(json.dumps(progress))
+    next_step = reconcile(rotation_progress=True, resume_from=checkpoint)
+    assert next_step["status"] == evidence.PROGRESS, next_step
+    assert next_step["clusters"]["cluster-1"]["required_keys"] == ["new"]
+    document.update(voters=receipts, final=final)
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR, result
+    (retained,) = manifest_scopes(result)["offline"]["resources"]
+    assert retained["directory_use"] == "retained"
+    assert "voter_recovery" not in retained
+
+    # Completion of a mounted archive audit after the first restart cannot
+    # prove the keys available when the voter was stopped.
+    report["completed_at"] = receipts[0]["recovered_at"]
+    publish(document)
+    offline = next(s for s in plan["scopes"] if s["id"] == "offline")
+    offline["report_sha256"] = hashlib.sha256(
+        (tmp_path / offline["report"]).read_bytes()
+    ).hexdigest()
+    assert reconcile()["status"] == (
+        evidence.CLEAR if detached else evidence.UNVERIFIED
+    )
+
+
 def test_retained_only_scope_requires_its_own_inventory_accounting(voter_plan):
     plan, _, _, _, publish, now = voter_plan
     report = _add_offline_scope(voter_plan)

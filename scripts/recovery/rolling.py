@@ -305,7 +305,15 @@ def verify_handoff(
 
 
 def rotation_step(
-    cluster, pin, planned, receipts, final_sha256, *, processes, transitions=None
+    cluster,
+    pin,
+    planned,
+    receipts,
+    final_sha256,
+    *,
+    processes,
+    transitions=None,
+    history_keys=None,
 ):
     """Project one verified receipt prefix onto the pinned restart plan."""
     order = pin["order"]
@@ -338,7 +346,10 @@ def rotation_step(
             next_check="before_restart",
             voter=voter,
             scope_id=member["scope_id"],
-            required_keys=sorted(set(member["stores"].values())),
+            required_keys=sorted(
+                set(member["stores"].values())
+                | (history_keys or {}).get((cluster, voter), set())
+            ),
             required_ready=sorted(order),
             group_quorums={
                 name: group["quorum"] for name, group in stage["groups"].items()
@@ -424,6 +435,13 @@ def require_continuation(previous, current, recovery):
     ):
         raise ValueError("rotation plan, audit or checkpoint changed")
     planned = voter_rows(recovery["roster"], observed=False, rolling=True)
+    # The current index was reconstructed from the pinned physical audits.
+    # Do not use the previous step's own key requirements to verify it.
+    history_keys = {}
+    for key, uses in current["voter_key_index"].items():
+        for use in uses:
+            if use.get("retained"):
+                history_keys.setdefault((use["cluster"], use["voter"]), set()).add(key)
     for cluster, row in previous["clusters"].items():
         step = current["clusters"][cluster]
         if not isinstance(row, dict) or not isinstance(row.get("completed"), list):
@@ -450,6 +468,7 @@ def require_continuation(previous, current, recovery):
             step["final_sha256"] if row.get("final_sha256") is not None else None,
             processes=processes,
             transitions={v: verified[v] for v in prefix if v in verified},
+            history_keys=history_keys,
         )
         if digest(row) != digest(expected):
             raise ValueError("rolling checkpoint history changed")
@@ -532,6 +551,7 @@ def check_rolling_recovery(
     now,
     *,
     audited_stores,
+    history=None,
     pending_transitions=None,
     progress=False,
     record_steps=False,
@@ -561,6 +581,12 @@ def check_rolling_recovery(
     # rollout. The first restart must follow every voter audit, even for a
     # fixed membership or a cluster whose restart sequence has not yet begun.
     scopes = {member["scope_id"] for member in planned.values()}
+    history_keys = {}
+    for identity, copies in (history or {}).items():
+        if identity not in planned:
+            raise ValueError("historical keys lack a live voter")
+        scopes.update(scope for scope, _ in copies)
+        history_keys[identity] = {row["wrapping_key_id"] for row in copies.values()}
     if (
         not isinstance(audited_stores, dict)
         or audited_stores.keys() != planned.keys()
@@ -609,6 +635,7 @@ def check_rolling_recovery(
             approved = string_set(ring)
             used, unknown = retiring.application(approved)
             required = set(planned[cluster, voter]["stores"].values())
+            required.update(history_keys.get((cluster, voter), ()))
             if used or unknown or not required <= approved:
                 raise ValueError("invalid successor keyring for voter")
         stages = membership_schedule(pin, voters)
@@ -747,6 +774,7 @@ def check_rolling_recovery(
                 digest(final[cluster]) if cluster in final else None,
                 processes=processes,
                 transitions=transitions,
+                history_keys=history_keys,
             )
             if cluster not in final:
                 continue

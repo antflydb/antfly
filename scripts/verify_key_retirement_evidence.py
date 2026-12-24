@@ -2044,6 +2044,17 @@ def match_voter_recovery(
         "store_count": len(store_ids),
     }
     if rolling:
+        # Keep historical stores out of the live read roster. Each local
+        # generation still needs a physical audit and a usable mounted key.
+        history = {}
+        for identity, refs in owners.history_refs.items():
+            for source, ref in refs:
+                copy = indexes[source].get(ref)
+                if copy is None:
+                    raise ValueError(
+                        "retained voter generation lacks directory coverage"
+                    )
+                history.setdefault(identity, {})[source, ref] = copy
         result["rolling"] = check_rolling_recovery(
             recovery["rolling"],
             document["final"],
@@ -2053,6 +2064,7 @@ def match_voter_recovery(
             targets,
             now,
             audited_stores=audited_stores,
+            history=history,
             pending_transitions=document.get("pending_transitions"),
             progress=progress,
             record_steps=record_steps,
@@ -2060,7 +2072,7 @@ def match_voter_recovery(
         owners.check_catalog_membership(recovery["rolling"])
         if progress or record_steps:
             result["rolling"]["voter_key_index"] = voter_key_index(
-                recovery["rolling"], planned, indexes
+                recovery["rolling"], planned, indexes, history=history
             )
     # Attach only after the complete roster and any rolling quorum checks
     # have passed. Historical directories are never live restart evidence.

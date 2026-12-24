@@ -80,6 +80,24 @@ def checkpoint(count, final=False):
     }
 
 
+def test_resume_reconstructs_retained_keys_from_current_inventory():
+    recovery = deepcopy(RECOVERY)
+    recovery["rolling"]["primary"]["keyrings"]["a"].append("historical")
+    previous, current = checkpoint(0), checkpoint(1)
+    for cut in previous, current:
+        cut["voter_key_index"] = {
+            "historical": [dict(cluster="primary", voter="a", retained=True)],
+            "successor": [dict(cluster="primary", voter="b")],
+        }
+    step = previous["clusters"]["primary"]
+    step["expected_available_keys"] = ["historical", "successor"]
+    step["required_keys"] = ["historical", "successor"]
+    require_continuation(previous, current, recovery)
+    step["required_keys"] = ["successor"]
+    with pytest.raises(ValueError, match="checkpoint history"):
+        require_continuation(previous, current, recovery)
+
+
 @pytest.mark.parametrize("count", [0, 1, 2, 3])
 def test_resume_requires_new_pins_for_restarts_and_final_reads(count):
     previous = checkpoint(count)
@@ -874,7 +892,18 @@ def test_pending_voter_must_be_audited_before_first_restart(handoff):
 
 
 @pytest.mark.parametrize("pending", ["same_cluster", "other_cluster"])
-@pytest.mark.parametrize("fault", ["late", "future", "missing_scope", "missing_voter"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "late",
+        "future",
+        "missing_scope",
+        "missing_voter",
+        "history_late",
+        "history_missing",
+        "history_key",
+    ],
+)
 def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending, fault):
     from recovery.rolling import check_rolling_recovery, timestamp
 
@@ -918,6 +947,13 @@ def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending,
         scope_id="primarya", restart=restart, recovered_at="2026-01-01T00:02:00Z"
     )
 
+    identity = ("primary" if pending == "same_cluster" else "secondary", "c")
+    history = {}
+    if fault.startswith("history_"):
+        history[identity] = {("separate", "cut"): dict(wrapping_key_id="historical")}
+        reports["separate"] = ({}, dict(completed_at="2026-01-01T00:01:00Z"))
+        pin["keyrings"]["c"].append("historical")
+
     def progress(observed):
         return check_rolling_recovery(
             pins,
@@ -928,13 +964,21 @@ def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending,
             ["old"],
             timestamp("2026-01-01T00:03:00Z"),
             audited_stores=audited,
+            history=history,
             progress=True,
         )["steps"]
 
     observed = {("primary", "a"): row}
     assert progress(observed)["primary"]["voter"] == "b"
-    identity = ("primary" if pending == "same_cluster" else "secondary", "c")
-    scope = planned[identity]["scope_id"]
+    scope = "separate" if history else planned[identity]["scope_id"]
+    if fault == "history_key":
+        pin["keyrings"]["c"].remove("historical")
+        with pytest.raises(ValueError, match="successor keyring"):
+            progress({})
+        return
+    fault = {"history_late": "late", "history_missing": "missing_scope"}.get(
+        fault, fault
+    )
     if fault == "late":
         reports[scope][1]["completed_at"] = "2026-01-01T00:01:01Z"
     elif fault == "future":

@@ -409,8 +409,8 @@ def archive_cipher_index(scopes):
     ]
 
 
-def voter_key_index(pins, planned, audited):
-    """Link live wrapping keys to every verified or pending restart.
+def voter_key_index(pins, planned, audited, *, history=None):
+    """Link live and retained on-disk wrapping keys to each restart.
 
     Only call after reconciling all voter stores with audited envelopes and
     validating the restart order. The index stays fixed across progress cuts.
@@ -421,20 +421,29 @@ def voter_key_index(pins, planned, audited):
     for cluster in sorted(pins):
         for position, voter in enumerate(pins[cluster]["order"]):
             member = planned[cluster, voter]
+
+            def record(scope, ref, copy, *, retained=False):
+                use = {
+                    "cluster": cluster,
+                    "voter": voter,
+                    "restart_index": position,
+                    "scope_id": scope,
+                    "ref": ref,
+                    "store_id": copy["object_id"],
+                    "envelope_sha256": copy["expected_sha256"],
+                }
+                if retained:
+                    use["retained"] = True
+                uses.setdefault(copy["wrapping_key_id"], []).append(use)
+
             scope = member["scope_id"]
             for ref in sorted(member["stores"]):
-                copy = audited[scope][ref]
-                uses.setdefault(copy["wrapping_key_id"], []).append(
-                    {
-                        "cluster": cluster,
-                        "voter": voter,
-                        "restart_index": position,
-                        "scope_id": scope,
-                        "ref": ref,
-                        "store_id": copy["object_id"],
-                        "envelope_sha256": copy["expected_sha256"],
-                    }
-                )
+                record(scope, ref, audited[scope][ref])
+            if history:
+                for (source, ref), copy in sorted(
+                    history.get((cluster, voter), {}).items()
+                ):
+                    record(source, ref, copy, retained=True)
     return uses
 
 

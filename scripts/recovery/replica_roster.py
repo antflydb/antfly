@@ -272,6 +272,7 @@ class LiveReplicaOwners:
         self.group_voters = {}
         self._directories = {}
         self._history = {}
+        self.history_refs = {}
         self._indexed_scopes = set()
 
     def index_scope(self, scope, paths, inventory_dir, owners):
@@ -290,7 +291,7 @@ class LiveReplicaOwners:
                 if role is not None:
                     group_path, frozen, journal = role
                     self._history.setdefault(group_path, []).append(
-                        (frozen, journal, owners.get(ref))
+                        (frozen, journal, owners.get(ref), directory, scope, ref)
                     )
                 # A duplicate path cannot establish a unique live role.
                 directories[directory] = (
@@ -476,9 +477,16 @@ class LiveReplicaOwners:
                 table_owners(backend, root_id, group),
                 table_owners(backend, root_id, group, frozen=True),
             )
-            for frozen, journal, owner in history:
+            for frozen, journal, owner, directory, scope, ref in history:
                 if owner != expected[frozen][journal]:
                     raise ValueError("retained table owner differs from voter")
+                if self._indexed_scopes and self._directories[directory] != (
+                    scope,
+                    ref,
+                ):
+                    raise ValueError("ambiguous retained table directory")
+                identity = member["cluster"], member["voter"]
+                self.history_refs.setdefault(identity, set()).add((scope, ref))
         if disk is not None:
             # A single native data directory is one voter even when its
             # groups, envelope IDs and recovery scopes are all distinct.
