@@ -105,6 +105,14 @@ type MembershipStore interface {
 	PatchMembers(ctx context.Context, id string, revision uint64, delta MembershipChange) error
 }
 
+// ProjectedMembershipStore returns the visible group at the exact commit
+// of a delta, including deactivations that can occur without a group edit.
+// Adapters without this operation use DirectoryStore's full replacement.
+type ProjectedMembershipStore interface {
+	MembershipStore
+	PatchMembersAndRead(ctx context.Context, id string, delta MembershipChange) (Resource, error)
+}
+
 var (
 	ErrCapacity = errors.New("identity change exceeds storage capacity")
 	ErrNotFound = errors.New("identity record not found")

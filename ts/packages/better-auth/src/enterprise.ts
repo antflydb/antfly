@@ -90,15 +90,31 @@ const denied = () => new Error("Antfly enterprise identity denied");
 const conflict = new Error("Antfly directory changed");
 const field = (field: string, value: string | boolean) => ({ field, value });
 
-function mapped(groups: Roles, key: string) {
-  return Object.hasOwn(groups, key) ? (groups[key] ?? []) : [];
+// Snapshot the forward and reverse indexes together. A caller mutating
+// its original options cannot change the mapping between staging and delivery.
+function indexMapping<T extends Mapping>(mapping: T | undefined) {
+  if (!mapping) return;
+  const approved = new Set<string>();
+  const groups = new Map<string, readonly string[]>();
+  for (const [group, roles] of Object.entries(mapping.groups)) {
+    for (const role of roles) {
+      if (!id.test(role)) throw denied();
+      approved.add(role);
+    }
+    groups.set(group, Object.freeze([...roles]));
+  }
+  return {
+    ...mapping,
+    mapped: (group: string) => groups.get(group) ?? [],
+    approves: (role: string) => approved.has(role),
+  };
 }
 
 /** Server-only plugin. Better Auth owns its application data and transactions.
  * A durable projection row carries the latest desired state of each writer.
  * Native API calls happen only after the application transaction commits. */
 export function antflyEnterprise(options: EnterpriseOptions) {
-  const o = options;
+  const o = { ...options, scim: indexMapping(options.scim), sso: indexMapping(options.sso) };
   const url = new URL(o.origin);
   if (
     url.origin !== o.origin ||
@@ -122,12 +138,6 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   const tokens = [o.sessionToken];
   for (const mapping of [o.sso, o.scim]) {
     if (!mapping) continue;
-    if (
-      !Object.values(mapping.groups)
-        .flat()
-        .every((role) => id.test(role))
-    )
-      throw denied();
     tokens.push(mapping.token);
   }
   if (
@@ -331,8 +341,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       }
       const live = row.active && (!row.expiresAt || Date.parse(row.expiresAt) > Date.now());
       const roles: string[] = live ? JSON.parse(row.roleIds) : [];
-      const approved = new Set(Object.values(source.groups).flat());
-      if (!roles.every((role) => approved.has(role))) throw denied();
+      if (!roles.every(source.approves)) throw denied();
       rev = (
         await commit(source.token, rev, {
           op: "replace_roles",
@@ -601,14 +610,14 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             input.provisioningDomainId !== o.organizationId
           )
             throw denied();
-          return input.source.externalId ? mapped(o.scim.groups, input.source.externalId) : [];
+          return input.source.externalId ? o.scim.mapped(input.source.externalId) : [];
         },
         exists(input: { connectionId: string; provisioningDomainId: string; role: string }) {
           return (
             !!o.scim &&
             input.connectionId === o.scim.connectionId &&
             input.provisioningDomainId === o.organizationId &&
-            Object.values(o.scim.groups).flat().includes(input.role)
+            o.scim.approves(input.role)
           );
         },
       },
@@ -674,7 +683,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         userId,
         "sso",
         true,
-        ids.flatMap((g) => mapped(mapping.groups, g)),
+        ids.flatMap(mapping.mapped),
         new Date(Date.now() + mapping.lifetimeSeconds * 1000).toISOString()
       );
       return { action: "link" as const, userId, profile: "preserve" as const };

@@ -367,10 +367,7 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 	return r, nil
 }
 
-func (s *nativeStore) PatchMembers(ctx context.Context, id string, rev uint64, delta MembershipChange) error {
-	if !nativeID(id) || rev == 0 {
-		return ErrInvalid
-	}
+func (delta MembershipChange) nativePatch(id string) map[string]any {
 	change := map[string]any{"op": "patch_members", "id": id}
 	if len(delta.Add) > 0 {
 		change["add"] = delta.Add
@@ -381,28 +378,71 @@ func (s *nativeStore) PatchMembers(ctx context.Context, id string, rev uint64, d
 	if delta.DisplayName != nil {
 		change["display_name"] = *delta.DisplayName
 	}
-	_, err := s.provision(ctx, id, rev, change)
+	return change
+}
+
+func (s *nativeStore) PatchMembers(ctx context.Context, id string, rev uint64, delta MembershipChange) error {
+	if !nativeID(id) || rev == 0 {
+		return ErrInvalid
+	}
+	_, err := s.provision(ctx, id, rev, delta.nativePatch(id))
 	return err
 }
 
+const rosterTimeout = 25 * time.Second
+
+// A deactivation can hide a member without modifying the group's own
+// revision. Only a response containing the roster needs an exact snapshot.
+// Retry a rejected precondition with a fresh read, never an ambiguous write.
+func (s *nativeStore) PatchMembersAndRead(ctx context.Context, id string, delta MembershipChange) (Resource, error) {
+	ctx, cancel := context.WithTimeout(ctx, rosterTimeout)
+	defer cancel()
+	change := delta.nativePatch(id)
+	var rejected uint64
+	for attempt := 0; attempt < 4; attempt++ {
+		group, rev, err := s.Read(ctx, Groups, id)
+		if err != nil {
+			return Resource{}, err
+		}
+		if rev == rejected {
+			return Resource{}, ErrConflict
+		}
+		_, err = s.provisionAt(ctx, id, rev, change, "expected_revision")
+		if err == ErrConflict {
+			rejected = rev
+			continue
+		}
+		if err != nil {
+			return Resource{}, err
+		}
+		delta.applyTo(&group)
+		return group, nil
+	}
+	return Resource{}, ErrConflict
+}
+
 func (s *nativeStore) provision(ctx context.Context, id string, rev uint64, change map[string]any) (string, error) {
+	return s.provisionAt(ctx, id, rev, change, "resource_revision")
+}
+
+func (s *nativeStore) provisionAt(ctx context.Context, id string, rev uint64, change map[string]any, precondition string) (string, error) {
 	timeout := nativeRequestTimeout
 	switch change["op"] {
 	case "put_group", "patch_members":
 		// Roster preparation can require multiple Raft commits. Reserve
 		// time for the SCIM response within the server's 30s write limit.
-		timeout = 25 * time.Second
+		timeout = rosterTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var result struct{ ID, Revision string }
 	request := map[string]any{
-		"operation_id":      digest(RandomID())[:32],
-		"resource_revision": strconv.FormatUint(rev, 10),
-		"change":            change,
+		"operation_id": digest(RandomID())[:32],
+		precondition:   strconv.FormatUint(rev, 10),
+		"change":       change,
 	}
 	// Only the replicated store's definite CAS rejection is retryable.
-	// Keep the original resource precondition and operation ID throughout.
+	// Keep the original precondition and operation ID throughout.
 	for attempt := 0; ; attempt++ {
 		err := s.call(ctx, "POST", "provision", request, &result)
 		if err == nil {

@@ -254,7 +254,7 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			invalidBody(w, err)
 			return
 		}
-		if patchable {
+		if change.Kind == Groups {
 			delta, replace, err = membershipDelta(ops)
 			if err != nil {
 				scimFailure(w, err)
@@ -263,8 +263,21 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	echoMembers := r.Method == "PATCH" && attrs.include && !omitMembers && !replace
+	if echoMembers && patchable {
+		if projected, ok := groups.(ProjectedMembershipStore); ok {
+			item, err := projected.PatchMembersAndRead(ctx, id, delta)
+			if err != nil {
+				scimFailure(w, err)
+				return
+			}
+			d.audit.Info("SCIM mutation", "method", r.Method, "kind", kind, "id", id)
+			send(w, 200, attrs.project(item, schemas))
+			return
+		}
+		patchable = false
+	}
 	if id != "" {
-		if patchable && (omitMembers || (r.Method != "GET" && !echoMembers)) {
+		if patchable && (omitMembers || r.Method != "GET") {
 			change.Resource, change.Revision, err = groups.ReadGroupMetadata(ctx, id)
 		} else {
 			change.Resource, change.Revision, err = d.store.Read(ctx, change.Kind, id)
@@ -333,11 +346,6 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		change.Resource = in
 	case "PATCH":
 		if patchable && !replace {
-			// Compute the response from the conditional write's input. No
-			// read after commit can fail or include a subsequent mutation.
-			if echoMembers {
-				change.Resource.Members = delta.projectMembers(change.Resource.Members)
-			}
 			if delta.DisplayName != nil {
 				change.Resource.Display = *delta.DisplayName
 			}
@@ -353,8 +361,15 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send(w, 200, attrs.project(change.Resource, schemas))
 			return
 		}
+		if change.Kind == Groups {
+			if replace {
+				change.Resource.Members = nil
+			}
+			delta.applyTo(&change.Resource)
+			break
+		}
 		for _, op := range ops {
-			if !apply(&change.Resource, change.Kind == Groups, op) {
+			if !applyProfile(&change.Resource, false, op) {
 				scimError(w, 400)
 				return
 			}
@@ -584,107 +599,111 @@ func memberOp(o operation) (op string, members []Member, clear bool, err error) 
 		}
 		return op, []Member{{Value: id}}, false, nil
 	}
-	if !strings.EqualFold(o.Path, "members") || (op != "add" && op != "remove" && op != "replace") ||
-		(len(o.Value) > 0 && json.Unmarshal(o.Value, &members) != nil) {
+	if !strings.EqualFold(o.Path, "members") || (op != "add" && op != "remove" && op != "replace") {
 		return "", nil, false, ErrInvalid
 	}
-	return op, members, op == "replace" || (op == "remove" && len(o.Value) == 0), nil
+	if op == "remove" && len(o.Value) == 0 {
+		return op, nil, true, nil
+	}
+	// JSON null also decodes to a nil slice. Only an explicit array
+	// (including []) supplies a replacement roster.
+	if json.Unmarshal(o.Value, &members) != nil || members == nil {
+		return "", nil, false, ErrInvalid
+	}
+	return op, members, op == "replace", nil
 }
 
-// Fold operations in request order. A clear or replace makes the whole
-// subsequent state independent of the old roster, so use ordinary Apply.
+// Fold once in request order. Each entry names a live addition's index or
+// -1 for removal. Resetting the roster discards all earlier membership edits,
+// but keeps profile changes and still validates the entire operation list.
 func membershipDelta(ops []operation) (MembershipChange, bool, error) {
 	var delta MembershipChange
-	changes := make(map[string]bool)
+	replace := false
+	positions := make(map[string]int)
 	for _, o := range ops {
 		if strings.EqualFold(o.Path, "displayName") {
 			var profile Resource
-			if !apply(&profile, true, o) || profile.Display == "" {
+			if !applyProfile(&profile, true, o) || profile.Display == "" {
 				return delta, false, ErrInvalid
 			}
 			delta.DisplayName = &profile.Display
 			continue
 		}
-		op, members, clear, err := memberOp(o)
-		if err != nil || clear {
-			return delta, clear, err
+		op, members, reset, err := memberOp(o)
+		if err != nil {
+			return delta, false, err
+		}
+		if reset {
+			replace = true
+			positions = make(map[string]int, len(members))
+			delta.Add = delta.Add[:0]
 		}
 		for _, m := range members {
-			changes[m.Value] = op == "add"
+			id := m.Value
+			if id == "" {
+				return delta, false, ErrInvalid
+			}
+			pos, found := positions[id]
+			if op == "remove" {
+				if found && pos >= 0 {
+					delta.Add[pos] = ""
+				}
+				positions[id] = -1
+			} else if !found || pos < 0 {
+				positions[id] = len(delta.Add)
+				delta.Add = append(delta.Add, id)
+			}
 		}
 	}
-	for id, adding := range changes {
-		if adding {
-			delta.Add = append(delta.Add, id)
-		} else {
-			delta.Remove = append(delta.Remove, id)
+	delta.Add = slices.DeleteFunc(delta.Add, func(id string) bool { return id == "" })
+	if !replace {
+		for id, pos := range positions {
+			if pos < 0 {
+				delta.Remove = append(delta.Remove, id)
+			}
 		}
 	}
-	return delta, false, nil
+	return delta, replace, nil
 }
 
-// Apply a folded delta in one pass even for a request with many operations.
-func (d MembershipChange) projectMembers(members []Member) []Member {
-	edits := make(map[string]bool, len(d.Add)+len(d.Remove))
-	for _, id := range d.Add {
-		edits[id] = true
+// Apply the disjoint edits to a detached snapshot, preserving the order
+// of retained members and appending new members in request order.
+func (d MembershipChange) applyTo(r *Resource) {
+	if d.DisplayName != nil {
+		r.Display = *d.DisplayName
 	}
-	for _, id := range d.Remove {
-		edits[id] = false
+	if len(d.Add)+len(d.Remove) == 0 {
+		return
 	}
-	out := members[:0]
-	for _, member := range members {
-		add, changed := edits[member.Value]
-		if !changed || add {
-			out = append(out, member)
+	var edits map[string]bool
+	if len(r.Members) != 0 {
+		edits = make(map[string]bool, len(d.Add)+len(d.Remove))
+		for _, id := range d.Add {
+			edits[id] = true
 		}
-		delete(edits, member.Value)
+		for _, id := range d.Remove {
+			edits[id] = false
+		}
+		r.Members = slices.DeleteFunc(r.Members, func(m Member) bool {
+			add, changed := edits[m.Value]
+			delete(edits, m.Value)
+			return changed && !add
+		})
 	}
+	r.Members = slices.Grow(r.Members, len(d.Add))
 	for _, id := range d.Add {
-		if edits[id] {
-			out = append(out, Member{Value: id})
+		if edits == nil || edits[id] {
+			r.Members = append(r.Members, Member{Value: id})
 		}
 	}
-	return out
 }
 
-func apply(res *Resource, group bool, o operation) bool {
+func applyProfile(res *Resource, group bool, o operation) bool {
 	op := strings.ToLower(o.Op)
-	if op != "add" && op != "replace" && op != "remove" {
+	if op != "add" && op != "replace" {
 		return false
 	}
-	if group && !strings.EqualFold(o.Path, "displayName") {
-		op, members, clear, err := memberOp(o)
-		if err != nil {
-			return false
-		}
-		if clear {
-			res.Members = nil
-		}
-		if len(members) == 0 {
-			return true
-		}
-		if op == "remove" {
-			removed := make(map[Member]bool, len(members))
-			for _, m := range members {
-				removed[m] = true
-			}
-			res.Members = slices.DeleteFunc(res.Members, func(m Member) bool { return removed[m] })
-			return true
-		}
-		seen := make(map[Member]bool, len(res.Members)+len(members))
-		for _, m := range res.Members {
-			seen[m] = true
-		}
-		for _, m := range members {
-			if !seen[m] {
-				seen[m] = true
-				res.Members = append(res.Members, m)
-			}
-		}
-		return true
-	}
-	if op == "remove" || string(o.Value) == "null" {
+	if string(o.Value) == "null" {
 		return false
 	}
 	switch strings.ToLower(o.Path) {

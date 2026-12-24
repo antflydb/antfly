@@ -33,6 +33,49 @@ const directory = "a".repeat(32);
 const secret = () => randomBytes(32).toString("hex");
 const native = process.env.ANTFLY_TEST_BETTER_AUTH_NATIVE;
 
+it("indexes each provider's configured roles once and keeps its own mapping snapshot", () => {
+  const configured = [role];
+  let scans = 0;
+  const groups = new Proxy(
+    { engineering: configured },
+    {
+      ownKeys(target) {
+        scans++;
+        return Reflect.ownKeys(target);
+      },
+    }
+  );
+  const other = "d".repeat(32);
+  const bridge = antflyEnterprise({
+    origin: "https://native.example",
+    directory,
+    issuer,
+    audience,
+    organizationId: "org",
+    scope: "database",
+    isMember: async () => true,
+    sessionToken: secret(),
+    scim: { token: secret(), connectionId: "directory", groups },
+    sso: {
+      token: secret(),
+      issuer: "https://idp.example",
+      providerId: "provider",
+      groupClaim: "groups",
+      lifetimeSeconds: 300,
+      groups: { engineering: [other] },
+      lookup: async () => null,
+    },
+  });
+  configured[0] = other;
+  const roles = bridge.scim.projection.roles;
+  const input = { connectionId: "directory", provisioningDomainId: "org" };
+  expect(roles.map({ ...input, source: { externalId: "engineering" } })).toEqual([role]);
+  expect(roles.exists({ ...input, role: other })).toBe(false);
+  expect(roles.exists({ ...input, role })).toBe(true);
+  expect(roles.exists({ ...input, role, connectionId: "different" })).toBe(false);
+  expect(scans).toBe(1);
+});
+
 it("projects committed SCIM and verified SSO grants and fences revoked sessions", async () => {
   const database = new DatabaseSync(":memory:");
   const scimToken = secret();

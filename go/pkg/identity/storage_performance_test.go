@@ -140,7 +140,15 @@ func TestOrderedMemberPatch(t *testing.T) {
 		{"remove", []Member{{"a"}}},
 		{"replace", []Member{{"c"}, {"b"}}},
 	} {
-		if !apply(&r, true, operation{step.op, "members", json.RawMessage(`[{"value":"c"},{"value":"b"},{"value":"c"}]`)}) || !slices.Equal(r.Members, step.want) {
+		delta, reset, err := membershipDelta([]operation{{step.op, "members", json.RawMessage(`[{"value":"c"},{"value":"b"},{"value":"c"}]`)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reset {
+			r.Members = nil
+		}
+		delta.applyTo(&r)
+		if !slices.Equal(r.Members, step.want) {
 			t.Errorf("%s: %v", step.op, r.Members)
 		}
 	}
@@ -155,7 +163,9 @@ func BenchmarkMemberReplacement(b *testing.B) {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
 			var r Resource
 			for b.Loop() {
-				if !apply(&r, true, operation{"replace", "members", data}) || len(r.Members) != n {
+				d, reset, err := membershipDelta([]operation{{"replace", "members", data}})
+				d.applyTo(&r)
+				if err != nil || !reset || len(r.Members) != n {
 					b.Fatal("bad replacement")
 				}
 			}
