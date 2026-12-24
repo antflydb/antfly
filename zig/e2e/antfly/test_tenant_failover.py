@@ -226,13 +226,13 @@ def _stop(cluster, metadata, index):
     proc.wait(timeout=10)
 
 
-def _tenant_ingress_backends(fixture):
+def _tenant_ingress_backends(fixture, *, quorum_ranked_sql=False):
     return pytest.mark.parametrize(
         fixture,
         [
             pytest.param(None, id="raft-metadata"),
             pytest.param({"backend": "raft"}, id="raft"),
-            _quepaxa_backend(),
+            _quepaxa_backend(quorum_ranked_sql=quorum_ranked_sql),
         ],
         indirect=True,
     )
@@ -5699,10 +5699,16 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
     c.assert_processes_alive()
 
 
-@tenant_replication_backends
+@_tenant_ingress_backends("tenant_cluster", quorum_ranked_sql=True)
 def test_tenant_outage_observation(tenant_cluster):
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 3)
+    # The probe orders by cosine similarity. Live compatibility mode needs
+    # every catalog voter for ranked SQL, so commit quorum activation while
+    # all voters are present, before timing the simultaneous owner loss.
+    if c.backend == "quepaxa":
+        activation = _ranked_control(c, "activate", 0)
+        assert activation["active"] and activation["epoch"] == 1
     catalog = c.wait_for_metadata_work_owner()
     _, owner = _tenant_shard_assignment(c, catalog, "tenant_docs")
     offline = owner if c.tenant_data_gateway else catalog
@@ -5731,6 +5737,8 @@ def test_tenant_outage_observation(tenant_cluster):
     )
     c.wait_for_metadata_work_owner()
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    if c.backend == "quepaxa":
+        assert _ranked_control(c, "status") == activation
     c.assert_processes_alive()
 
 
