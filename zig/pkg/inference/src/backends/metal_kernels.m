@@ -43408,6 +43408,8 @@ static bool antfly_metal_graph_plan_publish_capacities(
         replacements[i] = antfly_metal_workspace_buffer_impl(runtime, capacities[i], antfly_metal_graph_slot_storage_mode(slot),
             NULL, NULL, command_workspace ? ANTFLY_PURPOSE_COMMAND_WORKSPACE : ANTFLY_PURPOSE_UNCLASSIFIED);
         if (replacements[i] == nil) return false;
+        if (antfly_buffer_trace_min_bytes() != 0 && capacities[i] >= antfly_buffer_trace_min_bytes())
+            fprintf(stderr, "metal_graph_plan_slot: slot=%zu mb=%.1f replaces_mb=%.1f\n", slot, (double)capacities[i] / 1048576.0, (double)runtime->graph_plan_capacities[slot] / 1048576.0);
         ++allocated;
     }
     for (size_t i = 0; i < count; ++i) {
