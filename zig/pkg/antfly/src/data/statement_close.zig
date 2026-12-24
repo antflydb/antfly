@@ -254,6 +254,12 @@ pub fn planClose(fence: *const Fence, before: Proof, binding: visibility.Binding
 /// Apply threads only set bits, including during the last visit of a sweep.
 pub const CloseSchedule = struct {
     pub const quantum = 100 * std.time.ns_per_ms;
+    // A routing lookup is abort-only. Unlike an uncertain transaction
+    // decision it can be retried on the next tick without losing progress.
+    pub const operation_ns = 250 * std.time.ns_per_ms;
+    pub fn lookupDeadline(now: u64) u64 {
+        return now +| operation_ns;
+    }
     const all = std.math.maxInt(u64);
     pending: std.atomic.Value(u64) = .init(0),
     earliest: std.atomic.Value(u64) = .init(0),
@@ -306,15 +312,21 @@ fn checkCloseSchedule() !void {
     schedule.dispatch(tick);
     try std.testing.expect(schedule.includes("docs"));
     try std.testing.expect(!schedule.includes("idle"));
-    // A write behind the sweep cursor must survive the next bounded slice.
-    schedule.changed("docs");
-    schedule.dispatch(2 * tick);
-    schedule.finish(2 * tick);
-    try std.testing.expect(schedule.due(3 * tick));
-    schedule.dispatch(3 * tick);
+    // Time out the initial catalog lookup. No visit was consumed and a
+    // write arriving while blocked belongs to the next complete sweep.
+    const timeout = CloseSchedule.lookupDeadline(tick);
+    try std.testing.expectEqual(tick + 250 * std.time.ns_per_ms, timeout);
+    schedule.changed("idle");
+    try std.testing.expect(schedule.due(timeout));
+    schedule.dispatch(timeout);
     try std.testing.expect(schedule.includes("docs"));
-    schedule.finish(3 * tick);
-    try std.testing.expect(!schedule.due(4 * tick));
+    try std.testing.expect(!schedule.includes("idle"));
+    schedule.finish(timeout);
+    try std.testing.expect(schedule.due(timeout + tick));
+    schedule.dispatch(timeout + tick);
+    try std.testing.expect(schedule.includes("idle"));
+    schedule.finish(timeout + tick);
+    try std.testing.expect(!schedule.due(timeout + 2 * tick));
     // Hot traffic never postpones recovery for a cold table.
     schedule.changed("docs");
     schedule.dispatch(std.time.ns_per_s);

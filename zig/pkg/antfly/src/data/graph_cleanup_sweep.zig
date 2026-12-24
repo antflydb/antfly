@@ -64,6 +64,16 @@ pub const Sweep = struct {
         return catalog.RoutingGeneration.create(alloc, snapshot.value, source.budget(deadline));
     }
 
+    /// Release the generation at a dispatch boundary after the caller has
+    /// finished using its last borrowed visit. A full slice ending exactly
+    /// at the last range should not require a separate empty dispatch.
+    pub fn finishIfExhausted(self: *Sweep) bool {
+        const generation = self.generation orelse return false;
+        if (self.cursor != generation.indexed.snapshot.value.ranges.len) return false;
+        self.deinit();
+        return true;
+    }
+
     /// Returned strings are borrowed until the next call that ends the sweep.
     /// Null marks its end; the following call captures the current topology.
     pub fn next(self: *Sweep, alloc: std.mem.Allocator, source: catalog.CatalogSource, deadline: ?u64) !?Visit {
@@ -75,10 +85,7 @@ pub const Sweep = struct {
         }
         const indexed = &self.generation.?.indexed;
         const snapshot = indexed.snapshot.value;
-        if (self.cursor == snapshot.ranges.len) {
-            self.deinit();
-            return null;
-        }
+        if (self.finishIfExhausted()) return null;
         const range = snapshot.ranges[self.cursor];
         self.cursor += 1;
         return .{ .range = range, .table = if (indexed.table_id_indexes.get(range.table_id)) |index| snapshot.tables[index] else null };
@@ -146,8 +153,16 @@ test "graph endpoint cleanup routing retains one capture for ten thousand groups
     try std.testing.expectEqual(@as(u64, 20_000), next.range.group_id);
     try std.testing.expectEqualStrings("new", next.table.?.name);
     try std.testing.expectEqual(@as(usize, 2), provider.captures);
+    // The single replacement range fills a dispatch exactly.
+    try std.testing.expect(sweep.finishIfExhausted());
+    try std.testing.expect(!sweep.finishIfExhausted());
+    try std.testing.expectEqual(@as(usize, 1), replacement.refs.load(.acquire));
+    provider.current = initial;
+    _ = (try sweep.next(alloc, source, null)).?;
+    try std.testing.expect(!sweep.finishIfExhausted());
     // Shutdown while a sweep is retained must release its final reference.
     sweep.deinit();
+    try std.testing.expectEqual(@as(usize, 1), initial.refs.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), replacement.refs.load(.acquire));
     provider.fail_capture = true;
     try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, sweep.next(alloc, source, null));

@@ -8109,10 +8109,14 @@ pub const DataServer = struct {
         // prior lookup used the remainder of the dispatch window.
         // Idle closes are independent. A single slow owner must not consume
         // an entire foreground statement deadline before its peers get a turn.
-        const operation_ns = 250 * std.time.ns_per_ms;
+        const Schedule = @import("statement_close.zig").CloseSchedule;
+        const operation_ns = Schedule.operation_ns;
         const dispatch_ns = self.dataRaftMonotonicNs();
-        const deadline = dispatch_ns +| @import("statement_close.zig").CloseSchedule.quantum;
+        const deadline = dispatch_ns +| Schedule.quantum;
         self.statement_closes.dispatch(dispatch_ns);
+        defer if (self.statement_sweep.finishIfExhausted()) {
+            self.statement_closes.finish(self.dataRaftMonotonicNs());
+        };
         // One authoritative table projection per contiguous batch. This
         // only supplies candidate routes. Each proposal still takes its own
         // write admission, validates current placement and checks its exact
@@ -8126,8 +8130,13 @@ pub const DataServer = struct {
             if (attempted == 8 or self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
             // Capturing the shared catalog is prerequisite to every visit.
             // Preserve its independent budget even on a cold directory.
-            const lookup_deadline = @import("statement_recovery.zig").operationDeadline(budget.nowNs());
-            const visit = try self.statement_sweep.next(self.alloc, catalog, lookup_deadline) orelse {
+            const lookup_deadline = Schedule.lookupDeadline(budget.nowNs());
+            const next = self.statement_sweep.next(self.alloc, catalog, lookup_deadline) catch |err| switch (err) {
+                // Keep the active sweep and every pending dirty notification.
+                error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => return,
+                else => return err,
+            };
+            const visit = next orelse {
                 self.statement_closes.finish(self.dataRaftMonotonicNs());
                 return;
             };
