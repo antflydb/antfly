@@ -188,3 +188,30 @@ def test_colocated_catalog_and_agent_need_independent_complete_roots(tmp_path, f
     else:
         with pytest.raises(ValueError):
             live.bind_member(member, paths, owners, tmp_path)
+
+
+@pytest.mark.parametrize("agent_group", [None, 901])
+def test_removed_member_requires_separate_retained_pair(tmp_path, agent_group):
+    voters = [replica(tmp_path, i) for i in (2, 3, 4)]
+    retired = replica(tmp_path, 1)
+
+    def collect(members, copies):
+        return collector.collect(
+            SCOPE,
+            [2, 3, 4],
+            voters,
+            copies,
+            retired_members=members,
+            agent_group=agent_group,
+        )["copies"]
+
+    with pytest.raises(ValueError, match="missing retained disk"):
+        collect([1], [])
+    with pytest.raises(ValueError, match="disjoint"):
+        collect([2], [])
+    with pytest.raises(ValueError, match="unexpected retained"):
+        collect([], [retired])
+    rows = collect([1], [retired])
+    assert len(rows) == 8
+    assert all(row["owner"].endswith("/1/1") for row in rows[-2:])
+    assert all(row["ref"].startswith("retained-0/node-1/") for row in rows[-2:])

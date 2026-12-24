@@ -13193,12 +13193,22 @@ distinct from catalog references when combining inventories. Each
 group must supply both envelopes under one physical root on each
 voter. A catalog projection cannot satisfy an agent recovery receipt.
 
+List previously removed voter IDs under `--retired-members` for the same
+incarnation and epoch. Every declared removed member needs at least one
+`--retained` root and cannot be counted in the live roster. This records
+retained dependencies only. It does not change group membership.
+
 The local TLS drill with stripped Debug CLI `ba371f7ed1e8`, HAProxy
 3.5.0 and OpenSSL 3.5.9 read a durable job from the two surviving
 agent voters after stopping its worker. It then stopped the other
-voters, collected the three agent roots and authenticated six distinct
-envelopes. Each digest and owner matched the independent CLI result.
-The scan found no raw or base64-embedded query marker on those disks.
+voters and retained a copy of the worker disk. The catalog and agent
+drills each authenticated six live envelopes and two retained envelopes.
+They checked the retirement decision after each retained key change and
+confirmed that all four disks kept identical payload bytes across rewrap.
+The agent quorum recovered the same job with the retained worker disk,
+one survivor and only the successor WAL and projection keys. The scan
+found no raw or base64-embedded query marker on the stopped disks.
+These were offline rotations on disposable local replicas.
 
 The collector derives the expected owners, hashes the two envelopes per
 root and rechecks file generations across the supplied trees. The verifier

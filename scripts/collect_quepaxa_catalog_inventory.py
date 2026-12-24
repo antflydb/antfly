@@ -24,7 +24,9 @@ from recovery.quepaxa import catalog_targets
 from recovery.quepaxa_inventory import collect_replicas
 
 
-def collect(incarnation, members, voters, retained=(), *, agent_group=None):
+def collect(
+    incarnation, members, voters, retained=(), *, agent_group=None, retired_members=()
+):
     """Bind every live voter and separately supplied historical disk to trusted owners."""
 
     if agent_group is not None and len(members) != 3:
@@ -40,7 +42,9 @@ def collect(incarnation, members, voters, retained=(), *, agent_group=None):
             )
             yield label, target, profiles[target.role]
 
-    return collect_replicas(incarnation, members, voters, retained, targets)
+    return collect_replicas(
+        incarnation, members, voters, retained, targets, retired_members=retired_members
+    )
 
 
 def main():
@@ -52,6 +56,7 @@ def main():
         help="Collect this agent group using its own incarnation instead of the main catalog",
     )
     parser.add_argument("--members", type=int, nargs="+", required=True)
+    parser.add_argument("--retired-members", type=int, nargs="+", default=[])
     for flag in ("--voter", "--retained"):
         parser.add_argument(
             flag,
@@ -69,6 +74,7 @@ def main():
             args.voter,
             args.retained,
             agent_group=args.agent_group,
+            retired_members=args.retired_members,
         )
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))

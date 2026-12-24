@@ -9366,17 +9366,50 @@ def _quepaxa_session_keys(monkeypatch, work):
 
 
 def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
-    """Keep the crashed issuer's original disk image as a recovery dependency."""
+    work = cluster.root
+    _rotate_stopped_metadata(
+        binary,
+        work,
+        cluster.catalog_incarnation,
+        {node: work / f"metadata-{node}-replicas" for node in range(1, 4)},
+        cluster.metadata_procs,
+        cluster.process_env,
+        rings,
+        issuer,
+        markers,
+    )
+
+
+def _rotate_stopped_metadata(
+    binary,
+    work,
+    incarnation,
+    roots,
+    processes,
+    env,
+    rings,
+    issuer,
+    markers,
+    *,
+    agent_group=None,
+):
+    """Authenticate and rewrap one stopped metadata group and a retained issuer."""
     from test_encrypted_volume_recovery import keyring
 
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+        from recovery.evidence import pin_inventory_file
+        from recovery.key_dependency import EnvelopeDependency
         from recovery.quepaxa import catalog_targets
+        from recovery.retained_inventory import directory_envelope_members
 
-    assert all(process.poll() is not None for process in cluster.metadata_procs)
-    work = cluster.root
-    scope = cluster.catalog_incarnation.encode().hex()
-    roots = {node: work / f"metadata-{node}-replicas" for node in range(1, 4)}
+    assert len(roots) == len(processes) == 3 and issuer in roots
+    assert all(process.poll() is not None for process in processes)
+    scope = incarnation.encode().hex()
+    retained_ref = f"retained-0/node-{issuer}/"
+    if agent_group is not None:
+        retained_ref += f"agent-{agent_group}/"
+
     retained = shutil.copytree(roots[issuer], work / "retained-catalog", symlinks=True)
     profiles = {}
     receipts = {}
@@ -9409,8 +9442,14 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
             current = _verify_directory_key(
                 binary, path, target.owner, next_rings[role], f"{role}-next"
             )
-            assert before["store_id"] == current["store_id"]
-            assert before["sha256"] != current["sha256"]
+            EnvelopeDependency.directory_rotation(
+                before,
+                current,
+                owner=target.owner,
+                path=path,
+                predecessor=role,
+                successor=f"{role}-next",
+            )
             _verify_directory_key(
                 binary, path, target.owner, rings[role], None, require_unavailable=True
             )
@@ -9427,12 +9466,27 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
         receipts[path / "directory.key"] = current
         return target.role
 
+    def payload_hashes():
+        hashes = {}
+        for root in [*roots.values(), retained]:
+            envelopes, _, generations, _ = directory_envelope_members(
+                root, track_payloads=True
+            )
+            for path, pin in generations.items():
+                if path not in envelopes and path.is_file():
+                    hashes[path] = pin_inventory_file(path, pin, {})[1]
+        return hashes
+
+    original = payload_hashes()
+    live_ids = set()
     for node, root in roots.items():
         _assert_markers_absent(root, markers)
-        for target in catalog_targets(node, scope):
+        for target in catalog_targets(node, scope, agent_group=agent_group):
             inventory(root, target, rotate=True)
+            live_ids.add(receipts[root / target.path / "directory.key"]["store_id"])
+    assert len(live_ids) == 2 * len(roots)
     _assert_markers_absent(retained, markers)
-    targets = catalog_targets(issuer, scope)
+    targets = catalog_targets(issuer, scope, agent_group=agent_group)
     pending = {inventory(retained, target, rotate=False) for target in targets}
     manifest = work / "catalog-inventory.json"
     profile_file = work / "catalog-rings.json"
@@ -9444,12 +9498,12 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
             "-B",
             REPO_ROOT.parent / "scripts/collect_quepaxa_catalog_inventory.py",
             "--incarnation",
-            cluster.catalog_incarnation,
+            incarnation,
             "--members",
-            "1",
-            "2",
-            "3",
+            *map(str, roots),
         ]
+        if agent_group is not None:
+            command.extend(["--agent-group", str(agent_group)])
         for node, root in roots.items():
             command.extend(["--voter", str(node), root, "WAL-next", "METADATA-next"])
         command.extend(["--retained", str(issuer), retained])
@@ -9517,39 +9571,26 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
         }
         assert {
             item["ref"] for item in full["copies"] if item["status"] == "requires_key"
-        } == {f"retained-0/node-{issuer}/{role}" for role in pending}
+        } == {retained_ref + role for role in pending}
         assert [
             (row["status"], row["envelope_count"])
             for row in full["directory_envelope_coverage"]
         ] == [("verified", 2)] * 4
 
     for target in targets:
-        partial = audit(2, omit=f"retained-0/node-{issuer}/{target.role}")
+        partial = audit(2, omit=retained_ref + target.role)
         missing = partial["directory_envelope_coverage"][-1]
         assert missing["unlisted_envelopes"] == [f"{target.path}/directory.key"]
     check_dependencies()
 
-    # Change only the wrapping envelopes on the disposable retained replica.
-    # Neither a rewritten journal nor a missing checkpoint counts as rewrap.
-    def payload_hashes():
-        hashes = {}
-        for path in retained.rglob("*"):
-            assert not path.is_symlink(), path
-            if path.name != "directory.key" and path.is_file():
-                with path.open("rb") as stream:
-                    hashes[path.relative_to(retained)] = hashlib.file_digest(
-                        stream, "sha256"
-                    ).digest()
-        return hashes
-
-    original = payload_hashes()
     for target in targets:
-        assert any(path.is_relative_to(target.path) for path in original)
+        for root in [*roots.values(), retained]:
+            assert any(path.is_relative_to(root / target.path) for path in original)
         pending.remove(inventory(retained, target, rotate=True))
         check_dependencies()
     assert payload_hashes() == original
     for role, ring in next_rings.items():
-        cluster.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
+        env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
     # Preflight the exact directories that will be promoted. Both copies
     # share the same catalog owner and physical store IDs after rewrap.
     rows = json.loads(manifest.read_bytes())["copies"]
@@ -9558,33 +9599,31 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
 
     def preflight(wal_root, projection_root):
         roster = LiveReplicaOwners()
-        roster.index_scope("catalog", paths, work, owners)
-        stores = {
-            row["ref"]: row["recovery_profile"]
-            for row in rows
-            if paths[row["ref"]]
-            in {
-                wal_root / "wal/directory.key",
-                projection_root / "metadata/metadata-apply-store/directory.key",
+        roster.index_scope("metadata", paths, work, owners)
+        for node, root in roots.items():
+            selected = {
+                (wal_root if node == issuer else root) / "wal/directory.key",
+                (projection_root if node == issuer else root)
+                / "metadata/metadata-apply-store/directory.key",
             }
-        }
-        assert len(stores) == 2
-        member = dict(
-            cluster=cluster.catalog_incarnation,
-            voter=str(issuer),
-            scope_id="catalog",
-            stores=stores,
-        )
-        assert roster.bind_member(member, paths, owners, work) == dict.fromkeys(
-            stores, issuer
-        )
+            stores = {
+                row["ref"]: row["recovery_profile"]
+                for row in rows
+                if paths[row["ref"]] in selected
+            }
+            assert len(stores) == 2
+            member = dict(
+                cluster=incarnation, voter=str(node), scope_id="metadata", stores=stores
+            )
+            assert roster.bind_member(member, paths, owners, work) == dict.fromkeys(
+                stores, node
+            )
 
     preflight(roots[issuer], roots[issuer])
     preflight(retained, retained)
     with pytest.raises(ValueError, match="mixed QuePaxa catalog roots"):
         preflight(roots[issuer], retained)
-    # The original issuer stays offline through the first cold quorum.
-    # Only its retained copy will participate in the next cold quorum.
+    # Force cold recovery to use the rewrapped retained copy for this voter.
     roots[issuer].rename(work / "parked-catalog")
     retained.rename(roots[issuer])
 

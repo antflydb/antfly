@@ -20,7 +20,6 @@ import select
 import shutil
 import signal
 import subprocess
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -32,9 +31,8 @@ import requests
 
 import conftest as harness
 from helpers import wait_until
-from recovery_files import assert_no_cleartext, embedded_markers
+from recovery_files import embedded_markers
 from test_backup_restore import (
-    LiveReplicaOwners,
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
     _batch_cluster_docs_when_writable,
@@ -42,7 +40,7 @@ from test_backup_restore import (
     _lookup_doc_from_url,
     _metadata_quorum_leader_id,
     _seed_cluster_docs_when_writable,
-    _verify_directory_key,
+    _rotate_stopped_metadata,
 )
 
 
@@ -473,22 +471,16 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
             agent_config = json.loads(config.read_text())
             agent_config["inference"] = {"api_url": "http://127.0.0.1:1"}
             config.write_text(json.dumps(agent_config), encoding="utf-8")
-            keyring = tmp_path / "agent-keyring.json"
-            keyring.touch(mode=0o600)
-            keyring.write_text(
-                json.dumps(
-                    {
-                        "active": "agent",
-                        "keys": [{"id": "agent", "key": secrets.token_hex(32)}],
-                    }
-                )
-            )
+            from test_encrypted_volume_recovery import keyring
+
+            rings = {
+                role: keyring(tmp_path / f"{role}.json", role)
+                for role in ("WAL", "METADATA")
+            }
             agent_incarnation = secrets.token_hex(16)
-            env.update(
-                ANTFLY_QUEPAXA_PEER_KEY=secrets.token_hex(32),
-                ANTFLY_QUEPAXA_WAL_KEYRING=str(keyring),
-                ANTFLY_QUEPAXA_METADATA_KEYRING=str(keyring),
-            )
+            env["ANTFLY_QUEPAXA_PEER_KEY"] = secrets.token_hex(32)
+            for role, ring in rings.items():
+                env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
 
         def stop(process):
             if process.poll() is None:
@@ -536,11 +528,11 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                 time.sleep(0.1)
             return None
 
-        with proxy("X25519", reserved=True) as rejected:
-            for i in node_ids:
+        def start_voters(members, *, recover=False):
+            for i in members:
                 node = tmp_path / str(i)
-                node.mkdir()
-                log = stack.enter_context((node / "metadata.log").open("w"))
+                node.mkdir(exist_ok=recover)
+                log = stack.enter_context((node / "metadata.log").open("a"))
                 command = [
                     binary,
                     "metadata",
@@ -575,13 +567,17 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                     profile = {
                         "group": 901,
                         "incarnation": agent_incarnation,
-                        "mode": "provision",
+                        "mode": "recover" if recover else "provision",
                     }
-                    if i == 2:
+                    if i == 2 and not recover:
                         profile["claim_from_generation"] = 0
                     profile_path = node / "agents.json"
                     profile_path.write_text(json.dumps(profile))
                     command += ["--quepaxa-agents", str(profile_path)]
+                if recover:
+                    ports.ensure_reserved(
+                        raft_ports[i], admin_ports[i], health_ports[i]
+                    )
                 processes[i] = ports.handoff_to(
                     (raft_ports[i], admin_ports[i], health_ports[i]),
                     lambda: subprocess.Popen(
@@ -589,12 +585,15 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                     ),
                 )
                 stack.callback(stop, processes[i])
-            for i in node_ids:
+            for i in members:
                 assert harness.wait_for_server(
                     admin_urls[i],
                     path="/metadata/v1/status",
                     processes=[("metadata", processes[i])],
                 ), (tmp_path / str(i) / "metadata.log").read_text()
+
+        with proxy("X25519", reserved=True) as rejected:
+            start_voters(node_ids)
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
                 assert quorum(node_ids) is None
@@ -641,86 +640,49 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                 # still recover the durable job through the agent peer route.
                 stop(processes[2])
                 survivors = (1, 3)
-                assert wait_for_quorum(survivors) in survivors, accepted.read_text()
-                peer_trace_start = len(accepted.read_text())
-                for i in survivors:
-                    response = requests.get(f"{jobs[i - 1]}/{job_id}", timeout=10)
-                    assert response.status_code == 200, response.text
-                    assert response.json()["job_id"] == job_id, response.text
-                    assert response.json()["query"] == query, response.text
 
-                assert wait_until(
-                    lambda: any(
-                        _strict_peer_requests(
-                            accepted.read_text()[peer_trace_start:],
-                            '"POST /quepaxa/v1/peer ',
-                        )
-                    ),
-                    timeout_s=10,
-                ), accepted.read_text()
-                # Inventory the stopped disks. Verify independently derived
-                # owners against both the manifest and the packaged CLI.
+                def verify_job_on_quorum(members):
+                    assert wait_for_quorum(members) in members, accepted.read_text()
+                    peer_trace_start = len(accepted.read_text())
+                    for i in members:
+                        response = requests.get(f"{jobs[i - 1]}/{job_id}", timeout=10)
+                        assert response.status_code == 200, response.text
+                        assert response.json()["job_id"] == job_id, response.text
+                        assert response.json()["query"] == query, response.text
+
+                    assert wait_until(
+                        lambda: any(
+                            _strict_peer_requests(
+                                accepted.read_text()[peer_trace_start:],
+                                '"POST /quepaxa/v1/peer ',
+                            )
+                        ),
+                        timeout_s=10,
+                    ), accepted.read_text()
+
+                verify_job_on_quorum(survivors)
                 for i in survivors:
                     stop(processes[i])
-                collector = [
-                    sys.executable,
-                    Path(__file__).resolve().parents[3]
-                    / "scripts/collect_quepaxa_catalog_inventory.py",
-                    "--incarnation",
+                roots = {
+                    i: tmp_path / str(i) / "replicas.quepaxa-agents" for i in node_ids
+                }
+                _rotate_stopped_metadata(
+                    binary,
+                    tmp_path,
                     agent_incarnation,
-                    "--agent-group",
-                    "901",
-                    "--members",
-                    *map(str, node_ids),
-                ]
-                for i in node_ids:
-                    collector.extend(
-                        [
-                            "--voter",
-                            str(i),
-                            tmp_path / str(i) / "replicas.quepaxa-agents",
-                            "agent",
-                            "agent",
-                        ]
-                    )
-                manifest = json.loads(subprocess.check_output(collector, timeout=30))
-                copies = manifest["copies"]
-                paths = {row["ref"]: Path(row["path"]) for row in copies}
-                owners = {row["ref"]: row["owner"] for row in copies}
-                by_path = {Path(row["path"]): row for row in copies}
-                assert len(paths) == len(by_path) == len(copies) == 6
-                roster = LiveReplicaOwners()
-                roster.index_scope("agents", paths, tmp_path, owners)
-                application = int.from_bytes(b"AFMJOBS4", "big")
-                owner_scope = agent_incarnation.encode("ascii").hex()
-                store_ids = set()
-                for i in node_ids:
-                    root = tmp_path / str(i) / "replicas.quepaxa-agents"
-                    assert_no_cleartext(root, embedded_markers(query.encode()))
-                    stores = {}
-                    for directory, purpose in (
-                        ("wal", "quepaxa-wal"),
-                        ("metadata/metadata-apply-store", "quepaxa-metadata"),
-                    ):
-                        owner = f"{purpose}/{owner_scope}/{application}/901/1/{i}"
-                        row = by_path[root / directory / "directory.key"]
-                        assert row["owner"] == owner
-                        envelope = _verify_directory_key(
-                            binary, root / directory, owner, keyring, "agent"
-                        )
-                        assert row["sha256"] == envelope["sha256"]
-                        stores[row["ref"]] = envelope["wrapping_key_id"]
-                        store_ids.add(envelope["store_id"])
-                    member = dict(
-                        cluster=agent_incarnation,
-                        voter=str(i),
-                        scope_id="agents",
-                        stores=stores,
-                    )
-                    assert roster.bind_member(
-                        member, paths, owners, tmp_path
-                    ) == dict.fromkeys(stores, i)
-                assert len(store_ids) == 6
+                    roots,
+                    list(processes.values()),
+                    env,
+                    rings,
+                    2,
+                    tuple(embedded_markers(query.encode())),
+                    agent_group=901,
+                )
+                # Neither a new placement nor a new worker claim may recreate
+                # the job. Require the retained worker and one survivor.
+                recovered = (2, 3)
+                start_voters(recovered, recover=True)
+                verify_job_on_quorum(recovered)
                 return
 
             def read_routing_snapshot(i):
