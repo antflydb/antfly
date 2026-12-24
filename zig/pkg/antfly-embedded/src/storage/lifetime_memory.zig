@@ -83,12 +83,16 @@ pub const Snapshot = extern struct {
     refaults: u64 = 0,
 };
 
+// Owned by each heap-allocated cache shard. Avoid multiplying the sketch
+// across by-value resource managers on the restore and mutation stacks.
+// A collision can affect retention only. Reads always check the full key.
+pub const RecentBlocks = struct {
+    tags: [64]std.atomic.Value(u32) = @splat(.init(0)),
+};
+
 pub const Ledger = struct {
     events: [events_len]Atomic = @splat(.init(0)),
     admission_level: Atomic = .init(0),
-    // A collision can affect retention only. The LSM always checks
-    // the complete generation-scoped key before serving a block.
-    recent_blocks: [1024]std.atomic.Value(u32) = @splat(.init(0)),
     adaptive_blocks: bool = false,
     flex_windows: bool = false,
     io_signal: bool = false,
@@ -143,7 +147,7 @@ pub const Ledger = struct {
         return 0;
     }
 
-    pub fn bypassBlock(self: *Ledger, level: u64, hash: u64, one_pass: bool) bool {
+    pub fn bypassBlock(self: *Ledger, recent: *RecentBlocks, level: u64, hash: u64, one_pass: bool) bool {
         if (level == 0) return false;
         if (hash >> 62 >= level) {
             self.observeEvent(.ramp_admit);
@@ -154,7 +158,7 @@ pub const Ledger = struct {
             return true;
         }
         const tag: u32 = @truncate((hash >> 10) | 1);
-        const slot = &self.recent_blocks[hash % self.recent_blocks.len];
+        const slot = &recent.tags[(hash >> 4) % recent.tags.len];
         if (slot.swap(tag, .monotonic) == tag) {
             self.observeEvent(.reuse);
             return false;
@@ -611,8 +615,9 @@ test "lifetime pressure requires refaults alongside IO stalls and ramps admissio
         monitor.observe(&ledger, i * sec, sample);
         try std.testing.expectEqual(@min(4, 14 - i), ledger.admission_level.load(.monotonic));
     }
-    try std.testing.expect(!ledger.bypassBlock(2, 3 << 62, true));
-    try std.testing.expect(ledger.bypassBlock(2, 1 << 62, true));
+    var recent: RecentBlocks = .{};
+    try std.testing.expect(!ledger.bypassBlock(&recent, 2, 3 << 62, true));
+    try std.testing.expect(ledger.bypassBlock(&recent, 2, 1 << 62, true));
     monitor.observe(&ledger, 15 * sec, null);
     try std.testing.expectEqual(0, ledger.admission_level.load(.monotonic));
 }
