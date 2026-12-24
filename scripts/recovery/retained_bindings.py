@@ -302,8 +302,19 @@ def local_copy_bindings(copy):
         "directory_primary_checkpoint",
         "directory_index_checkpoint",
     ):
-        # The checkpoint digest covers both the manifest and all run
-        # files, even when an audit requested only key dependencies.
+        # The cut authenticates its envelope and, for an index, the
+        # derivation scope and name. Rewrapping changes the cut digest.
+        # Use the same binding as the independent fleet inventory.
+        yield (
+            copy["expected_sha256"],
+            (
+                fmt,
+                copy["envelope_sha256"],
+                copy.get("lsm_scope"),
+                copy.get("index_name"),
+            ),
+        )
+        # Compare manifest and run evidence even on key-only audits.
         for field in ("manifest_cipher", "run_cipher_counts", "run_ids"):
             if field in copy:
                 yield (field, copy["expected_sha256"]), copy[field]

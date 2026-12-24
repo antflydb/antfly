@@ -20,7 +20,7 @@ import re
 import struct
 from pathlib import Path
 
-from .evidence import canonical_json_sha256, enrollment_envelopes
+from .evidence import canonical_json_sha256, enrollment_envelopes, string_set
 from .key_dependency import validate_wal_owner
 from .replica_directories import replica_table_path, replica_wal_path, table_owners
 from .quepaxa import (
@@ -306,6 +306,76 @@ def placement_digest(cluster, groups, placement):
     return canonical_json_sha256([PLACEMENT_FORMAT, cluster, groups, placement])
 
 
+def check_committed_placements(observed, stage, prior_views=None):
+    """Compare independent committed voter views with the approved placement.
+
+    Catalog intent alone cannot prove the outgoing side of a joint cut.
+    Require reports from the entire union, including outgoing-only voters.
+    """
+    placement = stage["placement"]
+    groups = stage["groups"]
+    if not isinstance(observed, dict) or observed.keys() != groups.keys():
+        raise ValueError("incomplete committed group inventory")
+    raft = placement["backend"] == "raft"
+    fields = {"backend", "generation", "voters", "outgoing"}
+    if raft:
+        fields.update(("membership_index", "applied_index"))
+    for name, config in groups.items():
+        incoming = set(config["voters"])
+        outgoing = set(config.get("outgoing", {}).get("voters", ()))
+        reports = observed[name]
+        if not isinstance(reports, dict) or reports.keys() != incoming | outgoing:
+            raise ValueError("incomplete committed voter inventory")
+        for voter, report in reports.items():
+            if (
+                not isinstance(report, dict)
+                or report.keys() != fields
+                or report["backend"] != placement["backend"]
+                or type(report["generation"]) is not int
+                or report["generation"] != placement["generations"][name][voter]
+                or string_set(report["voters"]) != incoming
+                or string_set(report["outgoing"]) != outgoing
+            ):
+                raise ValueError("committed voter placement differs from handoff")
+        if raft:
+            _check_raft_progress(
+                reports, config, prior_views[name] if prior_views is not None else None
+            )
+
+
+def _check_raft_progress(reports, config, previous):
+    """Compare log positions only within the same Raft group."""
+    incoming = config["voters"]
+    outgoing = config.get("outgoing", {}).get("voters", [])
+    index = None
+    for report in reports.values():
+        membership = report["membership_index"]
+        applied = report["applied_index"]
+        if (
+            type(membership) is not int
+            or type(applied) is not int
+            or not 0 < membership <= applied < 2**64
+            or (index is not None and membership != index)
+            or report["voters"] != incoming
+            or report["outgoing"] != outgoing
+        ):
+            raise ValueError("invalid Raft membership order or applied progress")
+        index = membership
+    if previous is None:
+        return
+    for voter, old in previous.items():
+        # A voter still observing the old configuration cannot have applied
+        # the entry that changes it. This includes a departing voter.
+        changed = old["voters"] != incoming or old["outgoing"] != outgoing
+        if changed or index != old["membership_index"]:
+            if index <= old["applied_index"]:
+                raise ValueError(
+                    "Raft membership did not advance past prior observation"
+                )
+        elif reports[voter]["applied_index"] < old["applied_index"]:
+            raise ValueError("Raft applied progress regressed")
+
+
 def raft_committed_placements(reports, stage):
     """Adapt directly captured Raft membership views to a rolling transition.
 
@@ -313,8 +383,6 @@ def raft_committed_placements(reports, stage):
     including outgoing-only voters, must have applied the same configuration
     entry for its group. A heartbeat or catalog intent cannot establish this.
     """
-    from .rolling import _check_committed_placements
-
     if not isinstance(stage, dict) or stage.keys() != {"groups", "placement"}:
         raise ValueError("expected Raft groups and approved placement")
     groups = stage["groups"]
@@ -326,7 +394,6 @@ def raft_committed_placements(reports, stage):
         return type(value) is int and 0 < value < 2**64
 
     observed = {}
-    indexes = {}
     for row in reports:
         if not isinstance(row, dict) or row.keys() != {
             "group_id",
@@ -338,35 +405,25 @@ def raft_committed_placements(reports, stage):
             "applied_index",
         }:
             raise ValueError("invalid Raft membership report")
-        index = row["membership_index"]
-        if (
-            not valid_id(row["group_id"])
-            or not valid_id(row["node_id"])
-            or not valid_id(index)
-            or not valid_id(row["applied_index"])
-            or row["applied_index"] < index
-        ):
-            raise ValueError("invalid Raft identity or unapplied membership")
+        if not valid_id(row["group_id"]) or not valid_id(row["node_id"]):
+            raise ValueError("invalid Raft identity")
         group, node = str(row["group_id"]), str(row["node_id"])
-        if group not in groups or indexes.setdefault(group, index) != index:
-            raise ValueError("unexpected group or inconsistent Raft membership index")
         members = observed.setdefault(group, {})
         if node in members:
             raise ValueError("duplicate Raft membership report")
-        config = groups[group]
-        report = {"backend": "raft", "generation": row["relocation_generation"]}
-        for field, expected in (
-            ("voters", config["voters"]),
-            ("outgoing", config.get("outgoing", {}).get("voters", [])),
-        ):
+        report = {
+            "backend": "raft",
+            "generation": row["relocation_generation"],
+            "membership_index": row["membership_index"],
+            "applied_index": row["applied_index"],
+        }
+        for field in ("voters", "outgoing"):
             values = row[field]
             if not isinstance(values, list) or not all(map(valid_id, values)):
                 raise ValueError("invalid Raft voter IDs")
             report[field] = list(map(str, values))
-            if report[field] != expected:
-                raise ValueError("Raft voter order differs from approved membership")
         members[node] = report
-    _check_committed_placements(observed, stage)
+    check_committed_placements(observed, stage)
     return observed
 
 

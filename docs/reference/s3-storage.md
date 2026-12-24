@@ -988,14 +988,23 @@ field could look like this.
 {
   "committed_placements": {
     "7": {
-      "4": {"backend":"raft","generation":9,"voters":["5","6","7"],"outgoing":["4","5","6"]},
-      "5": {"backend":"raft","generation":0,"voters":["5","6","7"],"outgoing":["4","5","6"]},
-      "6": {"backend":"raft","generation":2,"voters":["5","6","7"],"outgoing":["4","5","6"]},
-      "7": {"backend":"raft","generation":10,"voters":["5","6","7"],"outgoing":["4","5","6"]}
+      "4": {"backend":"raft","membership_index":51,"applied_index":51,"generation":9,"voters":["5","6","7"],"outgoing":["4","5","6"]},
+      "5": {"backend":"raft","membership_index":51,"applied_index":52,"generation":0,"voters":["5","6","7"],"outgoing":["4","5","6"]},
+      "6": {"backend":"raft","membership_index":51,"applied_index":53,"generation":2,"voters":["5","6","7"],"outgoing":["4","5","6"]},
+      "7": {"backend":"raft","membership_index":51,"applied_index":54,"generation":10,"voters":["5","6","7"],"outgoing":["4","5","6"]}
     }
   }
 }
 ```
+
+For Raft, use the [direct placement verifier](backup-preflight.md#verify-a-raft-handoff).
+Keep both log indexes and the ordered voter lists in the receipt. Each
+group must agree on one configuration entry. A new configuration must
+follow the highest applied position observed for that group, including
+the outgoing-only voters. In this example the exit must be at index 55
+or later. For an unchanged entry each voter's applied position can stay
+the same or increase. Positions are independent across groups. QuePaxa
+uses its own epoch evidence and omits the Raft log indexes.
 
 For the following stable stage omit voter 4 from this group's reports
 and use `"outgoing":[]` on voters 5, 6 and 7. Keep voter 4 in the live

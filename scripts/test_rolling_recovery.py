@@ -1558,11 +1558,43 @@ def test_raft_placement_uses_each_voters_applied_configuration():
     assert observed.keys() == {"17", "23"}
     assert observed["17"].keys() == {"1", "2", "3", "4"}
     assert observed["17"]["1"] == dict(
-        backend="raft", generation=0, voters=["2", "3", "4"], outgoing=["1", "2", "3"]
+        backend="raft",
+        generation=0,
+        voters=["2", "3", "4"],
+        outgoing=["1", "2", "3"],
+        membership_index=17,
+        applied_index=17,
     )
     assert observed["23"]["1"] == dict(
-        backend="raft", generation=1, voters=["1", "2", "3"], outgoing=[]
+        backend="raft",
+        generation=1,
+        voters=["1", "2", "3"],
+        outgoing=[],
+        membership_index=23,
+        applied_index=23,
     )
+
+
+def test_raft_handoff_preserves_progress_for_unchanged_groups():
+    from copy import deepcopy
+
+    from recovery.replica_roster import (
+        check_committed_placements,
+        raft_committed_placements,
+    )
+
+    stage, rows = _raft_placement_capture()
+    prior = raft_committed_placements(rows, stage)
+    current = deepcopy(prior)
+    current["23"]["2"]["applied_index"] += 1
+    check_committed_placements(current, stage, prior)
+    current["23"]["2"]["applied_index"] = 23
+    with pytest.raises(ValueError, match="regressed"):
+        check_committed_placements(current, stage, prior)
+    for report in current["23"].values():
+        report.update(membership_index=25, applied_index=26)
+    with pytest.raises(ValueError, match="did not advance"):
+        check_committed_placements(current, stage, prior)
 
 
 @pytest.mark.parametrize(

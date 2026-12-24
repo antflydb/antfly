@@ -18888,7 +18888,10 @@ The [Raft placement verifier](../docs/reference/backup-preflight.md#verify-a-raf
 compares direct reports to an independently approved stage. The local Raft
 fixture uses group 3021 with generation zero. It records the joint entry
 index at proposal and reads each voter set and apply position from the
-restarted hosts. Production capture and identity verification remain
+restarted hosts. Both indexes travel with each report into the checkpoint
+history digest. The restart and retirement checks require the exit index
+to exceed every joint voter's observed applied position, including the
+departing voter's. Production capture and identity verification remain
 separate from this local check.
 Synthetic Raft and QuePaxa receipts cover a restart during joint consensus
 and a handoff completed between restarts. The stable snapshot adapter
@@ -18940,7 +18943,10 @@ cannot stand in for an active voter.
 The local and fleet verifiers share directory identity checks. A single
 local audit now compares sealed QuePaxa history across voters and
 mirrors, including transfer evidence. It also matches primary envelopes
-inside native exports against standalone copies. A conflict blocks
+inside native exports against standalone copies. Mirrors with the same
+checkpoint digest must agree on the format and envelope digest. For an
+index they must also agree on its name and derivation scope, including
+graph direction. A rewrapped checkpoint has a new digest. A conflict blocks
 clearance even when none of the individual copies reports the target
 key. The local report preserves each copy's result. Include an
 [independently pinned inventory](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)

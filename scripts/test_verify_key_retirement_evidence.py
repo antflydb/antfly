@@ -13388,8 +13388,13 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
                     v: dict(
                         backend=backend,
                         generation=int(v),
-                        voters=order[1:][::-1],
+                        voters=order[1:] if backend == "raft" else order[1:][::-1],
                         outgoing=order[:3] if i == 1 else [],
+                        **(
+                            dict(membership_index=i * 10, applied_index=i * 10 + int(v))
+                            if backend == "raft"
+                            else {}
+                        ),
                     )
                     for v in (order if i == 1 else order[1:])
                 }
@@ -13455,6 +13460,37 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
                         == evidence.UNVERIFIED
                     )
                 reports[voter] = row
+                if backend == "raft":
+                    for change in (
+                        {"membership_index": True},
+                        {"membership_index": row["membership_index"] - 1},
+                        {"applied_index": row["membership_index"] - 1},
+                        {"voters": list(reversed(row["voters"]))},
+                    ):
+                        reports[voter] = {**row, **change}
+                        assert (
+                            reconcile(rotation_progress=True)["status"]
+                            == evidence.UNVERIFIED
+                        )
+                    reports[voter] = {
+                        k: v for k, v in row.items() if k != "applied_index"
+                    }
+                    assert (
+                        reconcile(rotation_progress=True)["status"]
+                        == evidence.UNVERIFIED
+                    )
+                    reports[voter] = row
+                    if not row["outgoing"]:
+                        # Voter 1 was still in joint consensus at index 11.
+                        # The stable configuration must come after that cut.
+                        for report in reports.values():
+                            report["membership_index"] = 11
+                        assert (
+                            reconcile(rotation_progress=True)["status"]
+                            == evidence.UNVERIFIED
+                        )
+                        for report in reports.values():
+                            report["membership_index"] = 20
         approved = reconcile(rotation_progress=True, resume_from=checkpoint)
         step = approved["clusters"]["cluster-1"]
         assert step["next_check"] == "before_restart"
@@ -13477,6 +13513,12 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
         completed["clusters"]["cluster-1"]["expected_processes"]
         == (final["cluster-1"]["processes"])
     )
+    if placements and backend == "raft":
+        # Retirement revalidates the history even without a resume checkpoint.
+        joint = first["committed_placements"]["17"]["1"]
+        joint["applied_index"] = 20
+        assert reconcile(dependency_manifest=True)["status"] == evidence.UNVERIFIED
+        joint["applied_index"] = 11
     result = reconcile(dependency_manifest=True)
     assert result["status"] == evidence.CLEAR
     rows = manifest_scopes(result)["local"]["resources"]

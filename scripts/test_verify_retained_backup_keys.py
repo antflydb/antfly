@@ -6467,3 +6467,73 @@ def test_native_audit_rechecks_executable_after_coverage(
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "unverified"
     assert report["reason"] == "executable_changed"
+
+
+@pytest.mark.parametrize(
+    "change", ["identical", "envelope", "rewrapped", "direction", "name", "format"]
+)
+def test_local_checkpoint_mirrors_bind_envelope_and_index_identity(
+    tmp_path, monkeypatch, capsys, change
+):
+    ring = tmp_path / "keyring"
+    ring.touch()
+    copies = []
+    reports = {}
+    for ref in ("cut", "mirror"):
+        fault = change if ref == "mirror" else "identical"
+        root = tmp_path / ref
+        root.mkdir()
+        (root / "manifest.bin").write_bytes(b"manifest")
+        envelope = root / "directory.key"
+        replaced = fault in ("envelope", "rewrapped")
+        envelope.write_bytes(b"replacement" if replaced else b"original")
+        digest = hashlib.sha256(envelope.read_bytes()).hexdigest()
+        item = dict(
+            ref=ref,
+            path=ref,
+            owner="table",
+            format="directory_primary_checkpoint",
+            sha256=("01" if fault == "rewrapped" else "02") * 32,
+        )
+        identity = {}
+        if fault != "format":
+            identity = dict(
+                index_name="other" if fault == "name" else "profiles",
+                lsm_scope="graph_reverse" if fault == "direction" else "graph_forward",
+            )
+            item.update(
+                format="directory_index_checkpoint",
+                envelope=str(envelope),
+                envelope_sha256=digest,
+                **identity,
+            )
+        copies.append(item)
+        reports[root] = dict(
+            format=item["format"],
+            sha256=item["sha256"],
+            store_id="ab" * 16,
+            wrapping_key_id="replacement" if replaced else "current",
+            envelope_sha256=digest,
+            envelope_cipher="aes256-gcm",
+            manifest_cipher="aes256-gcm",
+            size_bytes=8 + envelope.stat().st_size,
+            run_ids=[],
+            aes256_gcm_runs=0,
+            **identity,
+        )
+
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=copies)))
+    monkeypatch.setattr(
+        retention, "native_report", lambda command, timeout: reports[command[3]]
+    )
+    code = retention.main(
+        [str(inventory), "--directory-keyring", str(ring), "--retiring-key", "previous"]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert [row["status"] for row in result["copies"]] == ["verified_other_key"] * 2
+    if change in ("identical", "rewrapped"):
+        assert code == 0 and result["status"] == "verified_clear"
+    else:
+        assert code == 2 and result["status"] == "unverified"
+        assert result["reason"] == "conflicting_retained_evidence"

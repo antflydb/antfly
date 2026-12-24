@@ -28,7 +28,12 @@ from recovery.evidence import (
     timestamp,
     verify_checkpoint_publication,
 )
-from recovery.replica_roster import PLACEMENT_FORMAT, placement_digest, planned_node
+from recovery.replica_roster import (
+    PLACEMENT_FORMAT,
+    check_committed_placements,
+    placement_digest,
+    planned_node,
+)
 from recovery.retirement_targets import RetirementTargets
 
 
@@ -307,35 +312,6 @@ def handoff_time(value):
     return timestamp(value)
 
 
-def _check_committed_placements(observed, stage):
-    """Compare independent committed voter views with the approved placement.
-
-    Catalog intent alone cannot prove the outgoing side of a joint cut.
-    Require reports from the entire union, including outgoing-only voters.
-    """
-    placement = stage["placement"]
-    groups = stage["groups"]
-    if not isinstance(observed, dict) or observed.keys() != groups.keys():
-        raise ValueError("incomplete committed group inventory")
-    for name, config in groups.items():
-        incoming = set(config["voters"])
-        outgoing = set(config.get("outgoing", {}).get("voters", ()))
-        reports = observed[name]
-        if not isinstance(reports, dict) or reports.keys() != incoming | outgoing:
-            raise ValueError("incomplete committed voter inventory")
-        for voter, report in reports.items():
-            if (
-                not isinstance(report, dict)
-                or report.keys() != {"backend", "generation", "voters", "outgoing"}
-                or report["backend"] != placement["backend"]
-                or type(report["generation"]) is not int
-                or report["generation"] != placement["generations"][name][voter]
-                or string_set(report["voters"]) != incoming
-                or string_set(report["outgoing"]) != outgoing
-            ):
-                raise ValueError("committed voter placement differs from handoff")
-
-
 def check_transition(
     proof,
     prior,
@@ -346,6 +322,7 @@ def check_transition(
     *,
     started=None,
     placement_stage=None,
+    prior_views=None,
 ):
     if (
         not isinstance(proof, dict)
@@ -368,7 +345,9 @@ def check_transition(
     ):
         raise ValueError("incomplete or stale membership handoff")
     if placement_stage is not None:
-        _check_committed_placements(proof["committed_placements"], placement_stage)
+        check_committed_placements(
+            proof["committed_placements"], placement_stage, prior_views
+        )
     verified = handoff_time(proof["verified_at"])
     if not previous < verified <= now or (started is not None and verified >= started):
         raise ValueError("incomplete or stale membership handoff")
@@ -376,7 +355,17 @@ def check_transition(
 
 
 def verify_handoff(
-    proof, prior, stages, processes, previous, now, live, rings, *, started=None
+    proof,
+    prior,
+    stages,
+    processes,
+    previous,
+    now,
+    live,
+    rings,
+    *,
+    prior_views,
+    started=None,
 ):
     """Reconcile every committed stage before admitting the next restart."""
     if len(stages) == 1:
@@ -394,11 +383,13 @@ def verify_handoff(
             previous,
             now,
             started=started,
+            prior_views=prior_views,
             placement_stage=target if "placement" in target else None,
         )
         check_live_inputs(observation["live_inputs"], live, rings)
         prior = target["membership_sha256"]
-    return digest(proof)
+        prior_views = observation.get("committed_placements")
+    return digest(proof), prior_views
 
 
 def rotation_step(
@@ -743,6 +734,7 @@ def check_rolling_recovery(
 
         previous = None
         transitions = {}
+        prior_views = None
         completed_count = 0
         for voter in pin["order"]:
             if (cluster, voter) not in observed:
@@ -777,7 +769,7 @@ def check_rolling_recovery(
                 raise ValueError("missing restart evidence or changed membership")
             started = timestamp(restart["started_at"])
             if handoff:
-                transitions[voter] = verify_handoff(
+                transitions[voter], prior_views = verify_handoff(
                     restart["transition"],
                     prior,
                     handoff,
@@ -786,6 +778,7 @@ def check_rolling_recovery(
                     now,
                     live,
                     rings,
+                    prior_views=prior_views,
                     started=started,
                 )
             successor = restart["after_process"]
@@ -845,7 +838,7 @@ def check_rolling_recovery(
             if cluster in pending_transitions:
                 if not completed_count or completed_count not in stages:
                     raise ValueError("unexpected membership preflight")
-                transitions[order[completed_count]] = verify_handoff(
+                transitions[order[completed_count]], _ = verify_handoff(
                     pending_transitions[cluster],
                     stage["membership_sha256"],
                     stages[completed_count],
@@ -854,6 +847,7 @@ def check_rolling_recovery(
                     now,
                     live,
                     rings,
+                    prior_views=prior_views,
                 )
             steps[cluster] = rotation_step(
                 cluster,

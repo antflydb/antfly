@@ -446,7 +446,10 @@ python3 scripts/verify_raft_placement.py \
   --reports reports.json --reports-sha256 "$CAPTURE_SHA256"
 ```
 
-Pass the resulting `committed_placements` to the rolling transition check.
+Pass the resulting `committed_placements` to the rolling transition check
+unchanged. The fleet verifier rechecks both log indexes before a restart
+and again at retirement. It rejects a stable exit at or below any joint
+voter's last reported applied position, even across separate restarts.
 Keep the raw reports and both digests with the recovery record. The verifier
 checks agreement and coverage. The collector must authenticate the hosts,
 bind the capture to the intended cluster and establish freshness. Never
