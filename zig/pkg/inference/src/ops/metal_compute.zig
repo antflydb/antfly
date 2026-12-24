@@ -7902,6 +7902,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         };
     }
 
+    /// Weight-sized blocks that live for one conversion. Darwin's libc keeps
+    /// a freed large block dirty and in the process footprint until the
+    /// kernel reclaims it (76 MiB after Whisper small's token head); mapped
+    /// pages are returned when they are freed.
+    const transient_weight_allocator = std.heap.page_allocator;
+
     fn compactExactF16(allocator: std.mem.Allocator, source: []const f32) ?[]f16 {
         const compact = allocator.alloc(f16, source.len) catch return null;
         for (source, compact) |value, *half| {
@@ -40290,10 +40296,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             !has_native_f16 and !has_native_bf16 and isBorrowedImmutableF32(weight_buf) and
             shape.len == 2 and shape[0] == request.out_dim and shape[1] == request.in_dim and
             weight_buf.data.len <= self.lossless_f16_linear_limit)
-            compactExactF16(std.heap.c_allocator, weight_buf.data)
+            compactExactF16(transient_weight_allocator, weight_buf.data)
         else
             null;
-        defer if (compact_weight) |values| std.heap.c_allocator.free(values);
+        defer if (compact_weight) |values| transient_weight_allocator.free(values);
         const dense_f16_bytes = if (compact_weight) |values|
             std.mem.sliceAsBytes(values)
         else if (runtime_quantized_storage == null and has_native_f16)
