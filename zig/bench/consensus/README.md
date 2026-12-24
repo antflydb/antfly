@@ -24,6 +24,74 @@ for workload details and remaining release checks.
 | [Disk exhaustion](#a-full-disk-on-a-quepaxa-data-voter) | Three data and four metadata cases recovered acknowledged writes and accepted new ones. | QuePaxa on capacity-limited APFS images |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
+### Catalog submission and SQL lock recovery at `38c41e3c7d`
+
+On macOS 27.0.1 arm64 the stripped Debug server passed all 274 cases in
+`replication_matrix.py --include-recovery`. The paired report recorded
+241 routes with matching successes and eight with matching rejections only.
+The local report is `results/hosted-matrix-38c41e3c7d.json`.
+The executable SHA-256 was
+`8aeda6e48a9697fcf039efb5846884c585f1220ac1e9e76c3c02825120ac6da8`.
+
+An earlier run passed 272 cases. QuePaxa returned an unknown outcome during
+managed CDC table creation and timed out on SQL PREPARE. A later lock probe
+logged a routing timeout followed by a cleanup deadline while draining lock
+control. The original failures lack a confirmed cause. The updated server
+tracks catalog submission at peer dispatch, passes the caller deadline to
+PREPARE participants and checks a control receipt in the same snapshot as its
+assignment when available. Both affected scenarios passed on both engines
+in a focused rerun and the full matrix with unchanged timeouts.
+
+Four rolling tests from `8fa6f2ee51` to `38c41e3c7d` passed using stripped
+ReleaseFast builds. Both engines preserved live writes and catalog receipts
+and replayed the index backlog. These runs exercise development builds
+within the first QuePaxa release series.
+
+### Matched release trials at `38c41e3c7d`
+
+Run from `zig/` with the stripped ReleaseFast binary. All 24 trials passed
+cold verification on the same shared macOS 27.0.1 arm64 host after the API
+matrix finished. The binary SHA-256 was
+`4a7e8793b30217ea4e65eb3dd93026ce97762ab876ca7d7047bf1ac34b41f1e1`.
+The local trial data is in `results/hosted-paired-38c41e3c7d.json`.
+
+```sh
+uv run --offline --no-project --with psutil python bench/consensus/hosted_failover_comparison.py \
+  zig-out/bin/release-control-receipt/antfly .zig-cache/paired-1125 \
+  --cooldown-seconds 65 --rounds 2 --pairs-per-client 75
+```
+
+Each engine ran both metadata and data voters with the same full-text
+index, write admission limit of 32, write acknowledgements and strong reads.
+The second round reversed engine order. Values are medians of two trials,
+including medians of the per-trial p99s. Rate counts mixed operations per
+second except for public voter crashes, where it counts acknowledged writes
+per second. Resume measures milliseconds to the first new acknowledged
+write after the fault. CPU seconds and peak RSS cover the sampled voters.
+
+| Profile | Engine | Rate | Write p99 ms | Read p99 ms | Creates/s | Create p99 ms | Resume ms | CPU s | Peak RSS MiB | Peak threads |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| steady | Raft | 557.5 | 79.8 | 84.0 | 57.4 | 34.1 | — | 25.4 | 1085.1 | 431.5 |
+| steady | QuePaxa | 898.5 | 40.8 | 76.6 | 64.5 | 37.3 | — | 14.8 | 2077.8 | 619.5 |
+| contended | Raft | 546.0 | 81.2 | 95.3 | 55.9 | 36.6 | — | 26.1 | 1132.7 | 436.0 |
+| contended | QuePaxa | 751.9 | 58.7 | 43.8 | 69.4 | 32.6 | — | 15.9 | 2395.1 | 643.0 |
+| catalog_concurrent | Raft | 584.9 | 99.2 | 80.8 | 184.0 | 47.2 | — | 25.7 | 952.8 | 449.0 |
+| catalog_concurrent | QuePaxa | 652.3 | 153.2 | 68.8 | 81.1 | 316.8 | — | 18.2 | 2535.3 | 693.0 |
+| metadata_crash | Raft | 291.6 | 60.3 | 2865.5 | 3.3 | 4741.2 | 4768.2 | 22.0 | 1426.7 | 403.5 |
+| metadata_crash | QuePaxa | 884.7 | 51.6 | 43.8 | 71.2 | 34.4 | 34.8 | 13.1 | 2157.0 | 577.0 |
+| catalog_concurrent_crash | Raft | 272.3 | 2122.2 | 210.7 | 13.0 | 4606.6 | 4619.5 | 21.4 | 1445.4 | 411.5 |
+| catalog_concurrent_crash | QuePaxa | 669.5 | 155.1 | 105.9 | 106.2 | 97.5 | 81.3 | 14.8 | 2174.2 | 579.0 |
+| public_voter_crash | Raft | 151.1 | 181.3 | 3660.3 | — | — | 4033.2 | 27.2 | 1453.7 | 408.0 |
+| public_voter_crash | QuePaxa | 344.9 | 94.8 | 47.2 | — | — | 30.4 | 13.9 | 2047.2 | 554.5 |
+
+QuePaxa handled 1.61× the steady mixed rate and 1.38× the contended rate.
+Its steady peak RSS was 1.91× Raft’s. With four concurrent catalog writers
+QuePaxa created fewer tables in both rounds (101 and 61 creates/s versus
+170 and 198). Its create p99 varied from 66 to 568 ms. The first new catalog
+commit after metadata loss took 32 ms for QuePaxa and 4,750 ms for Raft
+with one writer, or 44 ms and 4,605 ms with four writers. The short samples
+and shared host limit how far these results generalize.
+
 ## Workload and faults
 
 Three voting replicas replicate 96 writes of three bytes each, arriving every
