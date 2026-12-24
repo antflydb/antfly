@@ -17802,10 +17802,25 @@ The [proof domain fixture](../scripts/ci/proof_domains.json) pins the
 families. CI checks these independently of signing and verification round
 trips. The [v0.3.12 vectors](pkg/antfly/src/metadata/testdata/v0.3.12/README.md)
 capture initial-child and initial-FK signatures and store-root enrollments
-from the release's deterministic signing tests. Historical archive
-qualification still needs the original signed entries and enrollment
-state. Compacted receipt digests and acknowledgment flags alone cannot
-supply the signed bytes.
+from the release's deterministic signing tests. The metadata migration
+test imports the released child enrollment, promotes it to ML-DSA-87,
+transfers it through a standby checkpoint and replaces the physical
+root. After snapshot restore and cold reopen, it checks the original
+receipt against its retained identity. It also verifies hybrid receipts
+for both roots and rejects swapped keys. These are current snapshots
+built from released test inputs. Historical archive qualification still
+needs original signed log entries and their matching enrollment state.
+
+Hosted initial-child receipts and managed-table rotation cutover,
+selection and cancellation use one [owner signer](pkg/antfly/src/metadata/owner_root_attestation.zig).
+It requires both root keys and returns a complete hybrid receipt.
+Classical-only issuance for these families is confined to test builds.
+The [managed enrollment tests](e2e/antfly/test_managed_enrollment.py)
+passed on disposable encrypted APFS volumes with stripped Debug CLI
+`375be171fc24`. Child publication stayed pending while signer files were
+unavailable, both before and after a metadata quorum restart. The
+three-voter rotation drill required quorum readiness before selection
+and checked the protected row after each voter reopened.
 
 The [store-root family registry](pkg/antfly/src/metadata/store_root_attestation.zig)
 pairs each Ed25519 signing domain with its acceptance domain. These strings

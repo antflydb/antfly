@@ -56,7 +56,7 @@ test "initial child physical attestation binds logical receipt and replica gener
     try std.testing.expectError(error.InvalidGenerationPublication, replaced.verify(@splat(8)));
 }
 
-test "initial child hybrid attestation requires the enrolled verifier and exact classical receipt" {
+test "initial child physical attestation requires the enrolled verifier and exact classical receipt" {
     const alloc = std.testing.allocator;
     const seed: [32]u8 = @splat(7);
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
@@ -84,7 +84,12 @@ test "initial child hybrid attestation requires the enrolled verifier and exact 
     const other_public = other_pair.public_key.toBytes();
     const pq: signing.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = @splat(11), .key_id = signing.pqKeyId(&public) };
     try std.testing.expectError(error.InvalidGenerationPublication, proof.verifyPq(&public, digest));
-    try proof.countersign(&pq, digest);
+    var foreign = pq;
+    foreign.root_incarnation += 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, proof.signHybrid(root, &foreign, digest));
+    const original = proof.signature;
+    proof = try proof.signHybrid(root, &pq, digest);
+    try std.testing.expectEqual(original, proof.signature);
     const encoded = try std.json.Stringify.valueAlloc(alloc, proof, .{});
     defer alloc.free(encoded);
     const parsed = try std.json.parseFromSlice(Attestation, alloc, encoded, .{});

@@ -66,6 +66,11 @@ pub fn Proof(comptime family: detached.Family) type {
         }
 
         pub fn sign(self: @This(), root: signing.State, logical_digest: [32]u8) !@This() {
+            if (!@import("builtin").is_test) @compileError("Classical owner receipts are historical fixtures only");
+            return self.signRoot(root, logical_digest);
+        }
+
+        fn signRoot(self: @This(), root: signing.State, logical_digest: [32]u8) !@This() {
             if (root.root_incarnation != self.identity.root_incarnation or
                 !std.mem.eql(u8, &root.public_key, &self.identity.public_key)) return error.InvalidGenerationPublication;
             var result = self;
@@ -96,10 +101,13 @@ pub fn Proof(comptime family: detached.Family) type {
             return hash.finalResult();
         }
 
-        pub fn countersign(self: *@This(), root: *const signing.PqIdentity, logical_digest: [32]u8) !void {
-            if (root.root_incarnation != self.identity.root_incarnation) return error.InvalidGenerationPublication;
-            try self.verify(logical_digest);
-            self.mldsa87 = try family.sign(root, &try self.pqMessage(logical_digest, root.key_id));
+        /// Return a complete proof or an error. The legacy signature is an
+        /// input to the ML-DSA transcript and never escapes on signing failure.
+        pub fn signHybrid(self: @This(), root: signing.State, pq: *const signing.PqIdentity, logical_digest: [32]u8) !@This() {
+            if (pq.root_incarnation != self.identity.root_incarnation) return error.InvalidGenerationPublication;
+            var result = try self.signRoot(root, logical_digest);
+            result.mldsa87 = try family.sign(pq, &try result.pqMessage(logical_digest, pq.key_id));
+            return result;
         }
 
         /// Use the key from metadata enrollment for the exact physical root.

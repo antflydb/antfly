@@ -800,9 +800,7 @@ fn RotationProof(comptime domain: []const u8, comptime family: proofs.Family) ty
                 .root_generation = generation,
                 .signature = undefined,
             };
-            var proof = try unsigned.sign(root, logical);
-            try proof.countersign(pq, logical);
-            return .{ .reporter = reporter, .hybrid = proof };
+            return .{ .reporter = reporter, .hybrid = try unsigned.signHybrid(root, pq, logical) };
         }
 
         fn verify(self: Self, a: std.mem.Allocator, intent: RotationCommand, reporter: u64, generation: u64, public: ?*const signing.PqPublicKey) !void {

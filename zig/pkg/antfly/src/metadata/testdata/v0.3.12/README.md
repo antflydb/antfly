@@ -29,6 +29,9 @@ aliases. It omitted unrelated filesystem and catalog code.
 
 Run `zig build antfly-metadata-proof-policy-test -Dstrip=true -j1` from
 `zig/` to check decoding, verification, byte-for-byte reserialization,
-changed inputs and rejection by the current hybrid verifier. Keep these
-bytes frozen. A production replay drill additionally needs an original
+changed inputs and rejection by the current hybrid verifier. The metadata
+migration test also uses the child enrollment in a current snapshot and
+standby checkpoint. After replacing the physical root and cold reopening
+the catalog, it checks the released receipt and the two enrolled hybrid
+verifiers. Keep these bytes frozen. A production replay drill additionally needs an original
 signed log entry and the matching historical enrollment and policy.

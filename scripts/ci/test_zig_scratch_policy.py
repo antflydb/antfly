@@ -1977,6 +1977,40 @@ class HybridProofPolicy(unittest.TestCase):
         for action in ("worker.process(", "worker.recover(", "worker.collectTrash("):
             self.assertLess(auth, runtime.index(action))
 
+    def test_owner_receipts_only_expose_complete_hybrid_signatures(self):
+        root = ROOT / "antfly/src"
+        owner = (root / "metadata/owner_root_attestation.zig").read_text()
+        legacy = function_flow(owner, "sign")
+        self.assertLess(
+            legacy.index(".is_test)@compileError("), legacy.index("self.signRoot(")
+        )
+        self.assertNotIn("pub fn signRoot(", owner)
+        self.assertNotIn("pub fn countersign(", owner)
+        issue = function_flow(owner, "signHybrid")
+        self.assertLess(
+            issue.index("pq.root_incarnation!="), issue.index("tryself.signRoot(")
+        )
+        self.assertLess(
+            issue.index("tryself.signRoot("),
+            issue.index("result.mldsa87=tryfamily.sign("),
+        )
+        self.assertLess(
+            issue.index("result.mldsa87=tryfamily.sign("), issue.index("returnresult;")
+        )
+        runtime = function_flow(
+            (root / "data/runtime.zig").read_text(), "fkInitialChildControl"
+        )
+        self.assertLess(
+            runtime.index("signing.loadPqIdentity("),
+            runtime.index("receipt.root_attestation=try"),
+        )
+        self.assertIn(".signHybrid(root,&pq,logical_digest)", runtime)
+        rotation = (root / "metadata/managed_table_file.zig").read_text()
+        self.assertIn(
+            ".hybrid=tryunsigned.signHybrid(root,pq,logical)",
+            function_flow(rotation, "signHybrid"),
+        )
+
     def test_managed_checkpoint_issuance_requires_both_pins_and_activation(self):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()

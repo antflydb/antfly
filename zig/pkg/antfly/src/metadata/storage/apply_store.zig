@@ -5710,7 +5710,7 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
     const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
     const http = @import("../../api/store_root_enrollment_http.zig");
-    const seed: [32]u8 = @splat(31);
+    const seed: [32]u8 = @splat(9);
     const ed = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
     const root: keys.State = .{ .seed = seed, .public_key = ed.public_key.toBytes(), .root_incarnation = 7 };
     const identity: store_root_enrollment.Identity = .{ .metadata_incarnation = cluster, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key };
@@ -5719,7 +5719,16 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     const pq: keys.PqIdentity = .{ .seed = @splat(14), .root_incarnation = 7, .key_id = keys.pqKeyId(&public) };
     const envelope = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
     const upgrade = try envelope.toDomain();
-    const legacy = try store_root_enrollment.Request.sign(identity, seed);
+    // Preserve the released enrollment signature and receipt across the upgrade.
+    const archived = try std.json.parseFromSliceLeaky(struct {
+        enrollment: store_root_enrollment.Request,
+        attestation: @import("../initial_child_root_attestation.zig").Attestation,
+        digest: [32]u8,
+    }, a, @embedFile("../testdata/v0.3.12/child.json"), .{});
+    const legacy = archived.enrollment;
+    try std.testing.expectEqualDeep(identity, legacy.identity);
+    try std.testing.expectEqualDeep(identity, archived.attestation.identity);
+    try legacy.validate();
     try std.testing.expectError(error.StoreRootEnrollmentChanged, source.storeRootControlJson(a, group, .{ .preflight_enrollment = legacy }));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
     try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, legacy, .{}) });
@@ -5871,6 +5880,7 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     try seeded.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, checkpoint.size_bytes);
     try std.testing.expectEqualSlices(u8, &pq.key_id, try seeded.store.get(a, required_key));
 
+    const promoted_bytes = try std.json.Stringify.valueAlloc(a, try archived.attestation.signHybrid(root, &pq, archived.digest), .{});
     // A normal store removal preserves enrollment history. The successor
     // first registers its classical identity, then enrolls its own PQ key.
     const rotated_seed: [32]u8 = @splat(33);
@@ -5897,6 +5907,47 @@ test "store root PQ migration pins authority across snapshot restore and refuses
         var read = try seeded.store.beginReadTxn();
         defer read.abort();
         try std.testing.expectEqual(rotated_pq.key_id, (try seeded.nativeRestoreMldsa87KeyIdTxn(&read, group, boot)).?);
+    }
+
+    // Reopen a snapshot of the replacement catalog. The released proof,
+    // its hybrid successor on the first root, and a new proof on the
+    // replacement each resolve through their original enrollment.
+    {
+        const proofs = @import("../hybrid_proof.zig");
+        const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pq-rotated", .{tmp.sub_path});
+        {
+            var restored = try ApplyStore.init(alloc, .{ .root_dir = path });
+            defer restored.deinit();
+            const snapshot = try seeded.snapshotBuilder().buildSnapshot(a, group);
+            try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, 1, snapshot));
+        }
+        var reopened = try ApplyStore.init(alloc, .{ .root_dir = path });
+        defer reopened.deinit();
+        // A retained verifier confers no current enrollment authority.
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, reopened.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
+        _ = try reopened.storeRootControlJson(a, group, .{ .preflight_enrollment = try rotated_envelope.toDomain() });
+        var read = try reopened.store.beginReadTxn();
+        defer read.abort();
+        const old = archived.attestation;
+        try std.testing.expect(try proofs.retainedRootVerifier(a, &read, group, old.identity, false) == null);
+        try old.verify(archived.digest);
+        const promoted = try std.json.parseFromSliceLeaky(@TypeOf(old), a, promoted_bytes, .{});
+        const prior_key = (try proofs.retainedRootVerifier(a, &read, group, old.identity, true)).?.*;
+        try std.testing.expectEqual(public, prior_key);
+        try promoted.verifyPq(&prior_key, archived.digest);
+        try std.testing.expectError(error.InvalidGenerationPublication, old.verifyPq(&prior_key, archived.digest));
+        var next = old;
+        next.identity = rotated;
+        next.reporter_incarnation = boot.reporter_incarnation;
+        next.root_generation += 1;
+        const fresh = try next.signHybrid(rotated_root, &rotated_pq, archived.digest);
+        const next_key = (try proofs.retainedRootVerifier(a, &read, group, rotated, true)).?.*;
+        try fresh.verifyPq(&next_key, archived.digest);
+        try std.testing.expectError(error.InvalidGenerationPublication, promoted.verifyPq(&next_key, archived.digest));
+        try std.testing.expectError(error.InvalidGenerationPublication, fresh.verifyPq(&prior_key, archived.digest));
+        var substituted = old.identity;
+        substituted.public_key = rotated.public_key;
+        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, substituted, false));
     }
 
     const required_snapshot = try source.snapshotBuilder().buildSnapshot(a, group);
@@ -6341,7 +6392,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
     var pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
     defer std.crypto.secureZero(u8, &pq.seed);
     var hybrid = receipt;
-    try hybrid.root_attestation.?.countersign(&pq, hybrid.digest());
+    hybrid.root_attestation = try hybrid.root_attestation.?.signHybrid(root, &pq, hybrid.digest());
     {
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
@@ -6383,8 +6434,7 @@ test "initial child root receipt requires enrollment current reporter and exact 
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
         receipt.root_attestation.?.reporter_incarnation = current.reporter_incarnation;
-        receipt.root_attestation = try receipt.root_attestation.?.sign(root, receipt.digest());
-        try receipt.root_attestation.?.countersign(&pq, receipt.digest());
+        receipt.root_attestation = try receipt.root_attestation.?.signHybrid(root, &pq, receipt.digest());
         try store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt);
     }
     // Reporter restart is allowed for the same enrolled physical root, but a

@@ -23861,18 +23861,16 @@ pub const DataServer = struct {
                 break :blk .{ record.replica_id, record.initial_fk_root_generation };
             };
             const logical_digest = receipt.digest();
-            var proof = try (@import("../metadata/initial_child_root_attestation.zig").Attestation{
+            var pq = (try signing.loadPqIdentity(scratch, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
+                return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            receipt.root_attestation = try (@import("../metadata/initial_child_root_attestation.zig").Attestation{
                 .identity = .{ .metadata_incarnation = decision.metadata_incarnation, .node_id = registration.node_id, .store_id = registration.store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
                 .reporter_incarnation = self.reporter_incarnation,
                 .replica_id = replica_id,
                 .root_generation = root_generation,
                 .signature = undefined,
-            }).sign(root, logical_digest);
-            var pq = (try signing.loadPqIdentity(scratch, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
-                return error.StoreRootEnrollmentChanged;
-            defer std.crypto.secureZero(u8, &pq.seed);
-            try proof.countersign(&pq, logical_digest);
-            receipt.root_attestation = proof;
+            }).signHybrid(root, &pq, logical_digest);
         }
         try receipt.validate(request);
         return receipt;

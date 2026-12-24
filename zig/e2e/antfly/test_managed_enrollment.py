@@ -2003,7 +2003,13 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     with ExitStack() as resources:
         volume = os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
         rotation = request.node.name == "test_live_replica_rotation_waits_for_quorum"
-        mounted = volume and (range_reads or rotation or strict_pq or mixed_relational)
+        child_proof = (
+            request.node.name
+            == "test_initial_child_pq_floor_survives_metadata_quorum_restart"
+        )
+        mounted = volume and (
+            range_reads or rotation or strict_pq or mixed_relational or child_proof
+        )
         if mounted:
             from encrypted_volumes import encrypted_image
 
@@ -2012,10 +2018,12 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
                 if strict_pq
                 else "managed-columns"
                 if mixed_relational
+                else "initial-child-proof"
+                if child_proof
                 else ("managed-range" if range_reads else "managed-rotation")
             )
             tmp_path = resources.enter_context(encrypted_image(name))
-            if range_reads or strict_pq or mixed_relational:
+            if range_reads or strict_pq or mixed_relational or child_proof:
                 monkeypatch.setenv("TMPDIR", str(tmp_path))
         if wide_join:
             spill_root = tmp_path / "managed-sql-spill"
@@ -2056,6 +2064,7 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
                 assert cluster.primary_keyrings.stat().st_dev == device
                 if strict_pq or rotation:
                     assert cluster.snapshot_keyrings.stat().st_dev == device
+                if strict_pq or rotation or child_proof:
                     record_volume_evidence(request)
                 if wide_join:
                     assert spill_root.stat().st_dev == tmp_path.stat().st_dev
