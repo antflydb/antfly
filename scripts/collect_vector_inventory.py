@@ -41,6 +41,7 @@ from recovery.index_controls import (
     journal_envelopes,
     secondary_members,
 )
+from recovery.envelope_rotation import primary_control_inventory
 from recovery.evidence import inherited_journal_marker, pin_inventory_file
 from recovery.generations import path_absent, current_generations, recovery_generation
 from recovery.retained_inventory import (
@@ -187,7 +188,15 @@ class ReplicaIndexes:
             self.inputs.update([recovery_generation(ring)])
         self.profiles[profile] = {"keyring": ring}
 
-    def extend(self, copies, generations, primaries, *, envelopes=None):
+    def extend(
+        self,
+        copies,
+        generations,
+        primaries,
+        *,
+        envelopes=None,
+        authenticated_controls=None,
+    ):
         selected = set()
         for path, generation in generations.items():
             member = native_member(path)
@@ -228,6 +237,14 @@ class ReplicaIndexes:
             copies.extend(members)
 
         self.extend_secondary(copies, generations, primaries, envelopes=envelopes)
+
+        # Every live table joins the same physical inventory as its indexes.
+        # A stopped rotation already pinned and authenticated these controls.
+        for primary, envelope in primaries.items():
+            if primary in generations and primary.name == "table-db":
+                copies.extend(
+                    primary_control_inventory(envelope, authenticated_controls)
+                )
 
     def extend_secondary(self, copies, generations, primaries, *, envelopes=None):
         # Bind every secondary member to the same approved primary as its

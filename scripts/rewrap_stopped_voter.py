@@ -31,7 +31,7 @@ from recovery.authority import pin_executable
 from recovery.envelope_rotation import (
     InvalidRotation,
     inspect_rotation,
-    control_inventory,
+    primary_control_inventory,
     storage_controls,
     read_ring,
     require,
@@ -236,11 +236,8 @@ def primary_inventory(args, root, selected, entries, snapshots, controls, retain
         )
         copies.append(row)
         rows[directory] = row
-        # Secondary discovery exports journal controls and both UNLOGGED
-        # markers. Replay the other authenticated controls for mutable stores.
-        mode = controls.get(directory, {})
-        if directory.name != "change_journal" and "wal_current" in mode:
-            copies.extend(control_inventory(row, mode))
+        if directory.name == "api-transaction-sessions":
+            copies.extend(primary_control_inventory(row, controls))
 
     for directory, owner in selected.items():
         receipt = entries[str(directory.relative_to(root))]
@@ -261,7 +258,13 @@ def primary_inventory(args, root, selected, entries, snapshots, controls, retain
             for path, row in stores.items()
             if path.name not in ("change_journal", "api-transaction-sessions")
         }
-        indexes.extend(copies, generations, primaries, envelopes=stores.values())
+        indexes.extend(
+            copies,
+            generations,
+            primaries,
+            envelopes=stores.values(),
+            authenticated_controls=controls,
+        )
     require(not rows, "missing inventory snapshot for voter store")
     indexes.finish()
     manifest = dict(version=1, copies=copies)
@@ -437,7 +440,8 @@ def reconcile(args, root, fd):
     for path in controls:
         if path.name == "change_journal":
             require(
-                controls[path.parent].keys() == controls[path].keys(),
+                ("wal_current" in controls[path.parent])
+                == ("wal_current" in controls[path]),
                 "inconsistent table and journal WAL modes",
             )
     check()

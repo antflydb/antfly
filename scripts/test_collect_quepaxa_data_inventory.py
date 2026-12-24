@@ -47,10 +47,11 @@ def replica(tmp_path, node, root_id=ROOT):
         store = disk / path
         store.mkdir(parents=True)
         (store / "directory.key").write_bytes(path.encode())
-        if store.name == "change_journal":
+        if store.name in {"change_journal", "table-db", "api-transaction-sessions"}:
             (store / "wal").mkdir()
             (store / "wal.protection").write_bytes(bytes(64))
             (store / "wal/index").write_bytes(bytes(16) + bytes([1]) + bytes(51))
+        if store.name == "change_journal":
             (store / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
     raw = b"AFROOTI1" + (1).to_bytes(4, "little") + bytes.fromhex(root_id)
     (disk / "root_identity.checkpoint").write_bytes(
@@ -98,7 +99,7 @@ def test_data_inventory_cli_retained_and_active(tmp_path, monkeypatch, capsys):
     raw = capsys.readouterr().out
     inventory(raw)
     rows = json.loads(raw)["copies"]
-    assert len(rows) == len({row["ref"] for row in rows}) == 32
+    assert len(rows) == len({row["ref"] for row in rows}) == 44
     rows = [r for r in rows if r["format"] == "directory_key"]
     assert len(rows) == 20
     assert len({row["owner"] for row in rows}) == 10
@@ -218,7 +219,7 @@ def test_old_roster_epoch_and_live_placement(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", args)
     collector.main()
     rows = json.loads(capsys.readouterr().out)["copies"]
-    assert len(rows) == 25
+    assert len(rows) == 35
     assert {
         r["owner"].split("/", 2)[2]
         for r in rows
@@ -314,7 +315,7 @@ def test_history_candidate_requires_independent_pin(tmp_path, monkeypatch, capsy
     args.extend(["--history", str(live[1]), "91", "previous", str(path)])
     collector.main()
     rows = json.loads(capsys.readouterr().out)["copies"]
-    assert len(rows) == 17
+    assert len(rows) == 23
     rows = [r for r in rows if r["format"] == "directory_key"]
     assert len(rows) == 11 and rows[-1]["quepaxa_history"] == pin
     assert rows[-1]["recovery_profile"] == "previous"
@@ -379,7 +380,7 @@ def test_drained_replica_requires_matching_sealed_wal(tmp_path, fault):
             collect()
         return
     rows = collect()["copies"]
-    assert len(rows) == 32
+    assert len(rows) == 44
     sealed = [row for row in rows if "quepaxa_history" in row]
     assert len(sealed) == 1 and sealed[0]["quepaxa_history"] == pin
     assert sealed[0]["recovery_profile"] == "archive"
@@ -387,3 +388,42 @@ def test_drained_replica_requires_matching_sealed_wal(tmp_path, fault):
     assert all(
         row["owner"] != SHARDS[0].wal_owner(7, SCOPE.encode().hex()) for row in rows
     )
+
+
+@pytest.mark.parametrize("store", ["group-12/table-db", "api-transaction-sessions"])
+@pytest.mark.parametrize("remove", [None, "wal.protection", "wal/index"])
+def test_retained_primary_controls_are_bound_to_the_retained_copy(
+    tmp_path, store, remove
+):
+    live = replica(tmp_path, 4)
+    old = shutil.copytree(live[1], tmp_path.resolve() / "old")
+    retained = ("4", old, ROOT, "prior-wal", "prior-apply", "prior-table")
+    directory = old / store
+    controls = {
+        "wal.protection": "wal_protection",
+        "wal/index": "wal_current",
+        "wal/checkpoint.index": "wal_checkpoint",
+        "wal/replay.index": "wal_replay",
+    }
+    if remove:
+        (directory / remove).unlink()
+        with pytest.raises(ValueError):
+            collector.collect(SCOPE, [4], SHARDS, [live], [retained])
+        return
+    (directory / "wal/checkpoint.index").write_bytes(b"c" * 68)
+    (directory / "wal/replay.index").write_bytes(b"r" * 84)
+    copies = collector.collect(SCOPE, [4], SHARDS, [live], [retained])["copies"]
+    by_path = {item["path"]: item for item in copies}
+    assert len(by_path) == len(copies)
+    key = by_path[str(directory / "directory.key")]
+    for name, kind in controls.items():
+        path = directory / name
+        item = by_path[str(path)]
+        assert item["format"] == "directory_manifest_artifact"
+        assert item["kind"] == kind
+        assert item["ref"] == key["ref"] + "/" + name
+        assert item["envelope"] == key["path"]
+        assert item["envelope_sha256"] == key["sha256"]
+        assert item["owner"] == key["owner"]
+        assert item["recovery_profile"] == "prior-table"
+        assert item["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()

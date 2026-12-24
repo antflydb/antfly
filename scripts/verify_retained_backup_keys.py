@@ -103,7 +103,8 @@ from recovery.key_dependency import (
 )
 from recovery.native import native_report
 from recovery.quepaxa import native_ready_cut
-from recovery.envelope_rotation import check_metadata_controls
+from recovery.replica_directories import live_table_root
+from recovery.envelope_rotation import check_voter_controls, require_voter_roots
 from recovery.retained_bindings import (
     RETIREMENT_CIPHERS,
     RAFT_DIRECTORY_SCANS,
@@ -137,7 +138,6 @@ from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
     directory_envelope_members,
-    live_table_root,
     table_sibling_snapshot,
     inventory,
     match_history_pin,
@@ -1652,7 +1652,7 @@ def reconcile_directory_envelopes(
     inventory_dir,
     *,
     siblings=None,
-    require_metadata_controls=False,
+    require_voter_controls=False,
 ):
     declared = {}
     for copy, result in zip(copies, results, strict=True):
@@ -1751,17 +1751,24 @@ def reconcile_directory_envelopes(
                 )
         if report.get("status") == "unverified":
             continue
-        if require_metadata_controls:
-            try:
-                refs = check_metadata_controls(
-                    inventory_dir, members, by_ref, generations=generations
-                )
-                if refs:
-                    report["metadata_wal_refs"] = refs
-            except (ValueError, KeyError, TypeError, OSError, RuntimeError):
-                report.update(
-                    status="unverified", reason="incomplete_metadata_wal_controls"
-                )
+        if require_voter_controls:
+            for family in ("metadata", "primary"):
+                try:
+                    refs = check_voter_controls(
+                        inventory_dir,
+                        members,
+                        by_ref,
+                        family=family,
+                        generations=generations,
+                    )
+                    if refs:
+                        report[f"{family}_wal_refs"] = refs
+                except (ValueError, KeyError, TypeError, OSError, RuntimeError):
+                    report.update(
+                        status="unverified", reason=f"incomplete_{family}_wal_controls"
+                    )
+                    break
+            if report.get("status") == "unverified":
                 continue
         try:
             check_secondary_coverage(
@@ -1956,6 +1963,8 @@ def main(argv=None):
             directory_snapshots[root] = None
     try:
         require_secondary_roots(copies, args.inventory.parent, directory_snapshots)
+        if args.require_key_descriptors:
+            require_voter_roots(copies, args.inventory.parent, directory_snapshots)
     except ValueError as exc:
         parser.error(str(exc))
     records_path = args.destruction_records
@@ -2041,7 +2050,7 @@ def main(argv=None):
                 results,
                 args.inventory.parent,
                 siblings=siblings,
-                require_metadata_controls=args.require_key_descriptors,
+                require_voter_controls=args.require_key_descriptors,
             )
 
     # Exhaustive root walks can outlive an input keyring, signature or

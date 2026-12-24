@@ -23,6 +23,7 @@ import sys
 import subprocess
 
 from collect_vector_inventory import ReplicaIndexes
+from recovery.envelope_rotation import primary_control_inventory
 from recovery.evidence import (
     pin_inventory_file as _pin,
     validate_data_root,
@@ -115,6 +116,8 @@ def _projections(root, owner, data, primary, position, cache, layouts, copies):
                 recovery_profile=data if target.role == "data" else primary,
             )
         )
+
+        copies.extend(primary_control_inventory(copies[-1]))
 
 
 def _profiles(entries, roots, label):

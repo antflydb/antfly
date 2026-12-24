@@ -632,13 +632,6 @@ def retained_table_envelopes(backend, root_id, groups, generations):
     return dict(sorted(result.items()))
 
 
-def live_table_root(path):
-    return (
-        path.name == "table-db"
-        and re.fullmatch("group-[1-9][0-9]*", path.parent.name) is not None
-    )
-
-
 def table_sibling_snapshot(table):
     """Bind a narrow live primary audit to separate imports and staged cuts."""
     group = table.parent

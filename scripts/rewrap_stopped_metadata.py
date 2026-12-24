@@ -123,9 +123,7 @@ def reconcile(args, root, fd):
             )
     spec["payload_generation_sha256"] = digest.hexdigest()
     controls = {
-        role: storage_controls(
-            envelope.parent, pins, require_logged=True, metadata=True
-        )
+        role: storage_controls(envelope.parent, pins, require_logged=True)
         for role, envelope in paths.items()
     }
     spec["wal_protection"] = {

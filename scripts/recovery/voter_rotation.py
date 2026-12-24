@@ -374,9 +374,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         if not isinstance(marker, str) or not DIGEST.fullmatch(marker):
             raise ValueError("invalid metadata WAL protection pin")
         if (
-            check_store_controls(
-                store, "wal_protection", key, members, receipts, metadata=True
-            )
+            check_store_controls(store, "wal_protection", key, members, receipts)
             != marker
         ):
             raise ValueError("voter control differs from approved store")

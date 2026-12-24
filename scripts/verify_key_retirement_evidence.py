@@ -120,7 +120,8 @@ from recovery.key_dependency import (
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.replica_roster import LiveReplicaOwners
-from recovery.envelope_rotation import check_metadata_controls
+from recovery.replica_directories import live_table_root
+from recovery.envelope_rotation import check_voter_controls, require_voter_roots
 from recovery.retained_dependencies import (
     local_components,
     local_dependencies,
@@ -132,7 +133,6 @@ from recovery.retained_inventory import (
     predecessor_conflicts,
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
-    live_table_root,
     match_history_pin,
     native_primary_owner_groups,
     raft_snapshot_members,
@@ -1595,7 +1595,7 @@ def match_local_inventory(
     snapshot_paths=None,
     directory_owners=None,
     rotation_members=None,
-    require_metadata_controls=False,
+    require_voter_controls=False,
 ):
     copies = {row["ref"]: row for row in report["copies"]}
     expected = local_inventory(raw)
@@ -1704,17 +1704,24 @@ def match_local_inventory(
         coverage_rows = report.get("directory_envelope_coverage", [])
         roots = [Path(row["path"]) for row in coverage_rows]
         require_secondary_roots(expected, inventory_dir, roots)
+        if require_voter_controls:
+            require_voter_roots(expected, inventory_dir, roots)
         scopes = directory_scope_members(roots, inventory_dir, expected)
         for root, coverage in zip(roots, coverage_rows, strict=True):
             members_in_root = scopes[root]
-            if require_metadata_controls:
-                refs = check_metadata_controls(inventory_dir, members_in_root, copies)
-                if coverage.get("metadata_wal_refs", []) != refs:
-                    raise ValueError("metadata WAL coverage differs from inventory")
-                if refs and snapshot_paths is not None:
-                    snapshot_paths.register_metadata_wals(
-                        inventory_dir, members_in_root, refs
+            if require_voter_controls:
+                for family in ("metadata", "primary"):
+                    refs = check_voter_controls(
+                        inventory_dir, members_in_root, copies, family=family
                     )
+                    if coverage.get(f"{family}_wal_refs", []) != refs:
+                        raise ValueError(
+                            f"{family} WAL coverage differs from inventory"
+                        )
+                    if refs and snapshot_paths is not None:
+                        snapshot_paths.register_voter_wals(
+                            inventory_dir, members_in_root, refs
+                        )
             digest = secondary_commitment(root, inventory_dir, members_in_root, copies)
             if coverage.get("secondary_index_sha256") != digest:
                 raise ValueError("secondary index coverage differs from inventory")
@@ -1783,7 +1790,7 @@ def match_inventory(
             snapshot_paths=snapshot_paths,
             directory_owners=directory_owners,
             rotation_members=rotation_members,
-            require_metadata_controls=entry.get("key_dependency_version") == 1,
+            require_voter_controls=entry.get("key_dependency_version") == 1,
         )
     if mode in (EBS, S3):
         # The default is a dependency even if no resource has been created yet.

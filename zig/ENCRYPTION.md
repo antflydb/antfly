@@ -12435,8 +12435,11 @@ stops the operation. Resolve
 the placement change and review the approved plan before resuming.
 The tool checks every table, change journal and API session envelope
 before writing. It authenticates each storage marker and each logged
-store's current WAL control under the corresponding envelope. Table and
-journal modes must match. A missing index cannot substitute for an
+store's current WAL index, checkpoint index and replay index under the
+corresponding envelope. The current index is mandatory. The checkpoint
+and replay indexes are authenticated whenever present. Table and
+journal modes must match, but their checkpoint and replay positions
+can differ. A missing index cannot substitute for an
 authenticated UNLOGGED marker. Session storage always requires a WAL.
 After each write the tool checks the original store ID and protection
 policy and authenticates the same pinned controls with the successor
@@ -12521,7 +12524,22 @@ absolute physical replica path recorded in the inventory. Include exactly
 the session and table roots of these voters in `directory_envelope_roots`.
 The verifier reconstructs owners from the backend, root identity and group
 IDs. It compares the predecessor and successor store IDs, policy and key
-descriptors, and checks the audited storage markers and current WAL controls.
+descriptors, and checks the audited storage markers and WAL controls.
+The Raft and QuePaxa collectors include these controls for live table
+and API session stores, including those on retained disks. Strict audits
+require a covering directory root and record the exact primary control
+references in `primary_wal_refs` for each root. Offline verification
+reconciles the list with the pinned inventory. A mounted recheck also
+rejects newly added controls, including plaintext seek lists, even when
+another scope has a receipt for that file. Journal controls remain bound
+to the separate journal envelope in the secondary inventory.
+The stripped Debug CLI `0ab34c906454` passed local encrypted-volume drills
+for Raft frozen generation recovery, QuePaxa checkpoint replacement,
+document data-key rotation and cold graph recovery on both backends.
+The document rotation drill withheld a table WAL index and a session
+marker in separate audits. Each omission blocked retirement. Catalog
+and agent cold-recovery drills passed with the same binary.
+
 A stale completion or missing store blocks the dependency manifest even if
 the inventory and audit agree. Keep inaccessible disks and historical
 copies in separate scopes. These receipts verify rewrap coverage only.
@@ -13206,9 +13224,9 @@ After interruption, inspect again with the original plan. The command
 checks both envelopes before each write, authenticates already replaced
 envelopes with the successor and checks explicit rejection of the old key.
 The same native checks used by data voters authenticate each store's
-`wal.protection` and current `wal/index` against its owner and exact
-envelope before proceeding. Metadata voters require logged storage in
-both directories. The command verifies the controls again after rewrap.
+`wal.protection`, current `wal/index` and any checkpoint and replay
+indexes against its owner and exact envelope before proceeding. Metadata
+voters require logged storage in both directories. The command verifies the controls again after rewrap.
 The payload generation digest detects filesystem changes across calls.
 It does not authenticate payload contents. Keep the voter stopped until
 both roles have advanced. Reconcile retained dependencies separately and

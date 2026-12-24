@@ -411,7 +411,7 @@ class SnapshotPaths:
         self.envelopes = {}
         self.payloads = {}
         self.namespaces = {}
-        self.metadata_wals = {}
+        self.voter_wals = {}
         self.raft_snapshots = {}
         self.vectors = VectorInventory()
         self.secondary = SecondaryInventory()
@@ -439,7 +439,7 @@ class SnapshotPaths:
             (self.payloads, inventory.payloads),
             (self.checkpoints, inventory.checkpoints),
             (self.trees, inventory.trees),
-            (self.metadata_wals, inventory.metadata_wals),
+            (self.voter_wals, inventory.voter_wals),
             (self.raft_snapshots, inventory.raft_snapshots),
             (self.namespaces, inventory.namespaces),
         ):
@@ -461,17 +461,21 @@ class SnapshotPaths:
                     raise ValueError("conflicting snapshot payload digests")
                 members.add(digest)
 
-    def register_metadata_wals(self, base, members, refs):
-        """Bind each metadata WAL to its own audited control set across overlapping scopes."""
+    def register_voter_wals(self, base, members, refs):
+        """Bind each voter WAL to its own audited control set across overlapping scopes."""
         selected = set(refs)
         cuts = {}
         for item in members:
-            if item["ref"] in selected and item["kind"] != "wal_protection":
+            if item["ref"] in selected and item["kind"] == "unlogged_protection":
+                cuts.setdefault(
+                    Path(os.path.abspath(base / item["path"])).parent / "wal", set()
+                )
+            elif item["ref"] in selected and item["kind"] != "wal_protection":
                 path = Path(os.path.abspath(base / item["path"]))
                 cuts.setdefault(path.parent, set()).add(path.name)
         for wal, names in cuts.items():
-            if self.metadata_wals.setdefault(wal, names) != names:
-                raise ValueError("conflicting mounted metadata WAL commitments")
+            if self.voter_wals.setdefault(wal, names) != names:
+                raise ValueError("conflicting mounted voter WAL commitments")
 
     def register_raft_snapshots(self, voters, payloads):
         """Keep the exact audited names, including a voter's empty snapshot set."""
@@ -745,11 +749,11 @@ def verify_mounted_files(
         if aggregate is None and (member := native_member(path)):
             inventory.vectors.check_file(path, member, info.st_size, directory)
         if (
-            parent in inventory.metadata_wals
+            parent in inventory.voter_wals
             and path.name in WAL_CONTROLS
-            and (directory or path.name not in inventory.metadata_wals[parent])
+            and (directory or path.name not in inventory.voter_wals[parent])
         ):
-            raise ValueError("unlisted mounted metadata WAL control")
+            raise ValueError("unlisted mounted voter WAL control")
         if inventory.raft_snapshots:
             inventory.check_raft_snapshot(path, directory)
         if checkpoints.cuts:

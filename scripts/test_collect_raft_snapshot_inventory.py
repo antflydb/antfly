@@ -16,6 +16,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -134,6 +135,12 @@ def test_recheck_earlier_voter_after_pinning_last(tmp_path, monkeypatch):
         collector.collect([first, last])
 
 
+def logged_store(directory):
+    (directory / "wal").mkdir()
+    (directory / "wal.protection").write_bytes(bytes(64))
+    (directory / "wal/index").write_bytes(bytes(16) + bytes([1]) + bytes(51))
+
+
 def enrolled_voter(disk, root_id="af" * 16):
     import zlib
 
@@ -148,10 +155,8 @@ def enrolled_voter(disk, root_id="af" * 16):
     (primary / "change_journal").mkdir(parents=True)
     for directory in (primary, primary / "change_journal"):
         (directory / "directory.key").write_bytes(b"fixture")
+        logged_store(directory)
     journal = primary / "change_journal"
-    (journal / "wal").mkdir()
-    (journal / "wal.protection").write_bytes(bytes(64))
-    (journal / "wal/index").write_bytes(bytes(16) + bytes([1]) + bytes(51))
     (journal / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
     return target
 
@@ -161,7 +166,7 @@ def test_raft_table_recovery_scope(tmp_path):
     previous = enrolled_voter(tmp_path / "previous")
     tables = [(live[0], "current"), (previous[0], "old")]
     rows = collector.collect([live, previous], tables=tables)["copies"]
-    assert len(rows) == 16
+    assert len(rows) == 20
     rows = [r for r in rows if r["format"] == "directory_key"]
     primary = hashlib.sha256(
         b"antfly/embedded/directory-table-owner/v1\0antfly/raft/table-root/v1/"
@@ -193,6 +198,8 @@ def projected_voter(disk):
         directory = disk / path
         directory.mkdir(parents=True)
         (directory / "directory.key").write_bytes(path.encode())
+        if path == "api-transaction-sessions":
+            logged_store(directory)
     return voter
 
 
@@ -402,3 +409,76 @@ def test_raft_enrollment_must_match_directory_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(collector, "enrollment_envelopes", wrong_group)
     with pytest.raises(ValueError, match="Raft enrollment differs from WAL group"):
         collector.collect([live], tables=[(live[0], "current")])
+
+
+@pytest.mark.parametrize("store", ["group-17/table-db", "api-transaction-sessions"])
+@pytest.mark.parametrize("remove", [None, "wal.protection", "wal/index"])
+def test_raft_primary_controls_follow_physical_envelope(tmp_path, store, remove):
+    live = projected_voter(tmp_path)
+    options = dict(
+        members=[4],
+        tables=[(live[0], "primary")],
+        voter_profiles=[(live[0], "wal", "transfer")],
+        apply_profiles=[(live[0], "data")],
+    )
+    directory = tmp_path.resolve() / store
+    if remove:
+        (directory / remove).unlink()
+        with pytest.raises(ValueError):
+            collector.collect([live], **options)
+        return
+    (directory / "wal/checkpoint.index").write_bytes(b"c" * 68)
+    (directory / "wal/replay.index").write_bytes(b"r" * 84)
+    copies = collector.collect([live], **options)["copies"]
+    key = next(
+        item for item in copies if item["path"] == str(directory / "directory.key")
+    )
+    rows = [row for row in copies if row.get("envelope") == key["path"]]
+    assert len(rows) == 4
+    expected = {
+        "wal_protection": "wal.protection",
+        "wal_current": "wal/index",
+        "wal_checkpoint": "wal/checkpoint.index",
+        "wal_replay": "wal/replay.index",
+    }
+    assert {row["kind"] for row in rows} == expected.keys()
+    for row in rows:
+        path = Path(row["path"])
+        suffix = expected[row["kind"]]
+        assert path == directory / suffix
+        assert row["format"] == "directory_manifest_artifact"
+        assert row["ref"] == key["ref"] + "/" + suffix
+        assert row["recovery_profile"] == "primary"
+        assert row["owner"] == key["owner"]
+        assert row["envelope_sha256"] == key["sha256"]
+        assert row["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_unlogged_raft_table_has_one_marker_per_store(tmp_path, monkeypatch):
+    import collect_vector_inventory as indexes
+
+    checked = []
+
+    def authenticate(
+        binary, path, envelope, owner, ring, kind, digest, envelope_digest
+    ):
+        assert kind == "unlogged_protection"
+        assert str(path.parent / "directory.key") == envelope
+        checked.append(str(path))
+
+    monkeypatch.setattr(indexes.ReplicaIndexes, "sealed_ring", lambda *_: None)
+    monkeypatch.setattr(indexes, "verify_directory_control", authenticate)
+
+    live = enrolled_voter(tmp_path)
+    primary = live[0].parent / "table-db"
+    for directory in (primary, primary / "change_journal"):
+        (directory / "wal/index").unlink()
+    copies = collector.collect([live], tables=[(live[0], "current")])["copies"]
+    markers = [row for row in copies if row.get("kind") == "unlogged_protection"]
+    assert len(markers) == 2
+    assert sorted(checked) == sorted(row["path"] for row in markers)
+    assert {row["path"] for row in markers} == {
+        str(primary / "wal.protection"),
+        str(primary / "change_journal/wal.protection"),
+    }
+    assert not any(row.get("kind") == "wal_current" for row in copies)

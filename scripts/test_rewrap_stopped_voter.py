@@ -100,7 +100,7 @@ def voter(tmp_path, monkeypatch, request):
             _, ring, kind, mid, seq = rest
             assert ring == rings[envelope.read_bytes()[1]]
             assert mid == seq == "0"
-            if kind != "wal_current":
+            if kind not in ("wal_current", "wal_checkpoint", "wal_replay"):
                 expected = bytes(64) if kind == "wal_protection" else b"u" * 64
                 if target.read_bytes() != expected:
                     raise subprocess.CalledProcessError(1, command)
@@ -186,13 +186,21 @@ def voter(tmp_path, monkeypatch, request):
     )
 
 
-@pytest.mark.parametrize("kind", ["wal_current", "wal_protection"])
+@pytest.mark.parametrize(
+    "kind", ["wal_current", "wal_protection", "wal_checkpoint", "wal_replay"]
+)
 @pytest.mark.parametrize("phase", ["preflight", "after_rewrap"])
 def test_control_receipts_bound_before_and_after_rewrap(
     voter, monkeypatch, kind, phase
 ):
     native = rotate.subprocess.run
     target = voter.paths[-1] if phase == "preflight" else voter.paths[0]
+    if kind == "wal_checkpoint":
+        (target / "wal/checkpoint.index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
+    if kind == "wal_replay":
+        (target / "wal/replay.index").write_bytes(
+            struct.pack("<16xQQQQ36x", 1, 2, 0, 8)
+        )
     ring = voter.rings[0 if phase == "preflight" else 1]
 
     def substitute(command, **options):
@@ -1684,3 +1692,93 @@ def test_rotation_recovery_requires_every_live_store(fault):
         first["node_id"] = 5
     with pytest.raises(ValueError):
         require_live_roster(rotations, members)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize(
+    "name", ["wal.protection", "wal/index", "wal/checkpoint.index", "wal/replay.index"]
+)
+def test_strict_voter_control_coverage_is_bound_to_each_physical_copy(
+    voter, index, name
+):
+    from recovery.envelope_rotation import check_voter_controls
+    from recovery.snapshots import SnapshotPaths, verify_mounted_files
+
+    store = voter.paths[index]
+    (store / "wal/checkpoint.index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
+    (store / "wal/replay.index").write_bytes(struct.pack("<16xQQQQ36x", 1, 2, 0, 8))
+    final = rotate.run([*voter.command, "--max-envelopes", "5"])
+    rows = rotate.run([*voter.command, "--inventory-profile", "rotated"])["copies"]
+    copies = [
+        item
+        for item in rows
+        if Path(item.get("envelope", item["path"])).parent == store
+    ]
+    receipt = final["stores"][str(store.relative_to(voter.root))]
+    receipts = {
+        item["ref"]: dict(
+            object_id=receipt["store_id"], wrapping_key_id=receipt["wrapping_key_id"]
+        )
+        for item in copies
+    }
+
+    def check():
+        return check_voter_controls(
+            voter.root,
+            copies,
+            receipts,
+            family="primary",
+            generations=rotate.directory_envelope_members(store)[2],
+        )
+
+    refs = check()
+    assert len(refs) == 4
+    assert refs == check_voter_controls(voter.root, copies, receipts, family="primary")
+    target = next(item for item in copies if Path(item["path"]) == store / name)
+    copies.remove(target)
+    with pytest.raises(ValueError):
+        check()
+    copies.append(target)
+    assert check() == refs
+    target["recovery_profile"] = "other"
+    with pytest.raises(ValueError):
+        check()
+    target["recovery_profile"] = "rotated"
+    pins = SnapshotPaths()
+    pins.register_voter_wals(voter.root, copies, refs)
+    (store / "wal/replay.segments").write_bytes(b"plaintext")
+    with pytest.raises(ValueError, match="differ from disk"):
+        check()
+    with pytest.raises(ValueError, match="unlisted mounted voter WAL control"):
+        verify_mounted_files(
+            {store: "local"},
+            set(),
+            {
+                p: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in store.rglob("directory.key")
+            },
+            inventory=pins,
+        )
+
+
+@pytest.mark.parametrize("family", ["session", "metadata"])
+def test_strict_detached_receipts_require_explicit_root_even_after_copy_is_renamed(
+    tmp_path, family
+):
+    from recovery.envelope_rotation import require_voter_roots
+    from recovery.quepaxa import catalog_targets
+    from recovery.replica_directories import transaction_sessions
+
+    owner = (
+        catalog_targets(2, ("ab" * 16).encode().hex())[1].owner
+        if family == "metadata"
+        else transaction_sessions("12" * 16).owner
+    )
+    item = dict(
+        format="directory_key", path="retained/cache/directory.key", owner=owner
+    )
+    for roots in ([], [tmp_path / "live"], [tmp_path / "retained/cache/wal"]):
+        with pytest.raises(ValueError, match="covering directory root"):
+            require_voter_roots([item], tmp_path, roots)
+    require_voter_roots([item], tmp_path, [tmp_path / "retained"])
+    require_voter_roots([item], tmp_path, [tmp_path / "retained/cache"])

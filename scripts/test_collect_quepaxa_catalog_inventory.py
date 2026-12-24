@@ -256,7 +256,7 @@ def test_retained_metadata_needs_both_wal_controls(tmp_path, role, member):
 def test_metadata_optional_controls_are_pinned_and_required_on_disk(
     tmp_path, name, kind, length
 ):
-    from recovery.envelope_rotation import check_metadata_controls
+    from recovery.envelope_rotation import check_voter_controls
     from recovery.retained_inventory import directory_envelope_members
 
     voter = replica(tmp_path, 1)
@@ -275,7 +275,9 @@ def test_metadata_optional_controls_are_pinned_and_required_on_disk(
 
     def check():
         generations = directory_envelope_members(root)[2]
-        return check_metadata_controls(root, copies, receipts, generations=generations)
+        return check_voter_controls(
+            root, copies, receipts, family="metadata", generations=generations
+        )
 
     assert member["ref"] in check()
     copies.remove(member)

@@ -39,6 +39,13 @@ _TABLE_PATH = re.compile(
 )
 
 
+def live_table_root(path):
+    return (
+        path.name == "table-db"
+        and re.fullmatch("group-[1-9][0-9]*", path.parent.name) is not None
+    )
+
+
 def replica_table_path(directory):
     """Classify live and historical table roles after removing exchange suffixes."""
     normalized = re.sub(

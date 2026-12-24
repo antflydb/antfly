@@ -209,7 +209,7 @@ def rotated_catalog(voter):
         directory = Path(envelope["path"]).parent
         for item in control_inventory(
             dict(envelope, recovery_profile="live"),
-            storage_controls(directory, {}, require_logged=True, metadata=True),
+            storage_controls(directory, {}, require_logged=True),
         ):
             copies.append(item)
             control = dict(
