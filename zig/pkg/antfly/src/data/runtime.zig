@@ -68791,7 +68791,14 @@ fn consumerTests() type {
             try std.testing.expect(RowDispatch.ordinary(rows));
             rows.activate_range_tracking = true;
             try std.testing.expect(!RowDispatch.ordinary(rows));
-            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, RowDispatch.submitted.failure(error.DeadlineExceeded));
+            for ([_]anyerror{ error.DeadlineExceeded, error.Timeout }) |timeout| {
+                try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, RowDispatch.preparing.failure(timeout));
+                try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, RowDispatch.preparing.forwardedFailure(timeout));
+                try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, RowDispatch.submitted.failure(timeout));
+                try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, RowDispatch.submitted.forwardedFailure(timeout));
+            }
+            try std.testing.expectEqual(error.Canceled, RowDispatch.preparing.failure(error.Canceled));
+            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, RowDispatch.submitted.failure(error.Canceled));
             try std.testing.expectEqual(error.LeaderUnavailable, RowDispatch.preparing.forwardedFailure(error.LeaderUnavailable));
             try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, RowDispatch.submitted.forwardedFailure(error.LeaderUnavailable));
             try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, RowDispatch.submitted.forwardedFailure(error.PreDispatchDecisionAdmissionUnavailable));

@@ -1170,6 +1170,8 @@ def write_failure_evidence(path):
                 elif any(
                     marker in line
                     for marker in (
+                        "public table batch outcome unknown ",
+                        "batch has partial write outcome ",
                         "data raft batch outcome ",
                         "data raft batch forward outcome unknown",
                         "QuePaxa write outcome unknown",

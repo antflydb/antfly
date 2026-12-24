@@ -4431,6 +4431,9 @@ pub fn preDispatchRoutingError(err: anyerror, options: ExecuteOptions) anyerror 
     const fresh = !options.retain_terminal or options.fresh_retained_id;
     return switch (err) {
         error.CatalogGenerationChanged => if (fresh) error.PreDispatchCatalogGenerationChanged else err,
+        // A routing deadline before the first dispatch cannot leave a
+        // pending mutation. A resumed request may have an earlier decision.
+        error.Timeout, error.DeadlineExceeded => if (fresh) error.PreDispatchDecisionAdmissionUnavailable else err,
         error.CatalogRouteFenceUnsupported,
         error.CatalogRoutingSnapshotTimeout,
         error.CatalogRoutingUnavailable,
@@ -9301,6 +9304,14 @@ fn consumerTests() type {
                     compact.initial_failure = failure;
                     const unavailable = executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(9), 70_000, 70_001, &recheck_tables, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
                     try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable, unavailable);
+                }
+            }
+            for ([_]anyerror{ error.Timeout, error.DeadlineExceeded }) |failure| {
+                for ([_]bool{ true, false }) |fresh| {
+                    compact.checks = 0;
+                    compact.initial_failure = failure;
+                    const unavailable = executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(9), 70_000, 70_001, &recheck_tables, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
+                    try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else failure, unavailable);
                 }
             }
             try std.testing.expectEqual(before_timeout, recorder.begins.items.len);

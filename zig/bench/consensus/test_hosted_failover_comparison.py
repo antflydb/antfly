@@ -34,6 +34,7 @@ class ComparisonTests(unittest.TestCase):
                 "warning: QuePaxa write outcome unknown group_id=5 slot=3 phase=apply",
                 "warning: data raft batch forward outcome unknown group_id=6",
                 "warning: data raft batch outcome missing group_id=6 index=42",
+                "warning: public table batch outcome unknown table=placed err=DeadlineExceeded",
             ]
             path.write_text(
                 "\n".join(errors)
