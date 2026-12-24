@@ -13410,7 +13410,9 @@ resume=("${rotate[@]}" --plan "$plan" --expect-plan-sha256 "$approved_digest")
 ```
 
 Pin the plan and final inspection for every live voter in a separate
-data `voter_rotations` scope. Audit all physical directories, including
+data `voter_rotations` scope. Within a catalog, a live voter can claim
+only one root across all scopes. Live copies of each group must agree
+on its application ID and epoch. Audit all physical directories, including
 unchanged stores, and bind each cold observation to the voter, root ID,
 store identities and successor inventory. Verify local reads after a
 cold restart and check quorum health. Reconcile the catalog, data and

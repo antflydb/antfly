@@ -244,12 +244,22 @@ def test_fleet_consensus_requires_complete_cold_disk(rotation, voter, fault):
         store.mkdir()
 
     def verify():
+        bindings = fleet.RotationBindings()
         _, rotations = fleet.reconcile(
             entry,
             list(members.values()),
             dict(copies=list(receipts.values())),
             docs.__getitem__,
+            bindings=bindings,
         )
+        assert bindings.data_voters == {(plan["incarnation"], plan["node"])}
+        assert bindings.placements == {
+            (plan["incarnation"], shard["group"]): (
+                shard["application"],
+                shard["epoch"],
+            )
+            for shard in plan["shards"]
+        }
         fleet.require_live_roster(rotations, [member])
         fleet.check_rotation_mounts(
             rotations, directory_envelope_members(voter.root, track_payloads=True)[2]
@@ -260,3 +270,30 @@ def test_fleet_consensus_requires_complete_cold_disk(rotation, voter, fault):
             verify()
     else:
         verify()
+
+
+@pytest.mark.parametrize(
+    "node,application,epoch,conflicts",
+    [
+        (6, 12, 2, set()),
+        (4, 12, 2, {"one", "three"}),
+        (6, 11, 2, {"one", "two", "three"}),
+        (6, 12, 1, {"one", "two", "three"}),
+    ],
+)
+def test_consensus_scope_identity_and_placement(node, application, epoch, conflicts):
+    from recovery.voter_rotation import RotationBindings, conflicting_scopes
+
+    def disk(catalog, voter, app=12, serving=2):
+        return RotationBindings(
+            data_voters={(catalog, voter)},
+            placements={(catalog, 100): (app, serving)},
+        )
+
+    scopes = {
+        "one": disk("a", 4),
+        "two": disk("a", 5),
+        "three": disk("a", node, application, epoch),
+        "other": disk("b", 4, 99, 7),
+    }
+    assert conflicting_scopes(scopes) == conflicts

@@ -3790,6 +3790,31 @@ class StorageKeyPolicy(unittest.TestCase):
                     commands.append(path.relative_to(scripts).as_posix())
         self.assertEqual(commands, ["recovery/envelope_rotation.py"])
 
+    def test_offline_rewrap_logged_stores_share_locked_reconciliation(self):
+        scripts = ROOT.parents[1] / "scripts"
+        for path in scripts.glob("rewrap_stopped_*.py"):
+            # Primary rotations additionally handle unlogged frozen generations.
+            if path.name == "rewrap_stopped_voter.py":
+                continue
+            with self.subTest(command=path.name):
+                module = ast.parse(path.read_text())
+                shared = {
+                    name.name
+                    for node in module.body
+                    if isinstance(node, ast.ImportFrom)
+                    and node.module == "recovery.stopped_rotation"
+                    for name in node.names
+                }
+                self.assertTrue({"run_locked", "reconcile_logged"} <= shared)
+                calls = [
+                    node.func.id
+                    for node in ast.walk(module)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                ]
+                self.assertEqual(calls.count("run_locked"), 1)
+                self.assertEqual(calls.count("reconcile_logged"), 1)
+                self.assertNotIn("rewrap", calls)
+
     def test_shared_recovery_modules_do_not_import_verifier_commands(self):
         package = ROOT.parents[1] / "scripts/recovery"
         direct = []

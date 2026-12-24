@@ -20,7 +20,7 @@ import json
 from pathlib import Path
 import re
 
-from .envelope_rotation import check_store_controls
+from .envelope_rotation import DIGEST, audit_envelope, check_store_controls, keyring_ids
 from .key_dependency import EnvelopeDependency
 from .quepaxa import Shard, data_directories
 
@@ -64,8 +64,6 @@ def _targets(plan):
 
 def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
     """Join the approved transition to the independent post-rotation audit."""
-    from .voter_rotation import DIGEST, _audit_envelope, _keyring_ids
-
     root = Path(pin["root"])
     if (
         not isinstance(plan, dict)
@@ -124,7 +122,7 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
         if not isinstance(rings, list) or len(rings) != 2:
             raise ValueError("invalid consensus keyring pair")
         for ring in rings:
-            _keyring_ids(ring, fingerprints)
+            keyring_ids(ring, fingerprints)
         key_pairs[role] = tuple(ring["id"] for ring in rings)
     if len({key for pair in key_pairs.values() for key in pair}) != 4:
         raise ValueError("repeated consensus rotation key")
@@ -149,7 +147,7 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
         if key is None or key["ref"] not in receipts:
             raise ValueError("missing consensus rotation audit")
         row = receipts[key["ref"]]
-        _audit_envelope(key, row, target.owner, after, new)
+        audit_envelope(key, row, target.owner, after, new)
         marker = plan["wal_protection"][name]
         if (
             not isinstance(marker, str)

@@ -44,6 +44,50 @@ from .replica_directories import replica_wal_path
 from .key_dependency import EnvelopeDependency, valid_name
 
 
+DIGEST = re.compile("[0-9a-f]{64}")
+
+
+def keyring_ids(ring, fingerprints, *, retained=False):
+    if (
+        not isinstance(ring, dict)
+        or not valid_name(ring.get("id"))
+        or not isinstance(ring.get("sha256"), str)
+        or not DIGEST.fullmatch(ring["sha256"])
+    ):
+        raise ValueError("invalid rotation keyring pin")
+    if retained and ring.keys() == {"id", "sha256", "ids"}:
+        ids = ring["ids"]
+        if (
+            not isinstance(ids, list)
+            or len(ids) < 2
+            or any(not valid_name(key) for key in ids)
+            or sorted(set(ids)) != ids
+            or ring["id"] not in ids
+        ):
+            raise ValueError("invalid retained keyring identities")
+    elif ring.keys() == {"id", "sha256"}:
+        ids = [ring["id"]]
+    else:
+        raise ValueError("invalid rotation keyring fields")
+    # A file reused by another voter must describe the same active key
+    # and complete set of identities everywhere in this fleet scope.
+    if fingerprints.setdefault(ring["sha256"], ring) != ring:
+        raise ValueError("inconsistent rotation keyring pin")
+    return frozenset(ids)
+
+
+def audit_envelope(key, row, owner, receipt, reference):
+    if (
+        key["format"] != "directory_key"
+        or key["owner"] != owner
+        or key["sha256"] != receipt["sha256"]
+        or row["object_id"] != receipt["store_id"]
+        or row["wrapping_key_id"] != reference
+        or row["key_dependency"] != receipt["key_dependency"]
+    ):
+        raise ValueError("voter rotation differs from audited envelope")
+
+
 class InvalidRotation(ValueError):
     """Diagnostics safe for operator logs."""
 

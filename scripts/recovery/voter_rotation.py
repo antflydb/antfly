@@ -23,7 +23,7 @@ from pathlib import Path
 
 from . import consensus_rotation
 from .consensus_rotation import RotatedConsensus
-from .envelope_rotation import check_store_controls
+from .envelope_rotation import DIGEST, audit_envelope, check_store_controls, keyring_ids
 from .index_controls import WAL_CONTROLS
 from .evidence import (
     check_catalog_generation,
@@ -34,7 +34,7 @@ from .evidence import (
     string_set,
     unique_fields,
 )
-from .key_dependency import EnvelopeDependency, valid_name
+from .key_dependency import EnvelopeDependency
 from .replica_directories import (
     replica_table_path,
     transaction_sessions,
@@ -48,8 +48,6 @@ from .quepaxa import (
     metadata_mount_digest,
     consensus_mount_digest,
 )
-
-DIGEST = re.compile("[0-9a-f]{64}")
 
 
 def validate_pins(pins, base, seen):
@@ -105,45 +103,16 @@ def _owners(plan):
     return store_owners(plan["backend"], identity, groups)
 
 
-def _keyring_ids(ring, fingerprints, *, retained=False):
-    if (
-        not isinstance(ring, dict)
-        or not valid_name(ring.get("id"))
-        or not isinstance(ring.get("sha256"), str)
-        or not DIGEST.fullmatch(ring["sha256"])
-    ):
-        raise ValueError("invalid rotation keyring pin")
-    if retained and ring.keys() == {"id", "sha256", "ids"}:
-        ids = ring["ids"]
-        if (
-            not isinstance(ids, list)
-            or len(ids) < 2
-            or any(not valid_name(key) for key in ids)
-            or sorted(set(ids)) != ids
-            or ring["id"] not in ids
-        ):
-            raise ValueError("invalid retained keyring identities")
-    elif ring.keys() == {"id", "sha256"}:
-        ids = [ring["id"]]
-    else:
-        raise ValueError("invalid rotation keyring fields")
-    # A file reused by another voter must describe the same active key
-    # and complete set of identities everywhere in this fleet scope.
-    if fingerprints.setdefault(ring["sha256"], ring) != ring:
-        raise ValueError("inconsistent rotation keyring pin")
-    return frozenset(ids)
-
-
 def _rotation_keys(plan, fingerprints):
-    current = _keyring_ids(plan["current"], fingerprints)
-    successor = _keyring_ids(plan["successor"], fingerprints)
+    current = keyring_ids(plan["current"], fingerprints)
+    successor = keyring_ids(plan["successor"], fingerprints)
     if current == successor:
         raise ValueError("repeated rotation keyring")
     if "retained_stores" not in plan and "retained_keyring" not in plan:
         return frozenset()
     if not isinstance(plan.get("retained_stores"), dict) or not plan["retained_stores"]:
         raise ValueError("missing retained voter stores")
-    return _keyring_ids(plan.get("retained_keyring"), fingerprints, retained=True)
+    return keyring_ids(plan.get("retained_keyring"), fingerprints, retained=True)
 
 
 def store_owners(backend, identity, groups):
@@ -197,18 +166,6 @@ def _retained_owners(plan):
                 plan["backend"], plan["root_id"], group, frozen=True
             )
         yield name, frozen[group][journal]
-
-
-def _audit_envelope(key, row, owner, receipt, reference):
-    if (
-        key["format"] != "directory_key"
-        or key["owner"] != owner
-        or key["sha256"] != receipt["sha256"]
-        or row["object_id"] != receipt["store_id"]
-        or row["wrapping_key_id"] != reference
-        or row["key_dependency"] != receipt["key_dependency"]
-    ):
-        raise ValueError("voter rotation differs from audited envelope")
 
 
 @dataclass(frozen=True)
@@ -313,25 +270,37 @@ class RotationBindings:
     roots: set = field(default_factory=set)
     stores: set = field(default_factory=set)
     catalog_generations: dict = field(default_factory=dict)
+    data_voters: set = field(default_factory=set)
+    placements: dict = field(default_factory=dict)
 
 
 def conflicting_scopes(scopes):
     """Reject duplicate live identities and inconsistent keyring pins across disks."""
     owners = {}
     fingerprints = {}
-    catalogs = {}
+    versions_by_identity = {}
     conflicts = set()
     for scope, bindings in scopes.items():
-        for kind, ids in (("root", bindings.roots), ("store", bindings.stores)):
+        for kind, ids in (
+            ("root", bindings.roots),
+            ("store", bindings.stores),
+            ("data_voter", bindings.data_voters),
+        ):
             for identity in ids:
                 previous = owners.setdefault((kind, identity), scope)
                 if previous != scope:
                     conflicts.update((previous, scope))
-        for catalog, generation in bindings.catalog_generations.items():
-            catalogs.setdefault(catalog, {}).setdefault(generation, set()).add(scope)
+        for kind, claims in (
+            ("catalog", bindings.catalog_generations),
+            ("placement", bindings.placements),
+        ):
+            for identity, version in claims.items():
+                versions_by_identity.setdefault((kind, identity), {}).setdefault(
+                    version, set()
+                ).add(scope)
         for digest, ring in bindings.keyrings.items():
             fingerprints.setdefault(digest, (ring, set()))[1].add(scope)
-    for versions in catalogs.values():
+    for versions in versions_by_identity.values():
         if len(versions) > 1:
             conflicts.update(*versions.values())
     # Include later voters that reused a disputed digest, even if they
@@ -404,7 +373,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         if not isinstance(rings, list) or len(rings) != 2:
             raise ValueError("invalid metadata keyring pair")
         for ring in rings:
-            _keyring_ids(ring, fingerprints)
+            keyring_ids(ring, fingerprints)
         old, new = (ring["id"] for ring in rings)
         store = root / target.path
         path = store / "directory.key"
@@ -422,7 +391,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             predecessor=old,
             successor=new,
         )
-        _audit_envelope(key, row, target.owner, after, new)
+        audit_envelope(key, row, target.owner, after, new)
         marker = plan["wal_protection"][target.role]
         if not isinstance(marker, str) or not DIGEST.fullmatch(marker):
             raise ValueError("invalid metadata WAL protection pin")
@@ -591,7 +560,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                 predecessor=plan["current"]["id"],
                 successor=plan["successor"]["id"],
             )
-            _audit_envelope(key, row, owner, after, dependency.key_reference)
+            audit_envelope(key, row, owner, after, dependency.key_reference)
             if row["object_id"] in stores or path in keys:
                 raise ValueError("duplicate voter store")
             refs.add(key["ref"])
@@ -620,7 +589,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             if path in keys or dependency.key_reference not in retained_keys:
                 raise ValueError("unexpected retained voter dependency")
             key = members[path]
-            _audit_envelope(
+            audit_envelope(
                 key, receipts[key["ref"]], owner, receipt, dependency.key_reference
             )
             if mutable_table_primary(store) or store.name == "change_journal":
@@ -683,6 +652,17 @@ def reconcile(entry, copies, report, read, *, bindings=None):
         bindings.keyrings.update(fingerprints)
         if metadata_group is None:
             bindings.roots.update(rotations)
+            # A node has one live root per catalog. Split inventories
+            # still need one application and serving epoch per group.
+            bindings.data_voters.update(
+                (consensus_catalog, node) for node in consensus_nodes
+            )
+            bindings.placements.update(
+                {
+                    key: (application, lineage.live_epochs[key])
+                    for key, application in lineage.applications.items()
+                }
+            )
         else:
             bindings.roots.update((*metadata_group[:2], node) for _, node in rotations)
             if metadata_group[1] is None:

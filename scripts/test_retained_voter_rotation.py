@@ -24,6 +24,7 @@ import sys
 import pytest
 import rewrap_stopped_voter as rotate
 from recovery import voter_rotation
+from recovery.envelope_rotation import keyring_ids
 from recovery.replica_directories import table_owners
 import test_rewrap_stopped_voter
 
@@ -274,24 +275,22 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
 )
 def test_reject_invalid_retained_key_roster(ids):
     with pytest.raises(ValueError):
-        voter_rotation._keyring_ids(
-            dict(id="old", sha256="a" * 64, ids=ids), {}, retained=True
-        )
+        keyring_ids(dict(id="old", sha256="a" * 64, ids=ids), {}, retained=True)
 
 
 def test_retained_key_roster_bound_across_voters():
     pins = {}
     ring = dict(id="old", sha256="a" * 64, ids=["earlier", "old"])
-    assert voter_rotation._keyring_ids(ring, pins, retained=True) == {"earlier", "old"}
-    assert voter_rotation._keyring_ids(ring.copy(), pins, retained=True) == {
+    assert keyring_ids(ring, pins, retained=True) == {"earlier", "old"}
+    assert keyring_ids(ring.copy(), pins, retained=True) == {
         "earlier",
         "old",
     }
     with pytest.raises(ValueError):
-        voter_rotation._keyring_ids(ring, pins)
+        keyring_ids(ring, pins)
     for change in (dict(id="earlier"), dict(ids=["different", "old"])):
         with pytest.raises(ValueError):
-            voter_rotation._keyring_ids(ring | change, pins, retained=True)
+            keyring_ids(ring | change, pins, retained=True)
 
 
 @pytest.mark.parametrize("fault", [None, "root", "store", "roster", "active"])
