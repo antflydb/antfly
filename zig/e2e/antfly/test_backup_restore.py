@@ -76,6 +76,8 @@ BACKUP_CONNECTION = "e2e-backups"
 
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+    import collect_raft_snapshot_inventory as raft_inventory
+    import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
     from recovery.evidence import canonical_json_sha256
     from recovery.retained_inventory import directory_envelope_members
@@ -117,32 +119,180 @@ def _table_directory_stores(root, group, identity, backend="quepaxa"):
     )
 
 
-def _check_frozen_roster(replica, group, identity, backend, retained):
-    """Reconcile separately inventoried history against the stopped voter."""
-    stores = _table_directory_stores(replica, group, identity, backend)
-    paths = {path.name: path / "directory.key" for path, _ in stores}
-    owners = {path.name: owner for path, owner in stores}
-    copies = {str(path): path / "directory.key" for path in retained}
-    assert all(path.is_file() for path in (*paths.values(), *copies.values()))
+def _frozen_read(db, query, expected, retries=None):
+    """Retry only complete read-only statements during cold quorum admission."""
+    psycopg = pytest.importorskip("psycopg")
+    assert db.autocommit and query.startswith("SELECT ")
+    try:
+        rows = db.execute(query).fetchall()
+    except (
+        psycopg.errors.SerializationFailure,
+        psycopg.errors.TooManyConnections,
+    ) as exc:
+        if isinstance(exc, psycopg.errors.TooManyConnections) and (
+            "A consistent SQL statement read is temporarily unavailable" not in str(exc)
+            or json.loads(exc.diag.message_detail or "{}").get("retryable") is not True
+        ):
+            raise
+        if retries is not None:
+            retries[exc.sqlstate] = retries.get(exc.sqlstate, 0) + 1
+        return False
+    assert rows == expected
+    return True
+
+
+def _quepaxa_application(wal, group):
+    """Read an applied or restored cursor. Pending installation cannot qualify."""
+    cursor = (wal.parent / "quepaxa-applied.v1").read_bytes()
+    assert (cursor[:4], len(cursor)) in ((b"QPC2", 92), (b"QPC3", 132)), wal
+    assert int.from_bytes(cursor[4:12], "little") == group, wal
+    if cursor[:4] == b"QPC3":
+        assert (
+            0
+            < int.from_bytes(cursor[60:68], "big")
+            <= int.from_bytes(cursor[20:28], "little")
+        )
+    application = int.from_bytes(cursor[12:20], "little")
+    assert application, wal
+    return application
+
+
+def _check_frozen_roster(
+    cluster,
+    replica,
+    group,
+    identity,
+    backend,
+    retained,
+    *,
+    epochs=None,
+    historical_groups=(),
+):
+    """Derive the candidate inventory from disk and compare with verified owners."""
     node = int(replica.name.split("-")[1])
+    root_id = identity[12:28].hex()
+    if backend == "raft":
+        ((wal, owner),) = _raft_wal_directories(replica, node, (group,), identity)
+        voter = wal.parent.parent
+        scope = cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"]
+        inventory = raft_inventory.collect(
+            [(voter, owner, scope)],
+            tables=[(voter, "PRIMARY")],
+            voter_profiles=[(voter, "WAL", "DATA_SNAPSHOT")],
+        )
+    else:
+        assert epochs[group] == 2
+        shards = []
+        for placed, epoch in sorted(
+            (dict.fromkeys(historical_groups, 1) | epochs).items()
+        ):
+            wal = replica / QuePaxaShard.wal_path(placed, node, epoch)
+            shards.append(
+                QuePaxaShard(placed, _quepaxa_application(wal, placed), epoch)
+            )
+        inventory = quepaxa_inventory.collect(
+            cluster.catalog_incarnation,
+            [node],
+            shards,
+            [(str(node), replica, root_id, "WAL", "DATA", "PRIMARY")],
+        )
+    tables = dict(
+        store
+        for placed in (epochs or [group])
+        for store in _table_directory_stores(replica, placed, identity, backend)
+    )
+    expected = {**tables, **retained}
+    history, live = {}, {}
+    for row in inventory["copies"]:
+        if row["format"] != "directory_key" or row.get("recovery_profile") != "PRIMARY":
+            continue
+        path = Path(row["path"])
+        if path.parent == replica / "api-transaction-sessions":
+            continue
+        assert expected.pop(path.parent) == row["owner"]
+        assert row["sha256"] == file_sha256(path).hex()
+        target = live if path.parent in tables else history
+        target[row["ref"]] = row
+    assert not expected
+    # The collector only proposes owners. Authenticate every member and
+    # require the same retirement veto in the independent fleet manifest.
+    base = cluster.root / f"frozen-{group}-{node}.json"
+    base.write_text(json.dumps(inventory))
+    profiles = base.with_suffix(".profiles.json")
+    profiles.write_text(
+        json.dumps(
+            {
+                role: {
+                    "keyring": str(
+                        cluster.process_env[f"ANTFLY_{backend.upper()}_{role}_KEYRING"]
+                    )
+                }
+                for role in ("WAL", "DATA", "PRIMARY", "DATA_SNAPSHOT")
+            }
+        )
+    )
+    coverage = replica / f"group-{group}" if backend == "raft" else replica
+    verify = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+            base,
+            "--antfly",
+            cluster.cli_binary,
+            "--keyring-profiles",
+            profiles,
+            "--require-key-descriptors",
+            "--retiring-key",
+            "PRIMARY",
+            "--directory-envelope-root",
+            coverage,
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+    report = json.loads(verify.stdout)
+    assert verify.returncode == 1, (
+        verify.stderr,
+        report.get("directory_envelope_coverage"),
+        [r for r in report["copies"] if r["status"] == "unverified"][:2],
+    )
+    manifest = _check_voter_fleet(
+        base,
+        [coverage],
+        report,
+        ["PRIMARY"],
+        1,
+        transfer_scope=scope
+        if any(row["format"] == "raft_snapshot" for row in inventory["copies"])
+        else None,
+    )
+    resources = manifest["scopes"][0]["resources"]
+    indexed = {
+        resources[item["resource_index"]]["resource"]["ref"]
+        for key in manifest["key_index"]
+        if key["key_reference"] == "PRIMARY"
+        for item in key["resources"]
+    }
+    assert history.keys() <= indexed
+    roster = LiveReplicaOwners()
+    for scope_id, rows in (("live", live), ("history", history)):
+        paths = {ref: row["path"] for ref, row in rows.items()}
+        owners = {ref: row["owner"] for ref, row in rows.items()}
+        roster.index_scope(scope_id, paths, replica, owners)
     member = dict(
         cluster="frozen",
         voter=str(node),
         scope_id="live",
-        data_root_id=identity[12:28].hex(),
-        stores=paths,
+        data_root_id=root_id,
+        stores=live,
     )
-    roster = LiveReplicaOwners()
-    roster.index_scope(
-        "history",
-        copies,
+    assert roster.bind_member(
+        member,
+        {k: v["path"] for k, v in live.items()},
+        {k: v["owner"] for k, v in live.items()},
         replica,
-        {str(path): owner for path, owner in retained.items()},
-    )
-    roster.index_scope("live", paths, replica, owners)
-    assert roster.bind_member(member, paths, owners, replica) == dict.fromkeys(
-        paths, node
-    )
+    ) == dict.fromkeys(live, node)
 
 
 def _session_directory(replica, identity):
@@ -4292,10 +4442,7 @@ def _assert_quepaxa_table_protection(
             # selecting whichever predecessor or successor file is present.
             journal = root / QuePaxaShard.wal_path(group, node, epoch)
             assert (journal / "wal.protection").is_file()
-            cursor = (journal.parent / "quepaxa-applied.v1").read_bytes()
-            assert len(cursor) == 92 and cursor[:4] == b"QPC2", journal
-            assert int.from_bytes(cursor[4:12], "little") == group, journal
-            application = int.from_bytes(cursor[12:20], "little")
+            application = _quepaxa_application(journal, group)
             assert (
                 application
                 and applications.setdefault(group, application) == application
@@ -9332,22 +9479,9 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                 # CREATE can return while the data voters are still installing
                 # the catalog. Establish the empty baseline before either
                 # transaction pins a snapshot or requests a frozen import.
-                def ready():
-                    try:
-                        rows = db.execute(query).fetchall()
-                    except psycopg.errors.SerializationFailure:
-                        return False
-                    except psycopg.errors.TooManyConnections as exc:
-                        if (
-                            json.loads(exc.diag.message_detail or "{}").get("retryable")
-                            is not True
-                        ):
-                            raise
-                        return False
-                    assert rows == []
-                    return True
-
-                assert wait_until(ready, timeout_s=30), cluster.debug_logs()
+                assert wait_until(partial(_frozen_read, db, query, []), timeout_s=30), (
+                    cluster.debug_logs()
+                )
                 older.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
                 assert older.execute("SELECT 1::BIGINT").fetchall() == [(1,)]
                 db.execute("BEGIN")
@@ -9441,6 +9575,41 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                             / "quepaxa-compaction-snapshot.v1"
                         )
                         assert image.stat().st_size > 0
+
+            # The SQL catalog can place additional tables on this disk.
+            # Every initial shard has three voters out of four. A group
+            # containing the retiring voter will advance exactly one epoch.
+            def placement_epochs():
+                snapshots = cluster.metadata_snapshots()
+                if not snapshots or not all(snapshots):
+                    return None
+                plans = []
+                for snapshot in snapshots:
+                    groups = {
+                        int(intent["record"]["group_id"])
+                        for intent in snapshot["placement_intents"]
+                    }
+                    rosters = _placement_rosters(snapshot, groups)
+                    if rosters.get(group) != original or any(
+                        len(nodes) != 3 for nodes in rosters.values()
+                    ):
+                        return None
+                    plans.append(
+                        {
+                            g: 2 if outgoing in nodes else 1
+                            for g, nodes in rosters.items()
+                        }
+                    )
+                return plans[0] if all(plan == plans[0] for plan in plans) else None
+
+            epochs = wait_until(placement_epochs, timeout_s=30)
+            assert epochs, cluster.debug_logs()
+            # TRUNCATE can leave this voter with a retired table generation
+            # absent from current placement. Pin it before changing membership.
+            historical_groups = {
+                int(marker.parent.name.removeprefix("group-"))
+                for marker in replica.glob("group-*/table-directory-key.enrolled")
+            } - epochs.keys()
             url = f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{outgoing}/shutdown"
             response = requests.put(
                 url,
@@ -9522,8 +9691,30 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     binary, archive, history, rings["PRIMARY"], "PRIMARY"
                 )
                 _verify_directory_key(binary, archive, owner, rings["PRIMARY"], None)
+                retained = {archive: history}
+                if archive == replay:
+                    journal = hashlib.sha256(
+                        b"antfly/quepaxa/change-journal/v1\x00" + history.encode()
+                    ).hexdigest()
+                    _verify_directory_key(
+                        binary,
+                        archive / "change_journal",
+                        journal,
+                        rings["PRIMARY"],
+                        "PRIMARY",
+                    )
+                    retained[archive / "change_journal"] = journal
+                for old in historical_groups:
+                    retained.update(_table_directory_stores(replica, old, identity))
                 _check_frozen_roster(
-                    replica, group, identity, "quepaxa", {archive: history}
+                    cluster,
+                    replica,
+                    group,
+                    identity,
+                    "quepaxa",
+                    retained,
+                    epochs=epochs,
+                    historical_groups=historical_groups,
                 )
 
             before = placement_state()
@@ -9537,28 +9728,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
             with cluster.connect() as db:
                 retries = {}
 
-                def recovered():
-                    try:
-                        rows = db.execute(query).fetchall()
-                    except psycopg.errors.SerializationFailure as exc:
-                        retries[exc.sqlstate] = retries.get(exc.sqlstate, 0) + 1
-                        return False
-                    except psycopg.errors.TooManyConnections as exc:
-                        retries[exc.sqlstate] = retries.get(exc.sqlstate, 0) + 1
-                        # Only retry the read while the cold quorum opens.
-                        if (
-                            "A consistent SQL statement read is temporarily unavailable"
-                            not in str(exc)
-                            or json.loads(exc.diag.message_detail or "{}").get(
-                                "retryable"
-                            )
-                            is not True
-                        ):
-                            raise
-                        return False
-                    assert rows == [(53, live)]
-                    return True
-
+                recovered = partial(_frozen_read, db, query, [(53, live)], retries)
                 assert wait_until(recovered, timeout_s=45), (
                     f"{group=} {incoming=} {original=} {retries=} {before=} "
                     f"after={placement_state()}\n{cluster.debug_logs()}"
@@ -9708,6 +9878,7 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                     )
 
                     _check_frozen_roster(
+                        cluster,
                         replica,
                         group,
                         identity,
@@ -9743,18 +9914,12 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                 metadata=False, voters=(0, 1, 2), inspect_stopped=inspect
             )
             with cluster.connect() as db:
-
-                def recovered():
-                    try:
-                        rows = db.execute(
-                            "SELECT amount FROM frozen_seed ORDER BY id"
-                        ).fetchall()
-                    except psycopg.errors.SerializationFailure:
-                        # Retry the entire autocommit read while the cold voters elect.
-                        return False
-                    assert rows == [(84,), (55,)]
-                    return True
-
+                recovered = partial(
+                    _frozen_read,
+                    db,
+                    "SELECT amount FROM frozen_seed ORDER BY id",
+                    [(84,), (55,)],
+                )
                 assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
         finally:
             cluster.stop()
@@ -9788,7 +9953,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
     """Force a snapshot install and verify the receiver re-encrypted both cuts."""
     from encrypted_volumes import encrypted_image
 
-    psycopg = pytest.importorskip("psycopg")
+    pytest.importorskip("psycopg")
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image("raft-frozen-install") as work, requests.Session() as session:
         cluster, rings = _encrypted_frozen_cluster(
@@ -9850,6 +10015,17 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 leader_index = cluster.data_node_ids.index(leader)
                 publications = "snapshot_compaction_completions"
                 before = counter(leader_index, publications)
+                snapshots = (
+                    cluster.root
+                    / f"data-{leader}-replicas"
+                    / f"group-{group}"
+                    / f"node-{leader}"
+                    / "snapshots"
+                )
+                previous = set(snapshots.glob("state-*.snap"))
+                # The completion counter spans all groups, including the
+                # retired SQL generation. Drive the full compaction window
+                # and require a new checkpoint for this specific table.
                 for amount in range(54, 94):
                     assert (
                         db.execute(
@@ -9857,10 +10033,11 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                         ).rowcount
                         == 1
                     )
-                    if counter(leader_index, publications) >= before + 2:
-                        break
                 assert wait_until(
-                    lambda: counter(leader_index, publications) >= before + 2,
+                    lambda: (
+                        counter(leader_index, publications) >= before + 2
+                        and set(snapshots.glob("state-*.snap")) - previous
+                    ),
                     timeout_s=45,
                 ), cluster.debug_logs()
                 voters = original
@@ -9920,8 +10097,20 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                     binary, archive, history, rings["PRIMARY"], "PRIMARY"
                 )
                 _verify_directory_key(binary, archive, owner, rings["PRIMARY"], None)
+                retained = {archive: history}
+                if not replacement:
+                    # This voter already owned the original import when it
+                    # went offline. Installing a checkpoint adds another cut.
+                    original_import = target / f"table-db.frozen-import-{scope}"
+                    retained[original_import] = history
+                    retained[original_import / "change_journal"] = hashlib.sha256(
+                        b"antfly/raft/change-journal/v1\x00" + history.encode()
+                    ).hexdigest()
+                    images = target / (original_import.name + ".generation-images")
+                    for seal in images.glob("*/generation-image.json"):
+                        retained[seal.parent] = history
                 _check_frozen_roster(
-                    replica, group, identity, "raft", {archive: history}
+                    cluster, replica, group, identity, "raft", retained
                 )
                 ((wal, wal_owner),) = _raft_wal_directories(
                     replica, node, (group,), identity
@@ -9948,17 +10137,12 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 inspect_stopped=inspect,
             )
             with cluster.connect() as db:
-
-                def recovered():
-                    try:
-                        rows = db.execute(
-                            "SELECT amount FROM frozen_transfer ORDER BY id"
-                        ).fetchall()
-                    except psycopg.errors.SerializationFailure:
-                        return False
-                    assert rows == [(94,)]
-                    return True
-
+                recovered = partial(
+                    _frozen_read,
+                    db,
+                    "SELECT amount FROM frozen_transfer ORDER BY id",
+                    [(94,)],
+                )
                 assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
         finally:
             cluster.stop()

@@ -12867,6 +12867,16 @@ requires the document watermark. The test checks the new roster across
 metadata replicas, verifies the encrypted archive and restarts a quorum
 including the incoming voter.
 
+The three Raft cases and both QuePaxa replacement paths collect the
+stopped table inventory and authenticate it with the retained-key CLI.
+The fleet manifest must include each historical envelope under the
+targeted primary key and block retirement. For the returning Raft voter
+this includes the pre-existing frozen import, its journal and the new
+archive. The Raft install tests require a new snapshot in the affected
+group as well as process-wide compaction progress. These are local
+single-disk dependency checks. A fleet retirement decision also requires
+independent coverage of every voter and retained copy.
+
 QuePaxa metadata sessions use the [replicated session adapter](pkg/antfly/src/metadata/quepaxa_sessions.zig).
 The current work assignment fences writes at an exact catalog prefix.
 The configuration epoch and committed index identify the result of a
