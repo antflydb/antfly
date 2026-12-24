@@ -618,6 +618,7 @@ def _install_document_cluster(
     rows_per_tenant=1,
     seed_extra=None,
     ranked_vectors=False,
+    label_fn=row_label,
     storage_mode="document",
     shards=1,
     staging_rule=None,
@@ -705,7 +706,7 @@ def _install_document_cluster(
                     key = "a" if number == 0 else f"a{number}"
                     docs[_native_key(tenant, key)] = {
                         column: tenant,
-                        "label": row_label(tenant, number),
+                        "label": label_fn(tenant, number),
                         "embedding": ([1, 0] if number == 0 else [0, 1])
                         if partition_indexes
                         else ("[-1,0]", "[0,1]", "[1,0]")[number]
@@ -4949,7 +4950,7 @@ def test_restored_grant_waits_for_readiness(monkeypatch):
         assert admin.get.call_count == 1
 
 
-def _tenant_replica_envelopes(cluster, groups, marker, work):
+def _tenant_replica_envelopes(cluster, groups, values, work):
     """Authenticate stopped stores before backup, then audit the restored image."""
     from test_backup_restore import (
         QuePaxaShard,
@@ -4962,7 +4963,7 @@ def _tenant_replica_envelopes(cluster, groups, marker, work):
         quepaxa_inventory,
         raft_inventory,
     )
-    from recovery_files import assert_no_cleartext, embedded_markers
+    from recovery_files import assert_voter_no_cleartext, embedded_markers
 
     def register(name, members):
         rows = {
@@ -4979,7 +4980,9 @@ def _tenant_replica_envelopes(cluster, groups, marker, work):
         return path, file_sha256(path).hex()
 
     assert len(groups) == 2
-    markers = tuple(embedded_markers(marker))
+    markers = tuple(
+        marker for value in values for marker in embedded_markers(value.encode())
+    )
     roots = {
         node: cluster.root / f"data-{node}-replicas" for node in cluster.data_node_ids
     }
@@ -5062,8 +5065,8 @@ def _tenant_replica_envelopes(cluster, groups, marker, work):
                     ),
                 )
             )
-        for root in roots.values():
-            assert_no_cleartext(root, markers)
+    for node in roots:
+        assert_voter_no_cleartext(cluster.root, node, markers)
     assert len(stores) == len(set(stores.values())) == 3 * (2 + 4 * len(groups))
 
     def check_restore():
@@ -5071,8 +5074,8 @@ def _tenant_replica_envelopes(cluster, groups, marker, work):
         # wrapping keys and the authority database stay outside the image.
         for collect, options in audits:
             collect(**options)
-        for root in roots.values():
-            assert_no_cleartext(root, markers)
+        for node in roots:
+            assert_voter_no_cleartext(cluster.root, node, markers)
 
     return check_restore
 
@@ -5099,7 +5102,19 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
 
 def _operator_cluster_restore(c, tmp_path, monkeypatch, *, live, protected):
     """Restore the entire stopped deployment to the same node and path identities."""
-    endpoints = _install_document_cluster(c, 2, documents=protected)
+    prefix = secrets.token_hex(16) if protected else ""
+
+    def label(tenant, number):
+        return prefix + row_label(tenant, number)
+
+    endpoints = _install_document_cluster(
+        c,
+        2,
+        documents=protected,
+        rows_per_tenant=3 if protected else 1,
+        ranked_vectors=protected,
+        label_fn=label,
+    )
     column = "account" if protected else "tenant_id"
     image = tmp_path / "image"
     if live:
@@ -5145,7 +5160,7 @@ def _operator_cluster_restore(c, tmp_path, monkeypatch, *, live, protected):
                     **kwargs,
                 )
                 if response.status_code == 503 or retryable_snapshot_conflict(response):
-                    assert key not in response.text
+                    assert key not in response.text and prefix not in response.text
                     return None
                 assert response.status_code == (200 if allowed else 403), (
                     tenant,
@@ -5154,7 +5169,7 @@ def _operator_cluster_restore(c, tmp_path, monkeypatch, *, live, protected):
                     response.text[:180],
                 )
                 if not allowed:
-                    assert key not in response.text
+                    assert key not in response.text and prefix not in response.text
                     assert not {"rows", "responses", "label", "_source"}.intersection(
                         response.json()
                     )
@@ -5168,7 +5183,21 @@ def _operator_cluster_restore(c, tmp_path, monkeypatch, *, live, protected):
 
         row = check("GET", table + "/documents/" + key.replace("/", "%2F"))
         page = check(
-            "POST", table + "/query", json={"fields": ["label"], "vector": [1, 0]}
+            "POST",
+            table + "/query",
+            json={"fields": ["label"], "vector": [1, 0], "limit": 2},
+        )
+        ranked = check(
+            "POST",
+            base + "/sql",
+            json={
+                "statement": "SELECT account,label FROM tenant_docs ORDER BY cosine_similarity(embedding::jsonb, '[1,0]') DESC, label LIMIT 4"
+            },
+        )
+        count = check(
+            "POST",
+            base + "/sql",
+            json={"statement": "SELECT COUNT(*) FROM tenant_docs"},
         )
         check(
             "POST",
@@ -5179,21 +5208,30 @@ def _operator_cluster_restore(c, tmp_path, monkeypatch, *, live, protected):
             },
         )
         if allowed:
+            assert row["account"] == tenant and row["label"] == label(tenant, 0)
+            assert count["rows"] == [["3"]]
+            assert ranked["rows"] == [[tenant, label(tenant, n)] for n in (2, 1, 0)]
+            hits = page["responses"][0]["hits"]
+            assert hits["total"]["value"] == 3
+            assert [hit["_source"] for hit in hits["hits"]] == [
+                {"label": label(tenant, n)} for n in (2, 1)
+            ]
             if tenant not in cursors:
-                plain = check("POST", table + "/query", json={"fields": ["label"]})
+                plain = check(
+                    "POST", table + "/query", json={"fields": ["label"], "limit": 1}
+                )
                 cursors[tenant] = plain["responses"][0]["hits"]["hits"][0]["_sort"]
                 assert cursors[tenant] == [key]
-            assert row["account"] == row["label"] == tenant
-            hits = page["responses"][0]["hits"]
-            assert hits["total"]["value"] == 1
-            assert hits["hits"][0]["_source"] == {"label": tenant}
-        else:
-            # A cursor issued before restore must not revive a revoked read.
-            check(
-                "POST",
-                table + "/query",
-                json={"fields": ["label"], "search_after": cursors[tenant]},
-            )
+        # This cursor has two more rows. An empty result cannot mask denial.
+        continuation = check(
+            "POST",
+            table + "/query",
+            json={"fields": ["label"], "search_after": cursors[tenant]},
+        )
+        if allowed:
+            assert [
+                hit["_source"] for hit in continuation["responses"][0]["hits"]["hits"]
+            ] == [{"label": label(tenant, n)} for n in (1, 2)]
 
     def verify(endpoints, *, withdrawn, deny_all=False):
         def read(base, tenant):
@@ -5210,7 +5248,9 @@ def _operator_cluster_restore(c, tmp_path, monkeypatch, *, live, protected):
                 assert response.status_code == 403 and "rows" not in response.json()
             else:
                 assert response.status_code == 200, response.text[:200]
-                assert response.json()["rows"] == [[tenant, tenant]]
+                assert sorted(response.json()["rows"]) == [
+                    [tenant, label(tenant, n)] for n in range(3 if protected else 1)
+                ]
             return True
 
         for base in endpoints:
@@ -5248,7 +5288,9 @@ def _operator_cluster_restore(c, tmp_path, monkeypatch, *, live, protected):
         groups = _placed_raft_groups(c)
     quiesce()
     if protected:
-        check_restore = _tenant_replica_envelopes(c, groups, revoked.encode(), tmp_path)
+        check_restore = _tenant_replica_envelopes(
+            c, groups, (revoked, prefix), tmp_path
+        )
     # Exclude only the fixture's open stdout/stderr handles. Preserve all
     # database files, including any storage or replication logs.
     process_logs = set(c.metadata_log_paths + c.data_log_paths)

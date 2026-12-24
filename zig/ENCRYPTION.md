@@ -13677,16 +13677,21 @@ the image. Before reopening the restored files, the Raft and QuePaxa
 collectors reconcile the original pins against all three data roots.
 Each root has two table primaries, two change journals, two consensus
 WALs, two group projections, a root projection and a transaction session
-store. The test checks all 30 store IDs for uniqueness and scans the data
-roots for the grant key in raw and base64 forms.
+store. The test checks all 30 store IDs for uniqueness. Before backup and
+after restore it scans each data root and its voter-specific siblings,
+including staging files, for the grant key and a random document label
+prefix in raw and base64 forms.
 
 The fixture withdraws a grant after the backup. Restoring an older enabled
 row must not restore access. The operator changes the trusted gateway
 secret and grant epoch and checks that the old assertion and both restored
 grants fail. An independent ML-DSA-87 issuer then authorizes only the
 remaining reader. The test repeats reissue, revokes the second reader and
-checks denial again. It exercises SQL, point reads, a vector query, a saved
-document cursor and change polling on all three serving endpoints.
+checks denial again. Each tenant has three documents with distinct vector
+scores. On all three endpoints the test checks SQL row counts and cosine
+ordering, the top two vector results, point reads and change polling.
+It saves the first document cursor before backup and requires both
+remaining rows for an authorized reader and HTTP 403 after withdrawal.
 
 Both protected cases passed locally with CLI SHA-256 prefix
 `babc762090d2805f`. This tests stopped deployment copies with the same
