@@ -88,7 +88,6 @@ def run(argv=None):
     action.add_argument("--cancel", action="store_true")
     action.add_argument("--reclaim", action="store_true")
     args = parser.parse_args(argv)
-    directory = args.directory.resolve(strict=True)
     mount = {}
     if args.directory_owner is not None or args.directory_keyring is not None:
         if (
@@ -106,14 +105,15 @@ def run(argv=None):
         plan_sources = pin_file(args.plan)
         plan = read_document(plan_sources)
         migration = lifecycle._validate(plan) == "migrate"
-    store = managed.store_identity(
-        directory,
+    store_pin = managed.StorePin(
+        args.directory,
         args.directory_owner,
         migration=migration,
         preview=args.command == "advance" and args.dry_run,
     )
+    directory = store_pin.directory
     if args.command != "inspect":
-        flags = dict(store=store)
+        flags = dict(store=store_pin.identity)
         if args.command == "verify":
             flags["verify_phase"] = args.phase
         else:
@@ -131,6 +131,7 @@ def run(argv=None):
                     )
                     if not current_generations(plan_sources):
                         raise ValueError("managed plan changed during preview")
+                    store_pin.check(preview=True)
                     pin.check()
                     return preview
     options, operator, observed = managed_inputs(
@@ -145,11 +146,7 @@ def run(argv=None):
     def check():
         if not current_generations(observed):
             raise ValueError("managed authority changed during operation")
-        if (
-            managed.store_identity(directory, args.directory_owner, migration=migration)
-            != store
-        ):
-            raise ValueError("managed store changed during operation")
+        store_pin.check()
 
     def checked(result):
         check()

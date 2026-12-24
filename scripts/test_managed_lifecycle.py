@@ -2909,3 +2909,141 @@ def test_fleet_admits_durable_member_receipts_before_open(tmp_path, monkeypatch,
     assert path.read_bytes() == original
     assert call()["pending_rows"] == 4
     step.assert_called_once()
+
+
+@pytest.mark.parametrize("target", ["single", "active", "peer"])
+@pytest.mark.parametrize(
+    "fault", ["replace", "remove", "create_then_replace", "create"]
+)
+def test_migration_pins_table_mounts_for_entire_invocation(
+    tmp_path, monkeypatch, target, fault
+):
+    import managed_lifecycle
+
+    fleet, _, state = mock_fleet(tmp_path)
+    source = tmp_path / "source"
+    source.write_bytes(b"fixture")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    plan = tmp_path / "rotate"
+    plan.write_text(
+        json.dumps(
+            dict(
+                operation="migrate",
+                table="docs",
+                schema={"storage_mode": "protected_document"},
+                source=str(source),
+                source_sha256=digest,
+            )
+        )
+    )
+    tables = tmp_path / ("right" if target == "peer" else "left") / "embedded/tables"
+    if fault in {"replace", "remove"}:
+        tables.mkdir()
+
+    checkpoint = state / "members/0.json" if target != "single" else state / "receipt"
+
+    def call():
+        if target != "single":
+            return fleet()
+        return managed_lifecycle.run(
+            [
+                "--directory",
+                str(tmp_path / "left"),
+                "--operator-secret-file",
+                str(tmp_path / "secret"),
+                "--options",
+                str(tmp_path / "options"),
+                "advance",
+                "--plan",
+                str(plan),
+                "--checkpoint",
+                str(checkpoint),
+            ]
+        )
+
+    af = Mock()
+    db = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+
+    def open_store(*args, **kwargs):
+        if fault.startswith("create"):
+            tables.mkdir()
+        return nullcontext(db)
+
+    def stage(*args, **kwargs):
+        assert kwargs["stage_only"]
+        if fault != "create":
+            tables.rename(tmp_path / "displaced")
+            if fault != "remove":
+                tables.mkdir()
+        return dict(rows=1, file_id="ab" * 16, source_sha256=digest)
+
+    af.open.side_effect = open_store
+    db.migrate_plaintext_table.side_effect = stage
+    if fault == "create":
+        result = call()
+        assert result["phase"] == ("staged" if target == "single" else "running")
+        assert json.loads(checkpoint.read_bytes())["phase"] == "staged"
+        # The ephemeral mount must not become part of the durable plan.
+        if target != "single":
+            assert fleet("--dry-run")["pending_file_id"] == "ab" * 16
+    else:
+        with pytest.raises(ValueError, match="managed store changed"):
+            call()
+        assert json.loads(checkpoint.read_bytes())["phase"] == "planned"
+        if target != "single":
+            assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+    db.migrate_plaintext_table.assert_called_once()
+
+
+@pytest.mark.parametrize("mount", ["directory", "fleet", "state", "directory_keyring"])
+def test_fleet_rechecks_configured_mount_and_target_at_publication(
+    tmp_path, monkeypatch, mount
+):
+    import managed_fleet
+
+    call, rows, state = mock_fleet(tmp_path)
+    alias = tmp_path / mount
+    if mount == "directory":
+        rows[1]["directory"] = mount
+        alias.symlink_to("right", target_is_directory=True)
+    elif mount == "fleet":
+        alias.symlink_to("roster")
+    elif mount == "state":
+        state.rename(tmp_path / "cursor")
+        state = tmp_path / "cursor"
+        alias.symlink_to(state, target_is_directory=True)
+    else:
+        rows[1].update(directory_owner="right", directory_keyring=mount)
+        original = tmp_path / "keys"
+        original.mkdir()
+        (original / "root").write_text("{}")
+        alias.symlink_to(original / "root")
+
+    def swap(**kwargs):
+        alias.unlink()
+        if mount == "directory":
+            alias.symlink_to("left", target_is_directory=True)
+        elif mount == "fleet":
+            # Keep the original plan untouched and rebind only the mount.
+            alias.write_bytes((tmp_path / "roster").read_bytes())
+        elif mount == "state":
+            alias.mkdir(mode=0o700)
+        else:
+            # The mount still names the same inode but its original resolved
+            # target now holds a different file with identical bytes.
+            moved = tmp_path / "moved"
+            original.rename(moved)
+            alias.symlink_to(moved / "root")
+            original.mkdir()
+            (original / "root").write_bytes(alias.read_bytes())
+        return dict(phase="copying", rows=2)
+
+    step = Mock(side_effect=swap)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    with pytest.raises(
+        ValueError, match="authority changed|store changed|directory changed"
+    ):
+        call()
+    assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+    step.assert_called_once()

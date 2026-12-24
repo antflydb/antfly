@@ -104,9 +104,10 @@ def _binary(value):
     return value.encode() if isinstance(value, str) else bytes(value)
 
 
-def store_identity(directory, owner, *, migration=False, preview=False, occupied=None):
+def _observe_store(directory, owner, *, migration, preview, occupied):
     """Bind mounted storage separately from its enclosing directory."""
     roots = []
+    tables = None
     for name in (".", "embedded", "embedded/tables"):
         try:
             info = (directory / name).lstat()
@@ -125,9 +126,55 @@ def store_identity(directory, owner, *, migration=False, preview=False, occupied
             occupied.add(identity)
         # A migration may create the tables directory between steps. Its
         # staged file ID and digest bind that publication independently.
-        if name != "embedded/tables" or not migration:
+        if name == "embedded/tables" and migration:
+            tables = identity
+        else:
             roots.append(identity)
-    return dict(directory=str(directory), owner=owner, roots=roots)
+    return dict(directory=str(directory), owner=owner, roots=roots), tables
+
+
+class StorePin:
+    """Keep a durable store identity and the mounts observed during this invocation."""
+
+    def __init__(
+        self, directory, owner, *, migration=False, preview=False, occupied=None
+    ):
+        self.mount = Path(directory).absolute()
+        self.directory = self.mount.resolve(strict=True)
+        self.owner = owner
+        self.migration = migration
+        self.identity, self.tables = self._observe(occupied, preview)
+
+    def _observe(self, occupied, preview):
+        if (
+            self.mount != self.directory
+            and self.mount.resolve(strict=True) != self.directory
+        ):
+            raise ValueError("managed store changed during operation")
+        return _observe_store(
+            self.directory,
+            self.owner,
+            migration=self.migration,
+            preview=preview,
+            occupied=occupied,
+        )
+
+    def check(self, occupied=None, *, preview=False):
+        identity, tables = self._observe(occupied, preview)
+        # Once native migration creates this directory, a later SDK call
+        # must still see that mount, including on a different fleet member.
+        if identity != self.identity or (
+            self.tables is not None and tables != self.tables
+        ):
+            raise ValueError("managed store changed during operation")
+        self.tables = tables
+
+
+def store_identity(directory, owner, *, migration=False, preview=False, occupied=None):
+    identity, _ = _observe_store(
+        directory, owner, migration=migration, preview=preview, occupied=occupied
+    )
+    return identity
 
 
 def _completed_reclaims(pairs, secret, store, sources):

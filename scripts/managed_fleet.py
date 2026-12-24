@@ -33,28 +33,17 @@ from recovery.generations import current_generations, recovery_generation
 
 @dataclass
 class Member:
-    directory: Path
-    identity: dict
+    store: managed.StorePin
     plan: dict
     options: dict
     operator: Path
     mount: dict
     checkpoint: Path
 
-    def check(self, occupied=None):
-        if (
-            managed.store_identity(
-                self.directory,
-                self.mount.get("directory_owner"),
-                migration=self.plan["operation"] == "migrate",
-                occupied=occupied,
-            )
-            != self.identity
-        ):
-            raise ValueError("managed store changed during rollout")
-
     def progress(self):
-        initial = lifecycle._initial(self.plan, self.plan["operation"], self.identity)
+        initial = lifecycle._initial(
+            self.plan, self.plan["operation"], self.store.identity
+        )
         return lifecycle._load(self.checkpoint, read_secret(self.operator), initial)
 
     def verify(self, expected, check_current):
@@ -77,16 +66,16 @@ class Member:
         verify_phase=None,
         checkpoint_pin=None,
     ):
-        self.check()
+        self.store.check()
         return lifecycle.advance_offline(
-            self.directory,
+            self.store.directory,
             self.mount,
             self.options,
             self.plan,
             self.checkpoint,
             operator_secret=read_secret(self.operator),
-            store=self.identity,
-            check_current=check_current or self.check,
+            store=self.store.identity,
+            check_current=check_current or self.store.check,
             checkpoint_pin=checkpoint_pin,
             reclaim=reclaim,
             cancel=cancel,
@@ -126,14 +115,17 @@ def roster(path, state, observed, targets):
         ):
             raise ValueError("invalid managed fleet member")
         base = path.parent
-        directory = (base / row["directory"]).resolve(strict=True)
         owner = row.get("directory_owner")
         plan_path = base / row["plan"]
         plan = plan_document(plan_path)
         kind = lifecycle._validate(plan)
-        identity = managed.store_identity(
-            directory, owner, migration=kind == "migrate", occupied=identities
+        store = managed.StorePin(
+            base / row["directory"],
+            owner,
+            migration=kind == "migrate",
+            occupied=identities,
         )
+        directory = store.directory
         if directory in ancestors or roots.intersection(directory.parents):
             raise ValueError("duplicate or nested managed store")
         roots.add(directory)
@@ -159,12 +151,13 @@ def roster(path, state, observed, targets):
         mount = {}
         if owner:
             keyring = base / row["directory_keyring"]
-            observed.append(recovery_generation(keyring))
+            pins = pin_file(keyring)
+            observed.append(pins[0])
+            targets.extend(pins[1:])
             mount = dict(directory_owner=owner, directory_keyring=keyring)
         members.append(
             Member(
-                directory,
-                identity,
+                store,
                 plan,
                 options,
                 operator,
@@ -265,10 +258,14 @@ def run(argv=None):
     args = parser.parse_args(argv)
     state = args.state_dir.resolve(strict=True)
     control = state / "fleet.json"
-    observed = [recovery_generation(args.operator_secret_file)]
+    operator_pins = pin_file(args.operator_secret_file)
+    observed = [operator_pins[0]]
     secret = read_secret(args.operator_secret_file)
-    targets = []
-    members = roster(args.plan.resolve(strict=True), state, observed, targets)
+    # Preserve the existing plan-relative base and durable digest. Also
+    # monitor the path the operator supplied if it points through a mount.
+    plan_pins = pin_file(args.plan)
+    targets = [*operator_pins[1:], *plan_pins]
+    members = roster(plan_pins[-1][0], state, observed, targets)
     kind = members[0].plan["operation"]
     if (args.reclaim and kind != "retire") or (args.cancel and kind != "rotate"):
         raise ValueError("invalid fleet action")
@@ -285,7 +282,7 @@ def run(argv=None):
                 inputs[name] = hashlib.file_digest(source, "sha256").hexdigest()
     observed = list(dict.fromkeys([*observed, *targets]))
     binding = canonical_json_sha256(
-        {"stores": [member.identity for member in members], "inputs": inputs}
+        {"stores": [member.store.identity for member in members], "inputs": inputs}
     )
 
     if args.expect_plan_sha256 is not None and binding != args.expect_plan_sha256:
@@ -296,10 +293,12 @@ def run(argv=None):
             raise ValueError("fleet authority changed during rollout")
         occupied = set()
         for member in members:
-            member.check(occupied)
+            member.store.check(occupied)
         if state_identity in occupied:
             raise ValueError("keep fleet state separate from stores")
         lifecycle.check_fleet_directory(state, state_info)
+        if not os.path.samestat(args.state_dir.stat(), state_info):
+            raise ValueError("fleet state directory changed during rollout")
 
     fd = os.open(state, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
@@ -424,7 +423,7 @@ def run(argv=None):
                 table=members[0].plan["table"],
                 targets=[
                     dict(
-                        store=canonical_json_sha256(m.identity),
+                        store=canonical_json_sha256(m.store.identity),
                         plan_sha256=canonical_json_sha256(m.plan),
                         checkpoint=str(m.checkpoint.relative_to(state)),
                         progress=None

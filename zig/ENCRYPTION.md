@@ -14237,6 +14237,17 @@ runs, the runner leaves the previous cursor intact. Restore the approved
 inputs and retry to reconcile native progress. Fleet checks include the
 other members' plans even when only one member is advancing.
 
+The [managed store check](../scripts/recovery/managed.py) tracks the
+configured directory and its resolved target throughout each invocation.
+A migration can create `embedded/tables` during staging. The runner pins
+that directory's device and inode as soon as it observes the directory,
+including on idle fleet members. Removing or replacing it before the next
+check stops progress. These invocation-local pins stay out of the durable
+migration plan so the same approval works across initial creation and
+resume. The staged file ID, source digest and row count still have to
+match. Fleet execution also rechecks the original plan and state paths,
+the operator secret and the resolved directory keyring mounts.
+
 Use [managed_fleet.py](../scripts/managed_fleet.py) when the maintenance
 host can mount every directory in the approved roster. Keep writers stopped
 for the entire operation. Each member uses the single-store plan described
