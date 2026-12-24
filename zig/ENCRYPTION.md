@@ -18916,14 +18916,18 @@ For ordinary encrypted data voters the
 [placement reader](pkg/antfly/src/internal/raft_placement.zig) holds the
 placement and Raft locks while serializing one observation. The
 [operator collector](../scripts/recovery/raft_placement.py) visits every
-member of the voter union under a shared deadline. The local test opened
-four HTTP listeners during each paused stage and compared all seven
-authenticated responses with the direct WAL observations. It checked that
-absent or invalid credentials, the wrong voter, a demoted learner and
-invalid request bodies could not obtain evidence. This exercised loopback
-HTTP with fixture placements and a temporary service identity. Deployed
-peer authentication, transport and collection during automatic joint
-exit remain unqualified.
+member of the voter union under a shared deadline. The local test keeps
+four HTTP listeners open across the transition. It captures joint evidence
+before releasing the leader to reconcile, then forces a busy response
+while the Raft locks are held. The collector discards incomplete rounds
+and retries under the original deadline. The leader proposes the exit
+once and a subsequent reconciliation checks convergence. The test compares
+all seven authenticated reports with the direct WAL observations and
+checks the separately pinned joint capture against the same stable exit.
+It also checks credentials, voter identity, learner exclusion and request
+validation. This fixture controls the timing of joint collection. It does
+not qualify unattended capture before a fast automatic exit, deployed
+peer authentication or hosted transport.
 
 Synthetic Raft and QuePaxa receipts cover a restart during joint consensus
 and a handoff completed between restarts. The stable snapshot adapter

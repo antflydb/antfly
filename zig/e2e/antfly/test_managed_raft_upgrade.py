@@ -89,7 +89,7 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
     managed_raft_driver, tmp_path, monkeypatch
 ):
     monkeypatch.syspath_prepend(str(ZIG_ROOT.parent / "scripts"))
-    from recovery.raft_placement import ENDPOINT, collect
+    from recovery.raft_placement import ENDPOINT, PlacementBusy, collect
 
     # Use a throwaway service identity for this loopback fixture only.
     monkeypatch.setenv("ANTFLY_INTERNAL_SERVICE_SECRET", os.urandom(32).hex())
@@ -132,6 +132,11 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
                 connection.request(method, path, body, headers)
                 response = connection.getresponse()
                 data = response.read(max_bytes + 1)
+                if response.status == 503 and expected == 200:
+                    assert data == b"Raft placement unavailable"
+                    if "outgoing" not in stage["groups"]["3021"]:
+                        (tmp_path / "stable.busy").touch()
+                    raise PlacementBusy()
                 assert response.status == expected, (response.status, data)
                 if expected == 200:
                     assert response.getheader("Cache-Control") == "no-store"
@@ -139,6 +144,7 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
             finally:
                 connection.close()
 
+        reports = collect(stage, request, timeout=15)
         # Legacy unauthenticated ingress is enabled on the fixture. The
         # endpoint itself must still require an authenticated service.
         for node, body, expected, auth in (
@@ -171,7 +177,7 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
                 max_bytes=4096,
                 expected=409,
             )
-        return collect(stage, request, timeout=15)
+        return reports
 
     rows = []
     with (tmp_path / "driver.log").open("w+") as log:
@@ -196,11 +202,19 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
                     except (FileNotFoundError, json.JSONDecodeError):
                         time.sleep(0.02)
                         continue
+                    if label == "stable":
+                        assert urls == json.loads((tmp_path / "joint").read_bytes())
                     rows.append(read_stage(urls, stage))
+                    if label == "joint":
+                        joint_path = tmp_path / "joint-reports"
+                        data = json.dumps(rows[0]).encode()
+                        joint_path.write_bytes(data)
+                        joint_pin = hashlib.sha256(data).hexdigest()
                     (tmp_path / (label + ".done")).touch()
                     break
                 else:
                     pytest.fail((tmp_path / "driver.log").read_text())
+            assert (tmp_path / "stable.busy").exists()
             assert process.wait(timeout=45) == 0, (tmp_path / "driver.log").read_text()
         finally:
             if process.poll() is None:
@@ -213,7 +227,7 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
         assert [name for name, _ in captured] == ["joint", "stable"]
         assert rows == [json.loads(raw) for _, raw in captured]
 
-    def verify(reports):
+    def verify(reports, *extra):
         args = [
             sys.executable,
             str(ZIG_ROOT.parent / "scripts/verify_raft_placement.py"),
@@ -230,10 +244,21 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
                     hashlib.sha256(data).hexdigest(),
                 ]
             )
-        return subprocess.run(args, capture_output=True, text=True, timeout=30)
+        return subprocess.run(
+            [*args, *extra], capture_output=True, text=True, timeout=30
+        )
 
     result = verify(json.dumps(rows))
     assert result.returncode == 0, result.stderr
+    resumed = verify(
+        json.dumps(rows[1]),
+        "--joint-reports",
+        str(joint_path),
+        "--joint-reports-sha256",
+        joint_pin,
+    )
+    assert resumed.returncode == 0, resumed.stderr
+    assert resumed.stdout == result.stdout
     joint, stable = [
         stage["committed_placements"]["3021"] for stage in json.loads(result.stdout)
     ]

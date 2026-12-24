@@ -3758,16 +3758,21 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
                 if (ready) break;
                 try sleepForNanos(std.time.ns_per_ms);
             } else return error.EncryptedQuorumDidNotConverge;
-            try reportPlacement(peers, alloc, .swapping, membership_index);
         }
 
         fn swapIntent(id: u64) @import("reconciler.zig").PlacementIntent {
             return .{ .record = .{ .group_id = group, .replica_id = id, .local_node_id = id }, .peer_node_ids = &all_nodes };
         }
 
-        // Let the operator fixture collect the same cut via the production
-        // HTTP handlers while all four consensus loops are paused.
-        fn servePlacement(peers: []@This(), alloc: std.mem.Allocator, label: []const u8, directory: []const u8) !void {
+        fn targetIntent(id: u64) @import("reconciler.zig").PlacementIntent {
+            var intent = swapIntent(id);
+            intent.peer_node_ids = &.{ 1, 2, 4 };
+            intent.learner_node_ids = &.{3};
+            return intent;
+        }
+
+        // Keep the operator endpoints live across the reconciliation round.
+        fn servePlacement(peers: []@This(), alloc: std.mem.Allocator, directory: []const u8) !void {
             const Api = @import("../api/http_server.zig").ApiHttpServer;
             const Runtime = @import("../api/http_test_runtime.zig").Runtime;
             const Owner = struct {
@@ -3788,7 +3793,7 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
                 api.deinit();
             };
             for (peers, 0..) |*peer, i| {
-                owners[i] = .{ .last_data_raft_local_intents = .{swapIntent(i + 1)}, .data_raft = &peer.sim.?.runtime.svc };
+                owners[i] = .{ .last_data_raft_local_intents = .{targetIntent(i + 1)}, .data_raft = &peer.sim.?.runtime.svc };
                 servers[i] = Api.init(a, .{
                     .internal_service_secret = secret,
                     .internal_service_issuer = issuer,
@@ -3802,9 +3807,28 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
                 count += 1;
                 urls[i] = try listeners[i].baseUri(alloc);
             }
-            const path = try std.fs.path.join(alloc, &.{ directory, label });
-            const done = try std.fmt.allocPrint(alloc, "{s}.done", .{path});
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.json.Stringify.valueAlloc(alloc, &urls, .{}) });
+            const endpoints = try std.json.Stringify.valueAlloc(alloc, &urls, .{});
+            const cwd = std.Io.Dir.cwd();
+            try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(alloc, &.{ directory, "joint" }), .data = endpoints });
+            try waitForCollector(alloc, directory, "joint.done");
+            {
+                // Hold the same exclusion as a live control pass. The client
+                // must see a busy response before we let the proposal proceed.
+                var locked: usize = 0;
+                defer for (owners[0..locked]) |*owner| owner.data_raft_mutex.unlock();
+                for (&owners) |*owner| {
+                    if (!owner.data_raft_mutex.tryLock()) return error.UnexpectedPlacementReader;
+                    locked += 1;
+                }
+                try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(alloc, &.{ directory, "stable" }), .data = endpoints });
+                try waitForCollector(alloc, directory, "stable.busy");
+                try settleSwap(peers, alloc, true);
+            }
+            try waitForCollector(alloc, directory, "stable.done");
+        }
+
+        fn waitForCollector(alloc: std.mem.Allocator, directory: []const u8, label: []const u8) !void {
+            const done = try std.fs.path.join(alloc, &.{ directory, label });
             for (0..3000) |_| {
                 std.Io.Dir.cwd().access(io, done, .{}) catch |err| switch (err) {
                     error.FileNotFound => {
@@ -3842,7 +3866,6 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
             const json = try std.json.Stringify.valueAlloc(alloc, reports[0..count], .{});
             const label = if (phase == .swapping) "joint" else "stable";
             std.debug.print("\nantfly-raft-{s}-reports {s}\n", .{ label, json });
-            if (std.c.getenv("ANTFLY_TEST_RAFT_PLACEMENT_DIR")) |dir| try servePlacement(peers, alloc, label, std.mem.span(dir));
         }
 
         fn replaceVoter(peers: []@This(), alloc: std.mem.Allocator, phase: EncryptedQuorumCut, restart: bool) !void {
@@ -3880,14 +3903,27 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
             // pair (1,4) can publish a row until the other voters resume.
             try checkJointWrite(peers, .swapping, 2, "outgoing");
             try checkJointWrite(peers, .swapping, 3, "incoming");
-            if (phase == .swapped) {
-                const exit_index = leader.raftStatus(group).?.last_index + 1;
-                try leader.proposeConfChangeV2(group, .{});
-                try waitForCut(peers, .swapped, "incoming", marker ++ "-incoming");
-                try leader.propose(group, "put:successor=" ++ marker ++ "-successor");
-                try waitForCut(peers, .swapped, "successor", marker ++ "-successor");
-                if (restart) try reportPlacement(peers, alloc, .swapped, exit_index);
+            if (phase != .swapped) return;
+            if (restart) {
+                try reportPlacement(peers, alloc, .swapping, membership_index);
+                if (std.c.getenv("ANTFLY_TEST_RAFT_PLACEMENT_DIR")) |dir|
+                    return servePlacement(peers, alloc, std.mem.span(dir));
             }
+            try settleSwap(peers, alloc, restart);
+        }
+
+        fn settleSwap(peers: []@This(), alloc: std.mem.Allocator, restart: bool) !void {
+            const leader = &peers[0].sim.?;
+            const exit_index = leader.raftStatus(group).?.last_index + 1;
+            const result = try leader.runtime.svc.host.reconcileMembershipOnly(&.{targetIntent(1)});
+            try std.testing.expectEqual(@as(usize, 1), result.membership_proposals);
+            try waitForCut(peers, .swapped, "incoming", marker ++ "-incoming");
+            const replay = try leader.runtime.svc.host.reconcileMembershipOnly(&.{targetIntent(1)});
+            try std.testing.expectEqual(@as(usize, 1), replay.membership_converged);
+            try std.testing.expectEqual(@as(usize, 0), replay.membership_proposals);
+            try leader.propose(group, "put:successor=" ++ marker ++ "-successor");
+            try waitForCut(peers, .swapped, "successor", marker ++ "-successor");
+            if (restart) try reportPlacement(peers, alloc, .swapped, exit_index);
         }
 
         fn waitForCut(peers: []@This(), phase: EncryptedQuorumCut, key: []const u8, value: []const u8) !void {
