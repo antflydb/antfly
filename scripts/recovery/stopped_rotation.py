@@ -35,9 +35,22 @@ from .envelope_rotation import (
 from .evidence import VerificationError, unique_fields
 from .generations import current_generations
 from .retained_inventory import directory_envelope_members
+from .quepaxa_journals import check_result_journals, require_transfer_coverage
 
 
-def reconcile_logged(args, root, fd, *, targets, spec, inspect_mount, rewrap, family):
+def reconcile_logged(
+    args,
+    root,
+    fd,
+    *,
+    targets,
+    spec,
+    inspect_mount,
+    rewrap,
+    family,
+    packages=(),
+    audit_transfers=None,
+):
     cli = pin_executable(args.antfly)
     binary = cli[-1][0]
     require(re.fullmatch("[0-9a-f]{32}", args.incarnation), "invalid incarnation")
@@ -96,6 +109,9 @@ def reconcile_logged(args, root, fd, *, targets, spec, inspect_mount, rewrap, fa
             required <= envelopes and not snapshots,
             "incomplete or unexpected voter storage",
         )
+        require_transfer_coverage(generations, packages)
+        if family == "consensus":
+            check_result_journals(root, generations, targets.values())
         mount = inspect_mount(root, generations, envelopes)
         if "mount_sha256" in spec:
             require(mount == spec["mount_sha256"], "rotation mount changed")
@@ -104,6 +120,13 @@ def reconcile_logged(args, root, fd, *, targets, spec, inspect_mount, rewrap, fa
         return generations
 
     generations = snapshot()
+    if audit_transfers:
+        audit_transfers(binary, generations, pins, spec)
+        require(
+            all(not p.resolve(strict=True).is_relative_to(root) for p in pins),
+            "keep recovery inputs outside voter root",
+        )
+        require(snapshot() == generations, "changed transfer inputs")
     # Bind the stopped payload across invocations without reading the WAL.
     # Replacing an envelope also updates its parent directory's timestamps.
     target_envelopes = set(paths.values())

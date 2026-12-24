@@ -21,8 +21,9 @@ from pathlib import Path
 import re
 
 from .envelope_rotation import DIGEST, audit_envelope, check_store_controls, keyring_ids
-from .key_dependency import EnvelopeDependency
+from .key_dependency import EnvelopeDependency, quepaxa_generation
 from .quepaxa import Shard, data_directories
+from .retained_inventory import match_history_pin
 
 
 @dataclass(frozen=True)
@@ -53,13 +54,39 @@ def _targets(plan):
     if [s.group for s in shards] != sorted({s.group for s in shards}):
         raise ValueError("expected sorted unique consensus rotation shards")
     # The primary, change journal and transaction sessions rotate separately.
-    return {
+    targets = {
         target.path: target
         for target in data_directories(
             plan["node"], plan["incarnation"].encode().hex(), plan["root_id"], shards
         )
         if target.role in ("wal", "data")
     }
+    if "compactions" in plan:
+        packages = plan["compactions"]
+        if not isinstance(packages, dict) or not packages:
+            raise ValueError("invalid compaction roster")
+        for name, audit in packages.items():
+            if not isinstance(audit, dict) or audit.keys() != {
+                "quepaxa_generation",
+                "quepaxa_package_sha256",
+                "quepaxa_transfer",
+            }:
+                raise ValueError("invalid compaction evidence")
+            pin = quepaxa_generation(audit)
+            if not isinstance(name, str) or name != str(Path(name)):
+                raise ValueError("invalid compacted WAL path")
+            original = (
+                name if pin["id"] is None else str(Path(name).parent.parent / "wal")
+            )
+            target = targets.pop(original, None)
+            if target is None or target.role != "wal" or name in targets:
+                raise ValueError("unexpected compacted WAL")
+            match_history_pin(
+                dict(audit, owner=target.owner, path=str(Path(name) / "directory.key")),
+                audit,
+            )
+            targets[name] = target._replace(path=name)
+    return targets
 
 
 def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
@@ -67,7 +94,7 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
     root = Path(pin["root"])
     if (
         not isinstance(plan, dict)
-        or plan.keys()
+        or plan.keys() - {"compactions"}
         != {
             "version",
             "root",
@@ -148,6 +175,16 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
             raise ValueError("missing consensus rotation audit")
         row = receipts[key["ref"]]
         audit_envelope(key, row, target.owner, after, new)
+        package = plan.get("compactions", {}).get(name)
+        if package is not None:
+            match_history_pin(key, package)
+            actual = {field: row.get(field) for field in package}
+            if json.dumps(actual, sort_keys=True) != json.dumps(
+                package, sort_keys=True
+            ):
+                raise ValueError("compaction evidence changed after rotation")
+        elif "quepaxa_generation" in key or "quepaxa_generation" in row:
+            raise ValueError("unplanned compaction")
         marker = plan["wal_protection"][name]
         if (
             not isinstance(marker, str)

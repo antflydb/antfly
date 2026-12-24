@@ -458,6 +458,8 @@ jobs:
             scripts/test_collect_quepaxa_catalog_inventory.py \
             scripts/test_collect_quepaxa_data_inventory.py \
             scripts/test_quepaxa_history.py \
+            scripts/test_quepaxa_journals.py \
+            scripts/test_compacted_dependencies.py \
             scripts/collect_raft_snapshot_inventory.py \
             scripts/collect_vector_inventory.py \
             scripts/test_collect_vector_inventory.py \
@@ -2350,7 +2352,7 @@ jobs:
           ANTFLY_BIN: zig/zig-out/bin/antfly
           ANTFLY_REQUIRE_KEY_DESCRIPTORS: '1'
         run: >-
-          uv run --no-project --with pytest --with cryptography --with requests python -m pytest -q
+          uv run --no-project --with pytest --with cryptography --with requests --with blake3 python -m pytest -q
           scripts/test_verify_local_backup_recovery.py
           scripts/test_storage_callback_abi.py
           scripts/bench/test_lite_backup_encryption.py
@@ -2378,6 +2380,8 @@ jobs:
           scripts/test_collect_quepaxa_catalog_inventory.py
           scripts/test_collect_quepaxa_data_inventory.py
           scripts/test_quepaxa_history.py
+          scripts/test_quepaxa_journals.py
+          scripts/test_compacted_dependencies.py
           scripts/test_collect_raft_snapshot_inventory.py
           scripts/test_frozen_inventory.py
           scripts/test_verify_retained_backup_keys.py

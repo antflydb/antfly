@@ -49,6 +49,7 @@ from .retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
     RAFT_COHORT_IDS,
+    match_history_pin,
     predecessor_binding,
     predecessor_conflicts,
 )
@@ -235,8 +236,26 @@ def directory_bindings(item, row):
 
 
 def history_bindings(item, row):
-    """Match a QuePaxa ready cut across voters and a manifest across mirrors."""
-    if "quepaxa_history" in item:
+    """Match QuePaxa journal cuts, selectors and transfer images across mirrors."""
+    if "quepaxa_generation" in item or "quepaxa_generation" in row:
+        match_history_pin(item, row)
+        pin = item["quepaxa_generation"]
+        package = quepaxa_package_digest(row)
+        # Rewrapping a WAL changes its envelope, never its selection or snapshot.
+        if pin["id"] is None:
+            yield ("quepaxa_successor", item["owner"]), (pin, package)
+            yield (
+                package,
+                ("quepaxa_package", str(pin["group"]), row["quepaxa_transfer"]),
+            )
+            return
+        yield ("quepaxa_generation", item["owner"], pin["id"]), pin["selector_sha256"]
+        yield (
+            ("quepaxa_selector", pin["selector_sha256"]),
+            (item["owner"], pin, package),
+        )
+        yield package, ("quepaxa_package", str(pin["group"]), row["quepaxa_transfer"])
+    elif "quepaxa_history" in item:
         owner = item["owner"]
         history = item["quepaxa_history"]
         group = owner.split("/")[3]

@@ -965,10 +965,70 @@ def transfer_descriptors(copy, *, required=False):
     return _transfer_descriptors(copy, roles, owner[2], "raft")
 
 
+def quepaxa_generation(copy):
+    """Validate the selected journal identity on both inventories and native rows."""
+    if "quepaxa_generation" not in copy:
+        return None
+    pin = copy["quepaxa_generation"]
+    if isinstance(pin, dict) and pin.get("id") is None:
+        if (
+            "quepaxa_history" in copy
+            or pin.keys()
+            != {
+                "id",
+                "selector_sha256",
+                "cut_index",
+                "cut_hash",
+                "snapshot_hash",
+                "snapshot_index",
+                "group",
+                "transfer_scope",
+            }
+            or any(
+                pin[key] is not None
+                for key in ("selector_sha256", "cut_index", "cut_hash")
+            )
+            or not isinstance(pin["snapshot_hash"], str)
+            or not re.fullmatch("[0-9a-f]{64}", pin["snapshot_hash"])
+            or not valid_transfer_scope(pin["transfer_scope"])
+            or any(
+                type(pin[k]) is not int or not 0 < pin[k] < 2**64
+                for k in ("snapshot_index", "group")
+            )
+        ):
+            raise ValueError("invalid QuePaxa successor pin")
+        return pin
+    digests = {"id": 32, "selector_sha256": 64, "snapshot_hash": 64, "cut_hash": 64}
+    if (
+        "quepaxa_history" in copy
+        or not isinstance(pin, dict)
+        or pin.keys()
+        != {*digests, "snapshot_index", "cut_index", "transfer_scope", "group"}
+        or any(
+            not isinstance(pin[field], str)
+            or not re.fullmatch(f"[0-9a-f]{{{width}}}", pin[field])
+            for field, width in digests.items()
+        )
+        or pin["selector_sha256"] == hashlib.sha256(b"").hexdigest()
+        or not valid_transfer_scope(pin["transfer_scope"])
+        or any(
+            type(pin[field]) is not int or not 0 < pin[field] < 2**64
+            for field in ("snapshot_index", "cut_index", "group")
+        )
+        or pin["snapshot_index"] > pin["cut_index"]
+        or (
+            pin["snapshot_index"] == pin["cut_index"]
+            and pin["snapshot_hash"] != pin["cut_hash"]
+        )
+    ):
+        raise ValueError("invalid QuePaxa generation pin")
+    return pin
+
+
 def quepaxa_package_digest(copy):
-    """A packaged archive has exactly one pinned, nonempty handoff file."""
-    history = copy.get("quepaxa_history", {})
-    if "snapshot_index" not in history:
+    """Each retained snapshot has one pinned, nonempty transfer file."""
+    pin = quepaxa_generation(copy) or copy.get("quepaxa_history", {})
+    if "snapshot_index" not in pin:
         if "quepaxa_package_sha256" in copy:
             raise ValueError("unexpected QuePaxa package digest")
         return None
@@ -983,13 +1043,19 @@ def quepaxa_package_digest(copy):
 
 
 def quepaxa_transfer(copy):
-    """Require native transfer evidence for every pinned history package."""
-    quepaxa_package_digest(copy)
+    """Require native transfer evidence for every pinned snapshot package."""
+    package = quepaxa_package_digest(copy)
     history = copy.get("quepaxa_history")
-    if not history or not (history["compacted"] or "snapshot_index" in history):
+    if package is None and not (history and history["compacted"]):
         if "quepaxa_transfer" in copy:
             raise ValueError("unexpected QuePaxa transfer evidence")
         return {}, {}
+    pin = copy.get("quepaxa_generation") or history
+    if history:
+        group = cut_number(history["ready"], "group")
+        cut = cut_number(history["ready"]["cut"], "index")
+    else:
+        group, cut = pin["group"], pin["cut_index"] or pin["snapshot_index"]
     transfer = copy.get("quepaxa_transfer")
     if (
         not isinstance(transfer, dict)
@@ -1001,15 +1067,14 @@ def quepaxa_transfer(copy):
             "transfer_dependencies",
             "transfer_materialization",
         }
-        or transfer["transfer_scope"] != history["transfer_scope"]
-        or cut_number(transfer, "index") != cut_number(history, "snapshot_index")
-        or transfer["index"] > cut_number(history["ready"]["cut"], "index")
+        or transfer["transfer_scope"] != pin["transfer_scope"]
+        or cut_number(transfer, "index") != cut_number(pin, "snapshot_index")
+        or transfer["index"] > cut
         or transfer["witness_key_id"] is None
         or transfer["primary_key_id"] is None
     ):
         raise ValueError("invalid QuePaxa checkpoint transfer")
     roles = raft_transfer_roles(transfer)
-    group = cut_number(history["ready"], "group")
     return _transfer_descriptors(
         transfer, roles, group, "quepaxa"
     ), raft_transfer_ciphers(transfer, roles, True)

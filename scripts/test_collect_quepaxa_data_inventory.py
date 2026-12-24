@@ -541,3 +541,280 @@ def test_data_register_checks_each_projection_and_historical_copy(tmp_path):
     (old[1] / "data-apply-store/directory.key").write_bytes(b"replacement")
     with pytest.raises(ValueError, match="independent registration"):
         read([old])
+
+
+@pytest.mark.parametrize(
+    "magic,layout",
+    [(magic, None) for magic in (b"QPC2", b"QPC3", b"QPC4", b"QPC5")]
+    + [
+        (magic, layout)
+        for magic in (b"QPC6", b"QPC7")
+        for layout in (b"QRA1", b"QRA2", b"QRA3", b"QRA4")
+    ],
+)
+def test_results_follow_data_voter_without_extra_key(tmp_path, magic, layout):
+    voter = replica(tmp_path, 4)
+    base = collector.collect(SCOPE, [4], SHARDS, [voter])
+    node = voter[1] / "group-13/node-4"
+    write_results(node, magic, layout)
+    assert collector.collect(SCOPE, [4], SHARDS, [voter]) == base
+
+
+def write_results(node, magic=b"QPC7", layout=b"QRA4", *, shard=SHARDS[1]):
+    import struct
+
+    scope = struct.pack("<QQ", shard.group, shard.application)
+    claim = (
+        struct.pack(">Q", 17) + b"c" * 32
+        if magic in (b"QPC3", b"QPC5", b"QPC7")
+        else b""
+    )
+    cursor = magic + scope + struct.pack("<Q", 20) + b"h" * 32 + claim + bytes(32)
+    (node / "quepaxa-applied.v1").write_bytes(cursor)
+    legacy = magic in (b"QPC2", b"QPC3")
+    end = 0
+    if magic in (b"QPC6", b"QPC7"):
+        # Seventeen outcomes span two blocks, including one sparse rejection.
+        end = 17
+        header = layout + scope + struct.pack("<QQ", 0, end) + bytes(64)
+        lengths = {
+            b"QRA1": 84 * end,
+            b"QRA2": 52 * end,
+            b"QRA3": 36 * end + 2 * 74,
+            b"QRA4": 32 * end + 2 * 86 + 4,
+        }
+        (node / "quepaxa-results-prefix.v1").write_bytes(
+            header + bytes(lengths[layout])
+        )
+    tail = node / ("quepaxa-results.v1" if legacy else "quepaxa-results.v2")
+    tail.write_bytes(bytes((20 - end) * (256 if legacy else 128)))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "wrong_owner",
+        "wrong_application",
+        "missing_prefix",
+        "bad_layout",
+        "extra_byte",
+        "short_prefix",
+        "short_tail",
+        "missing_tail",
+        "late_snapshot",
+        "pending",
+    ],
+)
+def test_data_inventory_rejects_inconsistent_archived_journal(tmp_path, fault):
+    voter = replica(tmp_path, 4)
+    node = voter[1] / "group-13/node-4"
+    write_results(node)
+    checkpoint = node / "quepaxa-applied.v1"
+    archive = node / "quepaxa-results-prefix.v1"
+    tail = node / "quepaxa-results.v2"
+    if fault == "wrong_owner":
+        archive.write_bytes(b"QRA4" + bytes(8) + archive.read_bytes()[12:])
+    if fault == "wrong_application":
+        data = bytearray(checkpoint.read_bytes())
+        data[12] += 1
+        checkpoint.write_bytes(data)
+    if fault == "missing_prefix":
+        archive.unlink()
+    if fault == "bad_layout":
+        archive.write_bytes(b"QRA0" + archive.read_bytes()[4:])
+    if fault == "extra_byte":
+        archive.write_bytes(archive.read_bytes() + b"x")
+    if fault == "short_prefix":
+        archive.write_bytes(archive.read_bytes()[:100])
+    if fault == "short_tail":
+        tail.write_bytes(tail.read_bytes()[:-1])
+    if fault == "missing_tail":
+        tail.unlink()
+    if fault == "late_snapshot":
+        data = bytearray(checkpoint.read_bytes())
+        data[67] = 18
+        checkpoint.write_bytes(data)
+    if fault == "pending":
+        checkpoint.write_bytes(b"QPR2" + checkpoint.read_bytes()[4:])
+    with pytest.raises(ValueError, match="QuePaxa"):
+        collector.collect(SCOPE, [4], SHARDS, [voter])
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "quepaxa-compaction-snapshot.v1",
+        "quepaxa-snapshot-download.v1.partial",
+        "quepaxa-learner-source.v1",
+        "quepaxa-handoff-archive.v1",
+        "node-4-learner.partial",
+        "node-4-learner-" + "a" * 64 + ".snapshot",
+    ],
+)
+def test_orphan_snapshot_without_wal_blocks_collection_and_mount(tmp_path, name):
+    from recovery.snapshots import SnapshotPaths
+
+    voter = replica(tmp_path, 4)
+    stage = voter[1] / "group-13"
+    if not name.startswith("node-"):
+        stage = stage / "node-4" / ("quepaxa-wal-" + "a" * 32)
+        stage.mkdir()
+    (stage / name).write_bytes(b"retained envelope")
+    with pytest.raises(ValueError, match="QuePaxa snapshot"):
+        collector.collect(SCOPE, [4], SHARDS, [voter])
+    with pytest.raises(ValueError, match="QuePaxa"):
+        SnapshotPaths().check_history_member(stage / name, False)
+
+
+def compact_voter(voter, shard, magic):
+    from test_quepaxa_journals import selector_bytes
+
+    wal = voter[1] / Shard.wal_path(shard.group, int(voter[0]), shard.epoch)
+    selected = wal.parent / ("quepaxa-wal-" + "01" * 16)
+    selected.mkdir()
+    wal.rename(selected / "wal")
+    selector = selector_bytes(
+        magic,
+        cut_index=17 if magic == b"QWG2" else 20,
+        cut_hash=(b"c" if magic == b"QWG2" else b"h") * 32,
+        snapshot_index=17,
+        snapshot_hash=b"c" * 32,
+    )
+    (wal.parent / "quepaxa-voter-wal.v1").write_bytes(selector)
+    (selected / "quepaxa-compaction-snapshot.v1").write_bytes(b"encrypted snapshot")
+    write_results(wal.parent if magic == b"QWG1" else selected, shard=shard)
+    return selected, selector
+
+
+@pytest.mark.parametrize("magic", [b"QWG1", b"QWG2", b"QWG3"])
+@pytest.mark.parametrize("shard", SHARDS)
+def test_compaction_pins_selected_wal_and_snapshot(tmp_path, monkeypatch, magic, shard):
+    from recovery.replica_roster import LiveReplicaOwners
+
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "fa" * 16)
+    voter = replica(tmp_path, 4)
+    selected, selector = compact_voter(voter, shard, magic)
+    rows = collector.collect(SCOPE, [4], SHARDS, [voter])["copies"]
+    (row,) = [item for item in rows if "quepaxa_generation" in item]
+    assert row["path"] == str(selected / "wal/directory.key")
+    assert row["owner"] == shard.wal_owner(4, SCOPE.encode().hex())
+    assert (
+        row["quepaxa_package_sha256"]
+        == hashlib.sha256(b"encrypted snapshot").hexdigest()
+    )
+    assert row["quepaxa_generation"] == {
+        "id": "01" * 16,
+        "selector_sha256": hashlib.sha256(selector).hexdigest(),
+        "group": shard.group,
+        "transfer_scope": "fa" * 16,
+        "snapshot_index": 17,
+        "snapshot_hash": (b"c" * 32).hex(),
+        "cut_index": 17 if magic == b"QWG2" else 20,
+        "cut_hash": ((b"c" if magic == b"QWG2" else b"h") * 32).hex(),
+    }
+    controls = [
+        item for item in rows if item["owner"] == row["owner"] and item is not row
+    ]
+    assert {item["kind"] for item in controls} == {"wal_protection", "wal_current"}
+    assert all(item["envelope"] == row["path"] for item in controls)
+    stores = [item for item in rows if item["format"] == "directory_key"]
+    paths = {item["ref"]: item["path"] for item in stores}
+    owners = {item["ref"]: item["owner"] for item in stores}
+    member = dict(cluster="one", voter="4", stores=dict.fromkeys(paths, "key"))
+    assert LiveReplicaOwners().bind_member(member, paths, owners)[row["ref"]] == 4
+    changed = dict(paths)
+    changed[row["ref"]] = row["path"].replace("node-4", "node-5")
+    with pytest.raises(ValueError, match="WAL path differs"):
+        LiveReplicaOwners().bind_member(member, changed, owners)
+    del member["stores"][row["ref"]]
+    with pytest.raises(ValueError, match="live voter directory missing"):
+        LiveReplicaOwners().bind_member(member, paths, owners)
+
+
+@pytest.mark.parametrize("scope", [None, "", "00" * 16, "AA" * 16, "a" * 31])
+def test_selected_data_wal_needs_configured_transfer_scope(
+    tmp_path, monkeypatch, scope
+):
+    voter = replica(tmp_path, 4)
+    compact_voter(voter, SHARDS[0], b"QWG1")
+    name = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
+    if scope is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, scope)
+    with pytest.raises(ValueError, match=name):
+        collector.collect(SCOPE, [4], SHARDS, [voter])
+
+
+@pytest.mark.parametrize("fault", ["missing", "orphan", "stale_wal", "partial"])
+def test_selected_data_wal_requires_exact_snapshot_coverage(
+    tmp_path, monkeypatch, fault
+):
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "fa" * 16)
+    voter = replica(tmp_path, 4)
+    selected, _ = compact_voter(voter, SHARDS[1], b"QWG3")
+    package = selected / "quepaxa-compaction-snapshot.v1"
+    if fault == "missing":
+        package.unlink()
+    elif fault == "orphan":
+        other = selected.parent / ("quepaxa-wal-" + "02" * 16)
+        other.mkdir()
+        shutil.copyfile(package, other / package.name)
+    elif fault == "stale_wal":
+        shutil.copytree(selected / "wal", selected.parent / "wal")
+    else:
+        shutil.copyfile(package, package.with_suffix(".v1.partial"))
+    with pytest.raises(ValueError, match="QuePaxa"):
+        collector.collect(SCOPE, [4], SHARDS, [voter])
+
+
+def test_retained_compaction_pins_independent_generation(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "fa" * 16)
+    voter = replica(tmp_path, 4)
+    old = shutil.copytree(voter[1], tmp_path.resolve() / "retained")
+    retained = ("4", old, ROOT, "old-wal", "old-data", "old-table")
+    selected, _ = compact_voter(retained, SHARDS[0], b"QWG1")
+    rows = collector.collect(SCOPE, [4], SHARDS, [voter], [retained])["copies"]
+    (row,) = [item for item in rows if "quepaxa_generation" in item]
+    assert row["path"] == str(selected / "wal/directory.key")
+    assert row["recovery_profile"] == "old-wal"
+    assert row["ref"].startswith("retained-0/")
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "epoch", "application", "group", "future", "unprotected"]
+)
+def test_initial_successor_wal_owns_its_base_snapshot(tmp_path, monkeypatch, fault):
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "fa" * 16)
+    voter = replica(tmp_path, 4)
+    shard = SHARDS[1 if fault == "epoch" else 0]
+    node = (voter[1] / shard.wal_path(shard.group, 4, shard.epoch)).parent
+    write_results(node, shard=shard)
+    package = node / "quepaxa-compaction-snapshot.v1"
+    header = b"AFQASNP3" if fault == "unprotected" else b"AFQASNP4"
+    package.write_bytes(
+        header
+        + b"".join(
+            i.to_bytes(8, "big")
+            for i in (
+                shard.group + (fault == "group"),
+                shard.application + (fault == "application"),
+                21 if fault == "future" else 17,
+            )
+        )
+        + b"c" * 32
+        + bytes(64)
+    )
+    if fault:
+        with pytest.raises(ValueError, match="QuePaxa"):
+            collector.collect(SCOPE, [4], SHARDS, [voter])
+        return
+    rows = collector.collect(SCOPE, [4], SHARDS, [voter])["copies"]
+    (row,) = [r for r in rows if "quepaxa_generation" in r]
+    assert row["path"] == str(node / "wal/directory.key")
+    assert row["quepaxa_generation"]["id"] is None
+    assert row["quepaxa_generation"]["snapshot_index"] == 17
+    assert (
+        row["quepaxa_package_sha256"]
+        == hashlib.sha256(package.read_bytes()).hexdigest()
+    )

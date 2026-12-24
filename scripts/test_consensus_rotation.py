@@ -33,8 +33,7 @@ def _digest(label):
     return hashlib.sha256(label.encode()).hexdigest()
 
 
-@pytest.fixture
-def rotation(voter):
+def evidence(voter):
     # Use the stopped command's actual plan and completion schemas. Build
     # detached membership from the resulting on-disk keys and WAL controls.
     for _ in voter.active:
@@ -59,10 +58,34 @@ def rotation(voter):
             wrapping_key_id=row["wrapping_key_id"],
             key_dependency=deepcopy(row["key_dependency"]),
         )
+        if name in plan.get("compactions", {}):
+            package = deepcopy(plan["compactions"][name])
+            receipt.update(package)
+            package.pop("quepaxa_transfer")
+            key.update(package)
         for item in standalone_control_inventory(key):
             members[Path(item["path"])] = item
             receipts[item["ref"]] = dict(receipt, ref=item["ref"])
     return pin, plan, final, members, receipts, set(), set(), {}
+
+
+@pytest.fixture
+def rotation(voter):
+    return evidence(voter)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_detached_compaction_requires_independent_receipt(
+    voter, tmp_path, monkeypatch, changed
+):
+    name, _ = stopped.compacted_plan(voter, tmp_path, monkeypatch)
+    rotation = evidence(voter)
+    if changed:
+        rotation[4]["ref/" + name]["quepaxa_transfer"]["index"] += 1
+        with pytest.raises(ValueError, match="compaction evidence"):
+            validate(*rotation)
+    else:
+        assert name in validate(*rotation).directories
 
 
 def test_detached_consensus_replay(rotation):

@@ -15,7 +15,14 @@
 
 """Rotate QuePaxa data WAL and apply-store envelopes on one stopped voter."""
 
+import os
+import time
+from pathlib import Path
 from dataclasses import asdict
+from recovery.native import native_report
+from recovery.quepaxa_compaction import verify_compaction
+from recovery.quepaxa_inventory import select_data_wals, generation_fields
+from recovery.retained_inventory import directory_envelope_members
 from recovery.envelope_rotation import require, rewrap
 from recovery.stopped_rotation import (
     main,
@@ -32,9 +39,45 @@ def reconcile(args, root, fd):
     directories = data_directories(
         args.node, args.incarnation.encode().hex(), args.root_id, shards
     )
+    _, _, original, _ = directory_envelope_members(root, track_payloads=True)
+    scope = os.environ.get("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE")
+    labeled = [(t.path, t, None) for t in directories]
+    selected = select_data_wals(root, labeled, original, scope)
+    directories = [t for _, t, _ in labeled]
     targets = {t.path: t for t in directories if t.role in {"wal", "data"}}
     expected = {root / t.path / "directory.key" for t in directories}
     spec = dict(root_id=args.root_id, shards=[asdict(shard) for shard in shards])
+
+    def audit_transfers(binary, generations, pins, spec):
+        require(generations == original, "changed consensus generation")
+        if not selected:
+            return
+        keyring = Path(os.environ["ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"])
+        require(
+            not keyring.resolve(strict=True).is_relative_to(root),
+            "keep transfer keyring outside voter root",
+        )
+        receipts = {}
+        for name, generation in selected.items():
+            target = targets[name]
+            envelope = root / name / "directory.key"
+            copy = dict(
+                owner=target.owner,
+                path=str(envelope),
+                **generation_fields(target, generation, scope, generations, {}),
+            )
+            observed = []
+            receipts[name] = verify_compaction(
+                copy, binary, envelope, observed, time.monotonic() + 300, native_report
+            )
+            for path, pin in observed:
+                if path.is_relative_to(root):
+                    require(generations.get(path) == pin, "changed voter file")
+                else:
+                    require(
+                        pins.setdefault(path, pin) == pin, "changed transfer keyring"
+                    )
+        spec["compactions"] = receipts
 
     def inspect_mount(root, generations, envelopes):
         validate_data_root(root, generations, {}, args.root_id)
@@ -50,6 +93,8 @@ def reconcile(args, root, fd):
         inspect_mount=inspect_mount,
         rewrap=rewrap,
         family="consensus",
+        packages=[item.snapshot for item in selected.values()],
+        audit_transfers=audit_transfers if selected else None,
     )
 
 

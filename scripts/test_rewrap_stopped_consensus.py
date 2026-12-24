@@ -281,3 +281,84 @@ def test_payload_change_after_partial_rotation_blocks_next_write(voter, when):
     with pytest.raises(ValueError):
         rotate.run([*voter.approved, "--advance"])
     assert voter.writes == [first]
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        "quepaxa-results-prefix.v1",
+        "quepaxa-snapshot-download.v1.partial",
+        "quepaxa-compaction-snapshot.v1",
+    ],
+)
+def test_rotation_rejects_unaccounted_result_or_transfer_before_rewrap(voter, member):
+    (voter.root / "group-13/node-4" / member).write_bytes(b"retained")
+    with pytest.raises(ValueError, match="QuePaxa"):
+        rotate.run([*voter.approved, "--advance"])
+    assert not voter.writes
+
+
+def compacted_plan(voter, tmp_path, monkeypatch):
+    from test_collect_quepaxa_data_inventory import compact_voter
+    from test_verify_retained_backup_keys import history_transfer
+
+    shard = SHARDS[1]
+    generation, _ = compact_voter((4, voter.root), shard, b"QWG3")
+    old = shard.wal_path(shard.group, 4, shard.epoch)
+    name = str((generation / "wal").relative_to(voter.root))
+    voter.active[name] = voter.active.pop(old)._replace(path=name)
+    (generation / "wal/directory.key").write_bytes(name.encode())
+    ring = tmp_path / "transfer.json"
+    ring.write_text("{}")
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING", str(ring))
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", "ab" * 16)
+    transfer = history_transfer()
+    transfer["index"] = 17
+    for item in transfer["transfer_dependencies"].values():
+        item["member"] = item["member"].replace(
+            "group-42/index-28", "group-13/index-17"
+        )
+
+    def report(command, timeout):
+        assert command[2] == "verify-quepaxa-compaction"
+        assert command[3] == generation.parent
+        return dict(
+            version=1,
+            application=shard.application,
+            group=shard.group,
+            epoch=shard.epoch,
+            incarnation=SCOPE.encode().hex(),
+            id="01" * 16,
+            cut_index=20,
+            cut_hash="68" * 32,
+            snapshot_index=17,
+            snapshot_hash="63" * 32,
+            transfer=transfer,
+        )
+
+    monkeypatch.setattr(rotate, "native_report", report)
+    plan = tmp_path / "selected.json"
+    document = rotate.run(voter.command)
+    assert document["compactions"][name]["quepaxa_transfer"] == transfer
+    plan.write_text(json.dumps(document))
+    approved = [
+        *voter.command,
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        digest(plan),
+    ]
+    voter.plan = document
+    voter.approved = approved
+    return name, generation
+
+
+def test_compacted_rotation_pins_transfer_across_steps(voter, tmp_path, monkeypatch):
+    name, generation = compacted_plan(voter, tmp_path, monkeypatch)
+    approved = voter.approved
+    for _ in voter.active:
+        rotate.run([*approved, "--advance"])
+    assert name in voter.writes and not rotate.run(approved)["pending"]
+    (generation / "quepaxa-compaction-snapshot.v1").write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        rotate.run(approved)

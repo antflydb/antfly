@@ -38,6 +38,21 @@ const TransferAudit = struct {
     index: u64 = 0,
     keys: ?managed.TransferKeys = null,
 
+    pub fn jsonStringify(self: TransferAudit, stream: anytype) @TypeOf(stream.*).Error!void {
+        const keys = self.keys.?;
+        try stream.write(.{
+            .index = self.index,
+            .transfer_scope = std.fmt.bytesToHex(self.scope, .lower),
+            .transfer_ciphers = keys.ciphers,
+            .transfer_dependencies = keys.descriptors(),
+            .transfer_materialization = std.fmt.bytesToHex(keys.materialization, .lower),
+            .payload_key_id = keys.payload.key_id,
+            .primary_key_id = keys.primary.?.key_id,
+            .witness_key_id = keys.witness.?.key_id,
+            .frozen_key_id = if (keys.frozen) |dep| dep.key_id else null,
+        });
+    }
+
     fn verify(self: *TransferAudit, io: std.Io, file: std.Io.File, image: Snapshot.NativeFile, epoch: u64) !void {
         if (!image.protected_native) return error.InvalidApplicationSnapshot;
         const backend = protection.Backend.quepaxa;
@@ -180,6 +195,61 @@ pub fn voterCount(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []co
 
 const sameFile = @import("antfly_local_sources").api_local_backups.localArtifactStatsEqual;
 const ReadyCut = @import("../metadata/quepaxa_successor_plan.zig").ReadyCut;
+
+/// Audit the selected data voter's encrypted transfer. This verifies the
+/// package and its key dependencies. Voter recovery separately replays the
+/// WAL and checks the selected prefix against consensus history.
+pub fn verifyCompaction(a: std.mem.Allocator, io: std.Io, path: []const u8, incarnation: [32]u8, application: u64, group: u64, epoch: u64, limit: u64) ![]u8 {
+    const root = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer root.close(io);
+    // A successor can retain its predecessor's verified base beside its
+    // initial WAL. Only later local compactions publish a selector.
+    const generation = try voter_wal.Generation.read(io, root);
+    if (generation == null and epoch == 1) return error.InvalidVoterWalGeneration;
+    const dir = if (generation) |g| try g.openDir(io, root) else root;
+    defer if (generation != null) dir.close(io);
+    const file = try dir.openFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false });
+    defer file.close(io);
+    const initial = try file.stat(io);
+    if (initial.kind != .file) return error.InvalidApplicationSnapshot;
+    var key: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &key);
+    try loadPeerKey(&key);
+    const Log = @FieldType(replicas.Replica(3), "log");
+    const image = try Snapshot.openNativeFile(io, file, key, incarnation, @intCast(@min(limit, Log.PeerProtocol.max_handoff_snapshot_bytes)));
+    if (image.cut.group != group or image.cut.application != application) return error.WrongApplicationHistory;
+    if (generation) |g| {
+        if (image.cut.index != g.snapshot.index or !std.meta.eql(image.cut.prefix, g.snapshot.hash)) return error.WrongApplicationHistory;
+    }
+    var transfer = TransferAudit{ .alloc = a };
+    defer if (transfer.keys) |keys| keys.deinit(a);
+    try transfer.verify(io, file, image, epoch);
+    const current = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer current.close(io);
+    if (!std.meta.eql(try voter_wal.Generation.read(io, current), generation)) return error.SourceFileChanged;
+    const selected = if (generation) |g| try g.openDir(io, current) else current;
+    defer if (generation != null) selected.close(io);
+    if (!sameFile(initial, try selected.statFile(io, voter_wal.snapshot_name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
+    return std.json.Stringify.valueAlloc(a, .{
+        .version = 1,
+        .incarnation = std.fmt.bytesToHex(incarnation, .lower),
+        .application = application,
+        .group = group,
+        .epoch = epoch,
+        .id = if (generation) |g| std.fmt.bytesToHex(g.id, .lower) else null,
+        .cut_index = if (generation) |g| g.cut.index else null,
+        .cut_hash = if (generation) |g| std.fmt.bytesToHex(g.cut.hash, .lower) else null,
+        .snapshot_index = image.cut.index,
+        .snapshot_hash = std.fmt.bytesToHex(image.cut.prefix, .lower),
+        .transfer = transfer,
+    }, .{});
+}
+
+fn loadPeerKey(key: *[32]u8) !void {
+    const encoded = @import("antfly_platform").env.getenvSlice("ANTFLY_QUEPAXA_PEER_KEY") orelse return error.MissingQuePaxaPeerKey;
+    if (encoded.len != 64) return error.InvalidQuePaxaPeerKey;
+    _ = std.fmt.hexToBytes(key, encoded) catch return error.InvalidQuePaxaPeerKey;
+}
 
 /// Inspect a closed, immutable copy. The operator supplies both a trusted
 /// manifest hash (physical origin and roster) and the catalog's ready cut
@@ -404,11 +474,7 @@ pub fn Archive(comptime Replica: type) type {
             if (manifest.snapshot != null and manifest.handoff != null) return error.InvalidHistoryArchiveManifest;
             const packaged = manifest.snapshot != null or manifest.handoff != null;
             if (packaged != try hasPackage(io, dir)) return error.InvalidHistoryArchiveManifest;
-            if (packaged) {
-                const encoded = @import("antfly_platform").env.getenvSlice("ANTFLY_QUEPAXA_PEER_KEY") orelse return error.MissingQuePaxaPeerKey;
-                if (encoded.len != 64) return error.InvalidQuePaxaPeerKey;
-                _ = std.fmt.hexToBytes(&key, encoded) catch return error.InvalidQuePaxaPeerKey;
-            }
+            if (packaged) try loadPeerKey(&key);
             const wal_dir = try dir.openDir(io, wal_name, .{ .follow_symlinks = false });
             defer wal_dir.close(io);
             const enrolled = try protection.Journal.enrollment(io, wal_dir, .retained) orelse return error.InvalidHistoryArchiveManifest;
@@ -441,17 +507,7 @@ pub fn Archive(comptime Replica: type) type {
                 .manifest_sha256 = std.fmt.bytesToHex(hash, .lower)[0..],
                 .ready = ready,
                 .compacted = manifest.snapshot != null,
-                .transfer = if (transfer.keys) |keys| .{
-                    .index = transfer.index,
-                    .transfer_scope = std.fmt.bytesToHex(transfer.scope, .lower),
-                    .transfer_ciphers = keys.ciphers,
-                    .transfer_dependencies = keys.descriptors(),
-                    .transfer_materialization = std.fmt.bytesToHex(keys.materialization, .lower),
-                    .payload_key_id = keys.payload.key_id,
-                    .primary_key_id = keys.primary.?.key_id,
-                    .witness_key_id = keys.witness.?.key_id,
-                    .frozen_key_id = if (keys.frozen) |dep| dep.key_id else null,
-                } else null,
+                .transfer = if (transfer.keys != null) transfer else null,
                 .envelope = verified.value,
             }, .{});
         }

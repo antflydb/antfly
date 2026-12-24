@@ -573,6 +573,16 @@ def planned_node(member):
     return int(label) if numeric else None
 
 
+def _quepaxa_node(directory):
+    """A compacted generation moves the WAL, never the voter identity."""
+    parent = directory.parent
+    if directory.name == "wal" and parent.name.startswith("quepaxa-wal-"):
+        if not replica_wal_path(directory):
+            raise ValueError("invalid QuePaxa WAL generation path")
+        return parent.parent
+    return parent
+
+
 def _require_data_owner(directory, owner):
     """Native data locations must retain their roles during voter changes."""
     if directory.parts[-2:] == ("raft-log", "state-wal"):
@@ -580,8 +590,8 @@ def _require_data_owner(directory, owner):
             raise ValueError("expected Raft data WAL owner")
     elif (
         directory.name == "wal"
-        and directory.parent.name.startswith("node-")
-        and directory.parent.parent.name.startswith("group-")
+        and (voter := _quepaxa_node(directory)).name.startswith("node-")
+        and voter.parent.name.startswith("group-")
     ):
         if (
             not owner.startswith("quepaxa-wal/")
@@ -656,7 +666,9 @@ class LiveReplicaOwners:
                 wal = replica_wal_path(directory)
                 if wal:
                     backend = "raft" if wal["raft"] else "quepaxa"
-                    group = directory.parents[2 if wal["raft"] else 1]
+                    group = directory.parents[
+                        2 if wal["raft"] or wal["generation"] else 1
+                    ]
                     epoch = wal["epoch"] or "1"
                     # Keep only the highest numbered candidate on this physical
                     # disk. A newer candidate blocks clearance until reconciled.
@@ -852,17 +864,17 @@ class LiveReplicaOwners:
             elif owner.startswith("quepaxa-wal/"):
                 group, epoch, _ = map(int, owner.split("/")[-3:])
                 if group < 2**63:
-                    if directory.name == "wal" and directory.parent.name.startswith(
-                        "node-"
-                    ):
+                    if directory.name == "wal" and (
+                        voter := _quepaxa_node(directory)
+                    ).name.startswith("node-"):
                         if (
-                            directory.parts[-3:]
-                            != Path(Shard.wal_path(group, node, epoch)).parts
+                            voter.parts[-2:]
+                            != Path(Shard.wal_path(group, node, epoch)).parent.parts
                         ):
                             raise ValueError("QuePaxa WAL path differs from owner")
                         groups.add(group)
                         table_backends[group] = "quepaxa"
-                        bind_root(None, directory.parents[2])
+                        bind_root(None, voter.parent.parent)
             elif owner.startswith(("antfly/data-raft/apply/", "antfly/data-sessions/")):
                 match = re.fullmatch(
                     r"antfly/data-raft/apply/v1/([0-9a-f]{32})/(root|group-[1-9][0-9]{0,19})",

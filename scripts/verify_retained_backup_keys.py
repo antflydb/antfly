@@ -103,6 +103,13 @@ from recovery.key_dependency import (
 )
 from recovery.native import native_report
 from recovery.quepaxa import native_ready_cut
+from recovery.quepaxa_compaction import verify_compaction
+from recovery.quepaxa_journals import (
+    HISTORY_PACKAGE,
+    SELECTOR_NAME,
+    SNAPSHOT_NAME,
+    require_transfer_coverage,
+)
 from recovery.replica_directories import live_table_root
 from recovery.envelope_rotation import (
     VOTER_CONTROL_FAMILIES,
@@ -1071,7 +1078,9 @@ def recovery_authorities(copy, args, managed_cache, selected):
         or (fmt == "raft_snapshot" and "transfer_scope" in copy)
     ):
         yield snapshot_transfer_keyring(args, copy.get("transfer_recovery_profile"))
-    if "snapshot_index" in copy.get("quepaxa_history", {}):
+    if "quepaxa_generation" in copy or "snapshot_index" in copy.get(
+        "quepaxa_history", {}
+    ):
         yield os.environ.get("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING")
 
 
@@ -1278,6 +1287,19 @@ def verify(copy, args, verified_sources, blob_reports=None):
             observed.append(profile_generation)
         if transfer_keyring is not None:
             observed.append(recovery_generation(Path(transfer_keyring)))
+        compaction = {}
+        if "quepaxa_generation" in copy:
+            if fmt != "directory_key":
+                raise ValueError("invalid QuePaxa generation format")
+            compaction = verify_compaction(
+                copy,
+                args.antfly,
+                source_path.absolute(),
+                observed,
+                deadline,
+                native_report,
+                args.max_input_bytes,
+            )
         history = copy.get("quepaxa_history")
         if history is not None:
             if "snapshot_index" in history:
@@ -1287,9 +1309,12 @@ def verify(copy, args, verified_sources, blob_reports=None):
             envelopes, required, generations, _ = directory_envelope_members(
                 root, track_payloads=True
             )
-            package = root / "quepaxa-handoff-archive.v1"
+            package = root / HISTORY_PACKAGE
             if (package in generations) != ("snapshot_index" in history):
                 return {"status": "unverified", "reason": "history_package_mismatch"}
+            require_transfer_coverage(
+                generations, [package] if "snapshot_index" in history else ()
+            )
             if envelopes != {source_path.absolute()} or not required <= envelopes:
                 return {
                     "status": "unverified",
@@ -1466,7 +1491,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         suites = local_archive_ciphers(protection, wants_cipher)
     if suites is None:
         return {"status": "unverified", "reason": "archive_cipher_unverified"}
-    managed_report = {"quepaxa_history": history} if history is not None else {}
+    managed_report = {"quepaxa_history": history} if history is not None else compaction
     if history is not None and "snapshot_index" in history:
         managed_report["quepaxa_transfer"] = transfer
         managed_report["quepaxa_package_sha256"] = package_digest
@@ -1649,6 +1674,29 @@ def check_secondary_coverage(root, generations, copies, results, inventory_dir):
     inventory.verify(generations, collect_wal=True)
 
 
+def check_quepaxa_coverage(generations, members, inventory_dir):
+    """A bare WAL receipt must not hide a separately wrapped recovery base."""
+    packages = set()
+    selectors = set()
+    for item in members:
+        if item["format"] != "directory_key":
+            continue
+        wal = Path(os.path.abspath(inventory_dir / item["path"])).parent
+        if "quepaxa_generation" in item:
+            packages.add(wal.parent / SNAPSHOT_NAME)
+            if item["quepaxa_generation"]["id"] is not None:
+                selectors.add(wal.parent.parent / SELECTOR_NAME)
+        elif "snapshot_index" in item.get("quepaxa_history", {}):
+            packages.add(wal.parent / HISTORY_PACKAGE)
+    require_transfer_coverage(generations, packages)
+    if selectors != {
+        path
+        for path in generations
+        if path.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
+    }:
+        raise ValueError("wrong QuePaxa generation selector inventory")
+
+
 def reconcile_directory_envelopes(
     snapshots,
     copies,
@@ -1697,6 +1745,11 @@ def reconcile_directory_envelopes(
         envelopes, required, generations, snapshot_files = snapshot
         members = scopes[root]
         receipts = [by_ref[item["ref"]] for item in members]
+        try:
+            check_quepaxa_coverage(generations, members, inventory_dir)
+        except (ValueError, OSError, RuntimeError):
+            report.update(status="unverified", reason="incomplete_quepaxa_inventory")
+            continue
         try:
             check_vector_coverage(root, generations, members, receipts, inventory_dir)
         except (ValueError, OSError, RuntimeError):

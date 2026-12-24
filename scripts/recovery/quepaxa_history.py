@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 from recovery.evidence import pin_inventory_file
 from recovery.quepaxa import Shard
+from recovery.quepaxa_journals import HISTORY_PACKAGE, require_transfer_coverage
 from recovery.retained_inventory import (
     directory_envelope_members,
     inventory,
@@ -90,6 +91,9 @@ def collect_archive(root, node, scope, application, pin, *, ref):
     archive = (root / target.path).parent
     snapshot = directory_envelope_members(archive, track_payloads=True)
     envelopes, required, generations, snapshots = snapshot
+    require_transfer_coverage(
+        generations, [archive / HISTORY_PACKAGE] if "snapshot_index" in pin else ()
+    )
     envelope = archive / "wal/directory.key"
     if envelopes != {envelope} or not required <= envelopes or snapshots:
         raise ValueError("expected a single sealed QuePaxa archive WAL")

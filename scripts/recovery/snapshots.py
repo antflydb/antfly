@@ -47,7 +47,16 @@ from recovery.key_dependency import (
     checkpoint_run_ids,
     quepaxa_package_digest,
 )
+from recovery.quepaxa_journals import (
+    HISTORY_PACKAGE,
+    SELECTOR_NAME,
+    SNAPSHOT_NAME,
+    resolve_generation,
+    transfer_member,
+)
+from recovery.retained_inventory import match_history_pin
 from recovery.evidence import (
+    canonical_json_sha256,
     enrollment_envelopes,
     file_generation,
     inherited_journal_marker,
@@ -60,8 +69,6 @@ VAULTS = "backup-vault-retirement"
 
 HISTORY_ROOT = "quepaxa-history-archives"
 HISTORY_MANIFEST = "archive.v1.json"
-HISTORY_PACKAGE = "quepaxa-handoff-archive.v1"
-HISTORY_PARTIAL = HISTORY_PACKAGE + ".partial"
 
 
 def snapshot_identities(report, source):
@@ -167,6 +174,9 @@ def restored_contents(copies):
             copy.get("authority_sha256"),
             copy.get("inherited_journal_marker_sha256"),
             copy.get("quepaxa_history", {}).get("manifest_sha256"),
+            canonical_json_sha256(copy["quepaxa_generation"])
+            if "quepaxa_generation" in copy
+            else None,
             copy.get("quepaxa_package_sha256"),
         )
         for copy in copies
@@ -418,6 +428,7 @@ class SnapshotPaths:
         self.secondary_scopes = []
         self.inherited_journals = {}
         self.history_packages = {}
+        self.generation_selectors = {}
         self.checkpoints = {}
         self.trees = {}
 
@@ -435,6 +446,7 @@ class SnapshotPaths:
             (self.vectors.authorities, inventory.vectors.authorities),
             (self.inherited_journals, inventory.inherited_journals),
             (self.history_packages, inventory.history_packages),
+            (self.generation_selectors, inventory.generation_selectors),
             (self.envelopes, inventory.envelopes),
             (self.payloads, inventory.payloads),
             (self.checkpoints, inventory.checkpoints),
@@ -510,20 +522,79 @@ class SnapshotPaths:
         # The publisher can leave a package in a pending archive before
         # creating wal/directory.key. Inspect the reserved names on the
         # mount, even if discovery found no envelope for this history.
-        if path.name not in (HISTORY_MANIFEST, HISTORY_PACKAGE, HISTORY_PARTIAL):
-            return
-        package = path.with_name(HISTORY_PACKAGE)
-        if package not in self.history_packages:
-            # Live peers keep their own handoffs outside the archive tree.
-            if HISTORY_ROOT in path.parts:
-                raise ValueError("unlisted mounted QuePaxa history member")
-            return
-        if (
-            directory
-            or path.name == HISTORY_PARTIAL
-            or (path == package and self.history_packages[package] is None)
+        if self.generation_selectors and path.name == "directory.key":
+            for parent in path.parents:
+                pin = self.generation_selectors.get(parent / SELECTOR_NAME)
+                if not pin:
+                    continue
+                base = (
+                    parent
+                    if pin["id"] is None
+                    else parent / ("quepaxa-wal-" + pin["id"])
+                )
+                if path != base / "wal/directory.key":
+                    raise ValueError("unexpected mounted QuePaxa WAL envelope")
+        elif path.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial"):
+            if (
+                directory
+                or path not in self.generation_selectors
+                or self.generation_selectors[path]["id"] is None
+            ):
+                raise ValueError("unlisted mounted QuePaxa selector")
+        elif path.name == HISTORY_MANIFEST:
+            if HISTORY_ROOT in path.parts and (
+                directory
+                or path.with_name(HISTORY_PACKAGE) not in self.history_packages
+            ):
+                raise ValueError("unlisted mounted QuePaxa history manifest")
+        elif transfer_member(path.name) and (
+            directory or self.history_packages.get(path) is None
         ):
-            raise ValueError("unexpected mounted QuePaxa history member")
+            # A live compaction, learner or handoff image has a transfer key
+            # independent of the WAL. Do not clear retirement on WAL evidence.
+            raise ValueError("unlisted mounted QuePaxa history or transfer image")
+
+    def register_generation(self, path, item, audit):
+        match_history_pin(item, audit)
+        pin = item["quepaxa_generation"]
+        selector = path.parents[1 if pin["id"] is None else 2] / SELECTOR_NAME
+        package = path.parents[1] / SNAPSHOT_NAME
+        digest = item["quepaxa_package_sha256"]
+        if (
+            self.generation_selectors.setdefault(selector, pin) != pin
+            or self.history_packages.setdefault(package, digest) != digest
+            or self.payloads.setdefault(package, digest) != digest
+            or (
+                pin["id"] is not None
+                and self.payloads.setdefault(selector, pin["selector_sha256"])
+                != pin["selector_sha256"]
+            )
+        ):
+            raise ValueError("conflicting mounted QuePaxa generation")
+        # Scan the voter root, including abandoned transfers and generations,
+        # even when the inventory only lists the selected WAL envelope.
+        self.paths.update((selector.parent, package))
+        if pin["id"] is not None:
+            self.paths.add(selector)
+
+    def verify_generations(self, observed):
+        for selector, pin in self.generation_selectors.items():
+            selected = resolve_generation(selector.parent, observed)
+            if (
+                selected.generation_id
+                != (bytes.fromhex(pin["id"]) if pin["id"] is not None else None)
+                or selected.selector_sha256 != pin["selector_sha256"]
+                or selected.snapshot_index != pin["snapshot_index"]
+                or selected.snapshot_hash != bytes.fromhex(pin["snapshot_hash"])
+                or selected.cut_index != pin["cut_index"]
+                or selected.cut_hash
+                != (
+                    bytes.fromhex(pin["cut_hash"])
+                    if pin["cut_hash"] is not None
+                    else None
+                )
+            ):
+                raise ValueError("mounted QuePaxa selector differs from audit")
 
     def register(self, base, item, audit):
         path = base / item["path"]
@@ -570,6 +641,16 @@ class SnapshotPaths:
             if self.payloads.setdefault(path, digest) != digest:
                 raise ValueError("conflicting snapshot payload digests")
         elif item["format"] == "directory_key":
+            if "quepaxa_generation" in item or "quepaxa_generation" in audit:
+                self.register_generation(path, item, audit)
+            elif path.parent.name == "wal" and path.parent.parent.name.startswith(
+                "quepaxa-wal-"
+            ):
+                raise ValueError("missing mounted QuePaxa generation pin")
+            elif path.parent.name == "wal" and path.parent.parent.name.startswith(
+                "node-"
+            ):
+                self.paths.add(path.parent.parent)
             if HISTORY_ROOT in path.parts:
                 # require_history_pin already bound the ready cut to the
                 # owner. The native archive layout must name the same cut.
@@ -854,6 +935,7 @@ def verify_mounted_files(
             if aggregate is not None:
                 aggregate.observe(path, info.st_size, digest)
     checkpoints.verify()
+    inventory.verify_generations(observed)
     for index_scope in (inventory.secondary, *inventory.secondary_scopes):
         index_scope.verify(observed)
     if not trees.keys() <= observed.keys():

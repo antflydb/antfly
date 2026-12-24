@@ -594,6 +594,31 @@ and store must still match. A replacement identity requires a new root
 and key. Match each retained archive to the cut for its own group
 and predecessor epoch. The single-handoff command keeps its object output.
 
+For an active placement with a compacted WAL, use a stopped voter or an
+immutable copy. Supply the approved catalog incarnation as 64 lowercase
+hex digits, the application ID, group ID and placement epoch. Set
+`ANTFLY_QUEPAXA_PEER_KEY`, `ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING` and
+`ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE` in the recovery environment.
+
+```sh
+antfly storage verify-quepaxa-compaction "$voter_directory" "$incarnation_hex" "$application" "$group" "$epoch"
+```
+
+The voter directory contains `quepaxa-voter-wal.v1` after local compaction.
+For a successor with an inherited snapshot and no local selector, use the
+directory containing both `wal/` and `quepaxa-compaction-snapshot.v1`.
+The command authenticates the transfer package and identifies its nested
+keys. Verify the WAL separately and cold-start the voter before declaring
+recovery successful.
+
+Use `collect_quepaxa_data_inventory.py` with the Python `blake3` package
+installed to capture `quepaxa_generation` and `quepaxa_package_sha256` on
+the WAL inventory row. Pin the inventory independently before rotation.
+For an inherited snapshot, the local generation ID, selector digest and
+local cut are null. Both layouts require the snapshot coordinates, scope
+and package digest. Extra downloads and unpublished snapshots block
+clearance. Resolve them through voter recovery before repeating the audit.
+
 For a closed, immutable QuePaxa predecessor archive, verify the sealed
 history before and after changing the WAL wrapping key. Supply the SHA-256
 of the exact `archive.v1.json` bytes from a trusted retention record and the

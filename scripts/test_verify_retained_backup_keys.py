@@ -4479,6 +4479,8 @@ def test_unpinned_handoff_blocks_retirement(sealed_history, monkeypatch):
         "wrong_node",
         "wrong_envelope",
         "missing_transfer",
+        "partial_package",
+        "unlisted_compaction",
         "missing_package",
         "changed_package",
         "wrong_scope",
@@ -4501,6 +4503,10 @@ def test_history_needs_replay_and_stable_journal(
     pin["compacted"] = compacted
     if fault != "missing_package":
         (wal.parent / "quepaxa-handoff-archive.v1").write_bytes(b"snapshot")
+    if fault == "partial_package":
+        (wal.parent / "quepaxa-handoff-archive.v1.partial").write_bytes(b"staging")
+    if fault == "unlisted_compaction":
+        (wal.parent / "quepaxa-compaction-snapshot.v1").write_bytes(b"staging")
     retention.inventory(json.dumps(dict(version=1, copies=[copy])))
     envelope = dict(
         format="directory_key",
@@ -6567,3 +6573,136 @@ def test_local_checkpoint_mirrors_bind_envelope_and_index_identity(
     else:
         assert code == 2 and result["status"] == "unverified"
         assert result["reason"] == "conflicting_retained_evidence"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "stale",
+        "moved",
+        "tamper",
+        "unlisted",
+        "changed",
+        "wrong_owner",
+        "wrong_cut",
+        "wrong_key",
+        "bad_nested",
+        "limit",
+        "wrong_selector",
+        "missing_transfer",
+    ],
+)
+def test_compaction_requires_pinned_nested_keys(sealed_history, monkeypatch, fault):
+    from blake3 import blake3
+
+    args, copy, old = sealed_history
+    root = old.parent.parent / "group-42/node-1-quepaxa-epoch-7"
+    gen_id = bytes(range(16))
+    generation = root / ("quepaxa-wal-" + gen_id.hex())
+    wal = generation / "wal"
+    wal.mkdir(parents=True)
+    (wal / "directory.key").write_bytes(b"envelope")
+    package = generation / "quepaxa-compaction-snapshot.v1"
+    package.write_bytes(b"snapshot")
+    selector = root / "quepaxa-voter-wal.v1"
+    raw = (
+        b"QWG3"
+        + gen_id
+        + (33).to_bytes(8, "little")
+        + b"C" * 32
+        + (28).to_bytes(8, "little")
+        + b"S" * 32
+    )
+    selector.write_bytes(raw + blake3(raw).digest())
+    ring = old.parent.parent / "transfer.json"
+    ring.write_text("{}")
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING", str(ring))
+    anchors = dict(
+        group=42,
+        id=gen_id.hex(),
+        cut_index=33,
+        cut_hash=(b"C" * 32).hex(),
+        snapshot_index=28,
+        snapshot_hash=(b"S" * 32).hex(),
+    )
+    pin = dict(
+        anchors,
+        selector_sha256=hashlib.sha256(selector.read_bytes()).hexdigest(),
+        transfer_scope="ab" * 16,
+    )
+    copy.pop("quepaxa_history")
+    copy.update(
+        owner="quepaxa-wal/" + "ce" * 32 + "/2/42/7/1",
+        path=str(wal / "directory.key"),
+        quepaxa_generation=pin,
+        quepaxa_package_sha256=hashlib.sha256(b"snapshot").hexdigest(),
+    )
+    if fault == "stale":
+        pin["id"] = "ff" * 16
+    if fault == "moved":
+        selector.unlink()
+    if fault == "tamper":
+        package.write_bytes(b"different")
+    if fault == "unlisted":
+        (root / "quepaxa-snapshot-download.v1.partial").write_bytes(b"partial")
+    if fault == "limit":
+        args.max_input_bytes = 24
+    if fault == "wrong_selector":
+        pin["selector_sha256"] = "ff" * 32
+
+    def native(command, timeout):
+        if command[2] == "verify-directory-key":
+            return dict(
+                format="directory_key",
+                index_format="primary",
+                required_wal_cipher="aes256-gcm",
+                store_id="aa" * 16,
+                wrapping_key_id="new",
+                sha256=copy["sha256"],
+            )
+        assert command[2:] == [
+            "verify-quepaxa-compaction",
+            root,
+            "ce" * 32,
+            "2",
+            "42",
+            "7",
+        ]
+        report = dict(
+            anchors,
+            version=1,
+            incarnation="ce" * 32,
+            application=2,
+            epoch=7,
+            transfer=history_transfer(),
+        )
+        if fault == "changed":
+            selector.write_bytes(b"replaced")
+        if fault == "wrong_owner":
+            report["application"] = 3
+        if fault == "wrong_cut":
+            report["snapshot_index"] = 27
+        if fault == "wrong_key":
+            report["transfer"]["transfer_scope"] = "ff" * 16
+        if fault == "bad_nested":
+            report["transfer"]["transfer_dependencies"]["payload"]["member"] = "other"
+        if fault == "missing_transfer":
+            report.pop("transfer")
+        return report
+
+    monkeypatch.setattr(retention, "native_report", native)
+    sources = {}
+    result = retention.verify(copy, args, sources)
+    if fault is not None:
+        assert result["status"] == "unverified"
+        assert not sources
+        return
+    assert result["status"] == "verified_other_key", result
+    assert result["quepaxa_generation"] == pin
+    assert result["quepaxa_transfer"] == history_transfer()
+    for key in ("payload", "witness", "primary", "frozen"):
+        args.retiring_keys = {key}
+        assert retention.verify(copy, args, {})["status"] == "requires_key"
+    package.write_bytes(b"replaced")
+    assert not retention.current_generations(sources["sealed"])

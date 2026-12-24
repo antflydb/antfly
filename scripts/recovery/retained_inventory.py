@@ -24,7 +24,8 @@ from pathlib import Path
 
 from recovery.manifest_trust import policy_binding, trust_pin
 from recovery.replica_directories import replica_wal_path, table_owners
-from recovery.quepaxa import require_ready_cut
+from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
+from recovery.quepaxa import metadata_role, parse_consensus_owner, require_ready_cut
 from recovery.archives import managed_table_inventory
 from recovery.evidence import (
     canonical_json_sha256,
@@ -52,6 +53,9 @@ from recovery.index_controls import (
 )
 from recovery.key_dependency import (
     valid_source_pin,
+    quepaxa_generation,
+    quepaxa_package_digest,
+    quepaxa_transfer,
     RAFT_SNAPSHOT_OWNER,
     valid_transfer_scope,
     validate_wal_owner,
@@ -125,6 +129,34 @@ def native_primary_owner_groups(shards):
             raise ValueError("invalid native primary owner binding")
         groups.add(shard["group_id"])
     return groups
+
+
+def require_generation_pin(copy):
+    """Match the selector and snapshot to the WAL owner, never a staging directory."""
+    pin = quepaxa_generation(copy)
+    if pin is None or not isinstance(copy.get("owner"), str):
+        raise ValueError("missing QuePaxa generation pin or owner")
+    quepaxa_package_digest(copy)
+    _, application, group, epoch, node, role = parse_consensus_owner(copy["owner"])
+    path = Path(copy["path"])
+    voter = f"node-{node}" + (f"-quepaxa-epoch-{epoch}" if epoch != 1 else "")
+    parent = (voter,) if pin["id"] is None else (voter, "quepaxa-wal-" + pin["id"])
+    suffix = (*parent, "wal", "directory.key")
+    if (
+        role != "wal"
+        or (pin["id"] is None and epoch <= 1)
+        or not application
+        or metadata_role(copy["owner"]) is not None
+        or group != pin["group"]
+        or ".." in path.parts
+        or path.parts[-len(suffix) :] != suffix
+        or (
+            len(path.parts) > len(suffix)
+            and path.parts[-len(suffix) - 1].startswith("group-")
+            and path.parts[-len(suffix) - 1] != f"group-{group}"
+        )
+    ):
+        raise ValueError("QuePaxa generation path or owner differs from pin")
 
 
 def require_history_pin(copy):
@@ -211,6 +243,14 @@ def predecessor_conflicts(bindings):
 
 
 def match_history_pin(copy, row):
+    if "quepaxa_generation" in copy or "quepaxa_generation" in row:
+        require_generation_pin(copy)
+        for field in ("quepaxa_generation", "quepaxa_package_sha256"):
+            if copy[field] != row.get(field):
+                raise ValueError("QuePaxa generation replay differs from inventory")
+        # Type-check the observed fields too. True must never stand in for 1.
+        quepaxa_transfer(row)
+        return
     # JSON comparisons preserve the difference between booleans and integer IDs.
     if "quepaxa_history" in copy or "quepaxa_history" in row:
         if "quepaxa_history" not in copy or json.dumps(
@@ -274,6 +314,19 @@ def inventory(raw):
         ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
         validate_authority_pin(copy)
+        if "quepaxa_generation" in copy:
+            if (
+                fmt != "directory_key"
+                or "disposition" in copy
+                or "inherited_journal_marker_sha256" in copy
+            ):
+                raise ValueError("unexpected QuePaxa generation pin")
+            require_generation_pin(copy)
+        elif "quepaxa_package_sha256" in copy or (
+            fmt == "directory_key"
+            and Path(copy["path"]).parent.parent.name.startswith("quepaxa-wal-")
+        ):
+            raise ValueError("missing QuePaxa generation pin")
         if fmt == "native_repository" and "disposition" not in copy:
             generation, pair = policy_binding(trust_pin(copy))
             if signers.setdefault(generation, pair) != pair:
@@ -730,6 +783,8 @@ def directory_envelope_members(
                 elif (
                     snapshot_entry
                     or track_payloads
+                    or item.name in (SELECTOR_NAME, SELECTOR_NAME + ".partial")
+                    or transfer_member(item.name)
                     or (
                         directory.name == "wal"
                         and (

@@ -1468,6 +1468,7 @@ def match_report(entry, report, start, end, now, fleet):
         if "inventory" not in entry and any(
             copy.get("format") in (LAKE_CACHE_FORMAT, "directory_source_artifact")
             or "quepaxa_history" in copy
+            or "quepaxa_generation" in copy
             for copy in report["copies"]
         ):
             raise ValueError("artifact owner requires a pinned inventory")

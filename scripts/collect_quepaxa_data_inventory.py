@@ -18,6 +18,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import subprocess
@@ -105,6 +106,7 @@ def collect(
         retained,
         targets,
         validate_root=validate_data_root,
+        data_snapshot_scope=os.environ.get("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"),
         indexes=ReplicaIndexes(
             antfly, keyring_profiles, retained_wals, retained_checkpoints
         ),

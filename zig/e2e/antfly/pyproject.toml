@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Portable E2E tests for antfly-zig"
 requires-python = ">=3.11"
 dependencies = [
+    "blake3>=1.0.12,<2",
     "cryptography>=51",
     "psycopg[binary]>=3.2",
     "pytest>=8.0",

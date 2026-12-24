@@ -338,8 +338,8 @@ def successor_digest(plan):
             "predecessor",
             "successor",
             "fk_reservation",
-            "restore_reservation",
-            "restore_scope_digest",
+            "restore_origin",
+            "split_reservation",
         }
     ):
         raise ValueError("unknown QuePaxa plan field")
@@ -369,33 +369,60 @@ def successor_digest(plan):
             stores.add(store)
             _root_identity(identities, member, public)
     proposal = plan.get("fk_reservation")
-    restore = plan.get("restore_reservation")
-    if (restore is None) != (plan.get("restore_scope_digest") is None):
-        raise ValueError("missing or unexpected QuePaxa restore scope")
+    restore = plan.get("restore_origin")
+    split = plan.get("split_reservation")
+    if sum(x is not None for x in (proposal, restore, split)) > 1:
+        raise ValueError("conflicting QuePaxa placement reservations")
     if proposal is not None:
         if (
             not isinstance(proposal, dict)
             or proposal.keys()
             != {"plan_id", "plan_digest", "child_table_id", "range_id"}
-            or restore is not None
+            or type(proposal["child_table_id"]) is not int
             or proposal["child_table_id"] != plan["table_id"]
         ):
             raise ValueError("inconsistent QuePaxa placement reservation")
-        digest.update(b"initial-fk")
+        digest.update(b"initial-foreign-key-v1")
         octets(proposal["plan_id"], 16)
         octets(proposal["plan_digest"])
-        integer(proposal["child_table_id"])
         integer(proposal["range_id"])
     if restore is not None:
         if not isinstance(restore, dict) or restore.keys() != {
-            "plan_id",
-            "plan_digest",
+            "reservation",
+            "scope_digest",
+            "target",
         }:
-            raise ValueError("invalid QuePaxa restore reservation")
-        digest.update(b"restore")
-        octets(restore["plan_id"], 16)
-        octets(restore["plan_digest"])
-        octets(plan["restore_scope_digest"])
+            raise ValueError("invalid QuePaxa restore origin")
+        proof = restore["reservation"]
+        target = restore["target"]
+        if (
+            not isinstance(proof, dict)
+            or proof.keys() != {"plan_id", "plan_digest"}
+            or not isinstance(target, dict)
+            or target.keys() != {"table_id", "shard_id", "range_id"}
+            or type(target["table_id"]) is not int
+            or type(target["shard_id"]) is not int
+            or target["table_id"] != plan["table_id"]
+            or target["shard_id"] != plan["group"]
+        ):
+            raise ValueError("invalid QuePaxa restore target")
+        digest.update(b"published-restore-v1")
+        octets(proof["plan_id"], 16)
+        octets(proof["plan_digest"])
+        octets(restore["scope_digest"])
+        integer(target["range_id"])
+    if split is not None:
+        if (
+            not isinstance(split, dict)
+            or split.keys() != {"transition_id", "attempt_epoch", "source_group_id"}
+            or not _positive(split["source_group_id"], 63)
+            or split["source_group_id"] == plan["group"]
+        ):
+            raise ValueError("invalid QuePaxa split reservation")
+        digest.update(b"published-split-v1")
+        integer(split["transition_id"])
+        integer(split["attempt_epoch"])
+        integer(split["source_group_id"])
     return digest.digest()
 
 
@@ -527,7 +554,8 @@ def _activation_assignment(plan, role, identities):
         return value.encode() if isinstance(value, str) else bytes(value)
 
     fk = plan.get("fk_reservation")
-    restore = plan.get("restore_reservation")
+    restore = plan.get("restore_origin")
+    split = plan.get("split_reservation")
     return (
         plan["table_id"],
         plan["group"],
@@ -543,10 +571,14 @@ def _activation_assignment(plan, role, identities):
         None
         if restore is None
         else (
-            raw(restore["plan_id"]),
-            raw(restore["plan_digest"]),
-            raw(plan["restore_scope_digest"]),
+            raw(restore["reservation"]["plan_id"]),
+            raw(restore["reservation"]["plan_digest"]),
+            raw(restore["scope_digest"]),
+            restore["target"]["range_id"],
         ),
+        None
+        if split is None
+        else (split["transition_id"], split["attempt_epoch"], split["source_group_id"]),
         tuple(
             _root_identity(identities, m, raw(m["root_public_key"])) for m in plan[role]
         ),

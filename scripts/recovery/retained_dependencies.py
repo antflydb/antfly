@@ -191,6 +191,8 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
     """Decode the authenticated components, never a reported retirement verdict."""
     fmt = copy["format"]
     validate_archive_metadata(fmt, copy)
+    if fmt != "directory_key" and "quepaxa_generation" in copy:
+        raise ValueError("unexpected QuePaxa generation evidence")
     if "lsm_scope" in copy and not valid_lsm_scope(copy):
         raise ValueError("invalid index LSM scope")
     components = []
@@ -432,7 +434,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
                 add(
                     name,
                     descriptor.key_reference,
-                    copy["quepaxa_history"]["transfer_scope"],
+                    copy["quepaxa_transfer"]["transfer_scope"],
                     transfer_suites[name],
                     descriptor=descriptor,
                 )
@@ -495,6 +497,8 @@ def s3_dependencies(copy, check_ciphers):
     """S3 reports name the archive suite and managed table list differently."""
     fmt = copy.get("format", "afe")
     validate_archive_metadata(fmt, copy)
+    if fmt != "directory_key" and "quepaxa_generation" in copy:
+        raise ValueError("unexpected QuePaxa generation evidence")
     archive = {
         "format": fmt,
         "wrapping_key_id": copy["wrapping_key_id"],

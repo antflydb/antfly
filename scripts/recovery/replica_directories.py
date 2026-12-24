@@ -22,7 +22,8 @@ from typing import NamedTuple
 
 _WAL_PATH = re.compile(
     r"(?:^|/)group-[1-9][0-9]*/node-(?P<node>[1-9][0-9]*)"
-    r"(?:(?P<raft>/raft-log/state-wal)|(?:-quepaxa-epoch-(?P<epoch>[1-9][0-9]*))?/wal)\Z"
+    r"(?:(?P<raft>/raft-log/state-wal)|(?:-quepaxa-epoch-(?P<epoch>[1-9][0-9]*))?"
+    r"(?:/quepaxa-wal-(?P<generation>[0-9a-f]{32}))?/wal)\Z"
 )
 
 

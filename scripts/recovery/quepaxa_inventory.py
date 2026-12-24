@@ -21,6 +21,13 @@ import re
 
 from recovery.evidence import pin_inventory_file
 from recovery.envelope_rotation import standalone_control_inventory
+from recovery.quepaxa_journals import (
+    HISTORY_PACKAGE,
+    check_result_journals,
+    require_transfer_coverage,
+    resolve_generation,
+)
+from recovery.quepaxa import parse_consensus_owner
 from recovery.quepaxa_history import HistoryDirectory, history_fields
 from recovery.replica_directories import Directory
 from recovery.replica_roster import ReplicaRoster
@@ -34,6 +41,47 @@ from recovery.retained_inventory import (
 )
 
 
+def select_data_wals(root, targets, generations, scope):
+    """Preserve logical store references while following each physical selector."""
+    selected = {}
+    for position, (label, target, profile) in enumerate(targets):
+        if target.role != "wal":
+            continue
+        generation = resolve_generation((root / target.path).parent, generations)
+        if generation.snapshot is None:
+            continue
+        if not re.fullmatch(r"[0-9a-f]{32}", scope or "") or not int(scope, 16):
+            raise ValueError("expected nonzero ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE")
+        path = str(generation.wal.relative_to(root))
+        targets[position] = label, target._replace(path=path), profile
+        selected[path] = generation
+    return selected
+
+
+def generation_fields(target, generation, scope, generations, cache):
+    """Pin the independently wrapped snapshot to the same cut as its selected WAL."""
+    _, _, group, _, _, _ = parse_consensus_owner(target.owner)
+    package = generation.snapshot
+    _, digest = pin_inventory_file(package, generations[package], cache)
+    return {
+        "quepaxa_generation": {
+            "id": generation.generation_id.hex()
+            if generation.generation_id is not None
+            else None,
+            "selector_sha256": generation.selector_sha256,
+            "snapshot_index": generation.snapshot_index,
+            "snapshot_hash": generation.snapshot_hash.hex(),
+            "cut_index": generation.cut_index,
+            "cut_hash": generation.cut_hash.hex()
+            if generation.cut_hash is not None
+            else None,
+            "transfer_scope": scope,
+            "group": group,
+        },
+        "quepaxa_package_sha256": digest,
+    }
+
+
 def collect_replicas(
     incarnation,
     members,
@@ -42,6 +90,7 @@ def collect_replicas(
     derive_targets,
     *,
     validate_root=None,
+    data_snapshot_scope=None,
     validate_catalog=None,
     indexes=None,
     retired_members=(),
@@ -83,6 +132,21 @@ def collect_replicas(
                 and path.is_relative_to(root / "quepaxa-history-archives")
             }:
                 raise ValueError("incomplete QuePaxa history manifest inventory")
+            selected = {}
+            if validate_root is not None:
+                selected = select_data_wals(
+                    root, targets, generations, data_snapshot_scope
+                )
+            packages = {
+                (root / t.path).parent / HISTORY_PACKAGE
+                for _, t, _ in targets
+                if isinstance(t, HistoryDirectory)
+                and "snapshot_index" in t.quepaxa_history
+            }
+            packages.update(g.snapshot for g in selected.values())
+            require_transfer_coverage(generations, packages)
+            if validate_root is not None:
+                check_result_journals(root, generations, (t for _, t, _ in targets))
             if validate_catalog is not None:
                 validate_catalog(root, generations, retained=kind == "retained")
             history = {}
@@ -136,6 +200,16 @@ def collect_replicas(
                     primaries[envelope.parent] = copies[-1]
                 if isinstance(target, HistoryDirectory):
                     copies[-1].update(history_fields(root, target, generations, cache))
+                elif target.path in selected:
+                    copies[-1].update(
+                        generation_fields(
+                            target,
+                            selected[target.path],
+                            data_snapshot_scope,
+                            generations,
+                            cache,
+                        )
+                    )
                 copies.extend(standalone_control_inventory(copies[-1]))
             if indexes is not None:
                 indexes.extend(copies, generations, primaries, envelopes=copies[start:])

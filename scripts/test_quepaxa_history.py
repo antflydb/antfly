@@ -157,7 +157,7 @@ def test_collect_single_archive(archive, pin, fault, monkeypatch):
     assert entry["path"] == str(archive / ARCHIVE / "wal/directory.key")
 
 
-@pytest.mark.parametrize("reservation", ["ordinary", "fk", "restore"])
+@pytest.mark.parametrize("reservation", ["ordinary", "fk", "restore", "split"])
 def test_catalog_activation_binds_physical_assignments(
     pin, reservation, tmp_path, capsys
 ):
@@ -191,7 +191,15 @@ def test_catalog_activation_binds_physical_assignments(
     if reservation == "fk":
         plan["fk_reservation"] = dict(proof, child_table_id=9, range_id=8)
     if reservation == "restore":
-        plan.update(restore_reservation=proof, restore_scope_digest=[3] * 32)
+        plan["restore_origin"] = dict(
+            reservation=proof,
+            scope_digest=[3] * 32,
+            target=dict(table_id=9, shard_id=42, range_id=8),
+        )
+    if reservation == "split":
+        plan["split_reservation"] = dict(
+            transition_id=8, attempt_epoch=3, source_group_id=41
+        )
     ready = pin["ready"]
     ready["plan_digest"] = list(successor_digest(plan))
     active = deepcopy(ready)
@@ -258,10 +266,15 @@ def test_catalog_activation_binds_physical_assignments(
         with pytest.raises(ValueError):
             require_activation(plan | change, ready, active, **expected)
     if reservation != "ordinary":
-        proof_key = reservation + "_reservation"
-        altered = dict(plan[proof_key], plan_digest=[4] * 32)
+        altered = deepcopy(plan)
+        if reservation == "restore":
+            altered["restore_origin"]["target"]["range_id"] += 1
+        elif reservation == "split":
+            altered["split_reservation"]["attempt_epoch"] += 1
+        else:
+            altered["fk_reservation"]["plan_digest"] = [4] * 32
         with pytest.raises(ValueError):
-            require_activation(plan | {proof_key: altered}, ready, active, **expected)
+            require_activation(altered, ready, active, **expected)
     for role in ("predecessor", "successor"):
         changed = expected[role] | {4: 17}
         with pytest.raises(ValueError, match="physical roster"):
@@ -354,7 +367,15 @@ def _handoff(epoch, index, prior, next_nodes, *, reservation=None, change=None):
     if reservation == "fk":
         plan["fk_reservation"] = dict(proof, child_table_id=9, range_id=8)
     if reservation == "restore":
-        plan.update(restore_reservation=proof, restore_scope_digest=[3] * 32)
+        plan["restore_origin"] = dict(
+            reservation=proof,
+            scope_digest=[3] * 32,
+            target=dict(table_id=9, shard_id=42, range_id=8),
+        )
+    if reservation == "split":
+        plan["split_reservation"] = dict(
+            transition_id=8, attempt_epoch=3, source_group_id=41
+        )
     if change:
         change(plan)
     ready = dict(
@@ -374,7 +395,7 @@ def _handoff(epoch, index, prior, next_nodes, *, reservation=None, change=None):
     )
 
 
-@pytest.mark.parametrize("reservation", [None, "fk", "restore"])
+@pytest.mark.parametrize("reservation", [None, "fk", "restore", "split"])
 def test_activation_chain_preserves_physical_assignment(reservation):
     from recovery.quepaxa import reconcile_activation_chain
 
@@ -387,8 +408,10 @@ def test_activation_chain_preserves_physical_assignment(reservation):
         # The byte representation can change without changing the plan.
         plan = item["plan"]
         plan["predecessor"][0]["root_public_key"] = chr(4) * 32
-        if reservation:
-            plan[reservation + "_reservation"]["plan_id"] = chr(1) * 16
+        if reservation == "restore":
+            plan["restore_origin"]["reservation"]["plan_id"] = chr(1) * 16
+        if reservation == "fk":
+            plan["fk_reservation"]["plan_id"] = chr(1) * 16
         item["active"]["cut"]["hash"] = chr(28) * 32
     assert reconcile_activation_chain(steps, [1, 2, 3], incarnation="a" * 32) == [
         step["records"]["1"]["ready"] for step in steps
@@ -403,16 +426,30 @@ def test_activation_chain_preserves_physical_assignment(reservation):
         dict(index=27),
         dict(index=26),
         dict(change=lambda p: p.update(application=92)),
-        dict(change=lambda p: p.update(group=43)),
-        dict(change=lambda p: p.update(table_id=10)),
+        dict(
+            change=lambda p: (
+                p.update(group=43),
+                p["restore_origin"]["target"].update(shard_id=43),
+            )
+        ),
+        dict(
+            change=lambda p: (
+                p.update(table_id=10),
+                p["restore_origin"]["target"].update(table_id=10),
+            )
+        ),
         dict(change=lambda p: p["predecessor"].reverse()),
         dict(change=lambda p: p["predecessor"][0].update(node_id=11)),
         dict(change=lambda p: p["predecessor"][0].update(store_id=60)),
         dict(change=lambda p: p["predecessor"][0].update(root_incarnation=12)),
         dict(change=lambda p: p["predecessor"][0].update(root_public_key=[12] * 32)),
         dict(reservation=None),
-        dict(change=lambda p: p.update(restore_scope_digest=[12] * 32)),
-        dict(change=lambda p: p["restore_reservation"].update(plan_digest=[12] * 32)),
+        dict(change=lambda p: p["restore_origin"].update(scope_digest=[12] * 32)),
+        dict(
+            change=lambda p: p["restore_origin"]["reservation"].update(
+                plan_digest=[12] * 32
+            )
+        ),
     ],
 )
 def test_individually_valid_activations_cannot_splice_unrelated_epochs(change):
@@ -587,7 +624,7 @@ def _pending_handoff(reservation=None):
     return dict(step, voters=[1, 2, 3], incarnation="a" * 32), ready
 
 
-@pytest.mark.parametrize("reservation", [None, "fk", "restore"])
+@pytest.mark.parametrize("reservation", [None, "fk", "restore", "split"])
 def test_pending_handoff_matches_approved_plan(reservation):
     from recovery.quepaxa import reconcile_activation, reconcile_pending
 
@@ -701,3 +738,46 @@ def test_cli_keeps_pending_reservation_distinct_from_ready_cut(tmp_path, capsys)
     rejected("--expected-plan-digest", "0" * 64)
     invoke("--expected-plan-digest", digest)
     assert json.loads(capsys.readouterr().out) == ready
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "partial", "extra", "empty", "directory"]
+)
+def test_history_inventory_requires_only_the_pinned_transfer(
+    archive, pin, compacted, fault
+):
+    from recovery.quepaxa_history import collect_archive
+
+    pin.update(compacted=compacted, transfer_scope="ad" * 16, snapshot_index=21)
+    package = archive / ARCHIVE / "quepaxa-handoff-archive.v1"
+    if fault == "directory":
+        package.mkdir()
+    elif fault != "missing":
+        package.write_bytes(b"" if fault == "empty" else b"encrypted snapshot")
+    if fault == "partial":
+        package.with_suffix(".v1.partial").write_bytes(b"uncommitted envelope")
+    if fault == "extra":
+        package.with_name("quepaxa-compaction-snapshot.v1").write_bytes(b"other")
+
+    def collect():
+        return collect_archive(archive, 4, SCOPE, 91, pin, ref="sealed")
+
+    if fault is None:
+        assert collect()["copies"][0]["quepaxa_history"] == pin
+    else:
+        with pytest.raises(ValueError, match="QuePaxa snapshot"):
+            collect()
+
+
+@pytest.mark.parametrize("field", ["table_id", "shard_id", "range_id"])
+def test_restore_origin_must_identify_the_destination(field):
+    with pytest.raises(ValueError):
+        _handoff(
+            7,
+            27,
+            [4, 5, 6],
+            [4, 5, 7],
+            reservation="restore",
+            change=lambda p: p["restore_origin"]["target"].update({field: 0}),
+        )

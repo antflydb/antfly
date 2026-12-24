@@ -1,0 +1,380 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Compaction selector, WAL and image must form one audited recovery point."""
+
+import hashlib
+import json
+from copy import deepcopy
+
+import pytest
+from blake3 import blake3
+from recovery.key_dependency import quepaxa_transfer
+from recovery.quepaxa_journals import SELECTOR_NAME, SNAPSHOT_NAME
+from recovery.retained_bindings import retention_conflict
+from recovery.retained_dependencies import retained_dependencies
+from recovery.retained_inventory import inventory, match_history_pin
+from recovery.snapshots import SnapshotPaths, restored_contents, verify_mounted_files
+from test_verify_retained_backup_keys import history_transfer
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+@pytest.fixture
+def compacted(tmp_path):
+    base = tmp_path.resolve()
+    voter = base / "group-42/node-1-quepaxa-epoch-7"
+    selected = voter / ("quepaxa-wal-" + "31" * 16)
+    wal = selected / "wal/directory.key"
+    wal.parent.mkdir(parents=True)
+    wal.write_bytes(b"wal envelope")
+    image = selected / SNAPSHOT_NAME
+    image.write_bytes(b"snapshot")
+    body = (
+        b"QWG3"
+        + b"1" * 16
+        + (33).to_bytes(8, "little")
+        + b"2" * 32
+        + (28).to_bytes(8, "little")
+        + b"3" * 32
+    )
+    selector = voter / SELECTOR_NAME
+    selector.write_bytes(body + blake3(body).digest())
+    pin = {
+        "id": "31" * 16,
+        "selector_sha256": digest(selector.read_bytes()),
+        "snapshot_index": 28,
+        "snapshot_hash": "33" * 32,
+        "cut_index": 33,
+        "cut_hash": "32" * 32,
+        "transfer_scope": "ab" * 16,
+        "group": 42,
+    }
+    item = {
+        "ref": "selected",
+        "format": "directory_key",
+        "path": str(wal.relative_to(base)),
+        "sha256": digest(wal.read_bytes()),
+        "owner": "quepaxa-wal/" + "ce" * 32 + "/2/42/7/1",
+        "quepaxa_generation": pin,
+        "quepaxa_package_sha256": digest(image.read_bytes()),
+    }
+    audit = {
+        "ref": item["ref"],
+        "format": item["format"],
+        "status": "verified_other_key",
+        "expected_sha256": item["sha256"],
+        "object_id": "ed" * 16,
+        "wrapping_key_id": "wal",
+        "envelope_cipher": "aes256-gcm",
+        "quepaxa_generation": deepcopy(pin),
+        "quepaxa_package_sha256": item["quepaxa_package_sha256"],
+        "quepaxa_transfer": history_transfer(),
+    }
+    return item, audit, selector, image
+
+
+def load(item):
+    return inventory(json.dumps({"version": 1, "copies": [item]}))
+
+
+def test_compacted_dependencies(compacted):
+    item, audit, _, _ = compacted
+    assert load(item) == [item]
+    match_history_pin(item, audit)
+    deps = retained_dependencies(audit, True)
+    assert deps.keys == {"wal", "primary", "frozen", "witness", "payload"}
+    assert deps.ciphers == {"aes256-gcm"}
+    # A directory envelope alone doesn't establish full payload cipher coverage.
+    assert deps.cipher_scope_complete is False
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "history",
+        "format",
+        "destroyed",
+        "id",
+        "uppercase",
+        "selector",
+        "cut",
+        "large",
+        "equal",
+        "package",
+        "scope",
+        "owner",
+        "group",
+        "node",
+        "epoch",
+        "group_path",
+        "extra",
+        "boolean",
+        "snapshot",
+        "path",
+        "marker",
+    ],
+)
+def test_compacted_inventory_rejects_unbound_pins(compacted, fault):
+    item, _, _, _ = compacted
+    pin = item["quepaxa_generation"]
+    if fault == "missing":
+        del item["quepaxa_generation"]
+        del item["quepaxa_package_sha256"]
+    elif fault == "history":
+        item["quepaxa_history"] = {}
+    elif fault == "format":
+        item["format"] = "afe"
+    elif fault == "destroyed":
+        item["disposition"] = "destroyed"
+    elif fault == "marker":
+        item["inherited_journal_marker_sha256"] = "ba" * 32
+    elif fault == "id":
+        pin["id"] = "32" * 16
+    elif fault == "uppercase":
+        pin["snapshot_hash"] = "AB" * 32
+    elif fault == "selector":
+        pin["selector_sha256"] = digest(b"")
+    elif fault == "cut":
+        pin["cut_index"] = 27
+    elif fault == "large":
+        pin["cut_index"] = 2**64
+    elif fault == "equal":
+        pin["cut_index"] = 28
+    elif fault == "package":
+        del item["quepaxa_package_sha256"]
+    elif fault == "scope":
+        pin["transfer_scope"] = "00" * 16
+    elif fault == "owner":
+        item["owner"] = item["owner"].replace("-wal", "-metadata")
+    elif fault == "group":
+        pin["group"] += 1
+    elif fault == "node":
+        item["path"] = item["path"].replace("node-1", "node-2")
+    elif fault == "epoch":
+        item["path"] = item["path"].replace("-epoch-7", "-epoch-8")
+    elif fault == "group_path":
+        item["path"] = item["path"].replace("group-42", "group-43")
+    elif fault == "extra":
+        pin["unknown"] = 1
+    elif fault == "boolean":
+        pin["group"] = True
+    elif fault == "snapshot":
+        pin["snapshot_index"] = 0
+    elif fault == "path":
+        item["path"] = "../" + item["path"]
+    with pytest.raises(ValueError):
+        load(item)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["scope", "group", "missing", "cut", "role", "package", "boolean", "history"],
+)
+def test_compacted_transfer_requires_exact_native_evidence(compacted, fault):
+    item, audit, _, _ = compacted
+    transfer = audit["quepaxa_transfer"]
+    if fault == "scope":
+        transfer["transfer_scope"] = "cd" * 16
+    elif fault == "group":
+        audit["quepaxa_generation"]["group"] = 43
+    elif fault == "missing":
+        del audit["quepaxa_transfer"]
+    elif fault == "cut":
+        transfer["index"] = 33
+    elif fault == "role":
+        transfer["primary_key_id"] = None
+    elif fault == "package":
+        del audit["quepaxa_package_sha256"]
+    elif fault == "boolean":
+        audit["quepaxa_generation"]["cut_index"] = True
+    elif fault == "history":
+        audit["quepaxa_history"] = {}
+    with pytest.raises(ValueError):
+        quepaxa_transfer(audit)
+    with pytest.raises(ValueError):
+        match_history_pin(item, audit)
+
+
+def test_selected_wal_rewrap_preserves_image_binding(compacted):
+    item, audit, _, _ = compacted
+    mirror = dict(item, ref="mirror", sha256="ab" * 32)
+    row = dict(
+        audit, ref="mirror", expected_sha256=mirror["sha256"], wrapping_key_id="new"
+    )
+    assert retention_conflict([item, mirror], [audit, row]) is None
+    row["quepaxa_package_sha256"] = mirror["quepaxa_package_sha256"] = "dd" * 32
+    assert (
+        retention_conflict([item, mirror], [audit, row])
+        == "conflicting_directory_evidence"
+    )
+    changed = dict(
+        audit, quepaxa_generation=dict(item["quepaxa_generation"], cut_index=34)
+    )
+    assert restored_contents([audit]) != restored_contents([changed])
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_selector",
+        "missing_image",
+        "changed_selector",
+        "changed_image",
+        "partial",
+        "unlisted",
+        "wrong_cut",
+        "bad_checksum",
+    ],
+)
+def test_compacted_restore_audits_both_sidecars(compacted, tmp_path, fault):
+    item, audit, selector, image = compacted
+    if fault == "wrong_cut":
+        item["quepaxa_generation"]["cut_index"] = audit["quepaxa_generation"][
+            "cut_index"
+        ] = 34
+    elif fault == "bad_checksum":
+        selector.write_bytes(selector.read_bytes()[:100] + bytes(32))
+        item["quepaxa_generation"]["selector_sha256"] = audit["quepaxa_generation"][
+            "selector_sha256"
+        ] = digest(selector.read_bytes())
+    paths = SnapshotPaths()
+    paths.register(tmp_path.resolve(), item, audit)
+    if fault == "missing_selector":
+        selector.unlink()
+    elif fault == "missing_image":
+        image.unlink()
+    elif fault == "changed_selector":
+        selector.write_bytes(b"bad")
+    elif fault == "changed_image":
+        image.write_bytes(b"bad")
+    elif fault == "partial":
+        image.with_suffix(".v1.partial").write_bytes(b"other")
+    elif fault == "unlisted":
+        (selector.parent / SNAPSHOT_NAME).write_bytes(b"other")
+    merged = SnapshotPaths()
+    merged.include(paths)
+    args = (dict.fromkeys(paths.paths, "restored"), {"restored"}, merged.envelopes)
+    if fault:
+        with pytest.raises(ValueError):
+            verify_mounted_files(*args, inventory=merged)
+    else:
+        result = verify_mounted_files(*args, inventory=merged)
+        assert result["verified_payloads"] == 2
+
+
+def test_compacted_first_epoch_and_opaque_owner(compacted):
+    item, _, _, _ = compacted
+    item["path"] = item["path"].replace("-quepaxa-epoch-7", "")
+    item["owner"] = item["owner"].replace("/42/7/1", "/42/1/1")
+    assert load(item) == [item]
+    item["owner"] = item["owner"].replace("/2/42/", "/0/42/")
+    with pytest.raises(ValueError, match="QuePaxa"):
+        load(item)
+
+
+def test_compacted_restore_rejects_even_listed_stale_wal(compacted, tmp_path):
+    item, audit, selector, _ = compacted
+    base = tmp_path.resolve()
+    paths = SnapshotPaths()
+    paths.register(base, item, audit)
+    stale = selector.parent / "wal/directory.key"
+    stale.parent.mkdir()
+    stale.write_bytes(b"old")
+    paths.register(
+        base,
+        {
+            "format": "directory_key",
+            "path": str(stale.relative_to(base)),
+            "sha256": digest(b"old"),
+        },
+        {},
+    )
+    with pytest.raises(ValueError, match="mounted QuePaxa WAL envelope"):
+        verify_mounted_files(
+            dict.fromkeys(paths.paths, "restored"),
+            {"restored"},
+            paths.envelopes,
+            inventory=paths,
+        )
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "selector", "first_epoch", "wrong_index", "partial"]
+)
+def test_successor_base_without_local_selector(compacted, tmp_path, fault):
+    item, audit, selector, image = compacted
+    base = tmp_path.resolve()
+    voter = selector.parent
+    source = base / item["path"]
+    wal = voter / "wal"
+    source.parent.rename(wal)
+    item["path"] = str((wal / "directory.key").relative_to(base))
+    image.unlink()
+    image.parent.rmdir()
+    if fault != "selector":
+        selector.unlink()
+    payload = voter / SNAPSHOT_NAME
+    payload.write_bytes(
+        b"AFQASNP4"
+        + b"".join(i.to_bytes(8, "big") for i in (42, 2, 28))
+        + b"3" * 32
+        + bytes(64)
+    )
+    for row in (item, audit):
+        row["quepaxa_generation"].update(
+            id=None, selector_sha256=None, cut_index=None, cut_hash=None
+        )
+        row["quepaxa_package_sha256"] = digest(payload.read_bytes())
+    if fault == "first_epoch":
+        item["owner"] = item["owner"].replace("/42/7/1", "/42/1/1")
+        item["path"] = item["path"].replace("-quepaxa-epoch-7", "")
+        with pytest.raises(ValueError):
+            load(item)
+        return
+    assert load(item) == [item]
+    paths = SnapshotPaths()
+    paths.register(base, item, audit)
+    if fault == "wrong_index":
+        paths.generation_selectors[selector]["snapshot_index"] += 1
+    if fault == "partial":
+        payload.with_suffix(".v1.partial").write_bytes(b"incomplete")
+    args = (dict.fromkeys(paths.paths, "restored"), {"restored"}, paths.envelopes)
+    if fault:
+        with pytest.raises(ValueError):
+            verify_mounted_files(*args, inventory=paths)
+    else:
+        assert verify_mounted_files(*args, inventory=paths)["verified_payloads"] == 1
+
+
+@pytest.mark.parametrize(
+    "extra", [SELECTOR_NAME, SNAPSHOT_NAME, "quepaxa-snapshot-download.v1.partial"]
+)
+def test_envelope_only_scan_blocks_unlisted_transfers(tmp_path, extra):
+    from verify_retained_backup_keys import (
+        reconcile_directory_envelopes,
+        directory_envelope_members,
+    )
+
+    root = tmp_path.resolve()
+    (root / extra).write_bytes(b"unlisted")
+    report = reconcile_directory_envelopes(
+        {root: directory_envelope_members(root)}, [], [], root
+    )
+    assert report[0]["reason"] == "incomplete_quepaxa_inventory"
