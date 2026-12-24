@@ -835,3 +835,60 @@ All four reported zero tracked live bytes at close. Elapsed times were
 65.9 and 82.1 seconds for controls and 83.2 and 81.7 seconds for the
 arena. This comparison isolates a request allocator and does not qualify
 the phase scratch policy.
+
+#### Pressure and allocation attribution
+
+Use `zig build dense-replay-construction-test antfly-cold-split-test`
+for the bounded replay, update, delete, reopen, pressure and cache tests.
+The replay test holds the sequence range fixed, constrains the builder
+to 128 KiB and checks that smaller matrices fit without spilling. It
+checks the same top ten before and after reopening each generation.
+A change in window size can change the tree. Compare recall against
+exhaustive results separately before adopting that treatment.
+
+Run synthetic pressure controls against the same ReleaseFast Linux
+binary as follows.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --filtered --rows 49152 --cycles 3 --idle-ms 0 \
+  --read-repeats 48 --isolate-lexical \
+  --scratch-arms pressured admission windows combined
+```
+
+All four arms use phase scratch, an 8 MiB shared pool and a forced high
+pressure signal inside the fixture. The second adds transient admission,
+the third adds adaptive replay windows and the fourth adds both. Report
+the number of bypassed scan blocks, first touches, second touches and
+smaller windows. Zero means that path was unexercised. The fixed repeat
+checks use the same unchanged index. The driver also checks dense ordering
+across independently built cases. Investigate any differences before
+attributing them to the storage policy.
+
+The server reads actual pressure. All three new switches default off.
+
+| Switch after `ANTFLY_EXPERIMENT_` | Effect |
+|---|---|
+| `IO_PRESSURE` | Also recognize at least 10% I/O stall time, 75% occupancy and 256 file refaults/s in two consecutive samples |
+| `TRANSIENT_ADMISSION` | Under sustained pressure keep one-pass data misses transient and admit interactive data on reuse. Existing hits and metadata retain their usual handling |
+| `FLEX_REPLAY` | With construction scratch active, fit the row matrix and descriptors to available page-aligned headroom. Retain at least two leaves and use the normal fallback on denial |
+
+The pressure monitor uses leaf cgroup statistics and the inherited-limit
+fallback described above. The cache restores one quarter of ordinary
+admission per quiet sample starting at the third quiet sample. The
+1,024-entry reuse sketch holds only hints. Cache hits still require the
+complete block key and generation. Reclamation remains independently
+controlled. Use `antfly_memory_*_total` to distinguish pressure samples,
+admission decisions and skipped, ineffective or successful trim attempts.
+Compare these counters across the same process lifetime.
+
+During owner diagnostics, `antfly_probe_medium_*_bytes` and
+`antfly_probe_large_*_bytes` group live requests by the allocating
+thread's active scope. Nested reads override the outer label. A
+background scan remains a scan for admission. Scope attribution can
+include persistent state created by the operation. It does not identify
+which reader currently holds a reference. The bounded address table
+uses 1 MiB per instrumented 64-bit owner. Inspect
+`antfly_probe_unclassified_bytes` for collisions beyond eight slots.
+No addresses or document keys are exported. Disable the probe for
+timing and measure first-pass latency separately from repeated searches.
