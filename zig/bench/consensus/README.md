@@ -792,6 +792,53 @@ bracket the measured workload before cold verification. They include
 setup state at the start and can include outstanding background work at
 the end. Check voter counts before interpreting any drop during failover.
 
+#### Mixed writes and cold recovery on a shared macOS arm64 host, December 24
+
+All [24 trials](results/hosted-paired-failover-2026-12-24-macos-arm64.jsonl) passed cold verification using
+one stripped ReleaseFast executable with SHA-256
+`c64c22e2d21dfcbbc5e2b8227dfe159863e269e912bb3a73460ca411bd5bce16`.
+The driver ran with `--pairs-per-client 75 --rounds 2` and reversed
+engine order for the second round. Distributed tests shared the host.
+Treat these measurements as diagnostics. A release comparison needs
+an isolated rerun.
+
+Each value is the median of two trials. Rate counts mixed updates and
+strong reads per second except for data loss, which counts acknowledged
+writes per second. Latencies are milliseconds. CPU is sampled voter CPU
+time in seconds. RSS and retained allocation are in MiB.
+
+| Profile | Engine | Rate | Write p99 | Read p99 | Creates/s | Create p99 | CPU | Peak RSS | Allocated |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| steady | Raft | 358.6 | 213.1 | 234.2 | 25.2 | 560.2 | 27.4 | 1456.3 | 17.5 |
+| steady | QuePaxa | 475.9 | 134.6 | 136.6 | 33.3 | 67.0 | 18.9 | 2402.2 | 10.2 |
+| contended | Raft | 354.2 | 132.5 | 156.1 | 40.7 | 53.3 | 30.2 | 1413.6 | 16.8 |
+| contended | QuePaxa | 360.6 | 204.8 | 501.0 | 16.6 | 323.0 | 20.4 | 2191.9 | 9.5 |
+| catalog_concurrent | Raft | 334.6 | 192.5 | 227.3 | 88.3 | 573.4 | 29.7 | 1306.6 | 16.5 |
+| catalog_concurrent | QuePaxa | 462.3 | 144.1 | 94.6 | 101.2 | 94.0 | 19.4 | 2443.6 | 10.4 |
+| metadata_crash | Raft | 193.3 | 1637.8 | 2842.1 | 3.3 | 4502.7 | 25.2 | 1224.0 | 16.9 |
+| metadata_crash | QuePaxa | 418.8 | 231.2 | 139.7 | 28.2 | 106.0 | 18.2 | 1636.7 | 8.1 |
+| catalog_concurrent_crash | Raft | 231.5 | 289.1 | 256.3 | 8.5 | 4053.9 | 27.2 | 1123.1 | 16.2 |
+| catalog_concurrent_crash | QuePaxa | 417.6 | 138.4 | 119.3 | 2.5 | 160.7 | 25.6 | 2422.0 | 8.4 |
+| public_voter_crash | Raft | 92.9 | 315.7 | 5011.5 | — | — | 32.1 | 1471.1 | 20.1 |
+| public_voter_crash | QuePaxa | 220.3 | 214.3 | 68.4 | — | — | 16.7 | 2258.4 | 11.4 |
+
+Shared-key throughput was close in both rounds. QuePaxa strong read p99
+varied from 886 to 116 ms. After data voter loss the first newly dispatched
+write was acknowledged after 5,176 ms on Raft and 24 ms on QuePaxa.
+Cold recovery found all 2,383 Raft and 2,397 QuePaxa acknowledged writes
+across the four data fault trials. One unacknowledged Raft write was also
+present.
+
+With one catalog client, the first new catalog commit after metadata loss
+took 4,510 ms on Raft and 115 ms on QuePaxa. With four clients, one Raft
+and two QuePaxa creates remained unknown at the cold read. Their objects
+were absent at that point. The time spent reconciling them reduced measured
+catalog throughput. The driver never reissued these operations.
+
+Both engines also passed rolling restarts from the earlier stripped
+`c30cc73879` build to this executable with live writes, catalog receipts
+and index backlog replay. Both builds precede the first QuePaxa release.
+
 #### Shared replication contracts under host load, December 23
 
 The stripped ReleaseFast server from `c30cc73879` had SHA-256
