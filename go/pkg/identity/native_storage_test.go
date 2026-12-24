@@ -339,6 +339,52 @@ type deadlineProbe func(*http.Request) (*http.Response, error)
 
 func (f deadlineProbe) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestSCIMDeleteUsesOneSnapshot(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	for _, tc := range []struct{ kind, op string }{{"Groups", "remove_group"}, {"Users", "deactivate_user"}} {
+		t.Run(tc.kind, func(t *testing.T) {
+			for _, status := range []int{http.StatusOK, http.StatusConflict} {
+				var reads, writes int
+				transport := deadlineProbe(func(r *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					if r.Method == http.MethodGet {
+						reads++
+						if tc.kind == "Groups" && r.URL.Query().Get("members") != "false" {
+							t.Fatal("delete fetched a roster")
+						}
+						resource := nativeResource{ID: id, Identity: external{"realm", "subject"}, Active: new(true), ExternalID: "group"}
+						send(rec, 200, nativePage{Items: []nativeResource{resource}, Total: 1, Revision: "12"})
+					} else {
+						writes++
+						var input struct {
+							Revision string `json:"resource_revision"`
+							Change   struct{ Op, ID string }
+						}
+						if json.NewDecoder(r.Body).Decode(&input) != nil || input.Change.Op != tc.op || input.Change.ID != id || input.Revision != "12" {
+							t.Fatalf("wrong delete precondition: %+v", input)
+						}
+						send(rec, status, map[string]string{"id": id, "revision": "13"})
+					}
+					return rec.Result(), nil
+				})
+				store := &nativeStore{realm: "realm", base: "https://local.example/", client: &http.Client{Transport: transport}}
+				h := scimHandler{store: store, token: sha256.Sum256([]byte("fixture")), audit: slog.Default()}
+				req := httptest.NewRequest("DELETE", "/scim/v2/"+tc.kind+"/"+id, nil)
+				req.Header.Set("Authorization", "Bearer fixture")
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				want := http.StatusNoContent
+				if status == http.StatusConflict {
+					want = status
+				}
+				if reads != 1 || writes != 1 || rec.Code != want {
+					t.Fatalf("reads=%d writes=%d status=%d want %d", reads, writes, rec.Code, want)
+				}
+			}
+		})
+	}
+}
+
 func TestSCIMRosterBudgetIncludesMetadata(t *testing.T) {
 	group := nativeResource{ID: strings.Repeat("a", 32), ExternalID: "fixture", DisplayName: "Readers", Members: []string{}}
 	for _, tc := range []struct {

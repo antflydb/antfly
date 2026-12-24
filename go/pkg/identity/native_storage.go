@@ -304,7 +304,11 @@ func (s *nativeStore) Apply(ctx context.Context, c DirectoryChange) (Resource, e
 			return Resource{}, ErrNotFound
 		}
 		change["id"] = c.ID
-		if c.Remove || (c.Kind == Users && r.Active == nil) {
+		// SCIM passes the detached resource read with this precondition.
+		// An ID-only storage caller still needs the previous profile for
+		// the result. The native commit checks the original revision either way.
+		needProfile := c.Remove && c.Resource.ID != c.ID
+		if needProfile || (!c.Remove && c.Kind == Users && r.Active == nil) {
 			old, at, err := s.readResource(ctx, c.Kind, c.ID, c.Kind == Groups)
 			if err != nil {
 				return Resource{}, err
