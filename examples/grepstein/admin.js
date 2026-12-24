@@ -101,7 +101,7 @@
             if (entry.recovery) {
               const r = entry.recovery;
               node(card,"p",r.route+" · "+r.calls+" calls · "+r.outcome+" · configured model SHA-256 "+r.configured_model_sha256);
-              if (r.outcome==="failed" && ["detected","quality_retry"].includes(r.route) && /; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed); region_calls=[1-8]$/.test(entry.warning || "")) {
+              if (r.outcome==="failed" && ["detected","quality_retry"].includes(r.route) && /; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed)(?:; region_preflight=true)?; region_calls=[1-8]$/.test(entry.warning || "")) {
                 node(card,"p","Check reader readiness and outstanding work before retrying. Select needs_review to request recovery from the saved page.");
               }
             }
