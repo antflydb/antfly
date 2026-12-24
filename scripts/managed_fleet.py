@@ -77,25 +77,22 @@ class Member:
         verify_phase=None,
         checkpoint_pin=None,
     ):
-        import antfly_embedded as af
-
         self.check()
-        secret = read_secret(self.operator)
-        with af.open(self.directory, storage=af.Storage.DIRECTORY, **self.mount) as db:
-            db.configure_protected_tables(self.options, signing_secret=secret)
-            return lifecycle.advance(
-                db,
-                self.plan,
-                self.checkpoint,
-                operator_secret=secret,
-                store=self.identity,
-                reclaim=reclaim,
-                check_current=check_current,
-                before_reclaim=before_reclaim,
-                verify_phase=verify_phase,
-                checkpoint_pin=checkpoint_pin,
-                cancel=cancel,
-            )
+        return lifecycle.advance_offline(
+            self.directory,
+            self.mount,
+            self.options,
+            self.plan,
+            self.checkpoint,
+            operator_secret=read_secret(self.operator),
+            store=self.identity,
+            check_current=check_current or self.check,
+            checkpoint_pin=checkpoint_pin,
+            reclaim=reclaim,
+            cancel=cancel,
+            before_reclaim=before_reclaim,
+            verify_phase=verify_phase,
+        )
 
 
 def roster(path, state, observed, targets):
@@ -238,6 +235,7 @@ def _check_pending(progress, member):
         valid = receipt.get("rows", 0) >= progress["pending_rows"]
     if not valid:
         raise ValueError("in-progress member checkpoint regressed")
+    return receipt
 
 
 def _admit_members(members, progress, *, cancel):
@@ -248,6 +246,7 @@ def _admit_members(members, progress, *, cancel):
     # Pin all receipts before reading the first one. Opening the earlier
     # stores for cold verification can take minutes.
     pins = [lifecycle.CheckpointPin(member.checkpoint) for member in members]
+    receipts = [None] * len(members)
     for index, (member, pin) in enumerate(zip(members, pins, strict=True)):
         present = pin.generation is not None
         if phase in {"planned", "running"}:
@@ -261,11 +260,11 @@ def _admit_members(members, progress, *, cancel):
                 if progress.get("pending"):
                     if not present:
                         raise ValueError("missing in-progress member checkpoint")
-                    _check_pending(progress, member)
+                    receipts[index] = _check_pending(progress, member)
                 elif present:
                     # The active member alone can be ahead after a lost reply.
                     # Reclaim cannot have begun before fleet verification.
-                    receipt = member.progress()
+                    receipt = receipts[index] = member.progress()
                     if retiring and receipt["phase"] not in {"planned", "verified"}:
                         raise ValueError("unexpected fleet member checkpoint")
                 continue
@@ -284,7 +283,8 @@ def _admit_members(members, progress, *, cancel):
             expected = "complete"
         if not present:
             raise ValueError("unexpected fleet member checkpoint")
-        actual = member.progress()["phase"]
+        receipts[index] = member.progress()
+        actual = receipts[index]["phase"]
         if (
             phase == "reclaiming"
             and index == cursor
@@ -293,7 +293,7 @@ def _admit_members(members, progress, *, cancel):
             continue
         if actual != expected:
             raise ValueError("published fleet member checkpoint regressed")
-    return pins
+    return pins, receipts
 
 
 def run(argv=None):
@@ -369,19 +369,23 @@ def run(argv=None):
 
         if progress is initial:
             check_initial()
-        # Validate every source before staging the first member. Once the
-        # rollout starts, native migration verifies each source as consumed.
-        # Published members no longer depend on their plaintext originals.
-        if kind == "migrate" and progress["phase"] == "planned":
-            for member in members:
-                source = Path(member.plan["source"])
-                pins = pin_file(source)
+
+        def check_sources(remaining):
+            # Validate the whole roster before the first intent. A lost
+            # coordinator reply can leave member zero durably staged while
+            # the fleet still says planned. Only its authenticated receipt
+            # permits skipping that source on resume.
+            for member in remaining:
+                pins = pin_file(Path(member.plan["source"]))
                 observed.extend(pins)
                 with open_pinned(pins) as (stream, _):
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 if digest != member.plan["source_sha256"]:
                     raise ValueError("fleet migration source changed")
             check()
+
+        if kind == "migrate" and progress is initial:
+            check_sources(members)
         if args.reclaim and progress["phase"] not in {
             "verified",
             "reclaiming",
@@ -410,7 +414,11 @@ def run(argv=None):
 
         cursor = progress["cursor"]
         phase = progress["phase"]
-        peers = _admit_members(members, progress, cancel=args.cancel)
+        peers, receipts = _admit_members(members, progress, cancel=args.cancel)
+        if kind == "migrate" and phase == "planned" and progress is not initial:
+            first = receipts[0]
+            staged = first is not None and first["phase"] in {"staged", "complete"}
+            check_sources(members[1:] if staged else members)
         # Only a successful locked publication may advance the active pin.
         active = peers[cursor] if cursor < len(members) else None
 
@@ -431,6 +439,16 @@ def run(argv=None):
 
         check_roster()
 
+        if phase == "reclaiming" and not args.reclaim:
+            raise ValueError("explicit fleet reclaim required to resume")
+        if args.cancel and cursor == len(members):
+            raise ValueError("cannot cancel published fleet")
+        if phase in {"planned", "running"} and receipts[cursor] is not None:
+            actual = receipts[cursor]["phase"]
+            lifecycle._require_resume_action(actual, args.cancel, args.reclaim)
+            if args.cancel and actual == "complete":
+                raise ValueError("cannot cancel published member")
+
         if args.dry_run:
             return dict(
                 progress,
@@ -442,8 +460,15 @@ def run(argv=None):
                         store=canonical_json_sha256(m.identity),
                         plan_sha256=canonical_json_sha256(m.plan),
                         checkpoint=str(m.checkpoint.relative_to(state)),
+                        progress=None
+                        if receipt is None
+                        else {
+                            key: receipt[key]
+                            for key in ("phase", "rows", "file_id")
+                            if key in receipt
+                        },
                     )
-                    for m in members
+                    for m, receipt in zip(members, receipts, strict=True)
                 ],
             )
 
@@ -475,8 +500,6 @@ def run(argv=None):
             check_roster()
             return dict(progress, count=len(members), kind=kind)
         if args.cancel:
-            if cursor == len(members):
-                raise ValueError("cannot cancel published fleet")
             verify_published_prefix()
             target = members[cursor]
             if active.generation is None:
@@ -487,8 +510,6 @@ def run(argv=None):
             if receipt["phase"] != "cancelled":
                 raise ValueError("cannot cancel published member")
             return publish("cancelled", cursor, receipt)
-        if phase == "reclaiming" and not args.reclaim:
-            raise ValueError("explicit fleet reclaim required to resume")
         if phase in {"planned", "running"}:
             terminal = "verified" if kind == "retire" else "complete"
             # Reopen the previous member before admitting its successor,
@@ -517,7 +538,7 @@ def run(argv=None):
             if (
                 phase == "reclaiming"
                 and index == cursor
-                and member.progress()["phase"] in {"reclaiming", "complete"}
+                and receipts[index]["phase"] in {"reclaiming", "complete"}
             ):
                 continue
             member.verify(expected, check_roster)

@@ -974,8 +974,32 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             migrate(*flags)
         assert not list(state.iterdir())
     later.write_bytes(original)
-    assert migrate()["step"]["phase"] == "staged"
-    assert migrate()["cursor"] == 1
+    save = lifecycle._save
+
+    def lost_stage(path, directory, progress, secret, prior, *guards):
+        if progress["operation"] == "fleet" and progress["phase"] == "running":
+            raise OSError("lost staging reply")
+        return save(path, directory, progress, secret, prior, *guards)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", lost_stage)
+        with pytest.raises(OSError, match="lost staging reply"):
+            migrate()
+    (tmp_path / "source0.aflite").unlink()
+    # The fleet still says planned. Only the first source is dispensable.
+    later.write_bytes(original[:-1])
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="fleet migration source changed"):
+            migrate(*flags)
+    later.write_bytes(original)
+    preview = migrate("--dry-run")
+    assert preview["phase"] == "planned"
+    first_stage = preview["targets"][0]["progress"]
+    assert first_stage["phase"] == "staged" and first_stage["rows"] == 5
+    assert preview["targets"][1]["progress"] is None
+    resumed = migrate()
+    assert resumed["cursor"] == 1
+    assert resumed["step"]["file_id"] == first_stage["file_id"]
     first = state / "members" / "0.json"
     saved = first.read_bytes()
     first.unlink()
@@ -1069,7 +1093,9 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
         patch.setattr(managed_fleet.Member, "step", replace_completed_page)
         with pytest.raises(ValueError, match="fleet member checkpoint changed"):
             rotate()
-    assert rotate("--dry-run")["phase"] == "planned"
+    preview = rotate("--dry-run")
+    assert preview["phase"] == "planned"
+    assert preview["targets"][0]["progress"] == {"phase": "copying", "rows": 2}
     assert rotate()["step"]["rows"] == 4
     first = state / "members" / "0.json"
     saved = first.read_bytes()
@@ -1239,8 +1265,13 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
         patch.setattr(lifecycle, "_save", lost_reply)
         with pytest.raises(OSError, match="lost fleet reply"):
             retire("--reclaim")
-    with pytest.raises(ValueError, match="explicit fleet reclaim"):
-        retire()
+    for flags in ((), ("--dry-run",)):
+        with pytest.raises(ValueError, match="explicit fleet reclaim"):
+            retire(*flags)
+    preview = retire("--dry-run", "--reclaim")
+    assert preview["phase"] == "reclaiming" and preview["cursor"] == 0
+    assert preview["targets"][0]["progress"]["phase"] == "complete"
+    assert preview["targets"][1]["progress"]["phase"] == "verified"
     assert retire("--reclaim")["cursor"] == 1
     assert retire("--reclaim")["phase"] == "confirming"
     assert retire("--reclaim")["phase"] == "complete"
@@ -1446,6 +1477,22 @@ def test_fleet_rejects_rollback_before_resume_and_cancel(tmp_path, monkeypatch, 
         assert (state / "fleet.json").read_bytes() == prior
     step.assert_called_once()
 
+    # An interrupted cancellation needs explicit consent even during preview.
+    fleet_receipt(tmp_path, "left", current, phase="cancelling", rows=4)
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="explicit cancellation"):
+            call(*flags)
+    preview = call("--dry-run", "--cancel")
+    assert preview["targets"][0]["progress"]["phase"] == "cancelling"
+    fleet_receipt(
+        tmp_path, "left", current, phase="complete", rows=6, file_id="dd" * 16
+    )
+    for flags in (("--dry-run", "--cancel"), ("--cancel",)):
+        with pytest.raises(ValueError, match="cannot cancel published member"):
+            call(*flags)
+    step.assert_called_once()
+    assert (state / "fleet.json").read_bytes() == prior
+
     # A lost fleet reply leaves the member ahead. The coordinator can resume.
     fleet_receipt(tmp_path, "left", current, phase="copying", rows=6)
     step.side_effect = None
@@ -1503,6 +1550,51 @@ def test_rotation_rejects_inconsistent_signed_state(tmp_path, invalid):
     assert not db.mock_calls
 
 
+@pytest.mark.parametrize("boundary", ["secret", "open", "configure"])
+@pytest.mark.parametrize("fault", ["keyring", "checkpoint"])
+def test_fleet_rechecks_authority_at_native_boundaries(
+    tmp_path, monkeypatch, boundary, fault
+):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    current = state / "members/0.json"
+    db = Mock()
+    af = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    original = managed_fleet.read_secret
+
+    def change():
+        if fault == "keyring":
+            (tmp_path / "ring").write_text("changed")
+        else:
+            fleet_receipt(tmp_path, "left", current, phase="copying", rows=2)
+
+    def secret(path):
+        value = original(path)
+        if boundary == "secret" and current.parent.exists():
+            change()
+        return value
+
+    def open_store(*args, **kwargs):
+        if boundary == "open":
+            change()
+        return nullcontext(db)
+
+    monkeypatch.setattr(managed_fleet, "read_secret", secret)
+    af.open.side_effect = open_store
+    if boundary == "configure":
+        db.configure_protected_tables.side_effect = lambda *args, **kwargs: change()
+    with pytest.raises(
+        ValueError, match="authority changed|checkpoint changed before resume"
+    ):
+        call()
+    assert af.open.call_count == int(boundary != "secret")
+    assert db.configure_protected_tables.call_count == int(boundary == "configure")
+    db.protected_table.assert_not_called()
+    assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+
+
 def test_fleet_pins_inactive_receipts_across_resumed_pages(tmp_path, monkeypatch):
     import managed_fleet
     from recovery.lifecycle import CheckpointPin
@@ -1555,7 +1647,7 @@ def test_fleet_pins_inactive_receipts_across_resumed_pages(tmp_path, monkeypatch
     verify.assert_called_once()
 
 
-@pytest.mark.parametrize("boundary", ["reclaims", "coverage"])
+@pytest.mark.parametrize("boundary", ["reclaims", "open", "configure", "coverage"])
 def test_managed_inspection_rechecks_embedded_mount(tmp_path, monkeypatch, boundary):
     from recovery import managed
 
@@ -1574,14 +1666,30 @@ def test_managed_inspection_rechecks_embedded_mount(tmp_path, monkeypatch, bound
         tables.mkdir()
         return {}
 
-    monkeypatch.setattr(
-        managed,
-        "_completed_reclaims" if boundary == "reclaims" else "_components",
-        replace_tables,
-    )
+    if boundary == "open":
+
+        def replace_during_open(*args, **kwargs):
+            replace_tables()
+            return nullcontext(db)
+
+        af.open.side_effect = replace_during_open
+    elif boundary == "configure":
+        db.configure_protected_tables.side_effect = lambda *args, **kwargs: (
+            replace_tables()
+        )
+    else:
+        monkeypatch.setattr(
+            managed,
+            "_completed_reclaims" if boundary == "reclaims" else "_components",
+            replace_tables,
+        )
     with pytest.raises(ValueError, match="store changed during inspection"):
         managed.inspect(tmp_path, {}, secrets.token_bytes(32))
-    assert af.open.call_count == int(boundary == "coverage")
+    assert af.open.call_count == int(boundary != "reclaims")
+    assert db.configure_protected_tables.call_count == int(
+        boundary in {"configure", "coverage"}
+    )
+    assert db.list_tables.call_count == int(boundary == "coverage")
 
 
 @pytest.mark.parametrize("target", ["left/embedded", "left", "state"])

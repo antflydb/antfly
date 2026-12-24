@@ -218,11 +218,16 @@ def _collect(name, table, secret, reclaimed):
 
 
 def inspect(
-    directory, options, secret, *, reclaimed=(), mount=None, ordinary_tables=()
+    directory,
+    options,
+    secret,
+    *,
+    reclaimed=(),
+    mount=None,
+    ordinary_tables=(),
+    check_current=None,
 ):
     """Run under an external maintenance fence held through fleet verification."""
-    import antfly_embedded as af
-
     directory = Path(directory).resolve(strict=True)
     if not (directory / "embedded/tables").is_dir():
         raise ValueError("missing managed directory")
@@ -235,17 +240,22 @@ def inspect(
     owner = (mount or {}).get("directory_owner")
     store = store_identity(directory, owner)
 
+    sources = []
+
     def check_store():
+        if check_current is not None:
+            check_current()
+        if not current_generations(sources):
+            raise ValueError("managed reclaim evidence changed during inspection")
         if store != store_identity(directory, owner):
             raise ValueError("managed store changed during inspection")
 
     _generation(directory)
     reclaimed = tuple(reclaimed)
-    sources = []
     approved = _completed_reclaims(reclaimed, secret, store, sources)
-    check_store()
-    with af.open(directory, storage=af.Storage.DIRECTORY, **(mount or {})) as db:
-        db.configure_protected_tables(options, signing_secret=secret)
+    with lifecycle.open_offline(
+        directory, mount or {}, options, secret, check_store
+    ) as db:
         if db.pending_plaintext_migrations(operator_secret=secret):
             raise ValueError("pending plaintext migration")
         names = set(db.list_tables()) - {"default"}
@@ -266,7 +276,6 @@ def inspect(
             name: _collect(name, db.protected_table(name), secret, approved)
             for name in managed
         }
-    check_store()
     if not tables or approved:
         raise ValueError("missing managed table or unmatched reclaim approval")
     receipt = dict(
@@ -278,8 +287,6 @@ def inspect(
     )
     list(_components(directory, receipt))
     check_store()
-    if not current_generations(sources):
-        raise ValueError("managed reclaim evidence changed during inspection")
     return receipt
 
 

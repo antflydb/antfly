@@ -30,6 +30,7 @@ import json
 import os
 import re
 import stat
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -294,10 +295,12 @@ class CheckpointPin:
         _require(stat.S_ISREG(info.st_mode), "invalid fleet member checkpoint")
         return file_generation(info)
 
-    def check(self):
+    def check(self, *, before_resume=False):
         _require(
             self._observe() == self.generation,
-            "fleet member checkpoint changed during rollout",
+            "fleet member checkpoint changed before resume"
+            if before_resume
+            else "fleet member checkpoint changed during rollout",
         )
 
 
@@ -709,6 +712,72 @@ def _require_resume_action(phase, cancel, reclaim):
         _require(reclaim, "explicit reclaim required to resume")
     if phase == "cancelling":
         _require(cancel, "explicit cancellation required to resume")
+
+
+@contextmanager
+def open_offline(directory, mount, options, operator_secret, check_current):
+    """Recheck the maintenance fence before each SDK boundary and after close."""
+    import antfly_embedded as af
+
+    check_current()
+    with af.open(directory, storage=af.Storage.DIRECTORY, **mount) as db:
+        check_current()
+        db.configure_protected_tables(options, signing_secret=operator_secret)
+        check_current()
+        yield db
+    check_current()
+
+
+def advance_offline(
+    directory,
+    mount,
+    options,
+    plan,
+    checkpoint,
+    *,
+    operator_secret,
+    store,
+    check_current,
+    checkpoint_pin=None,
+    cancel=False,
+    reclaim=False,
+    verify_phase=None,
+    before_reclaim=None,
+):
+    """Keep the same authority and receipt around each blocking SDK boundary."""
+    plan = deepcopy(plan)
+    if checkpoint_pin is None:
+        checkpoint_pin = pin_for_open(
+            plan,
+            checkpoint,
+            phase=verify_phase,
+            cancel=cancel,
+            reclaim=reclaim,
+            operator_secret=operator_secret,
+            store=store,
+        )
+    _require(
+        checkpoint_pin.path == Path(checkpoint), "unexpected lifecycle checkpoint path"
+    )
+
+    def admit():
+        checkpoint_pin.check(before_resume=True)
+        check_current()
+
+    with open_offline(directory, mount, options, operator_secret, admit) as db:
+        return advance(
+            db,
+            plan,
+            checkpoint,
+            operator_secret=operator_secret,
+            store=store,
+            check_current=check_current,
+            checkpoint_pin=checkpoint_pin,
+            cancel=cancel,
+            reclaim=reclaim,
+            verify_phase=verify_phase,
+            before_reclaim=before_reclaim,
+        )
 
 
 def advance(

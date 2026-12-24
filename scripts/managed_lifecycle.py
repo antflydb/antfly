@@ -165,6 +165,7 @@ def run(argv=None):
                 mount=mount,
                 reclaimed=args.reclaimed,
                 ordinary_tables=args.ordinary_table,
+                check_current=check,
             )
         )
     if args.checkpoint.resolve().is_relative_to(directory):
@@ -180,32 +181,16 @@ def run(argv=None):
             check_current=check,
             **flags,
         )
-    import antfly_embedded as af
-
-    pin = lifecycle.pin_for_open(
+    return lifecycle.advance_offline(
+        directory,
+        mount,
+        options,
         plan,
         args.checkpoint,
-        phase=flags.get("verify_phase"),
-        cancel=flags.get("cancel", False),
-        reclaim=flags.get("reclaim", False),
         operator_secret=secret,
-        store=flags["store"],
+        check_current=check,
+        **flags,
     )
-    check()
-    with af.open(directory, storage=af.Storage.DIRECTORY, **mount) as db:
-        db.configure_protected_tables(options, signing_secret=secret)
-        check()
-        result = lifecycle.advance(
-            db,
-            plan,
-            args.checkpoint,
-            operator_secret=secret,
-            check_current=check,
-            checkpoint_pin=pin,
-            **flags,
-        )
-    pin.check()
-    return checked(result)
 
 
 if __name__ == "__main__":

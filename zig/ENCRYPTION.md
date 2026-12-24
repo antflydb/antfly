@@ -13762,7 +13762,13 @@ python scripts/managed_fleet.py --plan fleet.json --state-dir rotation-state \
 Dry run reads the roster, member plans and authority files and returns
 their binding and checkpoint locations without opening a database.
 On resume the preview also authenticates each member checkpoint and
-checks its phase against the fleet cursor. Cold verification pins all
+checks its phase against the fleet cursor. Each target's `progress` shows
+the authenticated member phase, row count and file ID when available.
+It is null for an untouched member. An interrupted cancellation or reclaim
+requires its explicit action flag during preview as well as execution.
+The single-store and fleet commands share admission checks before open,
+before installing the signing secret, after configuration and after close.
+Cold verification pins all
 member receipts before opening the first store. A preview alone cannot
 verify recovery. During retirement the native reclaim result must agree
 with the observed presence of the predecessor. A retry after unlink still
@@ -13770,7 +13776,12 @@ requires the native directory sync to confirm absence.
 
 For migration, the preview and first execution stream every plaintext
 source to verify its planned digest before staging the first store.
-Each store verifies its own source again during migration.
+Each store verifies its own source again during migration. If the first
+member staged its encrypted file but the fleet lost the reply, the fleet
+may still report `planned`. On retry the authenticated member receipt
+allows publication without that plaintext source. The runner still
+checks the other sources, and native publication checks the staged file
+ID, source digest and row count.
 Replace `--dry-run` with `--expect-plan-sha256` and the approved
 `plan_sha256` from the preview. This pins the inputs before the first
 mutation. Repeat the command and preserve the exact files and roster
