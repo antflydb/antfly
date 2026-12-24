@@ -54,13 +54,13 @@ func TestMigrationStagingAndAdmission(t *testing.T) {
 			if r.Method != "GET" || path != "" {
 				t.Error(path)
 			}
-			fmt.Fprint(w, `{"artifacts":[]}`)
+			fmt.Fprint(w, `{"artifacts":[{"name":"document_units_v1","kind":"asset"}]}`)
 		case 2:
 			if path != "/document_units_v2/enrichment" || r.Method != "PUT" {
 				t.Error(path)
 			}
 			raw, _ := json.Marshal(b)
-			if !strings.Contains(string(raw), "model_input") || !strings.Contains(string(raw), "accurate"+rev) || !strings.Contains(string(raw), "detector"+rev) || !strings.Contains(string(raw), "grounding") || !strings.Contains(string(raw), "content_aware") {
+			if !strings.Contains(string(raw), "model_input") || !strings.Contains(string(raw), "accurate"+rev) || !strings.Contains(string(raw), "detector"+rev) || !strings.Contains(string(raw), "grounding") || !strings.Contains(string(raw), "content_aware") || !strings.Contains(fmt.Sprint(b["producer_json"]), `"preserve_from":"document_units_v1"`) {
 				t.Error(string(raw))
 			}
 			ex, _ := b["execution"].(map[string]any)
@@ -98,7 +98,12 @@ func TestMigrationStagingAndAdmission(t *testing.T) {
 	if run("--action", "advance", "--job", "7", "--to-key", "z") == nil || run("--action", "start", "--batch-size", "0") == nil || run("--action", "advance") == nil || run("--action", "stage", "--reader-config", reader, "--recovery-model", "alias"+rev) == nil {
 		t.Fatal("unsafe migration admitted")
 	}
-	stage := []string{"--action", "stage", "--reader-config", reader, "--recovery-model", "test/accurate" + rev, "--grounding", "--detector-model", "test/detector" + rev}
+	if run("--action", "stage", "--reader-config", reader, "--recovery-model", "test/accurate"+rev, "--preserve-from", "v1") == nil ||
+		run("--action", "stage", "--reader-config", reader, "--recovery-model", "test/accurate"+rev, "--preserve-from", "v2", "--grounding") == nil ||
+		run("--action", "start", "--preserve-from", "v1") == nil {
+		t.Fatal("unbound preservation admitted")
+	}
+	stage := []string{"--action", "stage", "--preserve-from", "v1", "--reader-config", reader, "--recovery-model", "test/accurate" + rev, "--grounding", "--detector-model", "test/detector" + rev}
 	if run("--action", "stage", "--detector-model", "mutable") == nil || run("--action", "start", "--grounding") == nil || run("--action", "build", "--coverage", "available") == nil {
 		t.Fatal("unsafe stage or build flags")
 	}
@@ -132,7 +137,7 @@ func TestMigrationCutover(t *testing.T) {
 		t.Fatal("graph marker crossed pipelines")
 	}
 	var writes, creates atomic.Int32
-	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "lost", "task-partial", "task-absent", "legacy-footer", "baseline-partial", "legacy", "bad-baseline", "missing-candidate", "moved", "new-failure", "available", "attach", "validate", "ok", "restore"} {
+	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "lost", "task-partial", "task-absent", "legacy-footer", "baseline-partial", "legacy", "legacy-locator", "bad-baseline", "missing-candidate", "moved", "new-failure", "available", "attach", "validate", "ok", "restore"} {
 		t.Run(problem, func(t *testing.T) {
 			var baselineReads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -160,7 +165,7 @@ func TestMigrationCutover(t *testing.T) {
 						t.Error(err)
 					}
 					baseline := query.Hierarchy.Children.Artifact == "document_units_v1"
-					if (problem == "legacy" || problem == "bad-baseline") && baseline || problem == "missing-candidate" && !baseline {
+					if (problem == "legacy" || problem == "legacy-locator" || problem == "bad-baseline") && baseline || problem == "missing-candidate" && !baseline {
 						digest := ""
 						if problem == "bad-baseline" {
 							digest = strings.Repeat("b", 64)
@@ -208,6 +213,9 @@ func TestMigrationCutover(t *testing.T) {
 					}
 					if problem == "digest" {
 						m["pdf_sha256"] = strings.Repeat("b", 64)
+					}
+					if problem == "legacy-locator" && producer == corpusUnits {
+						delete(m, "pdf_sha256")
 					}
 					m["_artifact_name"] = producer
 					if problem == "moved" && producer == "document_units_v1" && baselineReads.Add(1) > 1 {
@@ -298,6 +306,9 @@ func TestMigrationCutover(t *testing.T) {
 			if problem == "restore" {
 				action, pipeline, expected = "restore", "v1", "document_text_v2"
 			}
+			if problem == "legacy-locator" {
+				action = "validate"
+			}
 			if problem == "attach" || problem == "validate" {
 				action = problem
 			}
@@ -322,7 +333,7 @@ func TestMigrationCutover(t *testing.T) {
 			if reason != "" && (err == nil || !strings.Contains(err.Error(), reason)) {
 				t.Fatalf("expected %s for %s, got %v", reason, problem, err)
 			}
-			if (err == nil) != (problem == "ok" || problem == "baseline-partial" || problem == "legacy" || problem == "validate" || problem == "attach" || problem == "restore") {
+			if (err == nil) != (problem == "ok" || problem == "baseline-partial" || problem == "legacy" || problem == "legacy-locator" || problem == "validate" || problem == "attach" || problem == "restore") {
 				t.Fatal(problem, err)
 			}
 		})

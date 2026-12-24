@@ -52,6 +52,12 @@ func canVerifyLiteral(attempted bool, status, task, quality, text string) bool {
 		(quality == "needs_review" || quality == "accepted" || quality == "recovered") && strings.TrimSpace(text) != ""
 }
 
+// Keep verification and qualification scoped to explicitly approved
+// generations, including the parallel restage of an existing v3 pilot.
+func reviewPipeline(name string) bool {
+	return name == "v2" || name == "v3" || name == "v3_preserved"
+}
+
 func verificationKey(scope, source, artifact string) string {
 	return scope + "verified:" + artifact + ":" + source
 }

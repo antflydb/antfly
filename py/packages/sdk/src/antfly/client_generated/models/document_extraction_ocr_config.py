@@ -52,6 +52,8 @@ class DocumentExtractionOcrConfig:
                 requires `model`; Apple uses Vision text recognition and accepts no model, credentials, or prompt.
             content_aware (bool | Unset): Opt in to conservative PDF text detection before automatic OCR. Skip verified
                 blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
+            preserve_from (str | Unset): Frozen PDF producer to preserve verified literal OCR during a grounded
+                migration. Requires a pinned reader. Disagreements require review.
     """
 
     reader: DocumentExtractionReaderConfig | Unset = UNSET
@@ -65,6 +67,7 @@ class DocumentExtractionOcrConfig:
     recovery_model: str | Unset = UNSET
     detector: DocumentExtractionReaderConfig | Unset = _attrs_field(default=UNSET, kw_only=True)
     content_aware: bool | Unset = _attrs_field(default=UNSET, kw_only=True)
+    preserve_from: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -104,6 +107,8 @@ class DocumentExtractionOcrConfig:
 
         content_aware = self.content_aware
 
+        preserve_from = self.preserve_from
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
@@ -129,6 +134,8 @@ class DocumentExtractionOcrConfig:
             field_dict["detector"] = detector
         if content_aware is not UNSET:
             field_dict["content_aware"] = content_aware
+        if preserve_from is not UNSET:
+            field_dict["preserve_from"] = preserve_from
 
         return field_dict
 
@@ -197,6 +204,8 @@ class DocumentExtractionOcrConfig:
 
         content_aware = d.pop("content_aware", UNSET)
 
+        preserve_from = d.pop("preserve_from", UNSET)
+
         document_extraction_ocr_config = cls(
             reader=reader,
             generator=generator,
@@ -209,6 +218,7 @@ class DocumentExtractionOcrConfig:
             recovery_model=recovery_model,
             detector=detector,
             content_aware=content_aware,
+            preserve_from=preserve_from,
         )
 
         document_extraction_ocr_config.additional_properties = d

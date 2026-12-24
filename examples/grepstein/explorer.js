@@ -211,10 +211,10 @@ function reviewControls(side, original, page, version, pipeline) {
     message.textContent = "";
   });
   const verification = document.createElement("div");
-  const candidates = pipeline ? [pipeline] : ["v2", "v3"];
+  const candidates = pipeline ? [pipeline] : ["v2", "v3", "v3_preserved"];
   let loadID = 0;
   for (const name of candidates) {
-    if (name !== "v2" && name !== "v3") continue;
+    if (name !== "v2" && name !== "v3" && name !== "v3_preserved") continue;
     const suffix = "&pipeline=" + name;
     button(side, "Review full " + name + " transcript", async () => {
       const id = ++loadID;

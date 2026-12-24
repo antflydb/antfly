@@ -62,7 +62,8 @@ pub const visual_description_protocol: u16 = 24;
 /// Earlier readers reject the additional page and region selection fields.
 pub const caption_selection_protocol: u16 = 25;
 pub const content_aware_ocr_protocol: u16 = 26;
-pub const max_effect_protocol: u16 = content_aware_ocr_protocol;
+pub const retained_literal_protocol: u16 = 27;
+pub const max_effect_protocol: u16 = retained_literal_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -107,6 +108,7 @@ pub const Catalogs = struct {
         if (config != .object) return 0;
         const ocr = config.object.get("ocr") orelse return 0;
         if (ocr != .object) return 0;
+        if (ocr.object.contains("preserve_from")) return retained_literal_protocol;
         if (ocr.object.contains("content_aware") or ocr.object.contains("detector")) return content_aware_ocr_protocol;
         const mode = ocr.object.get("mode") orelse return 0;
         if (mode != .string or !std.mem.eql(u8, mode.string, "visual_descriptions")) return 0;

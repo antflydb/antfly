@@ -61,6 +61,12 @@ func loadLiteralBaseline(ctx context.Context, client *http.Client, tableURL stri
 	if err != nil {
 		return nil, err
 	}
+	// compareOCR already proved identical, generation-pinned source URLs
+	// and checked the fresh digest against the content-addressed object.
+	// This is a local reference check only. Never upgrade the old receipt.
+	if diff.BaselineDigestFromLocator && name == corpusUnits {
+		old.PDFDigest = ref.snapshot.pinnedPDFDigest()
+	}
 	ref.failures = len(old.Pages)
 	remaining := 8 << 20
 	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, *old.Attempted, true, old.Pages, &old, nil, func(n int, text string) error {

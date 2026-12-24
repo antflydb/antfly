@@ -195,7 +195,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				return 0, fmt.Errorf("%s: unit belongs to another producer", id)
 			}
 			// A pre-digest v1 page is usable solely as a reference. Its raw
-			// manifest must bind the same PDF as the pinned source URL.
+			// manifest or independently verified locator must bind the same PDF.
 			legacy := unitsArtifact == corpusUnits && baseline != nil && baseline.PDFDigest == expectedPDF && unit.Provenance.Digest == ""
 			if expectedPDF != "" && unit.Provenance.Digest != expectedPDF && !legacy {
 				return 0, fmt.Errorf("%s: page %d differs from candidate PDF digest", id, units+1)
@@ -263,6 +263,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
 				}
 				if visit != nil {
+					if baseline != nil && unitsArtifact == corpusUnits && p.Method == "ocr_text" && p.Status == "completed" &&
+						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed && p.Tasks.OCR == "completed" {
+						text = legacyLiteral(text)
+					}
 					if err := visit(units+1, text); err != nil {
 						return 0, err
 					}
@@ -383,6 +387,19 @@ func hasQueryErrors(v json.RawMessage) bool {
 var stampedWindow = regexp.MustCompile(`^doj-[0-9]+:EFTA([0-9]{8})\.pdf:p([0-9]{7})$`)
 var pageStamp = regexp.MustCompile(`\bEFTA[0-9]{8}\b`)
 var literalStamp = regexp.MustCompile(`^[A-Z]{2,10}[0-9]{6,30}$`)
+
+// Match only the standalone synthetic attachment path emitted by legacy
+// plain OCR. Never normalize native text or the candidate. Descriptions,
+// inline references and arbitrary file names remain protected by comparison.
+var legacyAttachmentLine = regexp.MustCompile(`(?m)^[ \t\r]*!\[image\]\(image_[0-9]+\.png\)[ \t\r]*$`)
+
+func legacyLiteral(text string) string {
+	if !strings.Contains(text, "![image](image_") {
+		return text
+	}
+	return legacyAttachmentLine.ReplaceAllString(text, "")
+}
+
 var figureMarkup = regexp.MustCompile(`(?i)</?(figure|img)\b|!\[image(:| (description:|of |[0-9]))|!\[[^\]]*\]\(`)
 
 // A completed extraction can publish a caption alongside partial OCR.
@@ -401,7 +418,7 @@ func incompleteLiteral(attempted bool, task, quality string, reasons []string) s
 	if quality == "needs_review" {
 		for _, reason := range reasons {
 			switch reason {
-			case "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review":
+			case "literal_disagreement", "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review":
 				return reason
 			}
 		}
