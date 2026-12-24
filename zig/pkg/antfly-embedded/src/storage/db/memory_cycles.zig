@@ -535,7 +535,7 @@ const Fixture = struct {
         const start = platform.time.monotonicNs();
         var result = try db.search(if (filtered) arena.allocator() else a, .{
             .index_name = "vec",
-            .filter_query_json = if (filtered) "{\"term\":{\"body\":\"synthetic\"}}" else "",
+            .filter_query_json = if (filtered) "{\"match\":{\"field\":\"body\",\"text\":\"synthetic\"}}" else "",
             .primary_text_index_name = if (self.text) "text" else null,
             .limit = 10,
             .dense = .{ .vector = &query, .k = 10 },
@@ -544,7 +544,8 @@ const Fixture = struct {
         });
         defer result.deinit();
         const us = (platform.time.monotonicNs() - start) / std.time.ns_per_us;
-        try std.testing.expect(result.hits.len != 0 and result.hits.len <= 10);
+        if (result.hits.len == 0) return error.NoDenseFixtureHits;
+        try std.testing.expect(result.hits.len <= 10);
         var search: Search = .{ .us = us };
         for (result.hits, 1..) |hit, rank| {
             if (std.mem.eql(u8, hit.id, "row-0")) search.rank = rank;
