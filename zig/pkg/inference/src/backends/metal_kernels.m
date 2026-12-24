@@ -2340,6 +2340,10 @@ typedef struct antfly_metal_decode_runtime {
     size_t deberta_packed_qkv_cache_max_bytes;
     size_t deberta_attention_scratch_max_bytes;
     id<MTLBuffer> linear_weight_buffers[ANTFLY_METAL_LINEAR_SLOT_CAPACITY];
+    // Byte offset of each dense weight inside its buffer. Nonzero only for a
+    // matrix read in place from a mapped file, whose buffer starts at the
+    // page that holds the matrix's first byte.
+    size_t linear_weight_offsets[ANTFLY_METAL_LINEAR_SLOT_CAPACITY];
     // The binding generation at which a slot was declared to live as long as
     // its model (see antfly_metal_linear_slot_mark_model_lifetime); any later
     // preparation of the slot advances its generation and ends the mark.
@@ -29415,7 +29419,7 @@ static bool antfly_metal_decode_runtime_cached_mps_matrices(
     runtime->linear_mps_desc_right[slot] = right_desc;
     runtime->linear_mps_desc_result[slot] = result_desc;
     MPSMatrix *left = [[MPSMatrix alloc] initWithBuffer:left_buffer offset:left_offset descriptor:left_desc];
-    MPSMatrix *right = [[MPSMatrix alloc] initWithBuffer:runtime->linear_weight_buffers[slot] offset:0 descriptor:right_desc];
+    MPSMatrix *right = [[MPSMatrix alloc] initWithBuffer:runtime->linear_weight_buffers[slot] offset:runtime->linear_weight_offsets[slot] descriptor:right_desc];
     MPSMatrix *result = [[MPSMatrix alloc] initWithBuffer:result_buffer offset:result_offset descriptor:result_desc];
     if (left == nil || right == nil || result == nil) return false;
 
@@ -29811,7 +29815,7 @@ static int antfly_metal_encode_projection_pack_blit(
             bias == runtime->linear_weight_buffers[slots[i]] || bias == runtime->linear_bias_buffers[slots[i]]) return -1;
     }
     for (size_t i = 0; i < count; ++i)
-        [blit copyFromBuffer:runtime->linear_weight_buffers[slots[i]] sourceOffset:0 toBuffer:packed destinationOffset:weight_offsets[i] size:weights[i]];
+        [blit copyFromBuffer:runtime->linear_weight_buffers[slots[i]] sourceOffset:runtime->linear_weight_offsets[slots[i]] toBuffer:packed destinationOffset:weight_offsets[i] size:weights[i]];
     for (size_t i = 0; i < count; ++i)
         [blit copyFromBuffer:runtime->linear_bias_buffers[slots[i]] sourceOffset:0 toBuffer:bias destinationOffset:bias_offsets[i] size:biases[i]];
     return 0;
@@ -29990,6 +29994,7 @@ static void antfly_metal_view_pack_members(
         if (!kept) continue;
         antfly_metal_decode_runtime_invalidate_linear_mps_matrices(runtime, slot);
         runtime->linear_weight_buffers[slot] = view;
+        runtime->linear_weight_offsets[slot] = 0;
         antfly_metal_ocr_residency_track(runtime, slot, view);
     }
 }
@@ -30784,6 +30789,7 @@ int antfly_metal_decode_runtime_clear_linear_slot(antfly_metal_decode_runtime *r
     if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
     antfly_metal_binding_generation_advance(runtime,1,slot);
     runtime->linear_weight_buffers[slot] = nil;
+    runtime->linear_weight_offsets[slot] = 0;
     antfly_metal_binding_generation_advance(runtime,1,slot);
     runtime->linear_bias_buffers[slot] = nil;
     runtime->linear_in_dims[slot] = 0;
@@ -43177,6 +43183,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     for (size_t slot = 0; slot < ANTFLY_METAL_LINEAR_SLOT_CAPACITY; ++slot) {
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_weight_buffers[slot] = nil;
+        runtime->linear_weight_offsets[slot] = 0;
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_bias_buffers[slot] = nil;
         runtime->linear_in_dims[slot] = 0;
@@ -51207,6 +51214,7 @@ static int antfly_metal_decode_runtime_prepare_linear_storage(
         if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_weight_buffers[slot] = weight_buffer;
+        runtime->linear_weight_offsets[slot] = 0;
         antfly_metal_ocr_residency_track(runtime,slot,weight_buffer);
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_bias_buffers[slot] = bias_buffer;
@@ -51350,12 +51358,12 @@ int antfly_metal_decode_runtime_apply_linear_rows_device(
         MPSMatrixDescriptor *rd = [MPSMatrixDescriptor matrixDescriptorWithRows:width columns:dim rowBytes:dim * sizeof(float) dataType:MPSDataTypeFloat32];
         MPSMatrixDescriptor *od = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:width rowBytes:width * sizeof(float) dataType:MPSDataTypeFloat32];
         MPSMatrix *l = [[MPSMatrix alloc] initWithBuffer:input offset:input_offset descriptor:ld];
-        MPSMatrix *r = [[MPSMatrix alloc] initWithBuffer:runtime->linear_weight_buffers[slot] offset:weight_offset descriptor:rd];
+        MPSMatrix *r = [[MPSMatrix alloc] initWithBuffer:runtime->linear_weight_buffers[slot] offset:runtime->linear_weight_offsets[slot] + weight_offset descriptor:rd];
         MPSMatrix *o = [[MPSMatrix alloc] initWithBuffer:output offset:output_offset descriptor:od];
         if (mm == nil || l == nil || r == nil || o == nil) return -4;
         antfly_metal_planned_encoder_range accesses[3];
         if (antfly_metal_planned_range_make(input, input_offset, input_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -4) != 0 ||
-            antfly_metal_planned_range_make(runtime->linear_weight_buffers[slot], weight_offset, width * dim * sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -4) != 0 ||
+            antfly_metal_planned_range_make(runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot] + weight_offset, width * dim * sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -4) != 0 ||
             antfly_metal_planned_range_make(output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -4) != 0 ||
             antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 3, -4) != 0) return -4;
         antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
@@ -51393,6 +51401,7 @@ int antfly_metal_decode_runtime_prepare_linear_f16(
         if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_weight_buffers[slot] = weight_buffer;
+        runtime->linear_weight_offsets[slot] = 0;
         antfly_metal_ocr_residency_track(runtime,slot,weight_buffer);
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_bias_buffers[slot] = bias_buffer;
@@ -51435,6 +51444,7 @@ int antfly_metal_decode_runtime_prepare_linear_bf16(
         if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_weight_buffers[slot] = weight_buffer;
+        runtime->linear_weight_offsets[slot] = 0;
         antfly_metal_ocr_residency_track(runtime,slot,weight_buffer);
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_bias_buffers[slot] = bias_buffer;
@@ -51458,6 +51468,8 @@ static int antfly_metal_prepare_borrowed_bf16_linear(
     antfly_metal_decode_runtime *runtime,
     size_t slot,
     id<MTLBuffer> existing,
+    id<MTLBuffer> mapped,
+    size_t mapped_offset,
     const uint8_t *weight,
     size_t weight_bytes,
     const float *bias,
@@ -51473,7 +51485,7 @@ static int antfly_metal_prepare_borrowed_bf16_linear(
     if (existing != nil && (weight_bytes != expected_weight_bytes ||
         !antfly_metal_shared_weight_matches(runtime, existing, weight, weight_bytes))) return -4;
     @autoreleasepool {
-        id<MTLBuffer> weight_buffer = existing ?: antfly_observe_metal_buffer([runtime->device
+        id<MTLBuffer> weight_buffer = mapped ?: existing ?: antfly_observe_metal_buffer([runtime->device
             newBufferWithBytesNoCopy:(void *)weight
                               length:expected_weight_bytes
                              options:MTLResourceStorageModeShared
@@ -51492,6 +51504,7 @@ static int antfly_metal_prepare_borrowed_bf16_linear(
         if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_weight_buffers[slot] = weight_buffer;
+        runtime->linear_weight_offsets[slot] = mapped != nil ? mapped_offset : 0;
         antfly_metal_ocr_residency_track(runtime,slot,weight_buffer);
         antfly_metal_binding_generation_advance(runtime,1,slot);
         runtime->linear_bias_buffers[slot] = bias_buffer;
@@ -51515,7 +51528,63 @@ int antfly_metal_decode_runtime_prepare_linear_bf16_no_copy(
     antfly_metal_decode_runtime *runtime, size_t slot, const uint8_t *weight,
     size_t weight_bytes, const float *bias, size_t in_dim, size_t out_dim
 ) {
-    return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, nil, weight, weight_bytes, bias, in_dim, out_dim);
+    return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, nil, nil, 0, weight, weight_bytes, bias, in_dim, out_dim);
+}
+
+// A BF16 matrix inside a read-only file mapping becomes the slot's weight
+// without a device copy. A no-copy buffer must start and end on a page, and a
+// tensor in a file starts wherever its element alignment puts it, so the
+// buffer covers the pages that hold the matrix and the slot records where the
+// matrix begins in them. Those pages are mapped a second time for the buffer:
+// both mappings share the file's pages, and the slot stays valid when the
+// caller closes its own. Fails, leaving the slot untouched, when the pages
+// cannot be shared; the caller then takes a device copy.
+int antfly_metal_decode_runtime_prepare_linear_bf16_mapped(
+    antfly_metal_decode_runtime *runtime, size_t slot, const uint8_t *weight,
+    size_t weight_bytes, const float *bias, size_t in_dim, size_t out_dim
+) {
+    if (runtime == NULL || runtime->device == nil || weight == NULL || bias == NULL) return -1;
+    size_t expected_weight_bytes;
+    if (!antfly_metal_size_mul3(in_dim, out_dim, sizeof(uint16_t), &expected_weight_bytes) ||
+        expected_weight_bytes == 0 || weight_bytes < expected_weight_bytes) return -4;
+    const uintptr_t page = (uintptr_t)vm_page_size;
+    const uintptr_t first = (uintptr_t)weight & ~(page - 1);
+    const size_t offset = (size_t)((uintptr_t)weight - first);
+    size_t span;
+    // Kernels load weights as vectors of up to four elements.
+    if (offset % 16u != 0 || !antfly_metal_size_add(offset, expected_weight_bytes, &span) ||
+        span > SIZE_MAX - (page - 1)) return -4;
+    span = (span + page - 1) & ~(size_t)(page - 1);
+    if (span > runtime->device.maxBufferLength) return -4;
+    mach_vm_address_t shared = 0;
+    vm_prot_t current = VM_PROT_NONE, maximum = VM_PROT_NONE;
+    if (mach_vm_remap(mach_task_self(), &shared, span, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+            (mach_vm_address_t)first, FALSE, &current, &maximum, VM_INHERIT_NONE) != KERN_SUCCESS) return -5;
+    if ((current & VM_PROT_READ) == 0 || (current & VM_PROT_WRITE) != 0) {
+        mach_vm_deallocate(mach_task_self(), shared, span);
+        return -5;
+    }
+    @autoreleasepool {
+        id<MTLBuffer> buffer = antfly_observe_metal_buffer([runtime->device
+            newBufferWithBytesNoCopy:(void *)(uintptr_t)shared
+                              length:span
+                             options:MTLResourceStorageModeShared
+                         deallocator:^(void *pointer, NSUInteger length) {
+                             mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)pointer, length);
+                         }], ANTFLY_BUFFER_ALIAS);
+        if (buffer == nil) {
+            mach_vm_deallocate(mach_task_self(), shared, span);
+            return -5;
+        }
+        return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, nil, buffer, offset,
+            (const uint8_t *)(uintptr_t)shared + offset, expected_weight_bytes, bias, in_dim, out_dim);
+    }
+}
+
+// Where a dense slot's weight starts inside its buffer.
+size_t antfly_metal_decode_runtime_linear_slot_weight_offset(antfly_metal_decode_runtime *runtime, size_t slot) {
+    if (runtime == NULL || slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || !runtime->linear_slot_prepared[slot]) return 0;
+    return runtime->linear_weight_offsets[slot];
 }
 
 bool antfly_metal_shared_bf16_linear_matches(antfly_metal_decode_runtime *runtime, size_t slot, void *handle) {
@@ -51529,7 +51598,7 @@ int antfly_metal_prepare_shared_bf16_linear(
     size_t weight_bytes, const float *bias, size_t in_dim, size_t out_dim
 ) {
     if (weight_handle == NULL) return -1;
-    return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, (__bridge id<MTLBuffer>)weight_handle,
+    return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, (__bridge id<MTLBuffer>)weight_handle, nil, 0,
         weight, weight_bytes, bias, in_dim, out_dim);
 }
 
@@ -52115,7 +52184,7 @@ static int antfly_metal_try_f16_encoder_mpp(antfly_metal_decode_runtime *runtime
     const antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)in_dim, (uint32_t)out_dim, 0};
     antfly_metal_set_compute_pipeline(enc, (pipeline));
     [enc setBuffer:input offset:input_offset atIndex:0];
-    [enc setBuffer:runtime->linear_weight_buffers[slot] offset:0 atIndex:1];
+    [enc setBuffer:runtime->linear_weight_buffers[slot] offset:runtime->linear_weight_offsets[slot] atIndex:1];
     [enc setBuffer:runtime->linear_bias_buffers[slot] offset:0 atIndex:2];
     [enc setBuffer:output offset:output_offset atIndex:3];
     [enc setBytes:&params length:sizeof(params) atIndex:4];
@@ -52172,7 +52241,7 @@ static int antfly_metal_try_f32_encoder_mpp(antfly_metal_decode_runtime *runtime
     }
     const antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)in_dim, (uint32_t)out_dim, 0};
     antfly_metal_set_compute_pipeline(enc, (pipeline));
-    antfly_metal_bind_four_buffers(enc, input, input_offset, runtime->linear_weight_buffers[slot], 0,
+    antfly_metal_bind_four_buffers(enc, input, input_offset, runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot],
         runtime->linear_bias_buffers[slot], 0, output, output_offset, &params, sizeof(params));
     if (epilogue == 2u) [enc setBuffer:residual offset:residual_offset atIndex:5];
     antfly_metal_dispatch_threadgroups(enc, MTLSizeMake(out_dim / 64, (rows + 15) / 16, 1), MTLSizeMake(128, 1, 1));
@@ -52395,7 +52464,7 @@ static int antfly_metal_encode_glide_tensor_ops(antfly_metal_decode_runtime *run
     const antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)in_dim, (uint32_t)out_dim, 0};
     [enc setComputePipelineState:pipeline];
     [enc setBuffer:input offset:input_offset atIndex:0];
-    [enc setBuffer:runtime->linear_weight_buffers[slot] offset:0 atIndex:1];
+    [enc setBuffer:runtime->linear_weight_buffers[slot] offset:runtime->linear_weight_offsets[slot] atIndex:1];
     [enc setBuffer:runtime->linear_bias_buffers[slot] offset:0 atIndex:2];
     [enc setBuffer:output offset:output_offset atIndex:3];
     [enc setBytes:&params length:sizeof(params) atIndex:4];
@@ -52525,7 +52594,7 @@ int antfly_metal_decode_runtime_glide_mlp_device(
         const antfly_metal_linear_params up = {(uint32_t)rows, (uint32_t)hidden, (uint32_t)width, 0};
         [enc setComputePipelineState:small ? pipelines->geglu_hh16 : pipelines->geglu_hh32];
         [enc setBuffer:packed offset:0 atIndex:0];
-        [enc setBuffer:runtime->linear_weight_buffers[in_slot] offset:0 atIndex:1];
+        [enc setBuffer:runtime->linear_weight_buffers[in_slot] offset:runtime->linear_weight_offsets[in_slot] atIndex:1];
         [enc setBuffer:act offset:0 atIndex:3];
         [enc setBytes:&up length:sizeof(up) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(width / 64, (rows + tile_rows - 1) / tile_rows, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
@@ -52533,7 +52602,7 @@ int antfly_metal_decode_runtime_glide_mlp_device(
         const antfly_metal_linear_params down = {(uint32_t)rows, (uint32_t)width, (uint32_t)hidden, 0};
         [enc setComputePipelineState:small ? pipelines->down_res16 : pipelines->down_res32];
         [enc setBuffer:act offset:0 atIndex:0];
-        [enc setBuffer:runtime->linear_weight_buffers[out_slot] offset:0 atIndex:1];
+        [enc setBuffer:runtime->linear_weight_buffers[out_slot] offset:runtime->linear_weight_offsets[out_slot] atIndex:1];
         [enc setBuffer:runtime->linear_bias_buffers[out_slot] offset:0 atIndex:2];
         [enc setBuffer:output offset:output_offset atIndex:3];
         [enc setBytes:&down length:sizeof(down) atIndex:4];
@@ -52611,7 +52680,7 @@ static int antfly_metal_try_lightonocr3_wide_mpp(antfly_metal_decode_runtime *r,
         antfly_metal_decode_runtime_retain_frame_resource(r, output))) return -10;
     antfly_metal_planned_encoder_range accesses[4];
     if (antfly_metal_planned_range_make(input, input_offset, ib, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -11) ||
-        antfly_metal_planned_range_make(r->linear_weight_buffers[slot], 0, in * out * 2, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -11) ||
+        antfly_metal_planned_range_make(r->linear_weight_buffers[slot], r->linear_weight_offsets[slot], in * out * 2, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -11) ||
         antfly_metal_planned_range_make(r->linear_bias_buffers[slot], 0, out * sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[2], -11) ||
         antfly_metal_planned_range_make(output, output_offset, ob, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[3], -11) ||
         antfly_metal_decode_runtime_prepare_planned_compute_accesses(r, accesses, 4, -11)) return -11;
@@ -52622,7 +52691,7 @@ static int antfly_metal_try_lightonocr3_wide_mpp(antfly_metal_decode_runtime *r,
     const antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)in, (uint32_t)out, 0};
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     [encoder setBuffer:input offset:input_offset atIndex:0];
-    [encoder setBuffer:r->linear_weight_buffers[slot] offset:0 atIndex:1];
+    [encoder setBuffer:r->linear_weight_buffers[slot] offset:r->linear_weight_offsets[slot] atIndex:1];
     [encoder setBuffer:r->linear_bias_buffers[slot] offset:0 atIndex:2];
     [encoder setBuffer:output offset:output_offset atIndex:3];
     [encoder setBytes:&params length:sizeof(params) atIndex:4];
@@ -52750,7 +52819,7 @@ static int antfly_metal_try_lightonocr3_local_projection(antfly_metal_decode_run
     antfly_metal_planned_encoder_range ranges[4];
     if (antfly_metal_planned_range_make(input, input_offset, ib, ANTFLY_METAL_PLANNED_RANGE_READ,
                                          &ranges[0], -11) ||
-        antfly_metal_planned_range_make(r->linear_weight_buffers[slot], 0, in * out * 2,
+        antfly_metal_planned_range_make(r->linear_weight_buffers[slot], r->linear_weight_offsets[slot], in * out * 2,
                                          ANTFLY_METAL_PLANNED_RANGE_READ, &ranges[1], -11) ||
         antfly_metal_planned_range_make(r->linear_bias_buffers[slot], 0, out * 4,
                                          ANTFLY_METAL_PLANNED_RANGE_READ, &ranges[2], -11) ||
@@ -52767,7 +52836,7 @@ static int antfly_metal_try_lightonocr3_local_projection(antfly_metal_decode_run
     const antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)in, (uint32_t)out, 0};
     antfly_metal_set_compute_pipeline(e, (p));
     [e setBuffer:input offset:input_offset atIndex:0];
-    [e setBuffer:r->linear_weight_buffers[slot] offset:0 atIndex:1];
+    [e setBuffer:r->linear_weight_buffers[slot] offset:r->linear_weight_offsets[slot] atIndex:1];
     [e setBuffer:r->linear_bias_buffers[slot] offset:0 atIndex:2];
     [e setBuffer:output offset:output_offset atIndex:3];
     [e setBytes:&params length:sizeof(params) atIndex:4];
@@ -52856,7 +52925,7 @@ static int antfly_metal_try_lightonocr3_down_split(antfly_metal_decode_runtime *
         antfly_metal_planned_encoder_range accesses[5];
         if (antfly_metal_planned_range_make(input, input_offset, rows * in_dim * 4,
                 ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -11) ||
-            antfly_metal_planned_range_make(runtime->linear_weight_buffers[slot], 0, in_dim * out_dim * 2,
+            antfly_metal_planned_range_make(runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot], in_dim * out_dim * 2,
                 ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -11) ||
             antfly_metal_planned_range_make(runtime->linear_bias_buffers[slot], 0, out_dim * 4,
                 ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[2], -11) ||
@@ -52880,7 +52949,7 @@ static int antfly_metal_try_lightonocr3_down_split(antfly_metal_decode_runtime *
                                           (uint32_t)splits};
     antfly_metal_set_compute_pipeline(enc, (stage));
     [enc setBuffer:input offset:input_offset atIndex:0];
-    [enc setBuffer:runtime->linear_weight_buffers[slot] offset:0 atIndex:1];
+    [enc setBuffer:runtime->linear_weight_buffers[slot] offset:runtime->linear_weight_offsets[slot] atIndex:1];
     [enc setBuffer:scratch offset:0 atIndex:2];
     [enc setBytes:&params length:sizeof(params) atIndex:3];
     antfly_metal_dispatch_threadgroups(enc, MTLSizeMake(out_dim / (narrow ? 32 : 64), splits, 1), MTLSizeMake(32, 1, 1));
@@ -52972,7 +53041,7 @@ static int antfly_metal_try_lightonocr3_prefill_gate(antfly_metal_decode_runtime
         antfly_metal_planned_encoder_range accesses[4];
         if (antfly_metal_planned_range_make(input, input_offset, rows * in * 4,
                 ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -11) ||
-            antfly_metal_planned_range_make(weight, 0, in * out * 2,
+            antfly_metal_planned_range_make(weight, r->linear_weight_offsets[slot], in * out * 2,
                 ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -11) ||
             antfly_metal_planned_range_make(bias, 0, out * 4,
                 ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[2], -11) ||
@@ -52993,7 +53062,7 @@ static int antfly_metal_try_lightonocr3_prefill_gate(antfly_metal_decode_runtime
     antfly_metal_linear_params p = {(uint32_t)rows, (uint32_t)in, (uint32_t)out, 0};
     antfly_metal_set_compute_pipeline(enc, (pipeline));
     [enc setBuffer:input offset:input_offset atIndex:0];
-    [enc setBuffer:weight offset:0 atIndex:1];
+    [enc setBuffer:weight offset:r->linear_weight_offsets[slot] atIndex:1];
     [enc setBuffer:bias offset:0 atIndex:2];
     [enc setBuffer:output offset:output_offset atIndex:3];
     [enc setBytes:&p length:sizeof(p) atIndex:4];
@@ -53176,7 +53245,7 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
         antfly_metal_planned_encoder_range accesses[5];
         __unsafe_unretained id<MTLBuffer> buffers[5] = {input, runtime->linear_weight_buffers[slot],
             runtime->linear_bias_buffers[slot], output, packed};
-        const size_t offsets[5] = {input_offset, 0, 0, output_offset, 0};
+        const size_t offsets[5] = {input_offset, runtime->linear_weight_offsets[slot], 0, output_offset, 0};
         const size_t sizes[5] = {rows * in_dim * 4u, in_dim * out_dim * 2u,
             out_dim * 4u, rows * out_dim * 4u, rows * in_dim * 2u};
         const uint32_t types[5] = {ANTFLY_METAL_PLANNED_RANGE_READ, ANTFLY_METAL_PLANNED_RANGE_READ,
@@ -53206,7 +53275,7 @@ static int antfly_metal_try_lightonocr3_mpp(antfly_metal_decode_runtime *runtime
     antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)in_dim, (uint32_t)out_dim, 0};
     antfly_metal_set_compute_pipeline(enc, (pipeline));
     [enc setBuffer:bf16 ? packed : input offset:bf16 ? 0 : input_offset atIndex:0];
-    [enc setBuffer:runtime->linear_weight_buffers[slot] offset:0 atIndex:1];
+    [enc setBuffer:runtime->linear_weight_buffers[slot] offset:runtime->linear_weight_offsets[slot] atIndex:1];
     [enc setBuffer:runtime->linear_bias_buffers[slot] offset:0 atIndex:2];
     [enc setBuffer:output offset:output_offset atIndex:3];
     [enc setBytes:&params length:sizeof(params) atIndex:4];
@@ -53282,7 +53351,7 @@ int antfly_metal_decode_runtime_apply_linear(
             ? antfly_metal_lightonocr3_gemv_pipeline(runtime, 0, in_dim, out_dim, &lighton_rows) : nil;
         if (lighton_pipeline != nil) pipeline = lighton_pipeline;
         antfly_metal_set_compute_pipeline(encoder, (pipeline));
-        antfly_metal_bind_four_buffers(encoder, input_buffer, 0, runtime->linear_weight_buffers[slot], 0, runtime->linear_bias_buffers[slot], 0, output_buffer, 0, &params, sizeof(params));
+        antfly_metal_bind_four_buffers(encoder, input_buffer, 0, runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot], runtime->linear_bias_buffers[slot], 0, output_buffer, 0, &params, sizeof(params));
         if (lighton_pipeline != nil) {
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + lighton_rows - 1) / lighton_rows, 1, 1), MTLSizeMake(32, 1, 1));
         } else if (use_reduce) {
@@ -53545,8 +53614,8 @@ static int antfly_metal_try_lightonocr3_gate_split(antfly_metal_decode_runtime *
     antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)in_dim, (uint32_t)out_dim, 4};
     antfly_metal_set_compute_pipeline(encoder, (stage));
     [encoder setBuffer:input offset:input_offset atIndex:0];
-    [encoder setBuffer:runtime->linear_weight_buffers[gate_slot] offset:0 atIndex:1];
-    [encoder setBuffer:runtime->linear_weight_buffers[up_slot] offset:0 atIndex:2];
+    [encoder setBuffer:runtime->linear_weight_buffers[gate_slot] offset:runtime->linear_weight_offsets[gate_slot] atIndex:1];
+    [encoder setBuffer:runtime->linear_weight_buffers[up_slot] offset:runtime->linear_weight_offsets[up_slot] atIndex:2];
     [encoder setBuffer:runtime->linear_bias_buffers[gate_slot] offset:0 atIndex:3];
     [encoder setBuffer:runtime->linear_bias_buffers[up_slot] offset:0 atIndex:4];
     [encoder setBuffer:scratch offset:0 atIndex:5];
@@ -53700,7 +53769,7 @@ int antfly_metal_lighton_prefill_ffn_apply(antfly_metal_decode_runtime *r,
             (__bridge id<MTLBuffer>)gated_handle, (__bridge id<MTLBuffer>)output_handle,
             r->linear_weight_buffers[gate], r->linear_weight_buffers[up], r->linear_weight_buffers[down],
             r->linear_bias_buffers[gate], r->linear_bias_buffers[up], r->linear_bias_buffers[down]};
-        const size_t offsets[10] = {input_offset, norm_offset, gated_offset, output_offset, 0, 0, 0, 0, 0, 0};
+        const size_t offsets[10] = {input_offset, norm_offset, gated_offset, output_offset, r->linear_weight_offsets[gate], r->linear_weight_offsets[up], r->linear_weight_offsets[down], 0, 0, 0};
         const size_t bytes[10] = {rows*hidden*4, rows*hidden*2, rows*intermediate*2, rows*hidden*4,
             hidden*intermediate*2, hidden*intermediate*2, intermediate*hidden*2,
             intermediate*4, intermediate*4, hidden*4};
@@ -53731,7 +53800,7 @@ int antfly_metal_lighton_prefill_ffn_apply(antfly_metal_decode_runtime *r,
         antfly_metal_linear_params params = {(uint32_t)rows, (uint32_t)hidden, (uint32_t)intermediate, 0};
         antfly_metal_set_compute_pipeline(encoder, (r->lighton_prefill_ffn_pipelines[variant]));
         [encoder setBuffer:buffers[1] offset:offsets[1] atIndex:0];
-        [encoder setBuffer:buffers[4] offset:0 atIndex:1]; [encoder setBuffer:buffers[5] offset:0 atIndex:2];
+        [encoder setBuffer:buffers[4] offset:offsets[4] atIndex:1]; [encoder setBuffer:buffers[5] offset:offsets[5] atIndex:2];
         [encoder setBuffer:buffers[7] offset:0 atIndex:3]; [encoder setBuffer:buffers[8] offset:0 atIndex:4];
         [encoder setBuffer:buffers[2] offset:offsets[2] atIndex:5];
         [encoder setBytes:&params length:sizeof(params) atIndex:6];
@@ -53740,7 +53809,7 @@ int antfly_metal_lighton_prefill_ffn_apply(antfly_metal_decode_runtime *r,
         params.in_dim = (uint32_t)intermediate; params.out_dim = (uint32_t)hidden;
         antfly_metal_set_compute_pipeline(encoder, (r->lightonocr3_mpp_bf16_pipeline));
         [encoder setBuffer:buffers[2] offset:offsets[2] atIndex:0];
-        [encoder setBuffer:buffers[6] offset:0 atIndex:1]; [encoder setBuffer:buffers[9] offset:0 atIndex:2];
+        [encoder setBuffer:buffers[6] offset:offsets[6] atIndex:1]; [encoder setBuffer:buffers[9] offset:0 atIndex:2];
         [encoder setBuffer:buffers[3] offset:offsets[3] atIndex:3];
         [encoder setBytes:&params length:sizeof(params) atIndex:4];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((hidden+63)/64, (rows+31)/32, 1), MTLSizeMake(128, 1, 1));
@@ -53779,8 +53848,8 @@ int antfly_metal_decode_runtime_apply_bf16_gate_up_device(
             antfly_metal_decode_runtime_retain_frame_resource(runtime, output) != 0)) return -4;
         antfly_metal_planned_encoder_range accesses[6];
         if (antfly_metal_planned_range_make(input, input_offset, input_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -5) != 0 ||
-            antfly_metal_planned_range_make(runtime->linear_weight_buffers[gate_slot], 0, in_dim * out_dim * sizeof(uint16_t), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -5) != 0 ||
-            antfly_metal_planned_range_make(runtime->linear_weight_buffers[up_slot], 0, in_dim * out_dim * sizeof(uint16_t), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[2], -5) != 0 ||
+            antfly_metal_planned_range_make(runtime->linear_weight_buffers[gate_slot], runtime->linear_weight_offsets[gate_slot], in_dim * out_dim * sizeof(uint16_t), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -5) != 0 ||
+            antfly_metal_planned_range_make(runtime->linear_weight_buffers[up_slot], runtime->linear_weight_offsets[up_slot], in_dim * out_dim * sizeof(uint16_t), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[2], -5) != 0 ||
             antfly_metal_planned_range_make(runtime->linear_bias_buffers[gate_slot], 0, out_dim * sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[3], -5) != 0 ||
             antfly_metal_planned_range_make(runtime->linear_bias_buffers[up_slot], 0, out_dim * sizeof(float), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[4], -5) != 0 ||
             antfly_metal_planned_range_make(output, output_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[5], -5) != 0 ||
@@ -53796,7 +53865,7 @@ int antfly_metal_decode_runtime_apply_bf16_gate_up_device(
         };
         id<MTLComputePipelineState> pipeline = small != nil ? small : rows==1?runtime->lightonocr3_gate_up_gemv_pipeline:antfly_metal_bf16_gate_up_pipeline(runtime, rows, input_offset, in_dim, out_dim);
         antfly_metal_set_compute_pipeline(encoder, (pipeline));
-        antfly_metal_bind_six_buffers_only(encoder, input, input_offset, runtime->linear_weight_buffers[gate_slot], 0, runtime->linear_weight_buffers[up_slot], 0, runtime->linear_bias_buffers[gate_slot], 0, runtime->linear_bias_buffers[up_slot], 0, output, output_offset);
+        antfly_metal_bind_six_buffers_only(encoder, input, input_offset, runtime->linear_weight_buffers[gate_slot], runtime->linear_weight_offsets[gate_slot], runtime->linear_weight_buffers[up_slot], runtime->linear_weight_offsets[up_slot], runtime->linear_bias_buffers[gate_slot], 0, runtime->linear_bias_buffers[up_slot], 0, output, output_offset);
         [encoder setBytes:&params length:sizeof(params) atIndex:6];
         const bool local_tg=small!=nil&&(small==runtime->lightonocr3_local_gate_tg16||small==runtime->lightonocr3_local_gate_tg32);
         const bool local_vec=small!=nil&&(small==runtime->lightonocr3_local_gate_vectors[0]||small==runtime->lightonocr3_local_gate_vectors[1]);
@@ -53896,7 +53965,7 @@ int antfly_metal_decode_runtime_apply_linear_multi_row(
 	            false,
 	            false);
 	        antfly_metal_set_compute_pipeline(encoder, (pipeline));
-        antfly_metal_bind_four_buffers(encoder, input_buffer, 0, runtime->linear_weight_buffers[slot], 0, runtime->linear_bias_buffers[slot], 0, output_buffer, 0, &params, sizeof(params));
+        antfly_metal_bind_four_buffers(encoder, input_buffer, 0, runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot], runtime->linear_bias_buffers[slot], 0, output_buffer, 0, &params, sizeof(params));
         if (use_bf16_mm) {
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 31u) / 32u, (rows + 63u) / 64u, 1), MTLSizeMake(256u, 1u, 1u));
         } else if (use_bf16_tiled32_m16 || use_tiled32_m16) {
@@ -54203,7 +54272,7 @@ static int antfly_metal_decode_runtime_encode_linear_multi_row_device(
 	            false,
 	            false);
 	        antfly_metal_set_compute_pipeline(encoder, (pipeline));
-        antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->linear_weight_buffers[slot], 0, runtime->linear_bias_buffers[slot], 0, output_buffer, output_offset, &params, sizeof(params));
+        antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot], runtime->linear_bias_buffers[slot], 0, output_buffer, output_offset, &params, sizeof(params));
         if (lighton_batch != nil) {
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(out_dim / lighton_columns, 1, 1), MTLSizeMake(32u, 1, 1));
         } else if (use_bf16_mm) {
@@ -54456,7 +54525,7 @@ int antfly_metal_decode_runtime_apply_dense_mlp2_device(
 	            false,
 	            false);
 	        antfly_metal_set_compute_pipeline(first_encoder, (first_pipeline));
-        antfly_metal_bind_four_buffers(first_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[first_linear_slot], 0, runtime->linear_bias_buffers[first_linear_slot], 0, first_output_buffer, 0, &first_params, sizeof(first_params));
+        antfly_metal_bind_four_buffers(first_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[first_linear_slot], runtime->linear_weight_offsets[first_linear_slot], runtime->linear_bias_buffers[first_linear_slot], 0, first_output_buffer, 0, &first_params, sizeof(first_params));
         if (first_bf16_mm) {
             antfly_metal_dispatch_threadgroups(first_encoder, MTLSizeMake((hidden_dim + 31u) / 32u, (rows + 63u) / 64u, 1), MTLSizeMake(256u, 1u, 1u));
         } else if (first_bf16_tiled32_m16 || first_tiled32_m16) {
@@ -54521,7 +54590,7 @@ int antfly_metal_decode_runtime_apply_dense_mlp2_device(
 	            false,
 	            false);
 	        antfly_metal_set_compute_pipeline(second_encoder, (second_pipeline));
-        antfly_metal_bind_four_buffers(second_encoder, activated_buffer, 0, runtime->linear_weight_buffers[second_linear_slot], 0, runtime->linear_bias_buffers[second_linear_slot], 0, output_buffer, output_offset, &second_params, sizeof(second_params));
+        antfly_metal_bind_four_buffers(second_encoder, activated_buffer, 0, runtime->linear_weight_buffers[second_linear_slot], runtime->linear_weight_offsets[second_linear_slot], runtime->linear_bias_buffers[second_linear_slot], 0, output_buffer, output_offset, &second_params, sizeof(second_params));
         if (second_bf16_mm) {
             antfly_metal_dispatch_threadgroups(second_encoder, MTLSizeMake((out_dim + 31u) / 32u, (rows + 63u) / 64u, 1), MTLSizeMake(256u, 1u, 1u));
         } else if (second_bf16_tiled32_m16 || second_tiled32_m16) {
@@ -54736,7 +54805,7 @@ int antfly_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
 	                        first_tiled_activation,
 	                        false);
 	                    antfly_metal_set_compute_pipeline(first_encoder, (first_pipeline));
-                    antfly_metal_bind_four_buffers(first_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[first_linear_slot], 0, runtime->linear_bias_buffers[first_linear_slot], 0, first_linear_output_buffer, 0, &first_params, sizeof(first_params));
+                    antfly_metal_bind_four_buffers(first_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[first_linear_slot], runtime->linear_weight_offsets[first_linear_slot], runtime->linear_bias_buffers[first_linear_slot], 0, first_linear_output_buffer, 0, &first_params, sizeof(first_params));
                     if (first_tiled_activation) {
                         [first_encoder setBytes:&direct_activation_params length:sizeof(direct_activation_params) atIndex:5];
                     }
@@ -54816,7 +54885,7 @@ int antfly_metal_decode_runtime_apply_dense_ffn_layer_norm_device(
 	                            false,
 	                            false);
 	                        antfly_metal_set_compute_pipeline(second_encoder, (second_pipeline));
-                        antfly_metal_bind_four_buffers(second_encoder, activated_buffer, 0, runtime->linear_weight_buffers[second_linear_slot], 0, runtime->linear_bias_buffers[second_linear_slot], 0, projected_buffer, 0, &second_params, sizeof(second_params));
+                        antfly_metal_bind_four_buffers(second_encoder, activated_buffer, 0, runtime->linear_weight_buffers[second_linear_slot], runtime->linear_weight_offsets[second_linear_slot], runtime->linear_bias_buffers[second_linear_slot], 0, projected_buffer, 0, &second_params, sizeof(second_params));
 	                        if (second_tiled32_m16) {
 	                            antfly_metal_dispatch_threadgroups(second_encoder, MTLSizeMake((hidden_size + 31u) / 32u, (rows + 15u) / 16u, 1), MTLSizeMake(8u, 16u, 1));
 	                        } else if (second_tiled32) {
@@ -55103,7 +55172,7 @@ int antfly_metal_decode_runtime_apply_dense_linear_layer_norm_device(
 	                    false,
 	                    false);
 	                antfly_metal_set_compute_pipeline(linear_encoder, (linear_pipeline));
-                antfly_metal_bind_four_buffers(linear_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[linear_slot], 0, runtime->linear_bias_buffers[linear_slot], 0, projected_buffer, 0, &linear_params, sizeof(linear_params));
+                antfly_metal_bind_four_buffers(linear_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[linear_slot], runtime->linear_weight_offsets[linear_slot], runtime->linear_bias_buffers[linear_slot], 0, projected_buffer, 0, &linear_params, sizeof(linear_params));
                 if (tiled32_m16) {
                     antfly_metal_dispatch_threadgroups(linear_encoder, MTLSizeMake((hidden_size + 31u) / 32u, (rows + 15u) / 16u, 1), MTLSizeMake(8u, 16u, 1));
                 } else if (tiled32) {
@@ -59127,7 +59196,7 @@ static int antfly_metal_decode_runtime_encode_linear_pair_slots(
             .out_dim = (uint32_t)out_dim,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->linear_pipeline));
-        antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->linear_weight_buffers[slots[i]], 0, runtime->linear_bias_buffers[slots[i]], 0, outputs[i], output_offsets[i], &params, sizeof(params));
+        antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->linear_weight_buffers[slots[i]], runtime->linear_weight_offsets[slots[i]], runtime->linear_bias_buffers[slots[i]], 0, outputs[i], output_offsets[i], &params, sizeof(params));
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(out_dim, 1, 1), MTLSizeMake(antfly_metal_thread_width(runtime->linear_pipeline, out_dim), 1, 1));
         if (!planned_encoder) [encoder endEncoding];
     }
@@ -59291,7 +59360,7 @@ int antfly_metal_decode_runtime_apply_linear_qkv_slots(
         if (q_encoder == nil) return -11;
         const BOOL use_q_reduce = q_out_dim >= 128;
         antfly_metal_set_compute_pipeline(q_encoder, ((use_q_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-        antfly_metal_bind_four_buffers(q_encoder, input_buffer, 0, runtime->linear_weight_buffers[q_slot], 0, runtime->linear_bias_buffers[q_slot], 0, q_output_buffer, 0, &q_params, sizeof(q_params));
+        antfly_metal_bind_four_buffers(q_encoder, input_buffer, 0, runtime->linear_weight_buffers[q_slot], runtime->linear_weight_offsets[q_slot], runtime->linear_bias_buffers[q_slot], 0, q_output_buffer, 0, &q_params, sizeof(q_params));
         if (use_q_reduce) {
             antfly_metal_dispatch_threads(q_encoder, MTLSizeMake(q_out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -59303,7 +59372,7 @@ int antfly_metal_decode_runtime_apply_linear_qkv_slots(
         if (k_encoder == nil) return -12;
         const BOOL use_kv_reduce = kv_out_dim >= 128;
         antfly_metal_set_compute_pipeline(k_encoder, ((use_kv_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-        antfly_metal_bind_four_buffers(k_encoder, input_buffer, 0, runtime->linear_weight_buffers[k_slot], 0, runtime->linear_bias_buffers[k_slot], 0, k_output_buffer, 0, &kv_params, sizeof(kv_params));
+        antfly_metal_bind_four_buffers(k_encoder, input_buffer, 0, runtime->linear_weight_buffers[k_slot], runtime->linear_weight_offsets[k_slot], runtime->linear_bias_buffers[k_slot], 0, k_output_buffer, 0, &kv_params, sizeof(kv_params));
         if (use_kv_reduce) {
             antfly_metal_dispatch_threads(k_encoder, MTLSizeMake(kv_out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -59314,7 +59383,7 @@ int antfly_metal_decode_runtime_apply_linear_qkv_slots(
         id<MTLComputeCommandEncoder> v_encoder = antfly_metal_tracked_compute_command_encoder(command_buffer);
         if (v_encoder == nil) return -13;
         antfly_metal_set_compute_pipeline(v_encoder, ((use_kv_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-        antfly_metal_bind_four_buffers(v_encoder, input_buffer, 0, runtime->linear_weight_buffers[v_slot], 0, runtime->linear_bias_buffers[v_slot], 0, v_output_buffer, 0, &kv_params, sizeof(kv_params));
+        antfly_metal_bind_four_buffers(v_encoder, input_buffer, 0, runtime->linear_weight_buffers[v_slot], runtime->linear_weight_offsets[v_slot], runtime->linear_bias_buffers[v_slot], 0, v_output_buffer, 0, &kv_params, sizeof(kv_params));
         if (use_kv_reduce) {
             antfly_metal_dispatch_threads(v_encoder, MTLSizeMake(kv_out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -59404,7 +59473,7 @@ int antfly_metal_decode_runtime_apply_linear_qkv_slots_device(
                 q_output_bytes,
                 -14) != 0) return -14;
         antfly_metal_set_compute_pipeline(q_encoder, ((use_q_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-        antfly_metal_bind_four_buffers(q_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[q_slot], 0, runtime->linear_bias_buffers[q_slot], 0, q_output_buffer, q_output_offset, &q_params, sizeof(q_params));
+        antfly_metal_bind_four_buffers(q_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[q_slot], runtime->linear_weight_offsets[q_slot], runtime->linear_bias_buffers[q_slot], 0, q_output_buffer, q_output_offset, &q_params, sizeof(q_params));
         if (use_q_reduce) {
             antfly_metal_dispatch_threads(q_encoder, MTLSizeMake(q_out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -59429,7 +59498,7 @@ int antfly_metal_decode_runtime_apply_linear_qkv_slots_device(
                 kv_output_bytes,
                 -15) != 0) return -15;
         antfly_metal_set_compute_pipeline(k_encoder, ((use_kv_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-        antfly_metal_bind_four_buffers(k_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[k_slot], 0, runtime->linear_bias_buffers[k_slot], 0, k_output_buffer, k_output_offset, &kv_params, sizeof(kv_params));
+        antfly_metal_bind_four_buffers(k_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[k_slot], runtime->linear_weight_offsets[k_slot], runtime->linear_bias_buffers[k_slot], 0, k_output_buffer, k_output_offset, &kv_params, sizeof(kv_params));
         if (use_kv_reduce) {
             antfly_metal_dispatch_threads(k_encoder, MTLSizeMake(kv_out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -59453,7 +59522,7 @@ int antfly_metal_decode_runtime_apply_linear_qkv_slots_device(
                 kv_output_bytes,
                 -16) != 0) return -16;
         antfly_metal_set_compute_pipeline(v_encoder, ((use_kv_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-        antfly_metal_bind_four_buffers(v_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[v_slot], 0, runtime->linear_bias_buffers[v_slot], 0, v_output_buffer, v_output_offset, &kv_params, sizeof(kv_params));
+        antfly_metal_bind_four_buffers(v_encoder, input_buffer, input_offset, runtime->linear_weight_buffers[v_slot], runtime->linear_weight_offsets[v_slot], runtime->linear_bias_buffers[v_slot], 0, v_output_buffer, v_output_offset, &kv_params, sizeof(kv_params));
         if (use_kv_reduce) {
             antfly_metal_dispatch_threads(v_encoder, MTLSizeMake(kv_out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -60536,7 +60605,7 @@ static int antfly_metal_encode_dense_linear_on_encoder(
     const bool gemv_split = gemv_pipeline != nil && antfly_metal_dense_gemv_split(in_dim, out_dim);
     if (gemv_pipeline != nil) pipeline = gemv_pipeline;
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
-    antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->linear_weight_buffers[slot], 0, runtime->linear_bias_buffers[slot], 0, output_buffer, output_offset, &params, sizeof(params));
+    antfly_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->linear_weight_buffers[slot], runtime->linear_weight_offsets[slot], runtime->linear_bias_buffers[slot], 0, output_buffer, output_offset, &params, sizeof(params));
     if (lighton_pipeline != nil) {
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + lighton_rows - 1) / lighton_rows, 1, 1), MTLSizeMake(32, 1, 1));
     } else if (gemv_pipeline != nil) {
@@ -61016,7 +61085,7 @@ int antfly_metal_decode_runtime_apply_layer_norm_linear(
         const BOOL use_reduce = out_dim >= 128;
         antfly_metal_set_compute_pipeline(linear_encoder, ((use_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
         [linear_encoder setBuffer:hidden_buffer offset:0 atIndex:0];
-        [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:0 atIndex:1];
+        [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:runtime->linear_weight_offsets[linear_slot] atIndex:1];
         [linear_encoder setBuffer:runtime->linear_bias_buffers[linear_slot] offset:0 atIndex:2];
         [linear_encoder setBuffer:output_buffer offset:0 atIndex:3];
         [linear_encoder setBuffer:linear_params_buffer offset:0 atIndex:4];
@@ -62621,7 +62690,7 @@ int antfly_metal_decode_runtime_apply_rms_norm_linear(
         const BOOL use_reduce = out_dim >= 128;
         antfly_metal_set_compute_pipeline(linear_encoder, ((use_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
         [linear_encoder setBuffer:hidden_buffer offset:0 atIndex:0];
-        [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:0 atIndex:1];
+        [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:runtime->linear_weight_offsets[linear_slot] atIndex:1];
         [linear_encoder setBuffer:runtime->linear_bias_buffers[linear_slot] offset:0 atIndex:2];
         [linear_encoder setBuffer:output_buffer offset:0 atIndex:3];
         [linear_encoder setBuffer:linear_params_buffer offset:0 atIndex:4];
@@ -63282,7 +63351,7 @@ int antfly_metal_decode_runtime_apply_layer_norm_linear_sample_device(
         const BOOL use_reduce = out_dim >= 128;
         antfly_metal_set_compute_pipeline(linear_encoder, ((use_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
         [linear_encoder setBuffer:hidden_buffer offset:0 atIndex:0];
-        [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:0 atIndex:1];
+        [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:runtime->linear_weight_offsets[linear_slot] atIndex:1];
         [linear_encoder setBuffer:runtime->linear_bias_buffers[linear_slot] offset:0 atIndex:2];
         [linear_encoder setBuffer:runtime->graph_plan_buffers[ANTFLY_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] offset:0 atIndex:3];
         [linear_encoder setBuffer:linear_params_buffer offset:0 atIndex:4];
@@ -63392,7 +63461,7 @@ int antfly_metal_decode_runtime_apply_rms_norm_linear_sample_device(
         const BOOL use_reduce = out_dim >= 128;
         antfly_metal_set_compute_pipeline(linear_encoder, ((use_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
         [linear_encoder setBuffer:hidden_buffer offset:0 atIndex:0];
-        [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:0 atIndex:1];
+        [linear_encoder setBuffer:runtime->linear_weight_buffers[linear_slot] offset:runtime->linear_weight_offsets[linear_slot] atIndex:1];
         [linear_encoder setBuffer:runtime->linear_bias_buffers[linear_slot] offset:0 atIndex:2];
         [linear_encoder setBuffer:runtime->graph_plan_buffers[ANTFLY_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] offset:0 atIndex:3];
         [linear_encoder setBuffer:linear_params_buffer offset:0 atIndex:4];
@@ -75444,7 +75513,7 @@ int antfly_metal_decode_runtime_apply_linear_activation_linear_residual(
         if (first_linear_encoder == nil) return -12;
         antfly_metal_set_compute_pipeline(first_linear_encoder, (runtime->linear_pipeline));
         [first_linear_encoder setBuffer:input_buffer offset:0 atIndex:0];
-        [first_linear_encoder setBuffer:runtime->linear_weight_buffers[first_linear_slot] offset:0 atIndex:1];
+        [first_linear_encoder setBuffer:runtime->linear_weight_buffers[first_linear_slot] offset:runtime->linear_weight_offsets[first_linear_slot] atIndex:1];
         [first_linear_encoder setBuffer:runtime->linear_bias_buffers[first_linear_slot] offset:0 atIndex:2];
         [first_linear_encoder setBuffer:first_output_buffer offset:0 atIndex:3];
         [first_linear_encoder setBuffer:first_linear_params_buffer offset:0 atIndex:4];
@@ -75470,7 +75539,7 @@ int antfly_metal_decode_runtime_apply_linear_activation_linear_residual(
         if (second_linear_encoder == nil) return -14;
         antfly_metal_set_compute_pipeline(second_linear_encoder, (runtime->linear_pipeline));
         [second_linear_encoder setBuffer:activated_buffer offset:0 atIndex:0];
-        [second_linear_encoder setBuffer:runtime->linear_weight_buffers[second_linear_slot] offset:0 atIndex:1];
+        [second_linear_encoder setBuffer:runtime->linear_weight_buffers[second_linear_slot] offset:runtime->linear_weight_offsets[second_linear_slot] atIndex:1];
         [second_linear_encoder setBuffer:runtime->linear_bias_buffers[second_linear_slot] offset:0 atIndex:2];
         [second_linear_encoder setBuffer:second_output_buffer offset:0 atIndex:3];
         [second_linear_encoder setBuffer:second_linear_params_buffer offset:0 atIndex:4];
@@ -79617,7 +79686,7 @@ static int antfly_metal_decode_runtime_encode_attention_block_prefix(
             if (encoder == nil) return -10;
             const BOOL use_reduce = hidden_size >= 128;
             antfly_metal_set_compute_pipeline(encoder, ((use_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-            antfly_metal_bind_four_buffers(encoder, current_buffer, current_offset, runtime->linear_weight_buffers[attention_linear_slot], 0, runtime->linear_bias_buffers[attention_linear_slot], 0, tmp_b, 0, &params, sizeof(params));
+            antfly_metal_bind_four_buffers(encoder, current_buffer, current_offset, runtime->linear_weight_buffers[attention_linear_slot], runtime->linear_weight_offsets[attention_linear_slot], runtime->linear_bias_buffers[attention_linear_slot], 0, tmp_b, 0, &params, sizeof(params));
             if (use_reduce) {
                 antfly_metal_dispatch_threads(encoder, MTLSizeMake(hidden_size * 32u, 1, 1), MTLSizeMake(32, 1, 1));
             } else {
@@ -79739,7 +79808,7 @@ static int antfly_metal_decode_runtime_encode_dense_ffn_residual(
         if (first_linear_encoder == nil) return -11;
         antfly_metal_set_compute_pipeline(first_linear_encoder, (runtime->linear_pipeline));
         [first_linear_encoder setBuffer:input_buffer offset:0 atIndex:0];
-        [first_linear_encoder setBuffer:runtime->linear_weight_buffers[first_linear_slot] offset:0 atIndex:1];
+        [first_linear_encoder setBuffer:runtime->linear_weight_buffers[first_linear_slot] offset:runtime->linear_weight_offsets[first_linear_slot] atIndex:1];
         [first_linear_encoder setBuffer:runtime->linear_bias_buffers[first_linear_slot] offset:0 atIndex:2];
         [first_linear_encoder setBuffer:first_output_buffer offset:0 atIndex:3];
         [first_linear_encoder setBytes:&first_linear_params length:sizeof(first_linear_params) atIndex:4];
@@ -79759,7 +79828,7 @@ static int antfly_metal_decode_runtime_encode_dense_ffn_residual(
         if (second_linear_encoder == nil) return -13;
         antfly_metal_set_compute_pipeline(second_linear_encoder, (runtime->linear_pipeline));
         [second_linear_encoder setBuffer:activated_buffer offset:0 atIndex:0];
-        [second_linear_encoder setBuffer:runtime->linear_weight_buffers[second_linear_slot] offset:0 atIndex:1];
+        [second_linear_encoder setBuffer:runtime->linear_weight_buffers[second_linear_slot] offset:runtime->linear_weight_offsets[second_linear_slot] atIndex:1];
         [second_linear_encoder setBuffer:runtime->linear_bias_buffers[second_linear_slot] offset:0 atIndex:2];
         [second_linear_encoder setBuffer:second_output_buffer offset:0 atIndex:3];
         [second_linear_encoder setBytes:&second_linear_params length:sizeof(second_linear_params) atIndex:4];
@@ -79834,8 +79903,8 @@ static int antfly_metal_decode_runtime_encode_gated_ffn_residual(
             if (pair_linear_encoder == nil) return -12;
             antfly_metal_set_compute_pipeline(pair_linear_encoder, (runtime->linear_pair_reduce_pipeline));
             [pair_linear_encoder setBuffer:input_buffer offset:input_offset atIndex:0];
-            [pair_linear_encoder setBuffer:runtime->linear_weight_buffers[gate_linear_slot] offset:0 atIndex:1];
-            [pair_linear_encoder setBuffer:runtime->linear_weight_buffers[up_linear_slot] offset:0 atIndex:2];
+            [pair_linear_encoder setBuffer:runtime->linear_weight_buffers[gate_linear_slot] offset:runtime->linear_weight_offsets[gate_linear_slot] atIndex:1];
+            [pair_linear_encoder setBuffer:runtime->linear_weight_buffers[up_linear_slot] offset:runtime->linear_weight_offsets[up_linear_slot] atIndex:2];
             [pair_linear_encoder setBuffer:runtime->linear_bias_buffers[gate_linear_slot] offset:0 atIndex:3];
             [pair_linear_encoder setBuffer:runtime->linear_bias_buffers[up_linear_slot] offset:0 atIndex:4];
             [pair_linear_encoder setBuffer:gate_output_buffer offset:0 atIndex:5];
@@ -79848,7 +79917,7 @@ static int antfly_metal_decode_runtime_encode_gated_ffn_residual(
             if (gate_linear_encoder == nil) return -12;
             antfly_metal_set_compute_pipeline(gate_linear_encoder, (runtime->linear_pipeline));
             [gate_linear_encoder setBuffer:input_buffer offset:input_offset atIndex:0];
-            [gate_linear_encoder setBuffer:runtime->linear_weight_buffers[gate_linear_slot] offset:0 atIndex:1];
+            [gate_linear_encoder setBuffer:runtime->linear_weight_buffers[gate_linear_slot] offset:runtime->linear_weight_offsets[gate_linear_slot] atIndex:1];
             [gate_linear_encoder setBuffer:runtime->linear_bias_buffers[gate_linear_slot] offset:0 atIndex:2];
             [gate_linear_encoder setBuffer:gate_output_buffer offset:0 atIndex:3];
             [gate_linear_encoder setBytes:&pair_linear_params length:sizeof(pair_linear_params) atIndex:4];
@@ -79859,7 +79928,7 @@ static int antfly_metal_decode_runtime_encode_gated_ffn_residual(
             if (up_linear_encoder == nil) return -13;
             antfly_metal_set_compute_pipeline(up_linear_encoder, (runtime->linear_pipeline));
             [up_linear_encoder setBuffer:input_buffer offset:input_offset atIndex:0];
-            [up_linear_encoder setBuffer:runtime->linear_weight_buffers[up_linear_slot] offset:0 atIndex:1];
+            [up_linear_encoder setBuffer:runtime->linear_weight_buffers[up_linear_slot] offset:runtime->linear_weight_offsets[up_linear_slot] atIndex:1];
             [up_linear_encoder setBuffer:runtime->linear_bias_buffers[up_linear_slot] offset:0 atIndex:2];
             [up_linear_encoder setBuffer:up_output_buffer offset:0 atIndex:3];
             [up_linear_encoder setBytes:&pair_linear_params length:sizeof(pair_linear_params) atIndex:4];
@@ -79906,7 +79975,7 @@ static int antfly_metal_decode_runtime_encode_gated_ffn_residual(
         const BOOL use_down_reduce = hidden_size >= 128;
         antfly_metal_set_compute_pipeline(down_linear_encoder, ((use_down_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
         [down_linear_encoder setBuffer:down_input_buffer offset:0 atIndex:0];
-        [down_linear_encoder setBuffer:runtime->linear_weight_buffers[down_linear_slot] offset:0 atIndex:1];
+        [down_linear_encoder setBuffer:runtime->linear_weight_buffers[down_linear_slot] offset:runtime->linear_weight_offsets[down_linear_slot] atIndex:1];
         [down_linear_encoder setBuffer:runtime->linear_bias_buffers[down_linear_slot] offset:0 atIndex:2];
         [down_linear_encoder setBuffer:projected_buffer offset:0 atIndex:3];
         [down_linear_encoder setBytes:&down_linear_params length:sizeof(down_linear_params) atIndex:4];
@@ -80444,7 +80513,7 @@ int antfly_metal_decode_runtime_apply_attention_gated_block_q_slot(
         if (q_encoder == nil) return -11;
         const BOOL use_q_reduce = attention_input_size >= 128;
         antfly_metal_set_compute_pipeline(q_encoder, ((use_q_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-        antfly_metal_bind_four_buffers(q_encoder, input_buffer, storage.offset, runtime->linear_weight_buffers[q_linear_slot], 0, runtime->linear_bias_buffers[q_linear_slot], 0, q_buffer, 0, &q_params, sizeof(q_params));
+        antfly_metal_bind_four_buffers(q_encoder, input_buffer, storage.offset, runtime->linear_weight_buffers[q_linear_slot], runtime->linear_weight_offsets[q_linear_slot], runtime->linear_bias_buffers[q_linear_slot], 0, q_buffer, 0, &q_params, sizeof(q_params));
         if (use_q_reduce) {
             antfly_metal_dispatch_threads(q_encoder, MTLSizeMake(attention_input_size * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -80829,7 +80898,7 @@ int antfly_metal_decode_runtime_apply_attention_gated_block_q_slot_device_kv_dev
         if (q_encoder == nil) return -11;
         const BOOL use_q_reduce = attention_input_size >= 128;
         antfly_metal_set_compute_pipeline(q_encoder, ((use_q_reduce ? runtime->linear_reduce_pipeline : runtime->linear_pipeline)));
-        antfly_metal_bind_four_buffers(q_encoder, input_buffer, attention_input_offset, runtime->linear_weight_buffers[q_linear_slot], 0, runtime->linear_bias_buffers[q_linear_slot], 0, q_buffer, 0, &q_params, sizeof(q_params));
+        antfly_metal_bind_four_buffers(q_encoder, input_buffer, attention_input_offset, runtime->linear_weight_buffers[q_linear_slot], runtime->linear_weight_offsets[q_linear_slot], runtime->linear_bias_buffers[q_linear_slot], 0, q_buffer, 0, &q_params, sizeof(q_params));
         if (use_q_reduce) {
             antfly_metal_dispatch_threads(q_encoder, MTLSizeMake(attention_input_size * 32u, 1, 1), MTLSizeMake(32, 1, 1));
         } else {
@@ -87470,7 +87539,7 @@ int antfly_metal_clipped_linear(antfly_metal_decode_runtime *r, void *input, siz
         return -1;
     const antfly_metal_gemma4_audio_binding bindings[3] = {
         {(__bridge id<MTLBuffer>)input, input_offset, (size_t)p->rows * p->in_dim * 4, false},
-        {r->linear_weight_buffers[slot], 0, (size_t)p->in_dim * p->out_dim * 4, false},
+        {r->linear_weight_buffers[slot], r->linear_weight_offsets[slot], (size_t)p->in_dim * p->out_dim * 4, false},
         {(__bridge id<MTLBuffer>)out, out_offset, (size_t)p->rows * p->out_dim * 4, true}};
     const int rc = antfly_metal_decode_runtime_gemma4_audio_dispatch(
         r, r->audio_clipped_linear_pipeline, bindings, 3, p, sizeof(*p), (p->out_dim + 31) / 32,
@@ -87552,7 +87621,7 @@ int antfly_metal_clipped_linear_tune(antfly_metal_decode_runtime *r, size_t slot
                                                                 rowBytes:(size_t)p->in_dim * 4
                                                                 dataType:MPSDataTypeFloat32]];
         MPSMatrix *b = [[MPSMatrix alloc]
-            initWithBuffer:r->linear_weight_buffers[slot]
+            initWithBuffer:r->linear_weight_buffers[slot] offset:r->linear_weight_offsets[slot]
                 descriptor:[MPSMatrixDescriptor matrixDescriptorWithRows:p->out_dim
                                                                  columns:p->in_dim
                                                                 rowBytes:(size_t)p->in_dim * 4
@@ -87581,7 +87650,7 @@ int antfly_metal_clipped_linear_tune(antfly_metal_decode_runtime *r, size_t slot
                     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
                     antfly_metal_set_compute_pipeline(e, (r->audio_clipped_linear_pipeline));
                     [e setBuffer:x offset:0 atIndex:0];
-                    [e setBuffer:r->linear_weight_buffers[slot] offset:0 atIndex:1];
+                    [e setBuffer:r->linear_weight_buffers[slot] offset:r->linear_weight_offsets[slot] atIndex:1];
                     [e setBuffer:y offset:0 atIndex:2];
                     [e setBytes:p length:32 atIndex:3];
                     antfly_metal_dispatch_threadgroups(e, MTLSizeMake((p->out_dim + 31) / 32, (p->rows + 31) / 32,
@@ -87924,7 +87993,7 @@ static int antfly_metal_try_bf16_projection_pair(
         if (i < 5 && (buffers[i] == buffers[5] || buffers[i] == buffers[6])) return -2;
     }
     if (buffers[5] == buffers[6]) return -2;
-    const NSUInteger offsets[7] = {input_offset, 0, 0, 0, 0, output_offsets[0], output_offsets[1]};
+    const NSUInteger offsets[7] = {input_offset, runtime->linear_weight_offsets[slots[0]], runtime->linear_weight_offsets[slots[1]], 0, 0, output_offsets[0], output_offsets[1]};
     const size_t bytes[7] = {rows * in * 4, in * widths[0] * 2, in * widths[1] * 2,
                              widths[0] * 4, widths[1] * 4, rows * widths[0] * 4, rows * widths[1] * 4};
     antfly_metal_planned_encoder_range ranges[7];
@@ -88270,7 +88339,7 @@ int antfly_metal_lighton_embed_tokens(antfly_metal_decode_runtime *r,
     if (!weight || weight.length < weight_bytes || out == weight || out == r->token_buffer ||
         out_offset % 4 || !antfly_metal_buffer_range_valid(out, out_offset, output_bytes)) return -2;
     antfly_metal_planned_encoder_range accesses[3];
-    if (antfly_metal_planned_range_make(weight, 0, weight_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -3) ||
+    if (antfly_metal_planned_range_make(weight, r->linear_weight_offsets[slot], weight_bytes, ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[0], -3) ||
         antfly_metal_planned_range_make(r->token_buffer, 0, rows * sizeof(uint32_t), ANTFLY_METAL_PLANNED_RANGE_READ, &accesses[1], -3) ||
         antfly_metal_planned_range_make(out, out_offset, output_bytes, ANTFLY_METAL_PLANNED_RANGE_WRITE, &accesses[2], -3) ||
         antfly_metal_decode_runtime_prepare_planned_compute_accesses(r, accesses, 3, -3)) return -3;
@@ -88280,7 +88349,7 @@ int antfly_metal_lighton_embed_tokens(antfly_metal_decode_runtime *r,
     id<MTLComputeCommandEncoder> e = r->active_planned_compute_encoder;
     const antfly_metal_embedding_lookup_params p = {.total=(uint32_t)rows, .dim=(uint32_t)dim};
     antfly_metal_set_compute_pipeline(e, (r->embedding_lookup_bf16_pipeline));
-    [e setBuffer:weight offset:0 atIndex:0];
+    [e setBuffer:weight offset:r->linear_weight_offsets[slot] atIndex:0];
     [e setBuffer:r->token_buffer offset:0 atIndex:1];
     [e setBuffer:out offset:out_offset atIndex:2];
     [e setBytes:&p length:sizeof(p) atIndex:3];

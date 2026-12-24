@@ -1231,7 +1231,7 @@ const ProjectorWeights = struct {
         const mapped = tensors.mappedGgufDense(&ref) orelse return null;
         if (mapped.dtype != .bf16 or !std.mem.eql(u64, mapped.dimensions, &.{ in_dim, out_dim })) return null;
         const identity = (try owner.sourceIdentity(name)) orelse return null;
-        return try Metal.bindSourceBf16Matrix(self.cb, mapped.payload, out_dim, in_dim, identity);
+        return try Metal.bindSourceBf16Matrix(self.cb, mapped.payload, out_dim, in_dim, identity, .file_mapping);
     }
 
     fn compactBf16Projection(self: *ProjectorWeights, input: CT, name: []const u8, rows: usize, in_dim: usize, out_dim: usize) !?CT {

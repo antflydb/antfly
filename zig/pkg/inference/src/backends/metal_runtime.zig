@@ -12533,8 +12533,13 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             request.dense_bf16_no_copy_safe
         else
             false;
+        // A matrix inside a mapped file is read where it is; only when its
+        // pages cannot be shared does the slot take its own copy below.
+        const file_mapped = @hasField(@TypeOf(request), "dense_bf16_file_mapped") and request.dense_bf16_file_mapped;
         var rc: c_int = if (shared) |handle|
             antfly_metal_prepare_shared_bf16_linear(runtime, request.slot, handle, bytes.ptr, bytes.len, bias_base, request.in_dim, request.out_dim)
+        else if (file_mapped)
+            antfly_metal_decode_runtime_prepare_linear_bf16_mapped(runtime, request.slot, bytes.ptr, bytes.len, bias_base, request.in_dim, request.out_dim)
         else if (use_no_copy)
             antfly_metal_decode_runtime_prepare_linear_bf16_no_copy(
                 runtime,
@@ -22260,6 +22265,16 @@ pub extern fn antfly_metal_prepare_shared_bf16_linear(
     in_dim: usize,
     out_dim: usize,
 ) c_int;
+pub extern fn antfly_metal_decode_runtime_prepare_linear_bf16_mapped(
+    runtime: ?*RawMetalDecodeRuntime,
+    slot: usize,
+    weight: [*c]const u8,
+    weight_bytes: usize,
+    bias: [*c]const f32,
+    in_dim: usize,
+    out_dim: usize,
+) c_int;
+pub extern fn antfly_metal_decode_runtime_linear_slot_weight_offset(runtime: ?*RawMetalDecodeRuntime, slot: usize) usize;
 pub extern fn antfly_metal_decode_runtime_prepare_linear_bf16_no_copy(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
