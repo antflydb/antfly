@@ -7475,6 +7475,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             const quality_json = try std.json.Stringify.valueAlloc(alloc, quality_counts.summary, .{});
             defer alloc.free(quality_json);
+            try appendJsonFieldUsize(alloc, &out, &first, "review_selection_version", document_extraction_mod.review_selection_version);
             try appendJsonFieldName(alloc, &out, &first, "quality_counts");
             try out.appendSlice(alloc, quality_json);
             try appendJsonFieldUsize(alloc, &out, &first, "ocr_attempted_count", ocr_attempted_count);
