@@ -189,7 +189,12 @@ pub const GuardedAttempt = struct {
 
     fn before(ptr: *anyopaque, context: httpx.AttemptObserver.Context) !void {
         const self: *const GuardedAttempt = @ptrCast(@alignCast(ptr));
-        if (self.quota) |quota| try Limiter.before(quota, context);
+        // A retry can arrive with an already revoked grant. Avoid charging
+        // that attempt, then recheck after any wait for capacity.
+        if (self.quota) |quota| {
+            try self.guard.revalidate();
+            try Limiter.before(quota, context);
+        }
         errdefer if (self.quota) |quota| Limiter.after(quota, null);
         try self.guard.revalidate();
     }
@@ -223,6 +228,7 @@ pub const TokenReservation = struct {
     fn before(ptr: *anyopaque, context: httpx.AttemptObserver.Context) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const cost = self.input_tokens +| self.output_tokens +| (if (self.include_body_bytes) context.body_bytes -| self.body_bytes_discount else 0);
+        if (self.admission_guard) |guard| try guard.revalidate();
         try self.limiter.beforeCost(context, cost);
         // The caller only pairs successful admission with after(). Keep the
         // normal quota charge on failure, but never strand a concurrency slot.
@@ -737,10 +743,33 @@ test "provider quotas observe every retry and retain the permit through streamed
     try std.testing.expectEqual(@as(usize, 8), state.writes);
 }
 
+test "provider quotas reject revoked retries before reserving capacity or charging tokens" {
+    const Guard = struct {
+        fn deny(_: *anyopaque) !void {
+            return error.Forbidden;
+        }
+        fn no(_: *const anyopaque) bool {
+            return false;
+        }
+    };
+    var limiter = Limiter.init(.{ .tokens_per_minute = 1000, .max_concurrency = 1 });
+    const guard: AdmissionGuard = .{ .ptr = &limiter, .check = Guard.deny };
+    var reservation: TokenReservation = .{ .limiter = &limiter, .input_tokens = 10, .admission_guard = guard };
+    const attempt: GuardedAttempt = .{ .quota = &limiter, .guard = guard };
+    const context = httpx.AttemptObserver.Context{ .io = std.testing.io, .deadline_ms = null, .cancellation_ptr = &limiter, .is_cancelled = Guard.no, .body_bytes = 10, .output_tokens = 0 };
+    const tokens = limiter.tokens;
+    for ([_]httpx.AttemptObserver{ reservation.observer(), attempt.observer() }) |observer| {
+        try std.testing.expectError(error.Forbidden, observer.before(observer.ptr, context));
+        try std.testing.expectEqual(tokens, limiter.tokens);
+        try std.testing.expectEqual(@as(u32, 0), limiter.in_flight);
+    }
+}
+
 test "decision functions denied admission releases its acquired permit" {
     const Guard = struct {
         fn deny(ptr: *anyopaque) !void {
             const limiter: *Limiter = @ptrCast(@alignCast(ptr));
+            if (limiter.in_flight == 0) return;
             try std.testing.expectEqual(@as(u32, 1), limiter.in_flight);
             return error.Forbidden;
         }

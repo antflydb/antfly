@@ -2769,10 +2769,11 @@ fn embeddingAttemptObserver(entry: *const ManagedEmbeddingEntry) ?httpx.AttemptO
 test "decision functions embedding retry rechecks grants and releases admission" {
     const Gate = struct {
         checks: usize = 0,
+        revoked: bool = false,
         fn check(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.checks += 1;
-            if (self.checks > 1) return error.Forbidden;
+            if (self.revoked) return error.Forbidden;
         }
         fn no(_: *const anyopaque) bool {
             return false;
@@ -2804,9 +2805,11 @@ test "decision functions embedding retry rechecks grants and releases admission"
     try observer.before(observer.ptr, context);
     try std.testing.expectEqual(@as(u32, 1), quota.limiter().in_flight);
     observer.after(observer.ptr, null);
+    try std.testing.expectEqual(@as(usize, 2), gate.checks);
+    gate.revoked = true;
     try std.testing.expectError(error.Forbidden, observer.before(observer.ptr, context));
     try std.testing.expectEqual(@as(u32, 0), quota.limiter().in_flight);
-    try std.testing.expectEqual(@as(usize, 2), gate.checks);
+    try std.testing.expectEqual(@as(usize, 3), gate.checks);
 
     var http = httpx.Client.init(a, std.testing.io);
     defer http.deinit();
@@ -2817,7 +2820,7 @@ test "decision functions embedding retry rechecks grants and releases admission"
     scoped.provider = .antfly;
     scoped.base_url = @constCast("http://127.0.0.1:1");
     try std.testing.expectError(error.Forbidden, discoverRemoteEmbeddingLease(&scoped, &http, &.{}));
-    try std.testing.expectEqual(@as(usize, 3), gate.checks);
+    try std.testing.expectEqual(@as(usize, 4), gate.checks);
     try std.testing.expectEqual(@as(u32, 0), quota.limiter().in_flight);
 }
 

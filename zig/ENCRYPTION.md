@@ -13681,6 +13681,12 @@ field and file keyrings before acquisition. A replacement during download
 blocks restore. A change during restore or the final provider check withholds
 the evidence.
 
+Local archive restores, GCS and S3 archive drills, GCS native copy checks
+and S3 retirement scans also record the device and inode of their scratch
+directory. Replacing the directory or redirecting a mount between checks
+invalidates the run. Keep staging private and verify volume encryption
+separately. These checks cannot prevent changes between filesystem calls.
+
 ### Operating on a fleet of offline managed stores
 
 The single-store and fleet runners recheck the plan, keyrings, operator
@@ -13816,6 +13822,8 @@ The coordinator verifies each member’s phase while holding the checkpoint
 lock. It retains the original receipt identity throughout verification
 and rechecks the other members’ receipts after syncing the fleet and
 member reclaim intents, immediately before removing the file.
+The coordinator checks the member checkpoint generation and live authority
+both before and after reading the final unlink intent or completion receipt.
 A changed receipt stops the operation. A retry authenticates the checkpoint
 and syncs its directory before resuming, including after a lost reply.
 Supply
@@ -16412,7 +16420,9 @@ Compatible embedding and generation requests still use packed batches.
 
 Generated decisions pass their authorization callback to the provider
 chain. Typed and generated decisions, named embedding decisions and
-rerankers recheck after provider quota waits. Remote embedding and reranking attempts repeat this
+rerankers recheck after provider quota waits. Guarded token reservations
+and embedding attempts also check before entering the quota queue, so an
+already revoked retry consumes no tokens. Remote embedding and reranking attempts repeat this
 check on transport retries. Local rerankers also check after each capacity
 backoff. Denial releases the concurrency permit and preserves the original
 authorization error. Revocation stops cascade fallback and partial results.
@@ -16959,6 +16969,9 @@ A mixed-version voter rollout still needs qualification.
 
 Store-root enrollment and the six relational index proof formats use
 the same [root signer](pkg/antfly-embedded/src/storage/db/root_signing_identity.zig).
+Managed bootstrap and native reporter registration validate the physical
+checkpoint and return only the public identity. The loader clears its local
+seed before returning. An existing enrollment requires an existing checkpoint.
 When the wire format carries the public key, the signer derives the key
 pair once, checks its fingerprint against the root identity and exports
 the public key only after signing succeeds. The API and metadata codecs

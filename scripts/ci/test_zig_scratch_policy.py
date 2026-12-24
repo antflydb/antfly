@@ -832,6 +832,29 @@ class HybridProofPolicy(unittest.TestCase):
         pinned = function_flow(identity, "verifyPinnedPq")
         self.assertLess(pinned.index("pqKeyId(public)"), pinned.index("tryverifyPq("))
 
+    def test_public_root_checks_use_validated_identity_without_retaining_seed(self):
+        identity = (
+            ROOT / "antfly-embedded/src/storage/db/root_signing_identity.zig"
+        ).read_text()
+        public = function_flow(identity, "readPublic")
+        self.assertIn("deferstd.crypto.secureZero(u8,&state.seed)", public)
+        root = ROOT / "antfly/src/data"
+        runtime = (root / "runtime.zig").read_text()
+        registration = function_flow(runtime, "prepareNativeReporterRegistration")
+        self.assertIn("if(known_key)trysigning.loadPublic(", registration)
+        self.assertIn("elsetrysigning.loadOrCreatePublic(", registration)
+        bootstrap = (root / "managed_replica.zig").read_text()
+        self.assertIn(".loadPublic(", function_flow(bootstrap, "admitBootstrapTicket"))
+        self.assertIn(
+            ".loadPublic(", function_flow(runtime, "raftIndexValidationControl")
+        )
+        owner = (root.parent / "capi/server_owner.zig").read_text()
+        control = function_flow(owner, "storageOwnerNativeIndexControlJson")
+        self.assertIn(".storage_db_root_signing_identity.loadPublic(", control)
+        self.assertNotIn(".storage_db_root_signing_identity.load(", control)
+        sign = function_flow(runtime, "countersignNativeReporter")
+        self.assertIn("deferstd.crypto.secureZero(u8,&root.seed)", sign)
+
     def test_native_reporter_enrolls_before_signing_and_rechecks_on_apply(self):
         root = ROOT / "antfly/src"
         standalone = (root / "standalone/runtime.zig").read_text()
@@ -2838,6 +2861,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             limits.split("pub const TokenReservation = struct", 1)[1], "before"
         )
         reserved = admission.index("tryself.limiter.beforeCost(")
+        self.assertIn("tryguard.revalidate();", admission[:reserved])
         release = admission.index("errdeferLimiter.after(self.limiter,null);", reserved)
         self.assertIn("tryguard.revalidate();", admission[release:])
 
@@ -2876,6 +2900,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             limits.split("pub const GuardedAttempt = struct", 1)[1], "before"
         )
         reserved = admission.index("tryLimiter.before(")
+        self.assertIn("tryself.guard.revalidate();", admission[:reserved])
         release = admission.index(
             "errdeferif(self.quota)|quota|Limiter.after(quota,null);", reserved
         )
