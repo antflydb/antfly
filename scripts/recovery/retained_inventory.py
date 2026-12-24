@@ -805,10 +805,11 @@ def directory_envelope_members(
     return envelopes, required, generations, snapshot_files
 
 
-def raft_snapshot_members(root, copies, inventory_dir):
+def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
     """Bind physical snapshot paths to the ordinary voter WAL owner."""
     root = Path(os.path.abspath(root))
     voters = {}
+    wal_refs = {}
     declared = {}
     for item in copies:
         if (
@@ -838,6 +839,7 @@ def raft_snapshot_members(root, copies, inventory_dir):
             if not snapshots.is_relative_to(root):
                 raise ValueError("Raft WAL audit root excludes sibling snapshots")
             voters[snapshots] = item["owner"]
+            wal_refs[snapshots] = item["ref"]
         else:
             if path in declared or ".." in Path(item["path"]).parts:
                 raise ValueError("duplicate or ambiguous Raft snapshot path")
@@ -854,4 +856,8 @@ def raft_snapshot_members(root, copies, inventory_dir):
         )
         if not valid_name or voters[directory] != item["owner"]:
             raise ValueError("Raft snapshot differs from voter directory")
+        if by_wal is not None:
+            # Each retained name can be rewrapped independently. Nested
+            # coverage roots can also encounter the same name more than once.
+            by_wal.setdefault(wal_refs[directory], set()).add(item["ref"])
     return voters, declared

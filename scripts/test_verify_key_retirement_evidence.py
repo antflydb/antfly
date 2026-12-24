@@ -2900,6 +2900,114 @@ def test_rolling_restart_binds_frozen_keys_without_rotation_plan(
     )
 
 
+@pytest.mark.parametrize("directory", ["active", "retained", "nested", "detached"])
+def test_rolling_restart_requires_raft_snapshot_keys(
+    voter_plan, rolling_plan, tmp_path, directory
+):
+    plan, reports, document, reconcile = rolling_plan
+    _, _, _, _, publish, _ = voter_plan
+    recovery = plan["voter_recovery"]
+    pin = recovery["rolling"]["cluster-1"]
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    items = json.loads(inventory.read_bytes())
+    root = "af" * 16
+    recovery["roster"][0]["data_root_id"] = root
+    owner = f"antfly/data-raft/wal/v1/{root}/17/1"
+    node = "replica/1/group-17/node-1"
+    wal = next(row for row in items["copies"] if row["ref"] == "live-1")
+    wal.update(path=f"{node}/raft-log/state-wal/directory.key", owner=owner)
+    name = "state-27-2.snap"
+    if directory == "retained":
+        name = "retained/" + "ee" * 32 + ".snap"
+    if directory == "detached":
+        node = "replica/archive/group-17/node-1"
+    identity = dict(
+        ref="cut",
+        format="raft_snapshot",
+        owner=owner,
+        index=27,
+        term=2,
+        transfer_scope="ba" * 16,
+    )
+    items["copies"].append(
+        dict(**identity, path=f"{node}/snapshots/{name}", sha256="bb" * 32)
+    )
+    inventory.write_text(json.dumps(items))
+    local = reports["local"]
+    local["directory_envelope_coverage"][0]["raft_snapshot_refs"] = ["cut"]
+    local["copies"].append(
+        dict(
+            **identity,
+            expected_sha256="bb" * 32,
+            status="verified_other_key",
+            wrapping_key_id="snapshot",
+            digest="f1" * 32,
+            ciphertext_digest="ec" * 32,
+            cipher="aes256-gcm",
+            size_bytes=777,
+            payload_key_id="payload",
+            primary_key_id="native",
+            frozen_key_id="native",
+            witness_key_id="witness",
+        )
+    )
+    if directory == "nested":
+        scope["scope"]["directory_envelope_roots"].append(str(tmp_path / node))
+        local["directory_envelope_coverage"].append(
+            dict(
+                local["directory_envelope_coverage"][0],
+                path=str(tmp_path / node),
+                envelope_count=1,
+            )
+        )
+    _bind_live_owners(voter_plan, {})
+    plan["require_audit_pins"] = True
+    publish(document)
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            (tmp_path / entry["report"]).read_bytes()
+        ).hexdigest()
+    receipts, final = document["voters"], document["final"]
+    document.update(voters=[], final={})
+    keys = ["new"]
+    if directory != "detached":
+        keys += ["snapshot", "native", "payload", "witness"]
+        for missing in keys[1:]:
+            pin["keyrings"]["1"] = [key for key in keys if key != missing]
+            blocked = reconcile(rotation_progress=True)
+            assert blocked["status"] == evidence.UNVERIFIED, blocked
+            assert "clusters" not in blocked
+        pin["keyrings"]["1"] = keys
+        receipts[0]["restart"]["available_keys"] = keys
+        final["cluster-1"]["live_inputs"]["1"]["available_keys"] = keys
+    progress = reconcile(rotation_progress=True)
+    assert progress["status"] == evidence.PROGRESS, progress
+    assert progress["clusters"]["cluster-1"]["required_keys"] == sorted(keys)
+    index = progress["voter_key_index"]
+    if directory != "detached":
+        assert len(index["native"]) == 2
+        assert {row["transfer_role"] for row in index["native"]} == {
+            "primary",
+            "frozen",
+        }
+        for key in keys[1:]:
+            for use in index[key]:
+                assert use["snapshot_ref"] == "cut"
+                assert use["ref"] == "live-1"
+                assert use["package_sha256"] == "bb" * 32
+    else:
+        assert "native" not in index
+    checkpoint = tmp_path / "raft-progress.json"
+    checkpoint.write_text(json.dumps(progress))
+    document["voters"] = receipts[:1]
+    advanced = reconcile(rotation_progress=True, resume_from=checkpoint)
+    assert advanced["clusters"]["cluster-1"]["required_keys"] == ["new"]
+    document.update(voters=receipts, final=final)
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == evidence.CLEAR, result
+
+
 def test_retained_only_scope_requires_its_own_inventory_accounting(voter_plan):
     plan, _, _, _, publish, now = voter_plan
     report = _add_offline_scope(voter_plan)

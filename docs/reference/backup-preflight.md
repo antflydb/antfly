@@ -1500,6 +1500,15 @@ transfer and each run footer in one pass. It does not replay the inner
 tables or independently decrypt every sorted-run page. Regenerate old
 receipts before running a cipher audit.
 
+Rolling recovery binds each ordinary snapshot under the live WAL's sibling
+`snapshots/` tree to that voter, including names below `retained/`. The
+`voter_key_index` records the WAL reference plus the snapshot's
+`snapshot_ref`, `package_sha256` and `transfer_role`. The envelope role
+identifies the outer key. Each inner role remains visible even when several
+roles share a key. Before stopping any voter, the verifier checks every
+voter's approved keyring against its own inventory. Detached copies still
+count toward retirement but add no local restart requirement.
+
 For a retained managed Raft snapshot file, run
 `antfly storage verify-raft-cohort-snapshot SNAPSHOT OWNER WAL_KEYRING TRANSFER_KEYRING GROUP TERM INDEX DONOR COHORT SCOPE`.
 Take the storage owner, committed group, term and index, donor node ID,

@@ -90,6 +90,7 @@ from recovery.evidence import (
     string_set,
     timestamp,
     unique_fields,
+    raft_snapshot_uses,
     voter_key_index,
     voter_snapshot_keys,
 )
@@ -751,6 +752,7 @@ class FleetEvidence:
         self.unresolved = []
         self.envelope_bindings = []
         self.directory_paths = {}
+        self.raft_packages = {}
         self.directory_owners = {}
         self.rotated_voters = {}
         self.rotation_bindings = voter_rotation.RotationBindings()
@@ -1632,6 +1634,7 @@ def match_local_inventory(
     inventory_dir=None,
     snapshot_paths=None,
     directory_owners=None,
+    raft_packages=None,
     rotation_members=None,
     require_voter_controls=False,
 ):
@@ -1746,6 +1749,7 @@ def match_local_inventory(
         require_secondary_roots(expected, inventory_dir, roots)
         if require_voter_controls:
             require_voter_roots(expected, inventory_dir, roots)
+        packages_by_wal = {} if raft_packages is not None else None
         scopes = directory_scope_members(roots, inventory_dir, expected)
         for root, coverage in zip(roots, coverage_rows, strict=True):
             members_in_root = scopes[root]
@@ -1784,7 +1788,7 @@ def match_local_inventory(
             if coverage.get("secondary_index_sha256") != digest:
                 raise ValueError("secondary index coverage differs from inventory")
             voters, payloads = raft_snapshot_members(
-                root, members_in_root, inventory_dir
+                root, members_in_root, inventory_dir, by_wal=packages_by_wal
             )
             if snapshot_paths is not None:
                 snapshot_paths.register_raft_snapshots(voters, payloads)
@@ -1794,6 +1798,9 @@ def match_local_inventory(
                 coverage.get("raft_snapshot_refs")
             ) != {item["ref"] for item in payloads.values()}:
                 raise ValueError("Raft snapshot coverage differs from inventory")
+        if packages_by_wal:
+            for wal, refs in packages_by_wal.items():
+                raft_packages[wal] = [copies[ref] for ref in sorted(refs)]
     if any(
         item["format"] == "native_repository" for item in expected
     ) and not report.get("repository_coverage"):
@@ -1822,6 +1829,7 @@ def match_inventory(
     *,
     snapshot_paths=None,
     directory_owners=None,
+    raft_packages=None,
     rotation_members=None,
 ):
     """Replay each auditor's inventory parser after validating report uniqueness."""
@@ -1847,6 +1855,7 @@ def match_inventory(
             inventory_dir=entry["inventory"].parent,
             snapshot_paths=snapshot_paths,
             directory_owners=directory_owners,
+            raft_packages=raft_packages,
             rotation_members=rotation_members,
             require_voter_controls=entry.get("key_dependency_version") == 1,
         )
@@ -2116,6 +2125,7 @@ def match_voter_recovery(
     audited_stores = {}
     consensus_nodes = {}
     transfer_keys = {}
+    raft_packages = {}
     retiring = RetirementTargets(targets)
     for identity, member in planned.items():
         row = observed.get(identity)
@@ -2152,8 +2162,18 @@ def match_voter_recovery(
                 or key != copy["wrapping_key_id"]
             ):
                 raise ValueError("missing, reused or mismatched voter store")
-            if rolling and (snapshot_keys := voter_snapshot_keys(copy)):
-                transfer_keys.setdefault(identity, set()).update(snapshot_keys.values())
+            if rolling:
+                snapshot_keys = voter_snapshot_keys(copy)
+                if snapshot_keys:
+                    transfer_keys.setdefault(identity, set()).update(
+                        snapshot_keys.values()
+                    )
+                if packages := scan.raft_packages.get(ref):
+                    uses = list(raft_snapshot_uses(packages))
+                    raft_packages[scope, ref] = uses
+                    transfer_keys.setdefault(identity, set()).update(
+                        key for key, _ in uses
+                    )
             stores[ref] = {
                 "store_id": copy["object_id"],
                 "envelope_sha256": copy["expected_sha256"],
@@ -2221,7 +2241,11 @@ def match_voter_recovery(
         owners.check_catalog_membership(recovery["rolling"])
         if progress or record_steps:
             result["rolling"]["voter_key_index"] = voter_key_index(
-                recovery["rolling"], planned, indexes, history=history
+                recovery["rolling"],
+                planned,
+                indexes,
+                history=history,
+                raft_packages=raft_packages,
             )
     # Attach only after the complete roster and any rolling quorum checks
     # have passed. Historical directories are never live restart evidence.
@@ -3154,6 +3178,9 @@ def reconcile(
                     if fleet is not None and entry["audit"] == LOCAL
                     else None,
                     rotation_members=replica_members,
+                    raft_packages=fleet.raft_packages
+                    if "voter_recovery" in recoveries
+                    else None,
                     snapshot_paths=fleet.snapshot_paths if collect_mounts else None,
                     directory_owners=fleet.directory_owners
                     if "voter_recovery" in recoveries

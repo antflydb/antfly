@@ -5840,6 +5840,8 @@ def test_encrypted_raft_graph_cold_restart(monkeypatch, backfill):
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     with encrypted_image("raft-graph") as work:
+        if not backfill:
+            monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
         for role in ("PRIMARY", "DATA", "WAL", "DATA_SNAPSHOT"):
             monkeypatch.delenv(f"ANTFLY_RAFT_{role}_KEYRING", raising=False)
         monkeypatch.setenv("TMPDIR", str(work))
@@ -6738,6 +6740,29 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
                 key: {"title": "destination"} for key in (*edge.previous, edge.target)
             }
             _assert_group_local_rows(cluster, topology, destinations)
+            if cluster.backend == "raft" and not backfill and previous is not None:
+                # Drive compaction under the successor keys before taking the
+                # stopped audit. Idle graph reads do not advance the Raft log.
+                directories = [
+                    cluster.root
+                    / f"data-{node}-replicas/group-{group}/node-{node}/snapshots"
+                    for node in cluster.data_node_ids
+                ]
+
+                def checkpointed():
+                    return any(
+                        any(directory.glob("state-*.snap")) for directory in directories
+                    )
+
+                for sequence in range(30):
+                    if checkpointed():
+                        break
+                    probe = {"checkpoint-probe": {"title": str(sequence)}}
+                    _batch_cluster_docs_when_writable(
+                        cluster, session, table, inserts=probe
+                    )
+                    destinations.update(probe)
+                assert wait_until(checkpointed, timeout_s=30), cluster.debug_logs()
             _wait_for_graph_publication(cluster, group)
             previous = _restart_index_voters(
                 cluster,
@@ -6750,7 +6775,12 @@ def _exercise_graph_cold_restart(cluster, *, backfill):
             check_edges(edge)
             _assert_group_local_rows(cluster, topology, destinations)
         _roll_index_voters(
-            cluster, table, topology, destinations, lambda: check_edges(edge)
+            cluster,
+            table,
+            topology,
+            destinations,
+            lambda: check_edges(edge),
+            expect_snapshots=cluster.backend == "raft" and not backfill,
         )
     if backfill:
         # Rotate the original table before creating additional stores so the
@@ -15351,7 +15381,9 @@ def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request):
     record_volume_evidence(request)
 
 
-def _roll_index_voters(cluster, table, topology, documents, check_index):
+def _roll_index_voters(
+    cluster, table, topology, documents, check_index, *, expect_snapshots
+):
     """Reconcile the stopped audit with the live graph cohort at every restart."""
     root = cluster.root
     settings = json.loads((root / "vector-inventory-plan.json").read_bytes())
@@ -15381,6 +15413,7 @@ def _roll_index_voters(cluster, table, topology, documents, check_index):
         root / "vector-profiles.json",
         approved,
         check_index,
+        expected_snapshot_key="transfer" if expect_snapshots else None,
     )
 
 
@@ -15400,6 +15433,12 @@ def _roll_audited_voters(
     root = cluster.root
     (scope,) = settings["scopes"]
     copies = json.loads((root / scope["inventory"]).read_bytes())["copies"]
+    snapshot_voters = set()
+    if expected_snapshot_key:
+        for row in copies:
+            if row["format"] == "raft_snapshot" or "quepaxa_generation" in row:
+                snapshot_voters.add(row["owner"].rsplit("/", 1)[-1])
+        assert snapshot_voters
     roles = json.loads(profiles.read_bytes())
     roster, recovered, stores = [], [], {}
     for node in cluster.data_node_ids:
@@ -15472,6 +15511,7 @@ def _roll_audited_voters(
         retained_dependency=False,
         check_index=check_index,
         expected_snapshot_key=expected_snapshot_key,
+        snapshot_voters=snapshot_voters,
     )
     result = subprocess.run(
         [
@@ -15547,6 +15587,7 @@ def _roll_recovered_voters(
     check_index=None,
     admitted=None,
     expected_snapshot_key=None,
+    snapshot_voters=None,
 ):
     """Drive each real restart from a freshly replayed operator checkpoint."""
     utc = "%Y-%m-%dT%H:%M:%SZ"
@@ -15676,29 +15717,45 @@ def _roll_recovered_voters(
         output = plan.with_name(
             f"step-{len(report['voters'])}-{len(report['final'])}.json"
         )
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
-                "--rotation-progress",
-                "--checkpoint-out",
-                output,
-                *(["--resume-from", checkpoint] if checkpoint else []),
-                plan,
-            ],
-            capture_output=True,
-            timeout=30,
-        )
+        command = [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+            "--rotation-progress",
+            "--checkpoint-out",
+            output,
+            *(["--resume-from", checkpoint] if checkpoint else []),
+        ]
+        if checkpoint is None and expected_snapshot_key:
+            # Omit only the transfer key from the last affected voter. No
+            # restart checkpoint may be issued, even for unaffected peers.
+            affected = next(v for v in reversed(order) if v in snapshot_voters)
+            incomplete = json.loads(plan.read_bytes())
+            incomplete["voter_recovery"]["rolling"][name]["keyrings"][affected].remove(
+                expected_snapshot_key
+            )
+            missing = plan.with_name("missing-transfer-key.json")
+            missing.write_text(json.dumps(incomplete))
+            denied = subprocess.run(
+                [*command, missing], capture_output=True, timeout=30
+            )
+            assert denied.returncode == 2 and not output.exists(), denied.stderr
+            assert json.loads(denied.stdout)["failures"] == [
+                {
+                    "check": "voter_recovery",
+                    "reason": "invalid successor keyring for voter",
+                }
+            ]
+        result = subprocess.run([*command, plan], capture_output=True, timeout=30)
         assert result.returncode == 3, (result.stdout, result.stderr)
         progress = json.loads(output.read_bytes())
         assert progress == json.loads(result.stdout)
         assert progress["retained_dependency"] is retained_dependency
         if expected_snapshot_key:
             uses = progress["voter_key_index"][expected_snapshot_key]
-            assert {use["voter"] for use in uses if "transfer_role" in use} == set(
-                order
-            )
+            assert {
+                use["voter"] for use in uses if "transfer_role" in use
+            } == snapshot_voters
         checkpoint = output
         return progress["clusters"][name]
 
@@ -15713,7 +15770,9 @@ def _roll_recovered_voters(
         step = advance()
         assert step["next_check"] == "before_restart" and step["voter"] == str(node)
         if expected_snapshot_key:
-            assert expected_snapshot_key in step["required_keys"]
+            assert (expected_snapshot_key in step["required_keys"]) == (
+                str(node) in snapshot_voters
+            )
         before = scan()
         proc = cluster.data_procs[index]
         assert step["expected_before_process"] == str(proc.pid)

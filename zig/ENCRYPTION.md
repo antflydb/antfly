@@ -156,7 +156,12 @@ The verifier includes those keys in `required_keys` and checks the audit
 time of each contributing scope before the first restart. These checks
 also apply without a stopped-rotation plan. A detached copy on another
 disk remains in the retirement inventory and adds no restart requirement.
-Historical copies cannot satisfy a live read. Progress output always
+Raft snapshots beside a live WAL, including retained links, contribute
+their outer and nested keys to that voter's restart. The checkpoint binds
+each role to the physical WAL, snapshot reference and file digest. A
+QuePaxa voter similarly requires the nested keys of its selected package
+even after WAL rewrap. Historical copies cannot satisfy a live read.
+Progress output always
 withholds retirement clearance. Use the completed checkpoint
 with the full fleet verifier before retiring a key.
 

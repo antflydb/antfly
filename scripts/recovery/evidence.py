@@ -31,6 +31,7 @@ from .key_dependency import (
     ROOT_MEMBERS,
     TENANT_SNAPSHOT,
     quepaxa_transfer,
+    raft_transfer_roles,
 )
 from .replica_directories import table_owners as table_owners
 
@@ -444,7 +445,24 @@ def voter_snapshot_keys(copy):
     return {role: descriptor.key_reference for role, descriptor in descriptors.items()}
 
 
-def voter_key_index(pins, planned, audited, *, history=None):
+def raft_snapshot_uses(snapshots):
+    """Include the package envelope and each inner transfer role, even for shared keys."""
+    for row in snapshots:
+        for role, key in (
+            ("envelope", row["wrapping_key_id"]),
+            *raft_transfer_roles(row),
+        ):
+            yield (
+                key,
+                dict(
+                    snapshot_ref=row["ref"],
+                    package_sha256=row["expected_sha256"],
+                    transfer_role=role,
+                ),
+            )
+
+
+def voter_key_index(pins, planned, audited, *, history=None, raft_packages=None):
     """Link live and retained on-disk wrapping keys to each restart.
 
     Only call after reconciling all voter stores with audited envelopes and
@@ -470,6 +488,8 @@ def voter_key_index(pins, planned, audited, *, history=None):
                 if retained:
                     use["retained"] = True
                 uses.setdefault(copy["wrapping_key_id"], []).append(use)
+                for key, detail in (raft_packages or {}).get((scope, ref), ()):
+                    uses.setdefault(key, []).append(dict(use, **detail))
                 # The selected snapshot survives WAL rewrap and is opened by
                 # this voter on restart. It has no independent directory row.
                 for role, key in sorted(voter_snapshot_keys(copy).items()):
