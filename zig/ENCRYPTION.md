@@ -14295,8 +14295,11 @@ against authenticated progress before opening a store. A changed member
 receipt invalidates a fleet preview even when a lost reply left the fleet
 cursor unchanged. Use a fresh preview for each page. The comparison covers
 durable progress. Native work interrupted before the receipt was written
-still relies on operation IDs and recovery checks. Keep cancellation and
-reclaim flags explicit.
+still relies on operation IDs and recovery checks. To cancel a rotation
+or reclaim a predecessor, include `--cancel` or `--reclaim` on both the
+preview and the guarded command. The preview records that choice in
+`requested_action`. A preview for an ordinary advance or verification
+cannot authorize either action, even at the same cursor.
 
 Managed lifecycle checkpoints bind the directory path and owner plus
 the device and inode of the root and its `embedded` directory. Rotation,

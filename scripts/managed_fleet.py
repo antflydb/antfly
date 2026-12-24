@@ -254,7 +254,7 @@ def run(argv=None):
         "--expect-progress",
         type=Path,
         metavar="FILE",
-        help="require the exact fleet and member progress saved from --dry-run",
+        help="require progress saved from --dry-run with the same action flags",
     )
     parser.add_argument(
         "--expect-plan-sha256", help="approved plan_sha256 from --dry-run"
@@ -337,7 +337,9 @@ def run(argv=None):
 
         def preview(receipts):
             return dict(
-                progress,
+                lifecycle.action_preview(
+                    progress, cancel=args.cancel, reclaim=args.reclaim
+                ),
                 kind=kind,
                 count=len(members),
                 table=members[0].plan["table"],

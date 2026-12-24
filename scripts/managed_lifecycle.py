@@ -84,7 +84,7 @@ def run(argv=None):
         "--expect-progress",
         type=Path,
         metavar="FILE",
-        help="require the exact JSON progress saved from --dry-run before advancing",
+        help="require progress saved from --dry-run with the same action flags",
     )
     precondition.add_argument(
         "--dry-run",

@@ -1408,6 +1408,10 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert retire()["phase"] == "verified"
     assert os.path.samestat(generation, peer.stat())
     retry_receipt(retire, state, "verified")
+    approval = private("retire-preview", json.dumps(retire("--dry-run")).encode())
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        retire("--reclaim", "--expect-progress", str(approval))
+    assert retire("--dry-run")["phase"] == "verified"
     # No earlier store can be reclaimed if another member loses its receipt.
     peer = state / "members" / "1.json"
     saved = peer.read_bytes()
@@ -1482,7 +1486,9 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
     assert preview["phase"] == "reclaiming" and preview["cursor"] == 0
     assert preview["targets"][0]["progress"]["phase"] == "complete"
     assert preview["targets"][1]["progress"]["phase"] == "verified"
-    assert retire("--reclaim")["cursor"] == 1
+    assert preview["requested_action"] == "reclaim"
+    approval.write_text(json.dumps(preview))
+    assert retire("--reclaim", "--expect-progress", str(approval))["cursor"] == 1
     assert retire("--reclaim")["phase"] == "confirming"
     assert retire("--reclaim")["phase"] == "complete"
     retry_receipt(retire, state, "complete", "--reclaim")
@@ -2876,6 +2882,16 @@ def test_managed_verify_rechecks_receipt_without_progress(
     approval.write_text(json.dumps(initial))
     with pytest.raises(ValueError, match="differs from approved preview"):
         managed_lifecycle.run([*resume, "--expect-progress", str(approval)])
+    if phase == "verified":
+        reclaim = managed_lifecycle.run([*preview, "--reclaim"])
+        assert reclaim == dict(state, requested_action="reclaim")
+        for approved, flags in ((state, ["--reclaim"]), (reclaim, [])):
+            approval.write_text(json.dumps(approved))
+            with pytest.raises(ValueError, match="differs from approved preview"):
+                managed_lifecycle.run(
+                    [*resume, "--expect-progress", str(approval), *flags]
+                )
+        table.reclaim_retired_file.assert_not_called()
     af.open.assert_not_called()
     assert managed_lifecycle.run(args) == state
     if kind == "recover" or phase == "verified":
@@ -3371,7 +3387,14 @@ def test_advance_requires_approved_cursor_before_reopening_store(tmp_path, monke
     assert not checkpoint.exists()
 
     for rows in (2, 4):
+        cancel = managed_lifecycle.run([*command, "--dry-run", "--cancel"])
+        assert cancel == dict(preview, requested_action="cancel")
+        approval.write_text(json.dumps(cancel))
+        with pytest.raises(ValueError, match="differs from approved preview"):
+            managed_lifecycle.run(guarded)
         approval.write_text(json.dumps(preview, indent=2, sort_keys=True))
+        with pytest.raises(ValueError, match="differs from approved preview"):
+            managed_lifecycle.run([*guarded, "--cancel"])
         result = managed_lifecycle.run(guarded)
         assert result["phase"] == "copying" and result["rows"] == rows
         # The first retry carries an old phase. The second has the right
@@ -3433,3 +3456,20 @@ def test_fleet_approval_checks_member_ahead_of_coordinator(tmp_path, monkeypatch
     assert (state / "fleet.json").read_bytes() == prior
     approval.write_text(json.dumps(call("--dry-run")))
     assert call(*guarded)["pending_rows"] == 6
+
+
+def test_fleet_preview_binds_cancel_before_first_intent(tmp_path):
+    call, _, state = mock_fleet(tmp_path)
+    approval = tmp_path / "approval"
+    guarded = ("--expect-progress", str(approval))
+    ordinary = call("--dry-run")
+    cancel = call("--dry-run", "--cancel")
+    assert cancel == dict(ordinary, requested_action="cancel")
+    for approved, flags in ((ordinary, ["--cancel"]), (cancel, [])):
+        approval.write_text(json.dumps(approved))
+        with pytest.raises(ValueError, match="differs from approved preview"):
+            call(*guarded, *flags)
+        assert not list(state.iterdir())
+    result = call(*guarded, "--cancel")
+    assert result["phase"] == "cancelled"
+    assert "requested_action" not in result

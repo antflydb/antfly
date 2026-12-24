@@ -822,6 +822,16 @@ def _require_verifiable_phase(kind, phase):
     )
 
 
+def action_preview(progress, *, cancel, reclaim):
+    """Bind an exceptional action to its preview without persisting it as progress."""
+    # A verified retirement can be rechecked or reclaimed at the same cursor.
+    # A rotation page can likewise be resumed or cancelled. Never let approval
+    # for one command authorize the other.
+    if cancel or reclaim:
+        return dict(progress, requested_action="cancel" if cancel else "reclaim")
+    return progress
+
+
 def require_expected_progress(progress, expected):
     """Match a complete dry-run result without JSON key order or numeric coercion."""
     _require(
@@ -864,7 +874,10 @@ def pin_for_open(
             # Match the entire preview, including plan, store and row cursor.
             # A planned receipt may already exist after a lost first reply.
             # The returned pin keeps this cut fixed until advance takes its lock.
-            require_expected_progress(cursor.state, expected_progress)
+            require_expected_progress(
+                action_preview(cursor.state, cancel=cancel, reclaim=reclaim),
+                expected_progress,
+            )
         if phase is not None:
             _require(
                 cursor.state["phase"] == phase, "unexpected lifecycle checkpoint phase"
@@ -999,7 +1012,7 @@ def advance(
         _require(pin.generation is None, "operator secret required for resume preview")
         _require_resume_action(initial["phase"], cancel, reclaim)
         pin.check()
-        return initial
+        return action_preview(initial, cancel=cancel, reclaim=reclaim)
     _require(
         isinstance(operator_secret, bytes) and len(operator_secret) == 32,
         "invalid operator secret",
@@ -1036,7 +1049,7 @@ def advance(
         if dry_run:
             _require_resume_action(state["phase"], cancel, reclaim)
             check()
-            return state
+            return action_preview(state, cancel=cancel, reclaim=reclaim)
 
         def save(progress):
             check()
