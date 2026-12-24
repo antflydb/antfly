@@ -28,7 +28,8 @@ const failure_abi = @import("runtime_failure_abi");
 // The high bit distinguishes the v0.3.x owner layout from main.
 // Version 104 includes physical ownership of the serving vector WAL.
 // Version 105 includes dense map, residency, scratch and allocator counters.
-pub const abi_version: u32 = 0x8000_0069;
+// Version 106 includes working memory and per-slice live demand.
+pub const abi_version: u32 = 0x8000_006a;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -326,6 +327,19 @@ pub const ContextMetricsResult = extern struct {
     probe_enabled: u64 = 0,
     probe_live: u64 = 0,
     probe_sampled: u64 = 0,
+    scratch_current: [3]u64 = @splat(0),
+    scratch_peak: [3]u64 = @splat(0),
+    scratch_acquired: [3]u64 = @splat(0),
+    scratch_declined: [3]u64 = @splat(0),
+    scratch_spills: [3]u64 = @splat(0),
+    file_pressured: u64 = 0,
+    file_faults: u64 = 0,
+    file_refaults: u64 = 0,
+    posting_blobs: u64 = 0,
+    posting_roots: u64 = 0,
+    posting_overlays: u64 = 0,
+    posting_superseded: u64 = 0,
+    probe_sizes: [3]u64 = @splat(0),
     probe_idle_resident: u64 = 0,
     resource_slices: [context_resource_slice_capacity]ContextResourceBudgetStats = @splat(ContextResourceBudgetStats{}),
 };
@@ -333,6 +347,7 @@ pub const ContextMetricsResult = extern struct {
 pub const context_resource_slice_capacity: usize = 64;
 
 pub const ContextResourceBudgetStats = extern struct {
+    requested_bytes: u64 = 0,
     used_bytes: u64 = 0,
     peak_bytes: u64 = 0,
     soft_limit_bytes: u64 = 0,
@@ -353,6 +368,7 @@ pub const ContextResourceBudgetStats = extern struct {
             .soft_limit_events = stats.soft_limit_events,
             .hard_limit_rejections = stats.hard_limit_rejections,
             .oversized_single_grants = if (@hasField(@TypeOf(stats), "oversized_single_grants")) stats.oversized_single_grants else 0,
+            .requested_bytes = if (@hasField(@TypeOf(stats), "requested_bytes")) stats.requested_bytes else 0,
             .accounting_errors = if (@hasField(@TypeOf(stats), "accounting_errors")) stats.accounting_errors else 0,
         };
     }

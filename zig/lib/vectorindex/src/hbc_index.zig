@@ -10776,10 +10776,20 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
     const workspace: u64 = items.len * @sizeOf(usize) + capacity * (dims * @sizeOf(f32) +
         @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert) +
         3 * @sizeOf(usize) + @sizeOf(f32));
-    addApplyWorkspaceBytes(self, workspace);
-    defer releaseApplyWorkspaceBytes(self, workspace);
+    // Only these four arrays are local to the replay window. Never pass
+    // their allocator to nodes, transactions or newly published readers.
+    const scoped = @hasDecl(@TypeOf(self.*), "replayRegion");
+    const local_bytes = items.len * @sizeOf(usize) + capacity * (dims * @sizeOf(f32) +
+        @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert));
+    var region = if (scoped) self.replayRegion(local_bytes + 64) else {};
+    defer if (scoped) region.deinit();
+    // The region has already reserved its pages. Continue accounting for
+    // the routing pass and for all bytes when admission falls back.
+    const observed = if (scoped and region.usage != null) workspace - local_bytes else workspace;
+    addApplyWorkspaceBytes(self, observed);
+    defer releaseApplyWorkspaceBytes(self, observed);
     const start = now_fn();
-    const a = self.alloc;
+    const a = if (scoped) region.allocator() else self.alloc;
     const order = try a.alloc(usize, items.len);
     defer a.free(order);
     for (order, 0..) |*slot, i| slot.* = i;

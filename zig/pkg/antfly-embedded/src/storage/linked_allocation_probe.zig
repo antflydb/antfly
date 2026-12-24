@@ -28,19 +28,32 @@ pub const Probe = struct {
     };
     backing: Allocator,
     live: Atomic = .init(0),
+    by_size: [3]Atomic = @splat(.init(0)),
     slots: [4096]Slot = @splat(.{}),
 
+    const vtable: Allocator.VTable = .{ .alloc = alloc, .free = free, .resize = resize, .remap = remap };
+
     pub fn allocator(self: *Probe) Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .free = free, .resize = resize, .remap = remap } };
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    pub fn backingOf(value: Allocator) ?Allocator {
+        if (value.vtable != &vtable) return null;
+        const self: *Probe = @ptrCast(@alignCast(value.ptr));
+        return self.backing;
     }
 
     /// Count intersections with one in every 256 virtual pages. The first
     /// observed page owns its slot permanently. Collisions reduce coverage,
     /// never displace a live owner. Include large blocks reusing small pages.
     fn record(self: *Probe, ptr: [*]u8, len: usize, comptime add: bool) void {
+        // Classify by request size, independent of allocator-specific rounding.
+        const class = &self.by_size[if (len <= 32 * 1024) @as(usize, 0) else if (len <= 1024 * 1024) 1 else 2];
         if (add) {
+            _ = class.fetchAdd(len, .monotonic);
             _ = self.live.fetchAdd(len, .monotonic);
         } else {
+            _ = class.fetchSub(len, .monotonic);
             _ = self.live.fetchSub(len, .monotonic);
         }
         if (builtin.os.tag != .linux or len == 0) return;
@@ -63,6 +76,7 @@ pub const Probe = struct {
 
     pub const Reading = struct {
         live: u64,
+        by_size: [3]u64 = @splat(0),
         sampled: u64 = 0,
         idle_resident: u64 = 0,
     };
@@ -72,6 +86,7 @@ pub const Probe = struct {
     /// eviction, be extrapolated to the heap, or be exported as leak bytes.
     pub fn snapshot(self: *const Probe) Reading {
         var result = Reading{ .live = self.live.load(.monotonic) };
+        for (&self.by_size, 0..) |*counter, index| result.by_size[index] = counter.load(.monotonic);
         if (builtin.os.tag != .linux) return result;
         const page = std.heap.pageSize();
         for (&self.slots) |*slot| {
@@ -126,7 +141,12 @@ test "linked owner allocation probe includes resize and rejects failed allocatio
     probe.backing = std.testing.allocator;
     var b = try a.alloc(u8, 43);
     try std.testing.expectEqual(43, probe.snapshot().live);
+    b = try a.realloc(b, 33000);
+    try std.testing.expectEqual([3]u64{ 0, 33000, 0 }, probe.snapshot().by_size);
+    b = try a.realloc(b, 1024 * 1024 + 1);
+    try std.testing.expectEqual([3]u64{ 0, 0, 1024 * 1024 + 1 }, probe.snapshot().by_size);
     b = try a.realloc(b, 5700);
+    try std.testing.expectEqual([3]u64{ 5700, 0, 0 }, probe.snapshot().by_size);
     try std.testing.expectEqual(5700, probe.snapshot().live);
     b = try a.realloc(b, 26);
     try std.testing.expectEqual(26, probe.snapshot().live);

@@ -537,6 +537,7 @@ fn platformAllocator() std.mem.Allocator {
 }
 
 pub const SliceStats = struct {
+    requested_bytes: u64 = 0,
     name: []const u8,
     used_bytes: u64 = 0,
     peak_bytes: u64 = 0,
@@ -590,9 +591,16 @@ test {
     _ = @import("linked_allocation_probe.zig");
 }
 
+pub const Lifetime = @import("lifetime_memory.zig");
 pub const LinkedAllocationProbe = @import("linked_allocation_probe.zig").Probe;
 
 pub const Stats = struct {
+    posting_blobs: u64 = 0,
+    posting_roots: u64 = 0,
+    posting_overlays: u64 = 0,
+    posting_superseded: u64 = 0,
+    probe_sizes: [3]u64 = @splat(0),
+    lifetime: Lifetime.Snapshot = .{},
     ordinal_forward: u64 = 0,
     ordinal_reverse: u64 = 0,
     ordinal_limit: u64 = 0,
@@ -1514,6 +1522,9 @@ test "storage io reservations preserve replay and interactive progress under che
 
 pub const ResourceManager = struct {
     serving_wal: ServingWalMemory = .{},
+    trace_budgeted: bool = false,
+    requested: [slice_count]std.atomic.Value(u64) = @splat(.init(0)),
+    lifetimes: Lifetime.Ledger = .{},
     ordinal_maps: @import("ordinal_map_budget.zig").Budget = .{},
     // Scheduling hint only. Includes finished builders until handoff or
     // cancellation. Never consulted for visibility or WAL coverage.
@@ -1572,6 +1583,9 @@ pub const ResourceManager = struct {
     read_trim_left: u64 = 0,
     read_trim_misses: u8 = 0,
     read_trim_bytes: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    file_pressure: bool = false,
+    file_monitor: Lifetime.Monitor = .{},
+    file_lock: std.atomic.Mutex = .unlocked,
     rss_trim: bool = false,
     rss_next_ns: u64 = 0,
     rss_left: u64 = 0,
@@ -1750,8 +1764,11 @@ pub const ResourceManager = struct {
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
             .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
             .dense_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_ROTATION"),
+            .trace_budgeted = dense_perf.enabled("ANTFLY_BENCH_OWNER_ALLOCATIONS"),
+            .lifetimes = .init(options.memory_budget.hard_limit_bytes),
             .ordinal_maps = .init(options.memory_budget.hard_limit_bytes),
             .serving_wal = .{ .pool_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_SERVING_WAL_POOL") },
+            .file_pressure = builtin.os.tag == .linux and dense_perf.enabled("ANTFLY_EXPERIMENT_FILE_PRESSURE"),
             .rss_trim = builtin.os.tag == .linux and dense_perf.enabled("ANTFLY_EXPERIMENT_RSS_TRIM"),
             .post_ingest_read_trim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM"),
             .post_ingest_reclaim = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM", true),
@@ -1877,6 +1894,7 @@ pub const ResourceManager = struct {
             defer budget.allocator_mutex.unlock();
             // Reconcile with the current balance, preserving any new credit
             // acquired by a concurrent fill. Wake admissions once per batch.
+            budget.noteDemand(false, freed);
             budget.live_bytes -= freed;
             const release = @min(spare + freed, budget.unusedCredit());
             budget.reservation.shrink(release);
@@ -2181,10 +2199,29 @@ pub const ResourceManager = struct {
             self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0;
     }
 
+    fn filePressureSample(self: *ResourceManager) ?@import("antfly_platform").process_memory.FileCachePressure {
+        const proc = @import("antfly_platform").process_memory;
+        const sample = proc.fileCachePressure() orelse return null;
+        if (sample.limit != 0) return sample;
+        const memory = proc.snapshot();
+        if (!memory.available) return null;
+        lockAtomic(&self.mutex);
+        const soft = self.memory.budget.soft_limit_bytes;
+        self.mutex.unlock();
+        return Lifetime.withBudget(sample, memory.anonymous_bytes, soft);
+    }
+
     pub fn trimDuringQueries(self: *ResourceManager) u64 {
         if (!self.post_ingest_reclaim) return 0;
         const now = platform_time.monotonicNs();
-        if (self.rss_trim) {
+        // File reads belong to maintenance, outside admission and ledger
+        // locks. A shared manager samples once across all indexes.
+        if (self.file_pressure and self.file_lock.tryLock()) {
+            defer self.file_lock.unlock();
+            if (now -| self.file_monitor.at >= std.time.ns_per_s)
+                self.file_monitor.observe(&self.lifetimes, now, self.filePressureSample());
+        }
+        if (self.rss_trim or self.file_pressure) {
             const released = self.trimForAnonymousAt(now, null);
             if (released != 0) return released;
         }
@@ -2216,9 +2253,13 @@ pub const ResourceManager = struct {
         const debt = self.readTrimDebtLocked();
         self.mutex.unlock();
         if (soft == 0 or cache_soft == 0) return 0;
-        if (anonymous <= soft) {
+        const pressure = self.file_pressure and self.lifetimes.pressured.load(.monotonic);
+        // File pressure permits an earlier release of cold blocks only.
+        // A file-only experiment never silently enables RSS-only trimming.
+        const target = if (pressure) soft - soft / 8 else soft;
+        if (anonymous <= target or (self.file_pressure and !pressure and !self.rss_trim)) {
             self.rss_left = 0;
-            if (anonymous <= soft - soft / 8) self.rss_armed = true;
+            if (anonymous <= soft - soft / 8 or (!self.rss_trim and !pressure)) self.rss_armed = true;
             return 0;
         }
         if (debt == 0) return 0;
@@ -2231,7 +2272,7 @@ pub const ResourceManager = struct {
         var calls: u8 = read_trim_step / trim_chunk_bytes;
         const freed = self.reclaimToTarget(.lsm_block_table_cache, 0, .{
             .epoch = epoch,
-            .limit = @min(self.rss_left, anonymous - soft, read_trim_step),
+            .limit = @min(self.rss_left, anonymous - target, read_trim_step),
             .remaining_calls = &calls,
         });
         if (freed != 0) {
@@ -4364,6 +4405,7 @@ pub const ResourceManager = struct {
         inline for (std.enums.values(Slice), 0..) |slice, i| {
             const state = self.slices[i];
             stats[i] = .{
+                .requested_bytes = self.requested[i].load(.monotonic),
                 .name = slice.name(),
                 .used_bytes = state.used_bytes,
                 .peak_bytes = state.peak_bytes,
@@ -4389,6 +4431,7 @@ pub const ResourceManager = struct {
                 .pressure = pressureFor(self.memory.budget, self.memory.used_bytes),
             },
             .slices = stats,
+            .lifetime = self.lifetimes.snapshot(),
             .ordinal_forward = self.ordinal_maps.forward.load(.monotonic),
             .ordinal_reverse = self.ordinal_maps.reverse.load(.monotonic),
             .ordinal_limit = self.ordinal_maps.limit,
@@ -4407,7 +4450,9 @@ pub const ResourceManager = struct {
         defer self.mutex.unlock();
 
         const state = self.slices[sliceIndex(slice)];
-        return sliceStatsFromState(slice, state);
+        var result = sliceStatsFromState(slice, state);
+        result.requested_bytes = self.requested[sliceIndex(slice)].load(.monotonic);
+        return result;
     }
 
     /// Advisory headroom for sizing a bounded unit of work. Admission still
@@ -4954,6 +4999,7 @@ pub const BudgetedAllocator = struct {
                     const other = std.math.add(u64, self.owner.reservation.bytes, other_borrowed) catch return error.ResourceBudgetExceeded;
                     _ = self.reservation.manager.growReservationAmortized(&self.reservation, growth, growth, self.owner.max_hard_limit_multiple, other) catch |err| break :attempt err;
                     self.owner.borrowed_bytes += growth;
+                    self.owner.noteDemand(true, growth);
                     self.owner.live_bytes += growth;
                     self.bytes = bytes;
                     return;
@@ -4980,6 +5026,7 @@ pub const BudgetedAllocator = struct {
             const released = self.bytes - bytes;
             if (!self.reservation.manager.shrinkReservation(&self.reservation, released)) return;
             self.owner.borrowed_bytes -= released;
+            self.owner.noteDemand(false, released);
             self.owner.live_bytes -= released;
             self.bytes = bytes;
             self.owner.releaseBytes(0);
@@ -5031,6 +5078,7 @@ pub const BudgetedAllocator = struct {
             const previous_floor = self.reservation_floor;
             if (self.reserveGrowth(bytes, false)) {
                 self.reservation_floor = @max(previous_floor, self.live_bytes - self.borrowed_bytes);
+                self.noteDemand(false, bytes);
                 self.live_bytes -= bytes;
                 self.allocator_mutex.unlock();
                 return .{ .owner = self, .previous_floor = previous_floor };
@@ -5133,6 +5181,7 @@ pub const BudgetedAllocator = struct {
     pub fn deinit(self: *BudgetedAllocator) void {
         std.debug.assert(!self.residency.active());
         std.debug.assert(self.borrowed_bytes == 0);
+        self.noteDemand(false, self.live_bytes);
         self.reservation.release();
         self.* = undefined;
     }
@@ -5414,12 +5463,29 @@ pub const BudgetedAllocator = struct {
                 return self.reserveGrowth(bytes, false);
             };
         }
+        self.noteDemand(true, next_live - self.live_bytes);
         self.live_bytes = next_live;
         return true;
     }
 
+    // Observe live demand separately from amortized reservation credit.
+    // This is a subset of resource-managed bytes and can also overlap
+    // allocations made through an instrumented upstream owner.
+    fn noteDemand(self: *BudgetedAllocator, add: bool, amount: u64) void {
+        const m = self.reservation.manager;
+        if (!m.trace_budgeted or amount == 0) return;
+        const counter = &m.requested[sliceIndex(self.reservation.slice)];
+        if (add) {
+            _ = counter.fetchAdd(amount, .monotonic);
+        } else {
+            const prior = counter.fetchSub(amount, .monotonic);
+            std.debug.assert(prior >= amount);
+        }
+    }
+
     fn releaseBytes(self: *BudgetedAllocator, bytes: usize) void {
         const amount = std.math.cast(u64, bytes) orelse std.math.maxInt(u64);
+        self.noteDemand(false, @min(self.live_bytes, amount));
         self.live_bytes -|= amount;
         const physical_live = self.live_bytes - self.borrowed_bytes;
         if (physical_live == 0) {
@@ -6918,6 +6984,22 @@ test "post-ingest trim makes bounded progress through a steady stream of readers
     try std.testing.expectEqual(0, manager.trimForAnonymousAt(14 * second, 7 * step));
     try std.testing.expectEqual(0, manager.trimForAnonymousAt(14 * second + 1, 9 * step));
     try std.testing.expectEqual(step / 8, manager.trimForAnonymousAt(15 * second, 9 * step));
+
+    // File-only mode is independently gated. Moderate RSS can trigger
+    // measured, incremental cache release only while the file cache stalls.
+    manager.rss_trim = false;
+    manager.file_pressure = true;
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, step);
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(16 * second, 9 * step));
+    manager.lifetimes.pressured.store(true, .monotonic);
+    manager.beginLatencySensitiveDerivedReplay();
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(17 * second, 8 * step));
+    manager.finishLatencySensitiveDerivedReplay();
+    try std.testing.expectEqual(step / 8, manager.trimForAnonymousAt(18 * second, 8 * step));
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, step);
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(19 * second, 8 * step));
+    manager.lifetimes.pressured.store(false, .monotonic);
+    try std.testing.expectEqual(0, manager.trimForAnonymousAt(20 * second, 9 * step));
 }
 
 test "post-ingest trim wakes without LSM debt and yields between owner lock acquisitions" {
@@ -8409,4 +8491,26 @@ test "leann borrowed admission returns amortized credit and reclaims sources bef
             try std.testing.expect(owner.denied());
         }
     }
+}
+
+test {
+    _ = Lifetime;
+}
+
+test "lifetime scratch observes requested bytes independently of credit and failures" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.trace_budgeted = true;
+    const slice = Slice.dense_apply_working_set;
+    var budget = BudgetedAllocator.init(&manager, slice, std.testing.allocator, 1);
+    defer budget.deinit();
+    const al = budget.allocator();
+    var bytes = try al.alloc(u8, 4097);
+    try std.testing.expectEqual(4097, manager.sliceStats(slice).requested_bytes);
+    bytes = try al.realloc(bytes, 100);
+    try std.testing.expectEqual(100, manager.snapshot().slices[sliceIndex(slice)].requested_bytes);
+    al.free(bytes);
+    budget.backing = std.testing.failing_allocator;
+    try std.testing.expectError(error.OutOfMemory, al.alloc(u8, 128));
+    try std.testing.expectEqual(0, manager.sliceStats(slice).requested_bytes);
 }

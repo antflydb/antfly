@@ -1280,6 +1280,11 @@ pub fn storageOwnerContextMetrics(
         .lsm_run_table_physical_block = storageOwnerContextCacheKindStats(stats.run_table_physical_block),
     };
     const resources = owner_context.resources.resource_manager.snapshot();
+    const posting = antfly.hbc.postingMemory();
+    out_result.posting_blobs = posting[0];
+    out_result.posting_roots = posting[1];
+    out_result.posting_overlays = posting[2];
+    out_result.posting_superseded = posting[3];
     out_result.hot_posting = antfly.hbc.hotPostingBytes();
     out_result.idle_workspace = antfly.hbc.retainedWorkspaceBytes();
     out_result.ordinal_forward = resources.ordinal_forward;
@@ -1290,9 +1295,18 @@ pub fn storageOwnerContextMetrics(
         const sample = probe.snapshot();
         out_result.probe_enabled = 1;
         out_result.probe_live = sample.live;
+        out_result.probe_sizes = sample.by_size;
         out_result.probe_sampled = sample.sampled;
         out_result.probe_idle_resident = sample.idle_resident;
     }
+    out_result.scratch_current = resources.lifetime.current;
+    out_result.scratch_peak = resources.lifetime.peak;
+    out_result.scratch_acquired = resources.lifetime.acquired;
+    out_result.scratch_declined = resources.lifetime.declined;
+    out_result.scratch_spills = resources.lifetime.spills;
+    out_result.file_pressured = resources.lifetime.pressured;
+    out_result.file_faults = resources.lifetime.faults;
+    out_result.file_refaults = resources.lifetime.refaults;
     out_result.read_trim_bytes = resources.read_trim_bytes;
     out_result.serving_wal_nodes = resources.serving_wal.nodes;
     out_result.serving_wal_pooled_nodes = resources.serving_wal.pooled_nodes;

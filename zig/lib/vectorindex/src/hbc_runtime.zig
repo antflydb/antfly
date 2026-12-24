@@ -954,10 +954,19 @@ pub fn endSearchEpoch(self: anytype) void {
 }
 
 pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
+    const capped = comptime @hasDecl(@TypeOf(self.*), "tryReserveIdleScratch");
+    const bytes = if (capped) handle.scratch.bytes() else 0;
+    if (capped and !self.tryReserveIdleScratch(bytes)) {
+        deinitReleasedSearchScratch(self, handle);
+        return;
+    }
+    var kept = false;
+    defer if (capped and !kept) self.noteIdleScratch(false, bytes);
     lockAtomic(&self.scratch_mu);
     if (self.cached_scratch == null) {
         self.cached_scratch = handle.scratch;
-        if (comptime @hasDecl(@TypeOf(self.*), "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
+        kept = true;
+        if (comptime !capped and @hasDecl(@TypeOf(self.*), "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
         self.scratch_mu.unlock();
         return;
     }
@@ -970,7 +979,8 @@ pub fn releaseSearchScratch(self: anytype, handle: *ScratchHandle) void {
                 deinitReleasedSearchScratch(self, handle);
                 return;
             };
-            if (comptime @hasDecl(Index, "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
+            kept = true;
+            if (comptime !capped and @hasDecl(Index, "noteIdleScratch")) self.noteIdleScratch(true, handle.scratch.bytes());
             self.scratch_mu.unlock();
             return;
         }

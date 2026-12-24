@@ -77,6 +77,17 @@ pub fn memoryAttributionEnabled() bool {
 // Only scratch returned to a reusable slot counts as idle. These bytes
 // remain part of the normal search workspace charge while cached.
 const SearchRetention = struct {
+    fn claim(ledger: *const resource_manager_mod.Lifetime.Ledger, size: u64) bool {
+        if (size > 2 * 1024 * 1024) return false;
+        const cap = @min(32 * 1024 * 1024, ledger.limit / 2);
+        const limit = if (ledger.pressured.load(.monotonic)) cap / 4 else cap;
+        var used = bytes.load(.monotonic);
+        while (size <= limit -| used) {
+            used = bytes.cmpxchgWeak(used, used + size, .monotonic, .monotonic) orelse return true;
+        }
+        return false;
+    }
+
     var bytes: AtomicU64 = .init(0);
 };
 
@@ -94,11 +105,22 @@ const PostingLifetime = struct {
     var bytes: AtomicU64 = .init(0);
     var roots: AtomicU64 = .init(0);
     var overlays: AtomicU64 = .init(0);
+    var superseded: AtomicU64 = .init(0);
+    var track_owner: std.atomic.Value(u8) = .init(0);
 
     inline fn track() bool {
-        return builtin.is_test or memoryAttributionEnabled();
+        if (builtin.is_test or memoryAttributionEnabled()) return true;
+        const cached = track_owner.load(.monotonic);
+        if (cached != 0) return cached == 2;
+        const enabled = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_OWNER_ALLOCATIONS");
+        track_owner.store(if (enabled) 2 else 1, .monotonic);
+        return enabled;
     }
 };
+
+pub fn postingMemory() [4]u64 {
+    return .{ PostingLifetime.bytes.load(.monotonic), PostingLifetime.roots.load(.monotonic), PostingLifetime.overlays.load(.monotonic), PostingLifetime.superseded.load(.monotonic) };
+}
 
 pub fn logBenchMemory(cache: ?*Cache, manager: ?*resource_manager_mod.ResourceManager) void {
     if (!memoryAttributionEnabled()) return;
@@ -5574,6 +5596,15 @@ const NativePostingRowResolver = struct {
 };
 
 const ExperimentalPostingReadGeneration = struct {
+    // Set by the publisher with the old owner reference still held.
+    // A successor overlay may keep its parent alive even after all
+    // external leases are gone. Count each such generation just once.
+    fn markSuperseded(self: *ExperimentalPostingReadGeneration) void {
+        if (!PostingLifetime.track() or self.superseded) return;
+        self.superseded = true;
+        _ = PostingLifetime.superseded.fetchAdd(1, .monotonic);
+    }
+
     /// Complete immutable identity consumed by one query. Topology, routing
     /// cache identity, scan admission, and the posting transaction must never
     /// be assembled from independently sampled mutable fields.
@@ -5589,6 +5620,7 @@ const ExperimentalPostingReadGeneration = struct {
 
     alloc: Allocator,
     refs: std.atomic.Value(u32) = .init(1),
+    superseded: bool = false,
     /// Highest source-journal sequence durably represented by this immutable
     /// generation. This comes from the posting checkpoint/WAL commit boundary,
     /// not from the projection metadata value stored inside the generation.
@@ -5875,6 +5907,7 @@ const ExperimentalPostingReadGeneration = struct {
                 generation.alloc.destroy(state);
             }
             if (PostingLifetime.track()) {
+                if (generation.superseded) _ = PostingLifetime.superseded.fetchSub(1, .monotonic);
                 const live = if (parent == null) &PostingLifetime.roots else &PostingLifetime.overlays;
                 _ = live.fetchSub(1, .monotonic);
             }
@@ -11879,6 +11912,19 @@ pub const HBCIndex = struct {
         return retired.bytes();
     }
 
+    /// Admit only returned scratch. Active handles stay charged to the
+    /// workspace until destruction, including handles from retired readers.
+    pub fn tryReserveIdleScratch(self: *HBCIndex, bytes: u64) bool {
+        if (self.resource_manager) |manager| {
+            const ledger = &manager.lifetimes;
+            if (ledger.enabled[@backingInt(resource_manager_mod.Lifetime.Domain.query)]) {
+                return SearchRetention.claim(ledger, bytes);
+            }
+        }
+        self.noteIdleScratch(true, bytes);
+        return true;
+    }
+
     pub fn noteIdleScratch(_: *HBCIndex, add: bool, bytes: u64) void {
         if (add) {
             _ = SearchRetention.bytes.fetchAdd(bytes, .monotonic);
@@ -12108,6 +12154,13 @@ pub const HBCIndex = struct {
         if (delta >= 1024 * 1024 or (self.deferred_node_keys.count() & 1023) == 0) {
             self.observeApplyWorkspaceBytes();
         }
+    }
+
+    pub fn replayRegion(self: *HBCIndex, bytes: usize) resource_manager_mod.Lifetime.Region {
+        // The caller subtracts the full window from its observation only
+        // when this exact capacity was admitted. Larger windows stay on
+        // the original, explicitly sized workspace path.
+        return .init(self.resource_manager, .construction, self.alloc, if (bytes <= 16 * 1024 * 1024) bytes else 0);
     }
 
     pub fn addApplyWorkspaceBytes(self: *HBCIndex, bytes: u64) void {
@@ -12900,6 +12953,7 @@ pub const HBCIndex = struct {
             .storage_committed_bytes = generation.wal_committed_bytes.load(.acquire),
         };
         const old = self.experimental_posting_read_generation;
+        if (old) |previous| if (previous != generation) previous.markSuperseded();
         self.experimental_posting_read_generation = generation;
         self.experimental_posting_reads_enabled.store(true, .release);
         self.experimental_posting_read_generation_mu.unlock();
@@ -16705,6 +16759,12 @@ pub const HBCIndex = struct {
                 };
             }
         }
+        // One reusable page extent per worker. Only decoded leaf codes and
+        // transient subgroup construction use it. StreamingWriter retains
+        // its directory, projection arrays and I/O pages on the build budget.
+        var leaf_scratch = resource_manager_mod.Lifetime.Region.init(foreground_manager, .checkpoint, alloc, 512 * 1024);
+        defer leaf_scratch.deinit();
+        const leaf_alloc = leaf_scratch.allocator();
         var scan_pages = FlattenPagePlan{ .plan = .{ .worker_alloc = alloc }, .scan_root = metadata.root_node };
         defer scan_pages.plan.ranges.deinit(alloc);
         const test_replica = builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_FLATTEN_REPLICA");
@@ -16804,13 +16864,14 @@ pub const HBCIndex = struct {
                 defer quantized_value.deinit(alloc);
                 const quantized = quantized_value.bytes;
                 if (needs_patch and posting_rows.isManifest(quantized)) return error.Corrupted;
-                var decoded_quantized = proto.RaBitQuantizedVectorSet.decode(alloc, quantized) catch |err| switch (err) {
+                defer leaf_scratch.reset();
+                var decoded_quantized = proto.RaBitQuantizedVectorSet.decode(leaf_alloc, quantized) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.Corrupted,
                 };
-                defer decoded_quantized.deinit(alloc);
+                defer decoded_quantized.deinit(leaf_alloc);
                 try appendExperimentalLeafDirectory(
-                    alloc,
+                    leaf_alloc,
                     foreground_manager,
                     effective_projection_source,
                     &quantized_directory,
@@ -33185,6 +33246,7 @@ test "checkpoint patch window posting memory tracks final ownership across reade
     const bytes = PostingLifetime.bytes.load(.monotonic);
     const roots = PostingLifetime.roots.load(.monotonic);
     const overlays = PostingLifetime.overlays.load(.monotonic);
+    const superseded = PostingLifetime.superseded.load(.monotonic);
     {
         const state = try createTestExperimentalPostingReadState(alloc, &.{base});
         const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
@@ -33198,10 +33260,14 @@ test "checkpoint patch window posting memory tracks final ownership across reade
         try std.testing.expectEqual(bytes + @sizeOf(ExperimentalPostingValueBlob) + 3, PostingLifetime.bytes.load(.monotonic));
         try std.testing.expectEqual(roots + 1, PostingLifetime.roots.load(.monotonic));
         try std.testing.expectEqual(overlays + 1, PostingLifetime.overlays.load(.monotonic));
+        root.markSuperseded();
+        root.markSuperseded();
+        try std.testing.expectEqual(superseded + 1, postingMemory()[3]);
     }
     try std.testing.expectEqual(bytes, PostingLifetime.bytes.load(.monotonic));
     try std.testing.expectEqual(roots, PostingLifetime.roots.load(.monotonic));
     try std.testing.expectEqual(overlays, PostingLifetime.overlays.load(.monotonic));
+    try std.testing.expectEqual(superseded, postingMemory()[3]);
 }
 
 test "checkpoint patch window capture only hints unshadowed immutable values" {
@@ -49400,4 +49466,16 @@ test "full effort filtered recall matches eligible cosine oracle across dimensio
             }
         }
     }
+}
+
+test "lifetime scratch caps idle retention across readers without revoking checked out memory" {
+    const initial = retainedWorkspaceBytes();
+    var ledger = resource_manager_mod.Lifetime.Ledger{ .limit = (initial + 8192) * 2 };
+    try std.testing.expect(!SearchRetention.claim(&ledger, 2 * 1024 * 1024 + 1));
+    try std.testing.expect(SearchRetention.claim(&ledger, 4096));
+    defer _ = SearchRetention.bytes.fetchSub(4096, .monotonic);
+    try std.testing.expect(!SearchRetention.claim(&ledger, 4097));
+    ledger.pressured.store(true, .monotonic);
+    try std.testing.expect(!SearchRetention.claim(&ledger, 1));
+    try std.testing.expectEqual(initial + 4096, retainedWorkspaceBytes());
 }

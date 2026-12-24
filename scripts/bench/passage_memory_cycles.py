@@ -48,6 +48,46 @@ CASES = {
 }
 
 
+SCRATCH_FIELDS = (
+    "scratch_peak",
+    "scratch_current",
+    "scratch_admitted",
+    "scratch_denied",
+    "scratch_overflow",
+)
+
+
+def scratch_summary(samples):
+    if not any("scratch_current" in sample for sample in samples):
+        return None
+    measured = [s for s in samples if s["phase"] not in ("baseline", "closed")]
+    previous = {}
+    for s in measured:
+        for key in SCRATCH_FIELDS:
+            values = s.get(key)
+            if (
+                not isinstance(values, list)
+                or len(values) != 3
+                or any(type(x) is not int or x < 0 for x in values)
+            ):
+                raise ValueError("missing or invalid scratch counters")
+            if key != "scratch_current" and any(
+                x < y for x, y in zip(values, previous.get(key, [0] * 3), strict=True)
+            ):
+                raise ValueError("scratch counters reset before close")
+        if s["phase"] == "db_closed" and any(s["scratch_current"]):
+            raise ValueError("live scratch after database close")
+        previous = s
+    return {
+        key: [
+            s[key]
+            for s in measured
+            if s["phase"] in ("idle", "resumed", "fixed_paired", "db_closed")
+        ]
+        for key in (*SCRATCH_FIELDS, "requested_by_budget", "superseded")
+    }
+
+
 def summarize(samples, cycles, purge, read_repeats=0, isolate_lexical=False):
     stages = ["ack", "indexed", "consolidated", "idle"]
     if purge:
@@ -79,6 +119,7 @@ def summarize(samples, cycles, purge, read_repeats=0, isolate_lexical=False):
     for sample in samples:
         for name in (
             "idle_workspace",
+            "superseded",
             "hot_posting",
             "ordinal_forward",
             "ordinal_reverse",
@@ -223,6 +264,11 @@ def main():
         help="Append fixed-index dense then lexical+dense repetitions (requires both indexes)",
     )
     parser.add_argument(
+        "--filtered",
+        action="store_true",
+        help="Issue dense queries through an all-matching text predicate and request arena",
+    )
+    parser.add_argument(
         "--isolate-lexical",
         action="store_true",
         help="Insert a lexical-only phase between the fixed dense and paired phases",
@@ -270,6 +316,10 @@ def main():
             READ_REPEATS=str(args.read_repeats),
             IDLE_MS=str(args.idle_ms),
         )
+        if args.filtered:
+            if "NO_TEXT" in config or "NO_VECTOR" in config:
+                parser.error("--filtered requires both indexes")
+            config["FILTERED"] = "1"
         if args.isolate_lexical:
             config["ISOLATE_LEXICAL"] = "1"
         if args.lexical_arena:
@@ -305,6 +355,24 @@ def main():
         )
         if args.check_order:
             order = check_order(samples, order)
+        if scratch := scratch_summary(samples):
+            summary["scratch"] = scratch
+            summary["filtered"] = args.filtered
+            summary["experiments"] = {
+                k: v
+                for k, v in env.items()
+                if k
+                in {
+                    "ANTFLY_EXPERIMENT_" + suffix
+                    for suffix in (
+                        "PHASE_SCRATCH",
+                        "CONSTRUCTION_SCRATCH",
+                        "CHECKPOINT_SCRATCH",
+                        "QUERY_SCRATCH",
+                        "FILE_PRESSURE",
+                    )
+                }
+            }
         summary["elapsed_ms"] = elapsed_ms
         if "WAL_POOL" in config and not any(summary["idle"]["serving_wal_pool"]):
             raise ValueError("no large WAL batch exercised the pool")
