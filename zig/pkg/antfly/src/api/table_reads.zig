@@ -3802,7 +3802,7 @@ pub const ProvisionedTableReadSource = struct {
         fn capture(raw: *anyopaque, a: std.mem.Allocator) !?sc.Fence {
             const self = get(raw);
             const req = self.request.*;
-            const opts = db_mod.types.ScanOptions{ .ranked_fence_only = !self.needs_primary and self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
+            const opts = db_mod.types.ScanOptions{ .privacy_policy_version = req.privacy_policy_version, .ranked_fence_only = !self.needs_primary and self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
             self.held = (try switch (self.route) {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceWithDescriptors(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale, self.descriptors),
                 .remote => |remote| Client.captureFor(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0),
@@ -4050,7 +4050,7 @@ pub const ProvisionedTableReadSource = struct {
         const admission_deadline = prepared.statement_admission_ns orelse req.execution_deadline_ns;
         var admission = req;
         admission.execution_deadline_ns = admission_deadline;
-        const opts = db_mod.types.ScanOptions{ .execution_deadline_ns = admission_deadline, .cancellation = req.cancellation };
+        const opts = db_mod.types.ScanOptions{ .privacy_policy_version = req.privacy_policy_version, .execution_deadline_ns = admission_deadline, .cancellation = req.cancellation };
         // Never retain operation admission across owner RPCs or scoring.
         prepared.releaseActivity();
         const plan = planFanout(.query, self.io_impl, count);
@@ -6674,6 +6674,9 @@ pub const ProvisionedTableReadSource = struct {
         if (relation == null) try applyQueryPostProcessing(alloc, req, &merged, &meta, runtime);
         const Handoff = struct {
             cohort: @TypeOf(pins),
+            source: @TypeOf(self),
+            table_name: []const u8,
+            scratch: std.mem.Allocator,
             authority: @TypeOf(handle),
             request: *const db_mod.types.SearchRequest,
 
@@ -6681,6 +6684,11 @@ pub const ProvisionedTableReadSource = struct {
                 const state: *@This() = @ptrCast(@alignCast(raw));
                 try validateStatementDelivery(state.cohort.readers, state.request.*);
                 if (comptime direct) try state.authority.validateAuthority(state.request.execution_deadline_ns);
+                if (state.request.privacy_policy_version) |expected| {
+                    const provider = state.source.source();
+                    if (provider.vtable.privacy_policy_version != null)
+                        try provider.requireStatementPolicy(state.scratch, state.table_name, expected, state.request.execution_deadline_ns);
+                }
                 // The encoded plan owns its metadata and projected columns.
                 // Finalized source bytes belong to merged hits, which live
                 // through delivery. No operator may revisit an owner here.
@@ -6695,7 +6703,7 @@ pub const ProvisionedTableReadSource = struct {
             meta.statement_lineage = (pins.readers[0].proof.visibility_window orelse return error.IndexRebuilding).lineage;
             meta.statement_read_time = @backingInt(pins.read_time orelse return error.IndexRebuilding);
         }
-        var handoff = Handoff{ .cohort = pins, .authority = handle, .request = &req };
+        var handoff = Handoff{ .source = self, .table_name = table, .scratch = alloc, .cohort = pins, .authority = handle, .request = &req };
         try checkQueryDeadline(req);
         meta.took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms));
         return query_api.encodeValidatedQueryResponses(response_alloc, table, req, meta, merged, delivery, .{ .ptr = &handoff, .check = Handoff.validate }) catch |failure| {
@@ -36222,6 +36230,61 @@ fn implementationTests() type {
                 }
             };
             try @import("local_search_cohort_test.zig").rankedAggregation(Owner);
+        }
+
+        test "aggregation completeness over pinned ranked rows binds one authoritative policy per descriptor batch" {
+            const Fixture = struct {
+                version: [64]u8 = @splat(0),
+                captures: usize = 0,
+                checks: usize = 0,
+                releases: usize = 0,
+                unavailable: bool = false,
+
+                fn policy(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: table_catalog.RoutingBudget) ![64]u8 {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.checks += 1;
+                    if (self.unavailable) return error.CatalogRoutingSnapshotTimeout;
+                    return self.version;
+                }
+                fn open(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.ScanOptions) !?table_read_source.StatementDescriptors {
+                    return .{ .ptr = raw, .capture = capture, .release = release };
+                }
+                fn release(raw: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.releases += 1;
+                }
+                fn capture(raw: *anyopaque, _: *anyopaque, _: std.mem.Allocator, _: metadata_api.CatalogRouteFence, _: u64, _: []const u8, opts: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency) !?table_read_source.StatementReadFence {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try std.testing.expectEqualSlices(u8, &self.version, &opts.privacy_policy_version.?);
+                    self.captures += 1;
+                    return null;
+                }
+                fn query(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
+                    return null;
+                }
+            };
+            const a = std.testing.allocator;
+            var f = Fixture{};
+            const source = TableReadSource{ .ptr = &f, .route_fence = .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 5, .route = .{ .group_id = 21, .range_id = 21, .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 } } }, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = Fixture.query, .privacy_policy_version = Fixture.policy, .statement_descriptors = Fixture.open } };
+            try std.testing.expect(try source.queryWithDelivery(a, "docs", .{}, .stale, null) == null);
+            try std.testing.expectEqual(1, f.checks);
+            const opts = db_mod.types.ScanOptions{ .privacy_policy_version = f.version };
+            {
+                const descriptors = (try source.statementDescriptors(a, "docs", opts)).?;
+                defer descriptors.release(descriptors.ptr);
+                for (0..16) |_| try std.testing.expect(try source.tryStatementReadFenceWithDescriptors(a, 21, "docs", opts, .stale, descriptors) == null);
+                try std.testing.expectEqual(16, f.captures);
+                try std.testing.expectEqual(2, f.checks);
+                try std.testing.expectError(error.TopologyChanged, source.tryStatementReadFenceWithDescriptors(a, 21, "other", opts, .stale, descriptors));
+                try std.testing.expectError(error.IndexRebuilding, source.tryStatementReadFenceWithDescriptors(a, 21, "docs", .{}, .stale, descriptors));
+                f.version = @splat('b');
+                try std.testing.expectError(error.IndexRebuilding, source.requireStatementPolicy(a, "docs", opts.privacy_policy_version.?, null));
+            }
+            try std.testing.expectError(error.IndexRebuilding, source.statementDescriptors(a, "docs", opts));
+            f.unavailable = true;
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.statementDescriptors(a, "docs", opts));
+            try std.testing.expectEqual(3, f.releases);
+            try std.testing.expectEqual(16, f.captures);
         }
 
         test "hourly statement phase benchmark" {

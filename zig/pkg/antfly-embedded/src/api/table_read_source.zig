@@ -141,6 +141,9 @@ pub const StatementReadFence = @import("../storage/statement_read_fence.zig").Fe
 /// Immutable table metadata borrowed only during a local admission wave.
 /// Each returned fence owns its own storage lease and outlives this batch.
 pub const StatementDescriptors = struct {
+    /// One authoritative observation per admission wave. The table name is
+    /// borrowed for exactly the batch lifetime, like the owner itself.
+    policy: ?struct { owner: *anyopaque, table: []const u8, version: [64]u8 } = null,
     ptr: *anyopaque,
     capture: *const fn (*anyopaque, *anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?StatementReadFence,
     release: *const fn (*anyopaque) void,
@@ -816,12 +819,33 @@ pub const TableReadSource = struct {
 
     pub fn statementDescriptors(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, opts: db_types.ScanOptions) !?StatementDescriptors {
         const prepare = self.vtable.statement_descriptors orelse return null;
-        return BoundaryAbi.call("statement_descriptors", self.boundary_dispatch, prepare, .{ self.ptr, alloc, table, opts });
+        var descriptors = (try BoundaryAbi.call("statement_descriptors", self.boundary_dispatch, prepare, .{ self.ptr, alloc, table, opts })) orelse return null;
+        errdefer descriptors.release(descriptors.ptr);
+        descriptors.policy = null;
+        if (self.vtable.privacy_policy_version != null) {
+            if (opts.privacy_policy_version) |expected| {
+                try self.requireStatementPolicy(alloc, table, expected, opts.execution_deadline_ns);
+                descriptors.policy = .{ .owner = self.ptr, .table = table, .version = expected };
+            }
+        }
+        return descriptors;
+    }
+
+    /// Unlike an incoming, unbound request, an admitted statement must
+    /// distinguish an explicit absence of policy from a missing observation.
+    pub fn requireStatementPolicy(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, expected: [64]u8, deadline: ?u64) !void {
+        const current = try self.privacyPolicyVersion(alloc, table, deadline);
+        if (!std.mem.eql(u8, &expected, &current)) return error.IndexRebuilding;
     }
 
     pub fn tryStatementReadFenceWithDescriptors(self: TableReadSource, alloc: std.mem.Allocator, group: u64, table: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency, descriptors: ?StatementDescriptors) !?StatementReadFence {
         var fenced = opts;
-        fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table, opts, opts.privacy_policy_version);
+        if (if (descriptors) |batch| batch.policy else null) |binding| {
+            if (binding.owner != self.ptr or !std.mem.eql(u8, binding.table, table)) return error.TopologyChanged;
+            if (!std.meta.eql(opts.privacy_policy_version, @as(?[64]u8, binding.version))) return error.IndexRebuilding;
+        } else {
+            fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table, opts, opts.privacy_policy_version);
+        }
         const fence = self.route_fence orelse return error.CatalogRouteFenceRequired;
         if (descriptors) |batch| return batch.capture(batch.ptr, self.ptr, alloc, fence, group, table, fenced, consistency);
         const acquire = self.vtable.try_statement_read_fence_group_local_routed orelse return error.SqlStatementSnapshotRequired;
@@ -1147,12 +1171,7 @@ pub const TableReadSource = struct {
         req: db_types.SearchRequest,
         consistency: read_gate.ReadConsistency,
     ) !?query_api.QueryResponse {
-        var fenced = req;
-        fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
-        if (req.remote_snapshot != null) if (fenced.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
-
-        if (try visuals.companion(fenced)) |name| return self.queryVisuals(alloc, table_name, fenced, consistency, name);
-        return try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, fenced, consistency });
+        return self.queryWithDelivery(alloc, table_name, req, consistency, null);
     }
 
     /// Same admitted read and retry contract, with an optional synchronous
@@ -1172,7 +1191,7 @@ pub const TableReadSource = struct {
         if (try visuals.companion(fenced)) |name| return self.queryVisuals(alloc, table_name, fenced, consistency, name);
         if (delivery != null) if (self.vtable.query_with_delivery) |callback|
             return try BoundaryAbi.call("query_with_delivery", self.boundary_dispatch, callback, .{ self.ptr, alloc, table_name, fenced, consistency, delivery });
-        return self.query(alloc, table_name, fenced, consistency);
+        return try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, fenced, consistency });
     }
 
     pub const HydratedDocuments = struct {
