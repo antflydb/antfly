@@ -80,7 +80,7 @@ const SearchRetention = struct {
     fn claim(ledger: *const resource_manager_mod.Lifetime.Ledger, size: u64) bool {
         if (size > 2 * 1024 * 1024) return false;
         const cap = @min(32 * 1024 * 1024, ledger.limit / 2);
-        const limit = if (ledger.pressured.load(.monotonic)) cap / 4 else cap;
+        const limit = if (ledger.underPressure()) cap / 4 else cap;
         var used = bytes.load(.monotonic);
         while (size <= limit -| used) {
             used = bytes.cmpxchgWeak(used, used + size, .monotonic, .monotonic) orelse return true;

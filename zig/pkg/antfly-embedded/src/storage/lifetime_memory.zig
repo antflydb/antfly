@@ -92,6 +92,9 @@ pub const RecentBlocks = struct {
 
 pub const Ledger = struct {
     events: [events_len]Atomic = @splat(.init(0)),
+    // Only the sampler writes this timestamp. Expiry never mutates a
+    // newer decision and never performs I/O on the block lookup path.
+    sampled_ns: Atomic = .init(0),
     admission_level: Atomic = .init(0),
     adaptive_blocks: bool = false,
     flex_windows: bool = false,
@@ -120,7 +123,30 @@ pub const Ledger = struct {
         };
     }
 
+    const max_gap = 10 * std.time.ns_per_s;
+
+    fn freshAt(self: *const Ledger, now: u64) bool {
+        const sample = self.sampled_ns.load(.acquire);
+        // An unsampled ledger is neutral. The synthetic pressure fixture
+        // can also pin a decision without installing a kernel sampler.
+        return sample == 0 or (now >= sample and now - sample <= max_gap);
+    }
+
+    pub fn underPressure(self: *const Ledger) bool {
+        return self.pressured.load(.monotonic) and self.freshAt(@import("antfly_platform").time.monotonicNs());
+    }
+
+    pub fn blockAdmissionLevel(self: *const Ledger) u64 {
+        const level = self.admission_level.load(.monotonic);
+        if (level == 0) return 0;
+        return if (self.freshAt(@import("antfly_platform").time.monotonicNs())) level else 0;
+    }
+
     pub fn snapshot(self: *const Ledger) Snapshot {
+        return self.snapshotAt(@import("antfly_platform").time.monotonicNs());
+    }
+
+    fn snapshotAt(self: *const Ledger, now: u64) Snapshot {
         var out: Snapshot = .{
             .pressured = @intFromBool(self.pressured.load(.monotonic)),
             .faults = self.faults.load(.monotonic),
@@ -128,6 +154,12 @@ pub const Ledger = struct {
         };
         for (&self.events, &out.events) |*count, *v| v.* = count.load(.monotonic);
         out.admission_level = self.admission_level.load(.monotonic);
+        if (!self.freshAt(now)) {
+            out.pressured = 0;
+            out.admission_level = 0;
+            out.faults = 0;
+            out.refaults = 0;
+        }
         for (&self.usage, 0..) |*usage, index| {
             out.current[index] = usage.current.load(.monotonic);
             out.peak[index] = usage.peak.load(.monotonic);
@@ -168,12 +200,12 @@ pub const Ledger = struct {
     }
 
     pub fn builderHeadroom(self: *const Ledger) u64 {
-        const limit = if (self.pressured.load(.monotonic)) self.limit / 4 else self.limit - self.limit / 4;
+        const limit = if (self.underPressure()) self.limit / 4 else self.limit - self.limit / 4;
         return limit -| self.current.load(.monotonic);
     }
 
     pub fn replayCapacity(self: *Ledger, maximum: usize, leaf: usize, fixed: usize, row_bytes: usize) usize {
-        if (!self.flex_windows or !self.enabled[0] or !self.pressured.load(.monotonic) or leaf == 0 or row_bytes == 0) return maximum;
+        if (!self.flex_windows or !self.enabled[0] or !self.underPressure() or leaf == 0 or row_bytes == 0) return maximum;
         const available = @min(40 * MiB, self.builderHeadroom());
         const page = std.heap.pageSize();
         const usable = (available - available % page) -| fixed;
@@ -184,7 +216,7 @@ pub const Ledger = struct {
     }
 
     fn claim(self: *Ledger, domain: Domain, bytes: usize) bool {
-        const high = self.pressured.load(.monotonic);
+        const high = self.underPressure();
         // Builders can borrow spare capacity, while a quarter stays available
         // for interactive requests. Under pressure stop growing builder scratch.
         const limit = if (domain == .query) self.limit else if (high) self.limit / 4 else self.limit - self.limit / 4;
@@ -467,12 +499,13 @@ pub const Monitor = struct {
         const elapsed = now -| self.at;
         self.at = now;
         self.previous = value;
+        defer ledger.sampled_ns.store(now, .release);
         const sample = value orelse {
             self.clear(ledger);
             return;
         };
         if (prev == null or prev.?.limit != sample.limit or elapsed < std.time.ns_per_s or
-            elapsed > 10 * std.time.ns_per_s or sample.major < prev.?.major or
+            elapsed > Ledger.max_gap or sample.major < prev.?.major or
             sample.refault < prev.?.refault or sample.stalled_us < prev.?.stalled_us)
         {
             self.clear(ledger);
@@ -643,4 +676,39 @@ test "lifetime scratch pressured replay accounts for the full region and keeps c
     ledger.flex_windows = false;
     try std.testing.expectEqual(maximum, ledger.replayCapacity(maximum, 256, fixed, stride));
     try std.testing.expectEqual(1, ledger.events[@backingInt(Event.smaller_window)].load(.monotonic));
+}
+
+test "lifetime pressure expires without waiting for maintenance to run again" {
+    var ledger = Ledger{ .limit = 128 * MiB, .io_signal = true, .adaptive_blocks = true };
+    var monitor = Monitor{};
+    var sample: Pressure = .{ .current = 950, .limit = 1000, .major = 0, .refault = 0, .stalled_us = 0, .io_us = 1 };
+    const sec = std.time.ns_per_s;
+    for (1..4) |tick| {
+        sample.refault += 512;
+        sample.io_us += 150000;
+        monitor.observe(&ledger, tick * sec, sample);
+    }
+    const active = ledger.snapshotAt(3 * sec);
+    try std.testing.expectEqual(4, active.admission_level);
+    try std.testing.expectEqual(1, active.pressured);
+    try std.testing.expectEqual(512, active.refaults);
+    const later = 3 * sec + Ledger.max_gap + 1;
+    const stale = ledger.snapshotAt(later);
+    try std.testing.expectEqual(0, stale.admission_level);
+    try std.testing.expectEqual(0, stale.pressured);
+    try std.testing.expectEqual(0, stale.refaults);
+    try std.testing.expectEqual(0, ledger.snapshotAt(2 * sec).admission_level);
+    // Exercise the actual cold admission and scratch paths. A timestamp
+    // from another monotonic epoch must also fail open.
+    ledger.sampled_ns.store(std.math.maxInt(u64), .release);
+    try std.testing.expectEqual(0, ledger.blockAdmissionLevel());
+    try std.testing.expectEqual(96 * MiB, ledger.builderHeadroom());
+    // Re-arm only after two new complete observations.
+    for (0..3) |tick| {
+        sample.refault += 512;
+        sample.io_us += 150000;
+        const now = later + tick * sec;
+        monitor.observe(&ledger, now, sample);
+        try std.testing.expectEqual(tick == 2, ledger.snapshotAt(now).pressured != 0);
+    }
 }

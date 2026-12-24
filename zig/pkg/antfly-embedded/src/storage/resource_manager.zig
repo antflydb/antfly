@@ -2268,7 +2268,7 @@ pub const ResourceManager = struct {
         const debt = self.readTrimDebtLocked();
         self.mutex.unlock();
         if (soft == 0 or cache_soft == 0) return ledger.skip(.trim_budget);
-        const pressure = self.file_pressure and self.lifetimes.pressured.load(.monotonic);
+        const pressure = self.file_pressure and self.lifetimes.underPressure();
         // File pressure permits an earlier release of cold blocks only.
         // A file-only experiment never silently enables RSS-only trimming.
         const target = if (pressure) soft - soft / 8 else soft;

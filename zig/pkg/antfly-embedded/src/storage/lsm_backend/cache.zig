@@ -761,7 +761,7 @@ pub const Cache = struct {
         const manager = self.resource_manager orelse return false;
         const ledger = &manager.lifetimes;
         if (!ledger.adaptive_blocks) return false;
-        const level = ledger.admission_level.load(.monotonic);
+        const level = ledger.blockAdmissionLevel();
         if (level == 0) return false;
         const hash = (KeyContext{}).hash(key);
         const shard = &self.shards[hash % self.shards.len];
