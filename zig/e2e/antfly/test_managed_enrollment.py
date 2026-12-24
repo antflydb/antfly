@@ -2412,10 +2412,13 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
         ):
             assert replay[field] == completed[field], (client, field, replay[field])
         if "manifest_policy_generation" in completed:
-            assert (
-                replay["manifest_policy_generation"]
-                == completed["manifest_policy_generation"]
-            )
+            for field in (
+                "manifest_policy_generation",
+                "manifest_repository_id",
+                "manifest_mldsa_key_sha256",
+                "manifest_slhdsa_key_sha256",
+            ):
+                assert replay[field] == completed[field], (client, field)
         if packages:
             record_property("packaged_restore_client", client)
 
@@ -2425,6 +2428,17 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
     for probe in _sdk_probes(packages):
         check_job(
             probe[0], _run_sdk_probe(probe, base_url, name, request=request, key=key)
+        )
+
+
+def _check_manifest_policy(job, policy):
+    assert job["manifest_policy_generation"] == policy["generation"]
+    assert job["manifest_repository_id"] == policy["repository_id"]
+    for algorithm in ("mldsa", "slhdsa"):
+        public_key = bytes.fromhex(policy[f"{algorithm}_public_key"])
+        assert (
+            job[f"manifest_{algorithm}_key_sha256"]
+            == hashlib.sha256(public_key).hexdigest()
         )
 
 
@@ -3189,6 +3203,8 @@ def test_native_encrypted_document_lifecycle(
                     lambda: request_restore_job(accepted_job["job_id"]), timeout_s=20
                 )
                 assert before_restart is not None, cluster.debug_logs()
+                _check_manifest_policy(accepted_job, pinned_policy)
+                _check_manifest_policy(before_restart, pinned_policy)
                 cluster.configure_manifest_verifier(None, None)
                 cluster.cold_restart_metadata_voters()
             staged_keyring.rename(public_keyring)
@@ -3204,6 +3220,7 @@ def test_native_encrypted_document_lifecycle(
                             cluster.debug_logs(),
                         )
                         assert job["published_table_count"] == 0
+                        _check_manifest_policy(job, pinned_policy)
                         if (
                             job["phase"] == "running"
                             and job["attempt_id"] > previous_attempt
@@ -3258,15 +3275,14 @@ def test_native_encrypted_document_lifecycle(
             assert completed_job is not None, cluster.debug_logs()
             assert completed_job["native_manifest_sha256"] == source_digest
             if signed_manifest:
-                assert (
-                    completed_job["manifest_policy_generation"]
-                    == pinned_policy["generation"]
-                )
+                _check_manifest_policy(completed_job, pinned_policy)
             retried_job = wait_until(admit_public_restore, timeout_s=40)
             assert retried_job is not None, cluster.debug_logs()
             assert retried_job["job_id"] == accepted_job["job_id"]
             assert retried_job["phase"] == "succeeded"
             assert retried_job["destination_primary_key_policy_id"] == public_policy
+            if signed_manifest:
+                _check_manifest_policy(retried_job, pinned_policy)
             assert wait_until(lambda: not lease_path.exists(), timeout_s=15), (
                 cluster.debug_logs()
             )
@@ -3585,11 +3601,8 @@ def test_native_encrypted_document_lifecycle(
         if packages:
             # A fresh admission must recover this client's archive even after
             # the source name has been reused for a different table and row.
-            generation = (
-                json.loads(rotated_policy.read_text())["generation"]
-                if signed_manifest
-                else None
-            )
+            if signed_manifest:
+                active_policy = json.loads(rotated_policy.read_text())
             jobs = {completed_job["job_id"]}
             destinations = {}
             for backup_id, writer in writers.items():
@@ -3635,7 +3648,7 @@ def test_native_encrypted_document_lifecycle(
                     assert job["idempotency_key"] == key
                     assert job["native_manifest_sha256"] == digest
                     if signed_manifest:
-                        assert job["manifest_policy_generation"] == generation
+                        _check_manifest_policy(job, active_policy)
                     assert job["destination_primary_key_policy_id"] == policy_id
                 assert finished["result"] == {
                     "restore": "committed",

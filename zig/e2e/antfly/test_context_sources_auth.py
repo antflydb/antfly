@@ -3702,6 +3702,164 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
+def test_graph_source_qualifiers_preserve_row_grants_and_membership(
+    derived_artifact_auth_api, num_shards
+):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    table = "source_links"
+    api.create_table(
+        table,
+        {
+            "num_shards": num_shards,
+            "schema": {
+                "default_type": "doc",
+                "document_schemas": {
+                    "doc": {
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": True,
+                            "properties": {"org": {"type": "keyword"}},
+                        }
+                    }
+                },
+            },
+            "indexes": {"tenants": {"type": "algebraic", "derive_from_schema": True}},
+        },
+    )
+    table_id = api.get(f"/tables/{table}")["table_id"]
+    snapshot = requests.get(
+        f"{api._server._server.metadata_admin_url}/metadata/v1/admin/snapshot",
+        timeout=5,
+    )
+    snapshot.raise_for_status()
+    physical = next(
+        row["name"]
+        for row in snapshot.json()["tables"]
+        if int(row["table_id"]) == int(table_id)
+    )
+    forms = {"logical": table, "physical": physical, "local": None}
+    api.post(
+        f"/tables/{table}/indexes/manual",
+        {"type": "graph", "edge_types": [{"name": name} for name in forms]},
+    )
+    edges = {}
+    for name, qualifier in forms.items():
+        edges[name] = [
+            {
+                "target": key,
+                **({"metadata": {"target_table": qualifier}} if qualifier else {}),
+            }
+            for key in ("peer", "other")
+        ]
+    api.batch_write(
+        table,
+        {
+            "inserts": {
+                "origin": {
+                    "body": "public anchor",
+                    "org": "alpha",
+                    "_edges": {"manual": edges},
+                },
+                "peer": {"body": "public neighbor", "org": "alpha"},
+                "other": {
+                    "body": "private comet",
+                    "title": secrets.token_hex(24),
+                    "org": "beta",
+                },
+            },
+            "sync_level": "write",
+        },
+    )
+    reader = "source_link_reader"
+    _create_user(api, reader, [(table, "read")])
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    limited = api.post(
+        keys, {"name": "scoped", "row_filter": {table: {"term": {"org": "alpha"}}}}
+    )
+    no_anchor = api.post(
+        keys, {"name": "no-anchor", "row_filter": {table: {"term": {"org": "beta"}}}}
+    )
+    query = {
+        "full_text_search": {"field": "body", "match": "anchor"},
+        "fields": ["body"],
+        "graph_queries": {
+            name: {
+                "index": "manual",
+                "traverse": {
+                    "start": {"result_ref": "$query_results", "limit": 1},
+                    "edge_types": [name],
+                    "max_depth": 1,
+                    "include_documents": True,
+                    "fields": ["body"],
+                },
+            }
+            for name in forms
+        },
+        "limit": 10,
+    }
+
+    # MATCH declares a logical table and reads edges with durable physical
+    # qualifiers. Its independent anchors ignore retrieval filters but
+    # both bindings must stay inside the source row grant.
+    match = _manual_match(mode="return", target_table=table)["graph_queries"]["matches"]
+    match["match"]["nodes"]["a"] = {"filter": {"ids": ["origin"]}}
+    match["match"]["edges"][0]["types"] = ["physical"]
+    match["return"]["fields"] = ["body"]
+    query["graph_queries"]["matches"] = match
+
+    def check(expected, authorized, **filters):
+        page = api.post(f"/tables/{table}/query", {**query, **filters})["responses"][0]
+        assert [hit["_id"] for hit in page["hits"]["hits"]] == ["origin"]
+        for name in forms:
+            nodes = page["graph_results"][name]["nodes"]
+            assert {node["key"] for node in nodes} == expected, (name, nodes)
+        rows = page["graph_results"]["matches"]["rows"]
+        assert {(row["a"]["key"], row["b"]["key"]) for row in rows} == {
+            ("origin", key) for key in authorized
+        }
+        if "other" not in authorized:
+            assert "private comet" not in str(page)
+
+    _as(api, reader, reader)
+    both = {"peer", "other"}
+    check(both, both)
+    check({"peer"}, both, filter_query={"query": "body:public"})
+    check({"peer"}, both, exclusion_query={"query": "body:private"})
+    api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
+    check({"peer"}, {"peer"})
+    check(set(), {"peer"}, exclusion_query={"query": "body:neighbor"})
+
+    def denied_anchor(token):
+        api.s.headers["Authorization"] = f"Bearer {token['encoded']}"
+        page = api.post(f"/tables/{table}/query", query)["responses"][0]
+        assert not page["hits"]["hits"]
+        assert not page["graph_results"]["matches"]["rows"]
+        for name in forms:
+            assert not page["graph_results"][name]["nodes"]
+        assert "public anchor" not in str(page)
+
+    denied_anchor(no_anchor)
+    # Reuse the same token and query after narrowing the owner's policy.
+    # Its alpha-only scope must intersect the new beta-only owner grant.
+    policy = f"/auth/v1/users/{reader}/row-filters/{table}"
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.put(policy, {"term": {"org": "beta"}})
+    denied_anchor(limited)
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    assert api.request_raw("DELETE", policy).status_code == 204
+    api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
+    check({"peer"}, {"peer"})
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.delete(f"{keys}/{limited['key_id']}")
+    api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
+    revoked = api.request_raw("POST", f"/tables/{table}/query", json=query, timeout=15)
+    assert revoked.status_code == 401, revoked.text
+    assert "graph_results" not in revoked.text and "public anchor" not in revoked.text
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_graph_target_rechecks_its_own_artifact_sources(
     derived_artifact_auth_api,
     echo_generator,  # noqa: F811 - imported pytest fixture
