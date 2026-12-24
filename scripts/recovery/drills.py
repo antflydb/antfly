@@ -79,8 +79,11 @@ def recovery_cli(args, work):
     # drill must instead retain the generation selected before acquisition.
     pins = getattr(args, "cli_pins", None) or pin_executable(args.antfly)
     cli = pins[-1][0]
+    staging = scratch_identity(work, private=True)
 
     def confirm():
+        if not current_generations([staging]):
+            raise VerificationError("private recovery scratch directory changed")
         if not current_generations(pins):
             raise VerificationError("Antfly recovery executable changed")
 
@@ -577,9 +580,12 @@ class ArchiveRecovery:
         with tempfile.TemporaryDirectory(
             prefix=prefix, dir=Path(self.args.scratch_dir).resolve(strict=True)
         ) as directory:
+            work_pin = scratch_identity(directory, private=True)
+            self.observed.append(work_pin)
             archive = Path(directory) / "retained.afe"
             self.check_inputs()
             report = download(archive)
+            self.check_inputs()
             self.observed.append(private_download(archive, self.args.archive_size))
 
             def confirm():
@@ -589,10 +595,14 @@ class ArchiveRecovery:
 
             confirm()
             evidence = self._restore_files(archive, archive.parent)
-            # Cleanup can take longer than a keyring rotation on a large
-            # restore. Drop only the two disposable files checked above.
+            # Keep external pins across cleanup while excluding the work
+            # directory itself and its two disposable files.
             disposable = (archive, archive.parent / "recovered.aflite")
-            external = [pin for pin in self.observed if pin[0] not in disposable]
+            external = [
+                pin
+                for pin in self.observed
+                if pin is not work_pin and pin[0] not in disposable
+            ]
         remaining_seconds(self.args.deadline)
         if not current_generations(external):
             raise VerificationError("recovery inputs changed during scratch cleanup")

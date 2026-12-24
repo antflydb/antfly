@@ -176,15 +176,17 @@ def recover_copy(options, prepared, observed):
         dir=options.scratch_dir, prefix="antfly-local-"
     ) as tmp:
         work = Path(tmp).absolute()
+        work_pin = scratch_identity(work, private=True)
         recovery = prepared.archive
         if recovery is None:
-            scan = restore_snapshot(args, source, work, prepared.pins)
+            scan = restore_snapshot(args, source, work, (*prepared.pins, work_pin))
         else:
 
             def confirm_source():
                 if not current_generations(prepared.pins):
                     raise VerificationError("local archive changed during recovery")
 
+            recovery.observed.append(work_pin)
             prior_count = len(recovery.observed)
             evidence = recovery.restore(source, confirm_source, work=work)
             scan = (
@@ -199,6 +201,8 @@ def recover_copy(options, prepared, observed):
                 for item in recovery.observed[prior_count:]
                 if item[0] != work / "recovered.aflite" and item not in prepared.pins
             )
+        if not current_generations([work_pin]):
+            raise VerificationError("private recovery scratch directory changed")
     remaining_seconds(args.deadline)
     return scan
 

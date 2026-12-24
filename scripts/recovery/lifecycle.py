@@ -379,6 +379,19 @@ class CheckpointPin:
         )
 
 
+def check_fleet_directory(directory, expected, *, member=False):
+    """Keep both the directory identity and its private access across resume."""
+    current = directory.lstat()
+    label = "member" if member else "state"
+    _require(
+        os.path.samestat(current, expected)
+        and stat.S_ISDIR(current.st_mode)
+        and current.st_uid == os.geteuid()
+        and current.st_mode & 0o077 == 0,
+        f"fleet {label} directory changed or no longer private",
+    )
+
+
 @contextmanager
 def admit_checkpoint_set(directory, expected, *, dry_run):
     """Read a fleet's member receipts under the publishers' directory lock."""
@@ -393,16 +406,14 @@ def admit_checkpoint_set(directory, expected, *, dry_run):
         _require(
             os.path.samestat(os.fstat(fd), expected), "fleet member directory changed"
         )
+        check_fleet_directory(directory, expected, member=True)
         yield
         # The previous process may have lost a reply after renaming a receipt
         # but before syncing its parent. Confirm the whole cut once before
         # opening even the first store. The caller rechecks every pin on exit.
         if not dry_run:
             os.fsync(fd)
-        _require(
-            os.path.samestat(directory.lstat(), expected),
-            "fleet member directory changed",
-        )
+        check_fleet_directory(directory, expected, member=True)
     finally:
         os.close(fd)
 

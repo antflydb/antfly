@@ -566,3 +566,69 @@ def test_provider_cleanup_rechecks_external_inputs(tmp_path, monkeypatch, change
     monkeypatch.setattr(drills, "restore_lite_archive", restore)
     with pytest.raises(drills.VerificationError, match="during scratch cleanup"):
         recovery.restore_download("test-", fetch, lambda report: None)
+
+
+@pytest.mark.parametrize("when", ["download", "confirm", "restore"])
+def test_private_restore_directory_checked_across_provider_io(
+    tmp_path, monkeypatch, when
+):
+    for name in ("archive", "destination", "antfly"):
+        (tmp_path / name).touch()
+    recovery = drills.ArchiveRecovery(
+        SimpleNamespace(
+            antfly=tmp_path / "antfly",
+            archive_size=1,
+            timeout_seconds=30,
+            archive_sha256="01" * 32,
+            document_sha256="02" * 32,
+            archive_keyring=tmp_path / "archive",
+            file_keyring=tmp_path / "destination",
+            scratch_dir=tmp_path,
+        ),
+        managed=False,
+    )
+    calls = []
+
+    def step(name, directory):
+        calls.append(name)
+        if name == when:
+            directory.chmod(0o750)
+
+    def fetch(path):
+        path.write_bytes(b"x")
+        step("download", path.parent)
+        return {"work": path.parent}
+
+    def confirm(report):
+        step("confirm", report["work"])
+
+    def restore(args, work, archive, source, target, observed):
+        step("restore", work)
+        return {}
+
+    monkeypatch.setattr(drills, "restore_lite_archive", restore)
+    with pytest.raises(drills.VerificationError, match="changed"):
+        recovery.restore_download("test-", fetch, confirm)
+    assert calls[-1] == when
+    assert not list(tmp_path.glob("test-*"))
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_cli_rechecks_private_staging(tmp_path, monkeypatch, when):
+    binary = tmp_path / "antfly"
+    binary.touch()
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    cli = drills.recovery_cli(SimpleNamespace(antfly=binary, timeout_seconds=5), work)
+    calls = []
+
+    def invoke(*args, **kwargs):
+        calls.append(args)
+        work.chmod(0o755)
+
+    monkeypatch.setattr(drills.subprocess, "run", invoke)
+    if when == "before":
+        work.chmod(0o755)
+    with pytest.raises(drills.VerificationError, match="scratch directory changed"):
+        cli("backup", "verify")
+    assert len(calls) == int(when == "during")

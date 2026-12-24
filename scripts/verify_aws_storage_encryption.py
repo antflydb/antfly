@@ -996,9 +996,10 @@ def verify_s3_retirement(audit, recover, args):
         prefix="antfly-s3-retirement-", dir=Path(args.scratch_dir).resolve()
     ) as directory:
         work = Path(directory)
+        work_pin = scratch_identity(work, private=True)
         archive = work / "retained.afe"
         for (key, version), (_, size, etag) in sorted(versions.items()):
-            if not current_generations([staging]):
+            if not current_generations([staging, work_pin]):
                 raise VerificationError("S3 recovery scratch directory changed")
             antfly = recovery_cli(args, work)
             copy = copies[key, version]
@@ -1018,7 +1019,7 @@ def verify_s3_retirement(audit, recover, args):
             name = copy.get("recovery_profile")
             managed = name is not None
             recovery_keyring, pins = authorities[name]
-            if not current_generations(pins):
+            if not current_generations((*pins, staging, work_pin)):
                 raise VerificationError(
                     "S3 recovery authority changed during acquisition"
                 )
@@ -1054,7 +1055,7 @@ def verify_s3_retirement(audit, recover, args):
                 raise VerificationError("unrecognized authenticated archive protection")
             managed_evidence = {}
             if managed:
-                if not current_generations(pins):
+                if not current_generations((*pins, staging, work_pin)):
                     raise VerificationError(
                         "S3 recovery authority changed before restore"
                     )
@@ -1094,7 +1095,7 @@ def verify_s3_retirement(audit, recover, args):
                 raise VerificationError(
                     "invalid S3 archive key or cipher evidence"
                 ) from exc
-            if not current_generations(pins):
+            if not current_generations((*pins, staging, work_pin)):
                 raise VerificationError(
                     "S3 recovery authority changed during verification"
                 )

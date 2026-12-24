@@ -12795,7 +12795,7 @@ clear its key dependencies.
 
 #### Derived access on encrypted volumes and Raft
 
-Run the 20 mounted-volume and 31 encrypted Raft cases with the packaged CLI.
+Run the 22 mounted-volume and 33 encrypted Raft cases with the packaged CLI.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
@@ -12810,6 +12810,13 @@ Its report matches the complete volume fixture inventory. The Raft run
 selected the entire variant. A prior APFS run on `52d48993609d` returned
 an unknown write outcome during three-shard producer setup. The suite
 failed that run and used a new fixture for the subsequent run.
+
+The expanded retrieval test also ranks a generated asset using a foreign
+document from a three-shard table. Only the source grant changes during
+generation. The reader retains access to the public document. An immediate
+regrant permits a fresh request while the in-flight answer stays blocked.
+All eight model-call cases passed on stripped Debug CLI `8e15385819ce`,
+including regular and streaming responses on both storage configurations.
 
 Each run selects the full fixture variant and checks its exact inventory.
 New cases require an inventory update. The volume run requires mounted
@@ -14007,6 +14014,11 @@ for the entire operation. Each member uses the single-store plan described
 above, with its own physical file IDs, keyrings and operator secret. Choose
 one table and one operation for the roster. For example, save the following
 as `fleet.json` next to the referenced paths.
+
+The coordinator checks that the state and member receipt directories
+remain private, owned by the effective user and bound to their original
+filesystem identities when resuming and around SDK operations. A changed
+directory stops progress. Inspect the last durable receipt before retrying.
 
 Pending migration and rotation checkpoints require `pending_rows`.
 Migration also requires `pending_file_id` to identify the staged file.
@@ -16675,6 +16687,20 @@ verification gate the next voter.
 
 ### Local recovery and authorization checks
 
+The [replica directory registry](../scripts/recovery/replica_directories.py)
+defines the live table and change-journal paths and their backend-specific
+owners for both inventory collectors and stopped-voter rotation. Each group
+must fit a positive unsigned 64-bit ID. Raft collection also checks the
+physical enrollment paths against the group encoded by the WAL owner.
+Retained generations use the same owner derivation with the frozen flag
+when required by the store.
+
+Local, GCS and S3 archive drills pin the disposable work directory by
+device and inode and require private permissions and effective-user
+ownership. The CLI checks the directory before and after each command.
+These checks detect changes at verification boundaries. Use a trusted
+encrypted scratch volume throughout the drill.
+
 The stripped Debug CLI `2b3fdfd8a599` passed encrypted APFS graph
 cold restarts with and without backfill and resident vector restarts on
 Raft and QuePaxa. The stopped-voter audit checked each replica's root,
@@ -16932,6 +16958,11 @@ qualification in other deployment environments remains open.
 Antfly owns the remaining Ed25519 proof migrations and must verify that
 retained archives still recover under their enrolled historical verification
 policy.
+
+The [proof domain fixture](../scripts/ci/proof_domains.json) pins the
+65 ML-DSA-87 contexts and both domain strings for each of the 18 store-root
+families. CI checks these independently of signing and verification round
+trips. Released archive tests still need the original signed bytes.
 
 The [store-root family registry](pkg/antfly/src/metadata/store_root_attestation.zig)
 pairs each Ed25519 signing domain with its acceptance domain. These strings

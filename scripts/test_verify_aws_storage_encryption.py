@@ -119,10 +119,11 @@ class AwsEncryptionTest(unittest.TestCase):
     def test_local_cli_discards_late_results_and_stops_launching_commands(self):
         args = SimpleNamespace(antfly=__file__, timeout_seconds=5)
         with (
+            tempfile.TemporaryDirectory() as work,
             patch("recovery.drills.time.monotonic", side_effect=[10, 11, 15, 16]),
             patch("recovery.drills.subprocess.run") as run,
         ):
-            cli = recovery_cli(args, ".")
+            cli = recovery_cli(args, work)
             with self.assertRaisesRegex(VerificationError, "deadline exceeded"):
                 cli("backup", "verify")
             with self.assertRaisesRegex(VerificationError, "deadline exceeded"):
@@ -173,7 +174,7 @@ class AwsEncryptionTest(unittest.TestCase):
             nonlocal now
             audit("s3api", "get-bucket-encryption")
             recover("s3api", "get-object")
-            cli = recovery_cli(args, ".")
+            cli = recovery_cli(args, work)
             cli("backup", "verify")
             cli("lite", "restore")
             recover("s3api", "head-object")
@@ -181,6 +182,7 @@ class AwsEncryptionTest(unittest.TestCase):
             return {"private": "fixture"}
 
         with (
+            tempfile.TemporaryDirectory() as work,
             patch("recovery.drills.time.monotonic", lambda: now),
             patch("verify_aws_storage_encryption.aws", side_effect=operation),
             patch("recovery.drills.subprocess.run", side_effect=operation),

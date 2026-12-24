@@ -123,21 +123,24 @@ def root_generation(
 class ScratchIdentity:
     device: int
     inode: int
+    private: bool = False
 
     def matches(self, path):
         try:
-            return scratch_identity(path)[1] == self
+            return scratch_identity(path, private=self.private)[1] == self
         except (OSError, ValueError):
             return False
 
 
-def scratch_identity(directory):
+def scratch_identity(directory, *, private=False):
     """Bind the staging mount without pinning its changing contents."""
     path = os.path.abspath(directory)
-    info = os.stat(path)
+    info = os.stat(path, follow_symlinks=not private)
+    if private and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise ValueError("expected private recovery scratch directory")
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError("expected a recovery scratch directory")
-    return path, ScratchIdentity(info.st_dev, info.st_ino)
+    return path, ScratchIdentity(info.st_dev, info.st_ino, private)
 
 
 def current_generations(sources):

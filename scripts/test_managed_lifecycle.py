@@ -1600,7 +1600,7 @@ def test_rotation_rejects_inconsistent_signed_state(tmp_path, invalid):
 
 
 @pytest.mark.parametrize("boundary", ["secret", "open", "configure"])
-@pytest.mark.parametrize("fault", ["keyring", "checkpoint"])
+@pytest.mark.parametrize("fault", ["keyring", "checkpoint", "member", "state"])
 def test_fleet_rechecks_authority_at_native_boundaries(
     tmp_path, monkeypatch, boundary, fault
 ):
@@ -1616,6 +1616,8 @@ def test_fleet_rechecks_authority_at_native_boundaries(
     def change():
         if fault == "keyring":
             (tmp_path / "ring").write_text("changed")
+        elif fault in {"member", "state"}:
+            (current.parent if fault == "member" else state).chmod(0o750)
         else:
             fleet_receipt(tmp_path, "left", current, phase="copying", rows=2)
 
@@ -1635,7 +1637,8 @@ def test_fleet_rechecks_authority_at_native_boundaries(
     if boundary == "configure":
         db.configure_protected_tables.side_effect = lambda *args, **kwargs: change()
     with pytest.raises(
-        ValueError, match="authority changed|checkpoint changed before resume"
+        ValueError,
+        match="authority changed|checkpoint changed before resume|directory changed or no longer private",
     ):
         call()
     assert af.open.call_count == int(boundary != "secret")

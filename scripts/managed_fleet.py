@@ -299,12 +299,13 @@ def run(argv=None):
             member.check(occupied)
         if state_identity in occupied:
             raise ValueError("keep fleet state separate from stores")
+        lifecycle.check_fleet_directory(state, state_info)
 
     fd = os.open(state, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
-        info = os.fstat(fd)
-        state_identity = (info.st_dev, info.st_ino)
-        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        state_info = os.fstat(fd)
+        state_identity = (state_info.st_dev, state_info.st_ino)
+        if state_info.st_uid != os.geteuid() or state_info.st_mode & 0o077:
             raise ValueError("expected private fleet state directory")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         check()
@@ -392,8 +393,8 @@ def run(argv=None):
             if info is None:
                 if child.exists() or child.is_symlink():
                     raise ValueError("fleet member directory changed")
-            elif not os.path.samestat(info, child.lstat()):
-                raise ValueError("fleet member directory changed")
+            else:
+                lifecycle.check_fleet_directory(child, info, member=True)
             check()
             for peer in peers:
                 peer.check()
