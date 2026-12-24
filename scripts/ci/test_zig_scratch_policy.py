@@ -3198,6 +3198,24 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
 
 class StorageKeyPolicy(unittest.TestCase):
+    def test_managed_lite_requires_confirmed_enrollment_on_every_open(self):
+        embedded = ROOT / "antfly-embedded/src"
+        documents = (embedded / "storage/lite/protected_documents.zig").read_text()
+        mount = function_flow(documents, "mount")
+        self.assertLess(
+            mount.index("s.config.enrollment!=.confirmed"),
+            mount.index("db.Connection.openWithOptions("),
+        )
+        self.assertIn("getCatalogRecordAlloc(s.alloc,enrollment_record)", mount)
+        tables = (embedded / "capi/protected_tables.zig").read_text()
+        retired = function_flow(tables, "verifiedRetiredPath")
+        self.assertEqual(retired.count("openRecordedFile("), 1)
+        self.assertIn("EnrollmentReceipt.expectedForEmbedded(", retired)
+        backup = (embedded / "capi/database_backup.zig").read_text()
+        verify = function_flow(backup, "verifyManagedChildren")
+        self.assertIn("desc.enrolled_file_idorelsereturn", verify)
+        self.assertNotIn(".enrolled_file_id=", verify)
+
     def test_shared_recovery_modules_do_not_import_verifier_commands(self):
         package = ROOT.parents[1] / "scripts/recovery"
         direct = []

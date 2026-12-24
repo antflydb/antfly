@@ -1463,7 +1463,7 @@ test "managed table file acknowledgment authenticates the physical owner and cur
     const secret = "11111111111111111111111111111111";
     const digest = keys.managedTablePolicyDigest(try std.json.Stringify.valueAlloc(scratch, policy, .{}), issuer, null);
     const reserved = try storage.EnrollmentReservation.createForOwner(a, io, policy, issuer, null, secret, replica);
-    const expected: keys.ManagedFileExpectation = .{ .owner_binding = try replica.bindFile(policy.table_id, policy.id, digest), .file_id = reserved.file_id, .installed_digest = reserved.installed_digest.? };
+    const expected: keys.ManagedFileExpectation = .{ .owner_binding = try replica.bindFile(policy.table_id, policy.id, digest), .file_id = reserved.file_id, .installed_digest = reserved.installed_digest };
     var auth: std.atomic.Value(u64) = .init(8);
     const cfg: storage.Config = .{ .policy = policy, .issuer = issuer, .signing_secret = secret, .auth_revision = &auth, .file_keys = disk.provider(), .field_keys = fields.provider(), .replica = replica, .enrollment = .{ .reserved = reserved } };
     const path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "replica.aflite" });

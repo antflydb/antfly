@@ -13597,7 +13597,7 @@ python scripts/managed_lifecycle.py --directory data --options keys/options.json
 ```
 
 Remove `--dry-run` to execute one step. Repeat with the same plan and checkpoint
-until the returned phase is complete. A dry run validates the plan shape only.
+until the returned phase is complete.
 The CLI binds authenticated progress to the plan and local directory identity.
 Use one checkpoint per operation. Every plan includes `table` and `operation`.
 If the final rotation reply is lost, repeat the operation with the same
@@ -13646,6 +13646,12 @@ rotations. A retry of a completed lifecycle step rechecks the current file
 and refuses stale success if the successor changed or a reclaimed file
 returned. Cancelled candidates have a separate signed catalog record.
 A candidate still on disk counts against both wrapping keys until cleanup.
+
+Managed Lite requires a confirmed enrollment receipt for each active file.
+Creation reservations remain pending until confirmation. Restore verifies
+the archived file ID against the receipt before publishing the catalog.
+Retained generations use the same authenticated enrollment layout. A failed
+check stops the operation. Released plaintext stores enter through migration.
 
 For each present predecessor or cancelled candidate, the inspector requests
 `retired_key_dependencies` from the embedded SDK. One native verification
@@ -13787,7 +13793,8 @@ requires the native directory sync to confirm absence.
 
 For migration, the preview and first execution stream every plaintext
 source to verify its planned digest before staging the first store.
-Each store verifies its own source again during migration. If the first
+A preview during rollout checks every remaining unstaged source. Each
+store verifies its own source again during migration. If the first
 member staged its encrypted file but the fleet lost the reply, the fleet
 may still report `planned`. On retry the authenticated member receipt
 allows publication without that plaintext source. The runner still

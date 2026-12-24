@@ -78,20 +78,12 @@ pub const EnrollmentReservation = struct {
     file_id: [16]u8,
     tag: [32]u8,
 
-    // Optional on durable reservations made before the installed commitment.
-    installed_digest: ?[32]u8 = null,
-
-    pub fn jsonStringify(self: EnrollmentReservation, writer: anytype) !void {
-        if (self.installed_digest) |digest| return writer.write(.{ .file_id = self.file_id, .tag = self.tag, .installed_digest = digest });
-        return writer.write(.{ .file_id = self.file_id, .tag = self.tag });
-    }
+    installed_digest: [32]u8,
 
     pub fn confirm(self: EnrollmentReservation, receipt: EnrollmentReceipt) !void {
         if (!std.mem.eql(u8, &self.file_id, &receipt.file_id)) return error.Forbidden;
-        if (self.installed_digest) |expected| {
-            const proof: key_policy.ManagedFileProof = .{ .file_id = receipt.file_id, .tag = receipt.tag };
-            if (!std.crypto.timing_safe.eql([32]u8, expected, proof.installedDigest())) return error.Forbidden;
-        }
+        const proof: key_policy.ManagedFileProof = .{ .file_id = receipt.file_id, .tag = receipt.tag };
+        if (!std.crypto.timing_safe.eql([32]u8, self.installed_digest, proof.installedDigest())) return error.Forbidden;
     }
 
     pub fn create(a: A, io: std.Io, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8) !EnrollmentReservation {
@@ -177,7 +169,7 @@ pub const Config = struct {
     file_wrapping_key_id: ?[]const u8 = null,
     provision_field_wrapping_key_id: ?[]const u8 = null,
     enrolled_file_id: ?[16]u8 = null,
-    enrollment: union(enum) { legacy, issue, reserved: EnrollmentReservation, confirmed: [32]u8 } = .legacy,
+    enrollment: union(enum) { issue, reserved: EnrollmentReservation, confirmed: [32]u8 } = .issue,
 
     /// Statement admission takes the catalog epoch from the SQL ACL snapshot
     /// that supplied the roles. Recheck it against the live catalog at use.
@@ -229,15 +221,13 @@ const FileKeys = struct {
     relational: bool,
     rotation_key_id: ?[]const u8 = null,
     enrolled_file_id: ?[16]u8 = null,
-    signed_enrollment: bool = false,
 
     fn scopeEnvelope(self: *FileKeys, id: record.Identity, buffer: []u8) !ManagedKeyEnvelope {
         return .{ .provider = self.provider, .identity = try self.expected(id, buffer) };
     }
 
     fn label(self: *FileKeys) []const u8 {
-        if (self.signed_enrollment) return if (self.relational) "protected-column-v2" else "protected-document-v2";
-        return if (self.relational) "protected-column" else "protected-document";
+        return if (self.relational) "protected-column-v2" else "protected-document-v2";
     }
 
     fn expected(self: *FileKeys, id: record.Identity, buffer: []u8) !record.Identity {
@@ -249,9 +239,7 @@ const FileKeys = struct {
             const required = std.fmt.bytesToHex(file_id, .lower);
             if (!std.mem.eql(u8, id.key, &required)) return error.InvalidProtectedFieldPolicy;
         }
-        const scope = if (self.signed_enrollment)
-            (if (self.relational) "antfly/lite/protected-column-file/v2" else "antfly/lite/protected-document-file/v2")
-        else if (self.relational) "antfly/lite/protected-column-file/v1" else "antfly/lite/protected-document-file/v1";
+        const scope = if (self.relational) "antfly/lite/protected-column-file/v2" else "antfly/lite/protected-document-file/v2";
         return .{ .scope = scope, .key = try std.fmt.bufPrint(buffer, "{x}/{s}", .{ &self.binding, id.key }), .revision = revision };
     }
 
@@ -350,7 +338,6 @@ pub fn auditReplicaKeys(a: A, io: std.Io, path: []const u8, input: ReplicaKeyAud
         .binding = input.binding,
         .relational = input.relational,
         .enrolled_file_id = input.file_id,
-        .signed_enrollment = true,
     };
     var file = try native.NativeFile.openClosedCopyWithIo(a, io, path, scoped.scoped());
     defer file.close();
@@ -419,7 +406,7 @@ const State = struct {
         }
         const state = try a.create(State);
         errdefer a.destroy(state);
-        state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id, .signed_enrollment = cfg.enrollment != .legacy } };
+        state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id } };
         errdefer state.arena.deinit();
         const scratch = state.arena.allocator();
         if (cfg.file_wrapping_key_id) |id| {
@@ -436,7 +423,7 @@ const State = struct {
             if (live_epoch.load(.acquire) < cfg.policy.catalog_epoch) return error.InvalidProtectedColumnPolicy;
             state.schema_bytes = try scratch.dupe(u8, bytes);
         }
-        if (cfg.replica != null and (cfg.enrollment == .legacy or cfg.enrollment == .issue)) return error.InvalidProtectedFieldPolicy;
+        if (cfg.replica != null and cfg.enrollment == .issue) return error.InvalidProtectedFieldPolicy;
         if (cfg.replica != null) {
             const enrolled_cipher = if (cfg.policy.file_cipher) |cipher| cipher.suite() else null;
             if (cfg.file_cipher != enrolled_cipher) return error.InvalidProtectedFieldPolicy;
@@ -448,10 +435,8 @@ const State = struct {
             const reserved = cfg.enrollment.reserved;
             const tag = enrollmentTag(.reservation, cfg.signing_secret, state.file_keys.binding, reserved.file_id);
             if (!std.crypto.timing_safe.eql([32]u8, tag, reserved.tag)) return error.Forbidden;
-            if (reserved.installed_digest) |digest| {
-                const expected = try key_policy.ManagedFileExpectation.init(cfg.signing_secret, state.file_keys.binding, reserved.file_id);
-                if (!std.crypto.timing_safe.eql([32]u8, digest, expected.installed_digest)) return error.Forbidden;
-            } else if (cfg.replica != null) return error.InvalidProtectedFieldPolicy;
+            const expected = try key_policy.ManagedFileExpectation.init(cfg.signing_secret, state.file_keys.binding, reserved.file_id);
+            if (!std.crypto.timing_safe.eql([32]u8, reserved.installed_digest, expected.installed_digest)) return error.Forbidden;
             state.file_keys.enrolled_file_id = reserved.file_id;
         }
         if (cfg.enrollment == .confirmed) {
@@ -1375,7 +1360,7 @@ pub const Table = opaque {
                 }
             }
             try s.setFileIdentity();
-            if (s.config.enrollment == .issue or s.config.enrollment == .reserved) {
+            {
                 const tag = signEnrollment(s.config.signing_secret, s.file_keys.binding, s.config.enrolled_file_id.?);
                 try s.connection.backend.native_docstore.?.putCatalogRecord(enrollment_record, &tag);
                 s.config.enrollment = .{ .confirmed = tag };
@@ -1401,13 +1386,14 @@ pub const Table = opaque {
     }
 
     fn openWithSchema(a: A, io: std.Io, path: []const u8, config: Config, read_only: bool, schema: ?[]const u8) !*Table {
-        if (config.enrollment == .issue or config.enrollment == .reserved) return error.InvalidProtectedFieldPolicy;
+        if (config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
         const s = try State.allocate(a, io, config, schema);
         errdefer s.destroy();
         return try mount(s, path, read_only);
     }
 
     fn mount(s: *State, path: []const u8, read_only: bool) !*Table {
+        if (s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
         s.connection = try db.Connection.openWithOptions(s.alloc, path, if (read_only) .query_readonly else .writer, .{
             .file_key_provider = s.file_keys.scoped(),
             .file_cipher = s.config.file_cipher,
@@ -1419,7 +1405,7 @@ pub const Table = opaque {
             if (!std.mem.eql(u8, expected, stored) or !s.connection.db.usesRelationalStorage()) return error.InvalidProtectedColumnPolicy;
         }
         try s.setFileIdentity();
-        if (s.config.enrollment == .confirmed) {
+        {
             const saved = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, enrollment_record) orelse return error.InvalidProtectedFieldPolicy;
             defer s.alloc.free(saved);
             if (saved.len != 32 or !std.crypto.timing_safe.eql([32]u8, saved[0..32].*, s.config.enrollment.confirmed)) return error.InvalidProtectedFieldPolicy;
@@ -3890,6 +3876,14 @@ const RevokingProvider = struct {
     }
 };
 
+fn testEnrolledConfig(config: Config, owner: anytype) !Config {
+    const receipt = try owner.signedEnrollment(config.signing_secret);
+    var confirmed = config;
+    confirmed.enrolled_file_id = receipt.file_id;
+    confirmed.enrollment = .{ .confirmed = receipt.tag };
+    return confirmed;
+}
+
 test "protected Lite documents encrypt the actual document field and enforce scoped role proofs" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -3913,9 +3907,11 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     const cfg: Config = .{ .policy = policy, .issuer = "hospital", .signing_secret = signing, .auth_revision = &revision, .file_keys = disk.provider(), .field_keys = field.provider() };
     const marker = "managed-field-plaintext-41dcd3";
     const patient = "{\"name\":\"Public\",\"notes\":\"" ++ marker ++ "\"}";
+    var enrolled: Config = undefined;
     {
         const table = try Table.create(a, io, path, cfg);
         defer table.close();
+        enrolled = try testEnrolledConfig(cfg, table);
         const evidence_bytes = try table.keyDependenciesJson(scratch, signing);
         const evidence = (try std.json.parseFromSliceLeaky(std.json.Value, scratch, evidence_bytes, .{})).object;
         try std.testing.expectEqual(10, evidence.count());
@@ -3928,8 +3924,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         try std.testing.expectEqualStrings("field", evidence.get("field_wrapping_key_id").?.string);
         try std.testing.expect(table.state().connection.db.indexGeneration(@import("../../common/full_text_index_defaults.zig").default_full_text_index_name) == null);
         {
-            var pinned = cfg;
-            pinned.enrolled_file_id = try table.confirmEnrollment(signing);
+            var pinned = enrolled;
             const other_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "other-patients.aflite" });
             // The same policy ID, scope, issuer and two providers permit a
             // separate initial enrollment; its physical receipt must differ.
@@ -3981,17 +3976,13 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             const initialized = try Table.provision(a, io, reserved_path, reserved_cfg);
             const installed = try initialized.signedEnrollment(signing);
             initialized.close();
-            try std.testing.expect(reservation.installed_digest != null);
             try reservation.confirm(installed);
             var damaged = reservation;
-            damaged.installed_digest.?[0] ^= 1;
+            damaged.installed_digest[0] ^= 1;
             try std.testing.expectError(error.Forbidden, damaged.confirm(installed));
             reserved_cfg.enrollment = .{ .reserved = damaged };
             try std.testing.expectError(error.Forbidden, Table.provision(a, io, reserved_path, reserved_cfg));
-            // A historical embedded reservation still resumes and verifies the installed HMAC.
-            var historical = reservation;
-            historical.installed_digest = null;
-            reserved_cfg.enrollment = .{ .reserved = historical };
+            reserved_cfg.enrollment = .{ .reserved = reservation };
             try std.testing.expectEqual(reservation.file_id, installed.file_id);
             try std.testing.expect(!std.mem.eql(u8, &reservation.tag, &installed.tag));
             const resumed = try Table.provision(a, io, reserved_path, reserved_cfg);
@@ -4002,7 +3993,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             const separate = try EnrollmentReservation.create(a, io, cfg.policy, cfg.issuer, null, signing);
             reserved_cfg.enrollment = .{ .reserved = separate };
             try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.provision(a, io, reserved_path, reserved_cfg));
-            reserved_cfg.enrollment = .{ .reserved = .{ .file_id = installed.file_id, .tag = installed.tag } };
+            reserved_cfg.enrollment = .{ .reserved = .{ .file_id = installed.file_id, .tag = installed.tag, .installed_digest = reservation.installed_digest } };
             try std.testing.expectError(error.Forbidden, Table.provision(a, io, reserved_path, reserved_cfg));
             reserved_cfg.enrollment = .{ .reserved = reservation };
             reserved_cfg.field_keys = null;
@@ -4223,6 +4214,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             const next_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "field-rekey.aflite" });
             const newer = try Table.create(a, io, next_path, cfg);
             const successor = try newer.confirmEnrollment(signing);
+            const resume_cfg = try testEnrolledConfig(cfg, newer);
             {
                 defer newer.close();
                 try std.testing.expectError(error.Forbidden, table.copyFieldRekeyPage(newer, read, 1));
@@ -4249,7 +4241,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
                 try std.testing.expectError(error.FileBusy, table.patch(put, "one", "[{\"op\":\"$set\",\"path\":\"notes\",\"value\":\"changed\"}]", null));
                 try std.testing.expect(!page.complete);
             }
-            const resumed = try Table.open(a, io, next_path, cfg, false);
+            const resumed = try Table.open(a, io, next_path, resume_cfg, false);
             defer resumed.close();
             const final = try table.copyFieldRekeyPage(resumed, signing, 2);
             try std.testing.expect(final.complete);
@@ -4341,17 +4333,17 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     try std.testing.expectError(error.Unavailable, db.Connection.openWithOptions(a, copy, .query_readonly, .{ .file_key_provider = disk.provider() }));
     const stage = @import("restore_staging.zig");
     try std.testing.expectError(error.Unavailable, stage.stageAfliteRestoreBackupWithOptions(a, copy, "patients", "retained", "file:///unused", .{ .file_key_provider = disk.provider(), .staging_dir = std.fs.path.dirname(copy) }));
-    var wrong = cfg;
+    var wrong = enrolled;
     wrong.policy.decrypt_role = "reader2";
-    try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, copy, wrong, true));
-    var public_cfg = cfg;
+    try std.testing.expectError(error.Forbidden, Table.open(a, io, copy, wrong, true));
+    var public_cfg = enrolled;
     public_cfg.field_keys = null;
     const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
     const token = try roles.sign(scratch, signing, "hospital", .{ .principal = "Alice", .roles = &.{ "reader", "clinician" }, .auth_revision = 8 }, policy.principalScope(.read), now);
     const author = try roles.sign(scratch, signing, "hospital", .{ .principal = "Alice", .roles = &.{"writer"}, .auth_revision = 8 }, policy.principalScope(.write), now);
     {
-        var probe: RevokingProvider = .{ .inner = cfg.field_keys.?, .counter = &revision };
-        var guarded = cfg;
+        var probe: RevokingProvider = .{ .inner = enrolled.field_keys.?, .counter = &revision };
+        var guarded = enrolled;
         guarded.field_keys = .{ .ptr = &probe, .vtable = &.{ .wrap = RevokingProvider.wrap, .unwrap = RevokingProvider.unwrap } };
         const restored = try Table.open(a, io, copy, guarded, true);
         defer restored.close();
@@ -4373,7 +4365,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     }
     const next = "{\"name\":\"New patient\",\"notes\":\"unrelated\"}";
     {
-        const resumed = try Table.open(a, io, copy, cfg, false);
+        const resumed = try Table.open(a, io, copy, enrolled, false);
         defer resumed.close();
         var cold = (try resumed.get(a, token, "one", true)).?;
         defer cold.deinit(a);
@@ -4396,7 +4388,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     try tmp.dir.writeFile(io, .{ .sub_path = "value.json", .data =
         \\{"active":"field2","keys":[{"id":"field2","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
     });
-    const rotated = try Table.open(a, io, copy, cfg, false);
+    const rotated = try Table.open(a, io, copy, enrolled, false);
     defer rotated.close();
     try std.testing.expect(!try rotated.rewrapFieldKey(signing, "field2"));
     var recovered = (try rotated.get(a, token, "one", true)).?;
@@ -4415,8 +4407,8 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     const report = try rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "recovery");
     try std.testing.expect(report.page_count > 0);
     try std.testing.expectError(error.PathAlreadyExists, rotated.copyRewrappedFile(signing, rotated_path, recovery_disk.provider(), "recovery"));
-    try std.testing.expectError(error.Unavailable, Table.open(a, io, rotated_path, cfg, true));
-    var copied_cfg = cfg;
+    try std.testing.expectError(error.Unavailable, Table.open(a, io, rotated_path, enrolled, true));
+    var copied_cfg = enrolled;
     copied_cfg.file_keys = recovery_disk.provider();
     const recopy = try Table.open(a, io, rotated_path, copied_cfg, true);
     defer recopy.close();
@@ -4544,6 +4536,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         }
         const owner = try ColumnTable.create(a, io, multi_path, multi, multi_schema);
         {
+            multi = try testEnrolledConfig(multi, owner);
             defer owner.close();
             try owner.insert(author, "first", "{\"visits\":3}", payload);
             try std.testing.expectError(error.InvalidProtectedRow, owner.put(author, "first", "{\"visits\":9}", payload[0 .. payload.len - 1]));
@@ -4773,6 +4766,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         {
             const owner = try ColumnTable.create(a, io, guarded_path, guarded, schema);
             defer owner.close();
+            guarded = try testEnrolledConfig(guarded, owner);
             try owner.insert(author, "one", "{\"visits\":3}", "private");
         }
         const owner = try ColumnTable.open(a, io, guarded_path, guarded, schema, true);
@@ -5336,9 +5330,11 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         const unsupported = try std.fmt.allocPrint(scratch, "{{\"{s}\":[\"notes\"],{s}", .{ kind, schema[1..] });
         try std.testing.expectError(error.InvalidProtectedColumnPolicy, ColumnTable.create(a, io, path, cfg, unsupported));
     }
+    var enrolled: Config = undefined;
     {
         const t = try ColumnTable.create(a, io, path, cfg, schema);
         defer t.close();
+        enrolled = try testEnrolledConfig(cfg, t);
         const underlying = &t.table().state().connection.db;
         try std.testing.expect(underlying.usesRelationalStorage());
         try std.testing.expect(underlying.indexGeneration(@import("../../common/full_text_index_defaults.zig").default_full_text_index_name) == null);
@@ -5432,14 +5428,14 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         try t.deleteVersioned(author, "two", two_version);
         try std.testing.expect((try t.get(a, reader, "two", false)) == null);
     }
-    try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, path, cfg, true));
+    try std.testing.expectError(error.Forbidden, Table.open(a, io, path, enrolled, true));
     try std.testing.expectError(error.Unavailable, db.Connection.openWithOptions(a, path, .query_readonly, .{ .file_key_provider = disk.provider() }));
     try std.testing.expectError(error.Unavailable, db.Connection.openOrCreateWithOptions(a, path, .{ .file_key_provider = disk.provider() }));
     try std.testing.expectError(error.Unavailable, db.Connection.createWithOptions(a, path, false, .{ .file_key_provider = disk.provider() }));
     const other_schema = try std.mem.replaceOwned(u8, scratch, schema, "integer", "keyword");
-    try std.testing.expectError(error.InvalidProtectedFieldPolicy, ColumnTable.open(a, io, path, cfg, other_schema, true));
+    try std.testing.expectError(error.Forbidden, ColumnTable.open(a, io, path, enrolled, other_schema, true));
     try std.testing.expectError(error.Unavailable, @import("restore_staging.zig").stageAfliteRestoreBackupWithOptions(a, path, "vitals", "portable", "file:///unused", .{ .file_key_provider = disk.provider(), .staging_dir = std.fs.path.dirname(path) }));
-    var public_cfg = cfg;
+    var public_cfg = enrolled;
     public_cfg.field_keys = null;
     {
         const t = try ColumnTable.open(a, io, path, public_cfg, schema, true);
@@ -5471,10 +5467,10 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         epoch.store(5, .release);
         try std.testing.expectError(error.Forbidden, matches.next(a, reader, 128));
         try std.testing.expectError(error.Forbidden, t.get(a, doctor, "one", true));
-        try std.testing.expectError(error.Forbidden, cfg.sqlPrincipalScope(.read, 4));
+        try std.testing.expectError(error.Forbidden, enrolled.sqlPrincipalScope(.read, 4));
     }
-    const fresh_author = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{alias ++ wr}, .sql_roles = &.{wr}, .auth_revision = 7 }, try cfg.sqlPrincipalScope(.write, 5), now);
-    const fresh_doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, try cfg.sqlPrincipalScope(.read, 5), now);
+    const fresh_author = try roles.sign(scratch, enrolled.signing_secret, enrolled.issuer, .{ .principal = "alice", .roles = &.{alias ++ wr}, .sql_roles = &.{wr}, .auth_revision = 7 }, try enrolled.sqlPrincipalScope(.write, 5), now);
+    const fresh_doctor = try roles.sign(scratch, enrolled.signing_secret, enrolled.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, try enrolled.sqlPrincipalScope(.read, 5), now);
     {
         const writer = try ColumnTable.open(a, io, path, public_cfg, schema, false);
         defer writer.close();
@@ -5484,7 +5480,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         try std.testing.expectError(error.ProtectedFieldKeyRequired, writer.put(fresh_author, "one", "{\"visits\":4}", marker));
         try writer.replacePublic(fresh_author, "one", "{\"visits\":4}", version);
     }
-    const t = try ColumnTable.open(a, io, path, cfg, schema, false);
+    const t = try ColumnTable.open(a, io, path, enrolled, schema, false);
     defer t.close();
     var cold = (try t.get(a, fresh_doctor, "one", true)).?;
     defer cold.deinit(a);
@@ -5527,7 +5523,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
     const read_role: sql.Role = .{ .id = 1, .instance = @splat(0x11), .name = "public_reader", .creator = .bootstrap };
     var grant: mgr.UserManager.SqlDelegation = .{ .principal_instance = authenticated.user_instance_id, .required = sql.Access.bit(.select), .roles = &.{read_role} };
     revision.store(manager.role_revision, .release);
-    const sql_reader = try manager.signRowPolicySqlRolesAuthorized(scratch, authenticated.username, credential, policy.table, grant, cfg.signing_secret, cfg.issuer, try cfg.sqlPrincipalScope(.read, 5), now);
+    const sql_reader = try manager.signRowPolicySqlRolesAuthorized(scratch, authenticated.username, credential, policy.table, grant, enrolled.signing_secret, enrolled.issuer, try enrolled.sqlPrincipalScope(.read, 5), now);
     const public_index = try t.publicEqual(sql_reader, "by_visits", .{ .integer = 3 });
     defer public_index.close();
     var public_keys = try public_index.next(a, sql_reader, 1);
@@ -5535,5 +5531,5 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
     try std.testing.expectEqualStrings("one", public_keys.keys[0]);
     try std.testing.expectError(error.Forbidden, t.get(a, sql_reader, "one", true));
     grant.required = sql.Access.bit(.update);
-    try std.testing.expectError(error.Forbidden, manager.signRowPolicySqlRolesAuthorized(scratch, authenticated.username, credential, policy.table, grant, cfg.signing_secret, cfg.issuer, try cfg.sqlPrincipalScope(.write, 5), now));
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicySqlRolesAuthorized(scratch, authenticated.username, credential, policy.table, grant, enrolled.signing_secret, enrolled.issuer, try enrolled.sqlPrincipalScope(.write, 5), now));
 }

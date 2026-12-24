@@ -196,7 +196,7 @@ pub const Reservation = struct {
     /// Replace the ordinary provision tag, so stripping the migration record
     /// can never turn a verified copy into an empty create authorization.
     pub fn migrationTag(self: Reservation, a: A, secret: []const u8) ![32]u8 {
-        if (self.migration == null or self.reservation.installed_digest == null) return error.InvalidEmbeddedTableCatalog;
+        if (self.migration == null) return error.InvalidEmbeddedTableCatalog;
         var unsigned = self;
         unsigned.reservation.tag = @splat(0);
         const body = try std.json.Stringify.valueAlloc(a, unsigned, .{});
@@ -300,7 +300,7 @@ pub fn validate(a: A, catalog: Catalog) !void {
         };
         if (record.id < 2 or record.id >= catalog.next_id or record.name.len == 0 or std.mem.eql(u8, record.name, "default")) return error.InvalidEmbeddedTableCatalog;
         if (record.protection) |protection| {
-            if (protection.enrollment_tag != null and protection.enrolled_file_id == null) return error.InvalidEmbeddedTableCatalog;
+            if (i < catalog.tables.len and (protection.enrollment_tag == null or protection.enrolled_file_id == null)) return error.InvalidEmbeddedTableCatalog;
             if (protection.field_rekey) |job| {
                 const expected = if (job.rows_copied == null) job.source_file_id else job.successor.file_id;
                 const active = protection.enrolled_file_id orelse return error.InvalidEmbeddedTableCatalog;
@@ -394,8 +394,15 @@ test "managed embedded catalog fences legacy readers and retains ordinary encodi
     try std.testing.expectEqualStrings("{\"next_id\":3,\"tables\":[{\"name\":\"ordinary\",\"id\":2}]}", ordinary_bytes);
     const managed: Record = .{ .name = "reports", .id = 3, .protection = .{
         .issuer = "hospital",
+        .enrolled_file_id = @splat(5),
+        .enrollment_tag = @splat(6),
         .policy = .{ .id = @splat(1), .database = "main", .table = "reports", .table_id = 3, .field = "notes", .generation = 1, .catalog_epoch = 2, .read_role = "read", .write_role = "write", .decrypt_role = "decrypt" },
     } };
+    inline for (.{ "enrollment_tag", "enrolled_file_id" }) |field| {
+        var incomplete = managed;
+        @field(incomplete.protection.?, field) = null;
+        try std.testing.expectError(error.InvalidEmbeddedTableCatalog, validate(a, .{ .next_id = 4, .tables = &.{ ordinary, incomplete } }));
+    }
     const bytes = try encode(a, .{ .next_id = 4, .tables = &.{ ordinary, managed } });
     defer a.free(bytes);
     try std.testing.expect(isProtectedCatalog(bytes));
@@ -412,6 +419,8 @@ test "managed embedded catalog binds retired files to the active suffix" {
     const secret = "test operator secret";
     var protection: Protection = .{
         .issuer = "hospital",
+        .enrolled_file_id = @splat(5),
+        .enrollment_tag = @splat(6),
         .policy = .{ .id = @splat(1), .database = "main", .table = "reports", .table_id = 3, .field = "notes", .generation = 1, .catalog_epoch = 2, .read_role = "read", .write_role = "write", .decrypt_role = "decrypt" },
         .file_rotation = .{ .version = @splat(3), .wrapping_key_id = "current" },
     };

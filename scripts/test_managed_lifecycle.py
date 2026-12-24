@@ -1015,10 +1015,17 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
         migrate()
     assert not (state / "members" / "1.json").exists()
     private(first, saved)
+    later.write_bytes(original[:-1])
+    with pytest.raises(ValueError, match="fleet migration source changed"):
+        migrate("--dry-run")
+    assert not (state / "members" / "1.json").exists()
+    later.write_bytes(original)
+    assert migrate("--dry-run")["cursor"] == 1
     staged = migrate()["step"]
     assert staged["phase"] == "staged"
     assert staged["rows"] == (1025 if relational else 1)
     later.unlink()
+    assert migrate("--dry-run")["targets"][1]["progress"]["phase"] == "staged"
     # A lost reply after publication must reconcile the staged identity
     # without the plaintext export or a second import.
     save = lifecycle._save

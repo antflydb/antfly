@@ -809,11 +809,11 @@ fn verifyManagedChildren(archive: *StreamArchive, alloc: std.mem.Allocator, io: 
         else
             .{ .document = try values.Table.open(alloc, io, child, config, true) };
         defer owner.close();
-        // Earlier archives did not carry an enrollment receipt. Capture the
-        // exact authenticated child before the new catalog is published.
-        record.protection.?.enrolled_file_id = switch (owner) {
+        const actual = switch (owner) {
             inline else => |table| try table.verifiedArchiveFileId(authority.secret),
         };
+        const enrolled = desc.enrolled_file_id orelse return error.InvalidEmbeddedTableCatalog;
+        if (!std.mem.eql(u8, &actual, &enrolled)) return error.InvalidEmbeddedTableCatalog;
     }
 }
 

@@ -89,6 +89,7 @@ pub const Mount = struct {
             const expected = try history.authenticate(self.disk.alloc, desc.policy, desc.activeFileVersion(), self.secret);
             if (!std.crypto.timing_safe.eql([32]u8, expected, history.tag)) return error.Forbidden;
         }
+        if ((desc.enrolled_file_id == null) != (desc.enrollment_tag == null)) return error.InvalidEmbeddedTableCatalog;
         if (desc.enrollment_tag) |tag| {
             const receipt: values.EnrollmentReceipt = .{ .tag = tag, .file_id = desc.enrolled_file_id orelse return error.InvalidEmbeddedTableCatalog };
             try receipt.verify(self.disk.alloc, desc.policy, desc.issuer, desc.relational_schema, self.secret);
@@ -106,7 +107,7 @@ pub const Mount = struct {
             .file_keys = self.disk.provider(),
             .file_cipher = desc.file_cipher,
             .enrolled_file_id = desc.enrolled_file_id,
-            .enrollment = if (desc.enrollment_tag) |tag| .{ .confirmed = tag } else .legacy,
+            .enrollment = if (desc.enrollment_tag) |tag| .{ .confirmed = tag } else .issue,
             .file_wrapping_key_id = if (desc.file_rotation) |v| v.wrapping_key_id else null,
             .field_keys = if (self.field) |*k| k.provider() else null,
         };
@@ -166,7 +167,6 @@ fn generationVersion(stem: []const u8, name: []const u8) ?GenerationVersion {
 }
 
 /// Verify the exact retired path and the dependency record signed at cutover.
-/// Historical files can use either authenticated enrollment layout.
 pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, secret: []const u8, report: ?*values.DependencyReport) !void {
     const authority = handle.protected_authority orelse return error.Forbidden;
     const cfg = try authority.config(protection);
@@ -234,14 +234,7 @@ fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, 
     cfg.file_wrapping_key_id = keys.file_wrapping_key_id;
     const receipt = try values.EnrollmentReceipt.expectedForEmbedded(a, cfg.policy, cfg.issuer, schema, secret, keys.file_id);
     cfg.enrollment = .{ .confirmed = receipt.tag };
-    const owner = openRecordedFile(a, io, path, cfg, schema) catch |err| switch (err) {
-        error.InvalidProtectedFieldPolicy => legacy: {
-            if (file.cancelled_rekey != null) return err;
-            cfg.enrollment = .legacy;
-            break :legacy try openRecordedFile(a, io, path, cfg, schema);
-        },
-        else => return err,
-    };
+    const owner = try openRecordedFile(a, io, path, cfg, schema);
     defer owner.close();
     const opened = switch (owner) {
         inline else => |table| verified: {

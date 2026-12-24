@@ -415,10 +415,17 @@ def run(argv=None):
         cursor = progress["cursor"]
         phase = progress["phase"]
         peers, receipts = _admit_members(members, progress, cancel=args.cancel)
-        if kind == "migrate" and phase == "planned" and progress is not initial:
-            first = receipts[0]
-            staged = first is not None and first["phase"] in {"staged", "complete"}
-            check_sources(members[1:] if staged else members)
+        if (
+            kind == "migrate"
+            and progress is not initial
+            and (phase == "planned" or (phase == "running" and args.dry_run))
+        ):
+            # A preview must still validate the unprocessed suffix. Execution
+            # checks each source natively as it stages, avoiding a quadratic
+            # scan of large exports over the course of the rollout.
+            current = receipts[cursor]
+            staged = current is not None and current["phase"] in {"staged", "complete"}
+            check_sources(members[cursor + int(staged) :])
         # Only a successful locked publication may advance the active pin.
         active = peers[cursor] if cursor < len(members) else None
 
