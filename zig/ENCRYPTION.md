@@ -6852,6 +6852,13 @@ and relation aggregation. Identity scans use the authorized row set.
 Candidate retrieval retains the composite query predicate. A foreign
 table still requires separate admission.
 
+CI inventories explicit and inferred `SearchRequest` constructors across
+the API package, including simple type aliases. A new constructor outside
+a Zig test block requires review. The graph projection check also requires
+admission under the target owner's physical name and caller identity
+before returning the recorded audience. These source checks complement
+runtime tests for changed grants.
+
 The distributed graph coordinator keeps the admitted logical and physical
 target names, document admission requirement, row filter and projected
 artifact audiences for the duration of one attempt. The graph retained
@@ -16408,7 +16415,9 @@ thresholds. Other signature protocols and historical key archives
 still require independent qualification.
 
 CI inventories direct signature verifiers in the server and embedded
-packages, including relative imports of the root signer.
+packages, including relative imports of the root signer. It also flags
+direct ML-DSA-44 and ML-DSA-65 signing key declarations for review,
+including qualified imports and type aliases.
 
 The [local audit checkpoint codec](pkg/antfly-embedded/src/storage/db/root_audit_checkpoint_io.zig)
 requires a prepared ML-DSA-87 identity on the signing root. Provision it

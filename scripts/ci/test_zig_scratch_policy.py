@@ -177,6 +177,23 @@ def record_operations(source):
             aliases.add(values[i - 2])
 
 
+def namespace_alias_target(ts, pairs, i):
+    """Return the last token of a simple or qualified Zig alias declaration."""
+    j = i + 2
+    if [t.value for t in ts[j : j + 2]] == [":", "type"]:
+        j += 2
+    if j + 1 >= len(ts) or ts[j].value != "=":
+        return None
+    j += 1
+    if ts[j].value == "@import":
+        j = pairs[j + 1]
+    elif ts[j].kind != "identifier":
+        return None
+    while j + 2 < len(ts) and ts[j + 1].value == "." and ts[j + 2].kind == "identifier":
+        j += 2
+    return j if j + 1 < len(ts) and ts[j + 1].value == ";" else None
+
+
 def fresh_search_requests(source):
     """Detect explicit and inferred SearchRequest constructors outside Zig tests."""
     if "SearchRequest" not in source:
@@ -184,6 +201,21 @@ def fresh_search_requests(source):
     ts = tokens(source)
     pairs = delimiter_pairs(ts)
     values = [t.value for t in ts]
+    # Zig declarations can follow their uses. Resolve local type aliases
+    # before walking functions, including chains of renamed imports.
+    types = {"SearchRequest"}
+    aliases = {}
+    for i, value in enumerate(values):
+        if value == "const":
+            target = namespace_alias_target(ts, pairs, i)
+            if target is not None:
+                aliases.setdefault(values[target], set()).add(values[i + 1])
+    pending = list(types)
+    while pending:
+        names = aliases.get(pending.pop(), set()) - types
+        types.update(names)
+        pending.extend(names)
+
     skip = -1
     for i, value in enumerate(values):
         if i <= skip:
@@ -202,14 +234,12 @@ def fresh_search_requests(source):
         if body == len(ts) or values[body] != "{":
             continue
         skip = pairs[body]
-        if name.startswith("test") and name[4:5].isupper():
-            continue
         for j in range(body + 1, skip):
-            if values[j] == "SearchRequest" and (
+            if values[j] in types and (
                 values[j + 1] == "{" or values[j + 1 : j + 4] == ["=", ".", "{"]
             ):
                 yield name
-            if values[body - 1] == "SearchRequest" and values[j : j + 3] == [
+            if values[body - 1] in types and values[j : j + 3] == [
                 "return",
                 ".",
                 "{",
@@ -277,20 +307,9 @@ def primitive_proof_operations(source, *, signing=False):
                 continue
             references.append((owner, namespace(i - 2), token.value))
         if token.value == "const":
-            j = i + 2
-            if [t.value for t in ts[j : j + 2]] == [":", "type"]:
-                j += 2
-            if j >= len(ts) or ts[j].value != "=":
-                continue
-            # Include simple namespace aliases and qualified imports. Declarations
-            # may refer to aliases later in the file.
-            j += 1
-            if ts[j].value == "@import":
-                j = pairs[j + 1]
-            while j + 1 < len(ts) and ts[j + 1].value == ".":
-                j += 2
-            if j + 1 < len(ts) and ts[j + 1].value == ";":
-                assignments.append((ts[i + 1].value, namespace(j)))
+            target = namespace_alias_target(ts, pairs, i)
+            if target is not None:
+                assignments.append((ts[i + 1].value, namespace(target)))
     while True:
         before = len(aliases)
         for alias, target in assignments:
@@ -302,7 +321,7 @@ def primitive_proof_operations(source, *, signing=False):
     for owner, name, operation in references:
         kind = aliases.get(name)
         if signing:
-            if kind == "ed25519":
+            if kind in {"ed25519", "mldsa44", "mldsa65"}:
                 yield owner, kind
         elif kind and operation == operations_by_kind.get(kind, "Signature"):
             yield owner, kind
@@ -441,15 +460,27 @@ class HybridProofPolicy(unittest.TestCase):
             [("make", "ed25519"), ("make", "ed25519")],
         )
 
+    def test_pq_signers_outside_policy_require_review(self):
+        source = """
+            const Other: type = @import("std").crypto.sign.mldsa.MLDSA65;
+            fn sign() void { _ = Other.KeyPair; _ = MLDSA44.SecretKey; }
+        """
+        self.assertEqual(
+            list(primitive_proof_operations(source, signing=True)),
+            [("sign", "mldsa65"), ("sign", "mldsa44")],
+        )
+
     def test_classical_signer_inventory(self):
         # Test blocks are skipped. Pin out-of-line fixtures individually so
         # a new proof cannot bypass the root signer by naming a helper test*.
-        observed = [
-            (path.relative_to(root).as_posix(), owner)
-            for root in (ROOT / "antfly/src", ROOT / "antfly-embedded/src")
-            for path in root.rglob("*.zig")
-            for owner, _ in primitive_proof_operations(path.read_text(), signing=True)
-        ]
+        observed = []
+        for root in (ROOT / "antfly/src", ROOT / "antfly-embedded/src"):
+            for path in root.rglob("*.zig"):
+                for owner, kind in primitive_proof_operations(
+                    path.read_text(), signing=True
+                ):
+                    self.assertEqual(kind, "ed25519", (path, owner))
+                    observed.append((path.relative_to(root).as_posix(), owner))
         self.assertCountEqual(
             observed,
             [
@@ -2999,14 +3030,59 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             ],
         )
 
-    def test_new_distributed_requests_require_authorization_review(self):
+    def test_new_api_requests_require_authorization_review(self):
         api = ROOT / "antfly/src/api"
-        actual = [
-            (p.name, name)
-            for p in api.rglob("distributed*.zig")
+        actual = Counter(
+            (p.relative_to(api).as_posix(), name)
+            for p in api.rglob("*.zig")
             for name in fresh_search_requests(p.read_text())
-        ]
-        self.assertEqual(actual, [])
+        )
+        # Derived reads go through query_authorization. Pin the other
+        # constructors by path, function and count, even in test helpers.
+        self.assertEqual(
+            actual,
+            Counter(
+                {
+                    ("query_authorization.zig", "derive"): 1,
+                    ("ard/query.zig", "parseSearchRequest"): 2,
+                    ("http_server.zig", "authorizeProjection"): 1,
+                    (
+                        "http_server.zig",
+                        "encodeForeignPublicTableQueryResponseAlloc",
+                    ): 1,
+                    # Third-party provider request bodies.
+                    ("web_search.zig", "requestBody"): 2,
+                    # Fixtures outside Zig test blocks.
+                    ("query_authorization_test.zig", "request"): 1,
+                    ("distributed_graph.zig", "testResultRefFailClosedGuards"): 2,
+                    (
+                        "distributed_graph.zig",
+                        "testHydrateIdentityGenerationAndCrossRangeOrdinalBoundary",
+                    ): 1,
+                    (
+                        "distributed_graph.zig",
+                        "testPerShardSnapshotsAcrossGraphPhases",
+                    ): 1,
+                    ("table_writes.zig", "implementationTests"): 3,
+                    ("table_reads.zig", "consumerTests"): 28,
+                    ("table_reads.zig", "implementationTests"): 11,
+                    ("table_reads/graph.zig", "consumerTests"): 2,
+                }
+            ),
+        )
+
+    def test_graph_projection_requires_target_owner_admission(self):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        flow = function_flow(source, "authorizeProjection")
+        self.assertIn(".include_all_fields=false", flow)
+        admission = flow.index("tryself.server.requireContextIndexQueryRead(")
+        audience = flow.index(
+            "returnquery.recorded_context_audienceorelseerror.Forbidden"
+        )
+        self.assertIn(
+            "physical_name,&query,self.identityorelsereturnerror.Forbidden",
+            flow[admission:audience],
+        )
 
     def test_candidate_queries_cannot_skip_physical_table_admission(self):
         source = (ROOT / "antfly/src/api/distributed_candidate_source.zig").read_text()
@@ -3048,9 +3124,16 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             test "fixture" { _ = SearchRequest{}; }
             fn ok() SearchRequest { return auth.derive(req, .retrieval, .{}); }
             fn lost() SearchRequest { return .{}; }
+            fn testAlias() !Alias { return .{}; }
+            const Alias = Request;
+            const Request: type = @import("db.zig").types.SearchRequest;
+            fn renamed() void { _ = Request{}; const item: Alias = .{}; }
             fn more() void { const r: types.SearchRequest = .{}; _ = types.SearchRequest{}; }
         """
-        self.assertEqual(list(fresh_search_requests(source)), ["lost", "more", "more"])
+        self.assertEqual(
+            list(fresh_search_requests(source)),
+            ["lost", "testAlias", "renamed", "renamed", "more", "more"],
+        )
 
 
 class StorageKeyPolicy(unittest.TestCase):
