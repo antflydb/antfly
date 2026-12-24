@@ -239,6 +239,57 @@ def check_order(samples, baseline):
     return indexed
 
 
+def history_summary(lines):
+    samples = [
+        json.loads(line.split("memory_history ", 1)[1])
+        for line in lines
+        if "memory_history {" in line
+    ]
+    if len(samples) != 1:
+        raise ValueError("expected one page history after close")
+    point = samples[0]
+    bounds = [64 << n for n in range(10)]
+    origins = [
+        "other",
+        "ingestion",
+        "dense_replay",
+        "text_replay",
+        "checkpoint",
+        "query",
+        "lsm_read",
+        "source",
+    ]
+    if (
+        not isinstance(point, dict)
+        or point.get("bounds") != bounds
+        or point.get("origins") != origins
+        or type(point.get("sampled_pages")) is not int
+        or not 0 < point["sampled_pages"] <= 32768
+        or type(point.get("missed_tags")) is not int
+        or point["missed_tags"] < 0
+    ):
+        raise ValueError("invalid sampled page counts")
+    counts = point.get("resident_pages")
+    if (
+        not isinstance(counts, list)
+        or len(counts) != len(origins)
+        or any(
+            not isinstance(row, list)
+            or len(row) != len(bounds)
+            or any(type(n) is not int or n < 0 for n in row)
+            for row in counts
+        )
+        or sum(map(sum, counts)) > point["sampled_pages"]
+    ):
+        raise ValueError("invalid resident page counts")
+    return {
+        "bounds": bounds,
+        "sampled_pages": point["sampled_pages"],
+        "missed_tags": point["missed_tags"],
+        "resident_by_last_small_request": dict(zip(origins, counts, strict=True)),
+    }
+
+
 def paired_admission(lines, cycles):
     """Zig has already checked IDs, projection, revision and scores pairwise."""
     pairs = [
@@ -439,6 +490,16 @@ def main():
         action="store_true",
         help="Alternate admission on the same tree for eight filtered queries per cycle. Includes cache reclamation and exhaustive reference work, so exclude this run from throughput comparisons.",
     )
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="Linux only. Sample virtual pages used by small requests, grouped by their last recorded allocation after close.",
+    )
+    parser.add_argument(
+        "--exact-small",
+        type=int,
+        help="Limit small_collect to requests of exactly this size (1-32768).",
+    )
     args = parser.parse_args()
     base = {k: v for k, v in os.environ.items() if not k.startswith(PREFIX)}
     if (args.isolate_lexical or args.lexical_arena) and not args.read_repeats:
@@ -452,6 +513,10 @@ def main():
         )
     if args.scratch_arms and not args.filtered:
         parser.error("--scratch-arms requires --filtered")
+    if args.exact_small is not None and (
+        not 1 <= args.exact_small <= 32768 or "small_collect" not in args.cases
+    ):
+        parser.error("--exact-small requires small_collect and a size from 1 to 32768")
     if args.paired_admission and (not args.filtered or args.scratch_arms):
         parser.error("--paired-admission requires --filtered without --scratch-arms")
     if args.compare_geometry and (
@@ -474,6 +539,10 @@ def main():
             READ_REPEATS=str(args.read_repeats),
             IDLE_MS=str(args.idle_ms),
         )
+        if args.history:
+            config["HISTORY"] = "1"
+        if name == "small_collect" and args.exact_small is not None:
+            config["EXACT_SMALL"] = str(args.exact_small)
         if args.paired_admission:
             config["PAIRED"] = "1"
         if args.compare_geometry:
@@ -577,6 +646,8 @@ def main():
             raise ValueError(
                 "no observed serving checkpoint, increase --cycles or --rows"
             )
+        if args.history:
+            summary["page_history"] = history_summary(result.stdout.splitlines())
         if args.sites:
             summary["sites"] = site_totals(result.stdout.splitlines(), args.cycles)
         print(
