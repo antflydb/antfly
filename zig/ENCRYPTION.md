@@ -13667,6 +13667,38 @@ activation tests verified that both backup endpoints returned
 No backup was published. When the voter returned, the cluster accepted
 another write and completed the backup under the original ID.
 
+#### Protected tenant grant recovery
+
+The [operator restore test](e2e/antfly/test_tenant_failover.py) uses three
+metadata and three data processes. It stops the deployment, authenticates
+each data store with the CLI and registers the envelope digests outside
+the cold image. The issuer database and fixture keyrings also stay outside
+the image. Before reopening the restored files, the Raft and QuePaxa
+collectors reconcile the original pins against all three data roots.
+Each root has two table primaries, two change journals, two consensus
+WALs, two group projections, a root projection and a transaction session
+store. The test checks all 30 store IDs for uniqueness and scans the data
+roots for the grant key in raw and base64 forms.
+
+The fixture withdraws a grant after the backup. Restoring an older enabled
+row must not restore access. The operator changes the trusted gateway
+secret and grant epoch and checks that the old assertion and both restored
+grants fail. An independent ML-DSA-87 issuer then authorizes only the
+remaining reader. The test repeats reissue, revokes the second reader and
+checks denial again. It exercises SQL, point reads, a vector query, a saved
+document cursor and change polling on all three serving endpoints.
+
+Both protected cases passed locally with CLI SHA-256 prefix
+`babc762090d2805f`. This tests stopped deployment copies with the same
+paths and voter identities. It does not qualify host volume encryption,
+remote TLS, cloud recovery permissions or a change of topology.
+
+```sh
+ANTFLY_E2E_QUEPAXA=1 ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly" \
+  zig/e2e/antfly/.venv/bin/python -m pytest -q \
+  zig/e2e/antfly/test_tenant_failover.py::test_protected_tenant_operator_cluster_restore
+```
+
 #### Go SDK tenant snapshot recovery
 
 The [tenant snapshot probe](../go/pkg/sdk/tenant_backup_test.go) streams

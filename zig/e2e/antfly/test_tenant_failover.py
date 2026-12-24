@@ -187,6 +187,13 @@ def _tenant_cluster(request, monkeypatch, *, encrypted_root=None):
     elif mode in ("pgwire", "pgwire-rw"):
         cluster = PgwireBackupCluster(binary, {})
         cluster.writable = mode == "pgwire-rw"
+    elif mode == "raft-protected":
+        from test_backup_restore import _encrypted_frozen_cluster
+
+        work = request.getfixturevalue("tmp_path").resolve()
+        cluster, _ = _encrypted_frozen_cluster(
+            binary, monkeypatch, work, cluster_type=TenantCluster
+        )
     elif mode == "quepaxa-protected":
         # Always use private fixture keys, including on hosts with default rings.
         from test_backup_restore import _quepaxa_session_keys
@@ -4942,11 +4949,158 @@ def test_restored_grant_waits_for_readiness(monkeypatch):
         assert admin.get.call_count == 1
 
 
+def _tenant_replica_envelopes(cluster, groups, marker, work):
+    """Authenticate stopped stores before backup, then audit the restored image."""
+    from test_backup_restore import (
+        QuePaxaShard,
+        _assert_quepaxa_table_protection,
+        _quepaxa_application,
+        _raft_directory_inventory,
+        _raft_wal_directories,
+        _verify_directory_key,
+        file_sha256,
+        quepaxa_inventory,
+        raft_inventory,
+    )
+    from recovery_files import assert_no_cleartext, embedded_markers
+
+    def register(name, members):
+        rows = {
+            str(path / "directory.key"): dict(
+                owner=owner,
+                use="live",
+                sha256=receipt["sha256"],
+            )
+            for path, owner, receipt in members
+        }
+        path = work / f"approved-{name}.json"
+        with path.open("x") as output:
+            json.dump(dict(version=1, envelopes=rows), output)
+        return path, file_sha256(path).hex()
+
+    assert len(groups) == 2
+    markers = tuple(embedded_markers(marker))
+    roots = {
+        node: cluster.root / f"data-{node}-replicas" for node in cluster.data_node_ids
+    }
+    ids = {
+        node: (root / "root_identity.checkpoint").read_bytes()
+        for node, root in roots.items()
+    }
+    audits = []
+    if cluster.backend == "quepaxa":
+        inventory = []
+        stores = _assert_quepaxa_table_protection(
+            cluster, groups, markers, inventory=inventory
+        )
+        pin = register(
+            "quepaxa", ((path, owner, receipt) for path, owner, _, receipt in inventory)
+        )
+        voters = [
+            (str(node), root, ids[node][12:28].hex(), "WAL", "DATA", "PRIMARY")
+            for node, root in roots.items()
+        ]
+        first = next(iter(roots))
+        shards = [
+            QuePaxaShard(
+                group,
+                _quepaxa_application(
+                    roots[first] / QuePaxaShard.wal_path(group, first, 1), group
+                ),
+            )
+            for group in groups
+        ]
+        audits.append(
+            (
+                quepaxa_inventory.collect,
+                dict(
+                    incarnation=cluster.catalog_incarnation,
+                    members=list(roots),
+                    shards=shards,
+                    voters=voters,
+                    replica_envelopes_pin=pin,
+                ),
+            )
+        )
+    else:
+        stores = {}
+        scope = cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"]
+        # The Raft collector audits one group at a time. Shared root and
+        # session envelopes must match in both registrations.
+        for group in groups:
+            members = []
+            voters = []
+            for node, root in roots.items():
+                identity = ids[node]
+                ((wal, owner),) = _raft_wal_directories(root, node, [group], identity)
+                voters.append((wal.parent.parent, owner, scope))
+                for role, directories in _raft_directory_inventory(
+                    root, node, [group], identity
+                ):
+                    ring = Path(cluster.process_env[f"ANTFLY_RAFT_{role}_KEYRING"])
+                    for path, owner in directories:
+                        receipt = _verify_directory_key(
+                            cluster.cli_binary, path, owner, ring, role
+                        )
+                        members.append((path, owner, receipt))
+                        assert (
+                            stores.setdefault(owner, receipt["store_id"])
+                            == receipt["store_id"]
+                        )
+            audits.append(
+                (
+                    raft_inventory.collect,
+                    dict(
+                        voters=voters,
+                        members=list(roots),
+                        tables=[(root, "PRIMARY") for root, _, _ in voters],
+                        voter_profiles=[
+                            (root, "WAL", "DATA_SNAPSHOT") for root, _, _ in voters
+                        ],
+                        apply_profiles=[(root, "DATA") for root, _, _ in voters],
+                        replica_envelopes_pin=register(f"raft-{group}", members),
+                    ),
+                )
+            )
+        for root in roots.values():
+            assert_no_cleartext(root, markers)
+    assert len(stores) == len(set(stores.values())) == 3 * (2 + 4 * len(groups))
+
+    def check_restore():
+        # Only the database directories are rolled back. Registrations,
+        # wrapping keys and the authority database stay outside the image.
+        for collect, options in audits:
+            collect(**options)
+        for root in roots.values():
+            assert_no_cleartext(root, markers)
+
+    return check_restore
+
+
+@pytest.mark.parametrize(
+    "tenant_cluster",
+    ["raft-protected", _quepaxa_case("quepaxa-protected")],
+    indirect=True,
+)
+def test_protected_tenant_operator_cluster_restore(
+    tenant_cluster, tmp_path, monkeypatch
+):
+    _operator_cluster_restore(
+        tenant_cluster, tmp_path, monkeypatch, live=True, protected=True
+    )
+
+
 @pytest.mark.parametrize("live", [False, True], ids=["offline", "live"])
 def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, live):
+    _operator_cluster_restore(
+        tenant_cluster, tmp_path, monkeypatch, live=live, protected=False
+    )
+
+
+def _operator_cluster_restore(c, tmp_path, monkeypatch, *, live, protected):
     """Restore the entire stopped deployment to the same node and path identities."""
-    c = tenant_cluster
-    endpoints = _install_document_cluster(c, 2)
+    endpoints = _install_document_cluster(c, 2, documents=protected)
+    column = "account" if protected else "tenant_id"
     image = tmp_path / "image"
     if live:
         import tenant_grant_authority as authority
@@ -4973,18 +5127,86 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
     revoked = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
     withdrawals = {revoked: {"enabled": False, "revision": 1}}
 
-    def verify(endpoints, *, withdrawn):
+    cursors = {}
+
+    def verify_document(base, tenant, allowed):
+        key = _native_key(tenant, "a")
+        headers = _headers(tenant, "tenant_docs")
+        table = base + "/tables/tenant_docs"
+
+        def check(method, url, **kwargs):
+            def read():
+                response = requests.request(
+                    method,
+                    url,
+                    headers=headers,
+                    timeout=15,
+                    allow_redirects=False,
+                    **kwargs,
+                )
+                if response.status_code == 503 or retryable_snapshot_conflict(response):
+                    assert key not in response.text
+                    return None
+                assert response.status_code == (200 if allowed else 403), (
+                    tenant,
+                    url,
+                    response.status_code,
+                    response.text[:180],
+                )
+                if not allowed:
+                    assert key not in response.text
+                    assert not {"rows", "responses", "label", "_source"}.intersection(
+                        response.json()
+                    )
+                return response.json()
+
+            result = wait_until(
+                read, timeout_s=30, ready_when=lambda value: value is not None
+            )
+            assert result is not None, (tenant, url)
+            return result
+
+        row = check("GET", table + "/documents/" + key.replace("/", "%2F"))
+        page = check(
+            "POST", table + "/query", json={"fields": ["label"], "vector": [1, 0]}
+        )
+        check(
+            "POST",
+            base + "/sql",
+            json={
+                "statement": "POLL TENANT CHANGES $1 ON $2",
+                "parameters": [{"after": 0}, "tenant_docs"],
+            },
+        )
+        if allowed:
+            if tenant not in cursors:
+                plain = check("POST", table + "/query", json={"fields": ["label"]})
+                cursors[tenant] = plain["responses"][0]["hits"]["hits"][0]["_sort"]
+                assert cursors[tenant] == [key]
+            assert row["account"] == row["label"] == tenant
+            hits = page["responses"][0]["hits"]
+            assert hits["total"]["value"] == 1
+            assert hits["hits"][0]["_source"] == {"label": tenant}
+        else:
+            # A cursor issued before restore must not revive a revoked read.
+            check(
+                "POST",
+                table + "/query",
+                json={"fields": ["label"], "search_after": cursors[tenant]},
+            )
+
+    def verify(endpoints, *, withdrawn, deny_all=False):
         def read(base, tenant):
             response = requests.post(
                 base + "/sql",
                 headers=_headers(tenant, "tenant_docs"),
-                json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
+                json={"statement": f"SELECT {column}, label FROM tenant_docs"},
                 timeout=15,
             )
             if response.status_code == 503 or retryable_snapshot_conflict(response):
                 assert "rows" not in response.json()
                 return False
-            if tenant == "ungranted" or (tenant == "t0" and withdrawn):
+            if deny_all or tenant == "ungranted" or (tenant == "t0" and withdrawn):
                 assert response.status_code == 403 and "rows" not in response.json()
             else:
                 assert response.status_code == 200, response.text[:200]
@@ -4994,6 +5216,10 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
         for base in endpoints:
             for tenant in ("t0", "t1", "ungranted"):
                 assert wait_until(lambda b=base, t=tenant: read(b, t), timeout_s=30)
+                if protected and tenant != "ungranted":
+                    verify_document(
+                        base, tenant, not deny_all and (tenant == "t1" or not withdrawn)
+                    )
 
     def quiesce():
         c.assert_processes_alive()
@@ -5016,7 +5242,13 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
         c._start()
 
     verify(endpoints, withdrawn=False)
+    if protected:
+        from test_backup_restore import _placed_raft_groups
+
+        groups = _placed_raft_groups(c)
     quiesce()
+    if protected:
+        check_restore = _tenant_replica_envelopes(c, groups, revoked.encode(), tmp_path)
     # Exclude only the fixture's open stdout/stderr handles. Preserve all
     # database files, including any storage or replication logs.
     process_logs = set(c.metadata_log_paths + c.data_log_paths)
@@ -5044,6 +5276,8 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
                 continue
             shutil.move(path, retired / path.name)
         shutil.copytree(image, c.root, dirs_exist_ok=True)
+        if protected:
+            check_restore()
         config = json.loads(c.config_path.read_text())
         epoch = secrets.randbits(62) + 1
         config["tenant_isolation"]["grant_epoch"] = epoch
@@ -5064,11 +5298,11 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
             denied = requests.post(
                 base + "/sql",
                 headers=previous,
-                json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
+                json={"statement": f"SELECT {column}, label FROM tenant_docs"},
                 timeout=15,
             )
             assert denied.status_code in (401, 403) and "rows" not in denied.json()
-        _assert_archived_grants_denied(endpoints, ("t0", "t1"))
+        verify(endpoints, withdrawn=True, deny_all=True)
         issuer = (db, *stack.enter_context(live_issuer(tmp_path, db))) if live else None
         reconcile = _reissue_current_grants(c, admin, ("t1",), epoch, issuer)
         verify(endpoints, withdrawn=True)
@@ -5082,7 +5316,7 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
         )
         with pytest.raises(RuntimeError, match="issuer" if live else "grant changed"):
             reconcile()
-        _assert_archived_grants_denied(endpoints, ("t0", "t1"))
+        verify(endpoints, withdrawn=True, deny_all=True)
         c.assert_processes_alive()
 
 
