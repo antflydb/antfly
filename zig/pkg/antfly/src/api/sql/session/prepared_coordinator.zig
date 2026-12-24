@@ -1901,13 +1901,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     };
     const seal: transactions.ExternalPreparationSeal = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
     if (context.sql_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
-    // Participant deadlines use platform monotonic time. Convert the
-    // request's remaining budget before sealing and share that deadline
-    // across preparation, abort delivery and decision recovery.
-    const participant_options: distributed.ExecuteOptions = .{
-        .fanout_io = server.sharedApiIo(),
-        .external_deadline_ns = (try context.platformDeadline()).deadline_ns,
-    };
+    const participant_options = try preparationOptions(server, context);
     var plan = (try server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard)) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
     const bytes = plan.external_seal;
@@ -1988,6 +1982,15 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         .committed_repair_required => .committed_repair_required,
         .unknown => unreachable,
     }, .reconciliation_id = id };
+}
+
+// Convert before sealing. Explicit PREPARE and session COMMIT must
+// bound lock preparation and participant delivery by the same caller clock.
+fn preparationOptions(server: *http.ApiHttpServer, context: local.api_operation.RequestContext) !distributed.ExecuteOptions {
+    return .{
+        .fanout_io = server.sharedApiIo(),
+        .external_deadline_ns = (try context.platformDeadline()).deadline_ns,
+    };
 }
 
 /// Session ownership, current schema/RLS, predicates and FK/UNIQUE preparation
@@ -2148,11 +2151,12 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
     const now = @import("antfly_platform").time.realtimeNs();
     const identity: registry.Identity = .{ .history_completion = if (cohort.history) |history| history.plan.admission else null, .lock_scope = if (root.context.sql_command_fence) |fence| .{ .backend = fence.backend, .command = fence.command } else null, .session = .{ .owner_node_id = server.localSessionNodeId(), .connection_id = state.connection_id, .standalone = cut.standalone }, .gid = command.gid, .database_id = source.database_id, .native_service = root.context.native_service, .principal = actor.principal(), .txn_id = id, .operation_id = operation_id, .metadata_incarnation = std.fmt.bytesToHex(cut.incarnation, .lower), .begin_timestamp = info.begin_timestamp, .expires_at_unix_ns = try std.math.add(u64, now, 5 * std.time.ns_per_min), .plan_digest = try registry.planDigest(encoded), .manifest_digest = try registry.manifestDigest(scratch, cohort.manifest, std.fmt.bytesToHex(cut.incarnation, .lower)) };
     const seal: transactions.ExternalPreparationSeal = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
+    const participant_options = try preparationOptions(server, root.context);
     var plan = (try server.txn_sessions.sealExternalEncodedExecutionPlan(server.alloc, id, seal, encoded)) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
     sealed = true;
     root.outcome_transaction_id = std.fmt.bytesToHex(id, .lower);
-    _ = cohort.prepare(scratch, transport.worker(), source.authority(), identity, .{ .fanout_io = server.sharedApiIo() }) catch |err| {
+    _ = cohort.prepare(scratch, transport.worker(), source.authority(), identity, participant_options) catch |err| {
         // A definite original rejection can close immediately. An admitted
         // cohort remains metadata-owned recovery debt, never ordinary abort.
         const owned_seal = (try server.txn_sessions.externalPreparationSeal(server.alloc, id)) orelse return error.SqlTransactionOutcomeUnknown;
