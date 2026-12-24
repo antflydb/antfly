@@ -4022,6 +4022,15 @@ const QuePaxaWorkHandoff = struct {
         };
         const destination_replica = destinations[1].replica;
         const destination_application = destination_replica.peer.log.config.application;
+        const identity = @import("replication/quepaxa_table_identity.zig");
+        try std.testing.expectEqual(destination_application, try identity.splitDestination(binding.metadata_group, binding.metadata_incarnation, binding.table_id, binding.table, split.reservation, destination_group));
+        try std.testing.expect(destination_application != try binding.applicationId());
+        var stale = split.reservation;
+        stale.attempt_epoch += 1;
+        try std.testing.expect(destination_application != try identity.splitDestination(binding.metadata_group, binding.metadata_incarnation, binding.table_id, binding.table, stale, destination_group));
+        try std.testing.expect(request.scope.matchesDestination(binding.metadata_group, binding.table_id, destination_group, split.reservation));
+        try std.testing.expect(!request.scope.matchesDestination(binding.metadata_group, binding.table_id, destination_group, stale));
+        try std.testing.expect(!request.scope.matchesDestination(binding.metadata_group, binding.table_id, group, split.reservation));
         try std.testing.expect(destinations[1].host.route(destination_group) == .unavailable);
         try std.testing.expect(destinations[1].host.publicVoters(destination_group, 1) == null);
         var forged = owner;
@@ -4055,6 +4064,24 @@ const QuePaxaWorkHandoff = struct {
         try destinations[2].replica.mount.publishSplitDestination(a, owner, tables[0]);
         try std.testing.expect(destinations[2].host.route(destination_group) == .mounted);
         try destinations[2].expectRowInGroup(io, destination_group, "doc:z", "{\"count\":9}");
+
+        // The legacy table may now migrate. Admission must certify the
+        // public split application's prefix, without rewriting its genesis.
+        network.isolated.store(0, .release);
+        const destination_owner = destinations[1].bound.owner;
+        var read: mounted.TableHost.StatementRead = .{
+            .owner = destination_owner,
+            .table = binding.table,
+            .descriptor = try destination_owner.loadDescriptorWithDeadline(a, destination_group, binding.table, null),
+            .fence = right_fence,
+            .participant = null,
+            .deadline_ns = std.math.maxInt(u64),
+        };
+        defer read.descriptor.deinit(a);
+        _ = try destinations[1].table_host.acquireWork(destination_group, .none);
+        const baseline = try destinations[1].table_host.observeBaseline(read);
+        try std.testing.expectEqual(destination_application, baseline.config.application);
+        try std.testing.expect(baseline.index > publication.cut.index);
     }
 
     fn runMergeReceiver(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
@@ -5820,6 +5847,25 @@ const QuePaxaWorkHandoff = struct {
             const retired = try successor.observeStatement(probe_request);
             try std.testing.expect(retired.observed.participant.?.retired != 0);
             try std.testing.expectEqual(durable.proof.applied_index + 2, retired.proof.applied_index);
+            try voters[1].expectRow(io, "{\"count\":6}");
+
+            // A lost claim reply cannot cost another slot. The work
+            // decision and native visibility both advance once, even when
+            // the original work owner is unreachable.
+            network.isolated.store(members[0].node_id, .release);
+            voters[1].apply.test_faults.work_reply_lost_once_at_index = retired.proof.applied_index + 1;
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, successor.claimWork(group, suspended.generation, .none));
+            try std.testing.expectEqual(null, voters[1].apply.test_faults.work_reply_lost_once_at_index);
+            const claimed = try successor.claimWork(group, suspended.generation, .none);
+            try std.testing.expectEqual(retired.proof.applied_index + 1, claimed.generation);
+            try std.testing.expectEqualDeep(claimed, try successor.claimWork(group, suspended.generation, .none));
+            const observed = try successor.observeStatement(request);
+            try std.testing.expectEqual(claimed.generation, observed.proof.applied_index);
+            try std.testing.expectEqual(claimed.generation, observed.observed.progress.progress.position.index);
+            try std.testing.expectEqual(retired.observed.progress.progress.closed, observed.observed.progress.progress.closed);
+            network.isolated.store(0, .release);
+            try std.testing.expectError(error.ShardWorkChanged, original.acquireWork(group, .none));
+            try std.testing.expectEqualDeep(claimed, try successor.acquireWork(group, .none));
             try voters[1].expectRow(io, "{\"count\":6}");
             return;
         }

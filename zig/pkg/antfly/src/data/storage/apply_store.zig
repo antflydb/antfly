@@ -3329,6 +3329,11 @@ pub const ApplyStore = struct {
                         const target = try record.forEntry(owner.group, .{ .term = entry.term, .index = entry.index });
                         var stamped = try @import("../statement_entry.zig").decode(alloc, target, entry.data);
                         defer stamped.deinit(alloc);
+                        if (shard_work.Claim.isStatement(entry.data)) {
+                            const floor = @import("../../common/data_raft_protocol.zig").mounted_timeline_batch_floor;
+                            if (try shard_state_store.currentRaftBatchProtocolVersion(owner.store, alloc, owner.group) < floor)
+                                try operations.append(alloc, .{ .set_raft_batch_protocol = floor });
+                        }
                         if (stamped.source) |step| {
                             if (!std.meta.eql(step.prior, record.logical_digest)) return error.InvalidTimelineOwner;
                             if (operations.items.len != 0 or invalidate_projection) return error.SplitSourceProjectionNotReady;
@@ -3452,7 +3457,7 @@ pub const ApplyStore = struct {
         var next: ?shard_work.Assignment = null;
         for (entries) |entry| {
             if (entry.index <= applied or entry.entry_type != .normal) continue;
-            const claim = (try shard_work.Claim.decode(entry.data)) orelse continue;
+            const claim = (try shard_work.Claim.entry(entry.data) orelse continue).claim;
             if (key == null) {
                 key = try workAssignmentKey(&key_buf, group_id);
                 next = try loadWorkAssignment(store, alloc, key.?);

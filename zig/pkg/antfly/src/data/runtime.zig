@@ -1491,6 +1491,7 @@ pub const RaftTableApplyStateMachine = struct {
         applied_index_publication_failure_once: bool = false,
         document_apply_attempts: usize = 0,
         document_apply_successes: usize = 0,
+        work_reply_lost_once_at_index: ?u64 = null,
         history_reply_lost_once_at_index: ?u64 = null,
         source_plan_reply_lost_once_at_index: ?u64 = null,
         source_scope_reply_lost_once_at_index: ?u64 = null,
@@ -24893,7 +24894,7 @@ pub const DataServer = struct {
                     var budget = source.budget(null);
                     budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = until });
                     budget.cancellation = context.cancellation;
-                    var statement_fence = try captureQuePaxaWriteFence(alloc, source, group_id, table_name, budget);
+                    var statement_fence = try captureShardWriteFence(alloc, source, group_id, table_name, budget);
                     if (statement_fence.statement_timeline == null) return error.InvalidBatchRequest;
                     statement_fence.admission_deadline_ns = until;
                     statement_fence.admission_deadline_io = null;
@@ -27224,7 +27225,7 @@ pub const DataServer = struct {
         }
     };
 
-    fn captureShardWriteFence(alloc: std.mem.Allocator, source: antfly.public_api.table_catalog.CatalogSource, group: u64, table: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.CatalogRouteFence {
+    pub fn captureShardWriteFence(alloc: std.mem.Allocator, source: antfly.public_api.table_catalog.CatalogSource, group: u64, table: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.CatalogRouteFence {
         var routing = (try antfly.public_api.table_catalog.tableRoutingSnapshotForWriteWithBudget(alloc, source, table, budget)) orelse return error.TableNotFound;
         defer routing.deinit(alloc);
         for (routing.ranges) |range| {

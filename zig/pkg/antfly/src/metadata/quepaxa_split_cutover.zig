@@ -51,6 +51,11 @@ pub const Scope = struct {
             protocol.quepaxa_split_successor_cutover_version;
     }
 
+    pub fn matchesDestination(self: Scope, group: u64, table: u64, destination: u64, proof: placement.SplitReservation) bool {
+        return self.metadata_group == group and self.table_id == table and
+            self.destination_group == destination and std.meta.eql(self.reservation, proof);
+    }
+
     pub fn validate(self: Scope) !void {
         try group_ids.requireDataGroupId(self.destination_group);
         try self.reservation.validate(self.destination_group);

@@ -1282,7 +1282,10 @@ pub fn encode(a: std.mem.Allocator, target: Target, payload: Stamp.Payload, inco
 /// Fast dispatch for the canonical internal wire shape. The strict
 /// decoder still verifies every field and the independent binding.
 /// Noncanonical forms are rejected by the legacy envelope parser.
+const WorkClaim = @import("quepaxa_work.zig").Claim;
+
 pub fn looksLikeEntry(bytes: []const u8) bool {
+    if (WorkClaim.isStatement(bytes)) return true;
     if (sourceControl(bytes) or sealAction(bytes) != null) return true;
     const tagged = @import("../replication/request_identity.zig").admittedFields(bytes) catch return false;
     const data = tagged orelse if (bytes.len > 0 and bytes[0] == '{') bytes[1..] else return false;
@@ -1302,6 +1305,15 @@ pub fn looksLikeEntry(bytes: []const u8) bool {
 }
 
 pub fn decode(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned {
+    if (WorkClaim.isStatement(bytes)) {
+        if (bytes.len > max_bytes) return error.InvalidReplicatedBatch;
+        const work = (try WorkClaim.entry(bytes)) orelse return error.InvalidShardWorkClaim;
+        // Do not recurse through work, source or identity wrappers.
+        var owned = try decodeCommand(a, target, work.close orelse return error.InvalidShardWorkClaim);
+        errdefer owned.deinit(a);
+        if (!owned.closes_frontier) return error.InvalidShardWorkClaim;
+        return owned;
+    }
     if (try @import("../replication/request_identity.zig").admittedFields(bytes)) |fields| {
         if (bytes.len > max_bytes or !looksLikeEntry(bytes)) return error.InvalidReplicatedBatch;
         const plain = try std.mem.concat(a, u8, &.{ "{", fields });
@@ -1456,6 +1468,21 @@ pub fn checkOrderedEnvelope() !void {
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, nested));
     const plain_close = try encode(a, target, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(15) }, null);
     defer a.free(plain_close);
+    {
+        const claim = WorkClaim{ .previous = 8, .node = 2 };
+        const work = try claim.atStatement(a, plain_close);
+        defer a.free(work);
+        try std.testing.expect(looksLikeEntry(work));
+        try std.testing.expectEqualDeep(claim, (try WorkClaim.entry(work)).?.claim);
+        try std.testing.expectEqualDeep(claim, (try WorkClaim.entry(&claim.encode())).?.claim);
+        try std.testing.expectError(error.InvalidShardWorkClaim, decode(a, target, work[0..12]));
+        var entry = try decode(a, target, work);
+        defer entry.deinit(a);
+        try std.testing.expect(entry.closes_frontier and entry.rows == null);
+        const invalid = try claim.atStatement(a, encoded);
+        defer a.free(invalid);
+        try std.testing.expectError(error.InvalidShardWorkClaim, decode(a, target, invalid));
+    }
     const tagged_close = try identities.addToBatch(a, @splat(8), plain_close);
     defer a.free(tagged_close);
     try std.testing.expectError(error.InvalidReplicatedBatch, decode(a, target, tagged_close));

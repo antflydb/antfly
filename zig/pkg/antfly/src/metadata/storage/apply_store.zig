@@ -36439,14 +36439,25 @@ pub const ApplyStore = struct {
         var buf: [256]u8 = undefined;
         if (try stagingGet(txn, try nativeReturnCutoverKey(&buf, group, shard)) != null) return false;
         const genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, group, shard) orelse return false).value;
-        if (genesis.table_id != binding.table or genesis.fk_reservation != null or
-            genesis.split_reservation != null or genesis.restore_reservation != null) return false;
+        if (genesis.table_id != binding.table or genesis.fk_reservation != null or genesis.restore_reservation != null) return false;
         const range = try decodeRangeRecord(a, (try stagingGet(txn, try rangeKeyForGroup(&buf, group, shard))) orelse return false);
         if (range.table_id != binding.table or range.group_id != shard) return false;
         const table = try decodeTableRecord(a, (try stagingGet(txn, try tableKeyForGroup(&buf, group, binding.table))) orelse return false);
         if (table.table_id != binding.table) return false;
-        const application = try @import("../../replication/quepaxa_table_identity.zig").routed(group, incarnation, binding.table, table.name);
+        const identity = @import("../../replication/quepaxa_table_identity.zig");
         const active = try self.latestQuePaxaSuccessorCutTxn(txn, group, shard);
+        // Genesis persists while the destination is private. Only the
+        // committed cutover makes that same application a statement voter.
+        const application = if (genesis.split_reservation) |proof| blk: {
+            if (active != null or range.range_id != shard) return false;
+            const raw = (try stagingGet(txn, try quepaxaSplitPublicationKey(&buf, group, shard))) orelse return false;
+            const publication = try quepaxa_split_cutover.Command.decode(a, raw);
+            defer publication.deinit();
+            const scope = publication.value.scope;
+            if (!scope.matchesDestination(group, binding.table, shard, proof) or
+                !std.meta.eql(scope.metadata_incarnation, incarnation)) return false;
+            break :blk try identity.splitDestination(group, incarnation, binding.table, table.name, proof, shard);
+        } else try identity.routed(group, incarnation, binding.table, table.name);
         const epoch = if (active) |cut| std.math.add(u64, cut.predecessor_epoch, 1) catch return false else 1;
         if (binding.config.application != application or binding.config.epoch != epoch) return false;
         if (try stagingGet(txn, try quepaxaSuccessorPlanKey(&buf, group, shard, epoch)) != null) return false;
@@ -60114,8 +60125,7 @@ pub const ApplyStore = struct {
         const parsed = try quepaxa_split_cutover.Command.decode(a, raw);
         defer parsed.deinit();
         const scope = parsed.value.scope;
-        if (scope.metadata_group != metadata_group or scope.destination_group != genesis.group_id or
-            scope.table_id != genesis.table_id or !std.meta.eql(scope.reservation, proof) or
+        if (!scope.matchesDestination(metadata_group, genesis.table_id, genesis.group_id, proof) or
             !try metadataIncarnationMatchesTxn(txn, metadata_group, scope.metadata_incarnation))
             return error.InvalidQuePaxaSplitCutover;
         return .{ .scope = scope, .cut = parsed.value.destination.cut };
@@ -64528,6 +64538,76 @@ test "native Raft return cutover atomically replaces placement and survives a sn
     try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, observation, .{}));
     try store.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = enrollment });
     try store.verifyMountedStatementOwner(metadata_group, table_id, group, challenge, observation, .{});
+    // Exercise statement enrollment against a staged split image. The
+    // original voter roots and roster are unchanged. Neither the original
+    // routed identity nor a private or stale reservation can authorize it.
+    {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const tmp_alloc = scratch.allocator();
+        var txn = try store.store.beginWriteTxn();
+        defer txn.abort();
+        var key: [256]u8 = undefined;
+        var genesis = (try RaftApplyStore.loadQuePaxaPlacementGenesisTxn(tmp_alloc, &txn, metadata_group, group)).?.value;
+        const reservation = initial_placement.SplitReservation{ .transition_id = 97, .attempt_epoch = 1, .source_group_id = group - 1 };
+        genesis.split_reservation = reservation;
+        try txn.put(try placementGenesisKeyForGroup(&key, metadata_group, group), try std.json.Stringify.valueAlloc(tmp_alloc, genesis, .{}));
+        try txn.put(try rangeKeyForGroup(&key, metadata_group, group), try encodeRangeRecord(tmp_alloc, .{
+            .table_id = table_id,
+            .group_id = group,
+            .range_id = group,
+            .start_key = "m",
+            .doc_identity_shard_id = group - 1,
+            .doc_identity_range_id = group - 1,
+        }));
+        try txn.put(try rangeKeyForGroup(&key, metadata_group, group - 1), try encodeRangeRecord(tmp_alloc, .{
+            .table_id = table_id,
+            .group_id = group - 1,
+            .range_id = group - 1,
+            .start_key = "",
+            .end_key = "m",
+        }));
+        var split_fence: TableTransitionFence = .{ .generation = 5 };
+        try split_fence.range_membership.add(group - 1);
+        try split_fence.range_membership.add(group);
+        var encoded_fence: [table_transition_fence_encoded_len]u8 = undefined;
+        encodeTableTransitionFence(&encoded_fence, split_fence);
+        try txn.put(try tableTransitionFenceKeyForGroup(&key, metadata_group, table_id), &encoded_fence);
+        const ranked = @import("antfly_local_sources").storage_statement_read_fence.RankedRead;
+        var split_route = candidate;
+        split_route.shard = group - 1;
+        split_route.range = group - 1;
+        split_route.bounds = ranked.rangeDigest("m", "");
+        split_route.quepaxa.?.application = try identity.splitDestination(metadata_group, incarnation, table_id, "docs", reservation, group);
+        try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, split_route) == null);
+        const quorum = quepaxa_split_cutover.Quorum{
+            .cut = .{ .index = 9, .digest = @splat(7) },
+            .receipts = .{ .{ .node_id = 1, .signature = @splat(1) }, .{ .node_id = 2, .signature = @splat(2) } },
+        };
+        var publication = quepaxa_split_cutover.Command{
+            .scope = .{ .metadata_group = metadata_group, .metadata_incarnation = incarnation, .table_id = table_id, .reservation = reservation, .destination_group = group, .sequence = 0 },
+            .source = quorum,
+            .destination = quorum,
+        };
+        const publication_key = try quepaxaSplitPublicationKey(&key, metadata_group, group);
+        publication.scope.reservation.attempt_epoch += 1;
+        try txn.put(publication_key, try std.json.Stringify.valueAlloc(tmp_alloc, publication, .{}));
+        try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, split_route) == null);
+        publication.scope.reservation = reservation;
+        try txn.put(publication_key, try std.json.Stringify.valueAlloc(tmp_alloc, publication, .{}));
+        try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, candidate) == null);
+        var routed_only = split_route;
+        routed_only.quepaxa = candidate.quepaxa;
+        try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, routed_only) == null);
+        const public_key = try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, split_route);
+        try std.testing.expectEqual(roots[0].public_key, public_key.?);
+        var cover = [_]statement_activation.Range{ split_route, split_route };
+        cover[0].group = group - 1;
+        cover[0].bounds = ranked.rangeDigest("", "m");
+        try std.testing.expect(try RaftApplyStore.statementCoverTxn(a, &txn, metadata_group, incarnation, table_id, &cover, &.{}, .{}, false, null, null) != null);
+        cover[1].range = group;
+        try std.testing.expect(try RaftApplyStore.statementCoverTxn(a, &txn, metadata_group, incarnation, table_id, &cover, &.{}, .{}, false, null, null) == null);
+    }
     try std.testing.expectError(error.InvalidTimelineOwner, store.verifyMountedStatementOwner(metadata_group, table_id, group, @splat(48), observation, .{}));
     var stale_prefix = observation.quepaxa.?;
     stale_prefix.config.roster[0] ^= 1;

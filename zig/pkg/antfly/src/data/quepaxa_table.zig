@@ -467,7 +467,7 @@ pub const TableHost = struct {
         const logical = plan.logicalDigest();
         const cut = try observe(entry.work.ptr, &read, .{ .drained = logical });
         if (cut.authority != .drain or !std.meta.eql(cut.authority.drain, logical) or
-            cut.batch_protocol < protocol.mounted_timeline_batch_floor) return error.InvalidTimelineOwner;
+            cut.batch_protocol < protocol.mounted_baseline_batch_floor) return error.InvalidTimelineOwner;
         mounted_range.placement = cut.placement;
         mounted_range.primary_root = cut.primary_root;
         mounted_range.quepaxa = cut.config;
@@ -1719,7 +1719,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
-            if (checkpoint.owner != self.apply or self.binding.split_binding != null) return error.InvalidTimelineOwner;
+            if (checkpoint.owner != self.apply or !self.publicServing()) return error.InvalidTimelineOwner;
             const group = read.fence.route.group_id;
             const before = try observeMountedStatement(ptr, read);
             const proof = before.proof.quepaxa orelse return error.InvalidTimelineOwner;
@@ -1782,7 +1782,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn captureBaseline(self: *Self, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix, drain: ?[32]u8) !TableHost.BaselineCut {
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
-            if (checkpoint.owner != self.apply or self.binding.split_binding != null) return error.InvalidTimelineOwner;
+            if (checkpoint.owner != self.apply or !self.publicServing()) return error.InvalidTimelineOwner;
             const quorum = try self.statementWait(read);
             // Raising the decoder floor requires every voter. Reading an
             // already sealed drain only requires a capable local decoder
@@ -1820,7 +1820,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (held.applied_index != index or held.installed() or held.receiver != null or held.source_scope != null)
                 return error.InvalidTimelinePosition;
             if (!std.meta.eql(held.statement_drain, drain)) return error.InvalidTableTransitionFence;
-            if (drain != null and active < protocol.mounted_timeline_batch_floor) return error.UnsupportedRaftBatchProtocolVersion;
+            if (drain != null and active < protocol.mounted_baseline_batch_floor) return error.UnsupportedRaftBatchProtocolVersion;
             // Cold recovery may briefly own the apply latch. Only retry
             // contention within the original observation budget. Each
             // attempt releases its native lease before yielding. The final
@@ -1864,11 +1864,32 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return captureMountedStatement(ptr, read, null);
         }
 
+        const MountedProposal = struct {
+            target: @import("statement_entry.zig").Target,
+            active: u16,
+        };
+
+        fn mountedProposal(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, prefix: Peer.AppliedPrefix, floor: u16) !MountedProposal {
+            const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
+            if (checkpoint.owner != self.apply or !self.publicServing()) return error.InvalidTimelineOwner;
+            const group = read.fence.route.group_id;
+            const config = prefix.config;
+            const member = try checkpoint.placementFor(group, config.epoch, read.fence);
+            if (member.node != config.node or !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, try Activation.QuePaxaConfig.init(config.epoch, config.application, &config.members))) return error.InvalidTimelineOwner;
+            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const active = try projection.raftBatchProtocolVersionForRequest(group);
+            if (active < floor or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
+            const commands = @import("statement_entry.zig");
+            const target = commands.Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            const installed = try projection.installedStatementRoute(alloc, group);
+            defer installed.deinit();
+            if (!std.meta.eql(try installed.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
+            return .{ .target = target, .active = active };
+        }
+
         fn submitMountedStatement(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, expected: *const TableHost.StatementCut, action: TableHost.StatementAction) !u64 {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
-            const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
-            if (checkpoint.owner != self.apply or self.binding.split_binding != null) return error.InvalidTimelineOwner;
             const group = read.fence.route.group_id;
             const quorum = try self.statementWait(read);
             var prefix: Peer.AppliedPrefix = undefined;
@@ -1876,19 +1897,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             current.proof.quepaxa.?.mount_generation = expected.proof.quepaxa.?.mount_generation;
             if (!std.meta.eql(current.proof, expected.proof) or !std.meta.eql(current.observed.progress.binding, expected.observed.progress.binding) or
                 !std.meta.eql(current.observed.participant, expected.observed.participant)) return error.PrefixChanged;
-            const config = prefix.config;
-            const member = try checkpoint.placementFor(group, config.epoch, read.fence);
-            if (member.node != config.node or !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, try Activation.QuePaxaConfig.init(config.epoch, config.application, &config.members))) return error.InvalidTimelineOwner;
-            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            const active = try projection.raftBatchProtocolVersionForRequest(group);
-            if (active < protocol.mounted_timeline_batch_floor or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
+            const proposal = try self.mountedProposal(alloc, read, prefix, protocol.mounted_baseline_batch_floor);
+            const target = proposal.target;
+            const active = proposal.active;
             const commands = @import("statement_entry.zig");
             const admission = @import("statement_close.zig");
-            const target = commands.Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
-            const installed = try projection.installedStatementRoute(alloc, group);
-            defer installed.deinit();
-            if (!std.meta.eql(try installed.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
-            const timeline = installed.value.fence.statement_timeline orelse return error.MissingTimelineBaseline;
+            const timeline = read.fence.statement_timeline orelse return error.MissingTimelineBaseline;
             const now = try admission.Admission.atPrefix(group, timeline, current.proof);
             const probe = current.observed.progress;
             if (action == .mutation) {
@@ -1909,7 +1923,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (try self.peer.committedRequest(alloc, request.id)) |original| {
                     defer original.content.deinit(alloc);
                     if (original.index > prefix.cut.index) return error.PrefixChanged;
-                    var replay_admission = try self.admitStatement(alloc, read, action, target);
+                    var replay_admission = try self.admitStatement(alloc, read, &action.mutation.rows, target);
                     defer replay_admission.deinit();
                     if (!std.meta.eql(try request_identity.fromAdmitted(original.content.bytes()), @as(?request_identity.Digest, request.digest)))
                         return error.RequestConflict;
@@ -1939,12 +1953,20 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const id = if (identity) |request| request.id else random.int(u128) | 1;
+            return self.chooseStatement(alloc, read, if (action == .mutation) &action.mutation.rows else null, target, quorum, prefix, id, bytes, random);
+        }
+
+        fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, id: anytype, bytes: []const u8, random: std.Random) !u64 {
+            // Work nonces are slot-bound. Ordinary commands carry a stable
+            // request ID. Dispatch and verify with the same digest family.
+            const slot_bound = @TypeOf(id) == u64;
+            comptime std.debug.assert(slot_bound or @TypeOf(id) == u128);
             const index = chosen: {
-                var gate = self.admitStatement(alloc, read, action, target) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+                var gate = self.admitStatement(alloc, read, mutation, target) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
                 defer gate.deinit();
                 _ = try quorum.nextWait();
                 var dispatched = false;
-                break :chosen quorum.runTracked(.row, Peer.chooseAtPrefix, .{
+                break :chosen quorum.runTracked(.row, if (slot_bound) Peer.chooseSlotBoundAtPrefix else Peer.chooseAtPrefix, .{
                     self.peer, prefix, id, bytes, random, self.max_rounds,
                 }, &dispatched) catch |err| switch (err) {
                     error.PrefixChanged => return err,
@@ -1964,26 +1986,26 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 };
                 break;
             }
-            const outcome = self.peer.commandResult(index, id, bytes, self.sink) catch return error.RaftBatchWriteOutcomeUnknown;
+            const outcome = (if (slot_bound) self.peer.slotBoundCommandResult(index, id, bytes, self.sink) else self.peer.commandResult(index, id, bytes, self.sink)) catch return error.RaftBatchWriteOutcomeUnknown;
             _ = try outcome.requireSuccess();
             return index;
         }
 
-        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, action: TableHost.StatementAction, target: @import("statement_entry.zig").Target) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
+        fn admitStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target) !writes.ProvisionedTableWriteSource.RoutedWriteAdmission {
             // The local baseline can precede metadata publication. Require
             // the currently published route even on the first mutation.
             const source = &self.apply.write_source;
             const remaining = read.deadline_ns -| @import("antfly_platform").time.monotonicNs();
             if (remaining == 0) return error.DeadlineExceeded;
             const deadline = source.catalog.budget(null).nowNs() +| remaining;
-            const rows = if (action == .mutation) action.mutation.rows else types.BatchRequest{};
+            const rows = if (mutation) |value| value.* else types.BatchRequest{};
             var gate = try source.acquireProposalAdmission(alloc, read.table, read.fence, deadline, read.cancellation, if (rows.transaction) |txn| switch (txn) {
                 .begin => .begin,
                 .resolve => .decision,
                 else => .ordinary,
             } else .ordinary);
             errdefer gate.deinit();
-            if (action == .mutation) {
+            if (mutation != null) {
                 var routing = try catalog.authoritativeTableRoutingSnapshot(alloc, source.catalog, read.table, deadline) orelse return error.TopologyChanged;
                 defer routing.deinit(alloc);
                 try self.checkRouting(alloc, read.table, read.fence, &routing, rows, false, false);
@@ -2399,11 +2421,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 capture.decision = 0;
                 if (capture.prefix_only) return;
                 const assignment = (try projection.workAssignment(group)) orelse return;
-                if (assignment.generation > index) return error.InvalidShardWorkClaim;
-                const decision = (try self.peer.log.executedCommand(assignment.generation, &assignment.claim.encode())) orelse return error.InvalidShardWorkClaim;
-                if (decision.epoch != assignment.configuration) return error.InvalidShardWorkClaim;
+                if (assignment.generation == 0 or assignment.generation > index) return error.InvalidShardWorkClaim;
+                const entry = (try self.peer.log.next(self.peer.alloc, assignment.generation - 1)) orelse return error.InvalidShardWorkClaim;
+                defer entry.content.deinit(self.peer.alloc);
+                const assigned = try shard_work.Claim.entry(entry.content.bytes()) orelse return error.InvalidShardWorkClaim;
+                if (entry.disposition != .execute or entry.slot.configuration != assignment.configuration or
+                    !std.meta.eql(assigned.claim, assignment.claim))
+                    return error.InvalidShardWorkClaim;
                 capture.assignment = assignment;
-                capture.decision = decision.value;
+                capture.decision = entry.value;
             }
         };
 
@@ -2849,20 +2875,89 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // Already decided claims can be observed after a drain. A new
             // legacy claim must not take the next position from installation.
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            _ = try projection.legacyBatchProtocolVersionForRequest(config.group);
             const claim = shard_work.Claim{ .previous = previous, .node = config.node };
-            const command = claim.encode();
             const nonce = random.int(u64);
-            const index = quorum.run(.admission, Peer.submitSlotBoundResultAtPrefix, .{
-                self.peer, observation.prefix, nonce, &command, random, self.max_rounds, self.sink, self.max_entries,
-            }) catch |err| switch (err) {
-                error.PrefixChanged => return error.ShardWorkChanged,
-                else => return err,
+            const index = chosen: {
+                _ = projection.legacyBatchProtocolVersionForRequest(config.group) catch |err| {
+                    if (err != error.TopologyChanged) return err;
+                    break :chosen self.claimInstalledWork(quorum, observation.prefix, claim, nonce, random) catch |failure| switch (failure) {
+                        error.PrefixChanged => return error.ShardWorkChanged,
+                        else => return failure,
+                    };
+                };
+                const command = claim.encode();
+                const applied = quorum.run(.admission, Peer.submitSlotBoundResultAtPrefix, .{
+                    self.peer, observation.prefix, nonce, &command, random, self.max_rounds, self.sink, self.max_entries,
+                }) catch |err| switch (err) {
+                    error.PrefixChanged => return error.ShardWorkChanged,
+                    else => return err,
+                };
+                break :chosen applied;
             };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
             const token = try self.requireLocalWork(observation);
             if (token.generation != index) return error.ShardWorkChanged;
             return token;
+        }
+
+        // A raw claim would advance consensus without advancing the native
+        // position. Reassert the existing closed time in the very same slot.
+        // The caller retains the mount and the original assignment prefix.
+        fn claimInstalledWork(self: *Self, quorum: ConsensusWait, expected: Peer.AppliedPrefix, claim: shard_work.Claim, id: u64, random: std.Random) !u64 {
+            if (comptime !linked_storage) return error.TopologyChanged;
+            const group = expected.config.group;
+            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            const a = self.peer.alloc;
+            const held = try projection.observeMergeMembership(a, group);
+            if (!held.installed() or held.isSealed()) return error.TopologyChanged;
+            if (held.applied_index != expected.cut.index) return error.PrefixChanged;
+            const owner = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            const table = self.binding.table;
+            const remaining = quorum.clock.deadline_ns.? -| quorum.clock.nowNs();
+            if (remaining == 0) return error.DeadlineExceeded;
+            const deadline = @import("antfly_platform").time.monotonicNs() +| remaining;
+            const until = owner.catalog.budget(null).nowNs() +| remaining;
+            var budget = quorum.clock;
+            budget.cancellation = quorum.cancellation;
+            var fence = try runtime.DataServer.captureShardWriteFence(a, owner.catalog, group, table, budget);
+            if (fence.statement_timeline == null) return error.TopologyChanged;
+            catalog.narrowRouteFenceBudget(&fence, quorum.clock);
+            fence.admission_cancellation = quorum.clock.cancellation;
+            var read = TableHost.StatementRead{
+                .owner = owner,
+                .table = table,
+                .descriptor = try owner.loadDescriptorWithDeadline(a, group, table, until),
+                .fence = fence,
+                .participant = null,
+                .deadline_ns = deadline,
+                .cancellation = quorum.cancellation,
+            };
+            defer read.descriptor.deinit(a);
+            var prefix: Peer.AppliedPrefix = undefined;
+            const current = try captureMountedStatement(self, &read, &prefix);
+            if (!std.meta.eql(prefix.cut, expected.cut) or !std.meta.eql(prefix.config, expected.config)) return error.PrefixChanged;
+            if (claim.node != prefix.config.node) return error.InvalidTimelineOwner;
+            const commands = @import("statement_entry.zig");
+            const proposal = try self.mountedProposal(a, &read, prefix, protocol.mounted_baseline_batch_floor);
+            // A profile 14 group can have drained or installed before this
+            // upgrade. Only its first new claim needs the all-voter check.
+            // Projection raises the decoder floor in the same chosen slot.
+            if (proposal.active < protocol.mounted_timeline_batch_floor)
+                try quorum.run(.admission, Peer.requireStatementCapability, .{ self.peer, protocol.mounted_timeline_batch_floor, protocol.mounted_timeline_profile, protocol.statement_install_format });
+            const target = proposal.target;
+            const progress = current.observed.progress.progress;
+            if (progress.seal != null) return error.TopologyChanged;
+            const close = try commands.encode(a, target, .{ .close = progress.closed }, null);
+            defer a.free(close);
+            const bytes = try claim.atStatement(a, close);
+            defer a.free(bytes);
+            if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
+            const chosen = try self.chooseStatement(a, &read, null, target, quorum, prefix, id, bytes, random);
+            if (@import("builtin").is_test) if (self.apply.test_faults.work_reply_lost_once_at_index == chosen) {
+                self.apply.test_faults.work_reply_lost_once_at_index = null;
+                return error.RaftBatchWriteOutcomeUnknown;
+            };
+            return chosen;
         }
 
         fn requireLocalWork(self: *@This(), observation: WorkObservation) !WorkToken {

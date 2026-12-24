@@ -1358,6 +1358,11 @@ pub fn Peer(comptime Log: type) type {
         /// Claims use slot-bound identity, but their authority also depends
         /// on the exact application and roster observed at the predecessor.
         pub fn submitSlotBoundResultAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
+            const index = try self.chooseSlotBoundAtPrefix(admission, nonce, bytes, random, max_rounds);
+            return self.applicationResult(index, Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes), sink, max_entries);
+        }
+
+        pub fn chooseSlotBoundAtPrefix(self: *Self, admission: AppliedPrefix, nonce: u64, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
             try self.validateProposalSize(bytes.len);
             const started = blk: {
                 const protection = try self.lockForMutation();
@@ -1365,8 +1370,7 @@ pub fn Peer(comptime Log: type) type {
                 try self.validateAppliedPrefixLocked(admission);
                 break :blk try self.log.proposeSlotBoundAfter(admission.cut.index, nonce, bytes);
             };
-            const index = try self.finishPayloadAfter(started, random, max_rounds);
-            return self.applicationResult(index, Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes), sink, max_entries);
+            return self.finishPayloadAfter(started, random, max_rounds);
         }
 
         /// Read the journal for an exact, locally completed command under the

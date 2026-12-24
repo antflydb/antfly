@@ -62,6 +62,33 @@ pub const Claim = struct {
     node: u64,
 
     const magic = "QWO1";
+    const ordered = "QWO2";
+
+    /// The claim and its position-preserving close occupy one chosen slot.
+    /// Assignment storage keeps the original fixed-width claim encoding.
+    pub fn atStatement(self: Claim, a: std.mem.Allocator, close: []const u8) ![]u8 {
+        if (self.node == 0 or close.len == 0) return error.InvalidShardWorkClaim;
+        return std.mem.concat(a, u8, &.{ ordered, &self.encode(), close });
+    }
+
+    pub fn isStatement(bytes: []const u8) bool {
+        return std.mem.startsWith(u8, bytes, ordered);
+    }
+
+    pub const Entry = struct { claim: Claim, close: ?[]const u8 = null };
+
+    pub fn entry(bytes: []const u8) !?Entry {
+        if (isStatement(bytes)) {
+            const offset = ordered.len + size;
+            if (bytes.len <= offset) return error.InvalidShardWorkClaim;
+            return .{
+                .claim = try decode(bytes[ordered.len..offset]) orelse return error.InvalidShardWorkClaim,
+                .close = bytes[offset..],
+            };
+        }
+        return .{ .claim = try decode(bytes) orelse return null };
+    }
+
     pub const size = magic.len + 16;
 
     pub fn encode(self: Claim) [size]u8 {

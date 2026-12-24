@@ -150,8 +150,11 @@ pub const batch_seed_effects_protocol_version: u16 = batch_group_receiver_cut_pr
 // Mounted baseline preparation must survive process downgrade. The ordered
 // barrier precedes the drain, so a predecessor cannot mount the projection
 // or replay the drain after losing the transient voter probe.
-pub const mounted_timeline_batch_floor: u16 = batch_seed_effects_protocol_version + 1;
-pub const mounted_timeline_profile: u16 = 14;
+pub const mounted_baseline_batch_floor: u16 = batch_seed_effects_protocol_version + 1;
+// A work transfer after installation also advances the native statement
+// position. Fence older decoders before drain, while all voters are present.
+pub const mounted_timeline_batch_floor: u16 = mounted_baseline_batch_floor + 1;
+pub const mounted_timeline_profile: u16 = 15;
 pub const advertised_mounted_timeline: u16 = if (statement_v1_ready) mounted_timeline_profile else 0;
 pub const batch_protocol_version: u16 = mounted_timeline_batch_floor;
 
