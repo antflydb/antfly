@@ -1912,6 +1912,7 @@ def match_voter_recovery(
     if not isinstance(retained, dict):
         raise ValueError("invalid retained directory classification")
     remaining, indexes = {}, {}
+    owners = LiveReplicaOwners()
     planned_by_scope = {}
     for member in planned.values():
         planned_by_scope.setdefault(member["scope_id"], []).append(member)
@@ -1922,6 +1923,7 @@ def match_voter_recovery(
             voter_rotation.require_live_roster(
                 scan.rotated_voters, planned_by_scope.get(scope, ())
             )
+        owners.index_scope(scope, scan.directory_paths, entry["inventory"].parent)
         remaining[scope] = set(scan.directory_paths)
         indexes[scope] = audited_directory_stores(entry, report, scan)
     retained_count = 0
@@ -1943,7 +1945,6 @@ def match_voter_recovery(
 
     store_ids = set()
     audited_stores = {}
-    owners = LiveReplicaOwners()
     consensus_nodes = {}
     retiring = RetirementTargets(targets)
     for identity, member in planned.items():

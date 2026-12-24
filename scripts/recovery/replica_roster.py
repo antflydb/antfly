@@ -84,26 +84,41 @@ class LiveReplicaOwners:
         self.roots = set()
         self.replica_directories = set()
         self.backends = {}
-        self._scope_directories = {}
+        self._directories = {}
+        self._indexed_scopes = set()
+
+    def index_scope(self, scope, paths, inventory_dir):
+        """Index local inventories before classifying any copy as retained."""
+        if scope in self._indexed_scopes:
+            raise ValueError("duplicate voter inventory scope")
+        self._indexed_scopes.add(scope)
+        self._index(self._directories, scope, paths, inventory_dir)
+
+    @staticmethod
+    def _index(directories, scope, paths, inventory_dir):
+        for ref, path in paths.items():
+            location = inventory_dir / path
+            if location.name == "directory.key":
+                directory = location.parent.absolute()
+                # A duplicate path cannot establish a unique live role.
+                directories[directory] = (
+                    None if directory in directories else (scope, ref)
+                )
 
     def _check_siblings(self, member, paths, inventory_dir, disk, groups):
-        # The verifier supplies one immutable directory inventory per scope.
-        # Index it once instead of walking the fleet for every voter. Ignore
-        # absent siblings in WAL-only and table-only exports.
         scope = member.get("scope_id")
-        directories = self._scope_directories.get(scope)
-        if directories is None:
+        directories = self._directories
+        if not self._indexed_scopes:
+            # A standalone physical roster check has just one inventory.
             directories = {}
-            for ref, path in paths.items():
-                location = inventory_dir / path
-                if location.name == "directory.key":
-                    # A duplicate path cannot establish a unique live role.
-                    directory = location.parent
-                    directories[directory] = None if directory in directories else ref
-            if scope is not None:
-                self._scope_directories[scope] = directories
-        for sibling in _live_siblings(disk, groups):
-            if sibling in directories and directories[sibling] not in member["stores"]:
+            self._index(directories, scope, paths, inventory_dir)
+        elif scope not in self._indexed_scopes:
+            raise ValueError("missing voter inventory scope")
+        for sibling in _live_siblings(disk.absolute(), groups):
+            if sibling not in directories:
+                continue
+            owner = directories[sibling]
+            if owner is None or owner[0] != scope or owner[1] not in member["stores"]:
                 raise ValueError("live voter directory missing from member recovery")
 
     def _bind_backend(self, cluster, group, backend):

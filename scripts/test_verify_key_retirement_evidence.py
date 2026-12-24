@@ -2495,20 +2495,20 @@ def test_all_live_inventory_needs_no_retained_exceptions(voter_plan):
     assert result["fleet"]["voter_recovery"]["retained_directory_count"] == 0
 
 
-def test_retained_only_scope_requires_its_own_inventory_accounting(voter_plan):
-    plan, reports, _, path, publish, now = voter_plan
+def _add_offline_scope(voter_plan, directory="offline", owner="node-offline"):
+    plan, reports, _, path, _, _ = voter_plan
     scope = deepcopy(next(s for s in plan["scopes"] if s["id"] == "local"))
     scope.update(
         id="offline", report="offline.json", inventory="offline.inventory.json"
     )
-    scope["scope"]["directory_envelope_roots"] = [str(path.parent / "offline")]
+    scope["scope"]["directory_envelope_roots"] = [str(path.parent / directory)]
     inventory = path.parent / scope["inventory"]
     item = dict(
         ref="live-1",
         format="directory_key",
-        path="offline/directory.key",
+        path=f"{directory}/directory.key",
         sha256="aa" * 32,
-        owner="node-offline",
+        owner=owner,
     )
     inventory.write_text(json.dumps(dict(version=1, copies=[item])))
     scope["inventory_sha256"] = hashlib.sha256(inventory.read_bytes()).hexdigest()
@@ -2528,9 +2528,48 @@ def test_retained_only_scope_requires_its_own_inventory_accounting(voter_plan):
             )
         ],
         directory_envelope_coverage=[
-            dict(path=str(path.parent / "offline"), status="verified", envelope_count=1)
+            dict(path=str(path.parent / directory), status="verified", envelope_count=1)
         ],
     )
+    return report
+
+
+@pytest.mark.parametrize("detached", [True, False])
+def test_fleet_reconciles_live_siblings_before_retained_classification(
+    voter_plan, detached
+):
+    plan, reports, receipts, path, publish, now = voter_plan
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = path.parent / local["inventory"]
+    documents = json.loads(inventory.read_bytes())
+    session = next(item for item in documents["copies"] if item["ref"] == "live-1")
+    root = "af" * 16
+    session.update(
+        path="replica/1/api-transaction-sessions/directory.key",
+        owner=f"antfly/data-sessions/v1/{root}",
+    )
+    inventory.write_text(json.dumps(documents))
+    digest = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    local["inventory_sha256"] = reports["local"]["inventory_sha256"] = digest
+    for row in receipts:
+        row["inventory_sha256"] = digest
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.CLEAR
+    disk = "offline" if detached else "replica/1"
+    _add_offline_scope(
+        voter_plan, f"{disk}/data-apply-store", f"antfly/data-raft/apply/v1/{root}/root"
+    )
+    plan["voter_recovery"]["retained_directories"]["offline"] = ["live-1"]
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if detached:
+        assert result["status"] == evidence.CLEAR
+    else:
+        assert result["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+
+
+def test_retained_only_scope_requires_its_own_inventory_accounting(voter_plan):
+    plan, _, _, _, publish, now = voter_plan
+    report = _add_offline_scope(voter_plan)
     # Reusing the same reference in the live scope cannot account for a
     # different physical copy in a scope with no planned voters.
     assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.UNVERIFIED
@@ -13447,6 +13486,45 @@ def test_bind_live_group_backend_across_wal_and_table_only_voters(table_first):
     with pytest.raises(ValueError, match="mixed consensus backends"):
         roster.bind_member(second, paths, owners)
     roster.bind_member(dict(second, cluster="two"), paths, owners)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "sibling",
+    [
+        "api-transaction-sessions",
+        "data-apply-store",
+        "data-apply-groups/group-7",
+        "group-7/table-db",
+        "group-7/table-db/change_journal",
+    ],
+)
+def test_live_voter_coverage_includes_other_local_scopes(tmp_path, backend, sibling):
+    from recovery.replica_roster import LiveReplicaOwners
+
+    disk = tmp_path / "disk"
+    member = dict(cluster="one", scope_id="voters", voter="5", stores={"ref": "new"})
+    if backend == "raft":
+        wal = "group-7/node-5/raft-log/state-wal"
+        owner = f"antfly/data-raft/wal/v1/{'a1' * 16}/7/5"
+    else:
+        wal = "group-7/node-5/wal"
+        owner = f"quepaxa-wal/{'61' * 32}/7/7/1/5"
+    paths = {"ref": f"{wal}/directory.key"}
+    for detached in (False, True):
+        roster = LiveReplicaOwners()
+        # References are local to each scope. Identical labels cannot
+        # transfer a cold-reopen receipt between independent inventories.
+        directory = "backup" if detached else "disk"
+        roster.index_scope(
+            "history", {"ref": f"{directory}/{sibling}/directory.key"}, tmp_path
+        )
+        roster.index_scope("voters", paths, disk)
+        if detached:
+            assert roster.bind_member(member, paths, {"ref": owner}, disk) == {"ref": 5}
+        else:
+            with pytest.raises(ValueError, match="live voter directory missing"):
+                roster.bind_member(member, paths, {"ref": owner}, disk)
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
