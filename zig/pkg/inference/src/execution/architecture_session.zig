@@ -3019,6 +3019,9 @@ const ArchSession = struct {
     else {},
     budget_floor: runtime.tier.memory.Limits = .{},
     generation_workspace: ?runtime.tier.memory.ReservedGenerationWorkspace = null,
+    /// What the Metal runtime keeps allocated between runs; see
+    /// `measureRetainedRunWorkspace`.
+    retained_run_workspace: runtime.tier.memory.RetainedRunWorkspace = .{},
     shared_cache_budget_floor: runtime.tier.cache.Budget = .{},
     backend_data: BackendData,
     /// One Metal compute shared by cooperative (planned-batch) requests: a
@@ -7579,6 +7582,9 @@ pub fn releaseCoordinatedMetalComputeBackend(session: Session) void {
     if (session.vtable != &arch_vtable) return;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (self.cooperative_metal_users != 0) self.cooperative_metal_users -= 1;
+    // The caller holds the step lane and the shared compute holds the
+    // provider, so this request's device work is over and no other runs.
+    if (self.cooperative_metal != null) if (metalRetainedRunWorkspace(self)) |held| self.retained_run_workspace.record(held);
 }
 
 /// A request-built compute needs the shared provider the cooperative compute
@@ -8081,10 +8087,42 @@ fn prepareArchResident(ctx: *anyopaque, published: Session, control: ?InferenceE
     try prepareWhisperPackedProjections(owner_session, control);
 }
 
+/// The buffers the Metal runtime keeps for the next run on this session: the
+/// KV planes and the graph plan slots. Neither is released when a run ends,
+/// and a run that needs no more than they hold allocates nothing. The caller
+/// excludes the session's device work and owns the shared provider.
+fn metalRetainedRunWorkspace(self: *ArchSession) ?runtime.tier.memory.RetainedRunWorkspace.Bytes {
+    if (comptime !build_options.enable_metal) return null;
+    const provider = gpuBackendData(self).shared_metal_native_provider orelse return .{};
+    const stats = metal_runtime.runtimeMemorySnapshot(provider.raw_decode_runtime orelse return .{});
+    const held = runtime.tier.memory.RetainedRunWorkspace.Bytes{
+        .kv_bytes = std.math.cast(usize, stats.attention_span_bytes) orelse return null,
+        .scratch_bytes = std.math.cast(usize, stats.graph_plan_bytes) orelse return null,
+    };
+    if (platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
+        std.log.info("retained_run_workspace backend=metal kv_bytes={d} scratch_bytes={d} runtime_total_bytes={d}", .{ held.kv_bytes, held.scratch_bytes, stats.total_bytes });
+    return held;
+}
+
+/// `RetainedRunWorkspace.Probe` for a run that has closed its own compute:
+/// the provider is free unless a prefetch or reclaim holds it, and then
+/// nothing is measured.
+fn measureRetainedRunWorkspace(ctx: *anyopaque) ?runtime.tier.memory.RetainedRunWorkspace.Bytes {
+    if (comptime !build_options.enable_metal) return null;
+    const self: *ArchSession = @ptrCast(@alignCast(ctx));
+    if (self.backend_type != .metal) return null;
+    const io = self.io orelse return null;
+    const data = gpuBackendData(self);
+    if (!data.shared_metal_native_provider_lock.tryLock()) return null;
+    defer data.shared_metal_native_provider_lock.unlock(io);
+    return metalRetainedRunWorkspace(self);
+}
+
 /// Publish architecture metadata once. Serving can combine this with format
 /// metadata without depending on ArchSession's private implementation identity.
 fn archSessionHandle(impl: *ArchSession) Session {
     impl.model_lifetime.owner = impl;
+    if (impl.backend_type == .metal) impl.retained_run_workspace.probe = .{ .context = impl, .measure = measureRetainedRunWorkspace };
     const encoder = switch (impl.arch_config) {
         .bert, .modern_bert, .nomic_bert, .embedding_gemma2 => true,
         else => false,
@@ -8108,6 +8146,7 @@ fn archSessionHandle(impl: *ArchSession) Session {
         },
         .ptr = impl,
         .vtable = &arch_vtable,
+        .retained_run_workspace = if (impl.backend_type == .metal) &impl.retained_run_workspace else null,
         .compute_backend_provider = .{ .ptr = impl, .services = &archComputeServices },
         .model_programs = .{ .context = impl, .resolve = resolveArchModelProgram },
         .resident_preparation = .{ .ptr = impl, .prepare = prepareArchResident },

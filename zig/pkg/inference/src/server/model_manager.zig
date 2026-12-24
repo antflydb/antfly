@@ -2714,6 +2714,17 @@ pub const ModelManager = struct {
                 }
             }
         }
+        // Buffers a backend kept from its last run are already in the host's
+        // memory sample. Each session's credit goes to one run at a time.
+        errdefer result.cancelRetained();
+        for (requests, 0..) |request, i| {
+            const workspace = request.session.retained_run_workspace orelse continue;
+            const entry = workspace.enter(remaining[i].amounts);
+            result.retained[i] = .{ .workspace = workspace, .entry = entry };
+            remaining[i].resident_live_bytes = entry.resident_live_bytes;
+            if (entry.resident_live_bytes != 0 and platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
+                std.log.info("generation_admission_resident request_backend_bytes={d} resident_live_bytes={d}", .{ remaining[i].amounts.backendTotalBytes(), entry.resident_live_bytes });
+        }
         result.resources = try self.acquireRunResourceEstimates(remaining[0..requests.len]);
         return result;
     }
@@ -3505,7 +3516,7 @@ pub const ModelManager = struct {
         );
         for (requests, 0..) |request, index| {
             std.log.warn(
-                "inference run admission request index={d} backend={s} host_bytes={d} backend_bytes={d} kv_bytes={d} scratch_bytes={d} host_limit_bytes={d} backend_limit_bytes={d} combined_limit_bytes={d} kv_limit_bytes={d} scratch_limit_bytes={d}",
+                "inference run admission request index={d} backend={s} host_bytes={d} backend_bytes={d} kv_bytes={d} scratch_bytes={d} resident_live_bytes={d} host_limit_bytes={d} backend_limit_bytes={d} combined_limit_bytes={d} kv_limit_bytes={d} scratch_limit_bytes={d}",
                 .{
                     index,
                     @tagName(request.backend_class),
@@ -3513,6 +3524,7 @@ pub const ModelManager = struct {
                     request.amounts.backendTotalBytes(),
                     request.amounts.kvTotalBytes(),
                     request.amounts.scratchTotalBytes(),
+                    request.resident_live_bytes,
                     request.limits.host_limit_bytes,
                     request.limits.backend_limit_bytes,
                     request.limits.combined_limit_bytes,
@@ -7167,12 +7179,28 @@ pub const GenerationAdmissionRequest = struct {
 };
 
 pub const GenerationAdmissionLease = struct {
+    const RetainedRunWorkspace = runtime.tier.memory.RetainedRunWorkspace;
+
     resources: ?runtime.tier.memory.AdmissionLease = null,
     workspace: [2]?runtime.tier.memory.AdmissionLease = .{ null, null },
+    /// The sessions whose retained buffers this run may reuse.
+    retained: [2]?struct { workspace: *RetainedRunWorkspace, entry: RetainedRunWorkspace.Entry } = .{ null, null },
 
     pub fn release(self: *@This()) void {
         if (self.resources) |*lease| lease.release();
         for (&self.workspace) |*slot| if (slot.*) |*lease| lease.release();
+        for (&self.retained) |*slot| if (slot.*) |held| {
+            held.workspace.leave(held.entry);
+            slot.* = null;
+        };
+    }
+
+    /// The admission was refused, so no run follows.
+    fn cancelRetained(self: *@This()) void {
+        for (&self.retained) |*slot| if (slot.*) |held| {
+            held.workspace.cancel();
+            slot.* = null;
+        };
     }
 };
 
@@ -16929,6 +16957,52 @@ test "model processor resampling fences declared and implicit image routes" {
     try std.testing.expectEqual(siglip, imagePreprocessingRevision(manifest, artifacts));
     inputs[0] = "audio";
     try std.testing.expectEqual(artifacts, imagePreprocessingRevision(manifest, artifacts));
+}
+
+test "generation admission does not take a session's retained device buffers from the host again" {
+    // Backend bytes are host memory only where the device shares it.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const memory = runtime.tier.memory;
+    const MiB = 1024 * 1024;
+    var manager = ModelManager.init(std.testing.allocator, backends.SessionManager.init(std.testing.allocator));
+    defer manager.deinit();
+    try manager.ensureResourceOwnerReady();
+    const controller = manager.admissionController();
+    controller.configureSharedLimits(.{});
+    var workspace = memory.RetainedRunWorkspace{};
+    const session = backends.Session{ .ptr = controller, .vtable = undefined, .retained_run_workspace = &workspace };
+    // The long A4B request on a 36 GiB host, which keeps 9 GiB back.
+    const run = memory.AdmissionAmounts{ .backend_kv_bytes = 2618818560, .backend_scratch_bytes = 199229440, .host_scratch_bytes = 5868 };
+    const request = GenerationAdmissionRequest{ .session = session, .resources = .{ .backend_class = .gpu, .limits = .{}, .amounts = run } };
+    const held = memory.RetainedRunWorkspace.Bytes{ .kv_bytes = 2300 * MiB, .scratch_bytes = 180 * MiB };
+    const before: usize = 13 * 1024 * MiB;
+
+    controller.configureLiveMemoryForTesting(.{ .total_bytes = 36 * 1024 * MiB, .available_bytes = before, .availability_basis = .macos_memory_pressure });
+    var first = try manager.acquireGenerationResources(&.{request});
+    try std.testing.expectEqual(run.backendTotalBytes() + run.hostTotalBytes(), first.resources.?.live_reserved_bytes);
+    // The run ends: the backend reports what it keeps, then admission is released.
+    workspace.record(held);
+    first.release();
+
+    // Those buffers now count against the host, and the same request arrives.
+    controller.configureLiveMemoryForTesting(.{ .total_bytes = 36 * 1024 * MiB, .available_bytes = before - held.kv_bytes - held.scratch_bytes, .availability_basis = .macos_memory_pressure });
+    for (0..3) |_| {
+        var again = try manager.acquireGenerationResources(&.{request});
+        try std.testing.expectEqual(run.backendTotalBytes() + run.hostTotalBytes() - held.kv_bytes - held.scratch_bytes, again.resources.?.live_reserved_bytes);
+        try std.testing.expectEqual(run.backendTotalBytes(), controller.snapshot().backendTotalBytes());
+        workspace.record(held);
+        again.release();
+    }
+
+    // A run that needs planes the backend does not hold is still refused.
+    var larger = request;
+    larger.resources.amounts.backend_kv_bytes += 1024 * MiB;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, manager.acquireGenerationResources(&.{larger}));
+    try std.testing.expectEqualStrings("live_host", manager.memoryAdmissionDiagnostic().pressure);
+    try std.testing.expectEqual(@as(usize, 0), workspace.active);
+    // The refusal leaves the credit for the request that fits.
+    var fits = try manager.acquireGenerationResources(&.{request});
+    fits.release();
 }
 
 test "generation admission includes required model residency without charging it twice" {

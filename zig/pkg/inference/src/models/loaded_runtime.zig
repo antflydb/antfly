@@ -1154,6 +1154,9 @@ pub const Runtime = struct {
     }
 
     pub fn unlockNativeGeneration(self: *LoadedModel) void {
+        // The lock still excludes this model's device work: record what the
+        // backend keeps for the next run before another one can start.
+        self.session.publishRetainedRunWorkspace();
         self.native_generate_lock.unlock();
     }
 
