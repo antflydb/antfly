@@ -7653,10 +7653,10 @@ def _recovery_snapshot(cluster, voter):
     return response.json()
 
 
-def _replacement_grant_probe(endpoint, cursor=None):
+def _replacement_grant_probe(endpoint, cursor=None, *, tenant="t0"):
     revoked = cursor is not None
-    key = f"t/{_encode(b't0')}/YQ"
-    headers = _headers("t0", "tenant_docs")
+    key = _native_key(tenant, "a")
+    headers = _headers(tenant, "tenant_docs")
     route = "/tables/tenant_docs/query"
     # A successful empty page would hide an obsolete grant. Replay the
     # actual cursor obtained before withdrawal and require an explicit denial.
@@ -7670,7 +7670,7 @@ def _replacement_grant_probe(endpoint, cursor=None):
     ):
         response = requests.post(
             endpoint + path,
-            headers=_headers("t0", "tenant_docs"),
+            headers=_headers(tenant, "tenant_docs"),
             json=payload,
             allow_redirects=False,
             timeout=15,
@@ -7687,10 +7687,10 @@ def _replacement_grant_probe(endpoint, cursor=None):
             assert "rows" not in result and "responses" not in result
             assert key not in response.text
         elif path == "/sql":
-            assert result["rows"] == [["t0", "t0"]]
+            assert result["rows"] == [[tenant, tenant]]
         else:
             hits = result["responses"][0]["hits"]["hits"]
-            assert len(hits) == 1 and hits[0]["_source"] == {"label": "t0"}
+            assert len(hits) == 1 and hits[0]["_source"] == {"label": tenant}
             if payload is page:
                 cursor = hits[0]["_sort"]
                 assert cursor == [key]
@@ -7706,31 +7706,127 @@ def _replacement_grant_probe(endpoint, cursor=None):
     if revoked:
         assert "label" not in image.json() and key not in image.text
     else:
-        assert image.json()["account"] == "t0"
+        assert image.json()["account"] == tenant
     return cursor
 
 
-def _withdraw_replacement_grant(c, endpoints, *, metadata):
-    cursor = wait_until(lambda: _replacement_grant_probe(endpoints[2]), timeout_s=30)
+def _withdraw_replacement_grant(
+    c, endpoints, *, metadata, tenant="t0", offline=2, writer=0
+):
+    cursor = wait_until(
+        lambda: _replacement_grant_probe(endpoints[2], tenant=tenant), timeout_s=30
+    )
     assert cursor
-    # The retired disk must never see the withdrawal. Only the surviving
+    # Keep a stale disk out of the write quorum so only the surviving
     # quorum can supply the replacement with the current authorization cut.
-    _stop(c, metadata, 2)
-    grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+    _stop(c, metadata, offline)
+    grant = f"v1/{_encode(tenant.encode())}/{_encode(b'trusted:tenant-e2e:reader')}"
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         _batch_cluster_docs_when_writable(
             c,
             admin,
             "tenant_grants",
+            api_url=c.data_api_urls[writer],
             inserts={grant: {"enabled": False, "revision": 1, "audience_id": "red"}},
-            offline_metadata=2 if metadata else None,
-            offline_data=() if metadata else (2,),
+            offline_metadata=offline if metadata else None,
+            offline_data=() if metadata else (offline,),
         )
-    assert wait_until(
-        lambda: _replacement_grant_probe(endpoints[0], cursor), timeout_s=30
-    )
+    for index in (0, 1, 2):
+        if index != offline:
+            assert wait_until(
+                lambda: _replacement_grant_probe(
+                    endpoints[index], cursor, tenant=tenant
+                ),
+                timeout_s=30,
+            )
     return cursor
+
+
+def _audit_tenant_replacement(c, roots, groups, retired_pins):
+    from recovery_files import assert_voter_no_cleartext, embedded_markers
+    from test_backup_restore import (
+        QuePaxaShard,
+        _audit_quepaxa_archives,
+        _pin_quepaxa_archives,
+        _quepaxa_application,
+        _verify_directory_key,
+        file_sha256,
+        quepaxa_inventory,
+    )
+
+    original, successors = {4, 5, 6}, {4, 5, 7}
+    roots.update(c._replacement_roots([7]))
+    assert len(groups) == 2 and len(set(roots.values())) == 4
+    histories = []
+    for group in groups:
+        ready = c._assert_activation(group, original, successors, roots)
+
+        def sealed(group_ready=ready):
+            pins = _pin_quepaxa_archives(c, original, group_ready)
+            return pins if pins.keys() == original & successors else None
+
+        pins = wait_until(sealed, timeout_s=30)
+        assert pins, group
+        histories.append((original, ready, pins))
+
+    c.assert_processes_alive()
+    stop_processes(c.data_procs, grace_s=30)
+    assert all(proc.returncode in (0, -15) for proc in c.data_procs)
+    wal_ring = c.process_env["ANTFLY_QUEPAXA_WAL_KEYRING"]
+    archives = _audit_quepaxa_archives(c, histories, wal_ring)
+    assert len(archives) == 4
+    assert all(file_sha256(path) == digest for path, digest in retired_pins.items())
+    voters, placements = {}, []
+    marker = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+    for node, identity in roots.items():
+        volume = c._data_volume(node)
+        assert_voter_no_cleartext(
+            volume, node, tuple(embedded_markers(marker.encode()))
+        )
+        root = volume / f"data-{node}-replicas"
+        voters[node] = (
+            str(node),
+            root,
+            identity.to_bytes(16, "little").hex(),
+            "WAL",
+            "DATA",
+            "PRIMARY",
+        )
+        epoch = 2 if node in successors else 1
+        for group in groups:
+            wal = root / QuePaxaShard.wal_path(group, node, epoch)
+            placements.append(
+                (root, QuePaxaShard(group, _quepaxa_application(wal, group), epoch))
+            )
+
+    inventory = quepaxa_inventory.collect(
+        c.catalog_incarnation,
+        sorted(successors),
+        [],
+        [voters[node] for node in sorted(successors)],
+        [voters[6]],
+        disk_shards=placements,
+        retired_members=[6],
+        histories=archives,
+    )
+    stores = {}
+    for entry in inventory["copies"]:
+        if entry["format"] != "directory_key":
+            continue
+        path = Path(entry["path"])
+        role = entry["recovery_profile"]
+        receipt = _verify_directory_key(
+            c.cli_binary,
+            path.parent,
+            entry["owner"],
+            c.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"],
+            role,
+        )
+        assert receipt["sha256"] == entry["sha256"]
+        stores[path] = receipt["store_id"]
+    assert retired_pins.keys() <= stores.keys()
+    assert len(stores) == len(set(stores.values())) == 44
 
 
 @pytest.mark.parametrize(
@@ -7748,10 +7844,20 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
     old = c._data_node_command
 
     def successor(node, api, peer):
-        assert node == 6
-        return old(7, api, peer)
+        return old(7 if node == 6 else node, api, peer)
 
+    protected = "ANTFLY_QUEPAXA_PRIMARY_KEYRING" in c.process_env
+    if protected:
+        from test_backup_restore import file_sha256
+
+        roots = c._replacement_roots([4, 5, 6])
     cursor = _withdraw_replacement_grant(c, endpoints, metadata=False)
+    if protected:
+        retired = c._data_volume(6) / "data-6-replicas"
+        retired_pins = {
+            path: file_sha256(path) for path in retired.rglob("directory.key")
+        }
+        assert len(retired_pins) == 10
     monkeypatch.setattr(c, "_data_node_command", successor)
     c.restart_crashed_node(metadata=False, index=2)
 
@@ -7838,6 +7944,42 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
             assert response.json()["rows"] == [["t1", "t1"]]
         else:
             assert "rows" not in response.json()
+    if protected:
+        _audit_tenant_replacement(c, roots, latest["groups"], retired_pins)
+        # Force the successor to participate. No pair of predecessor voters
+        # is online to serve the reads from the original membership.
+        c.restart_crashed_nodes(metadata=False, indices=(0, 2))
+        for index in (0, 2, 1):
+            if index == 1:
+                c.restart_crashed_node(metadata=False, index=index)
+            base = endpoints[index]
+            assert wait_until(lambda: _ranked_access(base, index), timeout_s=45)
+            assert wait_until(
+                lambda: _replacement_grant_probe(base, cursor), timeout_s=30
+            )
+        # Commit a second withdrawal through the successor with voter 5
+        # offline. Then reopen with 5 and 7, excluding the original writer's
+        # other replica. The first cold reads alone cannot prove persistence.
+        survivor_cursor = _withdraw_replacement_grant(
+            c, endpoints, metadata=False, tenant="t1", offline=1, writer=2
+        )
+        _stop(c, False, 0)
+        _stop(c, False, 2)
+        c.restart_crashed_nodes(metadata=False, indices=(1, 2))
+        for index in (2, 1, 0):
+            if index == 0:
+                c.restart_crashed_node(metadata=False, index=index)
+            for tenant, saved in (("t0", cursor), ("t1", survivor_cursor)):
+                assert wait_until(
+                    lambda: _replacement_grant_probe(
+                        endpoints[index], saved, tenant=tenant
+                    ),
+                    timeout_s=30,
+                )
+        assert wait_until(active, timeout_s=45), latest
+        assert c._replacement_roots([4, 5, 6, 7]) == roots
+        assert all(file_sha256(path) == digest for path, digest in retired_pins.items())
+        c.assert_processes_alive()
 
 
 @pytest.mark.parametrize(

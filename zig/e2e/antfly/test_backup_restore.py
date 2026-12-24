@@ -188,6 +188,7 @@ def _audit_quepaxa_archives(cluster, histories, ring):
     """Replay every sealed predecessor together against the observed activations."""
     scope = cluster.catalog_incarnation.encode().hex()
     copies, archives = [], []
+    placements = []
     packages = set()
     for nodes, ready, pins in histories:
         # All voters have stopped. Include late archives and reject changes
@@ -219,6 +220,7 @@ def _audit_quepaxa_archives(cluster, histories, ring):
                 root, node, scope, config["application"], pin, ref=ref
             )
             copies.extend(inventory["copies"])
+            placements.append((root, config["application"], "WAL", pin))
             archives.append(path.parent)
             if package:
                 packages.add(ref)
@@ -260,6 +262,7 @@ def _audit_quepaxa_archives(cluster, histories, ring):
             if entry["key_reference"] == key
             for row in entry["resources"]
         } == refs
+    return placements
 
 
 def _placed_raft_groups(cluster):

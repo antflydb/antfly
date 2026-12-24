@@ -12457,7 +12457,10 @@ includes the file digest, active ID and, for a multi-key ring, a sorted
 For each mutable frozen import and its journal, `retained_wal_controls`
 pins the marker and, for logged stores, the head and any checkpoint and
 replay indexes. Every batch verifies these digests against the retained
-ring and leaves history unchanged.
+ring and leaves history unchanged. The fleet verifier also requires the
+exact frozen import and its journal for every generation image in the
+rotation plan. An installed frozen archive under the active primary uses
+its own envelope and does not require a sibling import.
 A changed ring, missing key, changed roster or unfinished restore stage
 blocks rotation. Keep all required historical keys available for recovery
 after switching live writers.
@@ -17285,6 +17288,20 @@ the retiring voter went offline after an authorized read. The survivors
 committed a grant withdrawal before admitting the replacement. All three
 endpoints denied SQL, vector search, document lookup and continuation with
 the original cursor. Ranked reads for another tenant still succeeded.
+The protected QuePaxa data replacement drill with stripped Debug CLI
+`babc762090d2805f` also verified both shard activations against all three
+catalog voters. After stopping the data processes it replayed four sealed
+predecessor journals and verified 44 distinct store IDs across the three
+serving roots, the offline root and those archives. It compared the ten
+offline envelopes with their pre-replacement digests. A cold quorum of
+the replacement and one survivor then served the authorized ranked query
+and rejected the withdrawn reader, including the original cursor. The
+third voter rejoined with the same checks. With voter 5 offline, the
+replacement (7) and voter 4 committed a second grant withdrawal. The
+drill killed both writers and reopened only 5 and 7. This quorum rejected
+both saved cursors and both readers before 4 rejoined. The drill used
+local disposable keys and the original ports.
+
 The Raft withdrawal drill used an encrypted APFS volume and took a metadata
 voter and the grant shard leader offline together during withdrawal.
 
