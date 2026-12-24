@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -337,6 +338,43 @@ func TestNativeRetryRequiresDefiniteContention(t *testing.T) {
 type deadlineProbe func(*http.Request) (*http.Response, error)
 
 func (f deadlineProbe) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSCIMRosterBudgetIncludesMetadata(t *testing.T) {
+	group := nativeResource{ID: strings.Repeat("a", 32), ExternalID: "fixture", DisplayName: "Readers", Members: []string{}}
+	for _, tc := range []struct {
+		method, query, body string
+		want                int
+	}{
+		{"PUT", "", `{"displayName":"Readers","members":[]}`, 200},
+		{"PATCH", "", `{"Operations":[{"op":"replace","path":"displayName","value":"Writers"}]}`, 204},
+		{"PATCH", "", `{"Operations":[{"op":"replace","path":"members","value":[]}]}`, 200},
+		{"PATCH", "?attributes=members", `{"Operations":[{"op":"add","path":"members","value":[]}]}`, 200},
+	} {
+		t.Run(tc.method+tc.query, func(t *testing.T) {
+			var readStarted, writeDeadline time.Time
+			transport := deadlineProbe(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				if r.Method == http.MethodGet {
+					readStarted = time.Now()
+					send(rec, 200, nativePage{Revision: "1", Total: 1, Items: []nativeResource{group}})
+				} else {
+					writeDeadline, _ = r.Context().Deadline()
+					send(rec, 200, provisionResult{ID: group.ID, Revision: "2", Group: &group})
+				}
+				return rec.Result(), nil
+			})
+			store := &nativeStore{base: "https://local.example/", client: &http.Client{Transport: transport}}
+			h := scimHandler{store: store, token: sha256.Sum256([]byte("fixture")), audit: slog.Default()}
+			req := httptest.NewRequest(tc.method, "/scim/v2/Groups/"+group.ID+tc.query, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer fixture")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want || readStarted.IsZero() || writeDeadline.IsZero() || writeDeadline.After(readStarted.Add(rosterTimeout)) {
+				t.Fatalf("status %d, metadata started at %s, write expires at %s", rec.Code, readStarted, writeDeadline)
+			}
+		})
+	}
+}
 
 func TestNativeRosterDeadline(t *testing.T) {
 	var deadlines []time.Time

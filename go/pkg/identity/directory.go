@@ -245,6 +245,14 @@ func (d scimHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	// Start the budget before decoding a patch or reading its revision.
+	// The native adapter's retries inherit this deadline, leaving time
+	// for the response within the server's 30-second write timeout.
+	if kind == string(Groups) && r.Method != http.MethodGet {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, rosterTimeout)
+		defer cancel()
+	}
 	change := DirectoryChange{Kind: ResourceKind(kind), ID: id}
 	schemas := []string{schema + strings.TrimSuffix(kind, "s")}
 	var err error
