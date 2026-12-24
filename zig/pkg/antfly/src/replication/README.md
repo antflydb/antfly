@@ -15,6 +15,14 @@ The HTTP clients for metadata, transaction participants, forwarded batches and b
 
 A rejection describes one attempt. It cannot resolve an earlier ambiguous attempt under the same identity. The batch coordinator also checks predicates, cancellation, and its attempt limit. A lost reply after possible dispatch leaves the result unknown. Reconcile an identified write with its original identity. Starting a new anonymous write can duplicate the effect. Local application with a pending standby acknowledgement requires waiting for the original position. A generic HTTP 503 supplies no evidence of rejection.
 
+## Admitting reads
+
+Check deployment policy before asking a group for a read barrier. A standby can serve a stale read when its replay gate allows it. Lease and read-index requests require the primary. A caller may explicitly allow stale fallback on a lease refusal from a group, except for relational scans. Timeouts and read-index failures never authorize fallback.
+
+Search, lookup and scan check cancellation before forwarding. Each hop uses the remaining time on the caller’s clock. An expired deadline fails locally. A positive fraction of a millisecond rounds up because a zero HTTP timeout can disable the limit.
+
+Run `zig build antfly-api-retained-quota-test antfly-api-table-read-test -Dstrip=true` from `zig/` to exercise the outcome, deadline and routing contracts.
+
 ## Qualifying recovery
 
 The [common workload](../../../../e2e/antfly/replication_recovery_workload.py) withholds one response, confirms durability through the fixture, and checks table identity, updates, and deletion before failure. The [distributed fixture](../../../../e2e/antfly/test_replication_recovery.py) loses a quorum and reopens cold majorities. The [standby fixture](../../../../e2e/antfly/test_standby.py) waits for the applied position, isolates a later local write, and promotes with an explicit fence. Both verify the recovered prefix, scan pages, and index results. Set `ANTFLY_E2E_QUEPAXA=1` to include the QuePaxa parameter.

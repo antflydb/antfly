@@ -50,6 +50,23 @@ pub fn earliestDeadline(a: ?u64, b: ?u64) ?u64 {
     return b;
 }
 
+/// Use the caller's clock. Zero can disable a transport timeout, so round
+/// positive fractions up and refuse an expired request before dispatch.
+pub fn remainingTimeoutMs(deadline_ns: u64, now_ns: u64) error{Timeout}!u32 {
+    if (now_ns >= deadline_ns) return error.Timeout;
+    const ms = 1 + (deadline_ns - now_ns - 1) / std.time.ns_per_ms;
+    return @intCast(@min(ms, std.math.maxInt(u32)));
+}
+
+test "read admission bounds forwarded timeouts without extending expired reads" {
+    try std.testing.expectError(error.Timeout, remainingTimeoutMs(0, 0));
+    try std.testing.expectError(error.Timeout, remainingTimeoutMs(5, 6));
+    try std.testing.expectEqual(@as(u32, 1), try remainingTimeoutMs(6, 5));
+    try std.testing.expectEqual(@as(u32, 1), try remainingTimeoutMs(std.time.ns_per_ms + 5, 5));
+    try std.testing.expectEqual(@as(u32, 2), try remainingTimeoutMs(std.time.ns_per_ms + 6, 5));
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), try remainingTimeoutMs(std.math.maxInt(u64), 0));
+}
+
 pub const Request = union(enum) {
     search: types.SearchRequest,
     lookup: struct {

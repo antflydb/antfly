@@ -270,14 +270,7 @@ const checkQueryDeadline = local_query_contract.checkQueryDeadline;
 fn queryRemainingTimeoutMs(req: db_mod.types.SearchRequest) !?u32 {
     try checkQueryDeadline(req);
     const deadline_ns = req.execution_deadline_ns orelse return null;
-    const now_ns = platform_time.monotonicNs();
-    if (now_ns >= deadline_ns) return error.Timeout;
-    const remaining_ns = deadline_ns - now_ns;
-    const rounded_ms = @max(
-        @as(u64, 1),
-        std.math.divCeil(u64, remaining_ns, std.time.ns_per_ms) catch 1,
-    );
-    return @intCast(@min(rounded_ms, @as(u64, std.math.maxInt(u32))));
+    return try read_admission_mod.remainingTimeoutMs(deadline_ns, platform_time.monotonicNs());
 }
 
 fn queryRequestCancellation(req: db_mod.types.SearchRequest) http_common.RequestCancellation {
@@ -295,14 +288,7 @@ fn checkScanOptionsActive(opts: db_mod.types.ScanOptions) !void {
 fn scanRemainingTimeoutMs(opts: db_mod.types.ScanOptions) !?u32 {
     try checkScanOptionsActive(opts);
     const deadline_ns = opts.execution_deadline_ns orelse return null;
-    const now_ns = platform_time.monotonicNs();
-    if (now_ns >= deadline_ns) return error.DeadlineExceeded;
-    const remaining_ns = deadline_ns - now_ns;
-    const rounded_ms = @max(
-        @as(u64, 1),
-        std.math.divCeil(u64, remaining_ns, std.time.ns_per_ms) catch 1,
-    );
-    return @intCast(@min(rounded_ms, @as(u64, std.math.maxInt(u32))));
+    return read_admission_mod.remainingTimeoutMs(deadline_ns, platform_time.monotonicNs()) catch return error.DeadlineExceeded;
 }
 
 fn checkLookupOptionsActive(opts: db_mod.types.LookupOptions) !void {
@@ -316,14 +302,7 @@ fn checkLookupOptionsActive(opts: db_mod.types.LookupOptions) !void {
 fn lookupRemainingTimeoutMs(opts: db_mod.types.LookupOptions) !?u32 {
     try checkLookupOptionsActive(opts);
     const deadline_ns = opts.execution_deadline_ns orelse return null;
-    const now_ns = opts.executionNowNs();
-    if (now_ns >= deadline_ns) return error.Timeout;
-    const remaining_ns = deadline_ns - now_ns;
-    const rounded_ms = @max(
-        @as(u64, 1),
-        std.math.divCeil(u64, remaining_ns, std.time.ns_per_ms) catch 1,
-    );
-    return @intCast(@min(rounded_ms, @as(u64, std.math.maxInt(u32))));
+    return try read_admission_mod.remainingTimeoutMs(deadline_ns, opts.executionNowNs());
 }
 
 fn hierarchyNavigationLookupOptions(req: db_mod.types.SearchRequest, fields: []const []const u8, include_all_fields: bool) db_mod.types.LookupOptions {
