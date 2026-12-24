@@ -1425,8 +1425,9 @@ pub const Host = struct {
     }
 
     pub fn raftStatus(self: *Host, group_id: u64) ?raft_engine.core.Status {
-        const grp = self.runtime_host.group(group_id) orelse return null;
-        return grp.status();
+        // Report state-machine application, not Raft's hand-off watermark:
+        // a synchronous group advances its log before a retained apply runs.
+        return self.runtime_host.groupStatus(group_id);
     }
 
     /// Returns the Raft term stored at an exact log position. Callers use this

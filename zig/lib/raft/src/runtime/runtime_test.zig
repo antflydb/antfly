@@ -3727,6 +3727,12 @@ const BlockedGroupApplyRecorder = struct {
 };
 
 test "multi raft bounds queued apply work of a persistently blocked group" {
+    // Production data Raft uses synchronous storage writes, which advance the
+    // Raft log before application; exercise both modes.
+    for ([_]bool{ false, true }) |async_writes| try exerciseBlockedGroupBound(async_writes);
+}
+
+fn exerciseBlockedGroupBound(async_writes: bool) !void {
     var blocked_store = core.MemoryStorage.init(std.testing.allocator);
     defer blocked_store.deinit();
     var healthy_store = core.MemoryStorage.init(std.testing.allocator);
@@ -3744,8 +3750,8 @@ test "multi raft bounds queued apply work of a persistently blocked group" {
         .state_machine = apply.iface(),
     });
     defer host.deinit();
-    try addSingleNodeGroup(&host, 51, &blocked_store, true);
-    try addSingleNodeGroup(&host, 52, &healthy_store, true);
+    try addSingleNodeGroup(&host, 51, &blocked_store, async_writes);
+    try addSingleNodeGroup(&host, 52, &healthy_store, async_writes);
     try host.group(51).?.campaign();
     try host.group(52).?.campaign();
     for (0..3) |_| _ = try host.drainReady(8);
@@ -3762,10 +3768,11 @@ test "multi raft bounds queued apply work of a persistently blocked group" {
         try std.testing.expect(load.tasks <= 3);
         try std.testing.expect(apply.healthy_entries > healthy_before);
         healthy_before = apply.healthy_entries;
+        // Reported application never runs ahead of the state machine.
+        try std.testing.expectEqual(@as(u64, 0), host.groupStatus(51).?.applied_index);
     }
     try std.testing.expectEqual(@as(u64, 0), apply.last_blocked_index);
     try std.testing.expect(host.metricsSnapshot().blocked_group_apply_denials > 0);
-    try std.testing.expectEqual(@as(u64, 0), host.group(51).?.status().applied_index);
 
     // Withheld entries stayed in the Raft log and apply in order once the
     // group unblocks.
@@ -3774,7 +3781,85 @@ test "multi raft bounds queued apply work of a persistently blocked group" {
     const committed = host.group(51).?.status().hard.commit_index;
     try std.testing.expect(committed >= 41);
     try std.testing.expectEqual(committed, apply.last_blocked_index);
-    try std.testing.expectEqual(committed, host.group(51).?.status().applied_index);
+    try std.testing.expectEqual(committed, host.groupStatus(51).?.applied_index);
     try std.testing.expect(host.apply_group_loads.get(51) == null);
     try std.testing.expectEqual(@as(usize, 0), host.pending_apply.items.len);
+}
+
+test "multi raft bounds a blocked group committed backlog before its first apply attempt" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    var apply = BlockedGroupApplyRecorder{ .blocked_group = 61 };
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 3,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface() });
+    defer host.deinit();
+    var peers = [_]core.types.NodeId{1};
+    try host.addGroup(.{
+        .group_id = 61,
+        .local_node_id = 1,
+        .raft_config = .{
+            .id = 1,
+            .group_id = 61,
+            .peers = peers[0..],
+            .election_tick = 5,
+            .heartbeat_tick = 1,
+            .pre_vote = false,
+            // One small entry per Ready, so the backlog spans many Readies.
+            .max_committed_size_per_ready = 1,
+        },
+        .storage = store.storage(),
+    });
+    try host.group(61).?.campaign();
+    for (0..40) |_| try host.propose(61, "backlog");
+    // One drain sees the whole committed backlog before any apply attempt.
+    _ = try host.drainReady(64);
+    const load = host.apply_group_loads.get(61).?;
+    try std.testing.expect(load.tasks <= 3);
+    try std.testing.expect(load.blocked);
+    // Later drains keep the blocked group at its ceiling.
+    for (0..8) |_| _ = try host.drainReady(64);
+    try std.testing.expect(host.apply_group_loads.get(61).?.tasks <= 3);
+    apply.blocked = false;
+    for (0..128) |_| _ = try host.drainReady(64);
+    try std.testing.expectEqual(host.group(61).?.status().hard.commit_index, apply.last_blocked_index);
+    try std.testing.expect(apply.last_blocked_index >= 41);
+}
+
+test "multi raft apply backpressure keeps heartbeat responses flowing" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    store.setHardState(.{ .current_term = 1, .voted_for = 2 });
+    try store.append(&.{.{ .index = 1, .term = 1 }});
+    try store.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) });
+    var apply = BlockedGroupApplyRecorder{ .blocked_group = 23 };
+    var transport = TransportRecorder{ .alloc = std.testing.allocator };
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 1,
+        .applied_log_retained_entries = 0,
+    }, .{ .state_machine = apply.iface(), .transport = transport.iface() });
+    defer host.deinit();
+    try host.addGroup(.{ .group_id = 23, .local_node_id = 1, .raft_config = .{ .id = 1, .group_id = 23, .peers = &.{ 1, 2, 3 } }, .storage = store.storage() });
+    // The leader replicates and commits entry 2; its apply blocks and holds
+    // the follower's one-task apply ceiling.
+    try host.step(23, .{ .msg_type = .append_entries, .from = 2, .to = 1, .term = 1, .log_index = 1, .log_term = 1, .commit_index = 2, .entries = @constCast(&[_]core.Entry{.{ .index = 2, .term = 1 }}) });
+    _ = try drainGroup(&host, 23);
+    try std.testing.expect(host.apply_group_loads.get(23).?.blocked);
+    // Further committed entries now meet a saturated apply queue. Their
+    // Ready is deferred, but every heartbeat still gets its response.
+    try host.step(23, .{ .msg_type = .append_entries, .from = 2, .to = 1, .term = 1, .log_index = 2, .log_term = 1, .commit_index = 3, .entries = @constCast(&[_]core.Entry{.{ .index = 3, .term = 1 }}) });
+    _ = try drainGroup(&host, 23);
+    const denials_before = host.metricsSnapshot().blocked_group_apply_denials;
+    const heartbeats_before = transport.heartbeats;
+    for (0..8) |_| {
+        try host.step(23, .{ .msg_type = .heartbeat, .from = 2, .to = 1, .term = 1, .commit_index = 3 });
+        _ = try host.drainReady(8);
+    }
+    try std.testing.expect(host.metricsSnapshot().blocked_group_apply_denials > denials_before);
+    try std.testing.expect(transport.heartbeats >= heartbeats_before + 8);
+    try std.testing.expectEqual(@as(u64, 0), apply.last_blocked_index);
+    apply.blocked = false;
+    for (0..16) |_| _ = try host.drainReady(8);
+    try std.testing.expectEqual(@as(u64, 3), apply.last_blocked_index);
 }

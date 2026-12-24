@@ -49,9 +49,13 @@ pub const RuntimeConfig = struct {
     max_pending_apply_tasks: usize = std.math.maxInt(usize),
     max_pending_apply_bytes: usize = std.math.maxInt(usize),
     /// Per-group ceiling on queued apply work while that group's head task is
-    /// blocked (backing off on placement or admission). Ready batches that
-    /// would add apply work past it stay in the Raft log instead of being
-    /// cloned into the queue; healthy groups keep the global capacity.
+    /// blocked (backing off on placement or admission), and on work queued
+    /// since the group's head was last attempted. Ready batches that would add
+    /// apply work past it stay in the Raft log instead of being cloned into
+    /// the queue. The second bound keeps one drain from queueing a recovering
+    /// group's whole committed backlog before its first apply attempt can
+    /// discover that it is blocked. A group with nothing queued always admits
+    /// one Ready.
     max_blocked_group_apply_tasks: usize = 16,
     max_blocked_group_apply_bytes: usize = 16 * 1024 * 1024,
     max_pending_persistence_tasks: usize = 4,
@@ -290,6 +294,9 @@ const ApplyGroupLoad = struct {
     /// The group's head task failed with a blocked error and has not since
     /// applied or made productive progress.
     blocked: bool = false,
+    /// Work queued since the group's head was last offered an apply attempt.
+    unattempted_tasks: usize = 0,
+    unattempted_bytes: usize = 0,
 };
 
 const PendingApplyTask = struct {
@@ -1298,6 +1305,29 @@ pub const MultiRaft = struct {
         return try grp.termAtTrackedProposalReceipt(term, index);
     }
 
+    /// Raft status with `applied_index` capped at what the state machine has
+    /// completed. Synchronous groups advance their log as soon as committed
+    /// entries are queued, so a retained (blocked or retrying) apply would
+    /// otherwise be reported as applied to store status and relocation
+    /// readiness.
+    pub fn groupStatus(self: *const MultiRaft, group_id: core.types.GroupId) ?core.Status {
+        const grp = self.groups.getPtr(group_id) orelse return null;
+        var status = grp.status();
+        if (self.firstPendingApplyIndex(group_id)) |first| status.applied_index = @min(status.applied_index, first -| 1);
+        return status;
+    }
+
+    /// Lowest log index still owned by the apply queue for this group.
+    fn firstPendingApplyIndex(self: *const MultiRaft, group_id: core.types.GroupId) ?core.types.Index {
+        if (!self.apply_group_loads.contains(group_id)) return null;
+        for (self.pending_apply.items) |task| {
+            if (task.group_id != group_id) continue;
+            if (task.snapshot) |snapshot| return snapshot.metadata.index;
+            if (task.entries.len != 0) return task.entries[0].index;
+        }
+        return null;
+    }
+
     pub fn readIndex(self: *MultiRaft, group_id: core.types.GroupId, request_ctx: []const u8) !void {
         try self.resumeOnActivity(group_id);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
@@ -1582,7 +1612,7 @@ pub const MultiRaft = struct {
                 const apply_bytes = pressure.snapshot_bytes +| pressure.committed_entry_bytes +| approxReadStatesSize(pending.ready.read_states);
                 const outbound_admitted = self.hasOutboundCapacity(outbox.len() +| pressure.message_count, outbox.approxBytes() +| pressure.message_bytes) or
                     (self.pending_outbox.isEmpty() and outbox.isEmpty() and pressure.message_count <= self.cfg.max_pending_outbound_messages);
-                const apply_admitted = self.blockedGroupHasApplyCapacity(group_id, apply_tasks, apply_bytes) and
+                const apply_admitted = self.groupHasApplyCapacity(group_id, apply_tasks, apply_bytes) and
                     (self.hasApplyCapacity(apply_tasks, apply_bytes) or
                         (self.pending_apply.items.len == 0 and apply_tasks <= self.cfg.max_pending_apply_tasks));
                 if (outbound_admitted and apply_admitted) {
@@ -1625,7 +1655,7 @@ pub const MultiRaft = struct {
             var reads_progressed = false;
             const read_bytes = approxReadStatesSize(grp.raw_node.raft.read_states.items);
             if (pending.kind != .ready and self.hasApplyCapacity(1, read_bytes) and
-                self.blockedGroupHasApplyCapacity(group_id, 1, read_bytes))
+                self.groupHasApplyCapacity(group_id, 1, read_bytes))
             {
                 const reads = try grp.raw_node.takeDurableReadStates(self.alloc, pending.operation.durable_index);
                 defer {
@@ -1814,12 +1844,13 @@ pub const MultiRaft = struct {
             });
             return false;
         }
-        if (!self.blockedGroupHasApplyCapacity(group_id, new_apply_tasks, apply_ready_bytes)) {
+        if (!self.groupHasApplyCapacity(group_id, new_apply_tasks, apply_ready_bytes)) {
             if (diagnostics) |diag| {
                 diag.capacity_check_elapsed_ns = clock.elapsedSinceNs(capacity_check_start_ns);
                 diag.denied_by_apply_capacity = true;
             }
             self.metrics.blocked_group_apply_denials += 1;
+            try self.sendDurabilityIndependentControl(group_id, grp, outbox);
             self.scheduler.deferReady(group_id);
             return false;
         }
@@ -1829,6 +1860,7 @@ pub const MultiRaft = struct {
                 diag.denied_by_apply_capacity = true;
             }
             self.metrics.apply_queue_denials += 1;
+            try self.sendDurabilityIndependentControl(group_id, grp, outbox);
             self.scheduler.deferReady(group_id);
             return false;
         }
@@ -2090,6 +2122,8 @@ pub const MultiRaft = struct {
         if (!load.found_existing) load.value_ptr.* = .{};
         load.value_ptr.tasks += 1;
         load.value_ptr.bytes +|= task.approx_bytes;
+        load.value_ptr.unattempted_tasks += 1;
+        load.value_ptr.unattempted_bytes +|= task.approx_bytes;
         self.pending_apply_bytes +|= task.approx_bytes;
         self.pending_apply.appendAssumeCapacity(task);
         if (snapshot != null) {
@@ -2152,6 +2186,12 @@ pub const MultiRaft = struct {
 
         for (self.pending_apply.items[0..completed]) |task| self.acknowledgeAppliedTask(task);
         const applied_snapshot = self.scheduleAppliedLogCompaction(self.pending_apply.items[0..completed]);
+        // Every queued head was offered this attempt.
+        var loads = self.apply_group_loads.valueIterator();
+        while (loads.next()) |load| {
+            load.unattempted_tasks = 0;
+            load.unattempted_bytes = 0;
+        }
         self.consumePendingApplyPrefix(completed);
         if (apply_failure) |err| return err;
 
@@ -2221,6 +2261,10 @@ pub const MultiRaft = struct {
             }
             attempts += 1;
             next_cursor = (index + 1) % tasks.len;
+            if (self.apply_group_loads.getPtr(task.group_id)) |load| {
+                load.unattempted_tasks = 0;
+                load.unattempted_bytes = 0;
+            }
             self.applyPendingTask(task.*) catch |err| {
                 if (self.applyFailureIsRetryable(task.group_id, err)) {
                     // A blocked task (waiting on placement or admission)
@@ -2678,15 +2722,33 @@ pub const MultiRaft = struct {
             self.pending_apply_bytes +| new_bytes <= self.cfg.max_pending_apply_bytes;
     }
 
-    /// A blocked group may not grow its queued apply work past the per-group
-    /// ceiling; its later committed entries stay in the Raft log until the
-    /// head applies. Groups that are not blocked are never limited here.
-    fn blockedGroupHasApplyCapacity(self: *const MultiRaft, group_id: core.types.GroupId, new_tasks: usize, new_bytes: usize) bool {
+    /// Per-group bound on queued apply work. A blocked group may not grow its
+    /// queue past the ceiling, and no group may queue more than the ceiling
+    /// ahead of its next apply attempt. Withheld committed entries stay in
+    /// the Raft log. A group with nothing queued is never limited here.
+    fn groupHasApplyCapacity(self: *const MultiRaft, group_id: core.types.GroupId, new_tasks: usize, new_bytes: usize) bool {
         if (new_tasks == 0) return true;
         const load = self.apply_group_loads.get(group_id) orelse return true;
-        if (!load.blocked) return true;
-        return load.tasks +| new_tasks <= self.cfg.max_blocked_group_apply_tasks and
-            load.bytes +| new_bytes <= self.cfg.max_blocked_group_apply_bytes;
+        const queued_tasks = if (load.blocked) load.tasks else load.unattempted_tasks;
+        const queued_bytes = if (load.blocked) load.bytes else load.unattempted_bytes;
+        return queued_tasks +| new_tasks <= self.cfg.max_blocked_group_apply_tasks and
+            queued_bytes +| new_bytes <= self.cfg.max_blocked_group_apply_bytes;
+    }
+
+    /// Apply-capacity denials defer the whole Ready, which would also hold
+    /// back heartbeats and heartbeat responses that promise no new log
+    /// durability. Send those now, as the pending-persistence path does, so a
+    /// replica waiting on application still looks alive to its peers. With no
+    /// persistence in flight, the last accepted hard state is durable.
+    fn sendDurabilityIndependentControl(self: *MultiRaft, group_id: core.types.GroupId, grp: *group_mod.Group, outbox: *TransportOutbox) !void {
+        const max_messages = self.cfg.max_pending_outbound_messages -| self.pending_outbox.len() -| outbox.len();
+        const max_bytes = if (self.pending_outbox.isEmpty() and outbox.isEmpty())
+            @max(self.cfg.max_pending_outbound_bytes, self.cfg.max_single_outbound_ready_bytes)
+        else
+            self.cfg.max_pending_outbound_bytes -| self.pending_outbox.approxBytes() -| outbox.approxBytes();
+        const control = try grp.raw_node.takeDurabilityIndependentControl(self.alloc, grp.raw_node.prev_hard_state.current_term, 0, false, max_messages, max_bytes);
+        defer core.message.freeMessages(self.alloc, control);
+        try outbox.appendMessages(self.alloc, group_id, self.group_incarnations.get(group_id) orelse return error.UnknownGroup, control);
     }
 
     fn releaseApplyTaskLoad(self: *MultiRaft, task: *const PendingApplyTask) void {

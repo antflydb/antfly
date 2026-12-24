@@ -47,7 +47,15 @@ jobs:
           zig build skipped-unit-test -- --skip-test-filter sql
           zig build strict-unit-test -- --require-no-skips
           zig build listed-unit-test -- --list-tests
+          zig build suppressed-test || true
+          zig build tolerated-test || echo ignored
+          zig build backgrounded-test &
+          zig build help-test --help
+          zig build steps-test -l
+          zig build enforced-test || exit 1
+          zig build redirected-test 2>&1 | tee build.log
           bash "$GITHUB_WORKSPACE/scripts/ci/zig_vopr_qualify.sh" audit
+          bash scripts/ci/zig_vopr_qualify.sh runtime || true
       - run: >-
           python3 tools/run_bounded_zig_build.py --zig zig -- build
           aggregate-test -Dstrip=true
@@ -63,5 +71,11 @@ jobs:
             )
             self.assertEqual(
                 workflow_targets(root),
-                {"aggregate-test", "strict-unit-test", "audit-test"},
+                {
+                    "aggregate-test",
+                    "strict-unit-test",
+                    "audit-test",
+                    "enforced-test",
+                    "redirected-test",
+                },
             )

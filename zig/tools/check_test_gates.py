@@ -47,27 +47,64 @@ def declared_gates(text: str) -> list[str]:
 
 
 def commands(script: str):
-    """Read literal shell commands, including continued lines and pipelines."""
+    """Read literal shell commands, including continued lines and pipelines.
+
+    Yields each command with the operator that follows it and the next
+    command, so callers can tell when a failure is suppressed.
+    """
     for line in script.replace("\\\n", " ").splitlines():
+        # Redirections such as `2>&1` and `&>log` are not control operators.
+        line = re.sub(r"\d*>&\d+", " ", line).replace("&>", ">")
         lexer = shlex.shlex(line, posix=True, punctuation_chars=";|&")
         lexer.whitespace_split = True
         try:
             tokens = list(lexer)
         except ValueError:
             continue  # continuation inside a quoted string
+        segments = []
         command = []
         for token in [*tokens, ";"]:
             if token in {";", "|", "||", "&&", "&"}:
                 if command:
-                    yield command
+                    segments.append((command, token))
                 command = []
             else:
                 command.append(token)
+        for index, (words, operator) in enumerate(segments):
+            following = segments[index + 1][0] if index + 1 < len(segments) else []
+            yield words, operator, following
+
+
+def failure_suppressed(operator: str, following: list[str]) -> bool:
+    """Whether `cmd || fallback` (or a backgrounded `cmd &`) hides a failure."""
+    if operator == "&":
+        return True
+    if operator != "||":
+        return False
+    # `|| exit 1` and `|| false` still fail the step.
+    if following[:1] == ["false"]:
+        return False
+    if following[:1] == ["exit"] and following[1:2] and following[1] != "0":
+        return False
+    return True
+
+
+# Build-runner options that print information and exit without running steps.
+NON_EXECUTING_BUILD_OPTIONS = {
+    "-h",
+    "--help",
+    "-l",
+    "--list-steps",
+    "--version",
+    "--fetch",
+}
 
 
 def build_targets(script: str):
-    for words in commands(script):
+    for words, operator, following in commands(script):
         if words[0] in {"echo", "printf"}:
+            continue
+        if failure_suppressed(operator, following):
             continue
         for index, word in enumerate(words):
             if word == "zig" and words[index + 1 : index + 2] == ["build"]:
@@ -84,6 +121,8 @@ def build_targets(script: str):
                 break
             args = words[start:]
             separator = args.index("--") if "--" in args else len(args)
+            if any(arg in NON_EXECUTING_BUILD_OPTIONS for arg in args[:separator]):
+                break
             # Test runners accept passthrough filters after `--`. A run that
             # narrows its selection there cannot vouch for the whole step.
             if narrows_runtime_selection(args[separator + 1 :]):
@@ -137,7 +176,10 @@ def workflow_targets(root: Path) -> set[str]:
     # subcommand. A standalone script or an unused Make target proves nothing.
     targets = {target for run in runs for target in build_targets(run)}
     for run in runs:
-        for words in commands(run):
+        for words, operator, following in commands(run):
+            # A CI script whose failure is suppressed cannot enforce a gate.
+            if failure_suppressed(operator, following):
+                continue
             if words[0] == "bash":
                 words = words[1:]
             if not words:
@@ -158,7 +200,10 @@ def workflow_targets(root: Path) -> set[str]:
                 script = (root / entry).read_text()
                 targets.update(build_targets(script))
                 if any(
-                    "make" in cmd and "zig-unit-test" in cmd for cmd in commands(script)
+                    "make" in cmd
+                    and "zig-unit-test" in cmd
+                    and not failure_suppressed(op, nxt)
+                    for cmd, op, nxt in commands(script)
                 ):
                     make = (root / "zig/Makefile").read_text()
                     recipe = make.partition("\nunit-test:")[2].partition("\n\n")[0]
