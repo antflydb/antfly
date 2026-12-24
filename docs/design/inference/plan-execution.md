@@ -3288,6 +3288,129 @@ The default is unchanged: 1,024 rows would put both peaks under
 llama.cpp's (1,894 and 1,582) for 30 ms on E4B and 9 ms on E2B, which is
 the 10 ms and 8 ms by which the long rows lead llama.cpp and more.
 
+## Whole requests for Gemma 4 against llama.cpp on Metal, 2026-12-23
+
+One M4 Max (36 GB, shared with other tenants; load average 2 to 6 while
+timing, 12 once, as noted), ReleaseFast, warm servers, greedy, 64 output
+tokens (32 after the image), llama.cpp at 0da2b84 with `-ngl 99`.
+"Before" is the branch at 35335e0ae2. Gemma 4 E4B was not measured: the
+host has no E4B checkpoint.
+
+Where a request spent its time before, next to llama.cpp's own stage
+timings (ms, median of five warm requests; ours from
+`ANTFLY_SERVER_GENERATE_TIMING=1`, llama.cpp's from its `prompt eval` and
+`eval` lines, whose image number includes the tower). The totals are HTTP
+round trips; our server adds 1 to 2 ms around the pipeline, llama.cpp 1
+to 6.
+
+| Request | Ours: image, prefill, decode, total | llama.cpp: prompt, eval, total |
+|---------|-------------------------------------|--------------------------------|
+| E2B, 20 tokens | –, 17, 401 or 424, 444 | 17, 439, 457 |
+| E2B, 3,482 tokens | –, 461, 453, 917 | 520, 451, 979 |
+| E2B, image (287 tokens) | 179, 48, 213, 442 | 202, 224, 429 |
+| A4B, 24 tokens | –, 63, 616, 681 | 73, 588, 665 |
+| A4B, 3,486 tokens | –, 2,940, 665, 3,610 | 2,995, 612, 3,711 |
+| A4B, image (291 tokens) | 385, 282, 303, 974 | 775, 293, 1,072 |
+
+Prefill was level or ahead everywhere. The time went elsewhere:
+
+- **Every other request decoded slower.** E2B's short request took 421
+  and 445 ms in turn. The KV pool handed out the block freed last, so
+  every second sequence got its blocks in descending order, its cache
+  rows were not one extent, and the short-prefix attention kernel
+  declined on the seven global layers. The pool now reuses the lowest
+  free block first (`runtime/kv/pool.zig`), and every request takes the
+  kernel.
+- **The device idled between decode steps.** The executor encodes step
+  N+1 while the device runs step N, then waits for N, reads its token and
+  only then commits N+1. Frame timelines
+  (`ANTFLY_METAL_TRACE_FRAME_LIFECYCLE=1`) put 0.31 ms (E2B) to 0.40 ms
+  (A4B, and E2B after an image) between the end of one frame and the
+  start of the next: 70 µs until the host sees the frame finish, 70 to
+  150 µs of host work, and 170 to 220 µs for a fresh submission to start.
+  A step now commits its first four layers before waiting for the step
+  ahead (`ANTFLY_METAL_PIPELINED_DECODE_HEAD_LAYERS`, 0 holds the whole
+  step back). They start the moment that step finishes and run while the
+  host reads the token and commits the rest. A prepared frame streams
+  only this way: once, behind a submitted frame, with its prepared uses
+  moved to the command buffer that takes the rest. A step whose token
+  ends the request is cancelled once its head has run (0.7 ms for E2B,
+  1.0 for A4B); the rest never executes, and the step that takes that
+  position next writes the cache row again. E2B decodes 64 tokens in 389
+  ms against 416 (Debug, the same tokens), A4B in 585 to 590 against 603
+  to 606.
+- **The vision tower waited for every layer.** A GGUF generation tower
+  ran one frame a layer and waited for each before encoding the next:
+  16 frames 10.8 ms apart for E2B. Each layer is now encoded while the
+  one before it runs and queued behind it (8.9 ms apart), and the pooling
+  and projection queue behind the last
+  (`ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD=0` restores the wait). E2B's
+  image stage went from 179 to 163 ms. The queued layer holds its own
+  scratch while the one ahead holds its: E2B's peak after the image rose
+  from 1,674 to 1,721 MB to 1,785 MB (llama.cpp 1,988). A4B's 1,152-wide
+  tower gained nothing (its projections run in command buffers of their
+  own, so its layer frames are nearly empty) and its peak rose by 390 MB,
+  so a layer whose scratch estimate is above 512 MiB keeps the wait
+  (`chained_layer_scratch_limit`): 468 MiB for E2B's largest image, 645
+  MiB for A4B's.
+- **Pipelined plan frames** wait the same way and can hand their
+  commands over before the wait (`ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1`).
+  It is off: the server and the CLI decode Gemma 4 through the executor
+  whatever `ANTFLY_GPT_PLAIN_KV` and
+  `ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR` say on this build, and
+  the host has none of the models whose planned step is the default, so
+  it is checked only against a recording backend.
+
+After, as HTTP round trips (ms, median of ten after three warm-ups; one
+server at a time in the order before, after, llama.cpp, llama.cpp, after,
+before; A4B a second time starting with after; load average 2.4 to 3.5).
+The token ids are the same before and after for both models on the short,
+an 815-token, the long and the image prompt.
+
+| Request | Before | After | llama.cpp |
+|---------|--------|-------|-----------|
+| E2B, 20 tokens | 444.5, 445.5 | 411.5, 408.0 | 448.0, 450.0 |
+| E2B, 3,482 tokens | 941.5, 936.0 | 913.0, 915.5 | 973.0, 971.0 |
+| E2B, image | 465.5, 462.5 | 420.0, 420.0 | 416.5, 416.0 |
+| A4B, 24 tokens | 677.0, 681.5, 681.0, 684.5 | 654.0, 653.0, 653.0, 660.5 | 677.5, 669.5, 672.0, 671.0 |
+| A4B, 3,486 tokens | 3,622, 3,625, 3,626, 3,624 | 3,600, 3,601, 3,599, 3,610 | 3,741, 3,493, 3,684, 3,493 |
+| A4B, image | 984.5, 986.0, 985.5, 984.5 | 972.0, 972.0, 973.0, 975.5 | 1,064, 1,067, 1,083, 1,065 |
+
+With the three E2B servers up together and one request at a time in
+rotating order (load 4 to 12, two passes): short 461 and 459 before, 413
+and 411 after, 452 and 447 llama.cpp; long 945 and 952, 925 and 923, 973
+and 973; image 461 and 462, 421 and 421, 416 and 417.
+
+Footprint after the phase and peak (MB): E2B short 857 / 862 (before 853
+/ 858, llama.cpp 1,374), long 1,412 / 1,698 to 1,704 (1,364 to 1,418 /
+1,676 to 1,722; 1,907), image 1,141 to 1,143 / 1,787 to 1,789 (1,343 to
+1,397 / 1,676 to 1,722; 1,992). A4B short 505 to 653 / 651 to 655 (509
+to 643 / 651 to 655; 2,259), long 3,069 to 3,112 / 3,202 to 3,207 (2,923
+to 3,109 / 3,202 to 3,207; 10 GB), image 4,006 to 4,195 / 4,242 to 4,247
+(4,188 to 4,191 / 4,241 to 4,252; 10 GB).
+
+What is left:
+
+- E4B is unmeasured after these changes. Its rows were behind by 61 ms
+  (short) and 41 ms (image) on another M4 Max the day before; the pool
+  order and the step head should apply to it as they do to E2B, but
+  nothing here says by how much.
+- E2B's image request is 1% behind llama.cpp (420 against 416; before,
+  462 to 466 on the same runs). Of its 163 ms image stage, about 10 are
+  host work before the first tower frame (PNG decoding, resizing, patch
+  rows) and about 5 between the projector and the prefill frame; the
+  first tower layer takes 14.6 ms against 8.9 for the rest, after 30 ms
+  of an idle device. The device also idles 3.4 ms between the prefill
+  frame and the first decode frame, which is encoded only after the host
+  has read the prefill's token.
+- A4B's long request is behind: 3,600 ms against 3,493 for llama.cpp
+  once its files are warm (its first server run after one of ours takes
+  3,650 to 3,740). Prefill is 2,940 ms of ours; see Prefill kernels.
+  Decode at that length was 665 ms for 60 tokens against 612 before the
+  step head.
+- A4B's vision tower runs outside its layer frames, so chaining them
+  does nothing for it.
+
 ## Not done
 
 - **Memory on Metal against the references** (see Process memory
@@ -3385,7 +3508,13 @@ the 10 ms and 8 ms by which the long rows lead llama.cpp and more.
   is selected with `ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1
   ANTFLY_GPT_PLAIN_KV=1`; `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0` alone
   does not send the CLI to the pipeline, because the automatic prepared
-  runtime still takes Gemma 4.
+  runtime still takes Gemma 4. On 2026-12-23 those two switches no longer
+  moved the CLI or the server off the executor (every step still encoded
+  the executor's frame), so the planned step was not re-timed. The
+  executor's step has since gained 3% to 6% by committing its first layers
+  ahead of the wait (see Whole requests for Gemma 4 against llama.cpp on
+  Metal); the planned step's equivalent is
+  `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1`, unmeasured.
 - **Resident models.** Qwen4's single-token decode runs through a plan
   (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
   request registers its step with `CudaCompute` and the plan calls its 42
