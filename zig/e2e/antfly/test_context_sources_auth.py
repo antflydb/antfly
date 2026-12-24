@@ -4385,6 +4385,19 @@ def _exercise_restore_binding(
         "limit": 0,
     }
 
+    def read_projection(gateway, path):
+        response = gateway.request_raw("GET", path, timeout=10)
+        # The restore can finish before a newly mounted reader is available.
+        # Retry only the explicit transient status within the caller's deadline.
+        if response.status_code == 503:
+            body = response.json()
+            assert body.get("code") == "storage_read_temporarily_unavailable", body
+            assert body.get("retryable") is True, body
+            assert "Archived private source" not in response.text
+            return None
+        assert response.status_code == 200, response.text
+        return response.json()
+
     def check_denied(api):
         response = api.request_raw(
             "POST", f"/tables/{output}/query", json=query, timeout=10
@@ -4394,7 +4407,9 @@ def _exercise_restore_binding(
         assert response.status_code == 403, response.text
         assert "Archived private source" not in response.text
         for path in expected:
-            visible = api.get(path)
+            visible = read_projection(api, path)
+            if visible is None:
+                return False
             assert visible["body"] == "public", visible
             assert "brief" not in visible.get("_artifacts", {}), visible
         return True
@@ -4427,7 +4442,10 @@ def _exercise_restore_binding(
         for path, marker in expected.items():
 
             def projected():
-                brief = gateway.get(path).get("_artifacts", {}).get("brief")
+                document = read_projection(gateway, path)
+                if document is None:
+                    return False
+                brief = document.get("_artifacts", {}).get("brief")
                 if not brief:
                     return False
                 assert marker in str(brief), brief

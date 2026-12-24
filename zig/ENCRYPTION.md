@@ -266,6 +266,25 @@ leaves the write unconfirmed. The driver never resubmits that write.
 Successful writes keep the compact progress record and do not incur this
 extra read.
 
+A native owner may still be repairing an index when the coordinator
+requests a snapshot. Before publishing a pin, it reports pending repair
+or projection work through the existing `IndexRebuilding` status. The
+coordinator releases the operation lease between attempts and retries
+the same owner, artifact ID and fence with bounded backoff until the
+original request deadline. Generic repository failures, unknown outcomes
+and changes of authority do not authorize this retry.
+
+Local macOS Debug qualification of [source authorization](e2e/antfly/test_context_sources_auth.py)
+covered 82 cases across stripped builds. CLI `e1259336bb70` passed 61
+and encountered a pending repair while sealing a multi-shard backup.
+CLI `434bbf6c965f` passed the 20 encrypted APFS cases. The first
+multi-shard rerun encountered a retryable read during restore convergence.
+After the coordinator and readiness changes, CLI `6a42c9966497` passed
+both multi-shard native cases, including the previously failing case
+where restore skips an existing source. An unavailable read does not
+count as authorization evidence. The test requires a successful document
+read without the restricted artifact and a denied artifact query.
+
 The multi-roster fixture checks that every assigned voter can serve its
 empty range before loading data. It separates the 30-second setup write budget
 from a 90-second observation window after an uncertain response. Every

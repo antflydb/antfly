@@ -279,7 +279,12 @@ pub fn Session(comptime Source: type) type {
                     try self.next(.capturing, null);
                 },
                 .capturing => {
-                    const body = try self.pin(owner, .{ .seal = .{ .id = owner.artifact_id, .fence = owner.fence } });
+                    // Yield the owner lease and preserve the exact pin and fence.
+                    // The coordinator bounds the backoff by the original deadline.
+                    const body = self.pin(owner, .{ .seal = .{ .id = owner.artifact_id, .fence = owner.fence } }) catch |err| switch (err) {
+                        error.IndexRebuilding => return .waiting_for_producers,
+                        else => return err,
+                    };
                     defer self.alloc.free(body);
                     const parsed = try std.json.parseFromSlice(seal.Handle, self.alloc, body, .{});
                     defer parsed.deinit();
@@ -359,6 +364,13 @@ test "backup cohort admission waits for producer drain without advancing or repl
         failure: ?anyerror = error.IntegrityTopologyBusy,
         actions: usize = 0,
         checkpoints: usize = 0,
+        fn pin(ptr: *anyopaque, _: A, _: []const u8, group: u64, req: seal.Request, _: @import("antfly_local_sources").api_backup_contract.BackupOperationControl) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 2), group);
+            try std.testing.expectEqualStrings("pin", req.seal.id);
+            try std.testing.expectEqual(@as(u64, 1), req.seal.fence.transition_id);
+            return self.failure.?;
+        }
         fn batch(ptr: *anyopaque, _: A, _: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.actions += 1;
@@ -397,6 +409,16 @@ test "backup cohort admission waits for producer drain without advancing or repl
     try std.testing.expectEqual(@as(usize, 3), fake.actions);
     try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
     try std.testing.expectEqual(.draining, session.parsed.value.state.phase);
+    write_vtable.backup_pin_control = Fake.pin;
+    session.request.deadline_ns = std.math.maxInt(u64);
+    session.parsed.value.state.phase = .capturing;
+    fake.failure = error.IndexRebuilding;
+    try std.testing.expectEqual(.waiting_for_producers, try session.prepareSlice());
+    try std.testing.expectEqual(.capturing, session.parsed.value.state.phase);
+    try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
+    fake.failure = error.BackupRepositoryBusy;
+    try std.testing.expectError(error.BackupRepositoryBusy, session.prepareSlice());
+    try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
     var canceled: std.atomic.Value(bool) = .init(true);
     session.request.cancellation = .fromAtomic(&canceled);
     try std.testing.expectError(error.Canceled, session.prepareSlice());

@@ -4275,6 +4275,7 @@ pub const AntflyApiHandler = struct {
                     std.log.warn("backup pin failed phase=owner_dispatch action={s} group_id={d} class={s}", .{ @tagName(parsed.value), params.group_id, @errorName(err) });
                 return switch (err) {
                     error.InvalidBackupFence => textResponse(ctx, 400, "invalid backup pin owner"),
+                    error.IndexRebuilding => textResponse(ctx, 503, @import("antfly_local_sources").api_backup_contract.backup_pin_rebuilding),
                     error.IntegrityTopologyChanged, error.IntegrityTopologyMissing, error.IntegrityCatalogChanged, error.CatalogChanged => textResponse(ctx, 409, "backup pin authority changed"),
                     else => textResponse(ctx, 503, "backup pin operation must be retried"),
                 };
