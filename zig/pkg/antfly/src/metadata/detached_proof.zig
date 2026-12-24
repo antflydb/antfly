@@ -28,8 +28,14 @@ pub const decodeSignature = signing.decodeSignature;
 /// Admission still requires Evidence.verify with the enrolled verifier.
 pub fn requireCanonicalSignature(encoded: *const ?EncodedSignature) !void {
     if (encoded.*) |*signature| {
-        _ = try decodeSignature(signature);
+        try validateSignatureEncoding(signature);
     } else return error.Forbidden;
+}
+
+/// Structural check only. Keep the large signature borrowed for required
+/// fields as well as the optional extensions in historical wire formats.
+pub fn validateSignatureEncoding(signature: *const EncodedSignature) !void {
+    _ = try decodeSignature(signature);
 }
 
 pub const Family = enum {

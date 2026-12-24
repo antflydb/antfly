@@ -1422,6 +1422,15 @@ class HybridProofPolicy(unittest.TestCase):
             "tryrotation.requireHybridProofs();",
             function_flow(managed, "verifyRotationState"),
         )
+        command = function_flow(managed, "validateCommand")
+        for signature in ("offer.mldsa87", "ack.installed.mldsa87"):
+            self.assertIn(f"tryproofs.validateSignatureEncoding(&{signature})", command)
+        self.assertIn("trystate.requireHybridProofs();", command)
+        stored = function_flow(managed, "validateStored")
+        self.assertLess(
+            stored.index("tryproofs.validateSignatureEncoding(&ack.mldsa87);"),
+            stored.index("tryack.root.verify("),
+        )
         store = (root / "storage/apply_store.zig").read_text()
         self.assertIn(
             "constverifier=tryself.storeRootPqKeyTxn(txn,group_id,enrolled);"

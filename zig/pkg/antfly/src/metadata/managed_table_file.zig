@@ -981,7 +981,16 @@ pub fn validateCommand(a: std.mem.Allocator, bytes: []const u8) !void {
     defer parsed.deinit();
     const plan = parsed.value.plan();
     try plan.validate();
-    if (parsed.value.rotationState()) |state| try state.request.validate(plan);
+    // Reject incomplete proof envelopes before proposal or replay. The
+    // transaction still authenticates them against the enrolled verifier.
+    switch (parsed.value) {
+        .reserve_offer => |*offer| try proofs.validateSignatureEncoding(&offer.mldsa87),
+        .acknowledge => |*ack| try proofs.validateSignatureEncoding(&ack.installed.mldsa87),
+        else => if (parsed.value.rotationState()) |state| {
+            try state.request.validate(plan);
+            try state.requireHybridProofs();
+        },
+    }
 }
 
 pub const Entry = struct {
@@ -1246,6 +1255,9 @@ pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, byt
     if (entry.installed) |ack| {
         if (!std.meta.eql(ack.root.identity, entry.plan.identity) or ack.root.authority != .raft or ack.root.native_pin != null or
             ack.root.authority.raft != entry.plan.replica_id) return error.InvalidMetadataSnapshot;
+        // The first rotation commits this signature in its predecessor
+        // digest, before the historical enrollment is read.
+        try proofs.validateSignatureEncoding(&ack.mldsa87);
         try entry.plan.expected.confirm(entry.plan.expected.owner_binding, ack.file);
         try ack.root.verify(ack.file.installedDigest());
     }
@@ -1463,6 +1475,15 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         var key_buf: [192]u8 = undefined;
         const parsed = try validateStored(a, plan.group.metadata_group_id, try plan.key(&key_buf), try std.json.Stringify.valueAlloc(scratch, retained, .{}));
         try parsed.installed.?.verifyEnrollment(&public);
+        var malformed_installation = retained;
+        malformed_installation.installed.?.mldsa87[0] = '!';
+        try std.testing.expectError(error.Forbidden, validateStored(a, plan.group.metadata_group_id, try plan.key(&key_buf), try std.json.Stringify.valueAlloc(scratch, malformed_installation, .{})));
+        var malformed_command = command;
+        malformed_command.acknowledge.installed.mldsa87[0] = '!';
+        try std.testing.expectError(error.Forbidden, validateCommand(a, try std.json.Stringify.valueAlloc(scratch, malformed_command, .{})));
+        var malformed_offer = decoded.command();
+        malformed_offer.reserve_offer.mldsa87[0] = '!';
+        try std.testing.expectError(error.Forbidden, validateCommand(a, try std.json.Stringify.valueAlloc(scratch, malformed_offer, .{})));
         const downgraded: Entry = .{ .plan = plan, .installed = null };
         try std.testing.expectError(error.InvalidMetadataSnapshot, downgraded.requireSnapshotRetainsRotation(parsed));
 
@@ -1498,6 +1519,10 @@ test "managed table file acknowledgment authenticates the physical owner and cur
             {
                 const proof = try RotationCutover.signHybrid(a, first, reporter, generation, owner_root, &pq);
                 const commit: Command = .{ .commit_rotation = .{ .intent = first, .proof = proof } };
+                try validateCommand(a, try std.json.Stringify.valueAlloc(scratch, commit, .{}));
+                var incomplete_commit = commit;
+                incomplete_commit.commit_rotation.proof.hybrid.mldsa87 = null;
+                try std.testing.expectError(error.Forbidden, validateCommand(a, try std.json.Stringify.valueAlloc(scratch, incomplete_commit, .{})));
                 var replay: Entry = .{ .plan = cohort_plan, .installed = installation, .rotation = commit.rotationState() };
                 const minimum = protocol.managed_file_rotation_cutover_pq_version;
                 try std.testing.expectEqual(minimum, commit.rotationProtocolVersion().?);

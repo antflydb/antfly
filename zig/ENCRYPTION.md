@@ -17705,6 +17705,11 @@ For managed tables, a file offer, reservation work list or checkpoint
 rollout depends on the entire signed cohort. Verify each member against
 its original enrollment before using that cohort. A live publication
 also checks the installation and rotation signatures on each file.
+Before proposal, managed commands check the ML-DSA-87 encoding on
+reservation offers and installation acknowledgments and require rotation
+proofs for cutover, selection and cancellation recovery. Stored installation
+receipts pass the encoding check before rotation history uses their digest.
+The transaction still verifies each signature against its enrolled key.
 The managed recovery test changed only the third voter's ML-DSA
 signature. The first voter's valid ticket could no longer obtain an
 assignment, and the work list and readiness checks also failed.
