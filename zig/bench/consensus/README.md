@@ -729,10 +729,11 @@ and the final index entries. The extra fields add work, so compare backends
 within this profile. The independent workload still uses one document per
 client.
 
-When a contended increment is unconfirmed, the harness stops starting new
+When an independent or shared-key increment is unconfirmed, the harness stops starting new
 increments, drains the writers and reads the affected counters from each
-configured reader with `read_index`. The log records attempted and observed
-counts even if a different client failed first. Only the diagnostic GET can
+configured reader with `read_index`. The log records keys, attempted and observed
+counts even if a different client failed first. All diagnostic reads share
+a 60-second budget. Only the diagnostic GET can
 wait up to 30 seconds for local ports to recycle after `EADDRNOTAVAIL`.
 An older counter cannot rule out a later commit. The trial fails regardless
 of the observations and never resubmits an ambiguous increment.
@@ -761,6 +762,51 @@ and live voter counts for each role and the whole cluster. These samples
 bracket the measured workload before cold verification. They include
 setup state at the start and can include outstanding background work at
 the end. Check voter counts before interpreting any drop during failover.
+
+#### Dedicated metadata peer listener, December 23
+
+The QuePaxa catalog peer listener in `b4bf08002a` executes an admitted
+HTTP/1 request on the connection task. It retains the request permit,
+socket deadlines and shutdown notification. The public API, Raft and
+HTTP/2 retain their existing dispatch behavior. The [server regression](../../lib/httpx/src/server/server.zig)
+uses an unavailable request executor, saturates the permit and signals
+shutdown during a handler that must complete its own I/O before joining.
+
+All [16 interleaved trials](results/hosted-catalog-peer-2026-12-23-macos-arm64.jsonl)
+passed the four-client workload and cold verification described below.
+Blocks 1 and 4 used the journaled preflight build. Blocks 2 and 3 used
+the stripped ReleaseFast peer build (SHA-256
+`3591ec770a0f249299b57ddeb1d7718451a9bac9581580a358080822471c6b45`).
+Only the test's handling of partial response reads changed after compilation.
+The table gives medians across four trials per row on a shared macOS arm64
+host. Thread counts and RSS are sampled peaks summed within each role.
+
+| Build | Engine | Metadata threads | Metadata RSS MiB | Data RSS MiB | Creates/s | Create p99 ms | Data ops/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Preflight | Raft | 162 | 479 | 983 | 131 | 291 | 433 |
+| Preflight | QuePaxa | 410.5 | 1170 | 1336 | 102 | 78 | 571 |
+| Peer | Raft | 165.5 | 584 | 997 | 171 | 55 | 445 |
+| Peer | QuePaxa | 324 | 1045 | 1396 | 115 | 70 | 580 |
+
+The new listener avoids a separate handler task per active peer connection.
+The measurements show lower metadata thread counts alongside higher data
+RSS and higher QuePaxa write p99 (142 to 169 ms). Both QuePaxa builds had
+one trial with a statement-read retry and create p99 above one second.
+Raft throughput also varied. These observations leave the net performance
+effect uncertain.
+
+A [three-round metadata loss run](results/hosted-peer-metadata-loss-2026-12-23-macos-arm64.jsonl)
+on the same executable passed all six trials with a 20-second cooldown.
+Every trial verified 400 increments and 17 catalog receipts after cold
+restart. The first newly dispatched write acknowledgment arrived after
+29–41 ms on QuePaxa and 3,507–4,303 ms on Raft. The first new catalog
+commit took 24–40 ms on QuePaxa and 3,492–4,295 ms on Raft.
+
+A preceding run failed in trial five when an independent Raft increment
+returned HTTP 409 with an unknown outcome. That run lacked the per-key
+observations needed to determine visibility. It remains a failure. The
+harness now captures independent counters using the same strong-read
+diagnostics as shared keys and still fails on the first ambiguous write.
 
 #### Concurrent catalog preflight, December 23
 
