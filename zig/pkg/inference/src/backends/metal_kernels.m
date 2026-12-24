@@ -5587,6 +5587,45 @@ static const char *antfly_metal_debug_dispatch_profile_pipeline_label(
     return NULL;
 }
 
+// ANTFLY_METAL_TRACE_DISPATCH_REPEAT=<label substring>=<count> issues every
+// dispatch of the matching pipelines <count> times in place of once. Kernels
+// coalesced into one encoder cannot be timed apart, but a frame's device time
+// moves by (count - 1) times what the family costs in place, with the frame
+// pipelined as usual. Repeating a kernel that only writes its output leaves
+// the result unchanged; a count of zero, or a kernel that updates in place,
+// does not, so this is for timing only.
+static char antfly_metal_dispatch_repeat_label[ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_LABEL_BYTES];
+static unsigned long antfly_metal_dispatch_repeat_count = 1;
+
+static bool antfly_metal_dispatch_repeat_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *value = getenv("ANTFLY_METAL_TRACE_DISPATCH_REPEAT");
+        const char *separator = value != NULL ? strrchr(value, '=') : NULL;
+        const size_t length = separator != NULL ? (size_t)(separator - value) : 0;
+        if (length != 0 && length < sizeof(antfly_metal_dispatch_repeat_label) && separator[1] != 0) {
+            memcpy(antfly_metal_dispatch_repeat_label, value, length);
+            antfly_metal_dispatch_repeat_label[length] = 0;
+            antfly_metal_dispatch_repeat_count = strtoul(separator + 1, NULL, 10);
+            if (antfly_metal_dispatch_repeat_count > 64) antfly_metal_dispatch_repeat_count = 64;
+            cached = 1;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached == 1;
+}
+
+static unsigned long antfly_metal_dispatch_repeat_for_current_pipeline(void) {
+    if (!antfly_metal_dispatch_repeat_enabled() || antfly_metal_debug_dispatch_profile_current_pipeline == nil) return 1;
+    const char *label = antfly_metal_debug_dispatch_profile_pipeline_label(
+        antfly_metal_debug_dispatch_profile_current_pipeline);
+    if (label == NULL) label = antfly_metal_debug_dispatch_profile_current_pipeline.label.UTF8String;
+    return label != NULL && strstr(label, antfly_metal_dispatch_repeat_label) != NULL
+        ? antfly_metal_dispatch_repeat_count
+        : 1;
+}
+
 static bool antfly_metal_debug_dispatch_profile_enabled(void) {
     const char *value = getenv("ANTFLY_METAL_TRACE_DISPATCH_PROFILE");
     return value != NULL && value[0] == '1';
@@ -6157,7 +6196,7 @@ static IMP antfly_metal_debug_dispatch_profile_original_imp(id encoder, size_t s
 @implementation NSObject (AntflyMetalDebugDispatchProfile)
 - (void)antfly_metal_debug_setComputePipelineState:(id<MTLComputePipelineState>)pipeline {
     if (antfly_metal_debug_dispatch_profile_recording || antfly_metal_roofline_capture_active() ||
-        antfly_metal_encoder_timing_enabled()) {
+        antfly_metal_encoder_timing_enabled() || antfly_metal_dispatch_repeat_enabled()) {
         antfly_metal_debug_dispatch_profile_current_pipeline = pipeline;
     }
     IMP original = antfly_metal_debug_dispatch_profile_original_imp(self, 0);
@@ -6176,7 +6215,8 @@ static IMP antfly_metal_debug_dispatch_profile_original_imp(id encoder, size_t s
     antfly_metal_debug_dispatch_profile_record(threadgroupsPerGrid, true);
     antfly_metal_encoder_timing_note_dispatch(self);
     IMP original = antfly_metal_debug_dispatch_profile_original_imp(self, 1);
-    if (original != NULL) {
+    const unsigned long repeats = antfly_metal_dispatch_repeat_for_current_pipeline();
+    for (unsigned long repeat = 0; original != NULL && repeat < repeats; ++repeat) {
         ((void (*)(id, SEL, MTLSize, MTLSize))original)(
             self,
             @selector(dispatchThreadgroups:threadsPerThreadgroup:),
@@ -6192,7 +6232,8 @@ static IMP antfly_metal_debug_dispatch_profile_original_imp(id encoder, size_t s
     antfly_metal_debug_dispatch_profile_record(threadsPerGrid, false);
     antfly_metal_encoder_timing_note_dispatch(self);
     IMP original = antfly_metal_debug_dispatch_profile_original_imp(self, 2);
-    if (original != NULL) {
+    const unsigned long repeats = antfly_metal_dispatch_repeat_for_current_pipeline();
+    for (unsigned long repeat = 0; original != NULL && repeat < repeats; ++repeat) {
         ((void (*)(id, SEL, MTLSize, MTLSize))original)(
             self,
             @selector(dispatchThreads:threadsPerThreadgroup:),
@@ -6288,7 +6329,7 @@ static void antfly_metal_debug_dispatch_profile_install_on_encoder(
 ) {
     if (encoder == nil ||
         (!antfly_metal_debug_dispatch_profile_enabled() && !antfly_metal_roofline_capture_active() &&
-            !antfly_metal_encoder_timing_enabled())) return;
+            !antfly_metal_encoder_timing_enabled() && !antfly_metal_dispatch_repeat_enabled())) return;
     @synchronized ([NSObject class]) {
     Class encoder_class = object_getClass(encoder);
     if (encoder_class == Nil) return;
