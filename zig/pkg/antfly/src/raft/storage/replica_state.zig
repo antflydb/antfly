@@ -375,8 +375,6 @@ pub const PersistentReplicaState = struct {
 
         var conf_state = try decodeConfState(self.alloc, body, &cursor);
         defer conf_state.deinit(self.alloc);
-        try self.store.setConfState(conf_state);
-
         const has_snapshot = try readBool(body, &cursor);
         if (has_snapshot) {
             const snapshot = try decodeSnapshot(self.alloc, body, &cursor);
@@ -387,6 +385,9 @@ pub const PersistentReplicaState = struct {
             if (snapshot.data.len != 0) return error.InvalidReplicaState;
             try self.store.applySnapshot(metadataOnlySnapshot(snapshot));
         }
+        // Installing the snapshot also installs its older membership.
+        // Restore the separately persisted live configuration last.
+        if (!has_snapshot or conf_state.voters.len != 0) try self.store.setConfState(conf_state);
 
         const compacted_index = try readInt(u64, body, &cursor);
         const compacted_term = try readInt(u64, body, &cursor);
@@ -989,6 +990,7 @@ test "persistent replica state persists snapshots across reopen" {
             },
             .hard_state = .{ .current_term = 6, .commit_index = 9 },
         });
+        try state.setConfState(.{ .voters = @constCast(&[_]u64{ 4, 6 }) });
     }
 
     {
@@ -1000,6 +1002,8 @@ test "persistent replica state persists snapshots across reopen" {
             var owned = snapshot;
             owned.deinit(std.testing.allocator);
         }
+        try std.testing.expectEqualSlices(u64, &.{ 4, 5 }, snapshot.metadata.conf_state.voters);
+        try std.testing.expectEqualSlices(u64, &.{ 4, 6 }, reopened.store.conf_state.voters);
         try std.testing.expectEqual(@as(u64, 9), snapshot.metadata.index);
         try std.testing.expectEqual(@as(u64, 6), snapshot.metadata.term);
         try std.testing.expectEqualStrings("snap", snapshot.data);

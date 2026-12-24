@@ -16126,10 +16126,24 @@ including the demoted learner. Both cases check the committed rows, exact
 voter and learner sets, durable positions and absence of the plaintext
 marker on disk.
 
-All seven encrypted quorum cases passed in a stripped Debug build on
-macOS arm64. Both swap cases passed three further runs. These tests
-qualify the local Raft storage behavior independently of the operator's
-collection of committed placement reports.
+A further case closes all four hosts after committing the joint swap,
+discards the in-memory descriptors and opens the same encrypted stores
+with WAL key creation disabled. Before campaigning, each host must have
+the committed joint configuration, its applied watermark and the row.
+The test waits for the election entry to apply before repeating both
+isolated writes and leaving joint consensus.
+
+The WAL and file providers persist membership before acknowledging
+application. Raft skips configuration replay through the completed apply
+watermark for these providers. Snapshot-only callers replay from their
+snapshot. When a checkpoint contains both a snapshot and newer membership,
+reopening preserves the original snapshot's voters for transfer and uses
+the separate membership for the live replica.
+
+All eight encrypted quorum cases and both snapshot reopen cases passed
+in a stripped Debug build on macOS arm64. The placement verifier accepted
+the four reports after the election and rejected a capture missing voter 3.
+The standalone Raft library suite passed all 431 tests.
 
 The harness supplies replica placement and keyrings and explicitly controls
 joint exit to observe both phases before automatic reconciliation. These
@@ -18870,6 +18884,12 @@ For scheduled joint handoffs, the fleet verifier checks each stage's
 placement digest and requires committed membership reports from the union
 of both voting sets. It checks both majorities during each restart and
 retains the approved reports in the checkpoint history by digest.
+The [Raft placement verifier](../docs/reference/backup-preflight.md#verify-a-raft-handoff)
+compares direct reports to an independently approved stage. The local Raft
+fixture uses group 3021 with generation zero. It records the joint entry
+index at proposal and reads each voter set and apply position from the
+restarted hosts. Production capture and identity verification remain
+separate from this local check.
 Synthetic Raft and QuePaxa receipts cover a restart during joint consensus
 and a handoff completed between restarts. The stable snapshot adapter
 cannot supply a missing observation of the outgoing configuration.

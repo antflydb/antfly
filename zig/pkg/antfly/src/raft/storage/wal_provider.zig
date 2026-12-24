@@ -285,6 +285,7 @@ pub const WalReplicaProvider = struct {
         try state.seedMembershipIfEmpty(initial, if (learner) &.{local_id} else &.{});
         desc.group.storage = state.storage();
         desc.group.raft_config.applied = state.completedAppliedIndex();
+        desc.group.raft_config.conf_state_covers_applied = true;
         desc.recover_persisted_snapshot = state.completedAppliedIndex() < state.store.snapshot_state.metadata.index;
         if (self.returnBinding(record.group_id)) |binding| {
             const downstream = self.cfg.data_proposal_admission orelse desc.group.raft_config.proposal_admission;

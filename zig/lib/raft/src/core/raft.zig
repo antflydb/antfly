@@ -91,6 +91,9 @@ pub const Config = struct {
     random_seed: ?u64 = null,
     random_source: ?random_mod.RandomSource = null,
     applied: types.Index = 0,
+    /// The storage provider persists membership before acknowledging apply.
+    /// Snapshot-only storage must leave this false and replay the full suffix.
+    conf_state_covers_applied: bool = false,
     max_size_per_msg: usize = std.math.maxInt(usize),
     max_committed_size_per_ready: usize = 0,
     max_inflight_msgs: u32 = 256,
@@ -216,10 +219,16 @@ pub const Raft = struct {
             try (types.ConfState{ .voters = peers }).clone(alloc);
         errdefer conf_state.deinit(alloc);
 
-        if (hard_state.commit_index > initial_snapshot.metadata.index) {
+        // Replaying a previous learner admission over a later joint swap
+        // would treat the admission as a second overlapping configuration.
+        const replay_base = if (normalized_cfg.conf_state_covers_applied and initial_state.conf_state.voters.len != 0)
+            @max(initial_snapshot.metadata.index, normalized_cfg.applied)
+        else
+            initial_snapshot.metadata.index;
+        if (hard_state.commit_index > replay_base) {
             const committed_entries = try storage.entries(
                 alloc,
-                initial_snapshot.metadata.index + 1,
+                replay_base + 1,
                 hard_state.commit_index + 1,
                 0,
             );

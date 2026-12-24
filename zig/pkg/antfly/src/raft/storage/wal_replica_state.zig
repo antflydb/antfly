@@ -1818,8 +1818,6 @@ pub const WalReplicaState = struct {
 
         var conf_state = try decodeConfState(self.alloc, bytes, &cursor);
         defer conf_state.deinit(self.alloc);
-        try self.store.setConfState(conf_state);
-
         const has_snapshot = try readBool(bytes, &cursor);
         if (has_snapshot) {
             const snapshot = try decodeSnapshot(self.alloc, bytes, &cursor);
@@ -1832,6 +1830,9 @@ pub const WalReplicaState = struct {
             }
             try self.store.applySnapshot(metadataOnlySnapshot(snapshot));
         }
+        // Installing the snapshot also installs its older membership.
+        // Restore the separately persisted live configuration last.
+        if (!has_snapshot or conf_state.voters.len != 0) try self.store.setConfState(conf_state);
 
         if (file_version > legacy_external_snapshot_version) {
             const compacted_index = try readInt(u64, bytes, &cursor);
@@ -2754,6 +2755,8 @@ test "wal replica state persists snapshots across reopen" {
             .data = try std.testing.allocator.dupe(u8, "snap"),
         };
         try state.groupStorage().persistReady(188, ready);
+        try state.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 4 }) });
+        try state.persistCheckpoint();
     }
 
     {
@@ -2764,6 +2767,8 @@ test "wal replica state persists snapshots across reopen" {
             var owned = snapshot;
             owned.deinit(std.testing.allocator);
         }
+        try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, snapshot.metadata.conf_state.voters);
+        try std.testing.expectEqualSlices(u64, &.{ 1, 4 }, reopened.store.conf_state.voters);
         try std.testing.expectEqual(@as(u64, 11), snapshot.metadata.index);
         try std.testing.expectEqualStrings("snap", snapshot.data);
     }

@@ -670,6 +670,50 @@ test "raft restart restores peers added by committed configuration replay" {
     try std.testing.expectEqual(@as(types.NodeId, 2), raft.messages.items[0].to);
 }
 
+test "raft restart replays only the suffix after persisted membership" {
+    const alloc = std.testing.allocator;
+    var storage = storage_mod.MemoryStorage.init(alloc);
+    defer storage.deinit();
+    var voters = [_]types.NodeId{ 1, 2 };
+    try storage.seedConfState(.{ .voters = &voters });
+    var admit = [_]types.ConfChangeSingle{.{ .change_type = .add_learner_node, .node_id = 3 }};
+    var swap = [_]types.ConfChangeSingle{
+        .{ .change_type = .add_node, .node_id = 3 },
+        .{ .change_type = .add_learner_node, .node_id = 2 },
+    };
+    const first = try (types.ConfChangeV2{ .transition = .joint_implicit, .changes = &admit }).encode(alloc);
+    defer alloc.free(first);
+    const joint = try (types.ConfChangeV2{ .transition = .joint_explicit, .changes = &swap }).encode(alloc);
+    defer alloc.free(joint);
+    const leave = try (types.ConfChangeV2{}).encode(alloc);
+    defer alloc.free(leave);
+    try storage.append(&.{
+        .{ .term = 1, .index = 1, .entry_type = .conf_change_v2, .data = first },
+        .{ .term = 1, .index = 2, .entry_type = .conf_change_v2, .data = leave },
+        .{ .term = 1, .index = 3, .entry_type = .conf_change_v2, .data = joint },
+        .{ .term = 1, .index = 4, .entry_type = .conf_change_v2, .data = leave },
+    });
+    storage.setHardState(.{ .current_term = 1, .commit_index = 4 });
+    for ([_]bool{ false, true }) |covered| {
+        // Snapshot-only storage replays all four entries. A persisted joint
+        // configuration needs only the committed but unapplied exit.
+        var incoming = [_]types.NodeId{ 1, 3 };
+        var pending = [_]types.NodeId{2};
+        if (covered) try storage.setConfState(.{ .voters = &incoming, .voters_outgoing = &voters, .learners_next = &pending });
+        var raft = try raft_mod.Raft.init(alloc, .{
+            .id = 1,
+            .group_id = 1,
+            .peers = &.{ 1, 2, 3 },
+            .applied = 3,
+            .conf_state_covers_applied = covered,
+        }, storage.storage());
+        defer raft.deinit();
+        const conf = raft.status().conf_state;
+        try std.testing.expectEqualSlices(u64, &incoming, conf.voters);
+        try std.testing.expectEqualSlices(u64, &pending, conf.learners);
+    }
+}
+
 test "raft rejects applied restart index past committed" {
     var storage = storage_mod.MemoryStorage.init(std.testing.allocator);
     defer storage.deinit();

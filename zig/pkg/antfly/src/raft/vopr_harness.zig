@@ -3581,7 +3581,15 @@ test "three voter encrypted Raft quorum cold reopens after a voter swap" {
 
 const EncryptedQuorumCut = enum { original, joint, stable, promoting, restored, staged, swapping, swapped };
 
+test "three voter encrypted Raft quorum resumes committed joint voter swap after all hosts restart" {
+    try encryptedHttpQuorumWithRestart(.swapped, true);
+}
+
 fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
+    try encryptedHttpQuorumWithRestart(cut, false);
+}
+
+fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) !void {
     const local = @import("antfly_local_sources");
     const physical = @import("../data/storage/apply_store.zig");
     const storage = @import("storage/mod.zig");
@@ -3694,7 +3702,81 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
             try waitForCut(peers, phase, key, value);
         }
 
-        fn replaceVoter(peers: []@This(), alloc: std.mem.Allocator, phase: EncryptedQuorumCut) !void {
+        fn open(self: *@This(), path_alloc: std.mem.Allocator, id: u64, peer_ids: []const u64, create: bool) !void {
+            self.projection = try physical.RaftApplyStore.init(a, self.cfg);
+            self.factory = .{ .alloc = a, .store = &self.descriptor_store, .peers = peer_ids };
+            self.sim = try ManagedHttpHostSimulation.init(a, .{ .async_transport = false, .host = .{
+                .http = .{ .host = .{ .local_node_id = id, .replica_root_dir = self.directory, .replica_state_backend = .wal }, .transport = .{ .snapshot = .{ .root_dir = try std.fs.path.join(path_alloc, &.{ self.directory, "artifacts" }) } } },
+                .wal_replica_state = .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = self.owner, .keyring_path = self.keys.path, .create_if_missing = create } }, .applied_watermark_persist_interval = 1 },
+            } }, .{ .host = .{ .http = .{ .host = .{ .descriptor_factory = self.factory.iface() } }, .data_snapshot_builder = self.projection.?.snapshotBuilder() } });
+        }
+
+        fn elect(peers: []@This()) !void {
+            const leader = &peers[0].sim.?;
+            try leader.campaignGroup(group);
+            for (0..256) |_| {
+                for (peers) |*peer| try peer.progress(false);
+                if (leader.raftStatus(group).?.soft.role == .leader) break;
+                try sleepForNanos(std.time.ns_per_ms);
+            } else return error.EncryptedQuorumDidNotConverge;
+        }
+
+        fn resumeJoint(peers: []@This(), alloc: std.mem.Allocator, membership_index: u64) !void {
+            for (peers) |*peer| peer.close();
+            for (peers, 0..) |*peer, i| {
+                peer.descriptor_store.deinit();
+                peer.descriptor_store = raft_engine.core.MemoryStorage.init(a);
+                try peer.open(alloc, i + 1, &all_nodes, false);
+                try peer.sim.?.start();
+                peer.started = true;
+                _ = try peer.sim.?.runtime.svc.host.http_host.ensureReplica(.{ .group_id = group, .replica_id = i + 1, .local_node_id = i + 1, .bootstrap_mode = .persisted });
+                const state = peer.sim.?.raftStatus(group).?;
+                try std.testing.expect(matches(state.conf_state, .swapping));
+                try std.testing.expect(state.hard.commit_index >= membership_index and state.applied_index >= membership_index);
+                try std.testing.expect(try peer.hasRow());
+            }
+            for (peers, 0..) |*peer, i| {
+                for (peers, 0..) |*other, j| {
+                    if (i == j) continue;
+                    _ = try peer.sim.?.upsertPeerRoute(group, j + 1, &.{.{ .protocol = .http, .address = try other.sim.?.baseUri(alloc), .metadata = "" }});
+                }
+            }
+            try elect(peers);
+            // Drain the new term's no-op before isolating either majority.
+            // Otherwise an election acknowledgement could advance commit
+            // during the next write without committing the write itself.
+            const barrier = peers[0].sim.?.raftStatus(group).?.last_index;
+            try std.testing.expect(barrier > membership_index);
+            for (0..512) |round| {
+                var ready = true;
+                for (peers, 0..) |*peer, i| {
+                    try peer.progress(i == 0 and round % 8 == 0);
+                    const status = peer.sim.?.raftStatus(group).?;
+                    try std.testing.expect(matches(status.conf_state, .swapping));
+                    if (status.applied_index < barrier) ready = false;
+                }
+                if (ready) break;
+                try sleepForNanos(std.time.ns_per_ms);
+            } else return error.EncryptedQuorumDidNotConverge;
+            var reports: [4]struct {
+                group_id: u64,
+                node_id: u64,
+                relocation_generation: u64 = 0,
+                voters: []const u64,
+                outgoing: []const u64,
+                membership_index: u64,
+                applied_index: u64,
+            } = undefined;
+            for (peers, &reports) |*peer, *report| {
+                const state = peer.sim.?.raftStatus(group).?;
+                try std.testing.expect(matches(state.conf_state, .swapping));
+                report.* = .{ .group_id = state.group_id, .node_id = state.id, .voters = state.conf_state.voters, .outgoing = state.conf_state.voters_outgoing, .membership_index = membership_index, .applied_index = state.applied_index };
+            }
+            const json = try std.json.Stringify.valueAlloc(alloc, &reports, .{});
+            std.debug.print("\nantfly-raft-joint-reports {s}\n", .{json});
+        }
+
+        fn replaceVoter(peers: []@This(), alloc: std.mem.Allocator, phase: EncryptedQuorumCut, restart: bool) !void {
             // Provision all encrypted stores first, then pre-position 4 as a
             // learner. The swap itself keeps three voters on each side.
             for (peers, 0..) |*peer, i| {
@@ -3710,12 +3792,7 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
                 _ = try peer.sim.?.stepOnce();
             }
             const leader = &peers[0].sim.?;
-            try leader.campaignGroup(group);
-            for (0..256) |_| {
-                for (peers) |*peer| try peer.progress(false);
-                if (leader.raftStatus(group).?.soft.role == .leader) break;
-                try sleepForNanos(std.time.ns_per_ms);
-            } else return error.EncryptedQuorumDidNotConverge;
+            try elect(peers);
             try leader.propose(group, "put:doc=" ++ marker);
             var preposition = [_]raft_engine.core.ConfChangeSingle{.{ .change_type = .add_learner_node, .node_id = 4 }};
             try leader.proposeConfChangeV2(group, .{ .transition = .joint_implicit, .changes = &preposition });
@@ -3724,8 +3801,11 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
                 .{ .change_type = .add_node, .node_id = 4 },
                 .{ .change_type = .add_learner_node, .node_id = 3 },
             };
+            const membership_index = leader.raftStatus(group).?.last_index + 1;
             try leader.proposeConfChangeV2(group, .{ .transition = .joint_explicit, .changes = &changes });
             try waitForCut(peers, .swapping, "doc", marker);
+            try std.testing.expectEqual(membership_index, leader.raftStatus(group).?.last_index);
+            if (restart) try resumeJoint(peers, alloc, membership_index);
             // Neither the outgoing-only pair (1,3) nor the incoming-only
             // pair (1,4) can publish a row until the other voters resume.
             try checkJointWrite(peers, .swapping, 2, "outgoing");
@@ -3772,16 +3852,11 @@ fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = key_path, .data = key_json });
         node.keys = .{ .alloc = a, .io = io, .path = key_path };
         node.cfg = .{ .root_dir = try std.fs.path.join(paths, &.{ node.directory, "projection" }), .managed_keys = .{ .node_scope = @splat(@intCast(i + 1)), .provider = node.keys.provider(), .io = io } };
-        node.projection = try physical.RaftApplyStore.init(a, node.cfg);
-        node.factory = .{ .alloc = a, .store = &node.descriptor_store, .peers = initial_voters };
-        node.sim = try ManagedHttpHostSimulation.init(a, .{ .async_transport = false, .host = .{
-            .http = .{ .host = .{ .local_node_id = i + 1, .replica_root_dir = node.directory, .replica_state_backend = .wal }, .transport = .{ .snapshot = .{ .root_dir = try std.fs.path.join(paths, &.{ node.directory, "artifacts" }) } } },
-            .wal_replica_state = .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = node.owner, .keyring_path = key_path } }, .applied_watermark_persist_interval = 1 },
-        } }, .{ .host = .{ .http = .{ .host = .{ .descriptor_factory = node.factory.iface() } }, .data_snapshot_builder = node.projection.?.snapshotBuilder() } });
+        try node.open(paths, i + 1, initial_voters, true);
     }
 
     if (swapping) {
-        try Node.replaceVoter(nodes, paths, cut);
+        try Node.replaceVoter(nodes, paths, cut, restart_joint);
     } else {
         for (nodes[0..2], 0..) |*node, i| {
             try node.sim.?.start();
