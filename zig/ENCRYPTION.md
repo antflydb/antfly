@@ -13745,6 +13745,12 @@ as `fleet.json` next to the referenced paths.
 
 Pending migration and rotation checkpoints require `pending_rows`.
 Migration also requires `pending_file_id` to identify the staged file.
+The shared lifecycle checkpoint validates the operation and roster size
+on load and before publication. A copy must advance its row count or
+finish the current member. Each completed member advances the cursor by
+one. Retirement returns to member zero only after the verification pass
+and records the intent to reclaim before removing any local file.
+A rejected transition leaves the previous checkpoint in place.
 Earlier PR checkpoints without these fields cannot resume. Reconcile
 staged and published files before starting a fresh plan.
 
@@ -15507,7 +15513,18 @@ data projection. Two voters committed a row while the third was offline.
 The returning voter caught up from the replicated log. Cold opens recovered
 the row and the durable commit and applied positions on all three voters.
 A scan of their consensus and projection files found no plaintext row marker.
-The test supplied replica placement and keyrings. The recovery suite runs
+Four additional cases explicitly demote voter 3 to a learner and promote it
+back. They cold-open each replica's encrypted WAL and projection during
+each joint configuration and after each transition. While voter 2 pauses,
+voters 1 and 3 form only the outgoing majority during demotion and only
+the incoming majority during promotion. Replica 3 receives the entry, the
+leader's commit index stays unchanged and no projection exposes the row.
+Resuming voter 2 allows the write to commit. Each cold open checks both
+voter sets, current and pending learners, the applied watermark and the rows.
+
+The harness supplies replica placement and keyrings and explicitly controls
+joint exit to observe both phases before automatic reconciliation. These
+tests use loopback HTTP and do not exercise deployed TLS. The recovery suite runs
 with `zig build antfly-managed-raft-recovery-test` from `zig/`. Automatic
 donor selection, adding a new voting ID, and apply-store provisioning for
 that pinned bootstrap workflow still need qualification. The separate

@@ -3552,6 +3552,28 @@ test "managed bootstrap placement checks the local storage owner before opening 
 }
 
 test "three voter encrypted Raft quorum commits over HTTP and cold reopens each replica" {
+    try encryptedHttpQuorum(.original);
+}
+
+test "three voter encrypted Raft quorum cold reopens in explicit joint consensus" {
+    try encryptedHttpQuorum(.joint);
+}
+
+test "three voter encrypted Raft quorum retains the demoted learner after leaving joint consensus" {
+    try encryptedHttpQuorum(.stable);
+}
+
+test "three voter encrypted Raft quorum recovers the learner promotion in joint consensus" {
+    try encryptedHttpQuorum(.promoting);
+}
+
+test "three voter encrypted Raft quorum restores all voters after learner promotion" {
+    try encryptedHttpQuorum(.restored);
+}
+
+const EncryptedQuorumCut = enum { original, joint, stable, promoting, restored };
+
+fn encryptedHttpQuorum(cut: EncryptedQuorumCut) !void {
     const local = @import("antfly_local_sources");
     const physical = @import("../data/storage/apply_store.zig");
     const storage = @import("storage/mod.zig");
@@ -3608,11 +3630,67 @@ test "three voter encrypted Raft quorum commits over HTTP and cold reopens each 
         }
 
         fn hasRow(self: *@This()) !bool {
+            return self.contains("doc", marker);
+        }
+
+        fn contains(self: *@This(), key: []const u8, value: []const u8) !bool {
             var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer scratch.deinit();
             const rows = try self.projection.?.groupState(scratch.allocator(), group);
-            for (rows) |row| if (std.mem.eql(u8, row.key, "doc") and std.mem.eql(u8, row.value, marker)) return true;
+            for (rows) |row| if (std.mem.eql(u8, row.key, key) and std.mem.eql(u8, row.value, value)) return true;
             return false;
+        }
+
+        fn matches(conf: raft_engine.core.ConfState, phase: EncryptedQuorumCut) bool {
+            const incoming: []const u64 = if (phase == .joint or phase == .stable) voters[0..2] else &voters;
+            const outgoing: []const u64 = if (phase == .joint) &voters else if (phase == .promoting) voters[0..2] else &.{};
+            const next: []const u64 = if (phase == .joint) &.{3} else &.{};
+            const learners: []const u64 = if (phase == .stable) &.{3} else &.{};
+            return !conf.auto_leave and std.mem.eql(u64, conf.voters, incoming) and
+                std.mem.eql(u64, conf.voters_outgoing, outgoing) and
+                std.mem.eql(u64, conf.learners_next, next) and std.mem.eql(u64, conf.learners, learners);
+        }
+
+        // Drive real HTTP, Ready and WAL processing directly. The normal
+        // placement reconciler would immediately propose leaving joint state.
+        fn progress(self: *@This(), heartbeat: bool) !void {
+            const host_ptr = &self.sim.?.runtime.svc.host;
+            if (heartbeat) {
+                _ = try host_ptr.runRound(1, 64);
+            } else {
+                _ = try host_ptr.runProgressRoundBounded(64, 64);
+            }
+        }
+
+        // With 2 paused, 1 and 3 have only the outgoing majority on
+        // demotion and only the incoming majority on promotion.
+        fn checkJointWrite(peers: []@This(), phase: EncryptedQuorumCut, comptime key: []const u8) !void {
+            const value = marker ++ "-" ++ key;
+            const prior = peers[0].sim.?.raftStatus(group).?.hard.commit_index;
+            try peers[0].sim.?.propose(group, "put:" ++ key ++ "=" ++ value);
+            for (0..64) |_| {
+                try peers[0].progress(false);
+                try peers[2].progress(false);
+                try sleepForNanos(std.time.ns_per_ms);
+            }
+            try std.testing.expect(peers[2].sim.?.raftStatus(group).?.last_index > prior);
+            try std.testing.expectEqual(prior, peers[0].sim.?.raftStatus(group).?.hard.commit_index);
+            for (peers) |*node| try std.testing.expect(!try node.contains(key, value));
+            try waitForCut(peers, phase, key, value);
+        }
+
+        fn waitForCut(peers: []@This(), phase: EncryptedQuorumCut, key: []const u8, value: []const u8) !void {
+            for (0..512) |round| {
+                var ready = true;
+                for (peers, 0..) |*peer, i| {
+                    try peer.progress(i == 0 and round % 8 == 0);
+                    const status = peer.sim.?.raftStatus(group).?;
+                    if (!matches(status.conf_state, phase) or !try peer.contains(key, value)) ready = false;
+                }
+                if (ready) return;
+                try sleepForNanos(std.time.ns_per_ms);
+            }
+            return error.EncryptedQuorumDidNotConverge;
         }
     };
 
@@ -3674,10 +3752,39 @@ test "three voter encrypted Raft quorum commits over HTTP and cold reopens each 
         if (try nodes[2].hasRow()) break;
         try sleepForNanos(std.time.ns_per_ms);
     }
+    if (cut != .original) {
+        try std.testing.expect(try nodes[2].hasRow());
+        var changes = [_]raft_engine.core.ConfChangeSingle{
+            .{ .change_type = .add_learner_node, .node_id = 3 },
+        };
+        try nodes[0].sim.?.proposeConfChangeV2(group, .{ .transition = .joint_explicit, .changes = &changes });
+        try Node.waitForCut(&nodes, .joint, "doc", marker);
+
+        try Node.checkJointWrite(&nodes, .joint, "joint");
+
+        if (cut != .joint) {
+            try nodes[0].sim.?.proposeConfChangeV2(group, .{});
+            try Node.waitForCut(&nodes, .stable, "joint", marker ++ "-joint");
+            try nodes[0].sim.?.propose(group, "put:stable=" ++ marker ++ "-stable");
+            try Node.waitForCut(&nodes, .stable, "stable", marker ++ "-stable");
+        }
+        if (cut == .promoting or cut == .restored) {
+            changes[0].change_type = .add_node;
+            try nodes[0].sim.?.proposeConfChangeV2(group, .{ .transition = .joint_explicit, .changes = &changes });
+            try Node.waitForCut(&nodes, .promoting, "stable", marker ++ "-stable");
+            try Node.checkJointWrite(&nodes, .promoting, "promote");
+        }
+        if (cut == .restored) {
+            try nodes[0].sim.?.proposeConfChangeV2(group, .{});
+            try Node.waitForCut(&nodes, .restored, "promote", marker ++ "-promote");
+            try nodes[0].sim.?.propose(group, "put:restored=" ++ marker ++ "-restored");
+            try Node.waitForCut(&nodes, .restored, "restored", marker ++ "-restored");
+        }
+    }
     for (&nodes, 0..) |*node, i| {
         try std.testing.expect(try node.hasRow());
         const status = node.sim.?.raftStatus(group).?;
-        try std.testing.expectEqual(@as(usize, 3), status.conf_state.voters.len);
+        try std.testing.expect(Node.matches(status.conf_state, cut));
         const committed = status.hard.commit_index;
         try std.testing.expect(committed >= 2);
         node.close();
@@ -3689,8 +3796,15 @@ test "three voter encrypted Raft quorum commits over HTTP and cold reopens each 
         try Node.expectEncryptedFiles(node.cfg.root_dir);
         var wal = try storage.WalReplicaState.init(a, layout, .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = node.owner, .keyring_path = node.keys.path, .create_if_missing = false } } });
         defer wal.deinit();
-        try std.testing.expect(wal.completedAppliedIndex() >= 2);
+        try std.testing.expect(wal.completedAppliedIndex() >= committed);
         try std.testing.expect(wal.durable_hard_state.commit_index >= committed);
+        var initial = try wal.storage().initialState(a);
+        defer initial.deinit(a);
+        try std.testing.expect(Node.matches(initial.conf_state, cut));
+        if (cut != .original) try std.testing.expect(try node.contains("joint", marker ++ "-joint"));
+        if (cut != .original and cut != .joint) try std.testing.expect(try node.contains("stable", marker ++ "-stable"));
+        if (cut == .promoting or cut == .restored) try std.testing.expect(try node.contains("promote", marker ++ "-promote"));
+        if (cut == .restored) try std.testing.expect(try node.contains("restored", marker ++ "-restored"));
     }
 }
 
