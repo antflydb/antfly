@@ -880,6 +880,22 @@ The server reads actual pressure. All three new switches default off.
 | `TRANSIENT_ADMISSION` | Under sustained pressure keep one-pass data misses transient and admit interactive data on reuse. Existing hits and metadata retain their usual handling |
 | `FLEX_REPLAY` | With construction scratch active, fit the row matrix and descriptors to available page-aligned headroom. Retain at least two leaves and use the normal fallback on denial |
 
+For the allocator comparison, change one size class at a time. The
+`small_collect` arm uses page-backed buckets up to and including 32 KiB.
+`medium_collect` routes requests above 32 KiB through 1 MiB directly to
+pages, and `large_collect` does so above 1 MiB. Requests in the other
+two classes use the process allocator. Resize across a boundary uses
+a copy if the two backings differ. Compare peak requested backing bytes
+(`class_peak_bytes`), live requested bytes, anonymous RSS, and residual
+RSS after close. The peak excludes page rounding. These are synthetic
+controls to locate allocator retention, with no change to server defaults.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --filtered --rows 49152 --cycles 3 --idle-ms 0 --read-repeats 48 \
+  --cases collect small_collect medium_collect large_collect
+```
+
 Check admission separately from the geometry of an independently rebuilt
 tree. For each revision, issue eight filtered queries in alternating
 control-first and treatment-first order. Reclaim evictable LSM entries
