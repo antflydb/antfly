@@ -3730,6 +3730,7 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
                 try peer.sim.?.start();
                 peer.started = true;
                 _ = try peer.sim.?.runtime.svc.host.http_host.ensureReplica(swapIntent(i + 1).record);
+                peer.sim.?.runtime.svc.host.owned_wal_replica_provider.?.bindPlacements(&.{}, &.{targetIntent(i + 1)});
                 const state = peer.sim.?.raftStatus(group).?;
                 try std.testing.expect(matches(state.conf_state, .swapping));
                 try std.testing.expect(state.hard.commit_index >= membership_index and state.applied_index >= membership_index);
@@ -3894,6 +3895,9 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
                 .{ .change_type = .add_node, .node_id = 4 },
                 .{ .change_type = .add_learner_node, .node_id = 3 },
             };
+            for (peers, 0..) |*peer, i| {
+                peer.sim.?.runtime.svc.host.owned_wal_replica_provider.?.bindPlacements(&.{}, &.{targetIntent(i + 1)});
+            }
             const membership_index = leader.raftStatus(group).?.last_index + 1;
             try leader.proposeConfChangeV2(group, .{ .transition = .joint_explicit, .changes = &changes });
             try waitForCut(peers, .swapping, "doc", marker);
@@ -3924,6 +3928,20 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
             try leader.propose(group, "put:successor=" ++ marker ++ "-successor");
             try waitForCut(peers, .swapped, "successor", marker ++ "-successor");
             if (restart) try reportPlacement(peers, alloc, .swapped, exit_index);
+            for (peers, 0..) |*peer, i| {
+                const provider = peer.sim.?.runtime.svc.host.owned_wal_replica_provider.?;
+                const status = peer.sim.?.raftStatus(group).?;
+                const intent = targetIntent(i + 1);
+                provider.bindPlacements(&.{intent}, &.{intent});
+                const prior = try provider.placementAt(status, intent, exit_index);
+                try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, prior.outgoing);
+                try std.testing.expectEqualSlices(u64, &.{ 1, 2, 4 }, prior.voters);
+                try std.testing.expectEqual(exit_index - 1, prior.applied_index);
+                try std.testing.expectError(error.MembershipEntryUnavailable, provider.placementAt(status, intent, exit_index + 1));
+                var changed = intent;
+                changed.relocation_generation += 1;
+                try std.testing.expectError(error.PlacementIdentityMismatch, provider.placementAt(status, changed, exit_index));
+            }
         }
 
         fn waitForCut(peers: []@This(), phase: EncryptedQuorumCut, key: []const u8, value: []const u8) !void {
@@ -4034,6 +4052,15 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
         try std.testing.expect(Node.matches(status.conf_state, cut));
         const committed = status.hard.commit_index;
         try std.testing.expect(committed >= 2);
+        if (cut == .swapped) {
+            const provider = node.sim.?.runtime.svc.host.owned_wal_replica_provider.?;
+            const intent = Node.targetIntent(i + 1);
+            const exit = committed - 1;
+            _ = try provider.placementAt(status, intent, exit);
+            provider.bindPlacements(&.{intent}, &.{});
+            provider.bindPlacements(&.{}, &.{intent});
+            try std.testing.expectError(error.MembershipEntryUnavailable, provider.placementAt(status, intent, exit));
+        }
         node.close();
         node.projection = try physical.RaftApplyStore.init(a, node.cfg);
         try std.testing.expect(try node.hasRow());
@@ -4048,6 +4075,10 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
         var initial = try wal.storage().initialState(a);
         defer initial.deinit(a);
         try std.testing.expect(Node.matches(initial.conf_state, cut));
+        if (cut == .swapped) {
+            wal.bindPlacement(.{ .node = i + 1, .replica = i + 1, .generation = 0 });
+            try std.testing.expect(wal.observed_joint == null);
+        }
         if (swapping) {
             try std.testing.expect(try node.contains("outgoing", marker ++ "-outgoing"));
             try std.testing.expect(try node.contains("incoming", marker ++ "-incoming"));

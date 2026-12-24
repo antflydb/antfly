@@ -292,3 +292,171 @@ def test_busy_cannot_mask_prior_invalid_report(stage, invalid):
         raft_placement.collect(stage, request, sleep=sleep)
     assert request.call_count == 2
     sleep.assert_not_called()
+
+
+@pytest.fixture
+def stages(stage):
+    from copy import deepcopy
+
+    stable = deepcopy(stage)
+    del stable["groups"]["17"]["outgoing"]
+    del stable["placement"]["generations"]["17"]["1"]
+    return [stage, stable]
+
+
+def exit_reply(target, exit_index=31):
+    row = reply(target["group_id"], target["node_id"])
+    if row["group_id"] == 17 and "prior_to_exit" not in target:
+        row.update(
+            outgoing=[], membership_index=exit_index, applied_index=exit_index + 3
+        )
+    return row
+
+
+def test_exit_anchors_every_joint_request_to_the_observed_stable_index(stages):
+    calls = []
+
+    def request(node, method, path, body, *, timeout, max_bytes):
+        assert method == "POST" and path == raft_placement.ENDPOINT
+        target = json.loads(body)
+        assert node == target["node_id"]
+        calls.append(target)
+        return json.dumps(exit_reply(target)).encode()
+
+    joint, stable = raft_placement.collect_after_exit(stages, request)
+    expected = [
+        dict(group_id=g, node_id=n)
+        for g, n in [(9, 1), (9, 2), (9, 3), (17, 2), (17, 3), (17, 4)]
+    ]
+    historical = [dict(group_id=17, node_id=n, prior_to_exit=31) for n in (1, 2, 3, 4)]
+    assert calls == expected + historical
+    assert stable == [exit_reply(t) for t in expected]
+    assert joint == stable[:3] + [exit_reply(t) for t in historical]
+    assert joint[0] is not stable[0]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "one",
+        "reverse",
+        "two_joint",
+        "no_joint",
+        "outgoing",
+        "missing_group",
+        "generation",
+        "order",
+        "backend",
+        "missing_voter",
+    ],
+)
+def test_invalid_exit_pair_rejected_before_reading_stable(stages, fault):
+    joint, stable = stages
+    if fault == "one":
+        stages.pop()
+    elif fault == "reverse":
+        stages.reverse()
+    elif fault == "two_joint":
+        joint["groups"]["9"]["outgoing"] = dict(voters=["1", "2", "4"], quorum=2)
+        joint["placement"]["generations"]["9"]["4"] = 9
+    elif fault == "no_joint":
+        stages[0] = stable
+    elif fault == "outgoing":
+        stages[1] = joint
+    elif fault == "missing_group":
+        del stable["groups"]["9"]
+        del stable["placement"]["generations"]["9"]
+    elif fault == "generation":
+        stable["placement"]["generations"]["17"]["4"] += 1
+    elif fault == "order":
+        stable["groups"]["17"]["voters"].reverse()
+    elif fault == "backend":
+        joint["placement"]["backend"] = "quepaxa"
+    else:
+        del joint["placement"]["generations"]["17"]["1"]
+    request = Mock()
+    with pytest.raises(ValueError):
+        raft_placement.collect_after_exit(stages, request)
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing", "swapped", "current", "late", "generation", "index", "order"]
+)
+def test_invalid_retained_observations_block_exit(stages, fault):
+    def request(node, method, path, body, *, timeout, max_bytes):
+        target = json.loads(body)
+        row = exit_reply(target)
+        if "prior_to_exit" in target and node == 3:
+            if fault == "missing":
+                return b"null"
+            if fault == "swapped":
+                row["node_id"] = 4
+            elif fault == "current":
+                row = exit_reply(dict(node_id=3, group_id=17))
+            elif fault == "late":
+                row["applied_index"] = target["prior_to_exit"]
+            elif fault == "generation":
+                row["relocation_generation"] += 1
+            elif fault == "index":
+                row["membership_index"] += 1
+            else:
+                row["outgoing"].reverse()
+        return json.dumps(row).encode()
+
+    with pytest.raises(ValueError):
+        raft_placement.collect_after_exit(stages, request)
+
+
+def test_exit_busy_restarts_stable_and_joint_under_one_deadline(stages):
+    calls = []
+    waits = []
+
+    def request(node, method, path, body, *, timeout, max_bytes):
+        assert timeout == 5 - sum(waits)
+        target = json.loads(body)
+        calls.append(target)
+        if not waits and "prior_to_exit" in target and node == 4:
+            stages.clear()
+            raise raft_placement.PlacementBusy()
+        return json.dumps(exit_reply(target, exit_index=33 if waits else 31)).encode()
+
+    _, stable = raft_placement.collect_after_exit(
+        stages, request, timeout=5, clock=lambda: sum(waits), sleep=waits.append
+    )
+    assert waits == [0.05]
+    assert len(calls) == 20
+    assert calls[:6] == calls[10:16]
+    assert [t["prior_to_exit"] for t in calls if "prior_to_exit" in t] == [31] * 4 + [
+        33
+    ] * 4
+    assert stable[-1]["membership_index"] == 33
+
+
+def test_exit_reads_share_deadline(stages):
+    calls = []
+
+    def request(node, method, path, body, *, timeout, max_bytes):
+        assert timeout == 8 - len(calls)
+        target = json.loads(body)
+        calls.append(target)
+        return json.dumps(exit_reply(target)).encode()
+
+    with pytest.raises(TimeoutError):
+        raft_placement.collect_after_exit(
+            stages, request, timeout=8, clock=lambda: len(calls)
+        )
+    assert len(calls) == 8
+
+
+def test_exit_size_bound_includes_both_captures_and_shared_groups(stages, monkeypatch):
+    def request(node, method, path, body, *, timeout, max_bytes):
+        return json.dumps(exit_reply(json.loads(body))).encode()
+
+    captures = raft_placement.collect_after_exit(stages, request)
+    required = len(json.dumps(captures))
+    monkeypatch.setattr(raft_placement, "MAX_CAPTURE_BYTES", required)
+    assert raft_placement.collect_after_exit(stages, request) == captures
+    monkeypatch.setattr(raft_placement, "MAX_CAPTURE_BYTES", required - 1)
+    with pytest.raises(ValueError, match="oversized"):
+        raft_placement.collect_after_exit(stages, request)

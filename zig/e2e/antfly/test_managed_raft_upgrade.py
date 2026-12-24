@@ -85,11 +85,17 @@ def managed_raft_driver():
     return str(ZIG_ROOT / "zig-out/bin/managed-raft-recovery-tests")
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["live", "after-exit"])
 def test_encrypted_raft_handoff_verifies_durable_placement_pair(
-    managed_raft_driver, tmp_path, monkeypatch
+    managed_raft_driver, tmp_path, monkeypatch, late
 ):
     monkeypatch.syspath_prepend(str(ZIG_ROOT.parent / "scripts"))
-    from recovery.raft_placement import ENDPOINT, PlacementBusy, collect
+    from recovery.raft_placement import (
+        ENDPOINT,
+        PlacementBusy,
+        collect,
+        collect_after_exit,
+    )
 
     # Use a throwaway service identity for this loopback fixture only.
     monkeypatch.setenv("ANTFLY_INTERNAL_SERVICE_SECRET", os.urandom(32).hex())
@@ -144,7 +150,22 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
             finally:
                 connection.close()
 
-        reports = collect(stage, request, timeout=15)
+        if late:
+            reports = collect_after_exit(stages, request, timeout=15)
+            wrong_exit = reports[1][0]["membership_index"] + 1
+            request(
+                1,
+                "POST",
+                ENDPOINT,
+                json.dumps(
+                    dict(group_id=3021, node_id=1, prior_to_exit=wrong_exit)
+                ).encode(),
+                timeout=5,
+                max_bytes=4096,
+                expected=409,
+            )
+        else:
+            reports = collect(stage, request, timeout=15)
         # Legacy unauthenticated ingress is enabled on the fixture. The
         # endpoint itself must still require an authenticated service.
         for node, body, expected, auth in (
@@ -180,6 +201,11 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
         return reports
 
     rows = []
+    if late:
+        # Let the driver complete the transition without an operator read
+        # or acknowledgement at either of its synchronization points.
+        (tmp_path / "joint.done").touch()
+        (tmp_path / "stable.busy").touch()
     with (tmp_path / "driver.log").open("w+") as log:
         process = subprocess.Popen(
             [
@@ -195,6 +221,8 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
         )
         try:
             for label, stage in zip(("joint", "stable"), stages, strict=True):
+                if late and label == "joint":
+                    continue
                 deadline = time.monotonic() + 45
                 while process.poll() is None and time.monotonic() < deadline:
                     try:
@@ -204,8 +232,11 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
                         continue
                     if label == "stable":
                         assert urls == json.loads((tmp_path / "joint").read_bytes())
-                    rows.append(read_stage(urls, stage))
-                    if label == "joint":
+                    if late:
+                        rows = read_stage(urls, stage)
+                    else:
+                        rows.append(read_stage(urls, stage))
+                    if label == "joint" or late:
                         joint_path = tmp_path / "joint-reports"
                         data = json.dumps(rows[0]).encode()
                         joint_path.write_bytes(data)

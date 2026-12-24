@@ -459,8 +459,25 @@ returning 503, raise `recovery.raft_placement.PlacementBusy`. The collector
 discards the partial round and starts again at the first voter. It retries
 at most ten times with delays from 50 ms up to one second, all within the
 original deadline. Authentication failures, conflicting reports and 409
-responses must stop collection. Capture the joint stage before allowing
-exit. A later stable read cannot recover a missed joint observation.
+responses must stop collection. Prefer collecting the joint stage before
+exit and retaining its pin independently.
+
+If the reconciler already exited, call
+`collect_after_exit([jointStage, stableStage], request, timeout=30)`.
+The collector checks the stable voters first. For the changed group it
+then requests the retained joint observation on **every** member of the
+union, including the demoted learner. For example, it sends
+`{"group_id":3021,"node_id":3,"prior_to_exit":9}` when the stable voters
+agree on exit entry 9. Unchanged groups use the same current observations
+in both stages. A busy response restarts the entire pair. Save the returned
+arrays in joint then stable order.
+
+Each host retains at most one in-memory joint configuration per admitted
+encrypted group. Collect before a restart, voter removal, reassignment,
+another membership change or compaction of either configuration entry.
+A current stable roster alone cannot establish the prior joint stage.
+If any host lacks the observation, use independently pinned evidence
+from a live capture or stop the handoff.
 
 Collect a JSON array with one observation per group and voter, including
 outgoing-only voters. Each observation contains numeric `group_id`, `node_id`,

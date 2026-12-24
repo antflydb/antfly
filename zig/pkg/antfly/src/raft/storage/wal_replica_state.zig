@@ -114,6 +114,7 @@ fn metadataOnlySnapshot(snapshot: raft_engine.core.types.Snapshot) raft_engine.c
 }
 
 pub const WalReplicaState = struct {
+    pub const PlacementOwner = struct { node: u64, replica: u64, generation: u64 };
     pub const BootstrapPin = struct { generation: [32]u8, group: u64, from: u64, term: u64 };
     alloc: std.mem.Allocator,
     cfg: WalReplicaStateConfig,
@@ -133,6 +134,14 @@ pub const WalReplicaState = struct {
     bootstrap_proof_mutex: std.Io.Mutex = .init,
     snapshot_keyring: ?snapshot_payload_store.Keyring,
     store: raft_engine.core.MemoryStorage,
+    // One live observation per encrypted owner. Never reconstructed from
+    // catalog intent, a snapshot, or the stable configuration on reopen.
+    placement_owner: ?PlacementOwner = null,
+    placement_removed: bool = false,
+    observed_joint: ?struct {
+        conf: raft_engine.core.ConfState,
+        applied: u64,
+    } = null,
     applied_index: raft_engine.core.types.Index = 0,
     durable_applied_index: raft_engine.core.types.Index = 0,
     completed_applied_index: raft_engine.core.types.Index = 0,
@@ -604,7 +613,35 @@ pub const WalReplicaState = struct {
         return snapshot_payload_store.retainPublishedWithKeyring(alloc, self.io_impl.io(), self.layout.snapshot_dir, try self.publishedSnapshotReceipt(expected), reference, self.snapshot_keyring);
     }
 
+    pub fn bindPlacement(self: *WalReplicaState, owner: ?PlacementOwner) void {
+        if (!self.managed_wal or std.meta.eql(self.placement_owner, owner)) return;
+        self.clearJoint();
+        self.placement_owner = owner;
+        self.observeJoint();
+    }
+
+    fn clearJoint(self: *WalReplicaState) void {
+        if (self.observed_joint) |*joint| joint.conf.deinit(self.alloc);
+        self.observed_joint = null;
+    }
+
+    fn observeJoint(self: *WalReplicaState) void {
+        const conf = self.store.conf_state;
+        if (self.placement_owner == null or conf.voters_outgoing.len == 0 or self.completed_applied_index == 0) return;
+        if (self.observed_joint) |*joint| {
+            if (joint.conf.eql(conf)) {
+                joint.applied = self.completed_applied_index;
+                return;
+            }
+            self.clearJoint();
+        }
+        // Evidence collection must not interrupt consensus on allocation
+        // failure. A missing observation blocks the operator handoff.
+        self.observed_joint = .{ .conf = conf.clone(self.alloc) catch return, .applied = self.completed_applied_index };
+    }
+
     pub fn deinit(self: *WalReplicaState) void {
+        self.clearJoint();
         if (self.snapshot_keyring) |keys| keys.free(self.alloc);
         self.store.deinit();
         self.wal.close();
@@ -839,6 +876,7 @@ pub const WalReplicaState = struct {
             if (self.shouldPersistAppliedWatermark(index)) try self.persistAppliedWatermark();
             if (!self.append_in_progress) try self.persistCheckpointIfNeeded();
         }
+        if (self.store.conf_state.voters_outgoing.len != 0) self.observeJoint();
     }
 
     fn persistReady(ptr: *anyopaque, group_id: u64, ready: raft_engine.core.Ready) !void {

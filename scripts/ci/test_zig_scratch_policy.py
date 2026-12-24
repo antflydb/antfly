@@ -2660,6 +2660,40 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             write.index("ranges.writePointRowsWithOperation("),
         )
 
+    def test_raft_placement_observer_shares_the_live_publication_lock(self):
+        src = ROOT / "antfly/src"
+        runtime = (src / "data/runtime.zig").read_text()
+        sync = function_flow(runtime, "syncDataRaftFromSnapshotLocked")
+        publish = sync.index("reconcile.publishLive(")
+        observer = sync.index("provider.bindPlacements(")
+        self.assertLess(publish, observer)
+        self.assertLess(observer, sync.index("reconcile.prepareRetirementsDurable("))
+        lock = sync.rindex("lockAtomic(&self.data_raft_mutex);", 0, publish)
+        self.assertIn("deferself.data_raft_mutex.unlock();", sync[lock:publish])
+        # Leaving the critical section during publication lets a fast
+        # automatic exit run before the owner knows its placement generation.
+        depth = 0
+        for token in sync[publish:observer]:
+            depth += (token == "{") - (token == "}")
+            if depth < 0:
+                self.fail("Raft publication lock released before observation binding")
+        reader = (src / "internal/raft_placement.zig").read_text()
+        read = function_flow(reader, "read")
+        self.assertLess(
+            read.index("data_raft_reconcile_mutex.tryLock("),
+            read.index("data_raft_mutex.tryLock("),
+        )
+        self.assertLess(
+            read.index("data_raft_mutex.tryLock("), read.index("provider.placementAt(")
+        )
+        handler = (src / "api/httpx_handler.zig").read_text()
+        endpoint = function_flow(handler, "internalRaftPlacement")
+        self.assertLess(
+            endpoint.index("authenticateInternalServiceRequest("),
+            endpoint.index("reader.read_fn("),
+        )
+        self.assertIn("!identity.is_internal_service", endpoint)
+
     def test_managed_raft_wal_uses_shared_admission_for_open_and_staging(self):
         src = ROOT / "antfly/src"
         replica = (src / "data/managed_replica.zig").read_text()

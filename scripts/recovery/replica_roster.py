@@ -411,6 +411,36 @@ def _decode_raft_report(row):
     return group, node, report
 
 
+def validate_raft_stage(approved):
+    if not isinstance(approved, dict) or approved.keys() != {"groups", "placement"}:
+        raise ValueError("expected Raft groups and approved placement")
+    placement = approved["placement"]
+    _validate_placement(approved["groups"], placement)
+    if placement["backend"] != "raft":
+        raise ValueError("expected an approved Raft placement")
+
+
+def validate_raft_exit(stages):
+    if not isinstance(stages, list) or len(stages) != 2:
+        raise ValueError("expected joint and stable Raft stages")
+    joint, stable = stages
+    validate_raft_stage(joint)
+    validate_raft_stage(stable)
+    changed = [g for g, config in joint["groups"].items() if "outgoing" in config]
+    if len(changed) != 1 or joint["groups"].keys() != stable["groups"].keys():
+        raise ValueError("expected one joint exit with the same group roster")
+    for group, config in joint["groups"].items():
+        if stable["groups"][group] != {
+            k: v for k, v in config.items() if k != "outgoing"
+        }:
+            raise ValueError("Raft exit differs from incoming configuration")
+        previous = joint["placement"]["generations"][group]
+        for node, generation in stable["placement"]["generations"][group].items():
+            if previous[node] != generation:
+                raise ValueError("placement changed during Raft exit")
+    return int(changed[0])
+
+
 def raft_committed_placements(reports, stage):
     """Adapt directly captured Raft membership views to a rolling transition.
 
@@ -418,11 +448,8 @@ def raft_committed_placements(reports, stage):
     including outgoing-only voters, must have applied the same configuration
     entry for its group. A heartbeat or catalog intent cannot establish this.
     """
-    if not isinstance(stage, dict) or stage.keys() != {"groups", "placement"}:
-        raise ValueError("expected Raft groups and approved placement")
-    groups = stage["groups"]
-    _validate_placement(groups, stage["placement"])
-    if stage["placement"]["backend"] != "raft" or not isinstance(reports, list):
+    validate_raft_stage(stage)
+    if not isinstance(reports, list):
         raise ValueError("expected direct Raft membership reports")
 
     observed = {}
@@ -438,31 +465,12 @@ def raft_committed_placements(reports, stage):
 
 def raft_handoff_placements(captures, stages):
     """Validate one joint entry and its stable exit as a single evidence unit."""
-    if not (
-        isinstance(stages, list)
-        and len(stages) == 2
-        and isinstance(captures, list)
-        and len(captures) == 2
-    ):
+    validate_raft_exit(stages)
+    if not isinstance(captures, list) or len(captures) != 2:
         raise ValueError("expected joint and stable Raft stages and captures")
     joint, stable = stages
     before = raft_committed_placements(captures[0], joint)
     after = raft_committed_placements(captures[1], stable)
-    if before.keys() != after.keys():
-        raise ValueError("group roster changed during Raft exit")
-    changed = 0
-    for group, config in joint["groups"].items():
-        if "outgoing" in config:
-            changed += 1
-        if stable["groups"][group] != {
-            k: v for k, v in config.items() if k != "outgoing"
-        }:
-            raise ValueError("Raft exit differs from incoming configuration")
-        for voter, report in after[group].items():
-            if report["generation"] != before[group][voter]["generation"]:
-                raise ValueError("placement changed during Raft exit")
-    if changed != 1:
-        raise ValueError("expected exactly one joint Raft group")
     check_committed_placements(after, stable, before)
     return before, after
 

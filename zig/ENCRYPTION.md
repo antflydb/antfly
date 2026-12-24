@@ -18925,9 +18925,28 @@ once and a subsequent reconciliation checks convergence. The test compares
 all seven authenticated reports with the direct WAL observations and
 checks the separately pinned joint capture against the same stable exit.
 It also checks credentials, voter identity, learner exclusion and request
-validation. This fixture controls the timing of joint collection. It does
-not qualify unattended capture before a fast automatic exit, deployed
-peer authentication or hosted transport.
+validation.
+
+A second loopback case allows the reconciler to exit without waiting
+for the operator. The [WAL owner](pkg/antfly/src/raft/storage/wal_replica_state.zig)
+keeps the latest observed joint configuration and its completed apply
+position in memory. The runtime binds the observation to the admitted
+node, replica and relocation generation under the membership publication
+lock. The [reader](pkg/antfly/src/raft/storage/wal_provider.zig) checks
+that the exit and preceding joint entry are the last two committed
+membership changes, both covered by durable application. It also checks
+that the incoming voter order survived exit. Critical evidence is never
+reconstructed from a stable roster.
+
+The late collector read stable entry 9 from voters 1, 2 and 4 and used
+that index to retrieve joint entry 5 through applied position 8 from all
+four hosts. The results matched the independent in-process observations.
+This covers an ordinary encrypted group with the outgoing voter still
+hosted as a learner. A host that missed the joint state, reopened after
+exit, lost the configuration entries to compaction or changed assignment
+cannot supply that observation. Retain the independent live capture
+before such operations. Hosted transport and automatic collection on
+a deployed cluster still need qualification.
 
 Synthetic Raft and QuePaxa receipts cover a restart during joint consensus
 and a handoff completed between restarts. The stable snapshot adapter

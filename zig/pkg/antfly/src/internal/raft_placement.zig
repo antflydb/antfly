@@ -19,6 +19,7 @@ pub const max_request_bytes = 256;
 pub const Request = struct {
     group_id: u64,
     node_id: u64,
+    prior_to_exit: u64 = 0,
 };
 
 /// Ordinary encrypted data replicas only. The process owns the service,
@@ -44,7 +45,7 @@ pub const Reader = struct {
                 const raft = self.data_raft orelse return error.PlacementNotReady;
                 const provider = raft.host.owned_wal_replica_provider orelse return error.PlacementNotReady;
                 const status = raft.host.http_host.host.raftStatus(request.group_id) orelse return error.UnknownGroup;
-                const view = try provider.committedPlacement(status, intent);
+                const view = try provider.placementAt(status, intent, request.prior_to_exit);
                 // Both voter arrays are borrowed. Serialize before releasing
                 // either lock, then let HTTP own the resulting bytes.
                 return std.json.Stringify.valueAlloc(a, view, .{});

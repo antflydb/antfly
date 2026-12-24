@@ -38298,6 +38298,12 @@ pub const DataServer = struct {
             reconcile.publishLive() catch |err| {
                 reconcile_commit_error = err;
             };
+            // Publish the WAL observer under the same lock as membership
+            // proposals. Progress may complete the swap during retirement.
+            if (reconcile_commit_error == null) {
+                if (raft.host.owned_wal_replica_provider) |provider|
+                    provider.bindPlacements(self.last_data_raft_local_intents, next_cached_local_intents);
+            }
         }
         if (reconcile_commit_error == null) {
             reconcile.prepareRetirementsDurable() catch |err| {
