@@ -633,17 +633,24 @@ nomination disabled until the following cases pass together.
   A reservation succeeds without the derived range index. Runs 1538
   and 1539 caught an invalid fixture that bypassed committed transition
   collection. The test now uses the standalone apply entry point.
-- [ ] Requalify after merging upstream `d27f72234f` at `c11703de35`.
+- [x] Main integration at `653860d182` includes upstream `d27f72234f`
+  and `f43b53c46b`. Run 1559 passed all 125 steps and 48 test executions
+  with zero skips, failures or reported leaks. Run from `zig/` with
+  `zig build quepaxa-mounted-table-test quepaxa-hidden-fk-placement-test antfly-statement-admission-test -Dstatement-mounted-migration=true -Dstatement-terminal-trace=true -Dstatement-timeline=migrate -Dstrip=true -j1`.
   The merged catalog requires decoder 317 for activation and 318 for the
   split parent cover. Data floors 104 and 105 follow upstream seed effects
   at 103. Use fresh fixtures. Earlier experimental numbers overlap upstream
   commands and cannot establish rolling upgrade compatibility.
-- [ ] Verify `8b07e08745` and recovery follow-ups. A published split child
-  must match its committed reservation, application and current identity.
-  Lose the successor's work-claim reply, then retry after compaction. Require
-  one slot-bound decision, one native position advance, unchanged closed
-  time and rejection of the previous owner's token. Expiry authority must
-  fail after either a Raft term change or a same-term remount.
+- [x] Main passed mounted decision recovery and orphan expiry after
+  coordinator replacement. A lost work-claim reply advanced one slot and
+  one native position without moving closed time. Run 1558 exposed an
+  outdated archive assertion and a catalog timeout. Compare both archives
+  against the compacted position and convert the peer deadline into the
+  catalog clock domain before calling legacy routing callbacks.
+- [ ] Exercise a wrapped claim after offline compaction and retry against
+  the retained projection. Run 1559 tested legacy compaction and wrapped
+  reply loss separately. Verify same-term remount rejection in the Raft
+  preflight suite and run sustained recovery during voter replacement.
 - [ ] Encode prepare, start and acknowledgment as ordered source control
   on an exact mounted prefix. Require the current split work claim and
   metadata grant, installed route, drained unsealed head and follower
