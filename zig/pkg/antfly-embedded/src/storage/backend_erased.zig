@@ -582,6 +582,7 @@ pub const ReadTxn = struct {
         open_cursor: *const fn (Allocator, *anyopaque) anyerror!Cursor,
         fork_read: ?*const fn (Allocator, *anyopaque) anyerror!ReadTxn = null,
         open_read_scope: ?*const fn (Allocator, *anyopaque) anyerror!ReadScope = null,
+        snapshot_prefix_cache_key: ?*const fn (*anyopaque, []const u8, []u8) ?[]const u8 = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
 
@@ -591,6 +592,12 @@ pub const ReadTxn = struct {
     pub fn snapshotCacheKey(self: *const ReadTxn, dst: []u8) ?[]const u8 {
         const key = self.vtable.snapshot_cache_key orelse return null;
         return BoundaryAbi.call("snapshot_cache_key", self.boundary_dispatch, key, .{ self.ptr, dst }) catch null;
+    }
+
+    /// Proof scoped to keys beginning with prefix in this read transaction.
+    pub fn snapshotPrefixCacheKey(self: *const ReadTxn, prefix: []const u8, dst: []u8) ?[]const u8 {
+        const key = self.vtable.snapshot_prefix_cache_key orelse return null;
+        return BoundaryAbi.call("snapshot_prefix_cache_key", self.boundary_dispatch, key, .{ self.ptr, prefix, dst }) catch null;
     }
 
     /// True only for immutable pinned views that permit cached delivery now.
@@ -1653,6 +1660,10 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
             return @ptrCast(@alignCast(ptr));
         }
 
+        fn snapshotPrefixCacheKey(ptr: *anyopaque, prefix: []const u8, dst: []u8) ?[]const u8 {
+            return unbox(ptr).handle.snapshotPrefixCacheKey(prefix, dst);
+        }
+
         fn snapshotCacheKey(ptr: *anyopaque, dst: []u8) ?[]const u8 {
             return unbox(ptr).handle.snapshotCacheKey(dst);
         }
@@ -1725,6 +1736,7 @@ fn readTxnFromWithParent(allocator: Allocator, handle: anytype, parent_release: 
         .ptr = box_ptr,
         .identity = newReadTransactionIdentity(),
         .vtable = &.{
+            .snapshot_prefix_cache_key = if (@hasDecl(Handle, "snapshotPrefixCacheKey")) vt.snapshotPrefixCacheKey else null,
             .snapshot_cache_key = if (@hasDecl(Handle, "snapshotCacheKey")) vt.snapshotCacheKey else null,
             .decoded_results_namespace = if (@hasDecl(Handle, "decodedResultsNamespace")) vt.decodedResultsNamespace else null,
             .can_reuse_decoded_results = if (@hasDecl(Handle, "canReuseDecodedResults")) vt.canReuseDecodedResults else null,

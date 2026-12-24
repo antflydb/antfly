@@ -14529,6 +14529,70 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("doc:a", (try cursor.seekAtOrAfter("doc:a")).?.key);
         }
 
+        test "lifetime scratch ordinal prefix proof ignores unrelated entries and fences tombstones" {
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/lsm-prefix-keys", .{
+                .storage = storage.storage(),
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .max_deferred_immutable_memtables = 8,
+            });
+            defer backend.close();
+            var docs = try backend.runtimeStore(a, .{ .name = "docs" });
+            defer docs.deinit();
+            var other = try backend.runtimeStore(a, .{ .name = "also" });
+            defer other.deinit();
+            var w = try docs.beginWrite();
+            try w.put("ord:4", "base");
+            try w.commit();
+            try backend.sync(true);
+            var pinned = try docs.beginRead();
+            defer pinned.abort();
+            var buf: [128]u8 = undefined;
+            var tmp: [128]u8 = undefined;
+            const key = pinned.snapshotPrefixCacheKey("ord:", &buf) orelse return error.MissingPrefixProof;
+            try std.testing.expect(pinned.snapshotPrefixCacheKey("", &tmp) == null);
+            try std.testing.expect(pinned.snapshotPrefixCacheKey("ord:", tmp[0 .. key.len - 1]) == null);
+            try std.testing.expect(!std.mem.eql(u8, key, pinned.snapshotCacheKey(&tmp).?));
+            try std.testing.expect(!std.mem.eql(u8, key, pinned.snapshotPrefixCacheKey("ord;", &tmp).?));
+            {
+                var elsewhere = try other.beginWrite();
+                try elsewhere.put("ord:4", "other");
+                try elsewhere.commit();
+                var local = try docs.beginWrite();
+                try local.put("ord", "before");
+                try local.put("ord;", "after");
+                try local.commit();
+                var r = try docs.beginRead();
+                defer r.abort();
+                try std.testing.expectEqualSlices(u8, key, r.snapshotPrefixCacheKey("ord:", &tmp).?);
+                var transient = try docs.beginReadWithBlockCacheAdmission(.transient);
+                defer transient.abort();
+                try std.testing.expect(transient.snapshotPrefixCacheKey("ord:", &tmp) == null);
+            }
+            var keys: [2][128]u8 = undefined;
+            var previous = key;
+            for (&keys, 0..) |*dst, j| {
+                var write = try docs.beginWrite();
+                if (j == 0) try write.put("ord:4", "updated") else try write.delete("ord:4");
+                try write.commit();
+                var r = try docs.beginRead();
+                defer r.abort();
+                const next = r.snapshotPrefixCacheKey("ord:", dst).?;
+                try std.testing.expect(!std.mem.eql(u8, key, next) and !std.mem.eql(u8, previous, next));
+                previous = next;
+                if (j == 0) try std.testing.expectEqualStrings("updated", try r.get("ord:4")) else try std.testing.expectError(error.NotFound, r.get("ord:4"));
+            }
+            try backend.sync(true);
+            var final = try docs.beginRead();
+            defer final.abort();
+            try std.testing.expect(!std.mem.eql(u8, key, final.snapshotPrefixCacheKey("ord:", &tmp).?));
+            try std.testing.expectEqualSlices(u8, key, pinned.snapshotPrefixCacheKey("ord:", &tmp).?);
+            try std.testing.expectEqualStrings("base", try pinned.get("ord:4"));
+        }
+
         test "lsm backend read cache keys bind the run version, namespace and every pinned memtable" {
             const a = std.testing.allocator;
             var storage = storage_io.MemoryStorage.init(a);
