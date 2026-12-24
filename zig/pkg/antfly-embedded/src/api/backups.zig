@@ -1453,6 +1453,10 @@ pub const RemoteBackupStore = struct {
     ) !void {
         const key = try self.keyAlloc(alloc, suffix);
         defer alloc.free(key);
+        // The digest covers a body that fits in one response, so neither its
+        // size nor its version needs a request of its own.
+        if (expected_size > 0 and expected_size <= backup_integrity_read_chunk_bytes)
+            return self.copySmallFileVerified(destination_io, key, destination_path, @intCast(expected_size), expected_sha256, cancellation);
         var metadata = try self.client.statObject(self.bucket, key);
         defer metadata.deinit(alloc);
         if (metadata.content_length != expected_size)
@@ -1478,6 +1482,38 @@ pub const RemoteBackupStore = struct {
         const actual = std.fmt.bytesToHex(digest, .lower);
         if (!std.mem.eql(u8, &actual, expected_sha256))
             return error.BackupArtifactIntegrityMismatch;
+        try destination.sync(destination_io);
+    }
+
+    fn copySmallFileVerified(
+        self: *RemoteBackupStore,
+        destination_io: std.Io,
+        key: []const u8,
+        destination_path: []const u8,
+        expected_size: usize,
+        expected_sha256: []const u8,
+        cancellation: CancellationToken,
+    ) !void {
+        var object = self.client.getObject(self.bucket, key, .{
+            .skip_metadata_probe = true,
+            .max_response_bytes = object_storage.ordered_reads.responseLimit(expected_size),
+            .cancellation = objectCancellationToken(cancellation),
+        }) catch |err| switch (err) {
+            error.ResponseTooLarge => return error.BackupArtifactIntegrityMismatch,
+            else => return err,
+        };
+        defer object.deinit(self.client.allocator);
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(object.body, &digest, .{});
+        const actual = std.fmt.bytesToHex(digest, .lower);
+        if (object.body.len != expected_size or !std.mem.eql(u8, &actual, expected_sha256))
+            return error.BackupArtifactIntegrityMismatch;
+        if (std.fs.path.dirname(destination_path)) |parent|
+            try ensureDirPathWithIo(destination_io, parent);
+        errdefer std.Io.Dir.cwd().deleteFile(destination_io, destination_path) catch {};
+        var destination = try fs_paths.createFilePortable(destination_io, destination_path, .{ .truncate = true });
+        defer destination.close(destination_io);
+        try destination.writePositionalAll(destination_io, object.body, 0);
         try destination.sync(destination_io);
     }
 

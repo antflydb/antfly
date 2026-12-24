@@ -23,12 +23,53 @@ const types = @import("types.zig");
 
 pub const Read = struct {
     key: []const u8,
-    /// Pins the read to one version of the object.
-    etag: []const u8,
+    /// Pins the read to one version of the object. Null is for bytes that the
+    /// caller verifies itself, such as against a digest.
+    etag: ?[]const u8 = null,
+    /// Fails the read with `PreconditionFailed` if the object has another size.
+    object_size: ?u64 = null,
     offset: u64,
     /// Zero yields an empty body without a request.
     length: u64,
+
+    fn fetch(self: Read, store: *client_mod.Client, bucket: []const u8, cancellation: ?types.CancellationToken) !types.GetResult {
+        if (self.length == 0) return .{
+            .body = &.{},
+            .metadata = .{ .bucket = &.{}, .key = &.{}, .content_length = 0 },
+        };
+        var result = store.getObject(bucket, self.key, .{
+            .range = .{ .offset = self.offset, .length = self.length },
+            .if_match_etag = self.etag,
+            .skip_metadata_probe = true,
+            // Some gateways ignore Range. Keep every body bounded anyway.
+            .max_response_bytes = responseLimit(std.math.cast(usize, self.length) orelse return error.ResponseTooLarge),
+            .cancellation = cancellation,
+        }) catch |err| {
+            // The range starts past the end of an object that shrank.
+            if (err == error.InvalidRange and self.object_size != null) return error.PreconditionFailed;
+            return err;
+        };
+        errdefer result.deinit(store.allocator);
+        if (self.object_size) |expected| {
+            if (result.response_range) |range| {
+                if (range.offset != self.offset or range.total != expected) return error.PreconditionFailed;
+            } else {
+                var metadata = try store.statObject(bucket, self.key);
+                defer metadata.deinit(store.allocator);
+                if (metadata.content_length != expected) return error.PreconditionFailed;
+            }
+        }
+        if (result.body.len > self.length) return error.ResponseTooLarge;
+        if (result.body.len < self.length) return error.ShortObjectRead;
+        return result;
+    }
 };
+
+/// The limit for a body of a known size. HTTP clients also apply it to error
+/// responses, whose status is lost when they do not fit.
+pub fn responseLimit(expected: usize) usize {
+    return @max(expected, 64 * 1024);
+}
 
 const max_window = 32;
 
@@ -76,21 +117,7 @@ fn Window(comptime Context: type) type {
         pub fn run(self: *@This(), index: usize, _: []u8, cancellation: ?types.CancellationToken) !void {
             const read = self.reads[index];
             if (cancellation) |token| try token.check();
-            var result: types.GetResult = if (read.length == 0) .{
-                .body = &.{},
-                .metadata = .{ .bucket = &.{}, .key = &.{}, .content_length = 0 },
-            } else try self.store.getObject(self.bucket, read.key, .{
-                .range = .{ .offset = read.offset, .length = read.length },
-                .if_match_etag = read.etag,
-                .skip_metadata_probe = true,
-                // Some gateways ignore Range. Keep every body bounded anyway.
-                .max_response_bytes = std.math.cast(usize, read.length) orelse return error.ResponseTooLarge,
-                .cancellation = cancellation,
-            });
-            if (result.body.len != read.length) {
-                result.deinit(self.store.allocator);
-                return error.ShortObjectRead;
-            }
+            const result = try read.fetch(self.store, self.bucket, cancellation);
             self.lock();
             self.results[index] = result;
             if (self.consuming) return self.mutex.unlock();
@@ -122,10 +149,15 @@ const TestStore = struct {
     fail_at: ?u64 = null,
     active: std.atomic.Value(usize) = .init(0),
     peak: std.atomic.Value(usize) = .init(0),
+    /// Reported in Content-Range, or only by a metadata request when null.
+    total: ?u64 = null,
+    stats: std.atomic.Value(usize) = .init(0),
 
     const concurrent_vtable: client_mod.Client.VTable = blk: {
         var result: client_mod.Client.VTable = undefined;
         result.get_object = get;
+        result.stat_object = stat;
+        result.stat_object_with_options = null;
         result.supports_concurrent_requests = true;
         result.request_io = requestIo;
         break :blk result;
@@ -134,6 +166,14 @@ const TestStore = struct {
     fn requestIo(raw: *anyopaque) ?std.Io {
         const self: *TestStore = @ptrCast(@alignCast(raw));
         return self.io;
+    }
+
+    fn stat(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8) !types.ObjectMetadata {
+        const self: *TestStore = @ptrCast(@alignCast(raw));
+        _ = self.stats.fetchAdd(1, .monotonic);
+        const bucket = try alloc.dupe(u8, "b");
+        errdefer alloc.free(bucket);
+        return .{ .bucket = bucket, .key = try alloc.dupe(u8, "k"), .content_length = 100 };
     }
 
     /// Each body repeats its offset. Earlier ranges take longer to arrive.
@@ -149,7 +189,8 @@ const TestStore = struct {
         @memset(body, @intCast(range.offset));
         const bucket = try alloc.dupe(u8, "b");
         errdefer alloc.free(bucket);
-        return .{ .body = body, .metadata = .{ .bucket = bucket, .key = try alloc.dupe(u8, "k"), .content_length = body.len } };
+        const response_range: ?types.ContentRange = if (self.total) |total| .{ .offset = range.offset, .length = body.len, .total = total } else null;
+        return .{ .body = body, .response_range = response_range, .metadata = .{ .bucket = bucket, .key = try alloc.dupe(u8, "k"), .content_length = body.len } };
     }
 };
 
@@ -194,4 +235,32 @@ test "ordered reads fetch in parallel and consume in order" {
     sink = .{};
     try std.testing.expectError(error.Canceled, forEach(&store, "b", &reads, .fromAtomic(&signal), &sink));
     try std.testing.expectEqual(0, sink.next);
+}
+
+test "ordered reads check the object size without a metadata request" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    var reads: [5]Read = undefined;
+    for (&reads, 0..) |*read, index| read.* = .{ .key = "k", .object_size = 100, .offset = index, .length = index };
+
+    var fake: TestStore = .{ .io = threaded.io(), .total = 100 };
+    var store: client_mod.Client = .{ .allocator = alloc, .ptr = &fake, .vtable = &TestStore.concurrent_vtable };
+    var sink: TestSink = .{};
+    try forEach(&store, "b", &reads, null, &sink);
+    try std.testing.expectEqual(reads.len, sink.next);
+    try std.testing.expectEqual(0, fake.stats.load(.monotonic));
+
+    fake.total = 101;
+    sink = .{ .next = 1 };
+    try std.testing.expectError(error.PreconditionFailed, forEach(&store, "b", reads[1..], null, &sink));
+
+    // Stores that do not report the size are asked for it.
+    fake.total = null;
+    sink = .{};
+    try forEach(&store, "b", &reads, null, &sink);
+    try std.testing.expectEqual(4, fake.stats.load(.monotonic));
+    for (&reads) |*read| read.object_size = 99;
+    sink = .{};
+    try std.testing.expectError(error.PreconditionFailed, forEach(&store, "b", &reads, null, &sink));
 }

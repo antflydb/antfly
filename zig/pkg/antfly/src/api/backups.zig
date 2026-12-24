@@ -11552,95 +11552,116 @@ pub const copyFileFromLocationUsingIo = @import("antfly_local_sources").api_loca
 /// generation manifest before admitting any corpus-sized bytes.
 pub const readFileFromLocationUsingIoLimited = @import("antfly_local_sources").api_local_backups.readFileFromLocationUsingIoLimited;
 
-/// Copies exactly one manifest-declared artifact directly into an unpublished
-/// generation. Size and digest are checked against the bytes written, and a
-/// remote object's immutable identity is pinned across bounded range reads.
-/// A bounded transfer primitive shared by restartable materializers. The
-/// caller owns the returned bytes and pins the final file digest from the
-/// authenticated manifest; provider ETags additionally fence each range read.
-pub fn readFileRangeFromLocationUsingIo(alloc: std.mem.Allocator, io: std.Io, location: *BackupLocation, relative_path: []const u8, expected_size: u64, offset: u64, maximum: usize, cancellation: CancellationToken) ![]u8 {
+pub const RangeRead = struct {
+    relative_path: []const u8,
+    /// The size of the whole file. Any other size fails the read.
+    file_size: u64,
+    offset: u64,
+    length: u64,
+};
+
+/// Calls `context.consume(index, bytes)` for every range, in order and never
+/// concurrently, but possibly from another thread. Object stores fetch several
+/// ranges at a time. The caller checks the bytes against a digest, so nothing
+/// pins the version of a remote object.
+pub fn readRangesFromLocationUsingIo(alloc: std.mem.Allocator, io: std.Io, location: *BackupLocation, ranges: []const RangeRead, cancellation: CancellationToken, context: anytype) !void {
     try cancellation.check();
-    try validateArtifactRelativePath(relative_path);
-    if (offset > expected_size or maximum == 0 or maximum > 8 * 1024 * 1024) return error.InvalidBackupRange;
-    const wanted: usize = @intCast(@min(expected_size - offset, maximum));
-    if (wanted == 0) return alloc.alloc(u8, 0);
+    for (ranges) |range| {
+        try validateArtifactRelativePath(range.relative_path);
+        if (range.offset > range.file_size or range.length > range.file_size - range.offset or range.length > backup_integrity_read_chunk_bytes) return error.InvalidBackupRange;
+    }
     switch (location.*) {
-        .file => |root| {
-            const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, relative_path });
-            defer alloc.free(path);
-            const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
-                error.FileNotFound => return error.BackupArtifactMissing,
-                else => return err,
-            };
-            defer file.close(io);
-            if ((try file.stat(io)).size != expected_size) return error.SourceFileChanged;
-            const result = try alloc.alloc(u8, wanted);
-            errdefer alloc.free(result);
-            if (try file.readPositionalAll(io, result, offset) != wanted) return error.SourceFileChanged;
+        .file => |root| for (ranges, 0..) |range, index| {
+            const bytes = try alloc.alloc(u8, @intCast(range.length));
+            defer alloc.free(bytes);
+            if (bytes.len > 0) {
+                const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, range.relative_path });
+                defer alloc.free(path);
+                const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+                    error.FileNotFound => return error.BackupArtifactMissing,
+                    else => return err,
+                };
+                defer file.close(io);
+                if ((try file.stat(io)).size != range.file_size) return error.SourceFileChanged;
+                if (try file.readPositionalAll(io, bytes, range.offset) != bytes.len) return error.SourceFileChanged;
+            }
             try cancellation.check();
-            return result;
+            try context.consume(index, bytes);
         },
         .remote => |*store| {
-            const key = try store.keyAlloc(alloc, relative_path);
-            defer alloc.free(key);
-            var metadata = store.client.statObject(store.bucket, key) catch |err| switch (err) {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const reads = try arena.allocator().alloc(object_storage.ordered_reads.Read, ranges.len);
+            for (reads, ranges) |*read, range| read.* = .{
+                .key = try store.keyAlloc(arena.allocator(), range.relative_path),
+                .object_size = range.file_size,
+                .offset = range.offset,
+                .length = range.length,
+            };
+            object_storage.ordered_reads.forEach(
+                &store.client,
+                store.bucket,
+                reads,
+                object_storage.CancellationToken.fromCallback(cancellation.ptr, cancellation.is_cancelled_fn),
+                context,
+            ) catch |err| switch (err) {
                 error.FileNotFound => return error.BackupArtifactMissing,
+                error.PreconditionFailed, error.ShortObjectRead, error.ResponseTooLarge => return error.SourceFileChanged,
                 else => return err,
             };
-            defer metadata.deinit(alloc);
-            if (metadata.content_length != expected_size) return error.SourceFileChanged;
-            const etag = metadata.etag orelse return error.RestoreArtifactIdentityMissing;
-            var result = store.client.getObject(store.bucket, key, .{
-                .range = .{ .offset = offset, .length = wanted },
-                .if_match_etag = etag,
-                .skip_metadata_probe = true,
-                .max_response_bytes = wanted,
-                .cancellation = object_storage.CancellationToken.fromCallback(cancellation.ptr, cancellation.is_cancelled_fn),
-            }) catch |err| switch (err) {
-                error.FileNotFound => return error.BackupArtifactMissing,
-                error.PreconditionFailed => return error.SourceFileChanged,
-                else => return err,
-            };
-            defer result.deinit(alloc);
-            if (result.body.len != wanted) return error.SourceFileChanged;
-            return alloc.dupe(u8, result.body);
         },
     }
 }
 
-test "staged restore range reads classify missing repository artifacts" {
+const TestRangeSink = struct {
+    bytes: [16]u8 = undefined,
+    len: usize = 0,
+
+    pub fn consume(self: *TestRangeSink, _: usize, bytes: []const u8) !void {
+        @memcpy(self.bytes[self.len..][0..bytes.len], bytes);
+        self.len += bytes.len;
+    }
+};
+
+test "staged restore range reads classify missing and changed repository artifacts" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer alloc.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "present.afb", .data = "0123456789" });
     var local: BackupLocation = .{ .file = root };
-    try std.testing.expectError(error.BackupArtifactMissing, readFileRangeFromLocationUsingIo(
-        alloc,
-        io,
-        &local,
-        "missing.afb",
-        1,
-        0,
-        1,
-        .none,
-    ));
 
     var memory = object_storage.MemoryObjectStorage.init(alloc);
     defer memory.deinit();
     var remote: BackupLocation = .{ .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
     defer remote.deinit(alloc);
-    try std.testing.expectError(error.BackupArtifactMissing, readFileRangeFromLocationUsingIo(
-        alloc,
-        io,
-        &remote,
-        "missing.afb",
-        1,
-        0,
-        1,
-        .none,
-    ));
+    try remote.remote.client.makeBucket("bucket");
+    var stored = try remote.remote.client.putObject("bucket", "backups/present.afb", "0123456789", .{});
+    stored.deinit(alloc);
+
+    for ([_]*BackupLocation{ &local, &remote }) |location| {
+        var sink: TestRangeSink = .{};
+        try readRangesFromLocationUsingIo(alloc, io, location, &.{
+            .{ .relative_path = "present.afb", .file_size = 10, .offset = 2, .length = 3 },
+            .{ .relative_path = "empty.afb", .file_size = 0, .offset = 0, .length = 0 },
+            .{ .relative_path = "present.afb", .file_size = 10, .offset = 5, .length = 5 },
+        }, .none, &sink);
+        try std.testing.expectEqualStrings("23456789", sink.bytes[0..sink.len]);
+        const cases = [_]struct { RangeRead, anyerror }{
+            .{ .{ .relative_path = "missing.afb", .file_size = 1, .offset = 0, .length = 1 }, error.BackupArtifactMissing },
+            .{ .{ .relative_path = "present.afb", .file_size = 11, .offset = 0, .length = 4 }, error.SourceFileChanged },
+            .{ .{ .relative_path = "present.afb", .file_size = 20, .offset = 12, .length = 4 }, error.SourceFileChanged },
+            .{ .{ .relative_path = "present.afb", .file_size = 10, .offset = 8, .length = 4 }, error.InvalidBackupRange },
+            .{ .{ .relative_path = "../present.afb", .file_size = 10, .offset = 0, .length = 4 }, error.InvalidBackupArtifactPath },
+        };
+        for (cases) |case| {
+            sink = .{};
+            try std.testing.expectError(case[1], readRangesFromLocationUsingIo(alloc, io, location, &.{case[0]}, .none, &sink));
+            try std.testing.expectEqual(0, sink.len);
+        }
+    }
 }
 
 pub const copyFileFromLocationVerifiedUsingIo = @import("antfly_local_sources").api_local_backups.copyFileFromLocationVerifiedUsingIo;

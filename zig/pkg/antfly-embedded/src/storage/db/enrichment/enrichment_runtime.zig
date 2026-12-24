@@ -12800,6 +12800,39 @@ fn idleWakeMs(runtime: *EnrichmentRuntime, scheduled_ms: ?u64) ?u64 {
     return @min(scheduled_ms orelse due_ms, due_ms);
 }
 
+/// Leaves one idle connection behind.
+fn cacheTestConnection(alloc: Allocator, io: std.Io, connections: *scraping.ConnectionCache) !void {
+    const Server = struct {
+        fn answer(server_io: std.Io, listener: *std.Io.net.Server) !void {
+            const stream = try listener.accept(server_io);
+            defer stream.close(server_io);
+            var read_buffer: [4096]u8 = undefined;
+            var write_buffer: [256]u8 = undefined;
+            var reader = stream.reader(server_io, &read_buffer);
+            var writer = stream.writer(server_io, &write_buffer);
+            while ((try reader.interface.takeDelimiterInclusive('\n')).len != 2) {}
+            try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\ndata");
+            try writer.interface.flush();
+        }
+    };
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var answer = try io.concurrent(Server.answer, .{ io, &listener });
+    defer answer.cancel(io) catch {};
+    const endpoint = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+    defer alloc.free(endpoint);
+    var content = try scraping.downloadContentAllocWithContext(
+        alloc,
+        .{ .io = io, .connections = connections },
+        "s3://bucket/doc.txt",
+        &.{ .block_private_ips = false },
+        &.{ .endpoint = endpoint, .access_key_id = @constCast("id"), .secret_access_key = @constCast("key") },
+    );
+    content.deinit(alloc);
+    try std.testing.expectEqual(1, connections.idle_len);
+}
+
 fn workerStep(runtime: *EnrichmentRuntime) ?u64 {
     if (runtime.shutdown_requested.load(.acquire)) return null;
     maintainIndexDocumentCheckpoints(runtime) catch |err| {
@@ -48901,7 +48934,20 @@ test "enrichment applied checkpoint stays degraded until runtime status clears" 
             defer lite_runtime.retrying = false;
             lite_runtime.applied_publication_mutex.lockUncancelable(std.testing.io);
             defer lite_runtime.applied_publication_mutex.unlock(std.testing.io);
+
+            // Waiting to retry still closes connections that have expired.
+            var threaded: std.Io.Threaded = .init(alloc, .{});
+            defer threaded.deinit();
+            var connections: scraping.ConnectionCache = .init(threaded.io());
+            defer connections.deinit();
+            lite_runtime.config.connections = &connections;
+            defer lite_runtime.config.connections = null;
+            try cacheTestConnection(alloc, threaded.io(), &connections);
             try std.testing.expectEqual(@as(?u64, 10), workerStep(&lite_runtime));
+            try std.testing.expectEqual(1, connections.idle_len);
+            connections.idle[0].opened_ns = 0;
+            try std.testing.expectEqual(@as(?u64, 10), workerStep(&lite_runtime));
+            try std.testing.expectEqual(0, connections.idle_len);
         }
 
         try enrichment_state.saveProjectionCheckpoint(writer_store, scope_name, .{ .generation = lease_rewind.generation, .applied_sequence = 12 });
