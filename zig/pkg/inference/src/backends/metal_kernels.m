@@ -5924,7 +5924,8 @@ static void antfly_metal_encoder_timing_resolve(id<MTLCommandBuffer> cb) {
 }
 
 // A frame encoder with stage-boundary timestamps, or nil to fall back to the
-// ordinary encoder (timing off, another frame still pending, or capacity).
+// ordinary encoder (timing off or capacity). A traced frame still in flight
+// is waited for first, so pipelined frames are traced one at a time.
 static id<MTLComputeCommandEncoder> antfly_metal_encoder_timing_encoder(
     id<MTLDevice> device,
     id<MTLCommandBuffer> command_buffer,
@@ -5941,8 +5942,18 @@ static id<MTLComputeCommandEncoder> antfly_metal_encoder_timing_encoder(
                 antfly_metal_encoder_timing_cb = nil;
                 antfly_metal_encoder_timing_intervals = 0;
             } else {
-                antfly_metal_encoder_timing_dropped += 1;
-                return nil;
+                // A pipelined frame is encoded while the one ahead of it
+                // runs, and one frame's sample slots cannot hold two. The
+                // trace waits for the frame in flight instead of dropping
+                // every frame behind it: per-kernel device times stay valid,
+                // the overlap of host encoding with the device does not.
+                [antfly_metal_encoder_timing_cb waitUntilCompleted];
+                if (antfly_metal_encoder_timing_cb.status == MTLCommandBufferStatusCompleted) {
+                    antfly_metal_encoder_timing_resolve(antfly_metal_encoder_timing_cb);
+                } else {
+                    antfly_metal_encoder_timing_cb = nil;
+                    antfly_metal_encoder_timing_intervals = 0;
+                }
             }
         }
         if (antfly_metal_encoder_timing_samples[0] == nil) {
