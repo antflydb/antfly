@@ -329,7 +329,13 @@ def primitive_proof_operations(source, *, signing=False):
 
 def raw_proof_operations(source):
     """Distinguish the four-argument primitive from receipt.verifyPq methods."""
-    methods = {"verifyPq", "verifyPinnedPq", "signWithContext", "verifyWithContext"}
+    methods = {
+        "verifyPq",
+        "verifyPinnedPq",
+        "signWithContext",
+        "verifyWithContext",
+        "signWithPublic",
+    }
     if not any(name in source for name in methods | {"/mldsa87/"}):
         return
     ts = tokens(source)
@@ -781,12 +787,14 @@ class HybridProofPolicy(unittest.TestCase):
         direct = []
         for path in root.rglob("*.zig"):
             name = path.relative_to(root).as_posix()
-            framework = name in {
-                "metadata/hybrid_proof.zig",
-                "metadata/detached_proof.zig",
-            }
+            framework = name == "metadata/detached_proof.zig"
             for op in raw_proof_operations(path.read_text()):
-                if framework and op in {"domain", "verifyPq", "verifyPinnedPq"}:
+                if framework and op in {
+                    "domain",
+                    "verifyPq",
+                    "verifyPinnedPq",
+                    "signWithPublic",
+                }:
                     continue
                 direct.append((name, op))
         self.assertEqual(sorted(direct), [])
@@ -1193,6 +1201,7 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertEqual(
             sorted(direct),
             [
+                ("hybrid_proof.zig", "verify", "verifyRaw"),
                 ("native_restore_acceptance.zig", "decode", "decodeSignature"),
                 ("native_restore_acceptance.zig", "verifyPq", "verifyRaw"),
                 ("sql/relation_lifecycle/attestation.zig", "verifyPq", "verifyRaw"),
@@ -1213,11 +1222,12 @@ class HybridProofPolicy(unittest.TestCase):
                 try keys.verifyPq(key, digest(a, b), ctx, sig,);
                 const ctx = "antfly/new/mldsa87/v1";
                 try pair.signWithContext(msg, null, ctx);
+                try root.signWithPublic(msg, ctx, public);
             }
         """
         self.assertEqual(
             list(raw_proof_operations(source)),
-            ["verifyPq", "verifyPq", "domain", "signWithContext"],
+            ["verifyPq", "verifyPq", "domain", "signWithContext", "signWithPublic"],
         )
 
     def test_metadata_verifier_rows_are_owned_by_enrollment_and_proof_readers(self):

@@ -24,6 +24,12 @@ pub const encodeSignature = signing.encodeSignature;
 pub const decodeSignature = signing.decodeSignature;
 
 pub const Family = enum {
+    index_owner_ack,
+    index_target_claim,
+    index_source_closure,
+    index_source_consumption,
+    index_source_batch,
+    index_physical_audit,
     fk_generation,
     source_apply,
     source_physical_ack,
@@ -86,6 +92,12 @@ pub const Family = enum {
 
     pub fn domain(self: Family) []const u8 {
         return switch (self) {
+            .index_owner_ack => "antfly/index-build-owner-ack",
+            .index_target_claim => "antfly/index-claim-delivery",
+            .index_source_closure => "antfly/index-source-closure",
+            .index_source_consumption => "antfly/index-source-consumption",
+            .index_source_batch => "antfly/index-source-batch",
+            .index_physical_audit => "antfly/index-physical-audit",
             .raft_cohort_open => "antfly/raft/cohort/open/v2/ml-dsa-87",
             .raft_cohort_accept => "antfly/raft/cohort/accept/v2/ml-dsa-87",
             .raft_cohort_batch => "antfly/raft/cohort/batch/v2/ml-dsa-87",
@@ -229,16 +241,20 @@ pub const Family = enum {
     }
 };
 
-test "detached proof families preserve wire domains and reject substitution" {
-    const families = comptime std.meta.tags(Family).*;
+comptime {
+    @setEvalBranchQuota(200000);
+    const families = std.meta.tags(Family);
     for (families, 0..) |family, i| {
-        const context_bytes = family.context();
-        try std.testing.expect(context_bytes.len > 0 and context_bytes.len <= 255);
+        const context = family.context();
+        if (context.len == 0 or context.len > 255) @compileError("invalid ML-DSA context");
         for (families[0..i]) |other| {
-            try std.testing.expect(!std.mem.eql(u8, context_bytes, other.context()));
+            if (std.mem.eql(u8, context, other.context())) @compileError("duplicate ML-DSA context for " ++ @tagName(family) ++ " and " ++ @tagName(other));
         }
     }
+}
 
+test "detached proof families preserve wire domains and reject substitution" {
+    const families = comptime std.meta.tags(Family).*;
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(51))).public_key.toBytes();
     const pq: signing.PqIdentity = .{ .seed = @splat(51), .root_incarnation = 5, .key_id = signing.pqKeyId(&public) };
     inline for (families, 0..) |family, i| {

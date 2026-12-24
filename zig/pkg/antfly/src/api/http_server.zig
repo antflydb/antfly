@@ -74838,7 +74838,7 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     buffered.foreign.original = foreign.authorizer();
     var attempt = qa.ForeignReads.init(a, buffered.foreign.authorizer());
     defer attempt.deinit();
-    const release = qa.Release(ApiHttpServer.DerivedRead){
+    const admission = qa.Release(ApiHttpServer.DerivedRead){
         .grant = .{ .alloc = a, .root = null, .source = null, .foreign = &foreign, .catalog = &context },
     };
     var allowed = try attempt.authorizer().?.authorize(a, "table:entities");
@@ -74857,10 +74857,14 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     // The graph completed successfully. Neither the cached reverse lookup nor
     // the original response names may satisfy a handoff at a new revision.
     fake.revision += 1;
-    try std.testing.expectError(error.CatalogGenerationChanged, release.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    var stale = admission;
+    try std.testing.expectError(error.CatalogGenerationChanged, stale.finish(a, .{ .json = try a.dupe(u8, "{}") }));
     fake.revision -= 1;
-    var result = try release.finish(a, .{ .json = try a.dupe(u8, "{}") });
+    try std.testing.expectError(error.Forbidden, stale.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    var current = admission;
+    var result = try current.finish(a, .{ .json = try a.dupe(u8, "{}") });
     defer result.deinit(a);
+    try std.testing.expectError(error.Forbidden, current.finish(a, .{ .json = try a.dupe(u8, "{}") }));
     try std.testing.expectEqual(@as(usize, 3), fake.reverse_reads);
     try std.testing.expectEqual(@as(usize, 2), fake.forward_reads);
 
@@ -74870,7 +74874,8 @@ test "system catalog graph physical endpoints recheck logical grants and binding
     var revoked = try ApiHttpServer.CatalogGraphReadContext.authorize(&context, a, "table:entities");
     defer revoked.deinit(a);
     try std.testing.expect(!revoked.allowed);
-    try std.testing.expectError(error.Forbidden, release.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    var withdrawn = admission;
+    try std.testing.expectError(error.Forbidden, withdrawn.finish(a, .{ .json = try a.dupe(u8, "{}") }));
     try std.testing.expectEqual(@as(usize, 4), fake.reverse_reads);
     try std.testing.expectEqual(@as(usize, 2), fake.forward_reads);
     buffered.foreign.original = null;

@@ -558,7 +558,7 @@ pub fn Release(comptime Grant: type) type {
     return struct {
         grant: ?Grant,
         original: ?response.Delivery = null,
-        stream: enum { idle, started, consumed, failed } = .idle,
+        stream: enum { idle, started, consumed, finished, failed } = .idle,
         expected: usize = 0,
         written: usize = 0,
 
@@ -642,12 +642,16 @@ pub fn Release(comptime Grant: type) type {
             try self.consume("native_graph_result", results);
         }
 
-        pub fn finish(self: *const Self, alloc: std.mem.Allocator, value: response.QueryResponse) !response.QueryResponse {
+        pub fn finish(self: *Self, alloc: std.mem.Allocator, value: response.QueryResponse) !response.QueryResponse {
             var result = value;
             errdefer result.deinit(alloc);
             const grant = self.grant orelse return result;
-            switch (self.stream) {
-                .failed => return error.Forbidden,
+            // Final delivery spends this admission even when verification
+            // fails. A retry after revocation must start with fresh reads.
+            const state = self.stream;
+            self.stream = .failed;
+            switch (state) {
+                .failed, .finished => return error.Forbidden,
                 .idle => {
                     if (result.delivered_bytes != null) return error.QueryDeliveryFailed;
                     try grant.revalidate();
@@ -657,6 +661,7 @@ pub fn Release(comptime Grant: type) type {
                         self.written != self.expected) return error.QueryDeliveryFailed;
                 },
             }
+            self.stream = .finished;
             return result;
         }
     };
@@ -723,8 +728,16 @@ test "artifact graph expansion checks release before every owned or synchronous 
     const refused = denied.wrap(gate.original).?;
     try std.testing.expectError(error.Forbidden, refused.start_fn(refused.ptr, 2));
     try std.testing.expectError(error.Forbidden, sink.write_fn(sink.ptr, "{}"));
-    try std.testing.expectError(error.Forbidden, gate.finish(a, .{ .json = try a.dupe(u8, "{}") }));
-    try std.testing.expectError(error.QueryDeliveryFailed, gate.finish(a, .{ .json = &.{}, .delivered_bytes = 0 }));
+    var owned = Release(Access){ .grant = gate.grant };
+    const fallback = owned.wrap(gate.original).?;
+    try std.testing.expectError(error.Forbidden, owned.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    allowed = true;
+    try std.testing.expectError(error.Forbidden, owned.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    try std.testing.expectError(error.Forbidden, fallback.start_fn(fallback.ptr, 2));
+    try std.testing.expectError(error.Forbidden, owned.checkpoint().?.revalidate());
+    var malformed = Release(Access){ .grant = gate.grant };
+    try std.testing.expectError(error.QueryDeliveryFailed, malformed.finish(a, .{ .json = &.{}, .delivered_bytes = 0 }));
+    try std.testing.expectError(error.Forbidden, malformed.finish(a, .{ .json = try a.dupe(u8, "{}") }));
     for ([_]bool{ false, true }) |native| {
         allowed = false;
         var attempt = Release(Access){ .grant = gate.grant };
@@ -751,13 +764,18 @@ test "artifact graph expansion checks release before every owned or synchronous 
         if (native) try g.consume(g.ptr, &.{}) else try t.consume(t.ptr, view);
         try std.testing.expectError(error.Forbidden, g.consume(g.ptr, &.{}));
         try std.testing.expectError(error.Forbidden, t.consume(t.ptr, view));
-        try std.testing.expectError(error.QueryDeliveryFailed, attempt.finish(a, .{ .json = try a.dupe(u8, "{}"), .delivered_bytes = 0 }));
+        var mixed = attempt;
+        try std.testing.expectError(error.QueryDeliveryFailed, mixed.finish(a, .{ .json = try a.dupe(u8, "{}"), .delivered_bytes = 0 }));
+        try std.testing.expectError(error.Forbidden, mixed.finish(a, .{ .json = &.{}, .delivered_bytes = 0 }));
         _ = try attempt.finish(a, .{ .json = &.{}, .delivered_bytes = 0 });
+        try std.testing.expectError(error.Forbidden, attempt.finish(a, .{ .json = &.{}, .delivered_bytes = 0 }));
     }
     try std.testing.expectError(error.Forbidden, refused.start_fn(refused.ptr, 2));
     try sink.start_fn(sink.ptr, 2);
     try sink.write_fn(sink.ptr, "{");
-    try std.testing.expectError(error.QueryDeliveryFailed, gate.finish(a, .{ .json = &.{}, .delivered_bytes = 2 }));
+    var truncated = gate;
+    try std.testing.expectError(error.QueryDeliveryFailed, truncated.finish(a, .{ .json = &.{}, .delivered_bytes = 2 }));
+    try std.testing.expectError(error.Forbidden, truncated.finish(a, .{ .json = &.{}, .delivered_bytes = 2 }));
     allowed = false;
     try std.testing.expectError(error.Forbidden, sink.write_fn(sink.ptr, "}"));
     // A new admission must start a new result, even if access is restored.
@@ -803,6 +821,8 @@ test "artifact graph expansion accepts only completed handoffs and preserves pro
     try out.write_fn(out.ptr, "{");
     try out.write_fn(out.ptr, "}");
     _ = try gate.finish(a, .{ .json = &.{}, .delivered_bytes = 2 });
+    try std.testing.expectError(error.Forbidden, out.write_fn(out.ptr, ""));
+    try std.testing.expectError(error.Forbidden, gate.finish(a, .{ .json = &.{}, .delivered_bytes = 2 }));
 
     var overflow = Release(Grant){ .grant = .{} };
     const oversized = overflow.wrap(original).?;

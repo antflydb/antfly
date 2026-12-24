@@ -202,15 +202,8 @@ pub const Family = enum {
     index_source_batch,
     index_physical_audit,
 
-    fn context(comptime self: Family) []const u8 {
-        return switch (self) {
-            .index_owner_ack => "antfly/index-build-owner-ack/mldsa87/v1",
-            .index_target_claim => "antfly/index-claim-delivery/mldsa87/v1",
-            .index_source_closure => "antfly/index-source-closure/mldsa87/v1",
-            .index_source_consumption => "antfly/index-source-consumption/mldsa87/v1",
-            .index_source_batch => "antfly/index-source-batch/mldsa87/v1",
-            .index_physical_audit => "antfly/index-physical-audit/mldsa87/v1",
-        };
+    fn codec(comptime self: Family) detached.Family {
+        return @field(detached.Family, @tagName(self));
     }
 
     pub fn property(comptime self: Family) []const u8 {
@@ -253,7 +246,7 @@ const signature_end = public_end + @sizeOf(keys.PqSignature);
 
 pub fn message(comptime family: Family, legacy: Digest, key_id: Digest, evidence: Digest) [48]u8 {
     var hash = std.crypto.hash.sha2.Sha384.init(.{});
-    hash.update(comptime family.context() ++ "\x00");
+    hash.update(comptime family.codec().context() ++ "\x00");
     hash.update(&legacy);
     hash.update(&key_id);
     hash.update(&evidence);
@@ -263,7 +256,7 @@ pub fn message(comptime family: Family, legacy: Digest, key_id: Digest, evidence
 fn sign(comptime family: Family, pq: *const keys.PqIdentity, legacy: Digest, evidence: Digest) !Encoded {
     var raw: Raw = undefined;
     const digest = message(family, legacy, pq.key_id, evidence);
-    raw[public_end..signature_end].* = pq.signWithPublic(&digest, family.context(), raw[0..public_end]) catch |err| switch (err) {
+    raw[public_end..signature_end].* = family.codec().signWithVerifier(pq, &digest, raw[0..public_end]) catch |err| switch (err) {
         error.InvalidRootSigningIdentity => return error.InvalidHybridProof,
         else => return err,
     };
@@ -286,7 +279,7 @@ pub fn verify(comptime family: Family, encoded: []const u8, legacy: Digest, evid
     const binding: Binding = .{ .key_id = keys.pqKeyId(public), .evidence = raw[signature_end..].* };
     if (!std.mem.eql(u8, &binding.evidence, &evidence)) return error.InvalidHybridProof;
     const msg = message(family, legacy, binding.key_id, binding.evidence);
-    keys.verifyPq(public, &msg, family.context(), raw[public_end..signature_end]) catch return error.InvalidHybridProof;
+    family.codec().verifyRaw(public, &msg, raw[public_end..signature_end]) catch return error.InvalidHybridProof;
     return binding;
 }
 
@@ -418,6 +411,18 @@ test "relational index publication hybrid proof families share framing and rejec
     wrong.key_id[0] ^= 1;
     try std.testing.expectError(error.InvalidHybridProof, sign(.index_owner_ack, &wrong, legacy, evidence));
     inline for (comptime std.meta.tags(Family).*) |family| {
+        // Pin the original transcript and ML-DSA contexts independently
+        // of the shared registry. A coordinated writer/reader rename would
+        // otherwise pass a round trip while invalidating retained proofs.
+        const historical = switch (family) {
+            .index_owner_ack => "antfly/index-build-owner-ack/mldsa87/v1",
+            .index_target_claim => "antfly/index-claim-delivery/mldsa87/v1",
+            .index_source_closure => "antfly/index-source-closure/mldsa87/v1",
+            .index_source_consumption => "antfly/index-source-consumption/mldsa87/v1",
+            .index_source_batch => "antfly/index-source-batch/mldsa87/v1",
+            .index_physical_audit => "antfly/index-physical-audit/mldsa87/v1",
+        };
+        try std.testing.expectEqualStrings(historical, family.codec().context());
         const encoded = try sign(family, &pq, legacy, evidence);
         const binding = try verify(family, &encoded, legacy, evidence);
         try requireBinding(binding, &public);
