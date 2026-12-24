@@ -133,7 +133,14 @@ class ComparisonTests(unittest.TestCase):
             "metadata": {"total_bytes": 20, "allocated_total_bytes": 16},
             "data": {"total_bytes": 40, "allocated_total_bytes": 32},
         }
-        resources = {"cluster": {"sampled_cpu_s": 2, "sampled_peak_rss_bytes": 50}}
+        resources = {
+            "cluster": {
+                "sampled_cpu_s": 2,
+                "sampled_peak_rss_bytes": 50,
+                "sampled_peak_threads": 20,
+                "threads_at_peak_rss": 15,
+            }
+        }
         row = {
             "voter_resources": resources,
             "operations_per_s": 123,
@@ -148,12 +155,16 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(first["ms_to_first_new_catalog_commit"], 200)
         self.assertEqual(first["data_operations_per_s"], 123)
         del storage["data"]["allocated_total_bytes"]
+        resources["cluster"]["sampled_peak_threads"] = 24
+        resources["cluster"]["threads_at_peak_rss"] = 17
         row["updates"]["p99_ms"] = 30
         second = trial_metrics("metadata_crash", row, storage)
         summary = trial_medians([first, second])
         self.assertNotIn("retained_allocated_bytes", summary)
         self.assertEqual(summary["retained_logical_bytes"], 60)
         self.assertEqual(summary["update_p99_ms"], 20)
+        self.assertEqual(summary["sampled_peak_threads"], 22)
+        self.assertEqual(summary["threads_at_peak_rss"], 16)
         crash = trial_metrics(
             "public_voter_crash",
             {

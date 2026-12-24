@@ -228,6 +228,11 @@ def trial_metrics(profile, measured, storage):
         "sampled_peak_rss_bytes": resources["sampled_peak_rss_bytes"],
         "retained_logical_bytes": sum(role["total_bytes"] for role in storage.values()),
     }
+    # Thread and RSS peaks need not coincide. Use simultaneous cluster
+    # samples rather than summing independent data and metadata maxima.
+    for key in ("sampled_peak_threads", "threads_at_peak_rss"):
+        if key in resources:
+            metrics[key] = resources[key]
     if all("allocated_total_bytes" in role for role in storage.values()):
         metrics["retained_allocated_bytes"] = sum(
             role["allocated_total_bytes"] for role in storage.values()
