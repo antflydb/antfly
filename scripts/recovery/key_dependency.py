@@ -19,6 +19,8 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
+from .replica_directories import group_projection, root_projection
+
 RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
 }
@@ -820,14 +822,12 @@ def physical_descriptors(copy, *, required=False):
             owner = desc["wal_owner"]
             if role != "consensus_wal":
                 scope = desc["apply_scope"]
-                if not re.fullmatch("[a-f0-9]{32}", scope) or not int(scope, 16):
-                    raise ValueError("invalid apply scope")
-                leaf = (
-                    "root"
+                projection = (
+                    root_projection(scope)
                     if role == "apply_sentinel"
-                    else f"group-{cut_number(desc, 'group')}"
+                    else group_projection(scope, cut_number(desc, "group"))
                 )
-                owner = f"antfly/data-raft/apply/v1/{scope}/{leaf}"
+                owner = projection.owner
             dep = EnvelopeDependency.read(
                 dict(row, envelope_cipher=row["cipher"]),
                 "directory_key",

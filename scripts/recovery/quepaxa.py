@@ -18,9 +18,9 @@
 
 from dataclasses import dataclass
 import re
-from typing import NamedTuple
 
 from .evidence import table_owners
+from .replica_directories import Directory, group_projection, root_directories
 
 
 def _positive(value, bits):
@@ -68,12 +68,6 @@ def _validate_voter(node, incarnation_hex):
         raise ValueError("invalid QuePaxa voter identity")
 
 
-class Directory(NamedTuple):
-    role: str
-    path: str
-    owner: str
-
-
 CATALOG_GROUP = (1 << 63) | 1
 CATALOG_APP = int.from_bytes(b"AFMCATL1", "big")
 CATALOG_STORES = {"wal": "wal", "metadata": "metadata/metadata-apply-store"}
@@ -101,15 +95,7 @@ def data_directories(node, incarnation_hex, root, shards):
     retained dependency, never another active epoch of the same shard.
     """
     _validate_voter(node, incarnation_hex)
-    if not re.fullmatch(r"[0-9a-f]{32}", root) or not int(root, 16):
-        raise ValueError("invalid data root")
-    apply = f"antfly/data-raft/apply/v1/{root}"
-    targets = [
-        Directory("data", "data-apply-store", f"{apply}/root"),
-        Directory(
-            "primary", "api-transaction-sessions", f"antfly/data-sessions/v1/{root}"
-        ),
-    ]
+    targets = root_directories(root)
     groups = set()
     for shard in shards:
         group = shard.group
@@ -123,7 +109,7 @@ def data_directories(node, incarnation_hex, root, shards):
         targets.extend(
             [
                 Directory("wal", wal, owner),
-                Directory("data", f"data-apply-groups/{prefix}", f"{apply}/{prefix}"),
+                group_projection(root, group),
                 Directory("primary", f"{prefix}/table-db", primary),
                 Directory("primary", f"{prefix}/table-db/change_journal", journal),
             ]

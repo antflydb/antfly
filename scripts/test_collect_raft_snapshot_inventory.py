@@ -183,6 +183,92 @@ def test_raft_table_recovery_scope(tmp_path):
     assert len(collector.collect([live])["copies"]) == 3
 
 
+def projected_voter(disk):
+    voter = enrolled_voter(disk)
+    for path in (
+        "data-apply-store",
+        "data-apply-groups/group-17",
+        "api-transaction-sessions",
+    ):
+        directory = disk / path
+        directory.mkdir(parents=True)
+        (directory / "directory.key").write_bytes(path.encode())
+    return voter
+
+
+def test_raft_projection_inventory_binds_current_and_retained_profiles(tmp_path):
+    live, old = (projected_voter(tmp_path / label) for label in ("live", "old"))
+    disks = [(live[0], "live"), (old[0], "old")]
+    options = dict(
+        members=[4],
+        retained=[old],
+        tables=[(path, label + "-primary") for path, label in disks],
+        voter_profiles=[
+            (path, label + "-wal", label + "-transfer") for path, label in disks
+        ],
+        apply_profiles=[(path, label + "-data") for path, label in disks],
+    )
+    copies = collector.collect([live], **options)["copies"]
+    keys = [item for item in copies if item["format"] == "directory_key"]
+    assert len(keys) == 12
+    for _, label in disks:
+        assert {
+            k["owner"] for k in keys if k["recovery_profile"] == label + "-data"
+        } == {
+            f"antfly/data-raft/apply/v1/{'af' * 16}/root",
+            f"antfly/data-raft/apply/v1/{'af' * 16}/group-17",
+        }
+        sessions = [
+            k
+            for k in keys
+            if k["owner"] == "antfly/data-sessions/v1/" + "af" * 16
+            and k["recovery_profile"] == label + "-primary"
+        ]
+        assert len(sessions) == 1
+        assert sessions[0]["path"] == str(
+            tmp_path.resolve() / label / "api-transaction-sessions/directory.key"
+        )
+    options["apply_profiles"].pop()
+    with pytest.raises(ValueError, match="every voter"):
+        collector.collect([live], **options)
+
+
+@pytest.mark.parametrize("fault", ["missing", "extra", "changed", "unbound"])
+def test_raft_projection_inventory_rejects_incomplete_layout(
+    tmp_path, monkeypatch, fault
+):
+    live = projected_voter(tmp_path)
+    directory = tmp_path / "data-apply-store"
+    if fault == "missing":
+        (directory / "directory.key").unlink()
+    elif fault == "extra":
+        (directory / "other").mkdir()
+        (directory / "other/directory.key").touch()
+    elif fault == "changed":
+        pin = collector._pin
+
+        def mutate(path, *args):
+            result = pin(path, *args)
+            if (
+                path.parent.name == "group-17"
+                and path.parent.parent.name == "data-apply-groups"
+            ):
+                (directory / "directory.key").write_bytes(b"replaced")
+            return result
+
+        monkeypatch.setattr(collector, "_pin", mutate)
+    with pytest.raises(
+        ValueError, match="replica envelope|changed during collection|apply inventory"
+    ):
+        collector.collect(
+            [live],
+            members=[4],
+            tables=[(live[0], "primary")],
+            voter_profiles=[] if fault == "unbound" else [(live[0], "wal", "transfer")],
+            apply_profiles=[(live[0], "data")],
+        )
+
+
 def test_table_root_identity(tmp_path):
     target = enrolled_voter(tmp_path, "ee" * 16)
     with pytest.raises(ValueError, match="checkpoint disagrees"):

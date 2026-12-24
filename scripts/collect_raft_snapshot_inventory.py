@@ -31,6 +31,7 @@ from recovery.evidence import (
 )
 from recovery.generations import recovery_generation, current_generations
 from recovery.key_dependency import valid_transfer_scope, validate_wal_owner
+from recovery.replica_directories import group_projection, root_directories
 from recovery.replica_roster import ReplicaRoster
 from recovery.retained_inventory import (
     directory_envelope_members,
@@ -75,12 +76,41 @@ def _table(root, owner, profile, position, cache, tables, inputs, indexes, copie
     indexes.extend(copies, generations, {primary: copies[-2]}, envelopes=copies[-2:])
 
 
+def _projections(root, owner, data, primary, position, cache, layouts, copies):
+    # _table has checked the WAL owner against the physical root checkpoint.
+    parts = validate_wal_owner(owner)
+    disk = root.parent.parent
+    targets = root_directories(parts[1])
+    targets.append(group_projection(parts[1], int(parts[2])))
+    for target in targets:
+        directory = disk / target.path
+        if directory in layouts:
+            raise ValueError("duplicate Raft replica directory")
+        path = directory / "directory.key"
+        snapshot = directory_envelope_members(directory, track_payloads=True)
+        envelopes, required, generations, files = snapshot
+        if envelopes != {path} or not required <= envelopes or files:
+            raise ValueError("expected exactly one Raft replica envelope")
+        layouts[directory] = snapshot
+        _, digest = _pin(path, generations[path], cache)
+        copies.append(
+            dict(
+                ref=f"voter-{position}/{target.path}/directory.key",
+                path=str(path),
+                format="directory_key",
+                owner=target.owner,
+                sha256=digest,
+                recovery_profile=data if target.role == "data" else primary,
+            )
+        )
+
+
 def _profiles(entries, roots, label):
     profiles = {}
     for path, *names in entries:
         root = Path(path).absolute()
         if (
-            len(names) != (1 if label == "table" else 2)
+            len(names) != (2 if label == "snapshot" else 1)
             or root in profiles
             or root not in roots
             or any(not name.strip() for name in names)
@@ -100,6 +130,7 @@ def collect(
     retained=(),
     tables=(),
     voter_profiles=(),
+    apply_profiles=(),
     antfly=None,
     keyring_profiles=None,
     retained_wals=(),
@@ -142,12 +173,17 @@ def collect(
 
     profiles = _profiles(tables, roots, "table")
     recovery = _profiles(voter_profiles, roots, "snapshot")
+    projections = _profiles(apply_profiles, roots, "apply")
+    if projections and not (profiles and recovery and roster):
+        raise ValueError(
+            "apply inventory requires --members, --table and --voter-profiles"
+        )
     if not profiles and (antfly is not None or keyring_profiles is not None):
         raise ValueError("vector verification requires --table")
     indexes = ReplicaIndexes(
         antfly, keyring_profiles, retained_wals, retained_checkpoints
     )
-    primaries = {}
+    layouts = {}
     inputs = []
     copies = []
     cache = {}
@@ -201,9 +237,21 @@ def collect(
                 profiles[root][0],
                 position,
                 cache,
-                primaries,
+                layouts,
                 inputs,
                 indexes,
+                copies,
+            )
+
+        if projections:
+            _projections(
+                root,
+                owner,
+                projections[root][0],
+                profiles[root][0],
+                position,
+                cache,
+                layouts,
                 copies,
             )
 
@@ -212,9 +260,9 @@ def collect(
     for root, (_, _, snapshot) in roots.items():
         if directory_envelope_members(root) != snapshot:
             raise ValueError("voter layout changed during collection")
-    for primary, snapshot in primaries.items():
-        if directory_envelope_members(primary, track_payloads=True) != snapshot:
-            raise ValueError("Raft table changed during collection")
+    for directory, snapshot in layouts.items():
+        if directory_envelope_members(directory, track_payloads=True) != snapshot:
+            raise ValueError("Raft replica directory changed during collection")
     if any(path.is_symlink() for path, _ in inputs) or not current_generations(inputs):
         raise ValueError("Raft enrollment changed during collection")
     indexes.finish()
@@ -261,6 +309,14 @@ def main():
         metavar=("NODE_ROOT", "WAL_PROFILE", "TRANSFER_PROFILE"),
         help="select independent WAL and snapshot transfer keyrings for each disk",
     )
+    parser.add_argument(
+        "--apply-profile",
+        action="append",
+        nargs=2,
+        default=[],
+        metavar=("NODE_ROOT", "DATA_PROFILE"),
+        help="include both apply stores and transaction sessions for every voter",
+    )
     ReplicaIndexes.add_arguments(parser)
     args = parser.parse_args()
     try:
@@ -271,6 +327,7 @@ def main():
             retained=args.retained,
             tables=args.table,
             voter_profiles=args.voter_profiles,
+            apply_profiles=args.apply_profile,
             antfly=args.antfly,
             keyring_profiles=args.keyring_profiles,
             retained_wals=args.retained_vector_wal,

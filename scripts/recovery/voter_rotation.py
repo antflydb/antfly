@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .evidence import table_owners, unique_fields
 from .key_dependency import EnvelopeDependency
+from .replica_directories import transaction_sessions
 from .replica_roster import planned_node
 
 DIGEST = re.compile("[0-9a-f]{64}")
@@ -93,7 +94,8 @@ def _owners(plan):
 
 def store_owners(backend, identity, groups):
     """Derive the same complete roster at execution and fleet verification."""
-    owners = {"api-transaction-sessions": f"antfly/data-sessions/v1/{identity}"}
+    sessions = transaction_sessions(identity)
+    owners = {sessions.path: sessions.owner}
     for group in groups:
         table = f"group-{group}/table-db"
         owners[table], owners[table + "/change_journal"] = table_owners(
