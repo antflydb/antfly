@@ -15,17 +15,65 @@ from unittest.mock import Mock, patch
 from hosted_catalog_recovery import (
     ContendedCounter,
     UnconfirmedIncrement,
-    write_failure_evidence,
-    measure_public_mixed_rows,
     catalog_sequence_identities,
     check_counter_history,
+    measure_public_mixed_rows,
     measure_public_voter_crash,
     placement_intents_complete,
+    write_failure_evidence,
 )
-from hosted_failover_comparison import PROFILES, arguments, retained_storage, verify
+from hosted_failover_comparison import (
+    PROFILES,
+    arguments,
+    retained_storage,
+    trial_medians,
+    trial_metrics,
+    verify,
+)
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_trial_summary_keeps_fault_and_throughput_units_distinct(self):
+        storage = {
+            "metadata": {"total_bytes": 20, "allocated_total_bytes": 16},
+            "data": {"total_bytes": 40, "allocated_total_bytes": 32},
+        }
+        resources = {"cluster": {"sampled_cpu_s": 2, "sampled_peak_rss_bytes": 50}}
+        row = {
+            "voter_resources": resources,
+            "operations_per_s": 123,
+            "updates": {"p99_ms": 10},
+            "strong_reads": {"p99_ms": 7},
+            "catalog_creates": {"operations_per_s": 5, "p99_ms": 100},
+            "ms_to_first_new_update_ack": 11,
+            "ms_to_first_new_catalog_commit": 200,
+        }
+        first = trial_metrics("metadata_crash", row, storage)
+        self.assertEqual(first["retained_allocated_bytes"], 48)
+        self.assertEqual(first["ms_to_first_new_catalog_commit"], 200)
+        self.assertEqual(first["data_operations_per_s"], 123)
+        del storage["data"]["allocated_total_bytes"]
+        row["updates"]["p99_ms"] = 30
+        second = trial_metrics("metadata_crash", row, storage)
+        summary = trial_medians([first, second])
+        self.assertNotIn("retained_allocated_bytes", summary)
+        self.assertEqual(summary["retained_logical_bytes"], 60)
+        self.assertEqual(summary["update_p99_ms"], 20)
+        crash = trial_metrics(
+            "public_voter_crash",
+            {
+                "voter_resources": resources,
+                "acknowledged_writes_per_s": 45,
+                "acknowledged_write_latency": {"p99_ms": 17},
+                "strong_read_latency": {"p99_ms": 8},
+                "ms_to_first_new_write_ack": 150,
+            },
+            storage,
+        )
+        self.assertNotIn("data_operations_per_s", crash)
+        self.assertEqual(crash["acknowledged_writes_per_s"], 45)
+        self.assertEqual(crash["ms_to_first_new_write_ack"], 150)
+
     def test_voter_outcomes_survive_unrelated_log_traffic(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "process.log"

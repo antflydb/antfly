@@ -698,6 +698,15 @@ uv run --no-project --with psutil python bench/consensus/hosted_failover_compari
   zig-out/bin/antfly .zig-cache/paired-failover
 ```
 
+After every cold check passes, `comparison.json` contains raw trials and
+`trial_medians` grouped by profile and engine. Each latency summary is the
+median of the individual trial p99s. Mixed throughput counts updates and
+strong reads. The data voter crash profile counts acknowledged writes per
+second and records time to the first acknowledgement for a write dispatched
+after the fault. For metadata loss, update acknowledgement and catalog
+commit times are reported separately. Allocated storage appears only when
+both voter roles report block counts in every trial for that engine and profile.
+
 By default each trial uses 16 clients and 25 indexed writes and strong reads
 per client. Use `--profile contended --pairs-per-client 150 --rounds 4` to run
 only the shared-key workload with 2,400 increments and 2,400 strong reads

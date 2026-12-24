@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from statistics import median
 
 HARNESS = Path(__file__).with_name("hosted_catalog_recovery.py").resolve()
 PROFILES = (
@@ -110,7 +111,7 @@ def verify(rows, engine, profile, pairs=25):
             == expected_operations
         ):
             raise ValueError("Incomplete recovery after data voter loss")
-        return
+        return measured
     if profile == "metadata_crash" and not (
         measured["pre_crash_acknowledged_updates"] > 0
         and measured["post_crash_dispatched_and_acknowledged_updates"] > 0
@@ -145,6 +146,7 @@ def verify(rows, engine, profile, pairs=25):
         and catalog["verified_receipt_endpoints"] == 2
     ):
         raise ValueError("Incomplete cold data or catalog verification")
+    return measured
 
 
 def retained_storage(root):
@@ -190,6 +192,49 @@ def retained_storage(root):
     return result
 
 
+def trial_metrics(profile, measured, storage):
+    """Keep mixed operations and acknowledged writes in distinct units."""
+    resources = measured["voter_resources"]["cluster"]
+    metrics = {
+        "sampled_cpu_s": resources["sampled_cpu_s"],
+        "sampled_peak_rss_bytes": resources["sampled_peak_rss_bytes"],
+        "retained_logical_bytes": sum(role["total_bytes"] for role in storage.values()),
+    }
+    if all("allocated_total_bytes" in role for role in storage.values()):
+        metrics["retained_allocated_bytes"] = sum(
+            role["allocated_total_bytes"] for role in storage.values()
+        )
+    if profile == "public_voter_crash":
+        metrics.update(
+            acknowledged_writes_per_s=measured["acknowledged_writes_per_s"],
+            acknowledged_write_p99_ms=measured["acknowledged_write_latency"]["p99_ms"],
+            strong_read_p99_ms=measured["strong_read_latency"]["p99_ms"],
+            ms_to_first_new_write_ack=measured["ms_to_first_new_write_ack"],
+        )
+    else:
+        metrics.update(
+            data_operations_per_s=measured["operations_per_s"],
+            update_p99_ms=measured["updates"]["p99_ms"],
+            strong_read_p99_ms=measured["strong_reads"]["p99_ms"],
+            catalog_creates_per_s=measured["catalog_creates"]["operations_per_s"],
+            catalog_create_p99_ms=measured["catalog_creates"]["p99_ms"],
+        )
+        if profile == "metadata_crash":
+            metrics.update(
+                ms_to_first_new_update_ack=measured["ms_to_first_new_update_ack"],
+                ms_to_first_new_catalog_commit=measured[
+                    "ms_to_first_new_catalog_commit"
+                ],
+            )
+    return metrics
+
+
+def trial_medians(samples):
+    """Median of trial statistics, including trial p99s, never pooled samples."""
+    common = set.intersection(*(set(sample) for sample in samples))
+    return {key: median(sample[key] for sample in samples) for key in sorted(common)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -218,6 +263,7 @@ def main():
     output = options.output.resolve()
     output.mkdir(parents=True)
     trials = []
+    metrics = {profile: {"raft": [], "quepaxa": []} for profile in profiles}
     for repeat in range(options.rounds):
         engines = ("raft", "quepaxa") if repeat % 2 == 0 else ("quepaxa", "raft")
         for profile in profiles:
@@ -248,7 +294,10 @@ def main():
                     for line in log.read_text().splitlines()
                     if line.startswith("{")
                 ]
-                verify(rows, engine, profile, options.pairs_per_client)
+                measured = verify(rows, engine, profile, options.pairs_per_client)
+                metrics[profile][engine].append(
+                    trial_metrics(profile, measured, storage)
+                )
                 trials.append(
                     {
                         "label": label,
@@ -259,8 +308,16 @@ def main():
                     }
                 )
     # Publish a comparison only when every pair passed cold verification.
+    summary = {
+        profile: {engine: trial_medians(samples) for engine, samples in engines.items()}
+        for profile, engines in metrics.items()
+    }
     (output / "comparison.json").write_text(
-        json.dumps({"binary_sha256": expected, "trials": trials}, indent=2) + "\n"
+        json.dumps(
+            {"binary_sha256": expected, "trial_medians": summary, "trials": trials},
+            indent=2,
+        )
+        + "\n"
     )
 
 
