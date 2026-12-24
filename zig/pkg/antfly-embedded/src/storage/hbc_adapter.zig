@@ -27099,6 +27099,12 @@ pub const HBCIndex = struct {
         return try vectorindex_hbc_debug.debugDumpNodes(self, alloc);
     }
 
+    /// Explicit diagnostics only. Hold the leased read generation that
+    /// supplied root and txn for the entire scan, just as for a search.
+    pub fn inspectGeometry(self: *HBCIndex, txn: anytype, root: u64, scratch: Allocator, max_nodes: usize, vectors: ?@import("antfly_vectorindex").hbc_geometry.Vectors) !@import("antfly_vectorindex").hbc_geometry.Result {
+        return @import("antfly_vectorindex").hbc_geometry.measure(self, txn, root, scratch, max_nodes, vectors);
+    }
+
     pub fn topologyRebuildWorkspaceBytes(self: *const HBCIndex, algorithm: TopologyRebuildAlgorithm) ?u64 {
         const active_count: usize = std.math.cast(usize, self.metadata.active_count) orelse return null;
         const dims: usize = @intCast(self.config.dims);

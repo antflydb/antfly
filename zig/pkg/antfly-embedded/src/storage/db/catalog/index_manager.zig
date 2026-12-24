@@ -33472,15 +33472,29 @@ pub const IndexManager = struct {
         through: u64,
         durable: u64,
     ) !void {
+        return self.applyDenseReplayRecord(store, index_name, writes, batch_options, through, durable, @import("../../dense_perf_experiments.zig").stableHbcReplay());
+    }
+
+    fn applyDenseReplayRecord(
+        self: *IndexManager,
+        store: *docstore_mod.DocStore,
+        index_name: []const u8,
+        writes: []const mapper.DenseEmbeddingWrite,
+        batch_options: StoreBatchOptions,
+        through: u64,
+        durable: u64,
+        stable: bool,
+    ) !void {
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
         const eligible = entry.external and entry.index.leann == null and batch_options.mode == .bulk_ingest;
         if (writes.len == 0) {
-            if (eligible) _ = entry.run_policy.attachReplay(durable, through, 0, entry.index.config.leaf_size);
+            if (eligible and !stable) _ = entry.run_policy.attachReplay(durable, through, 0, entry.index.config.leaf_size);
             return;
         }
         try self.applyDenseEmbeddingWritesEntry(store, entry, writes, batch_options, null, if (eligible) .{
             .durable = durable,
             .through = through,
+            .stable = stable,
         } else null);
     }
 
@@ -33491,7 +33505,7 @@ pub const IndexManager = struct {
         writes: []const mapper.DenseEmbeddingWrite,
         batch_options: StoreBatchOptions,
         recovery_session: ?*LeannRecoverySession,
-        replay: ?struct { durable: u64, through: u64 },
+        replay: ?struct { durable: u64, through: u64, stable: bool },
     ) !void {
         const timed = benchMetricsEnabled();
         const prepare_started = if (timed) platform_time.monotonicNs() else 0;
@@ -33881,10 +33895,12 @@ pub const IndexManager = struct {
         errdefer if (previous_policy) |policy| {
             entry.run_policy = policy;
         };
-        const attach = if (replay) |window|
-            entry.run_policy.attachReplay(window.durable, window.through, new_items.items.len, entry.index.config.leaf_size)
-        else
-            false;
+        const attach = if (replay) |window| decision: {
+            if (window.stable) {
+                break :decision @import("antfly_vectorindex").hbc_segments.Policy.attachRecord(window.durable, window.through, new_items.items.len, entry.index.config.leaf_size);
+            }
+            break :decision entry.run_policy.attachReplay(window.durable, window.through, new_items.items.len, entry.index.config.leaf_size);
+        } else false;
 
         if (items.items.items.len == 0) {
             if (replacement_deletes.items.len > 0) {
@@ -49756,6 +49772,10 @@ test "dense repair read retains source cut across scratch recycling and native g
     try std.testing.expectEqualStrings("new", try mismatched.source.get(&store, "fixture-payload"));
 }
 
+test "dense replay subtrees with stable records ignore changing durable lag" {
+    try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .stable);
+}
+
 test "dense replay subtrees require durable debt and preserve identities across internal splits" {
     try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":16,\"branching_factor\":8}", .ordinary);
 }
@@ -49781,7 +49801,7 @@ test "dense replay subtrees split a directory containing a cancelling cosine pai
     try verifyDenseReplaySubtrees("{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true,\"quantization_bits\":4,\"leaf_size\":2,\"branching_factor\":2}", .opposing);
 }
 
-fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixed, ineligible, opposing, dedup, bulk_cancel }) !void {
+fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixed, ineligible, opposing, dedup, bulk_cancel, stable }) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -49840,6 +49860,30 @@ fn verifyDenseReplaySubtrees(config: []const u8, scenario: enum { ordinary, mixe
 
     try std.testing.expect(entry.index.hasExternalVectorLoader());
     const opts: StoreBatchOptions = .{ .mode = .bulk_ingest };
+    if (scenario == .stable) {
+        for (0..count / 64) |window| {
+            const through = window + 1;
+            // Windows in the foreground have no debt. The others arrive
+            // during a catch-up period. Each record has four leaves.
+            const durable = if (window < 3) through else @max(through, 12);
+            try manager.applyDenseReplayRecord(&store, "dv_v1", writes[window * 64 ..][0..64], opts, through, durable, true);
+            try std.testing.expectEqual(@as(u64, window), entry.index.getWriteProfile().appended_run_count);
+            try std.testing.expect(!entry.run_policy.streaming);
+        }
+        const before = entry.index.getWriteProfile().appended_run_rows;
+        try manager.applyDenseReplayRecord(&store, "dv_v1", writes[64..128], opts, 13, 80, true);
+        try std.testing.expectEqual(before, entry.index.getWriteProfile().appended_run_rows);
+        try std.testing.expectEqual(@as(u64, count), entry.index.stats().active_count);
+        try std.testing.expect((try entry.index.verifyTreeLinks()).consistent());
+        var txn = try entry.index.beginReadTxn();
+        defer txn.abort();
+        const root_id = entry.index.metadata.root_node;
+        try std.testing.expectError(error.GeometryScanLimit, entry.index.inspectGeometry(&txn, root_id, alloc, 1, null));
+        const stats = try entry.index.inspectGeometry(&txn, root_id, alloc, 2 * count, null);
+        try std.testing.expectEqual(@as(usize, count), stats.memberships);
+        try std.testing.expect(stats.sibling_pairs > 0 and stats.within_leaf_variance == null);
+        return;
+    }
     if (scenario == .dedup) {
         try manager.applyDenseEmbeddingReplay(&store, "dv_v1", writes[0..64], opts, 1, 1);
         // Four leaves of existing IDs and two copies of two new leaves.
