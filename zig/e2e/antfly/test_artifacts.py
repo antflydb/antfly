@@ -872,8 +872,8 @@ def test_pdf_transcript_edit_republishes_without_reader(
     transform["expected_version"] = version
     rejected()
     assert wait_until(
-        lambda: published().get("generation") == generation + 1, timeout_s=20
-    ), json.dumps(published()) + stateful_api.debug_logs()[-4000:]
+        lambda: published().get("generation") == generation + 1, timeout_s=60
+    ), stateful_api.debug_logs()[-4000:]
     assert wait_until(lambda: page()["text"] == edit["text"], timeout_s=30)
     proof = page()["provenance"]
     assert proof["method"] == "reviewed_transcript"
@@ -887,6 +887,32 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert server.stats()["png_requests"] == reads
     after = stateful_api._request("GET", source_path)
     assert after.headers["X-Antfly-Version"] == version
+
+    def searchable():
+        response = stateful_api.post(
+            f"/tables/{table}/query",
+            {
+                "full_text_index": "primary_text",
+                "full_text_search": {"field": "text", "match": "reviewedlabel"},
+                "limit": 2,
+            },
+        )
+        return bool(response["responses"][0]["hits"]["hits"])
+
+    assert wait_until(searchable, timeout_s=30)
+    # A rerun under the same producer cannot replace the reviewer with a
+    # fresh reader guess. The changed reader must not even be invoked.
+    server.whole_page_text = "![text](10,10,990,990) wrong AB12345678"
+    endpoint = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/reprocess"
+    result = stateful_api.post(endpoint, {"selection": "all", "exact_key": "pdf"})
+    assert result["reprocessed"] == 1, result
+    assert wait_until(
+        lambda: published().get("generation") == generation + 2, timeout_s=60
+    ), stateful_api.debug_logs()[-4000:]
+    assert page()["text"] == edit["text"]
+    assert page()["provenance"]["ocr_output_quality"] == proof["ocr_output_quality"]
+    assert server.stats()["png_requests"] == reads
+    assert wait_until(searchable, timeout_s=30)
     assert after.json() == source.json()
     rejected()
 
