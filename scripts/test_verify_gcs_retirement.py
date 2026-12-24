@@ -122,7 +122,7 @@ def run_audit(tmp_path, capsys, inventory, target):
     return status, report
 
 
-@pytest.mark.parametrize("fault", ["credentials", "page", "replacement"])
+@pytest.mark.parametrize("fault", ["credentials", "page", "replacement", "removed"])
 def test_gcs_budget_spans_adc_and_listing_pages(
     provider, tmp_path, capsys, monkeypatch, fault
 ):
@@ -147,6 +147,9 @@ def test_gcs_budget_spans_adc_and_listing_pages(
         response = request(path, params, timeout=timeout)
         now += 1
         if "pageToken" in params:
+            if fault == "removed":
+                source.unlink()
+                raise OSError("failed provider request")
             if fault == "replacement":
                 replacement = tmp_path / "replacement"
                 replacement.write_bytes(source.read_bytes())
@@ -162,7 +165,7 @@ def test_gcs_budget_spans_adc_and_listing_pages(
     assert report["status"] == "unverified"
     assert report["incomplete_reasons"] == [
         "inventory changed during audit"
-        if fault == "replacement"
+        if fault in {"replacement", "removed"}
         else "recovery deadline exceeded"
     ]
     if fault == "credentials":

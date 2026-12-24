@@ -413,7 +413,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 changes=None,
                 second_pass=False,
                 manifest=raw,
-                replace_inventory=False,
+                replace_inventory=None,
             ):
                 path.write_text(manifest)
                 changes = changes or {}
@@ -426,11 +426,7 @@ class AwsEncryptionTest(unittest.TestCase):
                     command = (service, operation)
                     self.assertEqual(arguments, command_args[command])
                     calls[command] = calls.get(command, 0) + 1
-                    if (
-                        replace_inventory
-                        and command == ("sts", "get-caller-identity")
-                        and calls[command] == 2
-                    ):
+                    if command == replace_inventory and calls[command] == 2:
                         path.write_text(manifest + " ")
                     if command in changes and (not second_pass or calls[command] == 2):
                         value = changes[command]
@@ -686,8 +682,20 @@ class AwsEncryptionTest(unittest.TestCase):
             )
             self.assertEqual((status, report["status"]), (2, "unverified"))
 
-            status, report, _ = run([old], replace_inventory=True)
-            self.assertEqual((status, report), (2, {"status": "unverified"}))
+            for command in (
+                ("sts", "get-caller-identity"),
+                ("ec2", "describe-volumes"),
+            ):
+                for changes in ({}, {command: subprocess.TimeoutExpired("private", 1)}):
+                    status, report, calls = run(
+                        [old],
+                        replace_inventory=command,
+                        second_pass=True,
+                        changes=changes,
+                    )
+                    self.assertEqual((status, report), (2, {"status": "unverified"}))
+                    if command[0] == "ec2":
+                        self.assertEqual(calls[("ec2", "describe-snapshots")], 1)
             status, report, calls = run(
                 [old], manifest=json.dumps({**inventory, "region": "us-east-1"})
             )

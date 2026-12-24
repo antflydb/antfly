@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .evidence import file_generation, unique_fields
+from .evidence import VerificationError, file_generation, unique_fields
 from .generations import current_generations, recovery_generation
 
 
@@ -89,6 +89,39 @@ def read_pinned(path, observed, limit=None):
 
 def read_document(observations):
     return json.loads(read_bytes(observations), object_pairs_hook=unique_fields)
+
+
+@contextmanager
+def inventory_call(pins, *, invalidate=None):
+    """Fence a provider call, including a failed reply, to its approved inputs."""
+    pins = tuple(pins)
+
+    def check():
+        try:
+            current = current_generations(pins)
+        except OSError:
+            current = False
+        if not current:
+            if invalidate is not None:
+                invalidate()
+            raise VerificationError("inventory changed during audit") from None
+
+    check()
+    try:
+        yield
+    finally:
+        # Even a failed provider request may leave partial evidence.
+        check()
+
+
+def guard_inventory_request(request, pins, *, invalidate=None):
+    pins = tuple(pins)
+
+    def invoke(*args, **kwargs):
+        with inventory_call(pins, invalidate=invalidate):
+            return request(*args, **kwargs)
+
+    return invoke
 
 
 @dataclass(frozen=True)

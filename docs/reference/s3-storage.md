@@ -366,6 +366,13 @@ version, increase `--timeout-seconds` to cover all versions in the prefix.
 Blocking calls can delay timeout
 reporting, but the verifier rejects results returned after the deadline.
 
+Keep approved inventories mounted throughout the audit. AWS retirement
+requests and Google metadata and media reads check their pinned inputs
+before and after provider calls, including failed calls. An inventory
+change invalidates partial EBS evidence. S3 retirement also checks the
+selected recovery profile and scratch directory around each HEAD and
+GET. If a mount changes, restart the audit with the approved inputs.
+
 ### Recovering managed rows from a retained S3 archive
 
 Run `s3-managed-restore` from the deployed recovery workload for an

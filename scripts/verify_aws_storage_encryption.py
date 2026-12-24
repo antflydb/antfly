@@ -40,7 +40,11 @@ from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
     managed_dependencies,
 )
-from recovery.authority import PinnedInventory, load_recovery_profiles
+from recovery.authority import (
+    PinnedInventory,
+    guard_inventory_request,
+    load_recovery_profiles,
+)
 from recovery.aws import aws, bounded_request
 from recovery.drills import (
     ArchiveRecovery,
@@ -276,6 +280,9 @@ def verify_ebs_retirement(request, args, partial=None):
         args.inventory, ebs_retirement_inventory, args.account_id, args.region
     )
     expected = source.document
+    request = guard_inventory_request(
+        request, source.pins, invalidate=partial.clear if partial is not None else None
+    )
     retiring = set(args.retiring_key)
     identity = request("sts", "get-caller-identity")
     if (
@@ -481,6 +488,7 @@ def verify_backup_vault_retirement(request, args):
         args.inventory, backup_vault_inventory, args.account_id, args.region
     )
     expected = source.document
+    request = guard_inventory_request(request, source.pins)
     identity = request("sts", "get-caller-identity")
     if (
         identity["Account"] != args.account_id
@@ -932,6 +940,8 @@ def verify_s3_retirement(audit, recover, args):
     if not KMS_KEY_ARN.fullmatch(args.bucket_key_arn):
         raise VerificationError("specify the immutable default bucket KMS key ARN")
     source = PinnedInventory.load(args.inventory, s3_retirement_inventory, args)
+    audit = guard_inventory_request(audit, source.pins)
+    recover = guard_inventory_request(recover, source.pins)
     staging = scratch_identity(args.scratch_dir)
     observed = [*source.pins, staging]
     cli_pins = pin_recovery_cli(args)
@@ -1007,8 +1017,18 @@ def verify_s3_retirement(audit, recover, args):
                 raise VerificationError(
                     "listed archive size differs from the inventory"
                 )
+            name = copy.get("recovery_profile")
+            managed = name is not None
+            recovery_keyring, pins = authorities[name]
+            # The keyring or scratch mount may change between HEAD and GET.
+            # Check only this version's authority, independent of fleet size.
+            acquisition = (*pins, staging, work_pin)
+            if not current_generations(acquisition):
+                raise VerificationError(
+                    "S3 recovery authority changed before acquisition"
+                )
             observed_version = read_s3_version(
-                recover,
+                guard_inventory_request(recover, acquisition),
                 scope,
                 key,
                 version,
@@ -1016,10 +1036,7 @@ def verify_s3_retirement(audit, recover, args):
                 download=(archive, size),
                 listing_etag=etag,
             )
-            name = copy.get("recovery_profile")
-            managed = name is not None
-            recovery_keyring, pins = authorities[name]
-            if not current_generations((*pins, staging, work_pin)):
+            if not current_generations(acquisition):
                 raise VerificationError(
                     "S3 recovery authority changed during acquisition"
                 )

@@ -94,6 +94,7 @@ def test_provider_download_requires_exact_private_file(tmp_path, fault):
         "profiles",
         "antfly",
         "during_authentication",
+        "during_head",
         "inventory",
     ],
 )
@@ -161,11 +162,12 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
         )
 
     def listing(*args):
-        if changed != "during_authentication":
+        if changed not in ("during_authentication", "during_head"):
             rotate(changed)
         return {("vault/copy", "v1"): (True, 1, "etag")}, {}
 
     def download(*args, download, listing_etag):
+        assert changed == "during_authentication"
         download[0].write_bytes(b"x")
         return {}
 
@@ -175,15 +177,26 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
     monkeypatch.setattr(aws, "verify_bucket_key", lambda *args: None)
     monkeypatch.setattr(aws, "list_s3_retirement_versions", listing)
     monkeypatch.setattr(aws, "recovery_identity", lambda *args: {})
-    monkeypatch.setattr(aws, "read_s3_version", download)
+    requests = []
+
+    def recover(service, action, *args):
+        requests.append((service, action))
+        rotate("authority")
+        return {}
+
+    if changed != "during_head":
+        monkeypatch.setattr(aws, "read_s3_version", download)
     monkeypatch.setattr(aws, "managed_dependencies", unexpected)
     monkeypatch.setattr(
         aws,
         "verify_recovery_archive",
         authenticate if changed == "during_authentication" else unexpected,
     )
-    with pytest.raises(drills.VerificationError, match="authority changed"):
-        aws.verify_s3_retirement(lambda *args: {"Status": "Enabled"}, None, args)
+    reason = "inventory changed" if changed == "during_head" else "authority changed"
+    with pytest.raises(drills.VerificationError, match=reason):
+        aws.verify_s3_retirement(lambda *args: {"Status": "Enabled"}, recover, args)
+    if changed == "during_head":
+        assert requests == [("s3api", "head-object")]
 
 
 def test_direct_recovery_preserves_request_deadline_and_reusable_profile(

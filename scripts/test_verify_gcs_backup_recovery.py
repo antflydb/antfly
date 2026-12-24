@@ -216,6 +216,47 @@ def test_pinned_gcs_media_checks_returned_revision_before_streaming(
     connection.close.assert_called_once()
 
 
+@pytest.mark.parametrize("boundary", ["before", "headers", "stream", "error", "close"])
+def test_gcs_media_fences_inventory_across_download(tmp_path, monkeypatch, boundary):
+    from recovery.authority import pin_file
+
+    source = tmp_path / "inventory"
+    source.write_bytes(b"approved")
+    monkeypatch.setattr(gcp, "access_token", lambda **_: "fixture")
+    connection = Mock()
+    monkeypatch.setattr(gcp.http.client, "HTTPSConnection", lambda *a, **kw: connection)
+
+    def replace(when):
+        if boundary == when:
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(source.read_bytes())
+            replacement.replace(source)
+
+    def headers():
+        replace("headers")
+        return Mock(status=200, getheader=Mock(return_value=None))
+
+    connection.getresponse.side_effect = headers
+    connection.close.side_effect = lambda: replace("close")
+    reader = gcp.GoogleReader(gcp.time.monotonic() + 30, sources=pin_file(source))
+    selector = {
+        "alt": "media",
+        "generation": GENERATION,
+        "ifGenerationMatch": GENERATION,
+        "ifMetagenerationMatch": "2",
+    }
+    media = reader.media(BUCKET, selector)
+    replace("before")
+    with pytest.raises(gcs.VerificationError, match="inventory changed during audit"):
+        with media:
+            assert boundary not in {"before", "headers"}
+            replace("stream")
+            if boundary == "error":
+                replace("error")
+                raise OSError("interrupted read")
+    assert connection.close.call_count == int(boundary != "before")
+
+
 def test_gcs_media_uses_remaining_deadline_and_stops_between_reads(
     tmp_path, capsys, monkeypatch, provider
 ):

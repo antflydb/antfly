@@ -22,6 +22,7 @@ import time
 from contextlib import contextmanager
 from urllib.parse import urlencode
 
+from .authority import inventory_call
 from .evidence import VerificationError, remaining_seconds, unique_fields
 from .generations import current_generations
 from .retirement_targets import NUMBER
@@ -130,8 +131,11 @@ class GoogleReader:
         return remaining_seconds(self.deadline)
 
     def get(self, path, params):
-        result = self._get(path, params, timeout=min(30, self.remaining()))
-        self.remaining()
+        with inventory_call(self.sources):
+            result = self._get(
+                path, params, timeout=min(30, remaining_seconds(self.deadline))
+            )
+        remaining_seconds(self.deadline)
         return result
 
     def media(self, path, params):
@@ -146,4 +150,20 @@ class GoogleReader:
             raise VerificationError(
                 "GCS media requires a pinned generation and metageneration"
             )
-        return response(self._token, path, params, media=True, timeout=self.remaining())
+        return self._media(path, dict(params))
+
+    @contextmanager
+    def _media(self, path, params):
+        # Readers enforce the deadline per chunk. Recheck the mounted inputs
+        # at stream boundaries, including after a failed read or close.
+        with inventory_call(self.sources):
+            with response(
+                self._token,
+                path,
+                params,
+                media=True,
+                timeout=remaining_seconds(self.deadline),
+            ) as stream:
+                self.remaining()
+                yield stream
+        remaining_seconds(self.deadline)
