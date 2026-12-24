@@ -306,7 +306,7 @@ fn countersignRead(request: anytype, digest: [32]u8, root: *const signing.PqIden
 }
 
 fn verifyRead(request: anytype, digest: [32]u8, public: ?*const signing.PqPublicKey) !void {
-    const evidence = try proofs.Family.read.admit(public, &request.mldsa87) orelse return;
+    const evidence = try proofs.Family.read.require(public orelse return error.Forbidden, &request.mldsa87);
     try evidence.verify(&countersignatureMessage(digest, request.signature, evidence.keyId()));
 }
 

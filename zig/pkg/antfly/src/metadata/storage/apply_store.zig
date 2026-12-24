@@ -28368,12 +28368,10 @@ pub const ApplyStore = struct {
         return plan.requiredVersion();
     }
 
-    // Managed records distinguish a missing enrollment ID from a missing
-    // verifier for an already enrolled root.
     fn verifyRetainedCohortProofs(a: std.mem.Allocator, reader: anytype, group: u64, plan: managed_cohort.Cohort) !void {
         for (plan.replicas) |*replica| {
-            const verifier = try @import("../hybrid_proof.zig").retainedRootVerifier(a, reader, group, replica.identity, replica.mldsa87 != null);
-            if (verifier) |public| try replica.verifyPq(plan.scope, public);
+            const verifier = (try @import("../hybrid_proof.zig").retainedRootVerifier(a, reader, group, replica.identity, true)) orelse return error.InvalidCatalogRecord;
+            try replica.verifyPq(plan.scope, verifier);
         }
     }
 
@@ -71467,9 +71465,7 @@ fn requireSnapshotRetainsEnrollments(alloc: std.mem.Allocator, group: u64, exist
             continue;
         }
         if (std.mem.startsWith(u8, row.key, cohort_prefix)) {
-            const parsed = try std.json.parseFromSlice(managed_cohort.Cohort, alloc, row.value, .{});
-            defer parsed.deinit();
-            if (parsed.value.hasHybridProofs()) try pins.put(alloc, row.key, row.value);
+            try pins.put(alloc, row.key, row.value);
             continue;
         }
         if (std.mem.startsWith(u8, row.key, file_prefix)) {
@@ -101995,29 +101991,26 @@ fn runManagedHiddenTableRecovery() !void {
             .root_incarnation = signer.root_incarnation,
             .public_key = signer.public_key,
         };
-        if (index == 0) try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, scope, identity, 11));
+        signers[index] = try StoreRootSigning.preparePqIdentity(a, io, replica_root);
+        if (index == 0) try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, scope, identity, 11, &signers[index]));
         const relative = try std.fs.path.join(scratch, &.{ child, key_filename });
         try tmp.dir.writeFile(io, .{ .sub_path = relative, .data =
             \\{"active":"test","keys":[{"id":"test","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
         });
-        signers[index] = try StoreRootSigning.preparePqIdentity(a, io, replica_root);
-        replica.* = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, scope, identity, 11);
-        try replica.countersign(scope, &signers[index]);
+        replica.* = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, scope, identity, 11, &signers[index]);
         if (index == 0) {
             var multi_scope = scope;
             multi_scope.multiple_document_fields = true;
             const candidate: managed_cohort.Candidate = .{ .verifier = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(signers[index].seed)).public_key.toBytes(), .identity = identity, .reporter = 11, .api_url = "https://store.example.test" };
             try std.testing.expectError(error.StoreRootEnrollmentChanged, replica.requireCandidate(multi_scope, candidate));
-            var multi_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, multi_scope, identity, 11);
-            try multi_replica.countersign(multi_scope, &signers[index]);
+            const multi_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, multi_scope, identity, 11, &signers[index]);
             try multi_replica.requireCandidate(multi_scope, candidate);
             try std.testing.expectError(error.StoreRootEnrollmentChanged, multi_replica.requireCandidate(scope, candidate));
             var separate = multi_scope;
             separate.independent_field_roles = true;
-            try std.testing.expectEqual(topology_protocol.managed_field_roles_version, separate.requiredVersion());
+            try std.testing.expectEqual(ProofPolicy.managed_file.version(), separate.requiredVersion());
             try std.testing.expectError(error.StoreRootEnrollmentChanged, multi_replica.requireCandidate(separate, candidate));
-            var scoped_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, separate, identity, 11);
-            try scoped_replica.countersign(separate, &signers[index]);
+            const scoped_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, separate, identity, 11, &signers[index]);
             try scoped_replica.requireCandidate(separate, candidate);
             try std.testing.expectError(error.StoreRootEnrollmentChanged, scoped_replica.requireCandidate(multi_scope, candidate));
         }
@@ -102097,7 +102090,7 @@ fn runManagedHiddenTableRecovery() !void {
 
         fn prepare(_: *anyopaque, context: local.api_operation.RequestContext, version: u16) !void {
             try context.ensureActive();
-            try std.testing.expectEqual(topology_protocol.managed_replica_cohort_version, version);
+            try std.testing.expectEqual(ProofPolicy.managed_file.version(), version);
         }
 
         fn submit(raw: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, assembled: managed_cohort.Cohort) ![]u8 {
@@ -102231,7 +102224,7 @@ fn runManagedHiddenTableRecovery() !void {
     // classical cohort and the requesting voter's ticket still verify.
     {
         var damaged = replicas;
-        damaged[2].mldsa87.?[0] ^= 1;
+        damaged[2].mldsa87[0] ^= 1;
         const altered = try std.json.Stringify.valueAlloc(scratch, managed_cohort.Cohort{ .scope = scope, .replicas = &damaged }, .{});
         var key_buf: [128]u8 = undefined;
         const key = try managed_cohort.key(&key_buf, group, data_group);
@@ -102555,8 +102548,7 @@ fn runManagedHiddenTableRecovery() !void {
         const name = try std.fmt.allocPrint(scratch, "replica-{d}", .{index});
         const directory = try std.fs.path.join(scratch, &.{ root_parent, name });
         const reporter = if (index == 0) resumed_config.reporter else prior.reporter_incarnation;
-        prospective.* = try managed_cohort.Replica.attest(scratch, io, .{ .directory = directory }, directory, second_scope, prior.identity, reporter);
-        try prospective.countersign(second_scope, &signers[index]);
+        prospective.* = try managed_cohort.Replica.attest(scratch, io, .{ .directory = directory }, directory, second_scope, prior.identity, reporter, &signers[index]);
     }
     const second_cohort: managed_cohort.Cohort = .{ .scope = second_scope, .replicas = &second_replicas };
     const second_cohort_bytes = try std.json.Stringify.valueAlloc(scratch, second_cohort, .{});
@@ -104105,8 +104097,7 @@ fn runManagedHiddenTableRecovery() !void {
     const sibling_scope = try managed_cohort.Scope.fromAuthority(scratch, sibling_authority);
     var sibling_replicas: [3]managed_cohort.Replica = undefined;
     for (&sibling_replicas, second_replicas, native_nodes) |*signed_replica, member, peer| {
-        signed_replica.* = try managed_cohort.Replica.attest(scratch, io, peer.registry, peer.replica_root_dir, sibling_scope, member.identity, member.reporter_incarnation);
-        try signed_replica.countersign(sibling_scope, &signers[member.identity.store_id - 31]);
+        signed_replica.* = try managed_cohort.Replica.attest(scratch, io, peer.registry, peer.replica_root_dir, sibling_scope, member.identity, member.reporter_incarnation, &signers[member.identity.store_id - 31]);
     }
     const sibling_bytes = try std.json.Stringify.valueAlloc(scratch, managed_cohort.Cohort{ .scope = sibling_scope, .replicas = &sibling_replicas }, .{});
     try store.applyStandaloneCommand(group, .{ .apply_managed_replica_cohort = sibling_bytes });

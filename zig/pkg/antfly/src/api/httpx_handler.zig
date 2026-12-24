@@ -32715,7 +32715,7 @@ test "managed cohort attestation requires a service credential" {
                 .store_id = 2,
                 .root_incarnation = 3,
                 .public_key = @splat(4),
-            }, .reporter_incarnation = 11, .signature = @splat(5) };
+            }, .reporter_incarnation = 11, .signature = @splat(5), .activation_key_id = @splat(6), .mldsa87 = @splat(97) };
         }
     };
     var fixture: Fixture = .{};

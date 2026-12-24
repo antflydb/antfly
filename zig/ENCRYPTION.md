@@ -4374,11 +4374,11 @@ the fingerprint and public key.
 Hot-standby seed export and import verify each managed table-file
 installation, its retained rotation evidence and each replica cohort
 against the historical enrollment records. These scans include groups
-without a SQL relation writer marker. A valid classical receipt remains
-readable after later enrollment. A hybrid receipt requires the enrolled
-verifier for that root incarnation. Stripped Debug recovery tests rejected
-a missing verifier, a valid Ed25519 receipt countersigned by a different
-ML-DSA key, and an orphaned malformed cohort record. The snapshot
+without a SQL relation writer marker. Managed file and membership receipts
+require the enrolled ML-DSA-87 verifier for that root incarnation.
+Stripped Debug recovery tests rejected a missing verifier, a valid
+Ed25519 receipt countersigned by a different ML-DSA key, and an
+orphaned malformed cohort record. The snapshot
 and hot-standby validators also check classical enrollments against
 the metadata cluster incarnation. Missing and foreign incarnations
 fail recovery before a new snapshot can become active.
@@ -4391,12 +4391,13 @@ file requirement at 340 and the foreign-key retirement requirement at
 the expected activation separately. An empty store has no earlier
 activation to compare against.
 
-At decoder 340, new managed cohorts record each enrolled voter's
-verifier fingerprint. Each pinned voter countersigns its initial
-attestation. Term activation binds the request and each approval to the
-voter and challenge, and retains the contributions in voter order.
-Recovery checks the recorded membership. Enrolling a verifier later
-does not rewrite a classical cohort or its historical log.
+Managed cohorts require decoder 340 or later. Each voter countersigns
+its attestation and records its ML-DSA-87 verifier fingerprint. Assembly
+skips candidates that reuse a selected voter's verifier. Admission and
+recovery independently reject duplicate pins, missing signatures and
+mismatched range counts. Term activation binds the request and each
+approval to the voter and challenge, and retains the contributions in
+voter order. Snapshot replacement preserves the signed membership.
 The stripped Debug recovery tests verified a cold reopen and rejection
 of mismatched stores, missing voter approvals and altered signatures.
 
@@ -12404,7 +12405,10 @@ rotation plan's `root_id`. Use the numeric voter ID or a named voter
 with an explicit `node_id`. List every rotated envelope reference
 under `stores` with its successor key. A session, table or journal from
 this roster cannot be reclassified under `retained_directories`. The
-operator must observe cold reopen, a local read and quorum health after
+verifier checks the active disk's session, apply, table and journal paths
+across all local inventories, including scopes containing retained copies.
+A detached backup at a different path remains a separate dependency.
+The operator must observe cold reopen, a local read and quorum health after
 the inventory audit. The dependency manifest links each live envelope's
 recovery observation to its `rotation_plan_sha256`. A rolling rollout
 also needs its per-step process and membership evidence.

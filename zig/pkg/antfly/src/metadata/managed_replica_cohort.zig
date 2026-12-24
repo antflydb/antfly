@@ -52,7 +52,19 @@ pub const Candidate = struct {
     identity: enrollment.Identity,
     reporter: u64,
     api_url: []const u8,
-    verifier: ?signing.PqPublicKey = null,
+    verifier: signing.PqPublicKey,
+
+    pub fn conflicts(self: *const Candidate, selected: []const Replica) bool {
+        const pin = signing.pqKeyId(&self.verifier);
+        for (selected) |*replica| {
+            const id = replica.identity;
+            if (id.node_id == self.identity.node_id or id.store_id == self.identity.store_id or
+                id.root_incarnation == self.identity.root_incarnation or
+                std.mem.eql(u8, &id.public_key, &self.identity.public_key) or
+                std.mem.eql(u8, &replica.activation_key_id, &pin)) return true;
+        }
+        return false;
+    }
 
     pub fn validUrl(url: []const u8) bool {
         if (url.len == 0 or url.len > birth.PointRoute.max_data_url_bytes) return false;
@@ -93,6 +105,10 @@ pub const Scope = struct {
     attestation_pq_key_id: ?[32]u8 = null,
 
     pub fn requiredVersion(self: Scope) u16 {
+        return @max(@import("hybrid_proof.zig").Policy.managed_file.version(), self.layoutVersion());
+    }
+
+    fn layoutVersion(self: Scope) u16 {
         if (self.independent_field_roles) return protocol.managed_field_roles_version;
         if (self.multiple_relational_columns) return protocol.managed_relational_columns_version;
         if (self.multiple_document_fields) return protocol.managed_document_paths_version;
@@ -174,69 +190,60 @@ pub const Replica = struct {
     identity: enrollment.Identity,
     reporter_incarnation: u64,
     signature: [64]u8,
-    mldsa87: ?proofs.EncodedSignature = null,
-    // Persist the authenticated pin so offline activation replay can verify
-    // each voter independently of subsequent changes in live registration.
-    activation_key_id: ?[32]u8 = null,
-
-    pub fn nativeJsonSkipField(self: *const Replica, comptime field: []const u8) bool {
-        return (std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null) or
-            (std.mem.eql(u8, field, "activation_key_id") and self.activation_key_id == null);
-    }
-
-    pub fn jsonStringify(self: Replica, writer: anytype) @TypeOf(writer.*).Error!void {
-        try enrollment.writeFields(self, writer);
-    }
+    mldsa87: proofs.EncodedSignature,
+    // Offline activation replay uses this voter pin even after a registration change.
+    activation_key_id: [32]u8,
 
     fn pqMessage(self: *const Replica, scope: Scope, key_id: [32]u8) ![168]u8 {
         const message = try messageFor(try scope.digest(), scope.range.metadata_incarnation, self.identity, self.reporter_incarnation);
         return message ++ self.signature ++ key_id;
     }
 
-    pub fn countersign(self: *Replica, scope: Scope, pq: *const signing.PqIdentity) !void {
-        if (pq.root_incarnation != self.identity.root_incarnation) return error.StoreRootEnrollmentChanged;
-        try self.verify(try scope.digest(), scope.range.metadata_incarnation);
-        self.mldsa87 = try proofs.Family.cohort.sign(pq, &try self.pqMessage(scope, pq.key_id));
-        self.activation_key_id = pq.key_id;
-    }
-
-    /// Called after the classical proof has been validated. Fresh admission
-    /// requires exactly the algorithm pinned by the live registration.
-    pub fn verifyPq(self: *const Replica, scope: Scope, public: ?*const signing.PqPublicKey) !void {
-        const evidence = (proofs.Family.cohort.admit(public, &self.mldsa87) catch return error.StoreRootEnrollmentChanged) orelse return;
-        const id = self.activation_key_id orelse return error.StoreRootEnrollmentChanged;
+    /// Check the verifier selected by live admission or historical enrollment.
+    pub fn verifyPq(self: *const Replica, scope: Scope, public: *const signing.PqPublicKey) !void {
+        const evidence = proofs.Family.cohort.bind(public, &self.mldsa87);
+        const id = self.activation_key_id;
         if (!std.crypto.timing_safe.eql([32]u8, id, evidence.keyId())) return error.StoreRootEnrollmentChanged;
         evidence.verify(&try self.pqMessage(scope, id)) catch return error.StoreRootEnrollmentChanged;
     }
 
     /// Opening the local keyring precedes signing. Field-key installation is
     /// attested by the later file receipt with its own authority and file ID.
-    pub fn attest(a: A, io: std.Io, registry: keys.Registry, root_path: []const u8, scope: Scope, identity: enrollment.Identity, reporter: u64) !Replica {
+    pub fn attest(a: A, io: std.Io, registry: keys.Registry, root_path: []const u8, scope: Scope, identity: enrollment.Identity, reporter: u64, pq: *const signing.PqIdentity) !Replica {
         var root = try signing.load(a, io, root_path);
         defer std.crypto.secureZero(u8, &root.seed);
         const path = try registry.keyringPath(a, io, .{ .bytes = scope.primary_policy });
         defer a.free(path);
-        return sign(scope, identity, reporter, root);
+        return sign(scope, identity, reporter, root, pq);
     }
 
     pub fn requireCandidate(self: Replica, scope: Scope, candidate: Candidate) !void {
         if (!std.meta.eql(self.identity, candidate.identity) or self.reporter_incarnation != candidate.reporter)
             return error.StoreRootEnrollmentChanged;
         try self.verify(try scope.digest(), scope.range.metadata_incarnation);
-        try self.verifyPq(scope, if (candidate.verifier) |*public| public else return error.StoreRootEnrollmentChanged);
+        try self.verifyPq(scope, &candidate.verifier);
     }
 
     fn verify(self: Replica, scoped: [32]u8, cluster: [32]u8) !void {
-        if ((self.activation_key_id != null) != (self.mldsa87 != null)) return error.StoreRootEnrollmentChanged;
+        if (std.mem.allEqual(u8, &self.activation_key_id, 0)) return error.StoreRootEnrollmentChanged;
         const message = try messageFor(scoped, cluster, self.identity, self.reporter_incarnation);
         signing.verify(self.identity.public_key, &message, self.signature) catch return error.StoreRootEnrollmentChanged;
     }
 
-    fn sign(scope: Scope, identity: enrollment.Identity, reporter: u64, root: signing.State) !Replica {
+    fn sign(scope: Scope, identity: enrollment.Identity, reporter: u64, root: signing.State, pq: *const signing.PqIdentity) !Replica {
+        if (pq.root_incarnation != identity.root_incarnation) return error.StoreRootEnrollmentChanged;
         if (root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))
             return error.StoreRootEnrollmentChanged;
         const message = try messageFor(try scope.digest(), scope.range.metadata_incarnation, identity, reporter);
-        return .{ .identity = identity, .reporter_incarnation = reporter, .signature = try root.sign(&message) };
+        var result: Replica = .{
+            .identity = identity,
+            .reporter_incarnation = reporter,
+            .signature = try root.sign(&message),
+            .activation_key_id = pq.key_id,
+            .mldsa87 = undefined,
+        };
+        result.mldsa87 = try proofs.Family.cohort.sign(pq, &try result.pqMessage(scope, pq.key_id));
+        return result;
     }
 
     fn messageFor(scope_digest: [32]u8, cluster: [32]u8, identity: enrollment.Identity, reporter: u64) ![72]u8 {
@@ -255,13 +262,8 @@ pub const Cohort = struct {
     /// Ordered by node ID. The position plus one is the Raft replica ID.
     replicas: []const Replica,
 
-    pub fn hasHybridProofs(self: Cohort) bool {
-        for (self.replicas) |*replica| if (replica.mldsa87 != null) return true;
-        return false;
-    }
-
     pub fn requiredVersion(self: Cohort) u16 {
-        return if (self.hasHybridProofs()) @import("hybrid_proof.zig").Policy.managed_file.version() else self.scope.requiredVersion();
+        return self.scope.requiredVersion();
     }
 
     pub fn validate(self: Cohort, a: A) !void {
@@ -273,11 +275,15 @@ pub const Cohort = struct {
         defer roots.deinit(a);
         var verifiers: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
         defer verifiers.deinit(a);
+        var pins: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+        defer pins.deinit(a);
+        try pins.ensureTotalCapacity(a, @intCast(self.replicas.len));
         try verifiers.ensureTotalCapacity(a, @intCast(self.replicas.len));
         try stores.ensureTotalCapacity(a, @intCast(self.replicas.len));
         try roots.ensureTotalCapacity(a, @intCast(self.replicas.len));
         var last: u64 = 0;
-        for (self.replicas) |replica| {
+        for (self.replicas) |*replica| {
+            if (pins.getOrPutAssumeCapacity(replica.activation_key_id).found_existing) return error.StoreRootEnrollmentChanged;
             const identity = replica.identity;
             if (identity.node_id <= last or stores.getOrPutAssumeCapacity(identity.store_id).found_existing or
                 roots.getOrPutAssumeCapacity(identity.root_incarnation).found_existing or
@@ -298,9 +304,7 @@ pub const Cohort = struct {
     }
 
     pub fn requireScope(self: Cohort, scope: Scope, replica_count: u16) !void {
-        var expected = scope;
-        if (self.scope.range_count == null) expected.range_count = null;
-        if (self.replicas.len != replica_count or !std.meta.eql(expected, self.scope))
+        if (self.replicas.len != replica_count or !std.meta.eql(scope, self.scope))
             return error.StoreRootEnrollmentChanged;
     }
 };
@@ -334,7 +338,7 @@ pub fn checked(a: A, bytes: []const u8) !std.json.Parsed(Cohort) {
     return parsed;
 }
 
-test "managed table file initial cohort checks enrolled voter keys and preserves older memberships" {
+test "managed table file initial cohort checks enrolled voter keys and requires every activation pin" {
     const a = std.testing.allocator;
     const seed: [32]u8 = @splat(3);
     const public = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
@@ -347,21 +351,32 @@ test "managed table file initial cohort checks enrolled voter keys and preserves
         .definition_digest = @splat(4),
         .transition_generation = 1,
     };
-    const legacy = try Replica.sign(scope, identity, 9, root);
-    const original = try std.json.Stringify.valueAlloc(a, Cohort{ .scope = scope, .replicas = &.{legacy} }, .{});
-    defer a.free(original);
-    try std.testing.expect(std.mem.indexOf(u8, original, "mldsa87") == null);
-    try std.testing.expect(std.mem.indexOf(u8, original, "attestation_pq_key_id") == null);
-    const parsed = try checked(a, original);
-    defer parsed.deinit();
-    try std.testing.expectEqual(scope.requiredVersion(), parsed.value.requiredVersion());
     const pq_seed: [32]u8 = @splat(38);
     const verifier = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
     const pq: signing.PqIdentity = .{ .root_incarnation = 7, .seed = pq_seed, .key_id = signing.pqKeyId(&verifier) };
     var candidate: Candidate = .{ .identity = identity, .reporter = 9, .api_url = "https://store.invalid", .verifier = verifier };
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, legacy.requireCandidate(scope, candidate));
-    var hybrid = legacy;
-    try hybrid.countersign(scope, &pq);
+    var hybrid = try Replica.sign(scope, identity, 9, root, &pq);
+    const incomplete = try std.json.Stringify.valueAlloc(a, .{ .identity = identity, .reporter_incarnation = 9, .signature = hybrid.signature }, .{});
+    defer a.free(incomplete);
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Replica, a, incomplete, .{}));
+    var other_identity = identity;
+    other_identity.node_id += 1;
+    other_identity.store_id += 1;
+    other_identity.root_incarnation += 1;
+    const other_seed: [32]u8 = @splat(6);
+    other_identity.public_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(other_seed)).public_key.toBytes();
+    const other_root: signing.State = .{ .root_incarnation = other_identity.root_incarnation, .seed = other_seed, .public_key = other_identity.public_key };
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, Replica.sign(scope, other_identity, 9, other_root, &pq));
+    var reused = pq;
+    reused.root_incarnation = other_identity.root_incarnation;
+    const other = try Replica.sign(scope, other_identity, 9, other_root, &reused);
+    var alternate = candidate;
+    alternate.identity = other_identity;
+    try std.testing.expect(alternate.conflicts(&.{hybrid}));
+    alternate.verifier = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(39))).public_key.toBytes();
+    try std.testing.expect(!alternate.conflicts(&.{hybrid}));
+    const repeated_pin: Cohort = .{ .scope = scope, .replicas = &.{ hybrid, other } };
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, repeated_pin.validate(a));
     try hybrid.requireCandidate(scope, candidate);
     const wire = try std.json.Stringify.valueAlloc(a, Cohort{ .scope = scope, .replicas = &.{hybrid} }, .{});
     defer a.free(wire);
@@ -370,11 +385,14 @@ test "managed table file initial cohort checks enrolled voter keys and preserves
     defer admitted.deinit();
     try std.testing.expectEqual(protocol.managed_file_installation_pq_version, admitted.value.requiredVersion());
     try admitted.value.replicas[0].verifyPq(scope, &verifier);
-    candidate.verifier = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(39))).public_key.toBytes();
+    var multi = scope;
+    multi.range_count = 2;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, admitted.value.requireScope(multi, 1));
+    candidate.verifier = alternate.verifier;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, hybrid.requireCandidate(scope, candidate));
-    hybrid.mldsa87.?[0] ^= 1;
+    hybrid.mldsa87[0] ^= 1;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, hybrid.verifyPq(scope, &verifier));
-    const repeated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    const repeated = try std.json.Stringify.valueAlloc(a, admitted.value, .{});
     defer a.free(repeated);
-    try std.testing.expectEqualSlices(u8, &durableDigest(original), &durableDigest(repeated));
+    try std.testing.expectEqualSlices(u8, &durableDigest(wire), &durableDigest(repeated));
 }

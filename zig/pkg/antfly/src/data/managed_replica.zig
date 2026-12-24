@@ -427,9 +427,7 @@ pub const Node = struct {
         try context.ensureActive();
         var pq = try self.enrolledSigner(a, io, request.identity.root_incarnation, key_id);
         defer std.crypto.secureZero(u8, &pq.seed);
-        var result = try cohort.Replica.attest(a, io, self.registry, self.replica_root_dir, scope, request.identity, reporter);
-        try result.countersign(scope, &pq);
-        return result;
+        return cohort.Replica.attest(a, io, self.registry, self.replica_root_dir, scope, request.identity, reporter, &pq);
     }
 
     pub fn offerManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, reporter: u64, expected: managed_file.OfferRequest, secret: []const u8, catalog: ManagedFileCatalog, context: RequestContext) !managed_file.ReservationOffer {
@@ -744,6 +742,8 @@ test "managed table file authenticated reads always countersign and bind purpose
     };
     var source: Fixture = .{};
     const page = try (managed_file.WorkRequest{ .metadata_group = 21, .identity = identity, .reporter = 13 }).sign(root);
+    try std.testing.expectError(error.Forbidden, page.verifyPq(null));
+    try std.testing.expectError(error.Forbidden, page.verifyPq(&public));
     const request: CatalogCall = .{ .managed_file_work_page = page };
     try std.testing.expectError(error.BackendRuntimeUnavailable, authenticatedManagedRead(a, null, path, &source, .{}, request));
     try std.testing.expectEqual(0, source.calls);
@@ -762,6 +762,8 @@ test "managed table file authenticated reads always countersign and bind purpose
     try signed_page.countersign(&pq);
     signed_page.limit -= 1;
     try std.testing.expectError(error.Forbidden, signed_page.verifyPq(&public));
+    try std.testing.expectError(error.Forbidden, ticket.verifyPq(.bootstrap, null));
+    try std.testing.expectError(error.Forbidden, ticket.verifyPq(.bootstrap, &public));
     try ticket.countersign(.bootstrap, &pq);
     try std.testing.expectError(error.Forbidden, ticket.verifyPq(.provision, &public));
     const wire = try std.json.Stringify.valueAlloc(a, ticket, .{});
@@ -2863,7 +2865,7 @@ pub const Replica = struct {
         var pins: [row_log.Activation.max_voters][32]u8 = undefined;
         for (cohort.members, 0..) |*member, index| {
             keys[index] = member.identity.public_key;
-            pins[index] = member.activation_key_id orelse return error.InvalidManagedApplyIdentity;
+            pins[index] = member.activation_key_id;
         }
         try activation.verifyPinned(scope.cohort_digest, term, keys[0..cohort.members.len], pins[0..cohort.members.len]);
     }
@@ -5198,7 +5200,7 @@ test "managed relational activation survives cold reopen and rejects mismatched 
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
     var members: [1]Replica.CohortReplica = undefined;
     members[0].identity.public_key = pair.public_key.toBytes();
-    members[0].activation_key_id = null;
+    members[0].activation_key_id = @splat(0);
     var voters = [_]u64{4};
     const cohort_digest: [32]u8 = @splat(8);
     const activation_index = 1;
@@ -5270,9 +5272,9 @@ test "managed relational activation survives cold reopen and rejects mismatched 
         wrong_decoder.initial.?.term += 1;
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.requireCheckpointDecoderState(a, wrong_decoder));
         {
-            members[0].activation_key_id.?[0] ^= 1;
+            members[0].activation_key_id[0] ^= 1;
             try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.requireCheckpointDecoderState(a, committed_decoder));
-            members[0].activation_key_id.?[0] ^= 1;
+            members[0].activation_key_id[0] ^= 1;
         }
         members[0].identity.public_key[0] ^= 1;
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.requireCheckpointDecoderState(a, committed_decoder));

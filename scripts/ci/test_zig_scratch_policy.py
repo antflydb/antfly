@@ -1020,6 +1020,36 @@ class HybridProofPolicy(unittest.TestCase):
                         flow.index(checks),
                     )
 
+    def test_managed_cohort_admission_and_recovery_require_every_voter_pin(self):
+        root = ROOT / "antfly/src/metadata"
+        records = (root / "managed_replica_cohort.zig").read_text()
+        self.assertIn(
+            "pins.getOrPutAssumeCapacity(replica.activation_key_id).found_existing",
+            function_flow(records, "validate"),
+        )
+        self.assertIn(
+            "proofs.Family.cohort.bind(public,&self.mldsa87)",
+            function_flow(records, "verifyPq"),
+        )
+        reads = (root / "managed_table_file.zig").read_text()
+        self.assertIn(
+            "proofs.Family.read.require(publicorelsereturnerror.Forbidden,&request.mldsa87)",
+            function_flow(reads, "verifyRead"),
+        )
+        store = (root / "storage/apply_store.zig").read_text()
+        replay = function_flow(store, "verifyRetainedCohortProofs")
+        self.assertIn("for(plan.replicas)|*replica|", replay)
+        self.assertIn(
+            "retainedRootVerifier(a,reader,group,replica.identity,true)", replay
+        )
+        self.assertIn("tryreplica.verifyPq(plan.scope,verifier);", replay)
+        for name in (
+            "applyManagedReplicaCohortTxn",
+            "verifyManagedCohortRecord",
+            "retainedManagedCohort",
+        ):
+            self.assertIn("verifyRetainedCohortProofs(", function_flow(store, name))
+
     def test_managed_installations_always_bind_the_enrolled_verifier(self):
         root = ROOT / "antfly/src/metadata"
         codec = (root / "detached_proof.zig").read_text()

@@ -357,12 +357,8 @@ pub const Link = struct {
     pub fn init(a: std.mem.Allocator, io: std.Io, root: []const u8, ticket: wire.BootstrapTicket, request: wire.TicketRequest, destinations: []const Endpoint, executor: http.RequestExecutor, receiver: Receiver, max_bytes: usize) !Link {
         const parsed = try ticket.verifiedCohort(a, request);
         defer parsed.deinit();
-        for (parsed.value.replicas) |*replica| {
-            const pin = replica.activation_key_id orelse return error.StoreRootEnrollmentChanged;
-            if (std.mem.allEqual(u8, &pin, 0)) return error.StoreRootEnrollmentChanged;
-        }
         const peers = try a.alloc(Peer, parsed.value.replicas.len);
-        for (parsed.value.replicas, peers) |*replica, *peer| peer.* = .{ .identity = replica.identity, .activation_key_id = replica.activation_key_id.?, .endpoint = null };
+        for (parsed.value.replicas, peers) |*replica, *peer| peer.* = .{ .identity = replica.identity, .activation_key_id = replica.activation_key_id, .endpoint = null };
         errdefer freePeers(a, peers);
         return initBound(a, io, root, request.range_group, request.identity.node_id, ticket.file.entry.plan.cohort_digest.?, peers, destinations, executor, receiver, max_bytes);
     }

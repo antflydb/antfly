@@ -63,7 +63,7 @@ pub const Coordinator = struct {
                     defer a.free(batch);
                     std.mem.sort(cohort.Candidate, batch, request.range_group, preferCandidate);
                     for (batch) |candidate| {
-                        if (alreadySelected(selected.items, candidate)) continue;
+                        if (candidate.conflicts(selected.items)) continue;
                         const replica = self.attest(a, context, plan.scope, candidate) catch |err| switch (err) {
                             error.StoreRootEnrollmentChanged, error.ReadUnavailable => continue,
                             else => return err,
@@ -119,16 +119,6 @@ pub const Coordinator = struct {
         if (expected) |scope| try found.requireScope(scope, replicas);
         try found.validate(a);
         return std.json.Stringify.valueAlloc(a, found, .{});
-    }
-
-    fn alreadySelected(selected: []const cohort.Replica, next: cohort.Candidate) bool {
-        for (selected) |replica| {
-            const id = replica.identity;
-            if (id.node_id == next.identity.node_id or id.store_id == next.identity.store_id or
-                id.root_incarnation == next.identity.root_incarnation or
-                std.mem.eql(u8, &id.public_key, &next.identity.public_key)) return true;
-        }
-        return false;
     }
 
     fn rank(group: u64, store: u64) u64 {
