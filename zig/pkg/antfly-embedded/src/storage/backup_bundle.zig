@@ -25,7 +25,16 @@ const Crc32 = @import("antfly_hash").Crc32;
 
 pub const manifest_schema_version: u32 = 1;
 pub const protected_cohort_reader_version: u32 = 9;
-pub const afb_reader_version: u32 = protected_cohort_reader_version;
+pub const producer_input_reader_version: u32 = 10;
+// A protected cohort must still require its policy bundle when it also
+// carries producer inputs. Preserve that signal in the minimum reader.
+pub const protected_producer_input_reader_version: u32 = 11;
+pub const afb_reader_version: u32 = protected_producer_input_reader_version;
+
+pub fn requiresPolicyBundle(version: u32) bool {
+    return version == protected_cohort_reader_version or version == protected_producer_input_reader_version;
+}
+
 pub const base_afb_reader_version: u32 = 2;
 pub const source_generation_admission_reader_version: u32 = 3;
 pub const source_proof_reader_version: u32 = 5;
@@ -155,6 +164,9 @@ pub fn validateManifest(manifest: Manifest) !void {
     if (manifest.schema_version != manifest_schema_version) return error.UnsupportedBackupManifestVersion;
     if (manifest.compatibility.min_afb_reader > afb_reader_version) return error.UnsupportedBackupManifestVersion;
     for (manifest.objects) |object| {
+        if (std.mem.eql(u8, object.role, "producer_input_batch") and
+            (manifest.representation != .portable or manifest.compatibility.min_afb_reader < producer_input_reader_version))
+            return error.InvalidBackupManifest;
         if (std.mem.eql(u8, object.role, "graph_relationship_batch") and manifest.compatibility.min_afb_reader < relationship_reader_version)
             return error.InvalidBackupManifest;
     }

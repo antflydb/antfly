@@ -391,8 +391,10 @@ def test_page_repair_republishes_only_selected_ocr(
                     },
                 )
                 return any(
-                    hit["_id"] == "scan"
-                    and hit["hierarchy"]["matched_artifact"]["unit_id"] == "page:000001"
+                    hit["hierarchy"]["parent_doc_key"] == "scan"
+                    and hit["hierarchy"]["artifact"]["name"] == artifact
+                    and hit["hierarchy"]["artifact"]["unit_id"] == "page:000001"
+                    and hit["_source"]["text"] == unit["text"]
                     for hit in result["responses"][0]["hits"]["hits"]
                 )
 
@@ -480,6 +482,7 @@ def test_page_repair_republishes_only_selected_ocr(
                         str(config),
                         unit["text"],
                     ],
+                    check=False,
                     capture_output=True,
                     timeout=20,
                 )

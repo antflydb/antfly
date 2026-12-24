@@ -28,7 +28,8 @@
     for (const name of options || []) node(el, "option", name);
     return el;
   };
-  const pipeline = label("Generation", ["v1", "v2"]);
+  const generations = globalThis.grepsteinGenerations || ["v1", "v2"];
+  const pipeline = label("Generation", generations);
   const id = label("Document ID");
   const selection = globalThis.grepsteinExactKey ? label("Retry", ["incomplete","needs_review"]) : null;
   const sections = node(root, "div");
@@ -95,6 +96,9 @@
             if (entry.recovery) {
               const r = entry.recovery;
               node(card,"p",r.route+" · "+r.calls+" calls · "+r.outcome+" · configured model SHA-256 "+r.configured_model_sha256);
+              if (r.outcome==="failed" && ["detected","quality_retry"].includes(r.route) && /; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed); region_calls=[1-8]$/.test(entry.warning || "")) {
+                node(card,"p","Check reader readiness and outstanding work before retrying. Select needs_review to request recovery from the saved page.");
+              }
             }
             if (entry.review_crop) node(card,"pre","Unverified crop · compare with the original before publishing\n"+entry.review_crop);
             const original = "/original?"+new URLSearchParams({id:entry.id,collection:data.collection});
@@ -106,8 +110,8 @@
           if (data.daily_costs) for (const d of data.daily_costs) node(result,"p",d.date+" · "+d.total_requests+" requests · $"+d.total_cost_usd);
           if(data.models) for(const model of data.models) node(result,"p",model.model+" · "+model.request_count+" requests · $"+model.estimated_cost_usd);
           if (action==="compare") {
-            for (const generation of ["v1","v2"]) {
-              const value = data[generation];
+            for (const generation of generations) {
+              const value = data[generation] || {};
               const card = node(result,"article");
               node(card,"strong",generation+" · "+(value.merge_status||"unavailable"));
               if (value.publication) node(card,"p",value.publication==="failed"?"Publication failed. The manifest may describe an older generation.":"Published pages · "+value.publication);
@@ -125,7 +129,8 @@
               node(result,"p",name+" · "+state+" · "+(status?.doc_count??"unknown")+" records");
             }
           }
-          if (data.events) for(const event of data.events) node(result,"p",[event.at,event.reviewer,event.action,event.id,"page "+event.page].join(" · "));
+          if (data.events) for(const event of data.events) node(result,"p",[event.at,event.reviewer,event.action,event.id,"page "+event.page,
+            event.verification && event.verification.artifact+" generation "+event.verification.generation].filter(Boolean).join(" · "));
           const details=node(result,"details");
           details.open=!["compare","overview","usage","cost","audit"].includes(action);
           node(details,"summary","Response details");
