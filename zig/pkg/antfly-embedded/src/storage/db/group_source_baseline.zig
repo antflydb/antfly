@@ -247,11 +247,15 @@ test "grouped sources production group baseline clears stale covering rows scans
     try replica.put("\x010000-derived-only-on-follower", "local artifact");
     var replica_fixture = Fixture{ .txn = &replica };
     const replica_materializer = Materializer{ .ptr = &replica_fixture, .read_fn = Fixture.read };
-    // One voter installs a sibling enrichment between the definition and
-    // the first clear page. The page must still advance both projections.
-    try pinIncarnation(a, &txn, definition);
+    // The owner installed both before it had a table identity. The
+    // follower saw a single combined catalog and can already pin.
+    const retirement = @import("group_source_retirement.zig");
+    try retirement.refreshCatalog(a, &txn, 0);
+    try retirement.refreshCatalog(a, &txn, 0);
+    try retirement.refreshCatalog(a, &replica, 0);
     try pinIncarnation(a, &replica, definition);
-    try @import("group_source_retirement.zig").invalidate(a, &replica);
+    // Removing an unrelated source after pinning must not skew this page.
+    try retirement.refreshCatalog(a, &replica, 1);
     try pinIncarnation(a, &replica, definition);
     const clear_page = try preparePage(a, &txn, definition, 3);
     try applyPage(Keys, a, &replica, definition, 3, clear_page, replica_materializer, replica_fixture);
@@ -303,8 +307,9 @@ test "grouped sources production group baseline clears stale covering rows scans
     // still inherits the table's monotone durable DDL incarnation, not zero.
     const retired_page = try preparePage(a, &txn, definition, 3);
     try txn.delete(try selectedKey(a, definition));
-    try @import("group_source_retirement.zig").invalidate(a, &txn);
-    try @import("group_source_retirement.zig").invalidate(a, &txn);
+    try retirement.refreshCatalog(a, &txn, 2);
+    try retirement.refreshCatalog(a, &replica, 1);
+    try std.testing.expectEqual((try retirement.load(a, &txn, 0)).incarnation, (try retirement.load(a, &replica, 0)).incarnation);
     const after_gc = try load(a, &txn, definition, 3);
     try std.testing.expect(after_gc.incarnation > retired_page.incarnation);
     try applyPage(Keys, a, &txn, definition, 3, retired_page, materializer, fixture);

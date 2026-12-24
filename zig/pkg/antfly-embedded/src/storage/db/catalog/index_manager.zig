@@ -27599,20 +27599,23 @@ pub const IndexManager = struct {
             };
             if (raw.len == 48) table = std.mem.readInt(u128, raw[0..16], .big);
         }
+        var removed_sources: u64 = 0;
         if (txn.get(enrichment_catalog_key)) |previous| {
             const old = try std.json.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
-            if (table != 0) for (old) |cfg| {
+            for (old) |cfg| {
                 if (cfg.group_source_json.len == 0) continue;
                 const retained = for (self.enrichments.items) |current| {
                     if (std.mem.eql(u8, current.name, cfg.name) and std.mem.eql(u8, current.group_source_json, cfg.group_source_json)) break true;
                 } else false;
                 if (retained) continue;
+                removed_sources += 1;
+                if (table == 0) continue;
                 const groups = @import("../group_sources.zig");
                 const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
                 try @import("../group_source_baseline.zig").invalidate(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
-            };
+            }
         } else |err| if (err != error.NotFound) return err;
-        try @import("../group_source_retirement.zig").invalidate(a, &txn);
+        try @import("../group_source_retirement.zig").refreshCatalog(a, &txn, removed_sources);
         if (table != 0) for (self.enrichments.items) |cfg| {
             if (cfg.group_source_json.len == 0) continue;
             const groups = @import("../group_sources.zig");

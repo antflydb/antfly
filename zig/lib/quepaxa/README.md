@@ -1954,9 +1954,21 @@ transaction. The latter allows one replay with the same ID and payload
 after an explicit unknown outcome. It checks visibility on every table
 and verifies that the log fragments contain every inserted key exactly
 once. A passing run does not imply every request succeeded on its first
-attempt. The grouped-source regression separately exercises a sibling
-catalog change before a voter's first backfill page. The earlier timeout
-showed a pending baseline but did not establish the exact catalog ordering.
+attempt. A later grouped-source timeout preserved evidence of different
+catalog installation schedules on the same shard. The owner installed
+two enrichments in separate transactions and reached a ready baseline
+at incarnation 2. Both followers installed them together and stayed at
+incarnation 1. They discarded the owner's backfill pages, leaving a
+partition read waiting for readiness.
+
+The [catalog installer](../../pkg/antfly-embedded/src/storage/db/catalog/index_manager.zig)
+now restarts the retirement sweep on every semantic change and advances
+the fence once per removed grouped definition. The catalog digest still
+binds retirement pages to the active plan. The [baseline regression](../../pkg/antfly-embedded/src/storage/db/group_source_baseline.zig)
+covers combined and separate installs before identity pinning, a sibling
+removal after pinning, and stale pages after progress collection. This
+change prevents the observed divergence on fresh installs. It does not
+repair counters that already diverged in earlier builds.
 
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed
