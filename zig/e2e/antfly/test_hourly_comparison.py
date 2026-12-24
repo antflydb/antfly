@@ -136,6 +136,41 @@ def admission_evidence(path):
         )
 
 
+def overlapping_waits(path, start, end):
+    """Bounded server events in the client interval, including unrelated requests."""
+    if end < start:
+        return {"rotated": True}
+    offset = max(start, end - 256 * 1024)
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read(end - offset)
+    if offset > start:
+        data = data.partition(b"\n")[2]
+    lines = data.decode(errors="replace").splitlines()
+    return dict(
+        truncated=offset > start,
+        counts=admission_wait_counts(lines),
+        samples=admission_wait_samples(lines),
+    )
+
+
+def test_comparison_overlapping_waits(tmp_path):
+    path = tmp_path / "data.log"
+    before = b"data read-index wait failed error=ReadIndexTimeout commit=9 applied=8\n"
+    during = b"data read-index wait failed error=ReadIndexTimeout table=private commit=2 applied=1\n"
+    path.write_bytes(before + during + before)
+    result = overlapping_waits(path, len(before), len(before) + len(during))
+    assert result["samples"] == [
+        ("data read-index wait failed", {"commit": 2, "applied": 1})
+    ]
+    assert result["counts"]["apply_behind"] == 1
+    assert "private" not in json.dumps(result)
+    assert overlapping_waits(path, 20, 0) == {"rotated": True}
+    path.write_bytes(b"x" * 300000 + b"\n" + during)
+    result = overlapping_waits(path, 0, path.stat().st_size)
+    assert result["truncated"] and len(result["samples"]) == 1
+
+
 def test_comparison_counts_internal_scheduling_failures_without_log_payloads(tmp_path):
     path = tmp_path / "data.log"
     path.write_text(
@@ -495,6 +530,9 @@ def test_hourly_comparison(stateful_api):
 
     initial = quiet(0)
 
+    failed_windows = [[] for _ in range(4)]
+    data_path = api._server.data_log_path
+
     def reader(index):
         exact = index == 3
         times, outcomes, routes = defaultdict(Counter), Counter(), Counter()
@@ -517,6 +555,7 @@ def test_hourly_comparison(stateful_api):
                     # a burst of catch-up traffic against a recovering owner.
                     slot = (time.monotonic_ns() - clock[0]) // period + 1
                 route = Counter()
+                offset = data_path.stat().st_size
                 started = time.monotonic_ns()
                 try:
                     response = client.post(url, json=queries[exact], timeout=180)
@@ -525,6 +564,10 @@ def test_hourly_comparison(stateful_api):
                     status = type(exc).__name__
                 finished = time.monotonic_ns()
                 ms = (finished - started + 999999) // 1000000
+                if status != "ok" and len(failed_windows[index]) < 4:
+                    failed_windows[index].append(
+                        (started, finished, status, offset, data_path.stat().st_size)
+                    )
                 routes.update(route)
                 key = next(iter(route)) if status == "ok" else "failed"
                 if not isolated:
@@ -683,6 +726,17 @@ def test_hourly_comparison(stateful_api):
         admission=admission_evidence(api._server.data_log_path),
         outcomes=outcomes,
         routes=route_counts,
+        failed_windows=[
+            dict(
+                reader=index,
+                status=status,
+                start_ms=(started - clock[0]) // 1000000,
+                elapsed_ms=(finished - started + 999999) // 1000000,
+                overlap=overlapping_waits(data_path, offset, end_offset),
+            )
+            for index, windows in enumerate(failed_windows)
+            for started, finished, status, offset, end_offset in windows
+        ],
         initial=initial,
         cuts=cuts,
         final=final,

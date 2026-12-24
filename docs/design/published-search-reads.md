@@ -14,7 +14,7 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | 1492 passed 592/592 optimized timeline reads across 200 replacements. Main returned seven mixed histograms. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1490–1493 passed all candidate reads. Main failed and competing builds invalidated timing. | Resolve baseline comparison failures and qualify release settings. |
+| No avoidable search failures | 1502 had one normal-query 504. 1504 passed 3,260 reads under competing builds. | Attribute the timeout and qualify on an isolated host. |
 | Bounded readers with writer progress | 1495 retired all 1,224 decisions. Peak combined RSS 1.64 GiB. Isolated write cost remains open. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
@@ -952,6 +952,92 @@ failures. Those are attempts, not additional failed client requests.
 - [ ] Measure the write cost at equal offered load on a quiet host.
   Retain the broken controls as correctness evidence. Compare speed
   only on workloads where every arm completed equivalent valid work.
+
+### Main topology and histogram isolation
+
+- [x] 1496 completed 24 topology cases before participant-loss injection
+  raced a local recovery. The HTTP proxy could hold a remote resolution
+  while the co-located recovery worker completed the same decision.
+  At 9a4782d4b8 the trace build can hold that worker before proposal.
+  The test requires an outstanding decision across leader loss, then
+  releases the hold and requires retirement. Run 1497 built the server.
+  Run 1498 passed three participant-loss repetitions and all ten split
+  cases including overtaken copies and unresolved commits.
+- [x] Isolate local capture from the forced exact path before changing
+  scheduling. Run from the repository root on a quiet host with no
+  competing builds and enough disk space for the comparison.
+
+```sh
+(cd zig && zig build antfly-api-hourly-bench --release=fast -Dstatement-timeline=migrate -Dstrip=true -j1 --summary all) > hourly.log 2>&1 &&
+python3 scripts/ci/zig-hourly-phases.py hourly.log
+```
+
+Use 120,000 rows with the same timestamp filter and exclusion as the
+cluster workload. Discard sample zero in each phase. Compare 20 captures
+without execution and ten folds on the last pinned generation. One
+owner has all rows. Sixteen owners have disjoint ranges with up to
+four folds in flight. Repeat the latter while a writer changes the first
+shard to exclude rows. Every fold must still return 5,000 rows in each
+of the original 24 hours. Time includes production fanout and partial
+decoding. The final count check runs outside the timer. Process CPU
+includes maintenance and the writer. Fold CPU sums synchronous worker
+time, which can exceed wall time. These clocks overlap.
+
+This isolates storage and in-process scheduling. It excludes network,
+Raft, metadata routing and response encoding. Compare with cluster
+phase logs separately. Never subtract unrelated percentiles. Report
+median and maximum for these small samples and reserve p99 claims for
+sustained runs.
+
+Run 1499 reached the 100,000-candidate ceiling on the single owner.
+For that case only, the benchmark sets the internal owner window to
+120,000 after planning. Public limits remain unchanged. Runs 1500 and
+1501 passed with the optimized test target. Values below are medians in
+milliseconds, shown in run order.
+
+| Phase | Wall | Process CPU | Fold CPU |
+|---|---:|---:|---:|
+| Acquire one | 0.010 / 0.009 | 0.010 / 0.009 | — |
+| Acquire sixteen | 0.098 / 0.094 | 0.098 / 0.095 | — |
+| Single owner | 158.951 / 159.435 | 158.782 / 159.454 | 158.689 / 159.342 |
+| Sixteen owners | 38.215 / 35.993 | 146.004 / 140.030 | 145.359 / 139.367 |
+| Sixteen with writes | 39.020 / 36.175 | 180.833 / 172.187 | 145.873 / 139.608 |
+
+The writer completed 2,401 and 2,833 individual local replacements
+inside the timed folds. The largest mixed sample was 54.809 ms. The
+fold consumed about four CPU milliseconds per wall millisecond across
+the parallel workers. The workload does not include distributed commit
+ordering or an algebraic index. Host load exceeded the release gate.
+The earlier 21.321 s Debug outlier lacks per-query CPU measurements
+and cannot be attributed to a specific wait from these runs.
+
+### Optimized Raft diagnostics with the 1492 migration binary
+
+- [ ] Resolve the normal-query 504 and repeat on an isolated host.
+  Both diagnostics used the same d3a4dd1333 optimized server, a fresh
+  cluster, 120,000 documents, 16 shards and 1,200 confirmed replacements.
+  Run the comparison fixture with the release size and concurrent workload.
+  These were single-arm diagnostics. Neither qualifies a comparison.
+
+| Run | Correct / attempted | Materialized mean / p99 ms | Exact mean / p99 ms | Batch p99 ms |
+|---|---:|---:|---:|---:|
+| 1502 | 3,262 / 3,263 | 314 / 772 | 596 / 1,690 | 810 |
+| 1504 | 3,260 / 3,260 | 323 / 957 | 549 / 1,867 | 1,007 |
+
+Run 1502 had one 5,247 ms HTTP 504 on the normal route. Its two
+internal read-index timeouts showed 703/704 and 4226/4227 applied
+with 58 and 60 ms budgets. Their relationship to the HTTP error is
+unknown. Run 1503 passed 19 harness tests. The harness now records
+bounded numeric wait samples from the data log during failed reads.
+Those samples may include other requests. Run 1504 passed the result,
+visibility and sentinel checks but failed the compiler overlap gate.
+It cannot clear the failure from 1502.
+
+The local four-worker reduction completed within the target range.
+Distributed costs still require an optimized trace separating owner
+admission, statement capture, execution, and scheduling during replay.
+Local medians and distributed means come from different populations.
+Do not infer a coordination duration by subtracting them.
 
 ### Sustained main diagnostic at d3a4dd1333
 

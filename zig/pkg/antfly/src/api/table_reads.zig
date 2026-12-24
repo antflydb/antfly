@@ -36157,6 +36157,17 @@ fn implementationTests() type {
             try @import("local_search_cohort_test.zig").rankedAggregation(Owner);
         }
 
+        test "hourly statement phase benchmark" {
+            if (!@import("builtin").link_libc or std.c.getenv("ANTFLY_HOURLY_BENCH") == null) return error.SkipZigTest;
+            const Runner = struct {
+                pub fn fold(a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, io: *std.Io.Threaded) ![]PinnedHistogram {
+                    var transfer = local_query_contract.TemporalTransferBudget{};
+                    return pinnedExactHistograms(a, req, readers, &transfer, FanoutIo.fromThreaded(io));
+                }
+            };
+            for ([_]usize{ 1, 16 }) |n| try @import("hourly_statement_bench.zig").run(Runner, n);
+        }
+
         test "aggregation completeness over pinned ranked rows owns candidate keys through allocation failure" {
             const Case = struct {
                 fn run(alloc: std.mem.Allocator) !void {

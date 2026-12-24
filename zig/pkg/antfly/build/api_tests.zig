@@ -1998,6 +1998,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-api-transaction-commit-test", "Run routed transaction commit and entity promotion contracts").dependOn(&run_api_transactions_docid_tests.step);
     // Keep the two-owner regression runnable without compiling every
     // distributed writer and all storage test implementations.
+    const hourly_filters = &.{"hourly statement phase benchmark"};
+    const hourly_tests = b.addTest(.{
+        .name = "api-hourly-statement-bench",
+        .root_module = write_implementation_module,
+        .filters = hourly_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const hourly_run = addFilteredTestRunArtifactWithRuntimeFilters(b, hourly_tests, hourly_filters);
+    hourly_run.setEnvironmentVariable("ANTFLY_HOURLY_BENCH", "1");
+    hourly_run.has_side_effects = true;
+    b.step("antfly-api-hourly-bench", "Measure local statement acquisition and pinned histogram work").dependOn(&hourly_run.step);
+
     const ranked_cohort_filters = &.{ "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency" };
     const ranked_cohort_tests = b.addTest(.{
         .name = "api-ranked-cohort-tests",
