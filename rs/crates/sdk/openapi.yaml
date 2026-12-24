@@ -31201,6 +31201,13 @@ components:
           items:
             type: integer
             format: uint64
+        learner_node_ids:
+          type: array
+          description: Non-voting members still assigned to this group. Separate from the voting peer
+            list.
+          items:
+            type: integer
+            format: uint64
     ClusterDataGroupStatus:
       type: object
       required:

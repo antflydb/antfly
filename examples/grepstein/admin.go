@@ -168,6 +168,8 @@ func adminHandler(cs []explorerCollection, client *http.Client, viewer http.Hand
 	m.HandleFunc("GET /admin.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
 		fmt.Fprintf(w, "globalThis.grepsteinExactKey=%t;\n", ops.exactKey)
+		names, _ := json.Marshal(pdfGenerations)
+		fmt.Fprintf(w, "globalThis.grepsteinGenerations=%s;\n", names)
 		fmt.Fprint(w, adminJS)
 	})
 	m.Handle("/api/operations", ops)
@@ -241,7 +243,7 @@ var publicationActions = []string{"attach", "validate", "promote", "restore"}
 
 func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, error) {
 	c := o.collection
-	if cmd.Pipeline != "" && cmd.Pipeline != "v1" && cmd.Pipeline != "v2" {
+	if cmd.Pipeline != "" && !slices.Contains(pdfGenerations, cmd.Pipeline) {
 		return nil, errOperation
 	}
 	p, _ := selectPipeline(cmd.Pipeline)
@@ -252,7 +254,7 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 		switch cmd.Action {
 		case "overview":
 			out := map[string]any{"collection": c.ID, "reviewer": iapActor(ctx), "jobs": o.jobs != "", "operator": o.operator != "", "text_index": c.TextIndex}
-			for _, name := range []string{"v1", "v2"} {
+			for _, name := range pdfGenerations {
 				pipeline, _ := selectPipeline(name)
 				for _, idx := range []string{pipeline.pages, pipeline.text} {
 					data, err := get("/indexes/" + idx)
@@ -277,7 +279,7 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 				return nil, errOperation
 			}
 			out := map[string]any{}
-			for _, name := range []string{"v1", "v2"} {
+			for _, name := range pdfGenerations {
 				units := "document_units_" + name
 				endpoint := c.tableURL + "/documents/" + url.PathEscape(cmd.ID) + "/artifacts/" + units + "?detail=raw"
 				manifestCtx := ctx
@@ -353,7 +355,13 @@ func (o adminOps) execute(ctx context.Context, cmd operation, write bool) (any, 
 		return nil, errOperation
 	}
 	if slices.Contains(publicationActions, cmd.Action) {
-		if cmd.Pipeline == "" || (cmd.Pipeline == "v1") != (cmd.Action == "restore") {
+		// These jobs are sealed to v2 and only restore v1. Never dispatch
+		// one against a different generation selected for review.
+		target := "v2"
+		if cmd.Action == "restore" {
+			target = "v1"
+		}
+		if cmd.Pipeline != target {
 			return nil, errOperation
 		}
 		return o.cloudJob(ctx, cmd.Action, true)
@@ -521,7 +529,7 @@ func (o adminOps) audit(ctx context.Context, cursor string) (any, error) {
 	}
 	prefix := "ocr:" + reviewHash([]byte(o.collection.Table)) + ":event:"
 	base, _, _ := strings.Cut(o.collection.tableURL, "/tables/")
-	raw, e := corpusRawRequestContext(context.WithValue(ctx, reviewCredential{}, os.Getenv("GREPSTEIN_REVIEW_API_KEY")), o.client, "POST", base+"/tables/"+os.Getenv("GREPSTEIN_REVIEW_TABLE")+"/documents", map[string]any{"from": prefix + cursor, "to": strings.TrimSuffix(prefix, ":") + ";", "exclusive_to": true, "fields": []string{"id", "action", "page", "reviewer", "at", "event"}, "limit": 50}, nil)
+	raw, e := corpusRawRequestContext(context.WithValue(ctx, reviewCredential{}, os.Getenv("GREPSTEIN_REVIEW_API_KEY")), o.client, "POST", base+"/tables/"+os.Getenv("GREPSTEIN_REVIEW_TABLE")+"/documents", map[string]any{"from": prefix + cursor, "to": strings.TrimSuffix(prefix, ":") + ";", "exclusive_to": true, "fields": []string{"id", "action", "page", "reviewer", "at", "event", "verification"}, "limit": 50}, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -673,14 +681,15 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 				state = "unknown"
 			}
 			counts[state]++
-			if state == "accepted" || state == "recovered" {
+			partial := prov["extraction_status"] == "failed_ocr" || object(prov["tasks"])["ocr"] == "partial"
+			if !partial && (state == "accepted" || state == "recovered") {
 				continue
 			}
 			page, _ := prov["page_number"].(float64)
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": prov["extraction_status"] == "failed_ocr", "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": reviewCrop(prov)})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": reviewCrop(prov)})
 		}
 	}
 	if len(docs) < 4 {

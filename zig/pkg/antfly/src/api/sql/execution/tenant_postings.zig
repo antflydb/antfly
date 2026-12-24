@@ -40,6 +40,7 @@ fn save(x: Access, writes: *Writes, key: S, entries: []const S) !void {
     const value = try std.json.Stringify.valueAlloc(x.a, Directory{ .entries = entries }, .{});
     if (value.len > 2 << 20) return error.SqlProgramLimitExceeded;
     try writes.append(x.a, .{ .key = key, .value = value });
+    @import("antfly_local_sources").storage_write_amplification_trace.Process.record(.posting_bytes, key.len + value.len);
 }
 fn posting(x: Access, stream: Stream, term: S) !S {
     return std.fmt.allocPrint(x.a, "{s}i1/p/{s}", .{ stream.prefix, term });
@@ -94,24 +95,40 @@ pub fn candidates(x: Access, query: engine.Query) !S {
         for (try list(x, stream, try posting(x, stream, term))) |key| {
             try x.key(key);
             try ids.put(x.a, key, {});
-            if (ids.count() > 16384) return error.SqlProgramLimitExceeded;
+            if (ids.count() > x.rule().limits.candidates) return error.SqlProgramLimitExceeded;
         }
     }
+    const rows = try hydrate(x, ids.keys());
+    try recheck(x, stream);
+    return rows;
+}
+
+pub fn hydrate(x: Access, keys: []const S) !S {
     var rows: std.ArrayList(u8) = .empty;
+    var scratch = std.heap.ArenaAllocator.init(x.scratchAllocator());
+    defer scratch.deinit();
+    var scoped = x;
+    scoped.a = scratch.allocator();
     var n: usize = 0;
-    for (ids.keys()) |key| {
+    for (keys) |key| {
+        defer _ = scratch.reset(.{ .retain_with_limit = 64 << 10 });
         try x.context.ensureActive();
-        const current = try x.lookup(key, "");
+        const current = try scoped.lookup(key, "");
         if (current.status != 200) continue;
         n += 1;
         if (n >= local.sql_runtime.tenant_retrieval.row_limit) return error.SqlProgramLimitExceeded;
-        var doc = try std.json.parseFromSliceLeaky(Json, x.a, current.body, .{ .parse_numbers = false });
+        var doc = try std.json.parseFromSliceLeaky(Json, scoped.a, current.body, .{ .parse_numbers = false });
         if (doc != .object) return error.Forbidden;
-        try doc.object.put(x.a, "_id", .{ .string = key });
-        try rows.appendSlice(x.a, try std.json.Stringify.valueAlloc(x.a, doc, .{}));
+        try doc.object.put(scoped.a, "_id", .{ .string = key });
+        const line = try std.json.Stringify.valueAlloc(scoped.a, doc, .{});
+        if (x.entry.adaptive_search and rows.items.len + line.len + 1 > engine.partitions.max_bytes) return error.SqlProgramLimitExceeded;
+        try rows.appendSlice(x.a, line);
         try rows.append(x.a, '\n');
     }
+    return rows.items;
+}
+
+pub fn recheck(x: Access, stream: Stream) !void {
     const after = try Stream.open(x);
     if (stream.state.sequence != after.state.sequence or stream.version != after.version or !std.meta.eql(stream.digest, after.digest)) return error.VersionConflict;
-    return rows.items;
 }

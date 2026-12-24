@@ -36,6 +36,8 @@ type TenantGrant struct {
 	// Replicate authorizes an unfiltered local writer to sync and cut over
 	// configured replicas. Only grant this to a dedicated migration worker.
 	Replicate bool `json:"replicate,omitempty"`
+	// Rekey authorizes online SQL identity conversion on enrolled relations.
+	Rekey bool `json:"rekey,omitempty"`
 	// ExportRows permits snapshot pages. RawChanges grants historical images
 	// and tombstones, including deleted keys. WasmJobs permits pure transforms.
 	ExportRows bool `json:"export_rows,omitempty"`

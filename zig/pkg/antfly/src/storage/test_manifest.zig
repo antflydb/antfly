@@ -296,6 +296,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_doc_identity;
     _ = @import("antfly_local_sources").storage_db_doc_set;
     _ = @import("antfly_local_sources").storage_db_document_content_hash;
+    _ = @import("antfly_local_sources").storage_db_document_extraction_merge;
     _ = @import("antfly_local_sources").storage_db_document_mapper;
     _ = @import("antfly_local_sources").storage_db_document_query;
     _ = @import("antfly_local_sources").storage_db_enrichment_artifact_codec;
@@ -304,6 +305,8 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_chunker_stub;
     _ = @import("antfly_local_sources").storage_db_enrichment_config_validation;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_checkpoints;
+    _ = @import("antfly_local_sources").storage_db_enrichment_grounded_page;
+    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_evidence;
     _ = @import("antfly_local_sources").storage_db_enrichment_vector_label_cache;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_extraction;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_extraction_client;

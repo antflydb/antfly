@@ -343,6 +343,8 @@ def _semantic_top_hit(
             {
                 "semantic_search": query,
                 "indexes": [index_name],
+                "hierarchy": {"group_by": {"level": "source"}},
+                "fields": [],
                 "limit": 5,
             },
         )
@@ -374,6 +376,8 @@ def _dense_top_hit(
             {
                 "embeddings": {index_name: vector},
                 "indexes": [index_name],
+                "hierarchy": {"group_by": {"level": "source"}},
+                "fields": [],
                 "limit": 5,
             },
         )
@@ -1203,6 +1207,8 @@ def test_metadata_quorum_leader_discovery_requires_self_confirmation() -> None:
 
 class ThreeByThreeBackupCluster:
     auth_enabled = False
+    data_node_count = 3
+    repair_placements = False
 
     @property
     def data_status_requires_auth(self) -> bool:
@@ -1258,8 +1264,12 @@ class ThreeByThreeBackupCluster:
                 )
                 for port in self.metadata_admin_ports
             ]
-            self.data_ports = list(self.port_reservations.reserve_many(3))
-            self.data_raft_ports = list(self.port_reservations.reserve_many(3))
+            self.data_ports = list(
+                self.port_reservations.reserve_many(self.data_node_count)
+            )
+            self.data_raft_ports = list(
+                self.port_reservations.reserve_many(self.data_node_count)
+            )
             self.data_urls = [f"http://{self.host}:{port}" for port in self.data_ports]
             self.data_api_urls = [
                 antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
@@ -1276,7 +1286,8 @@ class ThreeByThreeBackupCluster:
                 setup.enter_context(path.open("w")) for path in self.metadata_log_paths
             ]
             self.data_log_paths = [
-                self.root / f"data-{node_id}.log" for node_id in range(4, 7)
+                self.root / f"data-{node_id}.log"
+                for node_id in range(4, 4 + self.data_node_count)
             ]
             self.data_log_files = [
                 setup.enter_context(path.open("w")) for path in self.data_log_paths
@@ -1390,6 +1401,7 @@ class ThreeByThreeBackupCluster:
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
                         "initial_placement_backend": "quepaxa",
+                        "repair_placements": self.repair_placements,
                     }
                 )
             )
@@ -1595,7 +1607,7 @@ class ThreeByThreeBackupCluster:
             current = self.metadata_leader_id_once(request_timeout_s=min(1, remaining))
             return None if current is None else self.metadata_public_urls[current - 1]
 
-        for node_id in range(4, 7):
+        for node_id in range(4, 4 + self.data_node_count):
             proof = subprocess.run(
                 [
                     self.cli_binary,
@@ -1735,7 +1747,7 @@ class ThreeByThreeBackupCluster:
 
     def all_data_nodes_registered(self) -> bool:
         self.assert_processes_alive()
-        expected_node_ids = set(range(4, 7))
+        expected_node_ids = set(range(4, 4 + self.data_node_count))
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return False
@@ -1766,10 +1778,10 @@ class ThreeByThreeBackupCluster:
         return False
 
     def fully_replicated_topology(
-        self, table_name: str, *, shard_count: int = 3
+        self, table_name: str, *, shard_count: int = 3, node_ids=range(4, 7)
     ) -> tuple[int, set[int]] | None:
         self.assert_processes_alive()
-        expected_node_ids = set(range(4, 7))
+        expected_node_ids = set(node_ids)
         snapshots = self.metadata_snapshots()
         if any(snapshot is None for snapshot in snapshots):
             return None
@@ -1821,7 +1833,10 @@ class ThreeByThreeBackupCluster:
                 if isinstance(status, dict)
                 and int(status.get("group_id", 0)) in group_ids
             }
-            if self.backend == "quepaxa":
+            # The initial admission file survives voter retirement. When
+            # moving replicas, use the current voter reports for the exact
+            # placement on every catalog replica instead.
+            if self.backend == "quepaxa" and not self.repair_placements:
                 if not all(
                     (
                         self.root
@@ -1833,10 +1848,11 @@ class ThreeByThreeBackupCluster:
                 ):
                     return None
             elif set(statuses) != group_ids or any(
-                status.get("leader_known") is not True
+                status.get("leader_known") is not (self.backend == "raft")
+                or (self.backend == "quepaxa" and not status.get("voter_set_known"))
                 or status.get("voter_count_known") is not True
-                or int(status.get("voter_count", 0)) != 3
-                or int(status.get("healthy_voter_reports", 0)) < 3
+                or int(status.get("voter_count", 0)) != len(expected_node_ids)
+                or int(status.get("healthy_voter_reports", 0)) < len(expected_node_ids)
                 for status in statuses.values()
             ):
                 return None
@@ -2143,7 +2159,7 @@ class ThreeByThreeBackupCluster:
         for attribute in ("data_procs", "metadata_procs"):
             try:
                 stop_processes(list(reversed(getattr(self, attribute))))
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 - rethrow all failures after both roles stop
                 failures.append(error)
             else:
                 setattr(self, attribute, [])
@@ -2300,6 +2316,63 @@ def test_table_backup_restore_round_trip(backup_api):
             timeout_s=60.0,
             interval_s=1.0,
         )
+
+
+def test_portable_restore_reconciles_multiple_indexed_producers(backup_api, tmp_path):
+    table = f"backup_indexed_producers_{time.time_ns()}"
+    backup_api.create_table(table, num_shards=1)
+    for name, field in (("head", "title"), ("parts", "body")):
+        backup_api.put(
+            f"/tables/{table}/artifacts/{name}/enrichment",
+            {
+                "kind": "chunk",
+                "field": field,
+                "chunk_size": 64,
+                "full_text_index": True,
+            },
+        )
+        index = f"{name}_ft"
+        backup_api.create_index(
+            table,
+            index,
+            {"type": "full_text", "field": "text", "sources": [{"artifact": name}]},
+        )
+        backup_api.wait_index_ready(
+            table, index, timeout_s=30, interval_s=0.25, until="complete"
+        )
+
+    def chunks():
+        return backup_api.get(
+            f"/tables/{table}/documents/source?fields=_chunks&artifact_view=seed"
+        )["_chunks"]
+
+    # Deliberately split a short input the configured chunker would keep whole.
+    doc = {"title": "Subject", "body": "abcdefghijklmno"}
+    parts = [
+        {"_chunk_id": 0, "_content": "abcdef", "_start_char": 0, "_end_char": 6},
+        {"_chunk_id": 1, "_content": "ghijklmno", "_start_char": 6, "_end_char": 15},
+    ]
+    backup_api.batch_write(
+        table,
+        inserts={"source": {**doc, "_chunks": {"parts": parts}}},
+        sync_level="full_index",
+    )
+    assert chunks()["parts"] == parts
+    location = _file_location(tmp_path)
+    backup_api.backup_table(
+        table, backup_id="producers", location=location, backup_format="portable"
+    )
+    backup_api.delete_table(table)
+    _wait_until_table_absent(backup_api, table, timeout_s=10, interval_s=0.5)
+    backup_api.restore_table(table, backup_id="producers", location=location)
+    assert wait_until(
+        lambda: _lookup_doc(backup_api, table, "source"), timeout_s=30, interval_s=0.5
+    ), backup_api.debug_logs()
+    assert chunks()["parts"] == parts
+    backup_api.batch_write(
+        table, inserts={"source": {**doc, "tag": "edited"}}, sync_level="full_index"
+    )
+    assert chunks()["parts"] == parts
 
 
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
@@ -2497,6 +2570,7 @@ def test_table_backup_restore_round_trip_managed_chunked_semantic(
                     {
                         "semantic_search": "alpha concept",
                         "indexes": ["semantic_chunked_idx"],
+                        "hierarchy": {"group_by": {"level": "source"}},
                         "limit": 5,
                         "fields": ["title", "_chunks", "_embeddings"],
                     },
@@ -3167,7 +3241,7 @@ def test_three_by_three_automatically_splits_oversized_shard(
         for index, (key, expected) in enumerate(rows.items()):
             endpoint = recovery_endpoints[index % len(recovery_endpoints)]
 
-            def row_matches():
+            def row_matches(endpoint=endpoint, key=key, expected=expected):
                 try:
                     result = session.get(
                         f"{endpoint}/tables/{table}/documents/{key}",

@@ -4047,7 +4047,7 @@ const LocalStandaloneMetadata = struct {
                 return store.sqlPolicyPublicationWorkJson(alloc, group_ids.main_metadata_group_id, after_table_id);
             },
             .policy_definition_mutate => |command| {
-                if (!context.setting_admin) return error.Forbidden;
+                if (!context.setting_admin or (command.enable_on_put and !context.row_policy_install_authority)) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.RowPolicyUnsupported;
                 if (!self.localPolicyPublicationSupported()) return error.RowPolicyUnsupported;
                 if (command.version != 1) return error.InvalidRowPolicyRecord;
@@ -15710,20 +15710,14 @@ fn exerciseStandaloneFkPublicationMode(ordinary: bool, truncate_after: bool, pub
         // The real standalone maintenance hook clears the owner's deferred
         // descriptor only after installed schema/index reconciliation. Do not
         // bypass that serving-read gate to begin the next publication.
-        const published_ranges = try metadata.lifecycle_store.?.listRanges(alloc, group_id);
-        defer metadata.lifecycle_store.?.freeRanges(alloc, published_ranges);
-        const published_tables = try metadata.lifecycle_store.?.listTables(alloc, group_id);
-        defer metadata.lifecycle_store.?.freeTables(alloc, published_tables);
-        const owner_groups = try alloc.alloc(u64, published_ranges.len);
-        defer alloc.free(owner_groups);
-        for (published_ranges, owner_groups) |range, *owner_group| owner_group.* = range.group_id;
-        const summary = try runLocalReplicaRootReconcileHook(&server, .{
-            .metadata_group_id = group_id,
-            .group_ids = owner_groups,
-            .tables = published_tables,
-            .ranges = published_ranges,
-        });
-        try std.testing.expect(summary.indexes_pending == 0);
+        // An accepted repair can still be running after the first pass.
+        const deadline = platform_time.monotonicNs() +| 30 * std.time.ns_per_s;
+        while (true) {
+            const summary = try reconcileStandaloneInitialFkVisible(&metadata, &server, alloc);
+            if (summary.indexes_pending == 0) break;
+            if (platform_time.monotonicNs() >= deadline) return error.StandaloneFkReconcileTimeout;
+            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
     }
     if (!truncate_after) {
         // The surviving table is both an incoming FK borrower and an outgoing
@@ -16421,37 +16415,52 @@ fn nativeTruncateWait(alloc: std.mem.Allocator, metadata: *LocalStandaloneMetada
             if (parent_owners != 0) {
                 const Probe = struct {
                     metadata: *LocalStandaloneMetadata,
-                    calls: usize = 0,
+                    // Lock acquisition may poll cancellation any number of
+                    // times. The staging read first allocates the owned job.
+                    read: std.testing.FailingAllocator,
+                    before_read: bool = false,
+                    after_read: bool = false,
                     contended: bool = false,
                     cancel_after_read: bool = false,
                     fn canceled(ptr: *const anyopaque) bool {
                         const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
-                        self.calls += 1;
-                        if (!self.metadata.mutex.tryLock()) {
+                        // Allow concurrent maintenance to release the lock.
+                        // A callback under our own lock could never acquire it.
+                        if (!lockAtomicUntil(&self.metadata.mutex, platform_time.monotonicNs() +| std.time.ns_per_s)) {
                             self.contended = true;
                             return true;
                         }
                         self.metadata.mutex.unlock();
-                        return self.cancel_after_read and self.calls == 2;
+                        if (self.read.allocated_bytes == 0) {
+                            self.before_read = true;
+                            return false;
+                        }
+                        self.after_read = true;
+                        return self.cancel_after_read;
                     }
                 };
-                var probe: Probe = .{ .metadata = metadata };
                 const authority_request: staging.AuthorityRequest = .{
                     .node_id = metadata.local_node_id,
                     .plan_id = plan_id,
                     .include_plan = true,
                     .owner_group = job.value.plan.external_fk_parents[0].ranges[0].group_id,
                 };
-                const context: antfly.public_api.operation.RequestContext = .{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.canceled } };
-                var authority = try LocalStandaloneMetadata.getRestoreStagingAuthority(metadata, alloc, authority_request, context);
-                defer authority.deinit(alloc);
-                try std.testing.expect(!probe.contended);
-                try std.testing.expectEqual(@as(usize, 2), probe.calls);
-                probe.calls = 0;
-                probe.cancel_after_read = true;
-                try std.testing.expectError(error.Canceled, LocalStandaloneMetadata.getRestoreStagingAuthority(metadata, alloc, authority_request, context));
-                try std.testing.expect(!probe.contended);
-                try std.testing.expectEqual(@as(usize, 2), probe.calls);
+                for ([_]bool{ false, true }) |cancel| {
+                    var probe: Probe = .{ .metadata = metadata, .read = .init(alloc, .{}), .cancel_after_read = cancel };
+                    const context: antfly.public_api.operation.RequestContext = .{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.canceled } };
+                    const counted = probe.read.allocator();
+                    const result = LocalStandaloneMetadata.getRestoreStagingAuthority(metadata, counted, authority_request, context);
+                    if (cancel) {
+                        try std.testing.expectError(error.Canceled, result);
+                    } else {
+                        var authority = try result;
+                        defer authority.deinit(counted);
+                        try std.testing.expect(authority.job_json != null);
+                    }
+                    try std.testing.expect(!probe.contended);
+                    try std.testing.expect(probe.before_read and probe.after_read);
+                    try std.testing.expectEqual(probe.read.allocated_bytes, probe.read.freed_bytes);
+                }
             }
             _ = try reconcileStandaloneInitialFkVisible(metadata, data, alloc);
             return;
@@ -20363,15 +20372,38 @@ test "standalone SQL prepared transactions preserve node-zero ownership and row 
             var arena = std.heap.ArenaAllocator.init(backing);
             defer arena.deinit();
             const a = arena.allocator();
-            const cut = try scopeRead(a, api, null);
-            const backend: scope_types.locks.Backend = .{ .incarnation = cut.incarnation, .id = @splat(@as(u8, if (named) 0xee else 0xed)), .fence = 1 };
-            const connection_id: [32]u8 = @splat(@as(u8, if (named) 'd' else 'f'));
-            const command_frame: scope_types.scopes.Command = .{ .sequence = 1, .nonce = @splat(31), .executor = @splat(32) };
-            const registration: scope_types.scopes.Registration = .{ .lease = .{ .backend = backend, .database = 1, .node = 0, .principal = try scope_types.principalDigest(a, .bootstrap), .expires_at_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms + 60000 }, .connection = connection_id, .nonce = @splat(33), .standalone = true };
-            try scopeMutate(a, api, backend, if (named) 101 else 91, .{ .register = registration });
-            try scopeMutate(a, api, backend, if (named) 102 else 92, .{ .begin = command_frame });
-            const frame: @import("../system_catalog/command_fence.zig").Fence = .{ .backend = backend, .command = command_frame, .database = 1, .principal = registration.lease.principal, .standalone = true };
-            const session = try api.txn_sessions.beginForPrincipalWithSettings(backing, .{ .sync_level = .full_index, .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 0, null, &.{}, connection_id);
+            // A catalog scope alone cannot authorize a session write. Enroll the
+            // durable connection and take its command before publishing BEGIN.
+            const connections = @import("../api/sql/session/connections.zig");
+            const store = api.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
+            const node = api.localSessionNodeId();
+            try std.testing.expectEqual(@as(u64, 0), node);
+            const now = platform_time.realtimeNs() / std.time.ns_per_ms;
+            const connection_id = @import("../api/sql/execution/resource_routing.zig").encode(node, @splat(@as(u8, if (named) 0xee else 0xed)));
+            try connections.create(store, &api.txn_sessions, .{
+                .id = connection_id,
+                .principal = "",
+                .owner_node_id = node,
+                .expires_at_ms = now + 60000,
+                .database = "default",
+                .namespace = "public",
+            }, now);
+            var native: @import("../api/sql/session/command_execution.zig").Native = .{ .server = api, .context = .{} };
+            const controller = try native.controller(connection_id, null);
+            try native.enroll(a, controller, "default");
+            const io = api.sharedApiIo() orelse return error.SqlConnectionUnavailable;
+            var lease = try api.sql_connection_admission.acquire(api.alloc, io, .init(connection_id, ""));
+            defer lease.release(io);
+            var loan = try controller.take(a, @splat(31));
+            errdefer loan.finish(a) catch {};
+            try loan.bind(io, &lease);
+            const frame = loan.fence;
+            const backend = frame.backend;
+            const command_frame = frame.command;
+            const txn_id = antfly.public_api.transactions.newSessionTxnId(node);
+            _ = try connections.mutateWithCommand(store, .{ .begin = .{ .id = connection_id, .expected_revision = 1, .txn_id = txn_id } }, "", node, now, &frame);
+            const session = try api.txn_sessions.beginForPrincipalWithSettingsAndId(backing, .{ .sync_level = .full_index, .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, node, null, &.{}, connection_id, txn_id);
+            _ = try connections.mutateWithCommand(store, .{ .bind = .{ .id = connection_id, .txn_id = txn_id } }, "", node, now, &frame);
             if (named) {
                 try scopeMutate(a, api, backend, 103, .{ .bind = .{ .command = command_frame, .transaction = session.txn_id } });
                 try scopeMutate(a, api, backend, 104, .{ .effect = .{ .command = command_frame, .effect = .{ .backend = backend, .sequence = 1, .nonce = @splat(35), .action = .{ .try_acquire = .{ .resource = @splat(36), .mode = .{ .advisory = .exclusive }, .scope = .{ .transaction = .{ .id = session.txn_id, .subtransaction = 0 } } } } } } });
@@ -20396,26 +20428,24 @@ test "standalone SQL prepared transactions preserve node-zero ownership and row 
                 try std.testing.expect(sql_state.terminal_prepare);
                 const completed = try scopeRead(a, api, backend);
                 try std.testing.expect(completed.scope.?.transaction == null);
-                try scopeMutate(a, api, backend, 105, .{ .fence = .close });
-                for (0..4) |i| {
-                    if ((try scopeRead(a, api, backend)).scope.?.state == .retired) break;
-                    try scopeMutate(a, api, backend, @intCast(106 + i), .close_step);
-                }
-                try std.testing.expectEqual(.retired, (try scopeRead(a, api, backend)).scope.?.state);
-                return;
+            } else {
+                // The private decision uses real table participants independently
+                // of the named prepared cohort exercised below.
+                var coordinator: @import("../api/sql/session/session.zig").Coordinator = .{ .server = api, .identity = &identity, .context = .{ .sql_command_fence = &frame }, .sync_level = .full_index };
+                const owner = ((try api.txn_sessions.readInfo(session.txn_id)) orelse return error.SqlTransactionNotActive).version.owner;
+                const decision = try @import("../api/sql/session/session.zig").Coordinator.commit(&coordinator, .{ .principal = "", .database = "default", .namespace = "public" }, try api.txn_sessions.mutation(a, session.txn_id, owner));
+                try std.testing.expectEqual(.committed, decision.outcome);
+                var sql_state = (try api.txn_sessions.getSqlState(backing, session.txn_id)).?;
+                defer sql_state.deinit(backing);
+                try std.testing.expectEqual(.committed, sql_state.terminal.?);
+                const completed = try scopeRead(a, api, backend);
+                try std.testing.expect(completed.scope.?.transaction == null);
+                try std.testing.expectEqualDeep(command_frame, completed.scope.?.completed.?);
             }
-            var coordinator: @import("../api/sql/session/session.zig").Coordinator = .{ .server = api, .identity = &identity, .context = .{ .sql_command_fence = &frame }, .sync_level = .full_index };
-            const owner = ((try api.txn_sessions.readInfo(session.txn_id)) orelse return error.SqlTransactionNotActive).version.owner;
-            const decision = try @import("../api/sql/session/session.zig").Coordinator.commit(&coordinator, .{ .principal = "", .database = "default", .namespace = "public" }, try api.txn_sessions.mutation(a, session.txn_id, owner));
-            try std.testing.expectEqual(.committed, decision.outcome);
-            var sql_state = (try api.txn_sessions.getSqlState(backing, session.txn_id)).?;
-            defer sql_state.deinit(backing);
-            try std.testing.expectEqual(.committed, sql_state.terminal.?);
-            const completed = try scopeRead(a, api, backend);
-            try std.testing.expect(completed.scope.?.transaction == null);
-            try std.testing.expectEqualDeep(command_frame, completed.scope.?.completed.?);
-            // The private decision used real table participants and remains
-            // separate from the named prepared cohort exercised below.
+            _ = try connections.mutateWithCommand(store, .{ .terminal = .{ .id = connection_id, .txn_id = txn_id } }, "", node, platform_time.realtimeNs() / std.time.ns_per_ms, &frame);
+            try loan.finish(a);
+            try native.awaitRetirement(a, controller);
+            try std.testing.expectEqual(.retired, (try scopeRead(a, api, backend)).scope.?.state);
         }
         fn finishScope(backing: std.mem.Allocator, api: *antfly.public_api.ApiHttpServer) !void {
             var arena = std.heap.ArenaAllocator.init(backing);

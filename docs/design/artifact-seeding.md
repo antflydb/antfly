@@ -336,6 +336,23 @@ Unit-scoped chunks of an extraction's chunk consumers have no per-write
 bound of their own beyond the 65,536 collection limit: they are recorded per
 unit and published with the units the extraction producer streams.
 
+### Portable backups
+
+AFB2 portable backups retain the accepted seed records, bound vectors and
+extraction inventories needed to reuse these outputs after restore.
+Archives containing a `producer_input_batch` require reader version 10, or 11
+for a cohort protected by a row policy. Upgrade restore readers before
+producing those archives. Older archives remain readable. Recovering inputs
+omitted by an older writer requires a fresh export or resubmitting the seeds.
+
+The destination verifies the source and recipe again on replay. Local
+writers bind a seeded asset to its recipe, input and output at export using
+the local publication receipt. Ordered writers record that binding at seed
+acceptance because they do not issue local receipts. The destination checks
+all three against the current state before it can issue a local receipt.
+A changed input, altered output or legacy ordered seed without this binding
+takes the normal local producer path.
+
 ### Rich document extraction
 
 Besides `{ "text": ... }`, a document extraction seed may carry the
@@ -393,7 +410,14 @@ seeded pages. The record stands until a complete seed or `null`
 replaces it, so later regenerations keep the seeded pages. Unit-scoped chunk
 and vector seeds cannot bind in a partial write (`ArtifactSeedNotAccepted`):
 the units they name do not exist yet. Pages the source does not have are
-ignored.
+ignored. A partial seed with `commit_requires: direct_enrichments` rejects
+the entire batch before proposal because the required extraction would
+finish only during replay.
+
+Use an ordinary write to seed an extraction with a configured unit chunker,
+even when supplying just the parent. A direct gate defers child processing
+to replay, which can fetch the original source again. It rejects these
+seeds before admission to preserve the caller's extraction and chunks.
 
 Chunks of an extraction's chunk consumers are unit-scoped: each names its
 unit (`_parent_unit_id`) and may carry its speaker (`_speaker`). They are
@@ -481,13 +505,42 @@ acknowledged before the guards are checked, so a lost race would drop them.
 Writes with trigger receipts are not prepared either: the trigger proof signs
 the encoded body.
 
-Writes carrying explicit seed fields or a seed preparation packet require
-Raft batch protocol 77 on every applying peer. This also covers unprepared
-proposals so an older decoder cannot persist a seed as ordinary source JSON.
-`direct_enrichments` writes are
-leader-prepared already: their packet carries the seeded output beside the
-generated one, and a seeded output is never embedded (window prewarming skips
-it).
+Explicit seed fields, field-mapping declarations and version 1 seed
+preparations require data Raft protocol 77 on every applying peer. This
+includes unprepared proposals so an older decoder cannot persist a seed as
+ordinary source JSON. A direct enrichment packet can carry seeded and
+generated output together. Window prewarming skips seeded output.
+
+A direct write must satisfy every eligible producer before admission.
+A mapping waiting for a missing seed, a deletion requiring asynchronous
+regeneration, or a collection too large to publish inline can leave such a
+producer pending. The leader then rejects the direct write before proposal.
+Use an ordinary write to allow deferred work. Producers that read committed
+context remain asynchronous and cannot by themselves satisfy a direct
+requirement.
+
+Data Raft protocol 87 adds version 2 preparations. The leader uses this
+version for transaction votes with mapped effects, asset origins bound to
+the original recipe and content, writes or deletions of unit chunk seed
+records, and direct packets with seed metadata or external assets. Version 1
+replicas lack the parent-to-child validation for unit records. Direct
+vector-only writes and ordinary mapped writes without these effects keep
+their existing formats. Native restore pages
+that carry a bound origin also require protocol 87.
+
+Unprepared ordered writes keep the original 32-byte asset marker, including
+when replayed after the upgrade. They have no version field to distinguish
+them from older log entries. Portable restore preserves the origin, but
+without a matching publication receipt or bound marker it must revalidate
+through the producer before reusing the output.
+
+The leader checks the actual effects after preparation and before append.
+If they require a newer protocol it retains the packet during negotiation,
+so the upgrade runs no additional inference. The proposal fails before
+append if an applying peer lacks the required decoder. Existing version 1
+ordered votes keep their replay semantics. When upgrading an older
+development build, finish those votes before removing the last field
+mapping. Version 2 keeps the accepted output even across that catalog change.
 
 The leader prepares seeds in three further shapes:
 

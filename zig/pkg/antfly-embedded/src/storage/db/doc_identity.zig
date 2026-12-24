@@ -1404,6 +1404,23 @@ pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void
 /// for admitting a complete portable DB image rather than an identity-only
 /// repair batch.
 pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void {
+    _ = try validatePrimaryDocumentCoverageAndGenerationAlloc(alloc, store, null);
+}
+
+/// Borrow non-primary entries for the duration of the existing coverage
+/// scan. An import can rebuild derived metadata without a second table pass.
+pub const ArtifactObserver = struct {
+    context: *anyopaque,
+    visit: *const fn (*anyopaque, []const u8, []const u8) anyerror!void,
+};
+
+/// Return the latest creation or deletion observed in the validated ordinal
+/// states. The optional summary can be absent on older portable images.
+pub fn validatePrimaryDocumentCoverageAndGenerationAlloc(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    observer: ?ArtifactObserver,
+) !u64 {
     try validateStoreAlloc(alloc, store);
     const identity_stats = try fullStatsFromStore(store);
 
@@ -1413,11 +1430,15 @@ pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_m
         alloc: Allocator,
         txn: *docstore_mod.DocStore.Txn,
         live_documents: u64 = 0,
+        artifacts: ?ArtifactObserver,
+        scratch: std.ArrayListUnmanaged(u8) = .empty,
 
-        fn visit(ctx: ?*anyopaque, key: []const u8, _: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+        fn visit(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
             const self: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            const doc_id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(self.alloc, key)) orelse return .@"continue";
-            defer self.alloc.free(doc_id);
+            const doc_id = (try internal_keys.decodeStoredDocumentRowKeyScratch(&self.scratch, self.alloc, key)) orelse {
+                if (self.artifacts) |sink| try sink.visit(sink.context, key, value);
+                return .@"continue";
+            };
             const ordinal = (try lookupOrdinalTxn(self.alloc, self.txn, doc_id)) orelse return error.InvalidDocIdentity;
             const state = (try lookupStateTxn(self.txn, ordinal)) orelse return error.InvalidDocIdentity;
             if (!state.isLive()) return error.InvalidDocIdentity;
@@ -1425,11 +1446,13 @@ pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_m
             return .@"continue";
         }
     };
-    var coverage = Coverage{ .alloc = alloc, .txn = &txn };
+    var coverage = Coverage{ .alloc = alloc, .txn = &txn, .artifacts = observer };
+    defer coverage.scratch.deinit(alloc);
     const lower = [_]u8{internal_keys.user_namespace};
     const upper = [_]u8{internal_keys.user_namespace + 1};
     try store.scanWithContext(lower[0..], upper[0..], .{}, &coverage, Coverage.visit);
     if (coverage.live_documents != identity_stats.live_ordinals) return error.InvalidDocIdentity;
+    return @max(identity_stats.max_created_generation, identity_stats.max_deleted_generation);
 }
 
 fn validateLiveDirectoryAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: *docstore_mod.DocStore.Txn) !void {

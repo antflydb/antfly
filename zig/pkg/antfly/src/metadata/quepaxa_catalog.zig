@@ -21,12 +21,16 @@ const replicated = @import("../common/replicated_write.zig");
 const sm = @import("../raft/state_machine/mod.zig");
 const adapter = @import("../quepaxa/apply.zig");
 const jobs = @import("job_state.zig");
+const ranked = @import("quepaxa_ranked_sql.zig");
+pub const RankedGate = ranked.Gate;
 const Owner = @import("quepaxa_owner.zig").Owner;
 const topology_protocol = @import("topology_protocol.zig");
 const placement = @import("initial_placement.zig");
 const successor = @import("quepaxa_successor_plan.zig");
 
 pub const application_id = std.mem.readInt(u64, "AFMCATL1", .big);
+/// Scoped to this catalog application. Casts can resolve to routines.
+pub const sql_cast_and_routine_reads: u64 = 1 << 0;
 /// The catalog application's baseline includes table lifecycle decoding and
 /// lake index catalog cleanup, which every table drop must understand.
 pub const table_topology_version = topology_protocol.lake_index_catalog_version;
@@ -53,7 +57,7 @@ fn splitDecoderKey(source_epoch: ?u64) []const u8 {
 }
 
 fn reservedJobAuthorityKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, owner_key) or std.mem.eql(u8, key, restore_placement_key) or
+    return std.mem.eql(u8, key, ranked.key) or std.mem.eql(u8, key, owner_key) or std.mem.eql(u8, key, restore_placement_key) or
         std.mem.eql(u8, key, restore_cancel_placement_key) or std.mem.eql(u8, key, successor_decoder_key) or
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
@@ -150,6 +154,8 @@ pub fn Group(comptime Peer: type) type {
         max_rounds: usize = 128,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
+        ranked_sql: ?*ranked.Gate = null,
+        tenant_profile: ?@import("antfly_local_sources").common_config.TenantProfile = null,
         catalog_mutation_mutex: std.Io.Mutex = .init,
         store_report_lanes: [64]std.Io.Mutex = @splat(.init),
         report_fragment_mutex: std.atomic.Mutex = .unlocked,
@@ -186,10 +192,73 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn readBarrier(self: *Self) !u64 {
+            return self.readBarrierWithCapabilities(0);
+        }
+
+        pub fn readBarrierWithCapabilities(self: *Self, required: u64) !u64 {
             const cfg = self.peer.log.config;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const index = try self.peer.readBarrier(self, entropy.interface(), self.max_entries, self.max_rounds);
+            const index = try self.peer.readBarrierWithCapabilities(self, entropy.interface(), self.max_entries, self.max_rounds, required);
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            return index;
+        }
+
+        /// Configured before mounting the peer listener and immutable until shutdown.
+        pub fn enableRankedProtocol(self: *Self, gate: *ranked.Gate) void {
+            self.ranked_sql = gate;
+            self.peer.config.read_capabilities |= ranked.capability;
+        }
+
+        fn rankedState(self: *Self) !ranked.State {
+            const bytes = try self.store.getJobState(self.peer.alloc, self.peer.log.config.group, ranked.key);
+            defer if (bytes) |b| self.peer.alloc.free(b);
+            return ranked.decode(bytes, self.decoderCapability(1), self.ranked_sql.?.generation);
+        }
+
+        pub fn rankedControl(self: *Self, action: ranked.Action, expected_epoch: ?u64) !ranked.State {
+            const gate = self.ranked_sql orelse return error.ReadCapabilityUnavailable;
+            const io = self.peer.io;
+            // Status observes the same linearizable cut without stopping readers.
+            if (action != .status) try gate.readers.lock(io);
+            defer if (action != .status) gate.readers.unlock(io);
+            const cfg = self.peer.log.config;
+            const cut = try self.readBarrierWithCapabilities(if (action == .activate) ranked.capability else 0);
+            const previous = try self.store.getJobState(self.peer.alloc, cfg.group, ranked.key);
+            defer if (previous) |bytes| self.peer.alloc.free(bytes);
+            const binding = self.decoderCapability(1);
+            const current = try ranked.decode(previous, binding, gate.generation);
+            if (action == .status) return current;
+            if (expected_epoch == null or expected_epoch.? != current.epoch) return error.PrefixChanged;
+            if (action == .drain) {
+                if (current.active) return error.PrefixChanged;
+                return current;
+            }
+            // Advance even on an already disabled group to fence any delayed
+            // activation carrying the previous epoch. The physical cut also
+            // excludes a concurrent mutation between observation and proposal.
+            const next: ranked.State = .{ .epoch = try std.math.add(u64, current.epoch, 1), .active = action == .activate };
+            const value = ranked.encode(binding, gate.generation, next);
+            const digest = if (previous) |bytes| jobs.digest(bytes) else undefined;
+            const entropy: std.Random.IoSource = .{ .io = io };
+            const receipt = try self.proposeAt(cut, entropy.interface().int(u128) | 1, .{ .compare_and_set_job_state = .{
+                .key = ranked.key,
+                .expected_hash = if (previous != null) &digest else "",
+                .value = &value,
+            } });
+            _ = try self.waitForApplied(receipt);
+            if (!std.meta.eql(next, try self.rankedState())) return error.PrefixChanged;
+            return next;
+        }
+
+        pub fn activatedRankedBarrier(self: *Self, verified: u64) !u64 {
+            const cfg = self.peer.log.config;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const index = try self.peer.readActivated(self, entropy.interface(), self.max_entries, self.max_rounds, ranked.capability);
+            if (index == 0) return error.ReadCapabilityUnavailable;
+            if (index != verified) {
+                try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+                if (!(try self.rankedState()).active) return error.ReadCapabilityUnavailable;
+            }
             return index;
         }
 
@@ -231,7 +300,30 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: @import("initial_placement.zig").Backend) !?u64 {
-            return @import("quepaxa_initial_placement.zig").run(self, previous, backend);
+            return @import("quepaxa_initial_placement.zig").run(self, previous, backend, self.tenant_profile);
+        }
+
+        // Check only newly admitted roots. A repair may retain a healthy
+        // voter outside the destination pool to preserve a running majority.
+        // This is local admission at a pinned cut, never a replica apply rule.
+        fn requireSuccessorPlacement(self: *Self, plan: successor.Plan) !void {
+            const profile = self.tenant_profile orelse return;
+            for (profile.placement.overrides) |rule| {
+                if (rule.node_ids.len != 0) break;
+            } else return;
+            const a = self.peer.alloc;
+            const range = (try self.store.getRange(a, plan.metadata_group, plan.group)) orelse return error.InvalidSuccessorPlan;
+            defer @import("table_manager.zig").freeRange(a, range);
+            if (range.table_id != plan.table_id) return error.InvalidSuccessorPlan;
+            var tenant_plan = try @TypeOf(profile).PlacementIndex.init(a, profile);
+            defer tenant_plan.deinit(a);
+            const pool = tenant_plan.pool(range.table_id, range.start_key, range.end_key orelse "");
+            for (plan.successor) |member| {
+                if (tenant_plan.plan.allows(pool, member.node_id)) continue;
+                for (plan.predecessor) |prior| {
+                    if (std.meta.eql(member, prior)) break;
+                } else return error.InvalidSuccessorPlan;
+            }
         }
 
         /// Reserve one plan per predecessor epoch. The receipt of a catalog
@@ -702,6 +794,16 @@ pub fn Group(comptime Peer: type) type {
                 else
                     try self.peer.requireDecoderVersion(version);
             }
+            if (command == .apply_sql_policies) {
+                const policies = @import("antfly_local_sources").system_catalog_policies;
+                const Header = struct { version: u16 = 1 };
+                var header = try std.json.parseFromSlice(Header, self.peer.alloc, command.apply_sql_policies, .{ .ignore_unknown_fields = true });
+                defer header.deinit();
+                if (header.value.version >= policies.writer_barrier_version) {
+                    if (header.value.version != policies.writer_barrier_version or prefix == null) return error.ApplicationDecoderUnavailable;
+                    try self.peer.requireDecoderVersion(topology_protocol.tenant_writer_version);
+                }
+            }
             if (command == .apply_native_return_cutover) {
                 if (prefix == null) return error.WrongCatalogCut;
                 try self.peer.requireDecoderVersion(topology_protocol.native_return_cutover_version);
@@ -710,6 +812,7 @@ pub fn Group(comptime Peer: type) type {
                 if (prefix == null) return error.WrongCatalogCut;
                 const parsed = try successor.Plan.decode(self.peer.alloc, command.reserve_quepaxa_successor);
                 defer parsed.deinit();
+                try self.requireSuccessorPlacement(parsed.value);
                 try self.requireSuccessorDecoder(if (parsed.value.predecessor_epoch > 1)
                     topology_protocol.quepaxa_successor_lineage_version
                 else
@@ -822,6 +925,7 @@ pub fn Voter(comptime Peer: type) type {
             if (!std.meta.eql(log.config, genesis.config)) return error.InvalidReplicaEnrollment;
             if (genesis.pending and log.store.last_lsn != 1) return error.ReplicaAlreadyParticipated;
             self.peer = .{ .io = genesis.io, .alloc = a, .log = log, .transport = executor, .config = config };
+            self.peer.config.read_capabilities = sql_cast_and_routine_reads;
             self.catalog = try Group(Peer).open(&self.peer, store, if (genesis.pending) .enroll else .recover);
             try store.ensureDerivedCatalogIndexes(log.config.group);
         }

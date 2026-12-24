@@ -226,3 +226,56 @@ func TestTenantIndexAndImageResponses(t *testing.T) {
 		t.Fatal(count)
 	}
 }
+
+func TestQueryTenantDocumentsIndexStats(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var q TenantDocumentQuery
+		if r.Method != http.MethodPost || r.URL.Path != "/db/v1/tables/docs/query" || json.NewDecoder(r.Body).Decode(&q) != nil || !q.Indexed || !q.IndexStats || !q.AuditRecall || len(q.Vector) != 2 {
+			t.Errorf("unexpected query %s %s %+v", r.Method, r.URL.Path, q)
+		}
+		if calls == 1 {
+			_, _ = w.Write([]byte(`{"responses":[{"status":200,"table":"docs","hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"t/YQ/MQ","_score":1}]}}],"index_stats":{"generation":3,"sequence":4,"complete":true,"plan":"hbc","secondary":true,"candidates":2,"visible":1,"recall_at_k":0.75}}`))
+		} else {
+			_, _ = w.Write([]byte(`{"responses":[{"status":200,"table":"docs"}],"index_stats":{"plan":"angular","complete":false,"recall_at_k":1}}`))
+		}
+	}))
+	defer server.Close()
+	c, err := NewAntflyClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := TenantDocumentQuery{Vector: []float32{1, 0}, Indexed: true, IndexStats: true, AuditRecall: true}
+	result, err := c.QueryTenantDocuments(t.Context(), "docs", q)
+	if err != nil || len(result.Hits.Hits) != 1 || result.IndexStats.Plan != "hbc" || !result.IndexStats.Secondary || *result.IndexStats.RecallAtK != 0.75 {
+		t.Fatalf("query failed %+v %v", result, err)
+	}
+	if _, err = c.QueryTenantDocuments(t.Context(), "docs", q); err == nil {
+		t.Fatal("accepted unproven ANN")
+	}
+	q.IndexStats = false
+	if _, err = c.QueryTenantDocuments(t.Context(), "docs", q); err == nil || calls != 2 {
+		t.Fatal("invalid recall audit reached server")
+	}
+}
+
+func TestTenantDocumentBoundsProjectionBeforeMarshaling(t *testing.T) {
+	var client AntflyClient
+	// Even the raw field names overflow. Stop before encoding, including
+	// before trying to validate the trailing field.
+	field := strings.Repeat("a", 32769)
+	q := TenantDocumentQuery{Fields: []string{field, field, "\xff"}}
+	if _, err := client.QueryTenantDocuments(t.Context(), "docs", q); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("unbounded projection, got %v", err)
+	}
+}
+
+func TestTenantDocumentNativeText(t *testing.T) {
+	var client AntflyClient
+	for _, q := range []TenantDocumentQuery{{FullText: "red", Text: "blue"}, {FullText: "red", Vector: []float32{1}}, {FullText: "red", Indexed: true}} {
+		if _, err := client.QueryTenantDocuments(context.Background(), "docs", q); err == nil {
+			t.Fatal("accepted ambiguous native query")
+		}
+	}
+}

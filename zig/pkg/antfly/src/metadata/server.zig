@@ -569,14 +569,16 @@ pub const MetadataServer = struct {
     }
 
     pub fn deinitWithDeadline(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
-        self.stopIndexSupervisor();
+        // Join ingress before detaching its callbacks. After the SQL drain,
+        // maintenance must not keep starting ReadIndex waits on a lost quorum.
+        self.stopIngressAndMaintenance(deadline);
+
         if (self.svc.backend_runtime) |runtime| if (runtime.io()) |io| self.index_reconciliation.deinit(io);
-        self.stopRestoreSupervisor();
         self.svc.drainCdcJobs();
         if (self.transition_ops_registration) |*registration| registration.deinit();
         self.transition_ops_registration = null;
         if (self.owned_admin_listener) |listener| {
-            listener.deinitWithDeadline(deadline);
+            listener.deinitStopped();
         }
         if (self.owned_http_runtime) |http_runtime| {
             http_runtime.deinit();
@@ -631,14 +633,15 @@ pub const MetadataServer = struct {
             return err;
         };
         errdefer self.svc.stop();
-        errdefer self.stopIndexSupervisor();
         if (self.owned_admin_listener) |listener| {
             listener.start() catch |err| {
                 std.log.err("metadata server start failed step=admin_listener_start err={}", .{err});
                 return err;
             };
-            errdefer listener.stop();
         }
+        // Keep rollback installed through both owner registrations and job
+        // submissions, including a rejected submission after registration.
+        errdefer self.stopIngressAndMaintenance(runtime_lifecycle.ShutdownDeadline.afterMilliseconds(30_000));
         if (self.index_service_secret) |secret| if (secret.len != 0) {
             const runtime = try self.svc.ensureBackendRuntime();
             if (runtime.threaded_jobs != null and runtime.io() != null) {
@@ -659,7 +662,6 @@ pub const MetadataServer = struct {
             if (runtime.threaded_jobs != null and runtime.io() != null) {
                 self.restore_supervisor_stop.store(false, .release);
                 self.restore_supervisor_owner_id = try runtime.allocOwnerId();
-                errdefer self.restore_supervisor_owner_id = 0;
                 try runtime.durable_jobs.submit(.{
                     .owner_id = self.restore_supervisor_owner_id,
                     .class = .maintenance,
@@ -676,16 +678,26 @@ pub const MetadataServer = struct {
     }
 
     pub fn stopWithDeadline(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
-        if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
-        self.stopIndexSupervisor();
-        self.stopRestoreSupervisor();
+        self.stopIngressAndMaintenance(deadline);
         self.svc.stop();
+    }
+
+    fn stopIngressAndMaintenance(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
+        if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
+        self.restore_supervisor_stop.store(true, .release);
+        self.svc.stopLinearizableReads();
+        self.stopRestoreSupervisor();
+        self.stopIndexSupervisor();
     }
 
     pub fn drainSqlConnections(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
         const api = self.owned_public_http_server orelse return;
         if (api.pgwireStats() == null) return;
         if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
+        // This supervisor can submit session work. Join it before the API
+        // closes that job owner, keeping read barriers open for the actual
+        // SQL drain while the Raft progress driver is still running.
+        self.stopRestoreSupervisor();
         api.drainSqlConnections(deadline) catch |err| {
             std.log.warn("metadata SQL shutdown incomplete err={s}", .{@errorName(err)});
         };
@@ -855,8 +867,10 @@ pub const MetadataServer = struct {
             if (self.owned_public_http_server) |api| api.scheduleSessionMaintenance() catch |err| {
                 if (!metadata_authority.isRetryableError(err)) std.log.warn("metadata local session maintenance deferred err={s}", .{@errorName(err)});
             };
+            if (self.restore_supervisor_stop.load(.acquire)) return;
             if (self.owned_admin_mux) |mux| {
                 if (mux.ensureRestoreLeadershipIfLocalLeader()) |local_leader| {
+                    if (self.restore_supervisor_stop.load(.acquire)) return;
                     if (local_leader) {
                         // Metadata owns the replicated API session keyspace.
                         // Its independent supervisor must renew leases and
@@ -866,9 +880,11 @@ pub const MetadataServer = struct {
                             if (!metadata_authority.isRetryableError(err))
                                 std.log.warn("metadata session maintenance schedule deferred err={s}", .{@errorName(err)});
                         };
+                        if (self.restore_supervisor_stop.load(.acquire)) return;
                         if (mux.public_api.pollRestoreJobsOnce()) |_| {
                             last_unexpected_error = null;
                         } else |err| {
+                            if (self.restore_supervisor_stop.load(.acquire)) return;
                             if (last_unexpected_error == null or last_unexpected_error.? != err)
                                 std.log.err("metadata restore dispatch retry failed err={s}", .{@errorName(err)});
                             last_unexpected_error = err;
@@ -877,6 +893,7 @@ pub const MetadataServer = struct {
                         last_unexpected_error = null;
                     }
                 } else |err| {
+                    if (self.restore_supervisor_stop.load(.acquire)) return;
                     if (metadata_authority.isRetryableError(err)) {
                         last_unexpected_error = null;
                     } else {
@@ -890,6 +907,7 @@ pub const MetadataServer = struct {
             // reset cannot be lost. Periodic reconciliation covers restarts
             // and notifications that never reached this metadata replica.
             self.svc.restore_owner_progress_event.reset();
+            if (self.restore_supervisor_stop.load(.acquire)) return;
             if (self.svc.restore_owner_progress_generation.load(.acquire) != observed_progress) continue;
             self.svc.restore_owner_progress_event.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(250), .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => {},
@@ -903,6 +921,7 @@ pub const MetadataServer = struct {
     fn stopRestoreSupervisor(self: *MetadataServer) void {
         self.restore_supervisor_stop.store(true, .release);
         if (self.restore_supervisor_owner_id != 0) {
+            self.svc.restore_owner_progress_event.set(self.svc.raft.host.http_host.host.deps.io);
             if (self.svc.backend_runtime) |runtime| runtime.durable_jobs.closeOwner(self.restore_supervisor_owner_id);
         }
         self.restore_supervisor_owner_id = 0;
@@ -1103,12 +1122,12 @@ const MetadataAdminHttpRuntime = struct {
     }
 
     pub fn deinit(self: *MetadataAdminHttpRuntime) void {
-        self.deinitWithDeadline(runtime_lifecycle.ShutdownDeadline.afterMilliseconds(30_000));
+        self.stop();
+        self.deinitStopped();
     }
 
-    fn deinitWithDeadline(self: *MetadataAdminHttpRuntime, deadline: runtime_lifecycle.ShutdownDeadline) void {
+    fn deinitStopped(self: *MetadataAdminHttpRuntime) void {
         const alloc = self.alloc;
-        self.stopWithDeadline(deadline);
         self.server.deinit();
         public_api_kernel.deinitHandler(&self.handler);
         self.api_lane_lease.release();
@@ -2042,6 +2061,14 @@ test "metadata server online merge defaults on only for authenticated native dep
 }
 
 test "metadata server can expose admin listener endpoints" {
+    try exerciseMetadataAdminListener(false);
+}
+
+test "metadata server joins the admin listener and retires its owner if supervisor startup fails" {
+    try exerciseMetadataAdminListener(true);
+}
+
+fn exerciseMetadataAdminListener(reject_supervisor: bool) !void {
     const raft_engine = @import("raft_engine");
     const metadata_http_client = @import("http_client.zig");
     const std_http_executor = @import("../raft/transport/std_http_executor.zig");
@@ -2154,6 +2181,22 @@ test "metadata server can expose admin listener endpoints" {
     try std.testing.expect(public_cfg.session_executor.?.ptr == server.svc.raft.host.http_host.request_executor.ptr);
     try std.testing.expect(public_cfg.session_router != null);
     try std.testing.expect(public_cfg.session_router.?.ptr == @as(*anyopaque, @ptrCast(server.svc)));
+    if (reject_supervisor) {
+        // Decline the restore coordinator after both HTTP listeners bound.
+        // Its owner has been registered, but the lane never took the job.
+        server.index_service_secret = null;
+        const runtime = try server.svc.ensureBackendRuntime();
+        const lane = runtime.threaded_jobs.?;
+        lane.accepting.store(false, .release);
+        defer lane.accepting.store(true, .release);
+        const owner_id = runtime.next_owner_id.load(.acquire);
+        try std.testing.expectError(error.BackendRuntimeShuttingDown, server.start());
+        try std.testing.expectEqual(owner_id + 1, runtime.next_owner_id.load(.acquire));
+        try std.testing.expectEqual(.joined, server.owned_admin_listener.?.listener_task.state);
+        try std.testing.expectEqual(0, server.restore_supervisor_owner_id);
+        try std.testing.expectError(error.BackgroundOwnerClosed, runtime.durable_jobs.pauseOwner(owner_id));
+        return;
+    }
     try server.start();
 
     _ = try server.svc.ensureMetadataReplica(.{
