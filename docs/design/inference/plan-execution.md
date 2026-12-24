@@ -4153,6 +4153,108 @@ aborts; that change was not kept. The switch stays because
 decode with it. For Gemma 4 the per-kernel table comes from
 `ANTFLY_METAL_TRACE_ENCODER_TIMING_SCOPES=1`.
 
+### The F32 tile against llama.cpp, the eight-row pair and the image tower's frames, 2026-12-24
+
+**The F32-tile K/V pair stays opt-in.** It was run against llama.cpp
+the way the CUDA prefill was requalified: 64 greedy tokens with the end
+of turn ignored, llama-server fed our prompt ids, on the 13 prompts of
+the long set (28 to 3,477 tokens) and the 16 of the short set, the
+switch off and on (M4 Max, ReleaseFast CLI, llama.cpp alone on the
+device for its half). A margin is our logit for our token less our
+logit for llama.cpp's, from a raw re-prefill of the prompt and the
+common prefix; the logit error is, over llama.cpp's five most likely
+first tokens, the largest difference between our logit gap to the top
+token and its log-probability gap, averaged over prompts.
+
+| A4B | Exact | Exact or to end of turn | First token | Logit error |
+|-----|-------|-------------------------|-------------|-------------|
+| long set, ordered pair | 4/13 | 8/13 | 13/13 | 0.280 |
+| long set, F32 tile | 3/13 | 7/13 | 13/13 | 0.267 |
+| short set, either | 12/16 | 14/16 | 16/16 | 0.040 |
+
+The tile loses the 3,477-token prompt, which the ordered pair matches
+for all 64 tokens: token 9, margin -0.068. It moves no other count. The
+four other prompts that leave llama.cpp before an end of turn do so at
+the same token either way, each within 0.4 of a tie (113 tokens: token
+10, 0.139 both; 304: token 15, 0.011 and 0.066; 468: token 17, 0.064
+and 0.036; 797: token 22, -0.118 and 0.013; 1,457: token 63, 0.091 and
+-0.378), and at 1,871 tokens the two arms part at token 60, after both
+left llama.cpp at an end of turn. The short set's prompts are under 128
+rows, so the tile is not selected and their logits are bit-identical.
+E2B and E4B never select it: their first-token logits are bit-identical
+with the switch on over all 29 prompts each (E2B 10/13 and 13/13, 14/16
+and 16/16; E4B 10/13 and 12/13, 12/16 and 16/16; logit error 0.002 to
+0.004). One count lower is the rule's "leave it opt-in", so the ordered
+pair is still the default at every row count.
+
+**An eight-row ordered pair was built and dropped.** The same two
+chains over two sets of four rows a thread (half the nibble decodes a
+row, the bit-for-bit test passing at 21 and 32 rows) made the A4B long
+request 110 ms slower, 3,700 and 3,706 ms against 3,589 with four rows
+in one Debug build (the device's time does not depend on the build).
+
+**A4B's decode attention at 3,486 keys reads each key and value once.**
+A threadgroup of the hd256 pair stage loads a key block and a value
+block once for both query heads of the pair, and the global layers'
+stage takes one key head for all of its query heads, so the 353 MB a
+token is one pass; nothing was changed.
+
+**The image tower's first and last frames.** A chained tower now opens
+its first frame before the patch projection, so the projection and the
+position rows are encoded into it instead of waiting for ten command
+buffers (`ANTFLY_METAL_GEMMA4_VISION_LEAD_FRAME=0` restores them), and
+when the projected rows stay on the device its last layer's frame is
+streamed and kept open for the pooling and projection, with the wait
+left to the runtime (`ANTFLY_METAL_GEMMA4_VISION_DEFER_WAIT=0` restores
+the two frames and their waits). The projector's release, the prompt's
+tokenizing and the token lookup then run while the device finishes the
+tower. E2B's prefill frame starts 149.0 ms after the request's first
+command buffer instead of 153.8 (ReleaseFast,
+`ANTFLY_METAL_TRACE_COMMAND_BUFFERS=1`): the tower ends 3.4 ms sooner
+and the prefill frame follows it 1.4 ms closer. What is left after the
+tower is 2.8 ms: the token lookup's buffer is committed 7 ms before the
+tower ends, but the host does not get it back until the tower is done
+(the queue appears to report its buffers complete in commit order), and
+only then scales the embeddings, copies the image rows (0.6 ms in two
+buffers), and encodes and schedules the prefill frame (2.2). Closing it needs those three operations encoded
+into the prefill frame and that frame submitted behind the tower. The
+5.3 ms of PNG decode, resize and patch rows ahead of the first command
+buffer is untouched: nothing in this path has a thread pool to hand the
+resize to.
+
+HTTP round trips (ms, median of ten after three warm-ups, one server at
+a time in the order before, after, llama.cpp, llama.cpp, after, before;
+load average 1.2 to 2.2; one ReleaseFast build, "before" being it with
+both switches at 0, which is the tree before this change). llama.cpp
+was in its fast state throughout.
+
+| Request | Before | After | llama.cpp |
+|---------|--------|-------|-----------|
+| E2B, 21 tokens | 394.0, 398.0 | 395.0, 396.0 | 440.0, 443.0 |
+| E2B, 3,483 tokens | 920.0, 922.0 | 918.5, 922.0 | 941.0, 942.0 |
+| E2B, image | 412.0, 413.0 | 406.5, 408.5 | 407.0, 407.0 |
+| E4B, 21 tokens | 766.0, 770.0 | 773.5, 770.0 | 743.0, 744.0 |
+| E4B, 3,483 tokens | 2,416.0, 2,404.0 | 2,419.5, 2,401.5 | 2,417.0, 2,417.0 |
+| E4B, image | 674.0, 682.5 | 672.0, 678.0 | 672.5, 673.0 |
+| A4B, 25 tokens | 649.0, 648.0 | 650.0, 659.5 | 665.0, 667.5 |
+| A4B, 3,487 tokens | 3,579.5, 3,573.0 | 3,585.5, 3,570.5 | 3,376.5, 3,373.5 |
+| A4B, image | 968.0, 974.5 | 965.0, 967.0 | 1,046.0, 1,044.0 |
+
+The E4B rows are a second pass; the first had a disturbed stretch
+(llama.cpp's image at 666 and 685, ours at 670.5 and 693.5). With
+`ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE=1` the A4B long request took
+3,401.5 and 3,449.0. A second pass of E2B's image request alone, 20
+requests a server: 419.0 and 415.0 before, 410.0 and 409.0 after,
+llama.cpp 409.0 and 412.0. E2B's image request is level with llama.cpp,
+not ahead; A4B's long request is 6% behind as before. Ids are the same
+before and after on every row and on a 1,070-token prompt, and with
+`ANTFLY_GEMMA4_GENERATION_IMAGE_HOST=1`, which reads the rows back.
+Footprint after the image phase and peak (MB): E2B 890 to 1,138 /
+1,535 to 1,537 before, 1,138 / 1,522 to 1,535 after; E4B 1,767 / 2,148
+to 2,153 and 1,752 / 2,148 to 2,261; A4B 3,121 to 3,202 / 3,283 to
+3,328 and 2,955 to 2,969 / 3,329 to 3,389. Test: "a tower lead frame is
+cancelled once unless the tower takes it".
+
 ## Not done
 
 - **Memory on Metal against the references** (see Process memory
@@ -4288,7 +4390,13 @@ decode with it. For Gemma 4 the per-kernel table comes from
   on some prompts; the rest is prefill attention and norms and the
   decode step's attention at 3,486 keys. E2B's image request has 18.6 ms
   of idle device around the tower, itemized in A4B's long request and
-  E2B's image request by stage.
+  E2B's image request by stage. The tile lost one long prompt of 13
+  against llama.cpp and stays opt-in, and the tower's first and last
+  frames gave back 4.8 ms of the idle device, which makes E2B's image
+  request level with llama.cpp; the 2.8 ms between the tower and the
+  prefill frame and the host's 5.3 ms ahead of it are what is left (see
+  The F32 tile against llama.cpp, the eight-row pair and the image
+  tower's frames).
 - **Resident models.** Qwen4's single-token decode runs through a plan
   (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
   request registers its step with `CudaCompute` and the plan calls its 42
