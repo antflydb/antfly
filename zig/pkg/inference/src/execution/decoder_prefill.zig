@@ -60,18 +60,23 @@ pub fn idleChunkCeiling(
         config.sliding_window == 512 and
         !config.gemma4_mtp_assistant)
     {
-        // E4B. Activations are bounded by the chunk, not the prompt: a
-        // 3,482-token prompt peaks at 2,339 MB as 2,048-row chunks and 1,915
-        // as 1,024-row chunks, for 5 to 35 ms of a 2.4 s request, which
-        // still leads llama.cpp's 512-row batches. The single-request
-        // budget still admits the largest affordable chunk below this.
+        // E4B. Activations are bounded by the chunk, not the prompt: the
+        // process peaks at 2,354 MB after a 3,482-token prompt and an image
+        // as 2,048-row chunks, 2,137 as 1,536-row chunks and 1,938 as
+        // 1,024-row chunks, and the long request takes 2,370, 2,397 and
+        // 2,420 ms against 2,416 for llama.cpp's 512-row batches. 1,536
+        // rows is the bound that keeps the request ahead. The
+        // single-request budget still admits the largest affordable chunk
+        // below this.
         if (config.hidden_size == 2560 and config.num_hidden_layers == 42 and
             config.intermediate_size == 10240 and config.num_kv_shared_layers == 18 and !config.usesMoe())
-            return @min(ceiling, metalQualifiedIdleRows());
+            return @min(ceiling, metalQualifiedIdleRows(1536));
         return @min(ceiling, 512);
     }
-    // E2B on Metal, by the same measurement: 1,800 MB against 1,531.
-    if (backend == .metal and gemma4E2bGeometry(config)) return @min(ceiling, metalQualifiedIdleRows());
+    // E2B on Metal takes the bound the CUDA plan uses: 1,776 MB becomes
+    // 1,509 for 14 ms of a 920 ms request, 45 ms ahead of llama.cpp.
+    if (backend == .metal and gemma4E2bGeometry(config))
+        return @min(ceiling, metalQualifiedIdleRows(@import("gemma4_native_plan.zig").Geometry.idle_prefill_rows));
     // Gemma4 E2B CUDA evidence currently selects the fixed 512-row schedule.
     // A forced 2051-row pass triggered a >2 GiB deferred-free drain, while
     // balanced 411-row and 513-row candidates were both slower. Keep the
@@ -101,13 +106,11 @@ fn gemma4E2bGeometry(config: gpt_arch.Config) bool {
 }
 
 /// Rows an idle scheduler gives one prefill chunk of a qualified Gemma 4
-/// geometry on Metal: the bound the CUDA plan uses.
-/// `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS=2048` restores the larger chunk;
-/// an explicit request chunk is not bounded by either.
-fn metalQualifiedIdleRows() usize {
-    const rows = platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS") orelse
-        @import("gemma4_native_plan.zig").Geometry.idle_prefill_rows;
-    return @max(rows, 1);
+/// geometry on Metal. `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS=2048`
+/// restores the larger chunk; an explicit request chunk is not bounded by
+/// either.
+fn metalQualifiedIdleRows(measured: usize) usize {
+    return @max(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS") orelse measured, 1);
 }
 
 /// Resolve the native physical row bound for text and prepared embeddings.
@@ -3223,7 +3226,7 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
     e4b.num_hidden_layers = 42;
     e4b.intermediate_size = 10240;
     e4b.num_kv_shared_layers = 18;
-    try std.testing.expectEqual(@as(usize, 1024), idleChunkCeiling(.metal, e4b, 4096));
+    try std.testing.expectEqual(@as(usize, 1536), idleChunkCeiling(.metal, e4b, 4096));
     try std.testing.expectEqual(@as(usize, 128), idleChunkCeiling(.metal, e4b, 128));
     try std.testing.expectEqual(
         @as(usize, 512),
