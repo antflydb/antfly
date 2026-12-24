@@ -23405,7 +23405,7 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
-        return self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, null);
+        return self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, .{}, null);
     }
 
     fn commitIdentifiedBatch(
@@ -23414,6 +23414,7 @@ pub const ProvisionedTableWriteSource = struct {
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
+        deadline: @import("antfly_local_sources").api_table_write_source.RequestDeadline,
         identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
     ) !distributed_txn.CommitOutcome {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
@@ -23421,8 +23422,18 @@ pub const ProvisionedTableWriteSource = struct {
             (tables[0].writes.len == 0 and tables[0].deletes.len == 0 and tables[0].transforms.len == 0))
             return error.IdentifiedBatchUnsupported;
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        return (try self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, identity)) orelse
+        return (try self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, deadline, identity)) orelse
             error.IdentifiedBatchUnsupported;
+    }
+
+    /// Routing is read-only and precedes proposal admission. Cancellation here
+    /// is a definite not-applied outcome, distinct from a cancellation after
+    /// admission, whose write outcome could be uncertain.
+    fn preDispatchRoutingError(err: anyerror) anyerror {
+        return switch (err) {
+            error.Canceled, error.Cancelled => error.PreDispatchCanceled,
+            else => err,
+        };
     }
 
     fn commitRoutedSingleGroupBatch(
@@ -23431,6 +23442,7 @@ pub const ProvisionedTableWriteSource = struct {
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
+        deadline: @import("antfly_local_sources").api_table_write_source.RequestDeadline,
         identity: ?@import("antfly_local_sources").api_operation.ShardWriteIdentity,
     ) !?distributed_txn.CommitOutcome {
         if (tables.len == 0) return .{ .committed = .{ .participant_count = 0 } };
@@ -23440,13 +23452,17 @@ pub const ProvisionedTableWriteSource = struct {
 
         var budget = self.catalog.budget(null);
         budget.deadline_ns = budget.nowNs() +| write_routing_snapshot_timeout_ns;
+        // A caller deadline (for example X-Antfly-Timeout-Ms) caps routing,
+        // including an authoritative recheck, in the catalog's clock.
+        const request_deadline: table_catalog.RoutingBudget = .{ .deadline_ns = deadline.ns, .io = deadline.io };
+        if (self.catalog.deadlineFrom(request_deadline)) |caller| budget.deadline_ns = @min(budget.deadline_ns.?, caller);
         budget.cancellation = cancellation;
-        var routing = (try table_catalog.tableRoutingSnapshotForWriteWithBudget(
+        var routing = (table_catalog.tableRoutingSnapshotForWriteWithBudget(
             alloc,
             self.catalog,
             table_req.table_name,
             budget,
-        )) orelse return null;
+        ) catch |err| return preDispatchRoutingError(err)) orelse return null;
         defer routing.deinit(alloc);
         if (routing.execution == .native_local) return null;
 
@@ -23486,15 +23502,15 @@ pub const ProvisionedTableWriteSource = struct {
                 };
             }
         };
-        var selection = try Selection.resolve(&routing, table_req, budget);
+        var selection = Selection.resolve(&routing, table_req, budget) catch |err| return preDispatchRoutingError(err);
         var authoritative: ?table_catalog.AuthoritativeTableRoutingSnapshot = null;
         defer if (authoritative) |*value| value.deinit(alloc);
         if (identity) |identified| if (!routing.authoritative and !selection.matches(identified.group)) {
             // The observed projection can predate a split or merge that moved
             // these keys into the named group. Only an authoritative
             // disagreement may reject an identified batch.
-            authoritative = (try table_catalog.captureTableRouting(alloc, self.catalog, table_req.table_name, budget, true)) orelse return null;
-            selection = try Selection.resolve(&authoritative.?, table_req, budget);
+            authoritative = (table_catalog.captureTableRouting(alloc, self.catalog, table_req.table_name, budget, true) catch |err| return preDispatchRoutingError(err)) orelse return null;
+            selection = Selection.resolve(&authoritative.?, table_req, budget) catch |err| return preDispatchRoutingError(err);
         };
         const route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot = if (authoritative) |*value| value else &routing;
         const route = switch (selection) {
@@ -23505,7 +23521,17 @@ pub const ProvisionedTableWriteSource = struct {
         // The key names the shard that owns the write, and its digest binds
         // that group, so retrying it unchanged can never apply.
         if (identity) |identified| if (identified.group != route.group_id) return error.ShardWriteIdentityMismatch;
-        const fence = route_snapshot.fenceForRoute(route);
+        var fence = route_snapshot.fenceForRoute(route);
+        // Proposal admission inherits the tighter of the route and caller
+        // deadlines, so the write cannot outlive the request.
+        if (deadline.ns != null) {
+            const route_deadline = self.catalog.routeFenceDeadline(fence);
+            const caller = self.catalog.deadlineFrom(request_deadline);
+            if (route_deadline == null or (caller != null and caller.? < route_deadline.?)) {
+                fence.admission_deadline_ns = deadline.ns;
+                fence.admission_deadline_io = deadline.io;
+            }
+        }
 
         const batcher = self.raft_batcher orelse return null;
         const req: db_mod.types.BatchRequest = .{
@@ -66951,3 +66977,10 @@ pub const executeBackupPinControl = @import("antfly_local_sources").storage_db_b
 pub const RestoreTerminalAdmission = local_write_contract.RestoreTerminalAdmission;
 
 pub const exportPortableBackupShardWithSeal = @import("antfly_local_sources").api_local_table_writes.exportPortableBackupShardWithSeal;
+
+test "identified batch routing cancellation is a distinct not-applied outcome" {
+    try std.testing.expectEqual(error.PreDispatchCanceled, ProvisionedTableWriteSource.preDispatchRoutingError(error.Canceled));
+    try std.testing.expectEqual(error.PreDispatchCanceled, ProvisionedTableWriteSource.preDispatchRoutingError(error.Cancelled));
+    // Other routing failures keep their identity.
+    try std.testing.expectEqual(error.DeadlineExceeded, ProvisionedTableWriteSource.preDispatchRoutingError(error.DeadlineExceeded));
+}

@@ -103,15 +103,35 @@ def narrows_runtime_selection(runtime_args: list[str]) -> bool:
     return False
 
 
+def statically_disabled(condition) -> bool:
+    """Whether an `if:` can never run, as a YAML boolean or an expression."""
+    if condition is False:
+        return True
+    if not isinstance(condition, str):
+        return False
+    text = condition.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    return text in {"false", "0", "''", '""', "null"}
+
+
+def advisory(entry: dict) -> bool:
+    """A job or step whose failure cannot fail the workflow."""
+    return entry.get("continue-on-error") in {True, "true", "${{ true }}"}
+
+
 def workflow_targets(root: Path) -> set[str]:
     runs = []
     for path in sorted((root / ".github/workflows").glob("*.y*ml")):
         for job in yaml.safe_load(path.read_text()).get("jobs", {}).values():
-            if job.get("if") is False:
+            if statically_disabled(job.get("if")) or advisory(job):
                 continue
             for step in job.get("steps", []):
-                if isinstance(step.get("run"), str) and step.get("if") is not False:
-                    runs.append(step["run"])
+                if not isinstance(step.get("run"), str):
+                    continue
+                if statically_disabled(step.get("if")) or advisory(step):
+                    continue
+                runs.append(step["run"])
 
     # Follow the repo's specific CI entry points, including the selected
     # subcommand. A standalone script or an unused Make target proves nothing.

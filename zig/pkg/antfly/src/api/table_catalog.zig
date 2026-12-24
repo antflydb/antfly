@@ -1506,16 +1506,21 @@ pub fn resolveGroupForKeyFromRanges(
     ranges: []const *const metadata_table_manager.RangeRecord,
     key: []const u8,
 ) ?u64 {
-    // Ranges are sorted by start key. The predecessor is the only possible
-    // owner, including at an exact split boundary or in a keyspace gap.
+    const index = rangeIndexForKey(ranges, key) orelse return null;
+    return ranges[index].group_id;
+}
+
+/// The range owning `key` in ranges sorted by start key, in O(log n). The
+/// predecessor is the only possible owner, including at an exact split
+/// boundary or in a keyspace gap.
+fn rangeIndexForKey(ranges: []const *const metadata_table_manager.RangeRecord, key: []const u8) ?usize {
     const upper = std.sort.upperBound(*const metadata_table_manager.RangeRecord, ranges, key, struct {
         fn compare(needle: []const u8, range: *const metadata_table_manager.RangeRecord) std.math.Order {
             return std.mem.order(u8, needle, range.start_key);
         }
     }.compare);
     if (upper == 0) return null;
-    const range = ranges[upper - 1];
-    return if (rangeContainsKey(range.*, key)) range.group_id else null;
+    return if (rangeContainsKey(ranges[upper - 1].*, key)) upper - 1 else null;
 }
 
 test "distributed txn routes sorted boundary keys and rejects gaps" {
@@ -1552,11 +1557,9 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     }
 
     pub fn resolveRouteForKey(self: *const @This(), key: []const u8) ?CatalogGroupRoute {
-        for (self.ranges) |range| {
-            if (!rangeContainsKey(range.*, key)) continue;
-            return self.routeForRange(range);
-        }
-        return null;
+        // Ranges are sorted by start key when the snapshot is captured.
+        const index = rangeIndexForKey(self.ranges, key) orelse return null;
+        return self.routeForRange(self.ranges[index]);
     }
 
     pub fn routeForRange(self: *const @This(), range: *const metadata_table_manager.RangeRecord) CatalogGroupRoute {

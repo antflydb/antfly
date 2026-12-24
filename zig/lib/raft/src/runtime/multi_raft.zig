@@ -48,6 +48,12 @@ pub const RuntimeConfig = struct {
     snapshot_transport_completion_timeout_ms: u64 = 10 * 60_000,
     max_pending_apply_tasks: usize = std.math.maxInt(usize),
     max_pending_apply_bytes: usize = std.math.maxInt(usize),
+    /// Per-group ceiling on queued apply work while that group's head task is
+    /// blocked (backing off on placement or admission). Ready batches that
+    /// would add apply work past it stay in the Raft log instead of being
+    /// cloned into the queue; healthy groups keep the global capacity.
+    max_blocked_group_apply_tasks: usize = 16,
+    max_blocked_group_apply_bytes: usize = 16 * 1024 * 1024,
     max_pending_persistence_tasks: usize = 4,
     max_pending_persistence_bytes: usize = 16 * 1024 * 1024,
     max_single_persistence_bytes: usize = 64 * 1024 * 1024,
@@ -202,6 +208,9 @@ pub const HostMetrics = struct {
     snapshot_admission_denials: usize = 0,
     transport_queue_denials: usize = 0,
     apply_queue_denials: usize = 0,
+    /// Ready batches deferred because their group is blocked and already holds
+    /// its per-group share of queued apply work.
+    blocked_group_apply_denials: usize = 0,
     oversized_outbound_ready_rejections: usize = 0,
     oversized_apply_ready_rejections: usize = 0,
     snapshot_compaction_requests: usize = 0,
@@ -272,6 +281,16 @@ const ReadyRecoveryAttempt = struct {
 };
 
 const max_apply_retry_backoff: u8 = 4;
+
+/// Queued apply work of one group, maintained as tasks enter and leave
+/// `pending_apply` so admission never rescans the queue.
+const ApplyGroupLoad = struct {
+    tasks: usize = 0,
+    bytes: usize = 0,
+    /// The group's head task failed with a blocked error and has not since
+    /// applied or made productive progress.
+    blocked: bool = false,
+};
 
 const PendingApplyTask = struct {
     // Scratch links rebuilt before each drain; retained task ownership does not
@@ -568,6 +587,8 @@ pub const MultiRaft = struct {
     oldest_pending_persistence_ns: std.atomic.Value(u64) = .init(0),
     persistence_wake: ?storage_iface.PersistenceWake = null,
     apply_group_heads: std.AutoHashMapUnmanaged(core.types.GroupId, usize) = .empty,
+    apply_group_loads: std.AutoHashMapUnmanaged(core.types.GroupId, ApplyGroupLoad) = .empty,
+    pending_apply_bytes: usize = 0,
     apply_cursor: usize = 0,
     pending_snapshot_bytes: std.atomic.Value(usize) = .init(0),
     snapshot_admission_denials: std.atomic.Value(usize) = .init(0),
@@ -619,6 +640,7 @@ pub const MultiRaft = struct {
         for (self.pending_apply.items) |*task| task.deinit(self.alloc);
         self.pending_apply.deinit(self.alloc);
         self.apply_group_heads.deinit(self.alloc);
+        self.apply_group_loads.deinit(self.alloc);
         self.oversized_ready_scratch.deinit(self.alloc);
         self.recovery_permits.deinit(self.alloc);
         var snapshot_candidates = self.snapshot_candidates.valueIterator();
@@ -1560,8 +1582,9 @@ pub const MultiRaft = struct {
                 const apply_bytes = pressure.snapshot_bytes +| pressure.committed_entry_bytes +| approxReadStatesSize(pending.ready.read_states);
                 const outbound_admitted = self.hasOutboundCapacity(outbox.len() +| pressure.message_count, outbox.approxBytes() +| pressure.message_bytes) or
                     (self.pending_outbox.isEmpty() and outbox.isEmpty() and pressure.message_count <= self.cfg.max_pending_outbound_messages);
-                const apply_admitted = self.hasApplyCapacity(apply_tasks, apply_bytes) or
-                    (self.pending_apply.items.len == 0 and apply_tasks <= self.cfg.max_pending_apply_tasks);
+                const apply_admitted = self.blockedGroupHasApplyCapacity(group_id, apply_tasks, apply_bytes) and
+                    (self.hasApplyCapacity(apply_tasks, apply_bytes) or
+                        (self.pending_apply.items.len == 0 and apply_tasks <= self.cfg.max_pending_apply_tasks));
                 if (outbound_admitted and apply_admitted) {
                     pending.operation.complete() catch |err| {
                         pending.failure = err;
@@ -1600,7 +1623,10 @@ pub const MultiRaft = struct {
             defer core.message.freeMessages(self.alloc, heartbeats);
             try outbox.appendMessages(self.alloc, group_id, pending.incarnation, heartbeats);
             var reads_progressed = false;
-            if (pending.kind != .ready and self.hasApplyCapacity(1, approxReadStatesSize(grp.raw_node.raft.read_states.items))) {
+            const read_bytes = approxReadStatesSize(grp.raw_node.raft.read_states.items);
+            if (pending.kind != .ready and self.hasApplyCapacity(1, read_bytes) and
+                self.blockedGroupHasApplyCapacity(group_id, 1, read_bytes))
+            {
                 const reads = try grp.raw_node.takeDurableReadStates(self.alloc, pending.operation.durable_index);
                 defer {
                     for (reads) |*read| read.deinit(self.alloc);
@@ -1786,6 +1812,15 @@ pub const MultiRaft = struct {
                 .observed_bytes = apply_ready_bytes,
                 .configured_limit = self.cfg.max_single_apply_ready_bytes,
             });
+            return false;
+        }
+        if (!self.blockedGroupHasApplyCapacity(group_id, new_apply_tasks, apply_ready_bytes)) {
+            if (diagnostics) |diag| {
+                diag.capacity_check_elapsed_ns = clock.elapsedSinceNs(capacity_check_start_ns);
+                diag.denied_by_apply_capacity = true;
+            }
+            self.metrics.blocked_group_apply_denials += 1;
+            self.scheduler.deferReady(group_id);
             return false;
         }
         if (!apply_capacity_available and !apply_single_ready_progress) {
@@ -2044,10 +2079,19 @@ pub const MultiRaft = struct {
         snapshot_owned = false;
         entries_owned = false;
         conf_state_owned = false;
-        self.pending_apply.append(self.alloc, task) catch |err| {
+        self.pending_apply.ensureUnusedCapacity(self.alloc, 1) catch |err| {
             task.deinit(self.alloc);
             return err;
         };
+        const load = self.apply_group_loads.getOrPut(self.alloc, group_id) catch |err| {
+            task.deinit(self.alloc);
+            return err;
+        };
+        if (!load.found_existing) load.value_ptr.* = .{};
+        load.value_ptr.tasks += 1;
+        load.value_ptr.bytes +|= task.approx_bytes;
+        self.pending_apply_bytes +|= task.approx_bytes;
+        self.pending_apply.appendAssumeCapacity(task);
         if (snapshot != null) {
             self.removeSnapshotCandidate(group_id);
             self.metrics.snapshot_compaction_candidates = self.snapshot_candidates.count();
@@ -2184,10 +2228,12 @@ pub const MultiRaft = struct {
                     // rounds while healthy groups proceed. Productive
                     // continuations, such as bounded proof pages, run again
                     // immediately and reset the backoff.
-                    if (self.applyFailureIsBlocked(task.group_id, err)) {
+                    const blocked = self.applyFailureIsBlocked(task.group_id, err);
+                    if (blocked) {
                         task.retry_skip_rounds = (@as(u16, 1) << @intCast(task.retry_backoff)) - 1;
                         task.retry_backoff = @min(task.retry_backoff + 1, max_apply_retry_backoff);
                     } else task.retry_backoff = 0;
+                    if (self.apply_group_loads.getPtr(task.group_id)) |load| load.blocked = blocked;
                     _ = self.apply_group_heads.remove(task.group_id);
                     continue;
                 }
@@ -2198,6 +2244,7 @@ pub const MultiRaft = struct {
             self.acknowledgeAppliedTask(task.*);
             applied_snapshot = self.scheduleAppliedLogCompaction(tasks[index..][0..1]) or applied_snapshot;
             task.completed = true;
+            if (self.apply_group_loads.getPtr(task.group_id)) |load| load.blocked = false;
             if (task.next_in_group) |next| {
                 self.apply_group_heads.putAssumeCapacity(task.group_id, next);
             } else {
@@ -2209,6 +2256,7 @@ pub const MultiRaft = struct {
         var retained_before_cursor: usize = 0;
         for (tasks, 0..) |*task, index| {
             if (task.completed) {
+                self.releaseApplyTaskLoad(task);
                 task.deinit(self.alloc);
                 continue;
             }
@@ -2601,10 +2649,8 @@ pub const MultiRaft = struct {
         self.metrics.pending_snapshot_submissions = self.pending_outbox.snapshotLen();
         self.metrics.transport_snapshot_owned_attempts = self.pending_snapshot_submissions.count();
 
-        var pending_apply_bytes: usize = 0;
-        for (self.pending_apply.items) |task| pending_apply_bytes += task.approx_bytes;
         self.metrics.pending_apply_tasks = self.pending_apply.items.len;
-        self.metrics.pending_apply_bytes = pending_apply_bytes;
+        self.metrics.pending_apply_bytes = self.pending_apply_bytes;
     }
 
     fn persistReplicaRecord(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor) !void {
@@ -2628,10 +2674,27 @@ pub const MultiRaft = struct {
     }
 
     fn hasApplyCapacity(self: *const MultiRaft, new_tasks: usize, new_bytes: usize) bool {
-        var pending_bytes: usize = 0;
-        for (self.pending_apply.items) |task| pending_bytes +|= task.approx_bytes;
         return self.pending_apply.items.len +| new_tasks <= self.cfg.max_pending_apply_tasks and
-            pending_bytes +| new_bytes <= self.cfg.max_pending_apply_bytes;
+            self.pending_apply_bytes +| new_bytes <= self.cfg.max_pending_apply_bytes;
+    }
+
+    /// A blocked group may not grow its queued apply work past the per-group
+    /// ceiling; its later committed entries stay in the Raft log until the
+    /// head applies. Groups that are not blocked are never limited here.
+    fn blockedGroupHasApplyCapacity(self: *const MultiRaft, group_id: core.types.GroupId, new_tasks: usize, new_bytes: usize) bool {
+        if (new_tasks == 0) return true;
+        const load = self.apply_group_loads.get(group_id) orelse return true;
+        if (!load.blocked) return true;
+        return load.tasks +| new_tasks <= self.cfg.max_blocked_group_apply_tasks and
+            load.bytes +| new_bytes <= self.cfg.max_blocked_group_apply_bytes;
+    }
+
+    fn releaseApplyTaskLoad(self: *MultiRaft, task: *const PendingApplyTask) void {
+        self.pending_apply_bytes -|= task.approx_bytes;
+        const load = self.apply_group_loads.getPtr(task.group_id) orelse return;
+        load.tasks -|= 1;
+        load.bytes -|= task.approx_bytes;
+        if (load.tasks == 0) _ = self.apply_group_loads.remove(task.group_id);
     }
 
     fn flushPendingTransport(self: *MultiRaft) !void {
@@ -2820,7 +2883,10 @@ pub const MultiRaft = struct {
     fn consumePendingApplyPrefix(self: *MultiRaft, count: usize) void {
         if (count == 0) return;
 
-        for (self.pending_apply.items[0..count]) |*task| task.deinit(self.alloc);
+        for (self.pending_apply.items[0..count]) |*task| {
+            self.releaseApplyTaskLoad(task);
+            task.deinit(self.alloc);
+        }
 
         const remaining = self.pending_apply.items.len - count;
         std.mem.copyForwards(PendingApplyTask, self.pending_apply.items[0..remaining], self.pending_apply.items[count..]);
@@ -2831,6 +2897,7 @@ pub const MultiRaft = struct {
         var retained: usize = 0;
         for (self.pending_apply.items, 0..) |*task, index| {
             if (task.group_id == group_id) {
+                self.releaseApplyTaskLoad(task);
                 task.deinit(self.alloc);
                 continue;
             }

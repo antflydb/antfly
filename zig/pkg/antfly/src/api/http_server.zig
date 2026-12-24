@@ -17459,7 +17459,7 @@ pub const ApiHttpServer = struct {
         request: api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
         if (request.batch_identity) |identity|
-            return try source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity);
+            return try source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, .{ .ns = request.deadline_ns, .io = request.deadline_io }, identity);
         const identity: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
         if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self, alloc, if (identity) |value| value.* else null, request, tables, sync_level)) |outcome| return outcome;
         return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
@@ -17854,6 +17854,8 @@ pub const ApiHttpServer = struct {
             // during prepare, before any commit decision or visible write.
             error.IntegrityTopologyBusy => return error.IntegrityTopologyBusy,
             error.ShardWriteIdentityMismatch => return error.ShardWriteIdentityMismatch,
+            // Canceled while routing, before proposal admission: nothing applied.
+            error.PreDispatchCanceled => return error.Canceled,
             // Only the read-only planner emits this pre-decision marker.
             // A timeout from commit itself does not prove that nothing wrote.
             error.PreDecisionDeadlineExceeded => return error.DeadlineExceeded,

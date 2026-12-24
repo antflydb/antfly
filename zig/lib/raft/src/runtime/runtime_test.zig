@@ -3697,3 +3697,84 @@ test "multi raft completed incoming snapshot still requires apply admission" {
     try std.testing.expectEqual(@as(usize, 1), apply.apply_calls);
     try std.testing.expectEqual(@as(u64, 5), store.snapshot_state.metadata.index);
 }
+
+const BlockedGroupApplyRecorder = struct {
+    blocked: bool = true,
+    blocked_group: u64,
+    last_blocked_index: u64 = 0,
+    healthy_entries: usize = 0,
+
+    fn iface(self: *@This()) runtime.storage_iface.StateMachine {
+        return .{ .ptr = self, .vtable = &.{ .apply_ready = apply, .is_apply_retryable = isBlocked, .is_apply_blocked = isBlocked } };
+    }
+
+    fn isBlocked(_: *anyopaque, _: u64, err: anyerror) bool {
+        return err == error.ApplyStoreGroupRetired;
+    }
+
+    fn apply(ptr: *anyopaque, group_id: u64, _: ?core.types.Snapshot, entries: []const core.Entry, _: []const core.ReadState) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (group_id != self.blocked_group) {
+            self.healthy_entries += entries.len;
+            return;
+        }
+        if (self.blocked) return error.ApplyStoreGroupRetired;
+        for (entries) |entry| {
+            try std.testing.expectEqual(self.last_blocked_index + 1, entry.index);
+            self.last_blocked_index = entry.index;
+        }
+    }
+};
+
+test "multi raft bounds queued apply work of a persistently blocked group" {
+    var blocked_store = core.MemoryStorage.init(std.testing.allocator);
+    defer blocked_store.deinit();
+    var healthy_store = core.MemoryStorage.init(std.testing.allocator);
+    defer healthy_store.deinit();
+    var storage = StorageRecorder{ .alloc = std.testing.allocator };
+    defer storage.deinit();
+    try storage.registerStore(51, &blocked_store);
+    try storage.registerStore(52, &healthy_store);
+    var apply = BlockedGroupApplyRecorder{ .blocked_group = 51 };
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .max_blocked_group_apply_tasks = 3,
+        .applied_log_retained_entries = 0,
+    }, .{
+        .group_storage = storage.iface(),
+        .state_machine = apply.iface(),
+    });
+    defer host.deinit();
+    try addSingleNodeGroup(&host, 51, &blocked_store, true);
+    try addSingleNodeGroup(&host, 52, &healthy_store, true);
+    try host.group(51).?.campaign();
+    try host.group(52).?.campaign();
+    for (0..3) |_| _ = try host.drainReady(8);
+
+    // Every round commits another Ready batch on both groups. The blocked
+    // group's queue stops growing at its ceiling; the healthy group applies
+    // each batch as it commits.
+    var healthy_before = apply.healthy_entries;
+    for (0..40) |_| {
+        try host.propose(51, "blocked");
+        try host.propose(52, "healthy");
+        for (0..2) |_| _ = try host.drainReady(8);
+        const load = host.apply_group_loads.get(51).?;
+        try std.testing.expect(load.tasks <= 3);
+        try std.testing.expect(apply.healthy_entries > healthy_before);
+        healthy_before = apply.healthy_entries;
+    }
+    try std.testing.expectEqual(@as(u64, 0), apply.last_blocked_index);
+    try std.testing.expect(host.metricsSnapshot().blocked_group_apply_denials > 0);
+    try std.testing.expectEqual(@as(u64, 0), host.group(51).?.status().applied_index);
+
+    // Withheld entries stayed in the Raft log and apply in order once the
+    // group unblocks.
+    apply.blocked = false;
+    for (0..64) |_| _ = try host.drainReady(8);
+    const committed = host.group(51).?.status().hard.commit_index;
+    try std.testing.expect(committed >= 41);
+    try std.testing.expectEqual(committed, apply.last_blocked_index);
+    try std.testing.expectEqual(committed, host.group(51).?.status().applied_index);
+    try std.testing.expect(host.apply_group_loads.get(51) == null);
+    try std.testing.expectEqual(@as(usize, 0), host.pending_apply.items.len);
+}

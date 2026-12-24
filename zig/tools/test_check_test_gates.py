@@ -51,6 +51,14 @@ jobs:
       - run: >-
           python3 tools/run_bounded_zig_build.py --zig zig -- build
           aggregate-test -Dstrip=true
+      - if: ${{ false }}
+        run: zig build expression-disabled-test
+      - continue-on-error: true
+        run: zig build advisory-step-test
+  advisory:
+    continue-on-error: true
+    steps:
+      - run: zig build advisory-job-test
 """
             )
             self.assertEqual(

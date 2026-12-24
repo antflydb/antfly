@@ -46,6 +46,11 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(@backingInt(Code.conflict), wrong_shard.code);
     try std.testing.expectEqual(@as(c_int, 1243), wrong_shard.detail);
     try std.testing.expectEqual(error.ShardWriteIdentityMismatch, errorFromStatus(wrong_shard));
+    // Cancellation while still routing is a definite not-applied outcome.
+    const canceled = statusFromError(error.PreDispatchCanceled);
+    try std.testing.expectEqual(@backingInt(Code.cancelled), canceled.code);
+    try std.testing.expectEqual(@as(c_int, 1244), canceled.detail);
+    try std.testing.expectEqual(error.PreDispatchCanceled, errorFromStatus(canceled));
 }
 
 test "artifact seed rejections keep their identity across runtime callbacks" {
@@ -1349,6 +1354,7 @@ pub const Detail = enum(c_int) {
     read_execution_timeout = 1241,
     read_model_load_timeout = 1242,
     shard_write_identity_mismatch = 1243,
+    pre_dispatch_canceled = 1244,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2430,6 +2436,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
         error.RequestConflict => status(.conflict, .request_conflict),
         error.ShardWriteIdentityMismatch => status(.conflict, .shard_write_identity_mismatch),
+        error.PreDispatchCanceled => status(.cancelled, .pre_dispatch_canceled),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
         error.InferenceWorkerExecutableNotConfigured => status(.invalid_argument, .inference_worker_executable_not_configured),
@@ -3792,6 +3799,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
         .request_conflict => "RequestConflict",
         .shard_write_identity_mismatch => "ShardWriteIdentityMismatch",
+        .pre_dispatch_canceled => "PreDispatchCanceled",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",
