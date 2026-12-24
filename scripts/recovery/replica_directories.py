@@ -20,6 +20,17 @@ import re
 from typing import NamedTuple
 
 
+_WAL_PATH = re.compile(
+    r"(?:^|/)group-[1-9][0-9]*/node-(?P<node>[1-9][0-9]*)"
+    r"(?:(?P<raft>/raft-log/state-wal)|(?:-quepaxa-epoch-(?P<epoch>[1-9][0-9]*))?/wal)\Z"
+)
+
+
+def replica_wal_path(directory):
+    """Match only canonical group/node WAL locations, without normalizing staging paths."""
+    return _WAL_PATH.search(str(directory))
+
+
 _TABLE_PATH = re.compile(
     r"(?:^|/)group-[1-9][0-9]*/(?P<table>table-db"
     r"(?P<frozen>\.frozen-import-[0-9a-f]{64}(?:\.generation-images/[0-9a-f]{64})?"

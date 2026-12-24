@@ -18515,8 +18515,12 @@ Regenerate earlier PR checkpoints before resuming.
 
 A live Raft or QuePaxa voter must account for all current siblings in
 the same disk inventory for its known active groups, including apply,
-session, table and journal stores. Do not classify these as retained to
-omit their recovery checks. Separate retired disks and older epochs can
+session, consensus WAL, table and journal stores. The verifier indexes
+physical WAL locations across local scopes. It requires a unique latest
+WAL for each inventoried live group and backend on that disk. A newer
+QuePaxa candidate blocks clearance of a roster that names an older epoch,
+even when every restart receipt agrees with that roster.
+Separate retired disks and older epochs can
 remain in the retained inventory. Frozen and staged copies cannot stand
 in for an active voter.
 

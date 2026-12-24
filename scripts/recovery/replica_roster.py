@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .evidence import canonical_json_sha256, enrollment_envelopes
 from .key_dependency import validate_wal_owner
-from .replica_directories import replica_table_path, table_owners
+from .replica_directories import replica_table_path, replica_wal_path, table_owners
 from .quepaxa import CATALOG_APP, CATALOG_GROUP, Shard
 
 
@@ -378,6 +378,7 @@ class LiveReplicaOwners:
         self.backends = {}
         self.group_voters = {}
         self._directories = {}
+        self._wals = {}
         self._history = {}
         self.history_refs = {}
         self._indexed_scopes = set()
@@ -387,13 +388,27 @@ class LiveReplicaOwners:
         if scope in self._indexed_scopes:
             raise ValueError("duplicate voter inventory scope")
         self._indexed_scopes.add(scope)
-        self._index(self._directories, scope, paths, inventory_dir, owners)
+        self._index(self._directories, self._wals, scope, paths, inventory_dir, owners)
 
-    def _index(self, directories, scope, paths, inventory_dir, owners):
+    def _index(self, directories, wals, scope, paths, inventory_dir, owners):
         for ref, path in paths.items():
             location = inventory_dir / path
             if location.name == "directory.key":
                 directory = location.parent.absolute()
+                wal = replica_wal_path(directory)
+                if wal:
+                    backend = "raft" if wal["raft"] else "quepaxa"
+                    group = directory.parents[2 if wal["raft"] else 1]
+                    epoch = wal["epoch"] or "1"
+                    # Keep only the highest numbered candidate on this physical
+                    # disk. A newer candidate blocks clearance until reconciled.
+                    key = (group, backend)
+                    rank = (len(epoch), epoch)
+                    prior = wals.get(key)
+                    if prior is None or rank > prior[0]:
+                        wals[key] = (rank, directory)
+                    elif rank == prior[0] and directory != prior[1]:
+                        wals[key] = (rank, None)
                 role = _retained_table_role(directory)
                 if role is not None:
                     group_path, frozen, journal = role
@@ -405,21 +420,38 @@ class LiveReplicaOwners:
                     None if directory in directories else (scope, ref)
                 )
 
-    def _check_siblings(self, member, paths, owners, inventory_dir, disk, groups):
+    def _check_siblings(
+        self, member, paths, owners, inventory_dir, disk, groups, backends
+    ):
         scope = member.get("scope_id")
-        directories = self._directories
+        directories, wals = self._directories, self._wals
         if not self._indexed_scopes:
             # A standalone physical roster check has just one inventory.
-            directories = {}
-            self._index(directories, scope, paths, inventory_dir, owners)
+            directories, wals = {}, {}
+            self._index(directories, wals, scope, paths, inventory_dir, owners)
         elif scope not in self._indexed_scopes:
             raise ValueError("missing voter inventory scope")
-        for sibling in _live_siblings(disk.absolute(), groups):
-            if sibling not in directories:
-                continue
-            owner = directories[sibling]
+
+        def require_live(directory):
+            owner = directories[directory]
             if owner is None or owner[0] != scope or owner[1] not in member["stores"]:
                 raise ValueError("live voter directory missing from member recovery")
+
+        disk = disk.absolute()
+        for sibling in _live_siblings(disk, groups):
+            if sibling in directories:
+                require_live(sibling)
+        for group in groups:
+            for backend in ("raft", "quepaxa"):
+                if group in backends and backend != backends[group]:
+                    continue
+                candidate = wals.get((disk / f"group-{group}", backend))
+                if candidate is not None:
+                    if candidate[1] is None:
+                        raise ValueError("ambiguous live voter WAL")
+                    # bind_member checks the planned consensus node and the
+                    # epoch in the authenticated owner for each live WAL.
+                    require_live(candidate[1])
 
     def check_predecessors(self, bindings):
         """A sealed predecessor cannot still be serving after cold recovery."""
@@ -573,8 +605,6 @@ class LiveReplicaOwners:
                 bind_root(root, directory.parents[len(relative) - 1])
                 bound[ref] = node
 
-        if disk is not None:
-            self._check_siblings(member, paths, owners, inventory_dir, disk, groups)
         if root_id is not None:
             key = (member["cluster"], root_id)
             if key in self.roots:
@@ -590,6 +620,10 @@ class LiveReplicaOwners:
                     break
             else:
                 raise ValueError("table and journal owners differ from voter")
+        if disk is not None:
+            self._check_siblings(
+                member, paths, owners, inventory_dir, disk, groups, table_backends
+            )
         # Check retained copies against the physical voter's root and backend,
         # independently of the owner supplied by the archive inventory.
         for group in groups:

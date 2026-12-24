@@ -13326,6 +13326,40 @@ def _roll_index_voters(cluster, table, topology, documents, check_index):
     (manifest,) = verified["dependency_manifest"]["scopes"]
     assert sum("voter_recovery" in item for item in manifest["resources"]) == 18
 
+    # Reclassify the active WAL on one voter as retained. Even a newly
+    # pinned plan and matching cold receipt cannot omit this live store.
+    partial = json.loads(plan.read_bytes())
+    roster = partial["voter_recovery"]
+    member = roster["roster"][0]
+    (wal,) = (
+        ref
+        for ref, (_, owner, _) in stores[int(member["voter"])].items()
+        if owner.startswith(("antfly/data-raft/wal/", "quepaxa-wal/"))
+    )
+    del member["stores"][wal]
+    roster["retained_directories"] = {member["scope_id"]: [wal]}
+    report = json.loads(recovery.read_bytes())
+    (receipt,) = (row for row in report["voters"] if row["voter"] == member["voter"])
+    del receipt["stores"][wal]
+    live = report["final"][member["cluster"]]["live_inputs"]
+    del live[member["voter"]]["stores"][wal]
+    omitted = root / "index-omitted-wal.json"
+    omitted.write_text(json.dumps(report))
+    roster.update(path=omitted.name, sha256=file_sha256(omitted).hex())
+    partial_plan = root / "index-omitted-wal-plan.json"
+    partial_plan.write_text(json.dumps(partial))
+    rejected = subprocess.run(
+        [*result.args[:3], "--dependency-manifest", partial_plan],
+        capture_output=True,
+        timeout=30,
+    )
+    assert rejected.returncode == 2, rejected.stderr
+    blocked = json.loads(rejected.stdout)
+    assert "dependency_manifest" not in blocked
+    assert (
+        "live voter directory missing" in blocked["fleet"]["voter_recovery"]["reason"]
+    )
+
 
 def _roll_recovered_voters(
     cluster,

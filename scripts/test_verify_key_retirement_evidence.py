@@ -13619,6 +13619,7 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
         "wal_path",
         "wal_backend_path",
         "wal_opaque_owner",
+        "retained_wal",
         "retained_session",
         "retained_apply_root",
         "retained_group_apply",
@@ -13675,6 +13676,9 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
     # The operator and plan agree on the reduced live set. A current
     # sibling of the live group cannot be declared a retired copy.
     archived = {
+        "retained_wal": {
+            name for name in directories if name.startswith("group-17/node-1/")
+        },
         "retained_session": {"api-transaction-sessions"},
         "retained_apply_root": {"data-apply-store"},
         "retained_group_apply": {"data-apply-groups/group-17"},
@@ -14058,6 +14062,91 @@ def test_retained_table_in_separate_inventory(
         else:
             with pytest.raises(ValueError, match="retained table owner"):
                 roster.bind_member(member, paths, owners, parent)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("detached", [True, False])
+@pytest.mark.parametrize("node", [None, 5, 6])
+def test_live_table_requires_wal_from_other_inventory(
+    tmp_path, backend, detached, node
+):
+    from recovery.replica_roster import LiveReplicaOwners
+    from recovery.evidence import table_owners
+
+    root = "ae" * 16
+    disk = tmp_path / "live"
+    paths = {
+        "table": "group-7/table-db/directory.key",
+        "journal": "group-7/table-db/change_journal/directory.key",
+    }
+    owners = dict(zip(paths, table_owners(backend, root, 7), strict=True))
+    member = dict(
+        cluster="one",
+        voter="west",
+        data_root_id=root,
+        scope_id="local",
+        stores=dict.fromkeys(paths, "key"),
+    )
+    if node is not None:
+        member["node_id"] = node
+    if backend == "raft":
+        wal = "group-7/node-5/raft-log/state-wal"
+        owner = f"antfly/data-raft/wal/v1/{root}/7/5"
+    else:
+        wal = "group-7/node-5-quepaxa-epoch-11/wal"
+        owner = f"quepaxa-wal/{'61' * 32}/7/7/11/5"
+    roster = LiveReplicaOwners()
+    roster.index_scope("local", paths, disk, owners)
+    roster.index_scope(
+        "archive",
+        {"table": wal + "/directory.key"},
+        tmp_path / "copy" if detached else disk,
+        {"table": owner},
+    )
+    if detached:
+        assert roster.bind_member(member, paths, owners, disk) == {
+            "table": node,
+            "journal": node,
+        }
+    else:
+        with pytest.raises(ValueError, match="live voter directory missing"):
+            roster.bind_member(member, paths, owners, disk)
+
+
+@pytest.mark.parametrize("epoch", [1, 9, 10, 11, 100])
+@pytest.mark.parametrize("separate", [False, True])
+def test_live_quepaxa_wal_checks_newest_physical_epoch(tmp_path, epoch, separate):
+    from recovery.quepaxa import Shard
+    from recovery.replica_roster import LiveReplicaOwners
+
+    roster = LiveReplicaOwners()
+    paths, owners = {}, {}
+    for n, ref in ((10, "live"), (epoch, "retained")):
+        paths[ref] = Shard.wal_path(7, 5, n) + "/directory.key"
+        owners[ref] = Shard(7, 91, n).wal_owner(5, "61" * 32)
+    if separate:
+        for ref in paths:
+            roster.index_scope(ref, {ref: paths[ref]}, tmp_path, {ref: owners[ref]})
+    member = dict(cluster="one", voter="5", scope_id="live", stores={"live": "key"})
+    if epoch < 10:
+        assert roster.bind_member(member, paths, owners, tmp_path) == {"live": 5}
+    else:
+        with pytest.raises(ValueError, match="live voter directory missing"):
+            roster.bind_member(member, paths, owners, tmp_path)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_same_epoch_wal_on_multiple_nodes_in_one_group_is_ambiguous(tmp_path, reverse):
+    from recovery.quepaxa import Shard
+    from recovery.replica_roster import LiveReplicaOwners
+
+    shard = Shard(7, 91, 3)
+    nodes = [6, 5] if reverse else [5, 6]
+    paths = {str(n): Shard.wal_path(7, n, 3) + "/directory.key" for n in nodes}
+    owners = {str(n): shard.wal_owner(n, "61" * 32) for n in nodes}
+    member = dict(cluster="one", voter="5", stores={"5": "key"})
+    with pytest.raises(ValueError, match="ambiguous live voter WAL"):
+        LiveReplicaOwners().bind_member(member, paths, owners, tmp_path)
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])

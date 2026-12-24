@@ -741,8 +741,18 @@ live voter in the cluster. The same rule applies to the native data
 directory path across inventories. For example, two Raft or QuePaxa WALs
 under one root cannot establish separate voters by reporting different
 groups in different scopes. The roster must keep each physical replica's
-apply stores, session directory and group tables together. For each
-`group-N/table-db`, include the primary and its `change_journal` envelope.
+apply stores, session directory, consensus WALs and group tables together.
+When the inventories include a data WAL for a live group on that disk,
+keep it in the voter’s scope and include it in the cold recovery receipt.
+Listing that directory in a separate retained scope blocks clearance.
+For QuePaxa, compare the numeric epochs under the physical group directory.
+Older epochs can remain retained. A newer WAL or two candidate WALs at the
+highest epoch block clearance until the operator reconciles the placement.
+The path alone cannot establish which epoch entered service. Verify
+[activation against the catalog](backup-preflight.md#verify-a-quepaxa-handoff)
+before issuing the receipt. Separate copies on retired disks remain independent.
+
+For each `group-N/table-db`, include the primary and its `change_journal` envelope.
 The verifier derives both owners from the same root ID, group and backend
 before authorizing the next restart. Frozen imports and restore staging
 directories belong in the retained inventory.

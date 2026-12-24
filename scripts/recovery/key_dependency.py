@@ -19,7 +19,12 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
-from .replica_directories import group_projection, replica_table_path, root_projection
+from .replica_directories import (
+    group_projection,
+    replica_table_path,
+    replica_wal_path,
+    root_projection,
+)
 
 RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
@@ -402,12 +407,11 @@ class EnvelopeDependency:
         # independently known voter layouts, never an arbitrary nested WAL.
         if (
             directory == "wal"
+            or replica_wal_path(directory)
             or re.search(
                 r"(?:^|/)(?:api-transaction-sessions|data-apply-store|"
                 r"data-apply-groups/group-[1-9][0-9]*|metadata/metadata-apply-store|"
-                r"replicas/wal|quepaxa-history-archives/(?:[0-9a-f]{64}/)?[1-9][0-9]*-[1-9][0-9]*/wal|"
-                r"group-[1-9][0-9]*/node-[1-9][0-9]*(?:/raft-log/state-wal|"
-                r"(?:-quepaxa-epoch-[1-9][0-9]*)?/wal))\Z",
+                r"replicas/wal|quepaxa-history-archives/(?:[0-9a-f]{64}/)?[1-9][0-9]*-[1-9][0-9]*/wal)\Z",
                 directory,
             )
         ) and row["index_format"] != "primary":
