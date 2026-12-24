@@ -26,7 +26,12 @@ import zlib
 from contextlib import suppress
 from datetime import UTC, datetime
 
-from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS, TENANT_SNAPSHOT
+from .key_dependency import (
+    BACKUP_FORMATS,
+    ROOT_MEMBERS,
+    TENANT_SNAPSHOT,
+    quepaxa_transfer,
+)
 from .replica_directories import table_owners as table_owners
 
 
@@ -431,6 +436,14 @@ def archive_cipher_index(scopes):
     ]
 
 
+def voter_snapshot_keys(copy):
+    """Map selected snapshot roles to the keys needed for a voter restart."""
+    if "quepaxa_generation" not in copy:
+        return {}
+    descriptors, _ = quepaxa_transfer(copy)
+    return {role: descriptor.key_reference for role, descriptor in descriptors.items()}
+
+
 def voter_key_index(pins, planned, audited, *, history=None):
     """Link live and retained on-disk wrapping keys to each restart.
 
@@ -457,6 +470,16 @@ def voter_key_index(pins, planned, audited, *, history=None):
                 if retained:
                     use["retained"] = True
                 uses.setdefault(copy["wrapping_key_id"], []).append(use)
+                # The selected snapshot survives WAL rewrap and is opened by
+                # this voter on restart. It has no independent directory row.
+                for role, key in sorted(voter_snapshot_keys(copy).items()):
+                    uses.setdefault(key, []).append(
+                        dict(
+                            use,
+                            transfer_role=role,
+                            package_sha256=copy["quepaxa_package_sha256"],
+                        )
+                    )
 
             scope = member["scope_id"]
             for ref in sorted(member["stores"]):

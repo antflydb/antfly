@@ -80,13 +80,14 @@ def checkpoint(count, final=False):
     }
 
 
-def test_resume_reconstructs_retained_keys_from_current_inventory():
+@pytest.mark.parametrize("source", [dict(retained=True), dict(transfer_role="witness")])
+def test_resume_reconstructs_retained_keys_from_current_inventory(source):
     recovery = deepcopy(RECOVERY)
     recovery["rolling"]["primary"]["keyrings"]["a"].append("historical")
     previous, current = checkpoint(0), checkpoint(1)
     for cut in previous, current:
         cut["voter_key_index"] = {
-            "historical": [dict(cluster="primary", voter="a", retained=True)],
+            "historical": [dict(cluster="primary", voter="a", **source)],
             "successor": [dict(cluster="primary", voter="b")],
         }
     step = previous["clusters"]["primary"]
@@ -362,7 +363,7 @@ def handoff():
     )
     recovery = dict(rolling={"primary": pin}, roster=list(planned.values()))
 
-    def check(count=4, pending=None):
+    def check(count=4, pending=None, transfer_keys=None):
         return check_rolling_recovery(
             recovery["rolling"],
             {"primary": final} if count == 4 else {},
@@ -374,10 +375,18 @@ def handoff():
             audited_stores=audited,
             progress=count != 4,
             pending_transitions=pending,
+            transfer_keys=transfer_keys,
             record_steps=True,
         )["steps"]["primary"]
 
     return recovery, observed, final, check, reports
+
+
+def test_rotation_checks_last_voter_snapshot_before_first_restart(handoff):
+    recovery, _, _, check, _ = handoff
+    voter = recovery["rolling"]["primary"]["order"][-1]
+    with pytest.raises(ValueError, match="invalid successor keyring for voter"):
+        check(count=0, transfer_keys={("primary", voter): {"snapshot"}})
 
 
 @pytest.mark.parametrize("boundary", ["before", "after"])

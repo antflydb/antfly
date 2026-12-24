@@ -362,3 +362,50 @@ def test_compacted_rotation_pins_transfer_across_steps(voter, tmp_path, monkeypa
     (generation / "quepaxa-compaction-snapshot.v1").write_bytes(b"changed")
     with pytest.raises(ValueError):
         rotate.run(approved)
+
+
+@pytest.mark.parametrize("fault", [None, "changed", "missing", "staged"])
+def test_consensus_preserves_frozen_envelopes(voter, tmp_path, fault):
+    from recovery.replica_directories import table_owners
+
+    name = "group-13/table-db/frozen-archive-" + "a" * 64
+    archive = voter.root / name
+    archive.mkdir()
+    (archive / "manifest.bin").write_bytes(b"sealed")
+    key = archive / "directory.key"
+    key.write_bytes(b"historical")
+    plan = tmp_path / "history-plan.json"
+    approval = rotate.run(voter.command)
+    assert approval["retained_primary"] == {
+        name: dict(
+            owner=table_owners("quepaxa", ROOT, 13, frozen=True)[0], sha256=digest(key)
+        )
+    }
+    plan.write_text(json.dumps(approval))
+    advance = [
+        *voter.command,
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        digest(plan),
+        "--advance",
+    ]
+    if fault == "changed":
+        key.write_bytes(b"replacement")
+    elif fault == "missing":
+        key.unlink()
+    elif fault == "staged":
+        stage = archive.parent.with_name("table-db.restore-stage-01-02")
+        (stage / "change_journal").mkdir(parents=True)
+        for store in (stage, stage / "change_journal"):
+            (store / "directory.key").write_bytes(b"staged")
+    if fault:
+        with pytest.raises(ValueError):
+            rotate.run(advance)
+        assert not voter.writes
+    else:
+        for _ in voter.active:
+            final = rotate.run(advance)
+        assert not final["pending"]
+        assert final["retained_primary"] == approval["retained_primary"]
+        assert key.read_bytes() == b"historical"

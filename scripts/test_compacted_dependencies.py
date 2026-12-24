@@ -21,6 +21,7 @@ from copy import deepcopy
 
 import pytest
 from blake3 import blake3
+from recovery.evidence import voter_key_index
 from recovery.key_dependency import quepaxa_transfer
 from recovery.quepaxa_journals import SELECTOR_NAME, SNAPSHOT_NAME
 from recovery.retained_bindings import retention_conflict
@@ -90,6 +91,31 @@ def compacted(tmp_path):
 
 def load(item):
     return inventory(json.dumps({"version": 1, "copies": [item]}))
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_restart_index_includes_selected_snapshot(compacted, retained):
+    item, audit, _, _ = compacted
+    index = voter_key_index(
+        {"cluster": {"order": ["1"]}},
+        {
+            ("cluster", "1"): {
+                "scope_id": "scope",
+                "stores": {} if retained else {"selected": "wal"},
+            }
+        },
+        {"scope": {"selected": audit}},
+        history={("cluster", "1"): {("scope", "selected"): audit}}
+        if retained
+        else None,
+    )
+    assert set(index) == {"wal", "primary", "frozen", "witness", "payload"}
+    (wal,) = index.pop("wal")
+    assert wal.get("retained", False) is retained
+    for role, uses in index.items():
+        assert uses == [
+            dict(wal, transfer_role=role, package_sha256=item["quepaxa_package_sha256"])
+        ]
 
 
 def test_compacted_dependencies(compacted):

@@ -479,6 +479,37 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                 keys.add(path)
                 stores.add(row["object_id"])
                 rotation.unchanged[item["ref"]] = row["wrapping_key_id"]
+            # Retained archives are audited but never counted as active
+            # recovery stores. Their envelopes must survive rotation verbatim.
+            if "retained_primary" in plan:
+                retained = plan["retained_primary"]
+                if not isinstance(retained, dict) or not retained:
+                    raise ValueError("invalid retained consensus inventory")
+                history = dict(
+                    backend="quepaxa",
+                    root_id=identity,
+                    groups=[shard["group"] for shard in plan["shards"]],
+                    retained_stores=retained,
+                )
+                for name, owner in _retained_owners(history):
+                    path = rotation.root / name / "directory.key"
+                    item = members.get(path)
+                    approved = retained[name]
+                    if (
+                        not item
+                        or item["format"] != "directory_key"
+                        or item["owner"] != owner
+                        or approved != {"owner": owner, "sha256": item["sha256"]}
+                        or not DIGEST.fullmatch(item["sha256"])
+                    ):
+                        raise ValueError(
+                            "retained consensus envelope differs from plan"
+                        )
+                    row = receipts[item["ref"]]
+                    if path in keys or row["expected_sha256"] != approved["sha256"]:
+                        raise ValueError("invalid retained consensus receipt")
+                    # Immutable images may retain the source store ID.
+                    keys.add(path)
             rotations[identity] = rotation
             roots.add(str(rotation.root))
             summaries.append(

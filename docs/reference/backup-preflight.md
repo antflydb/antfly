@@ -619,6 +619,13 @@ local cut are null. Both layouts require the snapshot coordinates, scope
 and package digest. Extra downloads and unpublished snapshots block
 clearance. Resolve them through voter recovery before repeating the audit.
 
+Before stopping the first voter, check each successor keyring against the
+selected snapshot as well as the live WAL. The rolling checkpoint lists
+each nested key under `voter_key_index` with its `transfer_role` and
+`package_sha256`. The next voter's `required_keys` includes these keys.
+Rewrapping the WAL leaves the snapshot package and its dependencies intact.
+A changed package requires a new audit and restart plan.
+
 For a closed, immutable QuePaxa predecessor archive, verify the sealed
 history before and after changing the WAL wrapping key. Supply the SHA-256
 of the exact `archive.v1.json` bytes from a trusted retention record and the

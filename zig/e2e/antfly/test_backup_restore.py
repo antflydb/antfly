@@ -455,7 +455,160 @@ def _check_frozen_roster(
     _audit_frozen_rotation_copy(cluster, replica, groups, ring, retained, held.copy())
     if not rotate_voter:
         return {}
-    return _rotate_frozen_voter(cluster, replica, groups, ring, held, node)
+    consensus = {}
+    if backend == "quepaxa":
+        consensus = _rotate_successor_consensus(
+            cluster, replica, node, root_id, shards, held, profiles
+        )
+    return consensus | _rotate_frozen_voter(cluster, replica, groups, ring, held, node)
+
+
+def _rewrap_consensus_disk(cluster, replica, node, root_id, shards, held, replacement):
+    """Advance a pinned stopped rotation one envelope at a time."""
+    assert cluster.data_procs[cluster.data_node_ids.index(node)].poll() is not None
+    plan = cluster.root / f"consensus-{node}.json"
+    completion = plan.with_suffix(".completed.json")
+    command = [
+        sys.executable,
+        "-B",
+        REPO_ROOT.parent / "scripts/rewrap_stopped_consensus.py",
+        "--antfly",
+        cluster.cli_binary,
+        "--root",
+        replica,
+        "--node",
+        str(node),
+        "--incarnation",
+        cluster.catalog_incarnation,
+        "--root-id",
+        root_id,
+    ]
+    for shard in shards:
+        command.extend(
+            ["--shard", str(shard.group), str(shard.application), str(shard.epoch)]
+        )
+    successor = {}
+    current = cluster.voter_consensus_keyrings.get(node, {})
+    for role in ("WAL", "DATA"):
+        setting = f"ANTFLY_QUEPAXA_{role}_KEYRING"
+        path = replacement[role]
+        command.extend(
+            [
+                "--" + role.lower(),
+                current.get(setting, cluster.process_env[setting]),
+                path,
+            ]
+        )
+        successor[setting] = str(path)
+
+    def invoke(*options):
+        result = subprocess.run(
+            [*command, *options],
+            env=cluster.process_env,
+            capture_output=True,
+            timeout=90,
+        )
+        assert result.returncode == 0, result.stderr[:256]
+        return result.stdout
+
+    plan.write_bytes(invoke())
+    approved = json.loads(plan.read_bytes())
+    assert approved["compactions"]
+    assert {
+        k: v["sha256"] for k, v in approved.get("retained_primary", {}).items()
+    } == held
+    command.extend(["--plan", plan, "--expect-plan-sha256", file_sha256(plan).hex()])
+    pending = set(approved["stores"])
+    assert len(pending) == 1 + 2 * len(shards)
+    # Lose the first response. A new process must observe exactly one change.
+    invoke("--advance")
+    observed = json.loads(invoke())
+    while pending:
+        remaining = set(observed["pending"])
+        assert remaining < pending and len(pending - remaining) == 1
+        pending = remaining
+        if pending:
+            observed = json.loads(invoke("--advance"))
+    completion.write_bytes(invoke("--advance"))
+    assert json.loads(completion.read_bytes()) == observed
+    cluster.voter_consensus_keyrings[node] = successor
+
+    pin = dict(
+        root=str(replica),
+        plan=plan.name,
+        plan_sha256=file_sha256(plan).hex(),
+        completion=completion.name,
+        completion_sha256=file_sha256(completion).hex(),
+    )
+    return pin, {
+        replica / name / "directory.key": row["sha256"]
+        for name, row in observed["stores"].items()
+    }
+
+
+def _rotate_successor_consensus(
+    cluster, replica, node, root_id, shards, held, profiles
+):
+    from test_encrypted_volume_recovery import keyring
+
+    plan = cluster.root / f"consensus-{node}.json"
+    replacement = {
+        role: keyring(cluster.root / f"next-{node}-{role}.json", f"next-{node}-{role}")
+        for role in ("WAL", "DATA")
+    }
+    pin, envelopes = _rewrap_consensus_disk(
+        cluster, replica, node, root_id, shards, held, replacement
+    )
+    registry = json.loads(profiles.read_bytes())
+    registry.update(
+        {role: {"keyring": str(path)} for role, path in replacement.items()}
+    )
+    # Use successor-only keyrings and a fresh physical inventory. The snapshot
+    # must still veto its own key retirement independently of WAL rotation.
+    inventory = quepaxa_inventory.collect(
+        cluster.catalog_incarnation,
+        [node],
+        shards,
+        [(str(node), replica, root_id, "WAL", "DATA", "PRIMARY")],
+    )
+    base = plan.with_suffix(".inventory.json")
+    base.write_text(json.dumps(inventory))
+    after = plan.with_suffix(".profiles.json")
+    after.write_text(json.dumps(registry))
+    packages = {r["ref"] for r in inventory["copies"] if "quepaxa_generation" in r}
+    assert packages
+    for retiring, local_status, fleet_status in (
+        (["DATA_SNAPSHOT"], 1, 1),
+        (["WAL", "DATA"], 0, 2),
+    ):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+                base,
+                "--antfly",
+                cluster.cli_binary,
+                "--keyring-profiles",
+                after,
+                "--require-key-descriptors",
+                "--directory-envelope-root",
+                replica,
+                *(arg for key in retiring for arg in ("--retiring-key", key)),
+            ],
+            env=cluster.process_env,
+            capture_output=True,
+            timeout=120,
+        )
+        assert result.returncode == local_status, (retiring, result.stderr[:256])
+        report = json.loads(result.stdout)
+        assert {
+            r["ref"] for r in report["copies"] if r["status"] == "requires_key"
+        } == (packages if local_status else set())
+        _check_voter_fleet(
+            base, [replica], report, retiring, fleet_status, rotation_pins=[pin]
+        )
+    return envelopes
 
 
 def _audit_frozen_rotation_copy(cluster, replica, groups, ring, retained, held):
@@ -2153,6 +2306,7 @@ class ThreeByThreeBackupCluster:
         transfer_key_id: str = "test",
         data_health: bool = False,
         protect_quepaxa_replica: bool = False,
+        data_wal_keyring: Path | None = None,
         auth_enabled: bool | None = None,
         metadata_auth_enabled: bool = True,
         shared_bootstrap_admin: bool = False,
@@ -2198,6 +2352,8 @@ class ThreeByThreeBackupCluster:
             self.process_env["ANTFLY_BOOTSTRAP_ADMIN_INSTANCE"] = secrets.token_hex(16)
         self.repair_failed_stores = repair_failed_stores
         self.voter_primary_keyrings: dict[int, Path] = {}
+        self.voter_consensus_keyrings: dict[int, dict[str, str]] = {}
+        self.data_wal_keyring = data_wal_keyring
         if self.auth_enabled:
             self.process_env["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"] = (
                 AUTH_BOOTSTRAP_PASSWORD
@@ -2640,12 +2796,20 @@ class ThreeByThreeBackupCluster:
 
         for i, data_api_url in enumerate(self.data_api_urls):
             data_command = self._data_command(i)
+            if self.data_wal_keyring:
+                assert self.data_backend == "quepaxa"
+                self.voter_consensus_keyrings[i + 4] = {
+                    "ANTFLY_QUEPAXA_WAL_KEYRING": str(self.data_wal_keyring)
+                }
             proc = self.port_reservations.handoff_to(
                 self._data_listener_ports(i),
                 lambda command=data_command, log_file=self.data_log_files[i]: (
                     subprocess.Popen(
                         debuggable_command(command),
-                        env=self.process_env,
+                        env={
+                            **self.process_env,
+                            **self.voter_consensus_keyrings.get(i + 4, {}),
+                        },
                         stdout=log_file,
                         stderr=subprocess.STDOUT,
                         cwd=REPO_ROOT,
@@ -3214,6 +3378,8 @@ class ThreeByThreeBackupCluster:
                 log = self.data_log_files[index]
                 url, path = self.data_api_urls[index], "/status"
             env = self.process_env
+            if not metadata and index + 4 in self.voter_consensus_keyrings:
+                env = {**env, **self.voter_consensus_keyrings[index + 4]}
             if not metadata and index + 4 in self.voter_primary_keyrings:
                 setting = f"ANTFLY_{self.data_backend.upper()}_PRIMARY_KEYRING"
                 env = {**env, setting: str(self.voter_primary_keyrings[index + 4])}
@@ -15017,6 +15183,174 @@ def _check_voter_retirement(
     assert final["voter_recovery"]["rolling"]["group_count"] == 1
 
 
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+def test_quepaxa_compacted_consensus_key_retirement(monkeypatch, request):
+    """Recover each selected WAL on successor-only keys before granting local clearance."""
+    from encrypted_volumes import encrypted_image
+    from test_encrypted_volume_recovery import keyring
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("quepaxa-rotation") as work:
+        rings = _quepaxa_session_keys(monkeypatch, work)
+        # The metadata journal remains live on WAL throughout this drill.
+        old_wal = keyring(work / "data-wal.json", "data-wal")
+        replacement = {
+            role: keyring(work / f"next-{role}.json", f"next-{role}")
+            for role in ("WAL", "DATA")
+        }
+        cluster = ThreeByThreeBackupCluster(
+            binary, backend="quepaxa", root_parent=work, data_wal_keyring=old_wal
+        )
+        try:
+            table = "rotation_probe"
+            documents = {"retained": {"body": secrets.token_hex(32)}}
+            with requests.Session() as session:
+                _create_cluster_table_when_admitted(
+                    cluster, session, table, {"num_shards": 1}
+                )
+                topology = wait_until(
+                    lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                    timeout_s=60,
+                )
+                assert topology
+                (group,) = topology[1]
+                _batch_cluster_docs_when_writable(
+                    cluster, session, table, inserts=documents
+                )
+            roots, voters, pins = [], [], []
+            placement = None
+            command = cluster._data_command
+            for index, node in enumerate(cluster.data_node_ids):
+                disk = cluster._data_volume(node) / f"data-{node}-replicas"
+                root_id = (disk / "root_identity.checkpoint").read_bytes()[12:28].hex()
+                wal = disk / QuePaxaShard.wal_path(group, node, 1)
+                shard = QuePaxaShard(group, _quepaxa_application(wal, group))
+                if placement is not None:
+                    assert shard == placement
+                placement = shard
+                roots.append(disk)
+                voters.append((str(node), disk, root_id, "WAL", "DATA", "PRIMARY"))
+                for compact in (True, False):
+                    _assert_group_local_rows(cluster, topology, documents)
+                    proc = cluster.data_procs[index]
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    peers = set(range(3)) - {index}
+                    _assert_group_local_rows(
+                        cluster,
+                        topology,
+                        documents,
+                        voters=peers,
+                        consistency="read_index",
+                    )
+                    if not compact:
+                        pin, _ = _rewrap_consensus_disk(
+                            cluster, disk, node, root_id, [shard], {}, replacement
+                        )
+                        pins.append(pin)
+                    with monkeypatch.context() as patch:
+                        if compact:
+                            patch.setattr(
+                                cluster,
+                                "_data_command",
+                                lambda i: [
+                                    *command(i),
+                                    "--quepaxa-compact-group",
+                                    str(group),
+                                ],
+                            )
+                        cluster.restart_crashed_node(metadata=False, index=index)
+                    assert wait_until(
+                        lambda: (wal.parent / "quepaxa-voter-wal.v1").is_file(),
+                        timeout_s=30,
+                    )
+                    assert wait_until(
+                        lambda: (
+                            cluster.fully_replicated_topology(table, shard_count=1)
+                            == topology
+                        ),
+                        timeout_s=60,
+                    )
+                    _assert_group_local_rows(cluster, topology, documents)
+
+            # Capture a consistent offline audit. Reopen all voters, then
+            # qualify each restart from a separately verified progress cut.
+            root = cluster.root
+            profiles = root / "consensus-profiles.json"
+            profiles.write_text(
+                json.dumps(
+                    {
+                        role: {"keyring": str(path)}
+                        for role, path in (rings | replacement).items()
+                        if role != "METADATA"
+                    }
+                )
+            )
+            base = root / "consensus-inventory.json"
+            retiring = ["DATA", "data-wal"]
+
+            def inspect():
+                inventory = quepaxa_inventory.collect(
+                    cluster.catalog_incarnation,
+                    cluster.data_node_ids,
+                    [placement],
+                    voters,
+                )
+                assert (
+                    sum("quepaxa_generation" in row for row in inventory["copies"]) == 3
+                )
+                base.write_text(json.dumps(inventory))
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+                        base,
+                        "--antfly",
+                        cluster.cli_binary,
+                        "--keyring-profiles",
+                        profiles,
+                        "--require-key-descriptors",
+                        *(arg for key in retiring for arg in ("--retiring-key", key)),
+                        *(
+                            arg
+                            for disk in roots
+                            for arg in ("--directory-envelope-root", disk)
+                        ),
+                    ],
+                    env=cluster.process_env,
+                    capture_output=True,
+                    timeout=120,
+                )
+                assert result.returncode == 0, result.stderr[:256]
+                report = json.loads(result.stdout)
+                _check_voter_fleet(base, roots, report, retiring, 2, rotation_pins=pins)
+
+            cluster.restart_cold_majority(
+                metadata=False, voters=(0, 1, 2), inspect_stopped=inspect
+            )
+            settings = json.loads((root / "consensus-inventory-plan.json").read_bytes())
+            report = json.loads((root / "consensus-inventory-audit.json").read_bytes())
+            _roll_audited_voters(
+                cluster,
+                table,
+                topology,
+                documents,
+                settings,
+                {row["ref"]: row for row in report["copies"]},
+                profiles,
+                ["METADATA", "PRIMARY", "DATA_SNAPSHOT", "next-WAL", "next-DATA"],
+                expected_snapshot_key="DATA_SNAPSHOT",
+            )
+        finally:
+            cluster.stop()
+    record_volume_evidence(request)
+
+
 def _roll_index_voters(cluster, table, topology, documents, check_index):
     """Reconcile the stopped audit with the live graph cohort at every restart."""
     root = cluster.root
@@ -15029,8 +15363,44 @@ def _roll_index_voters(cluster, table, topology, documents, check_index):
         report_sha256=file_sha256(audit).hex(),
         retiring_keys=["test"],
     )
+    approved = [
+        "index-successor-data",
+        "index-successor-primary",
+        "index-successor-wal",
+        "transfer",
+    ]
+    if cluster.backend == "quepaxa":
+        approved.append("index-successor-metadata")
+    _roll_audited_voters(
+        cluster,
+        table,
+        topology,
+        documents,
+        settings,
+        receipts,
+        root / "vector-profiles.json",
+        approved,
+        check_index,
+    )
+
+
+def _roll_audited_voters(
+    cluster,
+    table,
+    topology,
+    documents,
+    settings,
+    receipts,
+    profiles,
+    approved,
+    check_index=None,
+    *,
+    expected_snapshot_key=None,
+):
+    root = cluster.root
+    (scope,) = settings["scopes"]
     copies = json.loads((root / scope["inventory"]).read_bytes())["copies"]
-    roles = json.loads((root / "vector-profiles.json").read_bytes())
+    roles = json.loads(profiles.read_bytes())
     roster, recovered, stores = [], [], {}
     for node in cluster.data_node_ids:
         disk = root / f"data-{node}-replicas"
@@ -15084,17 +15454,9 @@ def _roll_index_voters(cluster, table, topology, documents, check_index):
     plan = root / "index-rolling-plan.json"
     settings.update(
         version=4,
-        fleet_retiring_keys=["test"],
+        fleet_retiring_keys=scope["retiring_keys"],
         voter_recovery=dict(roster=roster, path=recovery.name),
     )
-    approved = [
-        "index-successor-data",
-        "index-successor-primary",
-        "index-successor-wal",
-        "transfer",
-    ]
-    if cluster.backend == "quepaxa":
-        approved.append("index-successor-metadata")
     checkpoint = _roll_recovered_voters(
         cluster,
         table,
@@ -15109,6 +15471,7 @@ def _roll_index_voters(cluster, table, topology, documents, check_index):
         approved_keys=sorted(approved),
         retained_dependency=False,
         check_index=check_index,
+        expected_snapshot_key=expected_snapshot_key,
     )
     result = subprocess.run(
         [
@@ -15159,9 +15522,12 @@ def _roll_index_voters(cluster, table, topology, documents, check_index):
     assert rejected.returncode == 2, rejected.stderr
     blocked = json.loads(rejected.stdout)
     assert "dependency_manifest" not in blocked
-    assert (
-        "live voter directory missing" in blocked["fleet"]["voter_recovery"]["reason"]
+    reason = (
+        "consensus recovery differs from approved rotation"
+        if scope.get("voter_rotations")
+        else "live voter directory missing"
     )
+    assert reason in blocked["fleet"]["voter_recovery"]["reason"]
 
 
 def _roll_recovered_voters(
@@ -15180,6 +15546,7 @@ def _roll_recovered_voters(
     retained_dependency,
     check_index=None,
     admitted=None,
+    expected_snapshot_key=None,
 ):
     """Drive each real restart from a freshly replayed operator checkpoint."""
     utc = "%Y-%m-%dT%H:%M:%SZ"
@@ -15273,8 +15640,11 @@ def _roll_recovered_voters(
         if not raft:
             roles.append("METADATA")
         for role in roles:
+            setting = f"ANTFLY_{cluster.backend.upper()}_{role}_KEYRING"
             path = Path(
-                cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_{role}_KEYRING"]
+                cluster.voter_consensus_keyrings.get(node, {}).get(
+                    setting, cluster.process_env[setting]
+                )
             )
             if role == "PRIMARY":
                 path = cluster.voter_primary_keyrings.get(node, path)
@@ -15324,6 +15694,11 @@ def _roll_recovered_voters(
         progress = json.loads(output.read_bytes())
         assert progress == json.loads(result.stdout)
         assert progress["retained_dependency"] is retained_dependency
+        if expected_snapshot_key:
+            uses = progress["voter_key_index"][expected_snapshot_key]
+            assert {use["voter"] for use in uses if "transfer_role" in use} == set(
+                order
+            )
         checkpoint = output
         return progress["clusters"][name]
 
@@ -15337,6 +15712,8 @@ def _roll_recovered_voters(
         index = positions[node]
         step = advance()
         assert step["next_check"] == "before_restart" and step["voter"] == str(node)
+        if expected_snapshot_key:
+            assert expected_snapshot_key in step["required_keys"]
         before = scan()
         proc = cluster.data_procs[index]
         assert step["expected_before_process"] == str(proc.pid)

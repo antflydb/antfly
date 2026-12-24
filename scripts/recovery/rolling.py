@@ -27,6 +27,7 @@ from recovery.evidence import (
     string_set,
     timestamp,
     verify_checkpoint_publication,
+    voter_snapshot_keys,
 )
 from recovery.replica_roster import (
     PLACEMENT_FORMAT,
@@ -528,7 +529,7 @@ def require_continuation(previous, current, recovery):
     history_keys = {}
     for key, uses in current["voter_key_index"].items():
         for use in uses:
-            if use.get("retained"):
+            if use.get("retained") or "transfer_role" in use:
                 history_keys.setdefault((use["cluster"], use["voter"]), set()).add(key)
     for cluster, row in previous["clusters"].items():
         step = current["clusters"][cluster]
@@ -640,6 +641,7 @@ def check_rolling_recovery(
     *,
     audited_stores,
     history=None,
+    transfer_keys=None,
     pending_transitions=None,
     progress=False,
     record_steps=False,
@@ -675,6 +677,12 @@ def check_rolling_recovery(
             raise ValueError("historical keys lack a live voter")
         scopes.update(scope for scope, _ in copies)
         history_keys[identity] = {row["wrapping_key_id"] for row in copies.values()}
+        for row in copies.values():
+            history_keys[identity].update(voter_snapshot_keys(row).values())
+    for identity, keys in (transfer_keys or {}).items():
+        if identity not in planned:
+            raise ValueError("snapshot transfer lacks a live voter")
+        history_keys.setdefault(identity, set()).update(keys)
     if (
         not isinstance(audited_stores, dict)
         or audited_stores.keys() != planned.keys()

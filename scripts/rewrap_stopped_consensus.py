@@ -22,7 +22,10 @@ from dataclasses import asdict
 from recovery.native import native_report
 from recovery.quepaxa_compaction import verify_compaction
 from recovery.quepaxa_inventory import select_data_wals, generation_fields
-from recovery.retained_inventory import directory_envelope_members
+from recovery.retained_inventory import (
+    directory_envelope_members,
+    retained_table_envelopes,
+)
 from recovery.envelope_rotation import require, rewrap
 from recovery.stopped_rotation import (
     main,
@@ -30,7 +33,7 @@ from recovery.stopped_rotation import (
     rotation_parser,
     run_locked,
 )
-from recovery.evidence import validate_data_root
+from recovery.evidence import validate_data_root, pin_inventory_file
 from recovery.quepaxa import Shard, consensus_mount_digest, data_directories
 
 
@@ -48,10 +51,24 @@ def reconcile(args, root, fd):
     expected = {root / t.path / "directory.key" for t in directories}
     spec = dict(root_id=args.root_id, shards=[asdict(shard) for shard in shards])
 
+    # A frozen table is independent of the consensus keyrings. Bind its
+    # physical envelope without opening it with a WAL or projection key.
+    groups = {root / f"group-{shard.group}" for shard in shards}
+    retained = retained_table_envelopes("quepaxa", args.root_id, groups, original)
+    if retained:
+        cache = {}
+        frozen = {}
+        for path, owner in retained.items():
+            name = str(path.parent.relative_to(root))
+            require(".restore-stage-" not in name, "unsettled table exchange")
+            frozen[name] = dict(
+                owner=owner, sha256=pin_inventory_file(path, original[path], cache)[1]
+            )
+        spec["retained_primary"] = frozen
+        expected.update(retained)
+
     def audit_transfers(binary, generations, pins, spec):
         require(generations == original, "changed consensus generation")
-        if not selected:
-            return
         keyring = Path(os.environ["ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"])
         require(
             not keyring.resolve(strict=True).is_relative_to(root),
@@ -81,6 +98,10 @@ def reconcile(args, root, fd):
 
     def inspect_mount(root, generations, envelopes):
         validate_data_root(root, generations, {}, args.root_id)
+        require(
+            all(generations.get(p) == original[p] for p in retained),
+            "changed frozen envelope",
+        )
         require(envelopes == expected, "unexpected consensus voter roster")
         return consensus_mount_digest(root, generations, targets)
 

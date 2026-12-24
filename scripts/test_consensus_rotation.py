@@ -213,6 +213,11 @@ def test_detached_consensus_rejects_inconsistent_evidence(rotation, fault):
         "omitted",
         "wrong_node",
         "primary_key",
+        "retained_owner",
+        "retained_digest",
+        "retained_receipt",
+        "retained_missing",
+        "retained_live",
         "owner",
         "receipt",
     ],
@@ -223,6 +228,14 @@ def test_fleet_consensus_requires_complete_cold_disk(rotation, voter, fault):
     from recovery.retained_inventory import directory_envelope_members
 
     pin, plan, final, members, receipts, *_ = rotation
+    archive = "group-13/table-db/frozen-archive-" + "f" * 64
+    history_owner = fleet.table_owners("quepaxa", plan["root_id"], 13, frozen=True)[0]
+    frozen = dict(owner=history_owner, sha256=_digest(archive))
+    for document in (plan, final):
+        document["retained_primary"] = {archive: frozen}
+    pin["plan_sha256"] = final["plan_sha256"] = hashlib.sha256(
+        json.dumps(plan).encode()
+    ).hexdigest()
     docs = {"plan": json.dumps(plan).encode(), "completion": json.dumps(final).encode()}
     pin.update(
         plan="plan",
@@ -249,6 +262,26 @@ def test_fleet_consensus_requires_complete_cold_disk(rotation, voter, fault):
         if key["format"] == "directory_key"
     }
     member = dict(voter="4", data_root_id=plan["root_id"], stores=roster)
+    history = voter.root / archive / "directory.key"
+    members[history] = dict(
+        frozen, path=str(history), ref="history", format="directory_key"
+    )
+    receipts["history"] = dict(
+        ref="history",
+        object_id=receipts[name]["object_id"],
+        wrapping_key_id="old-primary",
+        expected_sha256=frozen["sha256"],
+    )
+    if fault == "retained_owner":
+        members[history]["owner"] = primary[name]
+    elif fault == "retained_digest":
+        members[history]["sha256"] = _digest("other")
+    elif fault == "retained_receipt":
+        receipts["history"]["expected_sha256"] = _digest("other")
+    elif fault == "retained_missing":
+        del members[history]
+    elif fault == "retained_live":
+        roster["history"] = "old-primary"
     if fault == "owner":
         members[path]["owner"] = "unrelated"
     elif fault == "omitted":

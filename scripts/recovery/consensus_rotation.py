@@ -94,7 +94,7 @@ def validate(pin, plan, final, members, receipts, keys, stores, fingerprints):
     root = Path(pin["root"])
     if (
         not isinstance(plan, dict)
-        or plan.keys() - {"compactions"}
+        or plan.keys() - {"compactions", "retained_primary"}
         != {
             "version",
             "root",

@@ -91,6 +91,7 @@ from recovery.evidence import (
     timestamp,
     unique_fields,
     voter_key_index,
+    voter_snapshot_keys,
 )
 from recovery.generations import (
     current_generations,
@@ -2114,6 +2115,7 @@ def match_voter_recovery(
     store_ids = set()
     audited_stores = {}
     consensus_nodes = {}
+    transfer_keys = {}
     retiring = RetirementTargets(targets)
     for identity, member in planned.items():
         row = observed.get(identity)
@@ -2150,6 +2152,8 @@ def match_voter_recovery(
                 or key != copy["wrapping_key_id"]
             ):
                 raise ValueError("missing, reused or mismatched voter store")
+            if rolling and (snapshot_keys := voter_snapshot_keys(copy)):
+                transfer_keys.setdefault(identity, set()).update(snapshot_keys.values())
             stores[ref] = {
                 "store_id": copy["object_id"],
                 "envelope_sha256": copy["expected_sha256"],
@@ -2209,6 +2213,7 @@ def match_voter_recovery(
             now,
             audited_stores=audited_stores,
             history=history,
+            transfer_keys=transfer_keys,
             pending_transitions=document.get("pending_transitions"),
             progress=progress,
             record_steps=record_steps,

@@ -35,7 +35,7 @@ binaries used in those runs.
 
 QuePaxa split cutovers, successor readiness and native Raft return
 receipts require both Ed25519 and ML-DSA-87. Upgrade metadata voters to
-decoder 387 and QuePaxa data voters to decoder 121. Enroll the physical
+decoder 387 and QuePaxa data voters to decoder 123. Enroll the physical
 and post-quantum keys of participating store roots before starting these
 transitions. A key included in a receipt
 cannot establish its own authority. Catalog apply checks the enrolled key,
@@ -7158,7 +7158,7 @@ Embedded context-asset publications bind the exact stored bytes to their
 lineage manifest with a SHA-256 digest in the same commit. The storage
 owner can read the payload and its verified manifest from one snapshot.
 Replicated context-asset publications write the same binding after their
-data Raft group activates batch protocol 104. The activation checks every
+data Raft group activates batch protocol 105. The activation checks every
 applying member. The publication entry carries the selected semantics, so
 older log entries replay with their original manifest format. The
 standby mutation format also carries the selection. Upgrade standby
@@ -7225,9 +7225,9 @@ audiences, legacy manifests without row commitments, unqualified query
 membership, or conflicting versions of a source row.
 Manifest format 4 can retain a complete set of inherited rows and bind it
 to the published output. Public reports omit those row keys and digests.
-Format 4 intents require data Raft protocol 119. Standby formats 54 and 55
+Format 4 intents require data Raft protocol 120. Standby formats 54 and 55
 carry committed effects and intent batches, respectively. The replicated
-producer uses the row evidence only after the owner activates protocol 119
+producer uses the row evidence only after the owner activates protocol 120
 and its attached standby readers support format 55. Older source owners
 can still supply the table audience. Changes to inherited row images change
 the downstream execution fingerprint even when the upstream artifact bytes
@@ -7262,7 +7262,7 @@ from an earlier archive cannot satisfy the current archive’s requirements.
 
 After artifact, audience and primary row import, managed restore processes
 eligible records in bounded pages to rebuild lineage. This requires data
-Raft protocol 120 and standby journal reader 57.
+Raft protocol 121 and standby journal reader 57.
 The ordered journal retains the Raft receipt for both the audience and
 lineage pages.
 The verified cohort plan rebinds eligible stored source declarations by
@@ -7275,7 +7275,7 @@ fresh execution to establish subscriptions and freshness. For an exhaustive
 live filter query, the owner also checks the archived member count and
 membership digest, then matches the archived predicate identity against
 the restored dependent row and derives the destination predicate identity.
-The query lineage page requires data Raft protocol 121 and standby journal
+The query lineage page requires data Raft protocol 122 and standby journal
 reader 59. Unmapped records and independent restores retain the existing
 audience checks. The sealed-cohort owner test restored both members
 of a bound query and replayed each ordered journal page twice on a
@@ -7298,7 +7298,7 @@ Query completeness, ranking and graph membership have separate
 authorization requirements.
 
 Replicated source-row capture requires durable data Raft protocol
-112 on the publication owner and standby journal reader 53 on its
+113 on the publication owner and standby journal reader 53 on its
 attached slots. A publication intent binds the row digest to the
 rendered execution identity and the output digest. The accepted
 publication consumes that intent in the same transaction as the
@@ -7339,23 +7339,23 @@ the lineage of individual candidates before scoring. Selected physical
 index incarnations are checked by the executor where they are recorded.
 
 Embedded publications and replicated publications after data Raft
-protocol 105 retain one historical audience entry per context artifact
+protocol 106 retain one historical audience entry per context artifact
 and source table. The owner writes the entry with the accepted output
 and its lineage. The entries include sources that returned no rows and
 survive manifest pruning. A range split carries the source audience to
 each child because an index can retain effects of earlier publications.
 Older Raft entries replay without adding audience entries. Upgrade
-standby readers before enabling protocol 105 on writers.
+standby readers before enabling protocol 106 on writers.
 
 A certified online merge copy also carries the donor's recorded audience
 at the pinned snapshot. This private AFB2 stream stays within the same
 table and requires reader version 11 when it contains audience records.
 The receiver adds those memberships through ordered merge pages after
-its data Raft group activates protocol 106. Standby readers need mutation
+its data Raft group activates protocol 107. Standby readers need mutation
 format 30 to replay those pages. The receiving shard retains imported
 memberships conservatively if the merge rolls back. New merge admissions
 and pages carrying audience records from the retained tail require data
-Raft protocol 107 and standby mutation format 31. The donor records new
+Raft protocol 108 and standby mutation format 31. The donor records new
 memberships in the same transaction as publication. Repeated publications
 with the same artifact and source table require no additional audience
 record. Upgrades preserve the negotiated format of merges already in
@@ -7382,7 +7382,7 @@ for each distinct name on the page and commits missing-access markers
 with the page cursor before row replay. Recorded memberships still use
 the normal archive and destination identity checks. The unresolved
 entry survives later publications. Coordinate metadata
-protocol 333, data Raft protocol 110 and standby mutation format 35
+protocol 333, data Raft protocol 111 and standby mutation format 35
 before starting these restores. Rebuilding and qualifying derived data
 from older archives remains open when both catalogs, retained dependency
 records and archived lineage omit a producer, or when evidence for an
@@ -7519,7 +7519,7 @@ version 2 manifest bound to the output and writes the corresponding
 audience entries in the same transaction. It verifies the entries before
 serving that manifest and withholds it if restore left an unresolved
 identity. Distributed writers negotiate this format through data Raft
-protocol 111 and the standby reader check described below.
+protocol 112 and the standby reader check described below.
 The storage owner exposes a private read for that capture. It returns
 the generated values and source identities from one read transaction.
 The response marks the capture incomplete when publication evidence
@@ -7535,7 +7535,7 @@ the pending intent whenever it carries an inherited audience. If a
 capture cannot prove its audience, the publication records an unresolved
 identity. Older readers keep their existing fingerprint and manifest
 format until the new capture is enabled.
-Inherited-audience intents require data Raft protocol 111. Standby
+Inherited-audience intents require data Raft protocol 112. Standby
 mutation format 36 identifies the intent command. The primary journals
 the selected effects of a Raft plan carrying an inherited audience as
 standby format 37, in the transaction that commits the plan and its Raft
@@ -7544,7 +7544,7 @@ receipt, then advances its replay cursor in the same transaction.
 Formats 38 and 39 identify a successful publication or upload
 finalization that consumed an inherited intent. A standby receiving
 one of these records requires the matching intent and publication
-inputs before advancing its replay cursor. Data Raft protocol 112 and
+inputs before advancing its replay cursor. Data Raft protocol 113 and
 standby format 40 support journaled uploads. The begin record binds
 that choice into the manifest root, and recovery retains the choice
 when it submits finalization or abandonment. A standby refuses a
@@ -7594,14 +7594,14 @@ Format 46 records an abort before the source seals its upload. It binds
 the upload incarnation to the external decision owner and decision
 version. The standby resolves the transaction, removes the unclaimed
 upload, and advances the Raft receipt and replay cursor in one batch,
-including when its seed predates BEGIN. Data Raft protocol 113 carries
+including when its seed predates BEGIN. Data Raft protocol 114 carries
 this scoped abort command. Metadata protocol 334 binds the journal
 choice into the prepared transaction manifest so coordinator recovery
 uses the same policy. Format 47 records an authority prepare vote with
 its routed namespace and exact transaction identity. A separately routed
 standby can recreate the authority’s BEGIN from the journal. A co-located
 authority checks the upload and binding from the source seal. The vote
-and replay cursor commit together. Data Raft protocol 114 carries the
+and replay cursor commit together. Data Raft protocol 115 carries the
 prepare command. Format 48 binds commit activation to a digest of the
 prepared authority vote and, for a co-located source, to its seal. On
 replay the standby checks these bindings before installing the read
@@ -7610,17 +7610,17 @@ for separately routed authorities. Commit retains the accepted vote
 for source verification and releases the read barrier in the writer
 that advances the standby cursor. An abort before the vote can recreate
 the terminal fence on a standby seeded before BEGIN. Data Raft protocol
-109 carries the scoped authority resolution command. Format 50 binds
+116 carries the scoped authority resolution command. Format 50 binds
 receipt release to the retained authority vote or the exact source
 upload. The standby can collect that transaction metadata after the
-coordinator acknowledges it. Data Raft protocol 116 carries the release
-command. Journal format 51 and Data Raft protocol 117 bind the graph
+coordinator acknowledges it. Data Raft protocol 117 carries the release
+command. Journal format 51 and Data Raft protocol 118 bind the graph
 format into the upload manifest when it is created. Recovery can
 identify a staged graph from the manifest before replaying its
 coordinator. With `ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1`, a fresh graph upload
 checks the source and bound authority groups before it chooses this format.
-The source requires Data Raft protocol 117 and standby reader 51. A separate
-authority requires Data Raft protocol 116 and standby reader 50. A shared
+The source requires Data Raft protocol 118 and standby reader 51. A separate
+authority requires Data Raft protocol 117 and standby reader 50. A shared
 group uses the source requirement. The metadata leader must report durable
 protocol 334 or later for the metadata group and incarnation in the route.
 The ordered writes enforce their protocol floors again. An older decoder
@@ -7654,11 +7654,11 @@ storage regression exercises recovery after a failed delivery and
 repeat delivery of the same record.
 [Graph standby tests](pkg/antfly/src/storage/hot_standby/graph_endpoint_cleanup_test.zig)
 
-Once data Raft protocol 111 is durable on the publication owner, the
+Once data Raft protocol 112 is durable on the publication owner, the
 resolver selects the qualified input reader once per resolution. It
 uses that reader for every generated input in the resolution. An
 unavailable capability check or qualified read fails the attempt. The
-write path can negotiate protocol 111 from protocol 105 when every Data
+write path can negotiate protocol 112 from protocol 106 when every Data
 Raft member and attached standby supports it. Inherited-audience
 intents still check standby support at proposal time.
 The packaged cluster test verifies that a second producer records the
@@ -11536,7 +11536,7 @@ restores the historical verifier set for each side of the promotion using
 the approved checkpoint digest, even when the classical root is unchanged.
 
 The leader can compact the log for a stable multi-voter group once
-its local projection has applied protocol 123 and each voter advertises
+its local projection has applied protocol 124 and each voter advertises
 support for chunked transfer. Enroll each physical store root with
 `internal store-root proof` and submit its output once with
 `internal store-root enroll --file`. The proof command prepares a private
@@ -11585,7 +11585,7 @@ into fresh keyed Raft document and relational tables on encrypted APFS.
 Both cases passed cold reads after remounting the volume.
 
 A leader can compact a multi-voter log after its local projection has
-applied protocol 123 and all members of the stable voter set advertise
+applied protocol 124 and all members of the stable voter set advertise
 chunked transfer support. A term or configuration change invalidates
 that approval. A lagging voter may have missed the activation entry.
 The transfer binds the two enrolled roots, membership, table namespace
@@ -13476,9 +13476,11 @@ receipt verification alone makes no claim about the current mount.
 Use [rewrap_stopped_consensus.py](../scripts/rewrap_stopped_consensus.py)
 on a fenced, stable data voter. Supply the approved catalog incarnation,
 physical data root ID and complete placement roster. Repeat `--shard`
-once for each group with its application ID and epoch. Extra envelopes,
-including sealed or frozen history outside the current roster, block
-this command. Keep those copies in inventory and preserve their keys.
+once for each group with its application ID and epoch. The plan pins
+recognized retained primary envelopes within those groups by owner and
+digest. Each retry checks those pins. Staged restores and extra envelopes
+outside the roster block this command. Keep immutable copies in inventory
+and preserve their keys. They cannot satisfy a live voter receipt.
 
 Keep the executable, four independent private single-key rings, plan
 and completion outside the voter root. Coordinate any shared WAL key
@@ -13721,8 +13723,8 @@ commit to the generation proof across voter changes. Metadata checks the
 published job and current range before reserving a replacement. Ordinary
 routed plans omit the optional fields and retain their existing digest.
 Generation replacement requires catalog decoder 389 and a retained
-majority advertising data capability 121 before the first seal. Capability
-121 requires protected snapshot transfer and does not change the stored
+majority advertising data capability 123 before the first seal. Capability
+123 requires protected snapshot transfer and does not change the stored
 batch version.
 
 The [pgwire replacement test](e2e/antfly/test_backup_restore.py)
@@ -13738,11 +13740,20 @@ The compacted case restarts each donor in turn. The native verifier
 must identify each selected generation and frozen key, and reject a
 different group or insufficient input budget. On the successor, the
 historical archive inside the primary must reject the live owner.
-The fleet inventory must still identify the transfer key. A cold
+Both donor variants rotate the successor's WAL and apply envelopes while
+checking that retained primary envelopes remain byte-identical. The fleet
+inventory must still identify the transfer key. A cold
 majority containing the new voter and one retained voter must recover
 the updated row without a client write.
 
-The test never reissues a commit after an unknown outcome. It checks
+A separate three-voter test, `test_quepaxa_compacted_consensus_key_retirement`,
+compacts and rotates one disk at a time while checking reads on its peers.
+It takes a stopped inventory of all three disks before a second, rolling
+cold-reopen pass. It verifies all 18 live stores, including each selected
+WAL's nested snapshot dependencies. This drill covers local voter clearance.
+Cloud copies and recovery identities require separate evidence.
+
+The replacement test never reissues a commit after an unknown outcome. It checks
 the transaction ID on a durable committed receipt from the current
 metadata worker. Missing confirmation after 30 seconds fails the run.
 A CREATE acknowledgement explicitly reporting a committed mutation
@@ -18659,7 +18670,7 @@ verification. It does not rotate the WAL key. Signed SQL group reports
 and ordinary Raft inventory updates share one publication cursor. A
 directly consecutive signed update for a separate group can preserve the
 previous inventory base. QuePaxa can use complete WAL history before
-protocol 122 enables protected native snapshots. A mandatory snapshot
+protocol 123 enables protected native snapshots. A mandatory snapshot
 still requires an available protected image. This drill keeps metadata
 membership and software versions fixed.
 
@@ -19879,9 +19890,10 @@ remains a deployment gate.
 Upgrades preserve upstream data Raft protocols 80 through 82 for split
 finalization acknowledgments, cancellation, and destination apply results.
 Protocols 83–86 add OCR recovery, visual descriptions, caption selection
-and content-aware OCR. Protocol 87 carries ordered seed effects. Context
-and artifact gates begin at protocol 104. Versions 88 through 97
-are reserved for advertisements from draft builds. Draft encryption
+and content-aware OCR. Protocols 87–102 cover five-voter merges,
+graph and history operations, and grouped source cuts. Protocol 103 carries
+ordered seed effects and 104 preserves literal OCR. Context and artifact
+gates begin at protocol 105. Draft encryption
 protocols are unsupported as migration sources.
 
 1. **Deployment baseline.** Verify volume and bucket policies on a fresh installation and a replacement node. Restore a retained backup using the recovery identity after key rotation.
