@@ -13385,6 +13385,8 @@ def test_retained_voter_disk_needs_independent_directory_coverage(voter_plan, ba
         "retained_table_pair",
         "retained_group",
         "live_frozen",
+        "archive_ok",
+        "archive_wrong_owner",
         "live_staged_wal",
         "wal_as_apply_owner",
         "wal_as_session_owner",
@@ -13449,6 +13451,12 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
         directories[
             f"{primary}.frozen-import-{'ac' * 32}.generation-images/{'ab' * 32}"
         ] = "historical"
+    if change in ("archive_ok", "archive_wrong_owner"):
+        archive = f"{primary}/frozen-archive-{'ac' * 32}"
+        directories[archive] = table_owners(
+            backend, root, group, frozen=change == "archive_ok"
+        )[0]
+        archived.add(archive)
     if change == "live_frozen":
         directories[f"{primary}/frozen-archive-{'ac' * 32}"] = "historical"
 
@@ -13574,7 +13582,9 @@ def test_fleet_binds_voter_data_directories(voter_plan, backend, change):
             (path.parent / entry["report"]).read_bytes()
         ).hexdigest()
     result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
-    if change == "valid":
+    if change == "archive_ok":
+        assert result["status"] == evidence.CLEAR, result["fleet"]["voter_recovery"]
+    elif change == "valid":
         assert result["status"] == evidence.CLEAR, result["fleet"]["voter_recovery"]
         resources = manifest_scopes(result)["local"]["resources"]
         stores = [r for r in resources if r["resource"]["ref"].startswith("disk-")]
@@ -13731,14 +13741,83 @@ def test_live_voter_coverage_includes_other_local_scopes(tmp_path, backend, sibl
         # transfer a cold-reopen receipt between independent inventories.
         directory = "backup" if detached else "disk"
         roster.index_scope(
-            "history", {"ref": f"{directory}/{sibling}/directory.key"}, tmp_path
+            "history",
+            {"ref": f"{directory}/{sibling}/directory.key"},
+            tmp_path,
+            {"ref": "old"},
         )
-        roster.index_scope("voters", paths, disk)
+        roster.index_scope("voters", paths, disk, {"ref": owner})
         if detached:
             assert roster.bind_member(member, paths, {"ref": owner}, disk) == {"ref": 5}
         else:
             with pytest.raises(ValueError, match="live voter directory missing"):
                 roster.bind_member(member, paths, {"ref": owner}, disk)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "relative,frozen,journal",
+    [
+        ("table-db.restore-stage-a-b", False, False),
+        ("table-db.restore-stage-a-b/change_journal", False, True),
+        ("table-db/change_journal.restore-stage-1-a", False, True),
+        (f"table-db.frozen-import-{'ab' * 32}", True, False),
+        (
+            f"table-db.frozen-import-{'ab' * 32}.restore-stage-1-a/change_journal",
+            True,
+            True,
+        ),
+        (
+            f"table-db.frozen-import-{'ab' * 32}.generation-images/{'cd' * 32}",
+            True,
+            False,
+        ),
+        (f"table-db/frozen-archive-{'cd' * 32}", True, False),
+    ],
+)
+def test_retained_table_in_separate_inventory(
+    tmp_path, backend, relative, frozen, journal
+):
+    from recovery.evidence import table_owners
+    from recovery.replica_roster import LiveReplicaOwners
+
+    root = "ae" * 16
+    parent = tmp_path / "disk" / "group-7"
+    paths = {
+        "ref": "table-db/directory.key",
+        "log": "table-db/change_journal/directory.key",
+    }
+    owners = dict(zip(paths, table_owners(backend, root, 7), strict=True))
+    member = dict(
+        cluster="one",
+        scope_id="live",
+        voter="5",
+        data_root_id=root,
+        stores=dict.fromkeys(paths, "new"),
+    )
+    expected = table_owners(backend, root, 7, frozen=frozen)[journal]
+    for owner in (
+        expected,
+        table_owners(backend, root, 8, frozen=frozen)[journal],
+        table_owners(backend, root, 7, frozen=frozen)[not journal],
+        table_owners(backend, root, 7, frozen=not frozen)[journal],
+    ):
+        roster = LiveReplicaOwners()
+        roster.index_scope("live", paths, parent, owners)
+        roster.index_scope(
+            "history",
+            {"ref": f"disk/group-7/{relative}/directory.key"},
+            tmp_path,
+            {"ref": owner},
+        )
+        if owner == expected:
+            assert roster.bind_member(member, paths, owners, parent) == {
+                "ref": 5,
+                "log": 5,
+            }
+        else:
+            with pytest.raises(ValueError, match="retained table owner"):
+                roster.bind_member(member, paths, owners, parent)
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
@@ -13774,7 +13853,10 @@ def test_live_roster_allows_historical_siblings_and_detached_copies(backend):
     voter = dict(
         cluster="one", scope_id="local", voter="5", stores=dict.fromkeys(owners, "key")
     )
-    assert LiveReplicaOwners().bind_member(voter, paths, owners) == dict.fromkeys(
+    historical = dict(
+        owners, stage=primary, frozen=table_owners(backend, root, 7, frozen=True)[0]
+    )
+    assert LiveReplicaOwners().bind_member(voter, paths, historical) == dict.fromkeys(
         owners, 5
     )
 

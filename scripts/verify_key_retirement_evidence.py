@@ -1938,7 +1938,12 @@ def match_voter_recovery(
             voter_rotation.require_live_roster(
                 scan.rotated_voters, planned_by_scope.get(scope, ())
             )
-        owners.index_scope(scope, scan.directory_paths, entry["inventory"].parent)
+        owners.index_scope(
+            scope,
+            scan.directory_paths,
+            entry["inventory"].parent,
+            scan.directory_owners,
+        )
         remaining[scope] = set(scan.directory_paths)
         indexes[scope] = audited_directory_stores(entry, report, scan)
     retained_count = 0

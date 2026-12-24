@@ -19,7 +19,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
-from .replica_directories import group_projection, root_projection
+from .replica_directories import group_projection, replica_table_path, root_projection
 
 RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
@@ -395,19 +395,8 @@ class EnvelopeDependency:
             raise ValueError("invalid directory protection policy")
         # TableDirectoryKeys.configure uses the same indexed mount for the
         # table and its explicit journal. WALs and apply stores are separate.
-        directory = re.sub(
-            r"\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+(?=/|\Z)", "", str(path)
-        )
-        if (
-            re.search(
-                r"(?:^|/)group-[1-9][0-9]*/table-db"
-                r"(?:\.frozen-import-[0-9a-f]{64}(?:\.generation-images/[0-9a-f]{64})?"
-                r"|/frozen-archive-[0-9a-f]{64})?"
-                r"(?:/change_journal)?\Z",
-                directory,
-            )
-            and row["index_format"] != "graph"
-        ):
+        directory, table = replica_table_path(path)
+        if table and row["index_format"] != "graph":
             raise ValueError("indexed replica requires graph enrollment")
         # A generic archive can have arbitrary directory names. Only match
         # independently known voter layouts, never an arbitrary nested WAL.

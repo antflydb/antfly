@@ -19,6 +19,22 @@ import re
 from typing import NamedTuple
 
 
+_TABLE_PATH = re.compile(
+    r"(?:^|/)group-[1-9][0-9]*/(?P<table>table-db"
+    r"(?P<frozen>\.frozen-import-[0-9a-f]{64}(?:\.generation-images/[0-9a-f]{64})?"
+    r"|/frozen-archive-[0-9a-f]{64})?"
+    r"(?P<journal>/change_journal)?)\Z"
+)
+
+
+def replica_table_path(directory):
+    """Classify live and historical table roles after removing exchange suffixes."""
+    normalized = re.sub(
+        r"\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+(?=/|\Z)", "", str(directory)
+    )
+    return normalized, _TABLE_PATH.search(normalized)
+
+
 class Directory(NamedTuple):
     role: str
     path: str

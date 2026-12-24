@@ -398,7 +398,9 @@ inventory.
   projection audiences across graph retries. Recheck those grants, audiences,
   physical-to-logical mappings and unrestricted producer grants before returning
   owned JSON, starting a stream, writing each nonempty chunk or handing off
-  a typed or native graph result. Plain public searches with a live user
+  a typed or native graph result. Final delivery consumes the admission
+  even when validation fails. A retry must obtain fresh authorization.
+  Plain public searches with a live user
   manager also recheck the root table permission and, for instance-bound
   identities, the resolved row predicate. This applies even when no foreign
   traversal or recorded producer contributed. Object-backed document queries
@@ -12450,7 +12452,12 @@ under `stores` with its successor key. A session, table or journal from
 this roster cannot be reclassified under `retained_directories`. The
 verifier checks the active disk's session, apply, table and journal paths
 across all local inventories, including scopes containing retained copies.
-A detached backup at a different path remains a separate dependency.
+For a live group, the verifier also derives the expected owner of each
+staged table, frozen import, journal, generation image and frozen archive
+on that disk. It uses the local voter's root, backend and group even when
+the copy appears in another inventory. An unknown backend or mismatched
+owner blocks retirement. A detached backup at a different path remains
+a separate dependency.
 The operator must observe cold reopen, a local read and quorum health after
 the inventory audit. The dependency manifest links each live envelope's
 recovery observation to its `rotation_plan_sha256`. A rolling rollout
@@ -13880,8 +13887,10 @@ run the read probes required by its recovery plan before retiring keys.
 
 Local, GCS and S3 managed recovery now pin the options, operator file and
 field and file keyrings before acquisition. A replacement during download
-blocks restore. A change during restore or the final provider check withholds
-the evidence.
+blocks restore. GCS and S3 archive drills recheck the provider after
+scratch cleanup and recheck the surviving local inputs after that round
+trip. A change during restore or the final provider check withholds the
+evidence.
 
 Local archive restores, GCS and S3 archive drills, GCS native copy checks
 and S3 retirement scans also record the device and inode of their scratch
@@ -13992,8 +14001,10 @@ It is null for an untouched member. An interrupted cancellation or reclaim
 requires its explicit action flag during preview as well as execution.
 The single-store and fleet commands share admission checks before open,
 before installing the signing secret, after configuration and after close.
-Cold verification pins all
-member receipts before opening the first store. A preview alone cannot
+The fleet coordinator pins the member receipts under a shared directory
+lock. Execution syncs the directory before opening the first store so a
+retry can confirm a receipt renamed before an interrupted sync. A preview
+leaves the directory untouched. A preview alone cannot
 verify recovery. During retirement the native reclaim result must agree
 with the observed presence of the predecessor. A retry after unlink still
 requires the native directory sync to confirm absence.
@@ -17561,9 +17572,11 @@ The [hybrid proof module](pkg/antfly/src/metadata/hybrid_proof.zig)
 also handles target claims, source delivery closures and [source consumption
 receipts](pkg/antfly/src/metadata/relational_index/delivery_journal.zig).
 The same module covers standalone physical audits and source batches.
-Each of the six proof families has a distinct signing domain. Metadata
-checks fresh proofs against the active enrollment in the transaction
-that reads the owner and placement. A standalone audit carries its own
+The six proof families use the [shared ML-DSA registry](pkg/antfly/src/metadata/detached_proof.zig)
+for signing and verification. Compilation rejects duplicate contexts and
+tests pin each historical index context independently of the registry.
+Metadata checks fresh proofs against the active enrollment in the
+transaction that reads the owner and placement. A standalone audit carries its own
 countersignature. An audit embedded in a validation or installation
 acknowledgment is covered by the acknowledgment and must omit the
 standalone countersignature.

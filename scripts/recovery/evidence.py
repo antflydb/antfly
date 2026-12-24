@@ -82,7 +82,7 @@ def validate_data_root(root, generations, cache, root_id, *_profiles):
         raise ValueError("data root checkpoint disagrees with enrollment")
 
 
-def table_owners(backend, root, group):
+def table_owners(backend, root, group, *, frozen=False):
     """Mirror replica_protection.zig's backend and little-endian group binding."""
     if backend not in ("raft", "quepaxa"):
         raise ValueError("invalid consensus backend")
@@ -91,6 +91,10 @@ def table_owners(backend, root, group):
         + f"antfly/{backend}/table-root/v1/{root}".encode()
         + group.to_bytes(8, "little")
     ).hexdigest()
+    if frozen:
+        primary = hashlib.sha256(
+            f"antfly/{backend}/frozen-primary/v1\0".encode() + primary.encode()
+        ).hexdigest()
     journal = hashlib.sha256(
         f"antfly/{backend}/change-journal/v1\0".encode() + primary.encode()
     ).hexdigest()

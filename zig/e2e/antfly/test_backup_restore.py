@@ -117,6 +117,34 @@ def _table_directory_stores(root, group, identity, backend="quepaxa"):
     )
 
 
+def _check_frozen_roster(replica, group, identity, backend, retained):
+    """Reconcile separately inventoried history against the stopped voter."""
+    stores = _table_directory_stores(replica, group, identity, backend)
+    paths = {path.name: path / "directory.key" for path, _ in stores}
+    owners = {path.name: owner for path, owner in stores}
+    copies = {str(path): path / "directory.key" for path in retained}
+    assert all(path.is_file() for path in (*paths.values(), *copies.values()))
+    node = int(replica.name.split("-")[1])
+    member = dict(
+        cluster="frozen",
+        voter=str(node),
+        scope_id="live",
+        data_root_id=identity[12:28].hex(),
+        stores=paths,
+    )
+    roster = LiveReplicaOwners()
+    roster.index_scope(
+        "history",
+        copies,
+        replica,
+        {str(path): owner for path, owner in retained.items()},
+    )
+    roster.index_scope("live", paths, replica, owners)
+    assert roster.bind_member(member, paths, owners, replica) == dict.fromkeys(
+        paths, node
+    )
+
+
 def _session_directory(replica, identity):
     assert identity.startswith(b"AFROOTI1") and len(identity) == 32
     return (
@@ -9300,6 +9328,26 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     db,
                     "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)",
                 )
+
+                # CREATE can return while the data voters are still installing
+                # the catalog. Establish the empty baseline before either
+                # transaction pins a snapshot or requests a frozen import.
+                def ready():
+                    try:
+                        rows = db.execute(query).fetchall()
+                    except psycopg.errors.SerializationFailure:
+                        return False
+                    except psycopg.errors.TooManyConnections as exc:
+                        if (
+                            json.loads(exc.diag.message_detail or "{}").get("retryable")
+                            is not True
+                        ):
+                            raise
+                        return False
+                    assert rows == []
+                    return True
+
+                assert wait_until(ready, timeout_s=30), cluster.debug_logs()
                 older.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
                 assert older.execute("SELECT 1::BIGINT").fetchall() == [(1,)]
                 db.execute("BEGIN")
@@ -9327,7 +9375,9 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                         response = requests.get(
                             f"{base}/transactions/{tx}/status", timeout=5
                         )
-                        if response.status_code == 503:
+                        # A receipt can still be missing at the first poll.
+                        # Absence never proves an abort or permits replay.
+                        if response.status_code in (404, 503):
                             return False
                         receipt = _check_response(response)
                         assert receipt["transaction_id"] == tx
@@ -9472,6 +9522,9 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     binary, archive, history, rings["PRIMARY"], "PRIMARY"
                 )
                 _verify_directory_key(binary, archive, owner, rings["PRIMARY"], None)
+                _check_frozen_roster(
+                    replica, group, identity, "quepaxa", {archive: history}
+                )
 
             before = placement_state()
             cluster.restart_cold_majority(
@@ -9654,6 +9707,17 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                         "PRIMARY",
                     )
 
+                    _check_frozen_roster(
+                        replica,
+                        group,
+                        identity,
+                        "raft",
+                        {
+                            frozen: history,
+                            frozen / "change_journal": journal,
+                            **{manifest.parent: history for manifest in images},
+                        },
+                    )
                     node = int(replica.name.split("-")[1])
                     ((wal, wal_owner),) = _raft_wal_directories(
                         replica, node, (group,), identity
@@ -9856,6 +9920,9 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                     binary, archive, history, rings["PRIMARY"], "PRIMARY"
                 )
                 _verify_directory_key(binary, archive, owner, rings["PRIMARY"], None)
+                _check_frozen_roster(
+                    replica, group, identity, "raft", {archive: history}
+                )
                 ((wal, wal_owner),) = _raft_wal_directories(
                     replica, node, (group,), identity
                 )

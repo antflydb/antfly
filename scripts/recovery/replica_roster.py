@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .evidence import canonical_json_sha256, enrollment_envelopes, table_owners
 from .key_dependency import validate_wal_owner
+from .replica_directories import replica_table_path
 from .quepaxa import CATALOG_APP, CATALOG_GROUP, Shard
 
 
@@ -248,6 +249,17 @@ def _live_siblings(disk, groups):
         yield primary / "change_journal"
 
 
+def _retained_table_role(directory):
+    """Return the physical group, frozen flag and journal flag for a retained cut."""
+    _, match = replica_table_path(directory)
+    if match:
+        # Preserve the physical ancestry even if a parent disk is itself staged.
+        group = directory.parents[match["table"].count("/")]
+        if directory not in (group / "table-db", group / "table-db" / "change_journal"):
+            return group, bool(match["frozen"]), bool(match["journal"])
+    return None
+
+
 class LiveReplicaOwners:
     """Join the approved rollout to the pinned directory owners across scopes."""
 
@@ -259,33 +271,39 @@ class LiveReplicaOwners:
         self.backends = {}
         self.group_voters = {}
         self._directories = {}
+        self._history = {}
         self._indexed_scopes = set()
 
-    def index_scope(self, scope, paths, inventory_dir):
+    def index_scope(self, scope, paths, inventory_dir, owners):
         """Index local inventories before classifying any copy as retained."""
         if scope in self._indexed_scopes:
             raise ValueError("duplicate voter inventory scope")
         self._indexed_scopes.add(scope)
-        self._index(self._directories, scope, paths, inventory_dir)
+        self._index(self._directories, scope, paths, inventory_dir, owners)
 
-    @staticmethod
-    def _index(directories, scope, paths, inventory_dir):
+    def _index(self, directories, scope, paths, inventory_dir, owners):
         for ref, path in paths.items():
             location = inventory_dir / path
             if location.name == "directory.key":
                 directory = location.parent.absolute()
+                role = _retained_table_role(directory)
+                if role is not None:
+                    group_path, frozen, journal = role
+                    self._history.setdefault(group_path, []).append(
+                        (frozen, journal, owners.get(ref))
+                    )
                 # A duplicate path cannot establish a unique live role.
                 directories[directory] = (
                     None if directory in directories else (scope, ref)
                 )
 
-    def _check_siblings(self, member, paths, inventory_dir, disk, groups):
+    def _check_siblings(self, member, paths, owners, inventory_dir, disk, groups):
         scope = member.get("scope_id")
         directories = self._directories
         if not self._indexed_scopes:
             # A standalone physical roster check has just one inventory.
             directories = {}
-            self._index(directories, scope, paths, inventory_dir)
+            self._index(directories, scope, paths, inventory_dir, owners)
         elif scope not in self._indexed_scopes:
             raise ValueError("missing voter inventory scope")
         for sibling in _live_siblings(disk.absolute(), groups):
@@ -328,6 +346,7 @@ class LiveReplicaOwners:
         root_id = member.get("data_root_id")
         disk = None
         tables = {}
+        table_backends = {}
         groups = set()
         bound = {}
         roles = set()
@@ -381,6 +400,7 @@ class LiveReplicaOwners:
                     if directory.parts[-4:-2] != (f"group-{group}", f"node-{node}"):
                         raise ValueError("Raft WAL path differs from owner")
                     groups.add(int(group))
+                    table_backends[int(group)] = "raft"
                     bind_root(root, directory.parents[3])
                 else:
                     bind_root(root, None)
@@ -396,6 +416,7 @@ class LiveReplicaOwners:
                         ):
                             raise ValueError("QuePaxa WAL path differs from owner")
                         groups.add(group)
+                        table_backends[group] = "quepaxa"
                         bind_root(None, directory.parents[2])
             elif owner.startswith(("antfly/data-raft/apply/", "antfly/data-sessions/")):
                 match = re.fullmatch(
@@ -426,7 +447,7 @@ class LiveReplicaOwners:
                 bound[ref] = node
 
         if disk is not None:
-            self._check_siblings(member, paths, inventory_dir, disk, groups)
+            self._check_siblings(member, paths, owners, inventory_dir, disk, groups)
         if root_id is not None:
             key = (member["cluster"], root_id)
             if key in self.roots:
@@ -438,9 +459,26 @@ class LiveReplicaOwners:
             for backend in ("raft", "quepaxa"):
                 if table_owners(backend, root_id, group) == (pair[False], pair[True]):
                     self._bind_backend(member["cluster"], group, backend)
+                    table_backends[group] = backend
                     break
             else:
                 raise ValueError("table and journal owners differ from voter")
+        # Check retained copies against the physical voter's root and backend,
+        # independently of the owner supplied by the archive inventory.
+        for group in groups:
+            history = self._history.get(disk.absolute() / f"group-{group}")
+            if not history:
+                continue
+            backend = table_backends.get(group)
+            if root_id is None or backend is None:
+                raise ValueError("unbound retained table identity")
+            expected = (
+                table_owners(backend, root_id, group),
+                table_owners(backend, root_id, group, frozen=True),
+            )
+            for frozen, journal, owner in history:
+                if owner != expected[frozen][journal]:
+                    raise ValueError("retained table owner differs from voter")
         if disk is not None:
             # A single native data directory is one voter even when its
             # groups, envelope IDs and recovery scopes are all distinct.
