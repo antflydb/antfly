@@ -2526,7 +2526,7 @@ pub const RaftTableApplyStateMachine = struct {
         return (self.applied_indexes.get(token.group_id) orelse 0) >= token.index;
     }
 
-    fn waitApplyOutcome(self: *RaftTableApplyStateMachine, token: ApplyOutcomeToken, deadline_ns: u64) !void {
+    fn waitApplyOutcome(self: *RaftTableApplyStateMachine, token: ApplyOutcomeToken, deadline_ns: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
         lockAtomic(&self.applied_mutex);
         const registered = self.apply_outcomes.get(.{ .group_id = token.group_id, .index = token.index });
         if (registered == null or registered.?.nonce != token.nonce) {
@@ -2540,12 +2540,18 @@ pub const RaftTableApplyStateMachine = struct {
         while (true) {
             const observed = signal.writes.load(.acquire);
             if (try self.applyOutcomeReady(token)) return;
+            if (cancellation) |signal_cancel| if (signal_cancel.isCancelled()) return error.Canceled;
             const now_ns: u64 = @intCast(@max(0, std.Io.Clock.now(.awake, self.apply_outcome_io).nanoseconds));
             if (now_ns >= deadline_ns) return error.Timeout;
             // Epoch-before-state closes completion-before-parking races.
             // The token also fences retirement followed by index reuse.
+            // A retiring context owner joins the worker waiting here. Its
+            // stop flag does not wake the Raft futex, so bound only those
+            // waits. Ordinary writes still park until publication or timeout.
+            const remaining = deadline_ns - now_ns;
+            const wait_ns = if (cancellation != null) @min(remaining, 10 * std.time.ns_per_ms) else remaining;
             try std.Io.futexWaitTimeout(self.apply_outcome_io, u32, &signal.writes.raw, observed, .{
-                .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(deadline_ns - now_ns)) },
+                .duration = .{ .clock = .awake, .raw = .fromNanoseconds(@intCast(wait_ns)) },
             });
         }
     }
@@ -3140,6 +3146,14 @@ fn needsDenseRepairWritePreflight(req: antfly.db.types.BatchRequest) bool {
     // The published donor has no serving route. These isolated controls use
     // its retained physical descriptor and the exact scope at ordered apply.
     if (onlineMergeMaintenanceScope(req) != null) return false;
+    // A replay worker can propose its own dependency metadata while the
+    // owner is draining. Reacquiring that owner for dense write pressure
+    // would wait on the worker itself. Keep mixed and malformed batches on
+    // the normal path. Protocol admission and ordered apply still run.
+    if (req.context_dependency != null) {
+        antfly.db.types.validateContextDependencyCommand(req) catch return true;
+        return false;
+    }
     // Policy install controls must progress while their schema/policy gate
     // deliberately defers ordinary writers. This exemption is only pressure
     // admission: private metadata authorization and exact ordered apply remain.
@@ -8836,7 +8850,7 @@ pub const DataServer = struct {
         }
         entry.activation_mutex.unlock();
         activation_locked = false;
-        self.waitForLocalRaftBatchApply(token.?, deadline) catch return error.RaftBatchWriteOutcomeUnknown;
+        self.waitForLocalRaftBatchApply(token.?, deadline, null) catch return error.RaftBatchWriteOutcomeUnknown;
         const outcome = apply_sm.takeRegisteredApplyOutcome(token.?) orelse return error.RaftBatchWriteOutcomeUnknown;
         token = null;
         switch (outcome) {
@@ -8910,9 +8924,13 @@ pub const DataServer = struct {
     /// only, like graph endpoint cleanup.
     // ---- Context-source host primitives (#1634) ----
 
-    fn contextPropose(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, remote: bool) anyerror!void {
+    fn contextPropose(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, options: antfly.public_api.context_host.ProposalOptions) anyerror!void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{
+            .borrowed = &self.background_jobs_shutdown,
+            .borrowed_token = options.owner_cancellation,
+        };
+        if (cancellation.isCancelled()) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
         const req: antfly.db.types.BatchRequest = .{ .context_dependency = command, .sync_level = .write };
         if (self.data_raft == null) {
@@ -8922,12 +8940,18 @@ pub const DataServer = struct {
         }
         // Returns once the entry applied on the local leader (owner plans) or
         // on the forwarded group's leader (cross-group inbox delivery).
-        try self.proposeRaftBatchGroupWithLeaderWait(alloc, group_id, table_name, req, .{
+        self.proposeRaftBatchGroupWithLeaderWait(alloc, group_id, table_name, req, .{
             .discovery = .cached,
-            .allow_remote_forward = remote,
-            .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown),
+            .allow_remote_forward = options.remote,
+            .cancellation = &cancellation,
+            .visibility_cancellation = cancellation.token(),
             .admission_deadline_ns = self.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
-        }, 5 * std.time.ns_per_s);
+        }, 5 * std.time.ns_per_s) catch |err| {
+            // Cancellation abandons the observation, never the accepted
+            // command. Recovery checks durable effects before replanning.
+            if (err == error.RaftBatchWriteOutcomeUnknown and cancellation.isCancelled()) return error.Canceled;
+            return err;
+        };
     }
 
     fn contextIsLeader(ptr: *anyopaque, group_id: u64) bool {
@@ -9116,7 +9140,7 @@ pub const DataServer = struct {
             }, a, response.json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
             for (status.proposals) |encoded| {
                 const command = try std.json.parseFromSliceLeaky(command_mod.Command, a, encoded, .{ .allocate = .alloc_always });
-                try contextPropose(server, a, job.group_id, job.table, command, false);
+                try contextPropose(server, a, job.group_id, job.table, command, .{});
             }
             if (status.deliveries.len != 0) {
                 const host = if (server.context_host) |*value| value else return;
@@ -9140,7 +9164,7 @@ pub const DataServer = struct {
                     };
                     for (batch) |d| try acks.append(a, d.ack);
                 }
-                if (acks.items.len != 0) try contextPropose(server, a, job.group_id, job.table, .{ .acks = acks.items }, false);
+                if (acks.items.len != 0) try contextPropose(server, a, job.group_id, job.table, .{ .acks = acks.items }, .{});
             }
             if (!status.more) return;
             if (server.dataRaftMonotonicNs() >= budget_end) return;
@@ -19233,14 +19257,15 @@ pub const DataServer = struct {
         return false;
     }
 
-    pub fn seedPreparationEligible(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !bool {
-        return seedPreparationCandidate(req) and try hasExplicitSeedMembers(alloc, req);
-    }
+    const RaftBatchRequirements = struct {
+        version: u16,
+        seed_preparation: enum { none, explicit, check_mappings },
+    };
 
     /// The request shapes a leader may prepare seeds for. Seeds that come only
     /// from enrichment field mappings need the table's mapping signal too
     /// (`ProvisionedKernelOwnerSource.hasSeedMappings`).
-    pub fn seedPreparationCandidate(req: antfly.db.types.BatchRequest) bool {
+    fn seedPreparationCandidate(req: antfly.db.types.BatchRequest) bool {
         if (req.prepared_enrichments_json != null or req.commit_requires == .direct_enrichments) return false;
         if (req.writes.len == 0 and req.transforms.len == 0) return false;
         // The trigger proof signs the encoded body, packet included
@@ -19266,11 +19291,29 @@ pub const DataServer = struct {
         return owner_source.hasSeedMappings(group_id, table_name) catch false;
     }
 
-    /// Whether the proposal carries a leader's seed preparation. Packet
-    /// members are top-level JSON keys; document bytes inside it are escaped.
-    fn carriesSeedPreparation(req: antfly.db.types.BatchRequest) bool {
-        const json = req.prepared_enrichments_json orelse return false;
-        return @import("antfly_local_sources").storage_db_artifact_seeds.seedsPacket(json);
+    /// Preparation runs after the initial capability check. Read only the
+    /// packet header, before its potentially large captured rows and vectors.
+    /// Direct and seeds are the only modes, and apply checks the requirement
+    /// against that mode. A legacy packet can omit its default version.
+    fn preparedSeedProtocol(req: antfly.db.types.BatchRequest) !u16 {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        // A native restore can move the same marker without its packet.
+        if (req.restore_staging) |command| switch (command) {
+            .import_page, .rewrite_page => |page| for (page.artifacts) |record| {
+                if (@import("antfly_local_sources").storage_db_artifact_seed_chunks.isBoundAssetMarker(record.key, record.value))
+                    return protocol.batch_seed_effects_protocol_version;
+            },
+            else => {},
+        };
+        const json = req.prepared_enrichments_json orelse return 0;
+        const seeds = @import("antfly_local_sources").storage_db_artifact_seeds;
+        const version = ant_json.rawAtPath(json, "version", '.') catch return error.InvalidBatchRequest;
+        if (version) |raw| {
+            if (std.mem.eql(u8, raw, std.fmt.comptimePrint("{d}", .{seeds.seed_effects_packet_version})))
+                return protocol.batch_seed_effects_protocol_version;
+            if (!std.mem.eql(u8, raw, "1")) return error.InvalidBatchRequest;
+        }
+        return if (req.commit_requires == .direct_enrichments) 0 else protocol.batch_seed_preparation_protocol_version;
     }
 
     fn preferredRaftBatchProtocolVersion(req: antfly.db.types.BatchRequest, minimum: u16, active: u16, probe_after_ns: u64, now_ns: u64) u16 {
@@ -19323,6 +19366,9 @@ pub const DataServer = struct {
     }
 
     pub fn raftBatchRequestForActiveProtocol(req: antfly.db.types.BatchRequest, active_protocol_version: u16, realtime_ns: u64) !antfly.db.types.BatchRequest {
+        if (active_protocol_version < @import("../common/data_raft_protocol.zig").batch_seed_effects_protocol_version and
+            active_protocol_version < try preparedSeedProtocol(req))
+            return error.UnsupportedRaftBatchProtocolVersion;
         if (batchRequiresDagConstraintProtocol(req) and active_protocol_version < @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version)
             return error.Unavailable;
         if (req.transaction) |mutation| if (mutation == .prepare and mutation.prepare.completion_owner != null) {
@@ -19363,6 +19409,12 @@ pub const DataServer = struct {
     }
 
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
+        return (try raftBatchRequirements(alloc, req)).version;
+    }
+
+    /// The protocol floor and leader preparation use the same document
+    /// scan. Only the table's mapping signal needs a resident leader.
+    pub fn raftBatchRequirements(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !RaftBatchRequirements {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.content_aware_ocr_protocol))
@@ -19378,14 +19430,24 @@ pub const DataServer = struct {
         if (req.split_transition) |transition| if (transition.kind == .cancel) {
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_split_cancel_protocol_version);
         };
-        if (carriesSeedPreparation(req) or antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol) or try hasExplicitSeedMembers(alloc, req))
+        const seed_protocol = try preparedSeedProtocol(req);
+        const candidate = seedPreparationCandidate(req);
+        const seed_catalog = antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol);
+        const explicit_seeds = (candidate or (seed_protocol == 0 and !seed_catalog)) and try hasExplicitSeedMembers(alloc, req);
+        if (seed_protocol != 0) {
+            required = @max(required, seed_protocol);
+        } else if (seed_catalog or explicit_seeds) {
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
+        }
         if (forwarding.graphTransactionProtocol(req)) |version| required = @max(required, version);
         if (forwarding.externalTransactionProtocol(req)) |version| required = @max(required, version);
         if (forwarding.retirementControlProtocol(req)) |version| required = @max(required, version);
         if (req.relational_index_owner_control != null) required = @max(required, data_raft_batch.index_owner_control_protocol_version);
         if (batchRequiresDagConstraintProtocol(req)) required = @max(required, @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version);
-        return required;
+        return .{
+            .version = required,
+            .seed_preparation = if (!candidate) .none else if (explicit_seeds) .explicit else .check_mappings,
+        };
     }
 
     fn baseRequiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
@@ -20983,7 +21045,7 @@ pub const DataServer = struct {
         while (true) {
             context.ensureActive() catch return accepted;
             const slice_deadline = @min(deadline, self.dataRaftMonotonicNs() +| 10 * std.time.ns_per_ms);
-            apply_sm.waitApplyOutcome(registered, slice_deadline) catch |err| switch (err) {
+            apply_sm.waitApplyOutcome(registered, slice_deadline, null) catch |err| switch (err) {
                 error.Timeout => if (self.dataRaftMonotonicNs() < deadline) continue else return accepted,
                 else => return accepted,
             };
@@ -21216,8 +21278,9 @@ pub const DataServer = struct {
         const raft = self.data_raft orelse return error.UnsupportedOperation;
         var proposal_req = req;
         const protocol = @import("../common/data_raft_protocol.zig");
-        const minimum_protocol_version = protocol.withExactEnvelopeFloor(
-            try requiredRaftBatchProtocolVersion(alloc, req),
+        const requirements = try raftBatchRequirements(alloc, req);
+        var minimum_protocol_version = protocol.withExactEnvelopeFloor(
+            requirements.version,
             @import("antfly_local_sources").api_internal_batch.requiresExactPrepareProtocol(req),
         ).?;
         var required_protocol_version = minimum_protocol_version;
@@ -21383,15 +21446,19 @@ pub const DataServer = struct {
                     }
                 }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
+                protocol_activation_entry = activation_entry;
                 required_protocol_version = preferredRaftBatchProtocolVersion(req, minimum_protocol_version, activation_entry.protocol_version.load(.acquire), activation_entry.revision_probe_after_ns.load(.acquire), self.dataRaftMonotonicNs());
                 // Leader seed preparation is an optional upgrade: without it
                 // every replica accepts the seeds at apply, as before.
                 if (comptime linked_storage) {
-                    if (seed_preparation == null) seed_preparation = route.write_identity == null and seeds.allowed and (try seedPreparationEligible(alloc, req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
+                    if (seed_preparation == null) seed_preparation = route.write_identity == null and seeds.allowed and switch (requirements.seed_preparation) {
+                        .none => false,
+                        .explicit => true,
+                        .check_mappings => seedMappingsSignal(self, group_id, table_name),
+                    };
                     if (seed_preparation.?)
                         required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
                 }
-                protocol_activation_entry = activation_entry;
                 if (activation_entry.protocol_version.load(.acquire) >= required_protocol_version) {
                     protocol_preflight.activatable_version = activation_entry.protocol_version.load(.acquire);
                 } else {
@@ -21528,6 +21595,16 @@ pub const DataServer = struct {
                         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
                     }
                 };
+                // A mapping can first become visible in the pinned plan.
+                // Raise the mandatory floor before append. If the first probe
+                // was for a lower version, keep the prepared bytes and retry
+                // capability negotiation without running inference again.
+                if (prepared_json != null and minimum_protocol_version < protocol.batch_seed_effects_protocol_version) {
+                    minimum_protocol_version = @max(minimum_protocol_version, try preparedSeedProtocol(req));
+                    if (required_protocol_version < minimum_protocol_version and
+                        activation_entry.protocol_version.load(.acquire) < minimum_protocol_version) continue;
+                    required_protocol_version = @max(required_protocol_version, minimum_protocol_version);
+                }
                 const admission_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
                 if (req.restore_staging_scope) |scope| {
                     if (comptime linked_storage) {
@@ -21570,11 +21647,26 @@ pub const DataServer = struct {
                 // Ordinary owner preflight uses public range routing. The
                 // private child bootstrap and verified split replication
                 // already carry their own structural admission.
-                if (req.restore_staging_scope == null and route.initial_child_bootstrap == null and
-                    storage_owner_descriptor == null and needsDenseRepairWritePreflight(req))
-                    try admission_source.preflightDenseRepairWriteAdmission(group_id, table_name);
-                if (req.restore_staging_scope == null and route.initial_child_bootstrap == null and req.merge_page == null and req.split_replication == null and req.merge_replication == null and (req.writes.len != 0 or req.transforms.len != 0))
-                    try admission_source.preflightGroupedSourceWriteAdmission(alloc, group_id, table_name, req);
+                const ordinary = req.restore_staging_scope == null and route.initial_child_bootstrap == null;
+                const check_pressure = ordinary and storage_owner_descriptor == null and needsDenseRepairWritePreflight(req);
+                const check_groups = ordinary and req.merge_page == null and req.split_replication == null and
+                    req.merge_replication == null and (req.writes.len != 0 or req.transforms.len != 0);
+                // The kernel checks dense pressure before inspecting grouped
+                // sources on the same lease. Carry that admission's descriptor
+                // into the log without two more catalog reads.
+                if (comptime linked_storage) {
+                    if (check_pressure and check_groups and !completion_command and route.index_owner_permission == null) {
+                        if (self.kernel_owner_source) |owners| {
+                            var admission_context = completion_context;
+                            if (route.cancellation) |signal| admission_context.cancellation = signal.token();
+                            storage_owner_descriptor = try owners.preflightDocumentProposal(alloc, admission_source.local_write_source, group_id, table_name, req, admission_context);
+                        }
+                    }
+                }
+                if (storage_owner_descriptor == null) {
+                    if (check_pressure) try admission_source.preflightDenseRepairWriteAdmission(group_id, table_name);
+                    if (check_groups) try admission_source.preflightGroupedSourceWriteAdmission(alloc, group_id, table_name, req);
+                }
                 if (comptime linked_storage) {
                     if (restore_owner_descriptor == null and storage_owner_descriptor == null) {
                         const owner_source = try self.ensureKernelOwnerSource();
@@ -21715,7 +21807,8 @@ pub const DataServer = struct {
                             }
                         }
                         if (active_protocol_version < minimum_protocol_version) {
-                            if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
+                            if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version or
+                                minimum_protocol_version == protocol.batch_seed_effects_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("antfly_local_sources").api_internal_batch.requiresDocumentVersionsEnvelope(req)) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("../api/internal_batch_forwarding.zig").graphTransactionProtocol(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
                             if (req.relational_index_owner_control != null) return error.UnsupportedNativeIndexOwner;
@@ -21880,7 +21973,9 @@ pub const DataServer = struct {
                     .table_name = table_name,
                 }) catch return error.RaftBatchWriteOutcomeUnknown;
                 if (proposal_req.sync_level != .propose) {
-                    self.waitForLocalRaftBatchApply(outcome_waiter_token.?, deadline_ns) catch |err| {
+                    const context_cancellation = if (proposal_req.context_dependency != null) route.cancellation else null;
+                    self.waitForLocalRaftBatchApply(outcome_waiter_token.?, deadline_ns, context_cancellation) catch |err| {
+                        if (err == error.Canceled and context_cancellation != null) return error.RaftBatchWriteOutcomeUnknown;
                         std.log.warn("data raft batch outcome unknown after proposal group_id={} index={} phase=apply_wait err={s}", .{
                             group_id,
                             index,
@@ -22536,9 +22631,10 @@ pub const DataServer = struct {
         self: *DataServer,
         token: RaftTableApplyStateMachine.ApplyOutcomeToken,
         deadline_ns: u64,
+        cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation,
     ) !void {
         const apply_sm = self.data_raft_apply orelse return error.UnsupportedOperation;
-        apply_sm.waitApplyOutcome(token, deadline_ns) catch |err| {
+        apply_sm.waitApplyOutcome(token, deadline_ns, cancellation) catch |err| {
             if (err == error.Timeout)
                 self.logRaftBatchApplyTimeout(token.group_id, token.index, apply_sm.appliedIndex(token.group_id));
             return err;
@@ -37473,6 +37569,7 @@ const RemoteMetadataSource = struct {
                 .routing_snapshot = remoteRoutingSnapshot,
                 .table_routing_snapshot = remoteTableRoutingSnapshot,
                 .table_routing_snapshot_with_budget = remoteTableRoutingWithBudget,
+                .refresh_applied_table = remoteRefreshAppliedTable,
                 .linearizable_routing_snapshot = remoteLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = remoteLinearizableTableRoutingSnapshot,
                 .owner_readiness = remoteOwnerReadiness,
@@ -39095,7 +39192,7 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const budget = self.routingRetryBudget(input_budget);
         while (true) {
-            return self.readTableRoutingPass(table_name, budget, linearizable) catch |err| switch (err) {
+            return self.readTableRoutingPass(table_name, budget, linearizable, null) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => {
                     try waitForRoutingExecutor(budget);
                     continue;
@@ -39103,6 +39200,18 @@ const RemoteMetadataSource = struct {
                 else => return err,
             };
         }
+    }
+
+    fn remoteRefreshAppliedTable(
+        ptr: *anyopaque,
+        table_name: []const u8,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+        minimum: antfly.metadata_api.CatalogRoutingChangeToken,
+    ) !antfly.metadata_api.CatalogRoutingSnapshot {
+        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
+        // Admission already tried a point read. Give each peer one chance
+        // under the remaining budget without a read-index or admin fallback.
+        return self.readTableRoutingPass(table_name, self.routingRetryBudget(budget), false, minimum);
     }
 
     fn routingRetryBudget(self: *RemoteMetadataSource, input: antfly.public_api.table_catalog.RoutingBudget) antfly.public_api.table_catalog.RoutingBudget {
@@ -39119,7 +39228,13 @@ const RemoteMetadataSource = struct {
         try budget.sleepNs(@min(budget.deadline_ns.? -| budget.nowNs(), 10 * std.time.ns_per_ms));
     }
 
-    fn readTableRoutingPass(self: *RemoteMetadataSource, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
+    fn readTableRoutingPass(
+        self: *RemoteMetadataSource,
+        table_name: []const u8,
+        budget: antfly.public_api.table_catalog.RoutingBudget,
+        linearizable: bool,
+        minimum: ?antfly.metadata_api.CatalogRoutingChangeToken,
+    ) !antfly.metadata_api.CatalogRoutingSnapshot {
         try budget.checkpoint();
         const deadline = budget.deadline_ns.?;
         var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(budget.cancellation);
@@ -39152,13 +39267,24 @@ const RemoteMetadataSource = struct {
             else
                 metadata_client.fetchTableRoutingSnapshot(self.base_uris[index], table_name, attempt_budget)) catch |err| {
                 if (err == error.UnsupportedOperation) {
-                    try legacy_endpoints.append(self.alloc, index);
+                    if (minimum != null) {
+                        last_err = error.StorageReadTemporarilyUnavailable;
+                    } else {
+                        try legacy_endpoints.append(self.alloc, index);
+                    }
                     continue;
                 }
                 last_err = normalizeCatalogRoutingSnapshotError(err);
                 continue;
             };
             defer parsed.deinit();
+            if (minimum) |required| {
+                const token = antfly.metadata_api.CatalogRoutingChangeToken.fromSnapshot(parsed.value);
+                if (!token.authorityEql(required) or token.revision < required.revision) {
+                    last_err = error.StorageReadTemporarilyUnavailable;
+                    continue;
+                }
+            }
             var owned = self.ownedTableRoutingSnapshotUntil(
                 parsed.value.metadata_group_id,
                 parsed.value.metadata_incarnation,
@@ -50887,6 +51013,7 @@ fn consumerTests() type {
 
         test "data raft read safety barrier frozen proof never waits for apply owner" {
             var server: DataServer = undefined;
+            server.quepaxa_shards = null;
             server.data_raft_mutex = .unlocked;
             server.data_raft = null;
             server.data_raft_apply = null;
@@ -51397,8 +51524,8 @@ fn consumerTests() type {
         test "data raft apply completion notifications fence reuse deadlines and bounded ownership" {
             const vopr = @import("vopr");
             const alloc = std.testing.allocator;
-            const Mode = enum { before_wait, completion, unrelated_wake, retirement, reuse, deadline, cancellation };
-            for ([_]Mode{ .before_wait, .completion, .unrelated_wake, .retirement, .reuse, .deadline, .cancellation }) |mode| {
+            const Mode = enum { before_wait, completion, unrelated_wake, retirement, reuse, deadline, cancellation, owner_close };
+            for ([_]Mode{ .before_wait, .completion, .unrelated_wake, .retirement, .reuse, .deadline, .cancellation, .owner_close }) |mode| {
                 var sim = try vopr.vopr_io.VoprIo.init(.{ .required = .of(&.{ .clock_read, .sleep, .task_scheduling, .synchronization }) });
                 defer sim.deinit();
                 var sm: RaftTableApplyStateMachine = .{
@@ -51421,8 +51548,10 @@ fn consumerTests() type {
                     completed_ns: i96 = -1,
                     replacement: ?RaftTableApplyStateMachine.ApplyOutcomeToken = null,
                     future: ?*std.Io.Future(void) = null,
+                    closing: std.atomic.Value(bool) = .init(false),
                     fn wait(self: *@This()) void {
-                        self.sm.waitApplyOutcome(self.token, 100 * std.time.ns_per_ms) catch |err| {
+                        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.closing };
+                        self.sm.waitApplyOutcome(self.token, 100 * std.time.ns_per_ms, if (self.mode == .owner_close) &cancellation else null) catch |err| {
                             self.failure = err;
                         };
                         self.completed_ns = std.Io.Clock.now(.awake, self.sm.apply_outcome_io).nanoseconds;
@@ -51438,6 +51567,10 @@ fn consumerTests() type {
                             _ = self.sm.takeRegisteredApplyOutcome(unrelated);
                             try self.sm.apply_outcome_io.sleep(.fromMilliseconds(4), .awake);
                         } else try self.sm.apply_outcome_io.sleep(.fromMilliseconds(7), .awake);
+                        if (self.mode == .owner_close) {
+                            self.closing.store(true, .release);
+                            return;
+                        }
                         if (self.mode == .cancellation) {
                             self.future.?.cancel(self.sm.apply_outcome_io);
                             return;
@@ -51478,16 +51611,23 @@ fn consumerTests() type {
                 const expected: ?anyerror = switch (mode) {
                     .retirement, .reuse => error.UnknownGroup,
                     .deadline => error.Timeout,
-                    .cancellation => error.Canceled,
+                    .cancellation, .owner_close => error.Canceled,
                     else => null,
                 };
                 try std.testing.expectEqual(expected, worker.failure);
                 try std.testing.expectEqual(@as(i96, switch (mode) {
                     .before_wait => 0,
                     .deadline => 100 * std.time.ns_per_ms,
+                    .owner_close => 10 * std.time.ns_per_ms,
                     else => 7 * std.time.ns_per_ms,
                 }), worker.completed_ns);
                 sm.cancelRegisteredApplyOutcome(token);
+                if (mode == .owner_close) {
+                    // Abandoning the worker's observation cannot roll back a
+                    // proposal. Its later ordered apply must still progress.
+                    try sm.publishAppliedReady(7, 0, &.{.{ .term = 2, .index = 1, .entry_type = .normal, .data = &.{} }}, 1);
+                    try std.testing.expectEqual(1, sm.appliedIndex(7));
+                }
                 if (worker.replacement) |replacement| {
                     try std.testing.expectEqual(@as(?RaftTableApplyStateMachine.ApplyOutcome, .succeeded), sm.takeRegisteredApplyOutcome(replacement));
                 }
@@ -52578,6 +52718,29 @@ fn consumerTests() type {
             };
             try server.syncDataRaftFromSnapshot(&snapshot, .linearizable);
             try std.testing.expect(server.localDataRaftLeaderReady(77));
+            if (comptime linked_storage) {
+                // Fail the first request allocation after protocol selection.
+                // An escaped seed key forces the scanner to decode its name.
+                const entry = try server.dataRaftProtocolActivationEntry(77);
+                defer entry.release(alloc);
+                const before = entry.ref_count.load(.acquire);
+                const Probe = struct {
+                    fn reach(p: *anyopaque, event: DataRequestLifecycleEvent) !void {
+                        if (event.phase != .routing_started) return;
+                        const failing: *std.testing.FailingAllocator = @ptrCast(@alignCast(p));
+                        failing.fail_index = failing.alloc_index;
+                    }
+                };
+                var failing = std.testing.FailingAllocator.init(alloc, .{});
+                server.data_request_lifecycle_hook = .{ .ptr = &failing, .reach_fn = Probe.reach };
+                defer server.data_request_lifecycle_hook = null;
+                const result = server.proposeRaftBatchGroup(failing.allocator(), 77, "docs", .{
+                    .writes = &.{.{ .key = "doc", .value = "{\"\\u005fchunks\":{}}" }},
+                    .sync_level = .write,
+                }, .{ .discovery = .cached, .allow_remote_forward = false });
+                try std.testing.expectError(error.OutOfMemory, result);
+                try std.testing.expectEqual(before, entry.ref_count.load(.acquire));
+            }
             const deadline = server.dataRaftMonotonicNs() + 100 * std.time.ns_per_ms;
             try server.refreshDataRaftMetadataForBatchGroupWithBudget(77, deadline, null);
             try std.testing.expectEqual(@as(usize, 0), metadata.calls);
@@ -64239,6 +64402,7 @@ fn consumerTests() type {
         test "remote table descriptors prefer ordered peers before legacy fallback" {
             const Stub = struct {
                 modern: bool,
+                lagging: bool = false,
                 slow_modern: bool = false,
                 affinity_target: ?*RemoteMetadataSource = null,
                 clock: *@import("vopr").vopr_io.VoprIo,
@@ -64252,7 +64416,9 @@ fn consumerTests() type {
                         self.point_calls += 1;
                         if (std.mem.startsWith(u8, request.uri, "http://old.test")) {
                             if (self.affinity_target) |source| source.noteMetadataReadSuccess(1);
-                            return .{ .status = 404 };
+                            if (!self.lagging) return .{ .status = 404 };
+                            const stale: antfly.metadata_api.CatalogRoutingSnapshot = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .catalog_revision = 39, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+                            return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, stale, .{}) };
                         }
                         if (!self.modern) return .{ .status = 404 };
                         if (self.slow_modern) {
@@ -64275,6 +64441,50 @@ fn consumerTests() type {
                     return error.TestUnexpectedResult;
                 }
             };
+            // An ordinary point read may hit a lagging replica. A retry for
+            // a known revision must make progress without a quorum barrier.
+            {
+                var clock = try @import("vopr").vopr_io.VoprIo.init(.{});
+                defer clock.deinit();
+                var stub: Stub = .{ .modern = true, .lagging = true, .clock = &clock };
+                var source = try RemoteMetadataSource.initWithRequestExecutors(std.testing.allocator, &.{ "http://old.test", "http://new.test" }, &.{.{ .ptr = &stub, .vtable = &.{ .execute = Stub.execute } }}, clock.io());
+                defer source.deinit();
+                const catalog = source.catalogSource();
+                const budget = catalog.budget(std.time.ns_per_s);
+                var initial = try RemoteMetadataSource.remoteTableRoutingWithBudget(&source, "docs", budget, false);
+                defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &initial);
+                try std.testing.expectEqual(39, initial.catalog_revision);
+                try std.testing.expectEqual(1, stub.point_calls);
+                const required: antfly.metadata_api.CatalogRoutingChangeToken = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .revision = 42 };
+                stub.affinity_target = &source;
+                const refresh = catalog.vtable.refresh_applied_table orelse return error.MissingAppliedRefresh;
+                var current = try refresh(catalog.ptr, "docs", budget, required);
+                defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &current);
+                try std.testing.expectEqual(42, current.catalog_revision);
+                try std.testing.expectEqual(3, stub.point_calls);
+                try std.testing.expectEqual(1, source.preferred_read_uri_index);
+                stub.affinity_target = null;
+                source.noteMetadataReadSuccess(0);
+                stub.modern = false;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, refresh(catalog.ptr, "docs", budget, required));
+                try std.testing.expectEqual(5, stub.point_calls);
+                try std.testing.expectEqual(0, stub.legacy_calls);
+                try std.testing.expectEqual(0, source.preferred_read_uri_index);
+                // A larger number from a different incarnation is unrelated.
+                stub.modern = true;
+                var foreign = required;
+                foreign.metadata_incarnation = @splat('2');
+                foreign.revision = 1;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, refresh(catalog.ptr, "docs", budget, foreign));
+                try std.testing.expectEqual(7, stub.point_calls);
+                try std.testing.expectEqual(0, source.preferred_read_uri_index);
+                var canceled = std.atomic.Value(bool).init(true);
+                var stopped = budget;
+                stopped.cancellation = .fromAtomic(&canceled);
+                try std.testing.expectError(error.Canceled, refresh(catalog.ptr, "docs", stopped, required));
+                try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, refresh(catalog.ptr, "docs", catalog.budget(0), required));
+                try std.testing.expectEqual(7, stub.point_calls);
+            }
             for ([_]bool{ false, true }) |linearizable| {
                 const Scenario = enum { legacy_only, ordered, timed_out_ordered, affinity_changed };
                 for ([_]Scenario{ .legacy_only, .ordered, .timed_out_ordered, .affinity_changed }) |scenario| {
@@ -64984,6 +65194,53 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(@import("builtin").is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        test "scalar window retirement ordered catalog requires the all-member protocol" {
+            const protocol = @import("../common/data_raft_protocol.zig");
+            const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
+            var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+                .namespace = @splat(1),
+                .catalogs = .{},
+                .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
+            } };
+            try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
+            try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        }
+
+        test "grouped source protocol dominates coexisting graph envelope features" {
+            const protocol = @import("../common/data_raft_protocol.zig");
+            var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+                .namespace = @splat(1),
+                .catalogs = .{},
+                .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = 16 },
+            }, .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R", .edge_id = "one" }} };
+            // A relationship ID uses v22. Guarded endpoint cleanup needs
+            // neutral document versions (v28), even with the same catalog.
+            try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            const cleanup: antfly.db.types.BatchRequest = .{ .artifact_catalog = request.artifact_catalog, .graph_endpoint_cleanup = true };
+            try std.testing.expectEqual(protocol.batch_graph_cleanup_neutral_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, cleanup));
+            request.artifact_catalog.?.binding.effect_protocol = 17;
+            try std.testing.expectEqual(protocol.batch_execution_identity_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            // Independently added SQL and execution payloads share one batch. Even a
+            // malformed private command must not lower the decoder chosen before
+            // native validation; admission must use the newer decoder.
+            const Lock = @typeInfo(@FieldType(antfly.db.types.BatchRequest, "sql_lock")).optional.child;
+            request.sql_lock = .{ .admission = std.mem.zeroes(@FieldType(Lock, "admission")), .operation = .begin };
+            try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, @import("../api/internal_batch_forwarding.zig").externalTransactionProtocol(request).?);
+            try std.testing.expectEqual(@max(protocol.batch_execution_identity_protocol_version, protocol.batch_sql_lock_protocol_version), try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            request.artifact_catalog = null;
+            try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            request = .{ .group_source = .{ .action = .activate, .artifact = "turns", .definition = .{ .table_incarnation = 1, .configuration = @splat(2) }, .namespace = @splat(1), .backfill = .{ .route = .{ .value = "" } } } };
+            try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            request.group_source.?.action = .activate_catalog;
+            try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            const encoded = try data_raft_batch.encode(std.testing.allocator, "docs", request);
+            defer std.testing.allocator.free(encoded);
+            var decoded = try data_raft_batch.decode(std.testing.allocator, encoded);
+            defer decoded.deinit(std.testing.allocator);
+            try std.testing.expectEqual(@TypeOf(request.group_source.?.action).activate_catalog, decoded.batch.req.group_source.?.action);
+        }
+
         test "graph endpoint cleanup routing worker requires an attached Raft owner and generation protocol" {
             var server: DataServer = undefined;
             server.data_raft = null;
@@ -65220,6 +65477,31 @@ fn implementationTests() type {
                 .schema_validation_authority = true,
                 .fk_generation_publication_authority = true,
             }));
+        }
+
+        test "pure context dependency control bypasses only ordinary dense repair writer preflight" {
+            const request: antfly.db.types.BatchRequest = .{
+                .context_dependency = .{ .puts = &.{.{ .key = "01", .value = "a0" }} },
+                .sync_level = .write,
+            };
+            try antfly.db.types.validateContextDependencyCommand(request);
+            try std.testing.expect(!needsDenseRepairWritePreflight(request));
+            try std.testing.expect(!needsDenseRepairWritePreflight(.{ .context_dependency = .{ .inbox = &.{"notice"} } }));
+            try std.testing.expect(!needsDenseRepairWritePreflight(.{ .context_dependency = .{ .acks = &.{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1"} } }));
+
+            var mixed = request;
+            mixed.writes = &.{.{ .key = "row", .value = "{}" }};
+            try std.testing.expect(needsDenseRepairWritePreflight(mixed));
+            mixed = request;
+            mixed.deletes = &.{"row"};
+            try std.testing.expect(needsDenseRepairWritePreflight(mixed));
+            mixed = request;
+            mixed.schema_version = 1;
+            try std.testing.expect(needsDenseRepairWritePreflight(mixed));
+            mixed = request;
+            mixed.context_dependency.?.inbox = &.{"notice"};
+            try std.testing.expect(needsDenseRepairWritePreflight(mixed));
+            try std.testing.expect(needsDenseRepairWritePreflight(.{ .context_dependency = .{} }));
         }
 
         test "pure policy control bypasses only ordinary dense repair writer preflight" {
@@ -74818,49 +75100,6 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
         break :blk repeated;
     };
     return &result;
-}
-
-test "scalar window retirement ordered catalog requires the all-member protocol" {
-    const protocol = @import("../common/data_raft_protocol.zig");
-    const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
-    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
-        .namespace = @splat(1),
-        .catalogs = .{},
-        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
-    } };
-    try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
-    try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-}
-
-test "grouped source protocol dominates coexisting graph envelope features" {
-    const protocol = @import("../common/data_raft_protocol.zig");
-    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
-        .namespace = @splat(1),
-        .catalogs = .{},
-        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = 16 },
-    }, .graph_endpoint_cleanup = true };
-    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog.?.binding.effect_protocol = 17;
-    try std.testing.expectEqual(protocol.batch_execution_identity_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    // Independently added SQL and execution payloads share one batch. Even a
-    // malformed private command must not lower the decoder chosen before
-    // native validation; admission must use the newer decoder.
-    const Lock = @typeInfo(@FieldType(antfly.db.types.BatchRequest, "sql_lock")).optional.child;
-    request.sql_lock = .{ .admission = std.mem.zeroes(@FieldType(Lock, "admission")), .operation = .begin };
-    try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, @import("../api/internal_batch_forwarding.zig").externalTransactionProtocol(request).?);
-    try std.testing.expectEqual(@max(protocol.batch_execution_identity_protocol_version, protocol.batch_sql_lock_protocol_version), try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog = null;
-    try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request = .{ .group_source = .{ .action = .activate, .artifact = "turns", .definition = .{ .table_incarnation = 1, .configuration = @splat(2) }, .namespace = @splat(1), .backfill = .{ .route = .{ .value = "" } } } };
-    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.group_source.?.action = .activate_catalog;
-    try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    const encoded = try data_raft_batch.encode(std.testing.allocator, "docs", request);
-    defer std.testing.allocator.free(encoded);
-    var decoded = try data_raft_batch.decode(std.testing.allocator, encoded);
-    defer decoded.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@TypeOf(request.group_source.?.action).activate_catalog, decoded.batch.req.group_source.?.action);
 }
 
 const SourcePlanHttpFixture = struct {

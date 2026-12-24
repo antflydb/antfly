@@ -204,7 +204,7 @@ pub const Builder = struct {
                 next.certificate.provenance_required = true;
                 try next.append(kind, "", payload);
             },
-            0x01, 0x02, 0x03, 0x10...0x17, 0x19, 0x1a, 0x1c, 0xf0 => try next.append(kind, "", payload),
+            0x01, 0x02, 0x03, 0x10...0x17, 0x19, 0x1a, 0x1c, 0x1f, 0xf0 => try next.append(kind, "", payload),
             else => return error.InvalidSourceSnapshot,
         }
         self.* = next;

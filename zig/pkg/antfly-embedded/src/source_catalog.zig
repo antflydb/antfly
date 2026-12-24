@@ -1069,6 +1069,7 @@ pub const storage_db_mutation_commit_disposition_test = @import("storage/db/muta
 pub const storage_db_commit_requirements = @import("storage/db/commit_requirements.zig");
 pub const storage_db_prepared_producer_acceptance = @import("storage/db/prepared_producer_acceptance.zig");
 pub const storage_db_mutation_plan = @import("storage/db/mutation_plan.zig");
+pub const storage_db_mutation_materialization = @import("storage/db/mutation_materialization.zig");
 
 pub const storage_db_transform_read_plan = @import("storage/db/transform_read_plan.zig");
 

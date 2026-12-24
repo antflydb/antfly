@@ -30,6 +30,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_mutation_commit_disposition_test;
     _ = @import("antfly_local_sources").storage_db_commit_requirements;
     _ = @import("antfly_local_sources").storage_db_mutation_plan;
+    _ = @import("antfly_local_sources").storage_db_mutation_materialization;
     _ = @import("antfly_local_sources").storage_db_transform_read_plan;
     _ = @import("antfly_local_sources").storage_read_session_contract;
     _ = @import("antfly_local_sources").storage_read_session_values;

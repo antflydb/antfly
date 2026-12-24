@@ -55,10 +55,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "context maintenance catalog",
         "data.runtime.consumerTests.Suite.test.restore progress synchronization",
         "data runtime commit requirements",
+        "scalar window retirement ordered catalog requires the all-member protocol",
+        "grouped source protocol dominates coexisting graph envelope features",
         "data runtime ordered artifact upload handoff",
         "data runtime schema reader",
         "data runtime schema recovery",
         "data runtime hosted FK retirement",
+        "pure context dependency control bypasses only ordinary dense repair writer preflight",
         "pure policy control bypasses only ordinary dense repair writer preflight",
         "native retirement preparation rejects untrusted and malformed requests before metadata or owner access",
         "data runtime native restore phase two rejoins activating descriptor authority",
@@ -322,6 +325,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // honest reservation instead of forcing this root through -j1.
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 13 else 7) * 1024 * 1024 * 1024,
     });
+    // Debug read-admission fixtures open the linked storage engine on
+    // the main thread. Match the Debug server and storage owner tests.
+    if (data_runtime_test_mod.optimize == .debug) lib_data_runtime_tests.executable.stack_size = 32 * 1024 * 1024;
     const implementation_tests = b.addTest(.{
         .name = "data-runtime-implementation-tests",
         .root_module = options.data_implementation_module,
