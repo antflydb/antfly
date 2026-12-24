@@ -58,8 +58,6 @@ class DocumentExtractionOcrConfig:
             preserve_from (str | Unset): Frozen PDF producer to preserve verified literal OCR during a grounded
                 migration. Requires a pinned reader. Disagreements require review.
             recovery_render (DocumentExtractionRenderConfig | Unset): How PDF pages are rasterized for OCR.
-            corrections_field (str | Unset): Source field for a generation-bound PDF transcript correction. Requires a
-                pinned content-aware reader. See the PDF review contract.
     """
 
     reader: DocumentExtractionReaderConfig | Unset = UNSET
@@ -76,7 +74,6 @@ class DocumentExtractionOcrConfig:
     content_aware: bool | Unset = _attrs_field(default=UNSET, kw_only=True)
     preserve_from: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     recovery_render: DocumentExtractionRenderConfig | Unset = _attrs_field(default=UNSET, kw_only=True)
-    corrections_field: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -126,8 +123,6 @@ class DocumentExtractionOcrConfig:
         if not isinstance(self.recovery_render, Unset):
             recovery_render = self.recovery_render.to_dict()
 
-        corrections_field = self.corrections_field
-
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
@@ -159,9 +154,6 @@ class DocumentExtractionOcrConfig:
             field_dict["preserve_from"] = preserve_from
         if recovery_render is not UNSET:
             field_dict["recovery_render"] = recovery_render
-        if corrections_field is not UNSET:
-            field_dict["corrections_field"] = corrections_field
-
         return field_dict
 
     @classmethod
@@ -246,8 +238,6 @@ class DocumentExtractionOcrConfig:
         else:
             recovery_render = DocumentExtractionRenderConfig.from_dict(_recovery_render)
 
-        corrections_field = d.pop("corrections_field", UNSET)
-
         document_extraction_ocr_config = cls(
             reader=reader,
             generator=generator,
@@ -263,7 +253,6 @@ class DocumentExtractionOcrConfig:
             content_aware=content_aware,
             preserve_from=preserve_from,
             recovery_render=recovery_render,
-            corrections_field=corrections_field,
         )
 
         document_extraction_ocr_config.additional_properties = d

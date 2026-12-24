@@ -19592,8 +19592,6 @@ export interface components {
             /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review. */
             preserve_from?: string;
             recovery_render?: components["schemas"]["DocumentExtractionRenderConfig"];
-            /** @description Source field for a generation-bound PDF transcript correction. Requires a pinned content-aware reader. See the PDF review contract. */
-            corrections_field?: string;
         };
         /** @description Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN. */
         CloudflareSTTConfig: {

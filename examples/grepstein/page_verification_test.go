@@ -120,7 +120,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 						Key        string
 						Operations []struct {
 							Op, Path string
-							Value    transcriptEdit
+							Value    transcriptSeed
 						}
 					}
 				}
@@ -134,12 +134,11 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 					t.Fatal("unexpected source writes")
 				}
 				op := transforms[0].Operations[0]
-				if op.Op != "$set" || op.Path != correctionField {
+				if op.Op != "$set" || op.Path != "_artifacts."+correctedUnits || op.Value.Value.Repair.Generation != generation || op.Value.Value.Repair.Fingerprint != "source-revision" || len(op.Value.Value.Units) != 1 || op.Value.Value.Units[0].Page != 1 {
 					t.Fatal("wrong correction target")
 				}
 				if !conflict {
-					pending = &op.Value
-					doc[correctionField] = map[string]any{"artifact": pending.Artifact, "generation": pending.Generation}
+					pending = &op.Value.Value.Units[0].Transcript
 				}
 			}
 			if conflict {
@@ -205,7 +204,6 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	t.Run("dual baseline correction publication", func(t *testing.T) {
 		artifact, route = correctedUnits, route+"_preserved"
 		defer func() {
-			delete(doc, correctionField)
 			pending = nil
 			ledger = map[string]reviewEvent{}
 			commits, current, text = 0, generation, baseline
@@ -223,7 +221,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		request(route, &cmd, 409)
 		secondary = "A B C"
 		request(route, &cmd, 200)
-		if pending == nil || pending.Page != 1 || pending.Event != ledger[headKey].Event || pending.Generation != "9007199254740993" || pending.Prior != reviewHash([]byte(text)) || pending.PDF != hash || pending.Text != cmd.Transcript {
+		if pending == nil || pending.Event != ledger[headKey].Event || pending.Prior != reviewHash([]byte(text)) || pending.PDF != hash || pending.Text != cmd.Transcript {
 			t.Fatal("lost publication or transaction binding")
 		}
 		check("awaiting publication")

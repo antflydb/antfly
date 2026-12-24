@@ -26237,9 +26237,6 @@ type DocumentExtractionOcrConfig struct {
 	// ContentAware Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
 	ContentAware bool `json:"content_aware,omitempty,omitzero"`
 
-	// CorrectionsField Source field for a generation-bound PDF transcript correction. Requires a pinned content-aware reader. See the PDF review contract.
-	CorrectionsField string `json:"corrections_field,omitempty,omitzero"`
-
 	// Detector Reader provider for OCR. Every provider except `apple` requires `model`; Apple uses Vision text recognition and accepts no model, credentials, or prompt.
 	Detector DocumentExtractionReaderConfig `json:"detector,omitempty,omitzero"`
 

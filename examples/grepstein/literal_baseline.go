@@ -26,9 +26,9 @@ import (
 )
 
 const (
-	correctedUnits  = "document_units_v3_preserved"
-	correctionField = "ocr_correction_v3_preserved"
-	secondaryUnits  = "document_units_v2"
+	correctedUnits = "document_units_v3_preserved"
+
+	secondaryUnits = "document_units_v2"
 )
 
 // A worker retains at most one source window per frozen producer. Neither a generated

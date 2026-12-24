@@ -15,7 +15,7 @@
 
 //! One compare-and-swap page replacement. The application owns the private
 //! decision journal. The only public attribution is an opaque decision digest.
-//! The generation makes the source command a no-op after publication.
+//! The native repair record carries the source and publication binding.
 const std = @import("std");
 const doc = @import("document_extraction.zig");
 const evidence = @import("pdf_evidence.zig");
@@ -23,7 +23,6 @@ const Allocator = std.mem.Allocator;
 const invalid = error.OcrEvidenceRegression;
 
 pub const Edit = struct {
-    artifact: []const u8,
     generation: u64,
     page: u32,
     pdf_sha256: []const u8,
@@ -31,35 +30,41 @@ pub const Edit = struct {
     event: []const u8,
     text: []const u8,
 
-    pub fn pending(a: Allocator, raw: []const u8, field: []const u8, artifact: []const u8, generation: u64) !?std.json.Parsed(Edit) {
-        if (field.len == 0) return null;
-        // Parse the source only on opted-in producers. Copy the command,
-        // never retain the JSON tree across the fetch or rendering.
-        const root = try std.json.parseFromSlice(std.json.Value, a, raw, .{ .parse_numbers = false });
-        defer root.deinit();
-        if (root.value != .object) return invalid;
-        const value = root.value.object.get(field) orelse return null;
-        if (value == .null) return null;
-        if (value != .object or value.object.count() != 7) return invalid;
-        const text = value.object.get("text") orelse return invalid;
-        if (text != .string or text.string.len > 65536) return invalid;
-        const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
-        defer a.free(bytes);
-        const parsed = std.json.parseFromSlice(Edit, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return invalid,
-        };
-        errdefer parsed.deinit();
-        const e = parsed.value;
-        if (!std.mem.eql(u8, e.artifact, artifact) or e.generation == 0 or e.page == 0 or !doc.isValidSha256Hex(e.pdf_sha256) or
-            !doc.isValidSha256Hex(e.text_sha256) or !doc.isValidSha256Hex(e.event)) return invalid;
-        if (e.generation < generation) {
-            parsed.deinit();
-            return null;
+    // The four strings borrow from the parsed seed, just like review fragments.
+    pub fn decode(value: std.json.Value, page: u32, generation: u64) !Edit {
+        if (value != .object or value.object.count() != 4 or page == 0 or generation == 0) return error.InvalidArtifactSeed;
+        var e: Edit = undefined;
+        e.generation = generation;
+        e.page = page;
+        inline for (.{ "text", "event", "pdf_sha256", "text_sha256" }) |name| {
+            const field = value.object.get(name) orelse return error.InvalidArtifactSeed;
+            if (field != .string) return error.InvalidArtifactSeed;
+            @field(e, name) = field.string;
         }
-        if (e.generation != generation or !doc.hasMeaningfulOcrContent(e.text) or evidence.hasFigure(e.text)) return invalid;
-        for (e.text) |ch| if (std.ascii.isControl(ch) and ch != '\r' and ch != '\n' and ch != '\t') return invalid;
-        return parsed;
+        if (e.text.len > 65536 or !doc.isValidSha256Hex(e.pdf_sha256) or !doc.isValidSha256Hex(e.text_sha256) or
+            !doc.isValidSha256Hex(e.event) or !doc.hasMeaningfulOcrContent(e.text) or evidence.hasFigure(e.text) or
+            evidence.hasImageMarkup(e.text) or std.mem.indexOf(u8, e.text, "\xef\xbf\xbd") != null) return error.InvalidArtifactSeed;
+        for (e.text) |ch| if (std.ascii.isControl(ch) and ch != '\r' and ch != '\n' and ch != '\t') return error.InvalidArtifactSeed;
+        return e;
+    }
+
+    pub fn validatePage(e: Edit, a: Allocator, bytes: []const u8, document: []const u8, producer: []const u8, id: []const u8, url: []const u8) !void {
+        var saved = try @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = document, .producer = producer, .unit = id, .source_url = url });
+        defer saved.deinit();
+        const next = e.apply(a, saved.unit) catch |err| switch (err) {
+            error.OcrEvidenceRegression => return error.ArtifactSeedNotAccepted,
+            else => return err,
+        };
+        a.free(next.ocr_output_quality.?);
+    }
+
+    pub fn alreadyApplied(e: Edit, a: Allocator, unit: doc.Unit) !bool {
+        if (!std.mem.eql(u8, unit.method, "reviewed_transcript") or unit.page_number != e.page or !std.mem.eql(u8, unit.text, e.text) or
+            !std.mem.eql(u8, unit.source_sha256 orelse return false, e.pdf_sha256)) return false;
+        const receipt = try std.json.parseFromSlice(struct { correction: struct { event: []const u8, generation: u64, text_sha256: []const u8 } }, a, unit.ocr_output_quality orelse return false, .{});
+        defer receipt.deinit();
+        const c = receipt.value.correction;
+        return c.generation == e.generation and std.mem.eql(u8, c.event, e.event) and std.mem.eql(u8, c.text_sha256, e.text_sha256);
     }
 
     // Borrowed for immediate serialization by the ordered PDF spool.
@@ -103,16 +108,15 @@ test "content aware OCR publishes only bound corrections and clears displaced sp
     const prior = "EFTA00000123";
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(prior, &digest, .{});
-    const e = Edit{ .artifact = "units", .generation = 9007199254740993, .page = 1, .pdf_sha256 = &sha, .text_sha256 = &std.fmt.bytesToHex(digest, .lower), .event = &sha, .text = "Sign\n" ++ prior };
-    const json = try std.json.Stringify.valueAlloc(a, .{ .correction = e }, .{});
+    const e = Edit{ .generation = 9007199254740993, .page = 1, .pdf_sha256 = &sha, .text_sha256 = &std.fmt.bytesToHex(digest, .lower), .event = &sha, .text = "Sign\n" ++ prior };
+    const json = try std.json.Stringify.valueAlloc(a, .{ .text = e.text, .pdf_sha256 = e.pdf_sha256, .text_sha256 = e.text_sha256, .event = e.event }, .{});
     defer a.free(json);
-    const parsed = (try Edit.pending(a, json, "correction", "units", e.generation)).?;
-    defer parsed.deinit();
-    try std.testing.expect(try Edit.pending(a, json, "correction", "units", e.generation + 1) == null);
-    try std.testing.expectError(invalid, Edit.pending(a, json, "correction", "units", e.generation - 1));
-    try std.testing.expectError(invalid, Edit.pending(a, json, "correction", "other", e.generation));
+    const value = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer value.deinit();
+    const parsed = try Edit.decode(value.value, 1, e.generation);
+    try std.testing.expectError(error.InvalidArtifactSeed, Edit.decode(value.value, 0, e.generation));
     var saved = doc.Unit{ .page_number = 1, .unit_type = @constCast("page"), .unit_id = @constCast("page:1"), .method = @constCast("ocr_text"), .source_sha256 = @constCast(&sha), .text = @constCast(prior), .ocr_attempted = true, .ocr_used = true, .ocr_confidence = 0.9, .reader_model = @constCast("reader") };
-    const out = try parsed.value.apply(a, saved);
+    const out = try parsed.apply(a, saved);
     defer a.free(out.ocr_output_quality.?);
     try std.testing.expectEqualStrings(e.text, out.text);
     try std.testing.expect(out.reader_model == null and out.ocr_confidence == null and !out.ocr_used);

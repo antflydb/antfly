@@ -46278,9 +46278,6 @@ components:
             Requires a pinned reader. Disagreements require review.
         recovery_render:
           $ref: '#/components/schemas/DocumentExtractionRenderConfig'
-        corrections_field:
-          type: string
-          description: Source field for a generation-bound PDF transcript correction. Requires a
             pinned content-aware reader. See the PDF review contract.
     CloudflareSTTConfig:
       type: object

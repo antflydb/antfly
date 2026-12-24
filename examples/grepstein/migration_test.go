@@ -695,7 +695,6 @@ func TestPreservedStageRequiresBothWitnesses(t *testing.T) {
 				Producer struct {
 					Config struct {
 						OCR struct {
-							Field  string `json:"corrections_field"`
 							Detail struct {
 								DPI    int
 								Pixels int `json:"max_pixels"`
@@ -708,7 +707,7 @@ func TestPreservedStageRequiresBothWitnesses(t *testing.T) {
 				t.Error(err)
 			}
 			o := b.Producer.Config.OCR
-			if o.Field != correctionField || o.Detail.DPI != 240 || o.Detail.Pixels != 6000000 {
+			if o.Detail.DPI != 240 || o.Detail.Pixels != 6000000 {
 				t.Error("missing review recipe")
 			}
 		}

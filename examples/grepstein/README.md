@@ -1893,13 +1893,12 @@ reading. It never edits the frozen producer.
 
 The private API accepts `action: "correct"` and a complete `transcript`
 with the same preview, row version and previous-event guards. A single
-transaction records the authenticated reviewer in the journal and writes
-`ocr_correction_v3_preserved` on the source. Allow only the reviewer service
-and trusted operators to write this field. The command contains the
-replacement text and an opaque event digest. It is separate from fragment
-annotations. Do not put reviewer identity or notes in the transcript.
-Only one correction per source window can be outstanding. A pending
-command, a missing event or changed evidence blocks qualification.
+transaction records the authenticated reviewer and submits a page repair
+through `_artifacts.document_units_v3_preserved`. The seed carries the
+replacement text and an opaque event digest. The source row and its version
+stay unchanged. Keep artifact writes restricted to the reviewer service
+and trusted operators. Do not put reviewer identity or notes in the transcript.
+A pending refresh, a missing event or changed evidence blocks qualification.
 When `verification.change` is present, a verify request must set
 `acknowledge_difference` to true. All verification requests bind the
 published generation and both readings. A new generation requires

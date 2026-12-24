@@ -511,7 +511,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		sourceURL += ",metadata.page_start,metadata.page_end"
 	}
 	validWindow := func(doc map[string]any) bool {
-		if !visual || export == nil {
+		if unitsArtifact != correctedUnits && (!visual || export == nil) {
 			return true
 		}
 		m := object(doc["metadata"])
@@ -523,8 +523,8 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if checkReviews {
 		sourceURL += ",metadata.page_start,metadata.page_end,ocr_reviews.v" + reviewHash([]byte(version))
 	}
-	if unitsArtifact == correctedUnits {
-		sourceURL += "," + correctionField
+	if unitsArtifact == correctedUnits && !checkReviews {
+		sourceURL += ",metadata.page_start,metadata.page_end"
 	}
 	current, err := corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
@@ -576,9 +576,6 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 			hint = fmt.Sprintf(" (error=%q)", artifact.LastError)
 		}
 		return q, fmt.Errorf("%s: extraction generation %d failed%s", record.ID, artifact.Generation, hint)
-	}
-	if unitsArtifact == correctedUnits && correctionPending(doc, artifact.Generation) {
-		return q, fmt.Errorf("%s: transcript correction awaiting publication", record.ID)
 	}
 	if artifact.Source != source || artifact.Generation == 0 || artifact.Units == nil || *artifact.Units < 1 || (profile.Evidence == pdfPageEvidence && *artifact.Units != int(last-first+1)) {
 		return q, fmt.Errorf("%s: artifact source/generation/unit inventory is incomplete or changed", record.ID)
@@ -743,7 +740,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if nested, ok := finalDoc["_source"].(map[string]any); ok {
 		finalDoc = nested
 	}
-	if !validWindow(finalDoc) || (unitsArtifact == correctedUnits && correctionPending(finalDoc, artifact.Generation)) || finalDoc["url"] != source || finalDoc["version"] != version {
+	if !validWindow(finalDoc) || finalDoc["url"] != source || finalDoc["version"] != version {
 		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
 	}
 	if err := receipts.recheck(ctx, client); err != nil {

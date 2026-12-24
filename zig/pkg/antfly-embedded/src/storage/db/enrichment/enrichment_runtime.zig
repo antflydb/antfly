@@ -14527,9 +14527,6 @@ const SharedPdfWindowScheduler = struct {
         applyDocumentExtractionRuntimePolicy(&consumer.config);
         try document_extraction_mod.applyExecutionPolicy(alloc, &consumer.config, request.execution_json);
         try document_extraction_mod.applySourceMetadataFromJson(alloc, &consumer.config, raw);
-        // A pending source correction must reach the ordered owner before
-        // speculative reuse can mark this producer complete.
-        if (consumer.config.corrections_field.len != 0 and std.mem.indexOf(u8, raw, consumer.config.corrections_field) != null) return;
         if (!document_extraction_mod.ocrEnabledForRoute(consumer.config, "pdf")) return;
         // Custom dispatch may select a non-PDF extractor even for PDF bytes.
         if ((consumer.config.routes.len != 0 or consumer.config.route_preset != .mixed_files) and !document_extraction_mod.captionOnlyPdf(consumer.config)) return;
@@ -23645,12 +23642,7 @@ fn processDocumentExtractionAsset(
     const reprocess = try runtimeDocumentExtractionReprocess(runtime, request.doc_key, artifact_name, request.producer_json, published);
     if (reprocess.sequence != 0 and request.reprocess_generation != 0 and reprocess.sequence != request.reprocess_generation)
         return error.EnrichmentSourceChanged;
-    const edit = try @import("pdf_transcript.zig").Edit.pending(runtime.alloc, raw_doc, config.corrections_field, artifact_name, from_generation);
-    defer if (edit) |parsed| parsed.deinit();
-    if (edit != null and (published.pdf_sha256 == null or !published.complete() or published.failed_ocr != 0 or
-        edit.?.value.page > prior.unit_count or !prior.matches(request.doc_key, artifact_name, prior.source_fingerprint) or
-        !std.mem.eql(u8, prior.source_url, source_url) or reprocess.only_incomplete)) return error.OcrEvidenceRegression;
-    const force_reprocess = reprocess.pending or edit != null;
+    const force_reprocess = reprocess.pending;
     // Incomplete-only repair must never replace a partial publication with a
     // failure manifest, or implicitly turn a recipe change into a full rerun.
     if (reprocess.review_only and (!published.complete() or published.review_pages == 0 or published.pdf_sha256 == null or (published.retained_ocr orelse 0) < published.review_pages)) return error.OcrResumeRequiresFullReprocess;
@@ -23662,7 +23654,7 @@ fn processDocumentExtractionAsset(
         published.generation != 0 and prior.unit_count != 0 and
         std.mem.eql(u8, prior.route_type orelse "", "pdf") and std.mem.eql(u8, prior.source_url, source_url);
     const retry_literal = reprocess.retryLiteralPages(config, published);
-    const protect_ocr = edit != null or retry_literal or reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
+    const protect_ocr = retry_literal or reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
 
     // A completed repair adds no JSON decoding to the fingerprint fast path.
     const pending_repair = repair_bound and try records.repairPending(header.?, from_generation, reprocess.sequence);
@@ -24033,20 +24025,20 @@ fn processDocumentExtractionAsset(
 
     var previous_state = RuntimeDocumentExtractionPreviousState{};
     defer previous_state.deinit(runtime.alloc);
-    const resume_pdf = (edit != null or reprocess.only_incomplete) and source_is_pdf and same_pdf and !repair_retained and existing_state != null and existing_manifest != null and
+    const resume_pdf = reprocess.only_incomplete and source_is_pdf and same_pdf and !repair_retained and existing_state != null and existing_manifest != null and
         try resumablePdfState(collection_alloc, existing_state.?, source_fingerprint) and
         (if (reprocess.digest_only)
             try extraction_completion.canRepairPageDigests(collection_alloc, existing_manifest.?, request.doc_key, artifact_name, source_url, source_fingerprint, &pdf_sha256)
         else
             try extraction_completion.canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint));
-    const compare_pdf = edit == null and preserve_publication and same_pdf;
+    const compare_pdf = preserve_publication and same_pdf and !repair_retained;
     if (compare_pdf and (!source_is_pdf or published.pdf_sha256 == null or existing_state == null or
         !std.mem.eql(u8, prior._parent_doc_key, request.doc_key) or !std.mem.eql(u8, prior._artifact_name, artifact_name) or
         !try resumablePdfState(collection_alloc, existing_state.?, prior.source_fingerprint))) return error.OcrEvidenceRegression;
     if (resume_pdf or compare_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
     if (compare_pdf and (previous_state.recovered_from_store_scan or previous_state.unit_descriptors.len != prior.unit_count)) return error.OcrEvidenceRegression;
     if (protect_ocr and !resume_pdf) return error.OcrResumeRequiresFullReprocess;
-    if ((retry_literal or edit != null) and (previous_state.unit_descriptors.len != prior.unit_count or
+    if (retry_literal and (previous_state.unit_descriptors.len != prior.unit_count or
         !prior.matches(request.doc_key, artifact_name, source_fingerprint) or
         (prior.source_url.len != 0 and !std.mem.eql(u8, prior.source_url, source_url)))) return error.OcrResumeRequiresFullReprocess;
     if (reprocess.digest_only and previous_state.unit_descriptors.len != published.digest_pages) return error.OcrResumeRequiresFullReprocess;
@@ -24054,19 +24046,18 @@ fn processDocumentExtractionAsset(
         return error.OcrResumeRequiresFullReprocess;
     // The initial backfill is itself an incomplete-only job. Its missing
     // pages and regenerated failures need the same baseline as a full run.
-    var reference = if (edit == null and source_is_pdf and config.preserve_from.len != 0 and !reprocess.digest_only and !reprocess.review_only and !repair_retained and retained_route == null)
+    var reference = if (source_is_pdf and config.preserve_from.len != 0 and !reprocess.digest_only and !reprocess.review_only and !repair_retained and retained_route == null)
         try LiteralReference.load(runtime, collection_alloc, request.doc_key, artifact_name, config.preserve_from, source_url, pdf_sha256)
     else
         null;
     defer if (reference) |*ref| ref.deinit(collection_alloc);
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
-        .correction = if (edit) |parsed| parsed.value else null,
         .literal_reference = if (reference) |*ref| ref else null,
         .review_selection_version = published.review_selection_version,
         .remaining_review = if (reprocess.review_only) published.quality.selected(reprocess.review_mask) else 0,
         .review_mask = reprocess.review_mask,
         .review_only = reprocess.review_only,
-        .digest_only = reprocess.digest_only or edit != null,
+        .digest_only = reprocess.digest_only,
         .expected_resumed = if (protect_ocr) published.retained_ocr.? else 0,
         .resume_recovery = resume_pdf and !reprocess.review_only and try extraction_completion.reusableHeader(collection_alloc, prior, existing_manifest.?, source_fingerprint, request.execution_json),
         .retry_literal = retry_literal,
@@ -24101,7 +24092,13 @@ fn processDocumentExtractionAsset(
     var repaired_pages = @import("seeded_extraction_units.zig").RepairPagesSink{ .alloc = collection_alloc, .inner = collect_ctx.sink() };
     defer repaired_pages.pages.deinit(collection_alloc);
     defer collect_ctx.overlays.deinit(collection_alloc);
+    defer collect_ctx.reviewed_pages.deinit(collection_alloc);
     for (repair_pages) |*page| {
+        if (page.transcript) |change| {
+            if (compare_pdf) try collect_ctx.reviewed_pages.put(collection_alloc, change.page, change);
+            if (!repair_retained or change.generation != from_generation) continue;
+            if (!std.mem.eql(u8, change.pdf_sha256, &pdf_sha256)) return error.ArtifactSeedNotAccepted;
+        }
         if (page.review) |review| {
             if (!repair_retained) {
                 if (std.mem.eql(u8, review.pdf_sha256, &pdf_sha256) and review.fragments.len != 0) try collect_ctx.overlays.put(collection_alloc, page.page_number.?, page);
@@ -24113,7 +24110,7 @@ fn processDocumentExtractionAsset(
         try repaired_pages.pages.put(collection_alloc, page.page_number.?, page);
     }
     // A metadata-only publication must never apply a simultaneous edit.
-    if ((reprocess.digest_only or edit != null) and (partial_pages.len != 0 or repair_pages.len != 0)) return error.OcrResumeRequiresFullReprocess;
+    if (reprocess.digest_only and (partial_pages.len != 0 or repair_pages.len != 0)) return error.OcrResumeRequiresFullReprocess;
     const repaired_sink = if (repair_pages.len > 0) repaired_pages.sink() else collect_ctx.sink();
     var seeded_pages = @import("seeded_extraction_units.zig").SeededPagesSink{ .alloc = document_extraction_alloc, .pages = partial_pages, .inner = repaired_sink };
     const unit_sink = if (partial_pages.len != 0) seeded_pages.sink() else repaired_sink;
@@ -27134,7 +27131,12 @@ fn recoverTruncatedPdfPage(
     // Planning can narrow a full-page retry to a photograph or identify
     // a missing label after the band planner abstains. Apply both limits
     // to the final route before sizing the invocation or sending a crop.
-    const detail_recipe = try detailRecipeAlloc(work, config, route.*);
+    // A quality retry can become a localized plain read. Bound these small
+    // crops too, preserving the plain prompt and the full budget for tables.
+    const detail_recipe = if (localized != null)
+        try document_extraction_mod.alternateReaderAlloc(work, config, true, true)
+    else
+        try detailRecipeAlloc(work, config, route.*);
     defer if (detail_recipe) |owned| work.free(owned);
     if (detail_recipe) |limited| req.config_json = limited;
     req.source_parts_json = window.planned_parts_json[0];
@@ -32552,7 +32554,6 @@ const RuntimeDocumentExtractionCollectContext = struct {
     review_selection_version: u8 = 1,
     review_only: bool = false,
     review_mask: u8 = 0,
-    correction: ?@import("pdf_transcript.zig").Edit = null,
     expected_resumed: u64 = 0,
     digest_only: bool = false,
     verified_pages: usize = 0,
@@ -32562,6 +32563,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
     reconciled_failed_pages: u64 = 0,
     resumed: u64 = 0,
     resume_units: []const DocumentExtractionUnitDescriptor = &.{},
+    // The seed record owns the strings. Only reviewed pages need an
+    // extra lookup before a full rerun. Machine pages still batch normally.
+    reviewed_pages: std.AutoHashMapUnmanaged(u32, @import("pdf_transcript.zig").Edit) = .empty,
     comparison_units: []const DocumentExtractionUnitDescriptor = &.{},
     compared: usize = 0,
     retain_published_units: bool = false,
@@ -32646,6 +32650,16 @@ const RuntimeDocumentExtractionCollectContext = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         if (self.config.ocr_mode == .visual_descriptions and (self.review_only or self.overlays.count() != 0 or !std.mem.startsWith(u8, unit.method, "visual_"))) return error.InvalidDocumentExtractionConfig;
         const generated_kind = if (self.retain_published_units) null else runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*);
+        if (self.reviewed_pages.get(unit.page_number orelse 0)) |change| {
+            const index = change.page - 1;
+            if (index >= self.comparison_units.len) return error.OcrEvidenceRegression;
+            var saved = try self.previousPage(self.comparison_units[index], unit, true) orelse return error.OcrEvidenceRegression;
+            defer saved.deinit();
+            if (!try change.alreadyApplied(self.alloc, saved.unit) or
+                !std.meta.eql(saved.unit.page_bbox, unit.page_bbox) or
+                !document_extraction_mod.sameRotation(saved.unit.page_rotation, unit.page_rotation)) return error.OcrEvidenceRegression;
+            return self.acceptUnit(&saved.unit, null);
+        }
         // Reconcile against the previous page inventory even if the native
         // classifier no longer selects any pages. New classification alone
         // cannot establish that a failed read succeeded.
@@ -32712,16 +32726,6 @@ const RuntimeDocumentExtractionCollectContext = struct {
             if (!try repairablePage(a, saved.unit, unit.*, self.verified_pages, self.fresh_pdf_sha256))
                 return error.OcrResumeRequiresFullReprocess;
             if (saved.unit.ocr_attempted) self.resumed += 1;
-            if (self.correction) |change| {
-                if (saved.unit.source_sha256 == null) return error.OcrEvidenceRegression;
-                if (number == change.page) {
-                    var result = try change.apply(a, saved.unit);
-                    defer a.free(result.ocr_output_quality.?);
-                    try self.acceptUnit(&result, null);
-                    self.verified_pages += 1;
-                    return true;
-                }
-            }
             try self.acceptUnit(&saved.unit, null);
             self.verified_pages += 1;
             return true;
@@ -32766,7 +32770,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
             if (q.reviewReason(saved.unit, self.review_selection_version)) |reason| if (reason.matches(self.review_mask)) {
                 if (self.remaining_review == 0) return error.OcrResumeRequiresFullReprocess;
                 self.remaining_review -= 1;
-                try self.reviewPage(unit.*, &saved.unit);
+                if (std.mem.eql(u8, saved.unit.method, "reviewed_transcript")) {
+                    try self.acceptUnit(&saved.unit, null);
+                } else try self.reviewPage(unit.*, &saved.unit);
                 return true;
             };
         }
