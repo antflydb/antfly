@@ -802,8 +802,15 @@ achievable with one voter offline. Use one rollout ID per cluster.
 {
   "rolling": {
     "tenant-a-incarnation-9": {
-      "membership_format": "catalog-groups-v1",
-      "membership_sha256": "<SHA-256 of the membership export>",
+      "membership_format": "catalog-placements-v1",
+      "placement": {
+        "backend": "quepaxa",
+        "generations": {
+          "9223372036854775809": {"4": 0, "5": 0, "6": 2},
+          "7": {"4": 0, "5": 1, "6": 0}
+        }
+      },
+      "membership_sha256": "64a99e10d5578a593e1e7abe7b383ee36adca22eaa999039986d2ad74d54ec8b",
       "order": ["4", "5", "6"],
       "initial_processes": {"4": "old-4", "5": "old-5", "6": "old-6"},
       "keyrings": {
@@ -820,29 +827,46 @@ achievable with one voter offline. Use one rollout ID per cluster.
 }
 ```
 
-The QuePaxa recovery drill uses `catalog-groups-v1`. Hash the two-element
-JSON array `[cluster_incarnation, groups]` with SHA-256. Use the cluster
-key from the rolling plan as the first element. Sort object keys, preserve
+For a stable Raft or QuePaxa roster use `catalog-placements-v1`.
+Pin each voter's relocation generation separately for every group, including
+zero. The [placement digest](../../scripts/recovery/replica_roster.py) is
+SHA-256 of the JSON array
+`["catalog-placements-v1", cluster_incarnation, groups, placement]`.
+The backend must agree with the independently audited directory owners.
+A changed generation requires a fresh plan even if the voter IDs stayed
+the same. The stable format excludes joint configurations and scheduled
+handoffs.
+
+For a group-only export or a planned handoff use `catalog-groups-v1` and
+omit `placement`. This digest covers only `[cluster_incarnation, groups]`.
+It cannot identify a replacement that reuses the same voter ID.
+
+In both formats, use the cluster key from the rolling plan as
+`cluster_incarnation`. Sort object keys, preserve
 array order, escape non-ASCII characters and omit whitespace. The
-[canonical encoder](../../scripts/recovery/evidence.py) implements this
-format. The verifier checks the initial group map and every planned
+[canonical encoder](../../scripts/recovery/evidence.py) implements both
+formats. The verifier checks the initial group map and every planned
 transition against its own digest before the first restart. Use decimal
 group IDs as keys. For each group, the union of its voters across all
 stages, including outgoing voters, must match the audited live directory
 owners. A store shared across groups, such as a session store, cannot
-establish a group assignment. The operator
-still has to obtain the roster independently from the cluster. For an
+establish a group assignment. Obtain the roster independently
+from the cluster. For an
 external membership export with an independently pinned digest, omit
 `membership_format`. Unknown formats are rejected.
 
 For stable Raft and QuePaxa groups where node, store and voter IDs coincide, collect a
-fresh snapshot from every expected metadata endpoint immediately before
-stopping a voter. Check the endpoint roster independently. Pass the
-snapshots, backend, approved group map and cluster identity to
-[`stable_catalog_membership`](../../scripts/recovery/replica_roster.py).
-It compares the actual placements with the approved groups, then checks
-each voter's reported membership fingerprint. It checks Raft apply progress
-and requires QuePaxa public voter reports without Raft state. Pass its
+fresh snapshot from every expected metadata endpoint before and after
+each restart and again after the final local reads. Check the endpoint
+roster independently. Pass the snapshots, backend, approved group map
+and cluster identity to
+[`stable_catalog_placements`](../../scripts/recovery/replica_roster.py).
+It requires serving placements with the exact voting peers and no learners.
+Each voter's report must match its placement generation and voter-set
+fingerprint. All catalogs must agree on each generation. The check also
+requires Raft apply progress or a QuePaxa public voter report without
+Raft state. Compute `placement_digest` from the observed placement and
+compare with the trusted plan at each boundary. Pass the pre-restart
 digest to `require_restart_ready`. If `VoterReportsPending` indicates
 a missing report, discard the sample and collect fresh snapshots from
 all endpoints within the operation deadline. Never combine partial

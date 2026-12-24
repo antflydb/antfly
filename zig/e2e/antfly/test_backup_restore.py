@@ -85,7 +85,9 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery.replica_roster import (
         LiveReplicaOwners,
         VoterReportsPending,
-        stable_catalog_membership,
+        PLACEMENT_FORMAT,
+        placement_digest,
+        stable_catalog_placements,
         stable_voter_reports,
     )
     from recovery.rolling import require_restart_ready
@@ -13199,7 +13201,22 @@ def _roll_recovered_voters(
     raft = cluster.backend == "raft"
     name = cluster.root.name if raft else cluster.catalog_incarnation
     groups = {str(group): {"voters": order, "quorum": 2}}
-    membership = canonical_json_sha256([name, groups])
+
+    def observe_placement():
+        snapshots = cluster.metadata_snapshots(request_timeout_s=5)
+        assert len(snapshots) == len(cluster.metadata_admin_urls)
+        try:
+            return stable_catalog_placements(
+                name, groups, snapshots, backend=cluster.backend
+            )
+        except VoterReportsPending:
+            # A heartbeat may omit a store's group reports. Discard the
+            # entire sample, never combine reports across observations.
+            return None
+
+    def observe_membership():
+        observed = observe_placement()
+        return None if observed is None else placement_digest(name, groups, observed)
 
     def processes():
         cluster.assert_processes_alive(offline_data=offline)
@@ -13270,12 +13287,15 @@ def _roll_recovered_voters(
             ids.extend(entry["id"] for entry in json.loads(path.read_bytes())["keys"])
         return sorted(ids)
 
+    placement = wait_until(observe_placement, timeout_s=30)
+    membership = placement_digest(name, groups, placement)
     voter_plan = settings["voter_recovery"]
     voter_plan["rolling"] = {
         name: dict(
             order=order,
             groups=groups,
-            membership_format="catalog-groups-v1",
+            membership_format=PLACEMENT_FORMAT,
+            placement=placement,
             membership_sha256=membership,
             initial_processes=processes(),
             keyrings={v: approved_keys for v in order},
@@ -13317,18 +13337,6 @@ def _roll_recovered_voters(
         while (stamp := datetime.now(UTC).strftime(utc)) <= previous:
             time.sleep(0.05)
         return stamp
-
-    def observe_membership():
-        snapshots = cluster.metadata_snapshots(request_timeout_s=5)
-        assert len(snapshots) == len(cluster.metadata_admin_urls)
-        try:
-            return stable_catalog_membership(
-                name, groups, snapshots, backend=cluster.backend
-            )
-        except VoterReportsPending:
-            # A heartbeat may omit a store's group reports. Discard the
-            # entire sample, never combine reports across observations.
-            return None
 
     previous = ""
     for node, receipt in zip(nodes, recovered, strict=True):
@@ -13373,6 +13381,7 @@ def _roll_recovered_voters(
         cluster.assert_processes_alive(offline_data=(*offline, index))
         cluster.restart_crashed_node(metadata=False, index=index)
         after = scan()
+        assert wait_until(observe_membership, timeout_s=30) == observed_membership
         if check_index is not None:
             check_index()
         verify_stores(node, receipt)
@@ -13408,8 +13417,10 @@ def _roll_recovered_voters(
         keys = available(node)
         assert keys == voter_plan["rolling"][name]["keyrings"][str(node)]
         live_inputs[str(node)] = dict(stores=opened, available_keys=keys)
+    final_membership = wait_until(observe_membership, timeout_s=30)
+    assert final_membership == membership
     report["final"][name] = dict(
-        membership_sha256=membership,
+        membership_sha256=final_membership,
         rollout=recovered[0]["rollout"],
         verified_at=later(previous),
         ready=reads,

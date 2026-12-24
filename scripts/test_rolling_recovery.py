@@ -1134,6 +1134,19 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault):
     "fault",
     [
         "missing_snapshot",
+        "wrong_store",
+        "draining",
+        "learner",
+        "wrong_peer",
+        "duplicate_peer",
+        "boolean_peer",
+        "missing_generation",
+        "missing_report_generation",
+        "previous_generation",
+        "catalog_disagreement",
+        "oversized_generation",
+        "boolean_generation",
+        "stale_and_pending",
         "placement",
         "report",
         "duplicate",
@@ -1158,7 +1171,12 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault):
 )
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
 def test_live_export_checks_all_metadata_replicas(fault, backend):
-    from recovery.replica_roster import VoterReportsPending, stable_catalog_membership
+    from recovery.replica_roster import (
+        VoterReportsPending,
+        stable_catalog_membership,
+        stable_catalog_placements,
+        placement_digest,
+    )
 
     voters = [104, 101, 102]
     groups = {"17": dict(voters=list(map(str, voters)), quorum=2)}
@@ -1185,9 +1203,20 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
             local_leader=False,
         )
     snapshot = dict(
-        stores=[dict(store_id=v, group_statuses=[deepcopy(report)]) for v in voters],
+        stores=[
+            dict(store_id=v, group_statuses=[dict(report, relocation_generation=i)])
+            for i, v in enumerate(voters)
+        ],
         placement_intents=[
-            dict(record=dict(group_id=17, local_node_id=v)) for v in voters
+            dict(
+                record=dict(group_id=17, local_node_id=v),
+                store_id=v,
+                peer_node_ids=voters[::-1],
+                learner_node_ids=[],
+                serving_state="serving",
+                relocation_generation=i,
+            )
+            for i, v in enumerate(voters)
         ],
     )
     snapshots = [deepcopy(snapshot), snapshot]
@@ -1195,8 +1224,46 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
     assert stable_catalog_membership(
         "prod", groups, snapshots, backend=backend
     ) == digest(["prod", groups])
+    observed = stable_catalog_placements("prod", groups, snapshots, backend=backend)
+    assert observed == {
+        "backend": backend,
+        "generations": {"17": {"104": 0, "101": 1, "102": 2}},
+    }
+    assert placement_digest("prod", groups, observed) == digest(
+        ["catalog-placements-v1", "prod", groups, observed]
+    )
     status = snapshot["stores"][0]["group_statuses"][0]
-    if fault == "missing_snapshot":
+    intent = snapshot["placement_intents"][0]
+    if fault == "wrong_store":
+        intent["store_id"] = 101
+    elif fault == "draining":
+        intent["serving_state"] = "draining"
+    elif fault == "learner":
+        intent["learner_node_ids"] = [107]
+    elif fault == "wrong_peer":
+        intent["peer_node_ids"][0] = 107
+    elif fault == "duplicate_peer":
+        intent["peer_node_ids"].append(101)
+    elif fault == "boolean_peer":
+        intent["peer_node_ids"][0] = True
+    elif fault == "missing_generation":
+        del intent["relocation_generation"]
+    elif fault == "missing_report_generation":
+        del status["relocation_generation"]
+    elif fault in {"previous_generation", "stale_and_pending"}:
+        for view in snapshots:
+            view["placement_intents"][0]["relocation_generation"] = 5
+        snapshots[0]["stores"][-1]["group_statuses"][0]["relocation_generation"] = 5
+        if fault == "stale_and_pending":
+            snapshots[0]["stores"][0]["group_statuses"].clear()
+    elif fault == "catalog_disagreement":
+        intent["relocation_generation"] = status["relocation_generation"] = 1
+    elif fault == "oversized_generation":
+        for view in snapshots:
+            view["placement_intents"][0]["relocation_generation"] = 2**64
+    elif fault == "boolean_generation":
+        status["relocation_generation"] = False
+    elif fault == "missing_snapshot":
         snapshots[-1] = None
     elif fault == "placement":
         snapshot["placement_intents"].pop()
@@ -1245,3 +1312,29 @@ def test_live_export_checks_all_metadata_replicas(fault, backend):
     assert isinstance(failure.value, VoterReportsPending) == (
         fault in {"report", "complementary_samples"}
     )
+
+
+def test_placement_generations_are_scoped_to_group_and_voter():
+    from recovery.replica_roster import placement_digest
+
+    cluster = "tenant-a-incarnation-9"
+    groups = {
+        group: {"voters": ["4", "5", "6"], "quorum": 2}
+        for group in ("9223372036854775809", "7")
+    }
+    generations = {
+        "7": {"5": 1, "6": 0, "4": 0},
+        "9223372036854775809": {"4": 0, "5": 0, "6": 2},
+    }
+    placement = {"backend": "quepaxa", "generations": generations}
+    # Independent wire example in docs/reference/s3-storage.md.
+    expected = "64a99e10d5578a593e1e7abe7b383ee36adca22eaa999039986d2ad74d54ec8b"
+    assert placement_digest(cluster, groups, placement) == expected
+    generations["7"], generations["9223372036854775809"] = (
+        generations["9223372036854775809"],
+        generations["7"],
+    )
+    assert placement_digest(cluster, groups, placement) != expected
+    del generations["7"]
+    with pytest.raises(ValueError, match="placement inventory"):
+        placement_digest(cluster, groups, placement)

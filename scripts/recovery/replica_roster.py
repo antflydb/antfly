@@ -34,7 +34,7 @@ def stable_voter_reports(snapshot, expected, *, backend):
     return _stable_voter_reports(snapshot, expected, backend=backend) is True
 
 
-def _stable_voter_reports(snapshot, expected, *, backend):
+def _stable_voter_reports(snapshot, expected, *, backend, incarnations=None):
     """Check stable consensus membership on each expected store in a metadata snapshot.
 
     Both engines report a fingerprint over the public voter IDs. Raft
@@ -94,6 +94,13 @@ def _stable_voter_reports(snapshot, expected, *, backend):
             if report is None:
                 pending = True
                 continue
+            if incarnations is not None:
+                generation = report.get("relocation_generation")
+                if (
+                    type(generation) is not int
+                    or generation != incarnations[voter, group]
+                ):
+                    return False
             membership = report.get("raft_membership_index")
             applied = report.get("raft_applied_index")
             if (
@@ -133,46 +140,89 @@ def _stable_voter_reports(snapshot, expected, *, backend):
 
 
 def stable_catalog_membership(cluster, groups, snapshots, *, backend):
-    """Bind catalog-groups-v1 to placement and voter reports.
+    """Check a group-only digest against current stable catalog observations."""
+    stable_catalog_placements(cluster, groups, snapshots, backend=backend)
+    return canonical_json_sha256([cluster, groups])
 
-    Use one fresh snapshot per metadata endpoint. This adapter is for
-    numeric rosters with matching local node, store and voter IDs.
-    The catalog order fixes the digest, independent of report order.
-    """
+
+PLACEMENT_FORMAT = "catalog-placements-v1"
+
+
+def _stable_groups(cluster, groups):
     if (
-        not isinstance(snapshots, list)
-        or not snapshots
-        or not isinstance(groups, dict)
+        not isinstance(groups, dict)
         or not groups
         or not isinstance(cluster, str)
         or not cluster.strip()
     ):
-        raise ValueError("missing membership observations")
+        raise ValueError("missing catalog groups")
     expected = {}
     for name, group in groups.items():
         if (
             not isinstance(name, str)
             or not re.fullmatch(r"[1-9][0-9]{0,19}", name)
+            or int(name) >= 2**64
             or not isinstance(group, dict)
             or group.keys() != {"voters", "quorum"}
             or not isinstance(group["voters"], list)
+            or not group["voters"]
             or any(
-                not isinstance(v, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", v)
+                not isinstance(v, str)
+                or not re.fullmatch(r"[1-9][0-9]{0,19}", v)
+                or int(v) >= 2**64
                 for v in group["voters"]
             )
+            or len(set(group["voters"])) != len(group["voters"])
             or type(group["quorum"]) is not int
             or group["quorum"] != len(group["voters"]) // 2 + 1
         ):
             raise ValueError("expected stable numeric consensus groups")
         expected[int(name)] = list(map(int, group["voters"]))
+    return expected
+
+
+def placement_digest(cluster, groups, placement):
+    """Bind the stable membership to the backend and each placement lifetime."""
+    _stable_groups(cluster, groups)
+    if (
+        not isinstance(placement, dict)
+        or placement.keys() != {"backend", "generations"}
+        or placement["backend"] not in ("raft", "quepaxa")
+        or not isinstance(placement["generations"], dict)
+        or placement["generations"].keys() != groups.keys()
+    ):
+        raise ValueError("invalid catalog placement inventory")
+    for group, config in groups.items():
+        generations = placement["generations"][group]
+        if (
+            not isinstance(generations, dict)
+            or generations.keys() != set(config["voters"])
+            or any(
+                type(generation) is not int or not 0 <= generation < 2**64
+                for generation in generations.values()
+            )
+        ):
+            raise ValueError("invalid stable catalog placement")
+    return canonical_json_sha256([PLACEMENT_FORMAT, cluster, groups, placement])
+
+
+def stable_catalog_placements(cluster, groups, snapshots, *, backend):
+    """Bind a stable placement inventory to placement and voter reports.
+
+    Use one fresh snapshot per metadata endpoint. This adapter is for
+    numeric rosters with matching local node, store and voter IDs.
+    The catalog order fixes the digest, independent of report order.
+    """
+    if not isinstance(snapshots, list) or not snapshots:
+        raise ValueError("missing membership observations")
+    expected = _stable_groups(cluster, groups)
     pending = False
+    first = None
+    planned = {gid: set(voters) for gid, voters in expected.items()}
     for snapshot in snapshots:
-        status = _stable_voter_reports(snapshot, expected, backend=backend)
-        if status is None:
-            pending = True
-        elif not status:
-            raise ValueError("voter reports differ from planned membership")
-        placements = {gid: set() for gid in expected}
+        if not isinstance(snapshot, dict):
+            raise ValueError("missing consensus snapshot")
+        incarnations = {}
         intents = snapshot.get("placement_intents")
         if not isinstance(intents, list):
             raise ValueError("missing consensus placements")
@@ -185,16 +235,52 @@ def stable_catalog_membership(cluster, groups, snapshots, *, backend):
             gid = record.get("group_id")
             if type(gid) is not int:
                 raise ValueError("invalid consensus placement group")
-            if gid in placements:
-                node = record.get("local_node_id")
-                if type(node) is not int or node in placements[gid]:
-                    raise ValueError("invalid consensus placement")
-                placements[gid].add(node)
-        if any(placements[gid] != set(ids) for gid, ids in expected.items()):
+            if gid not in planned:
+                continue
+            node = record.get("local_node_id")
+            generation = intent.get("relocation_generation")
+            peers = intent.get("peer_node_ids")
+            if (
+                type(node) is not int
+                or node not in planned[gid]
+                or (node, gid) in incarnations
+                or type(intent.get("store_id")) is not int
+                or intent["store_id"] != node
+                or intent.get("serving_state") != "serving"
+                or intent.get("learner_node_ids") != []
+                or not isinstance(peers, list)
+                or len(peers) != len(planned[gid])
+                or any(type(v) is not int for v in peers)
+                or set(peers) != planned[gid]
+                or type(generation) is not int
+                or not 0 <= generation < 2**64
+            ):
+                raise ValueError("unstable or inconsistent consensus placement")
+            incarnations[node, gid] = generation
+        if len(incarnations) != sum(map(len, planned.values())):
             raise ValueError("consensus placement differs from planned membership")
+        # A group can contain voters admitted in different generations. Compare
+        # each placement with the same voter on every catalog replica.
+        if first is None:
+            first = incarnations
+        elif first != incarnations:
+            raise ValueError("catalogs disagree on placement generations")
+        status = _stable_voter_reports(
+            snapshot, expected, backend=backend, incarnations=incarnations
+        )
+        if status is None:
+            pending = True
+        elif not status:
+            raise ValueError("voter reports differ from planned membership")
     if pending:
         raise VoterReportsPending("incomplete voter reports for stable membership")
-    return canonical_json_sha256([cluster, groups])
+    return {
+        "backend": backend,
+        "generations": {
+            str(group): {str(node): first[node, group] for node in nodes}
+            for group, nodes in expected.items()
+        },
+    }
 
 
 def planned_node(member):
@@ -325,7 +411,16 @@ class LiveReplicaOwners:
     def check_catalog_membership(self, pins):
         """Compare native membership exports with independently audited owners."""
         for cluster, pin in pins.items():
-            if pin.get("membership_format") != "catalog-groups-v1":
+            if pin.get("membership_format") == PLACEMENT_FORMAT:
+                for name in pin["groups"]:
+                    if (
+                        self.backends.get((cluster, int(name)))
+                        != pin["placement"]["backend"]
+                    ):
+                        raise ValueError(
+                            "catalog backend differs from audited replica group"
+                        )
+            elif pin.get("membership_format") != "catalog-groups-v1":
                 continue
             expected = {}
             # A planned transfer keeps both departing and incoming replicas

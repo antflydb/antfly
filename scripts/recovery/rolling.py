@@ -28,7 +28,7 @@ from recovery.evidence import (
     timestamp,
     verify_checkpoint_publication,
 )
-from recovery.replica_roster import planned_node
+from recovery.replica_roster import PLACEMENT_FORMAT, placement_digest, planned_node
 from recovery.retirement_targets import RetirementTargets
 
 
@@ -607,6 +607,7 @@ def check_rolling_recovery(
             - {
                 "membership_transitions",
                 "membership_format",
+                "placement",
                 "nonvoting",
             }
             != {"membership_sha256", "order", "groups", "initial_processes", "keyrings"}
@@ -639,7 +640,15 @@ def check_rolling_recovery(
             if used or unknown or not required <= approved:
                 raise ValueError("invalid successor keyring for voter")
         stages = membership_schedule(pin, voters)
-        if "membership_format" in pin:
+        if pin.get("membership_format") == PLACEMENT_FORMAT or "placement" in pin:
+            if (
+                pin.get("membership_format") != PLACEMENT_FORMAT
+                or "membership_transitions" in pin
+                or pin["membership_sha256"]
+                != placement_digest(cluster, pin["groups"], pin.get("placement"))
+            ):
+                raise ValueError("stable placements differ from rolling plan")
+        elif "membership_format" in pin:
             if pin["membership_format"] != "catalog-groups-v1":
                 raise ValueError("unsupported membership format")
             # An external operator may pin opaque membership exports. The

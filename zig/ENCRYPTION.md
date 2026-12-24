@@ -18451,8 +18451,21 @@ dependencies.
 
 For rolling rotation, include `voter_recovery.rolling` in the
 [fleet plan](../docs/reference/s3-storage.md) starting at version 4.
-Pin membership, quorum per consensus group and restart order. Require
-operator evidence of replacement-only recovery on every voter and a
+Pin membership, quorum per consensus group and restart order. Stable
+Raft and QuePaxa rotations use `catalog-placements-v1` to bind the
+backend and each voter's relocation generation to the approved groups.
+Recheck all metadata replicas before and after every restart and after
+final local reads. A change to one generation invalidates the prior
+checkpoint even when the peer list stays the same.
+
+The stripped Debug package `8e15385819ce` passed the local Raft frozen
+generation case and QuePaxa replacement by replay and checkpoint.
+Both backends also passed the generated vector index drill with a lost
+voter volume and rolling restarts. The failed disk remained a separate
+retirement dependency. These runs covered stable successor rosters.
+Scheduled joint handoffs require separate transition evidence.
+
+Require operator evidence of replacement-only recovery on every voter and a
 second round of direct reads after the final restart. Pin each voter's
 exact successor key set with `voter_recovery.rolling[cluster].keyrings`
 to reject extra keys as well as missing keys. Include pending voters.

@@ -14024,3 +14024,97 @@ def test_rotation_inputs_pinned_before_scope_reads(inventories, tmp_path, fault)
     replace_identical(tmp_path / pin[fault])
     with pytest.raises(ValueError, match="inputs changed"):
         roster.observe_supplements(local, [])
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "backend",
+        "stale",
+        "missing",
+        "duplicate",
+        "boolean",
+        "extra",
+        "opaque",
+        "wrong_final",
+        "wrong_restart",
+    ],
+)
+def test_stable_placement_pin_binds_physical_owners_and_receipts(
+    voter_plan, rolling_plan, tmp_path, backend, fault
+):
+    from recovery.replica_roster import PLACEMENT_FORMAT
+
+    plan, _, document, reconcile = rolling_plan
+    cluster = "cluster-1"
+    pin = plan["voter_recovery"]["rolling"][cluster]
+    pin["groups"] = {"17": pin["groups"]["group-1"]}
+    generations = {node: i for i, node in enumerate(pin["order"])}
+    declared = (
+        ("quepaxa" if backend == "raft" else "raft") if fault == "backend" else backend
+    )
+    pin.update(
+        membership_format=PLACEMENT_FORMAT,
+        placement=dict(backend=declared, generations={"17": generations}),
+    )
+    if fault == "missing":
+        del generations["1"]
+    elif fault == "duplicate":
+        generations["01"] = generations.pop("1")
+    elif fault == "boolean":
+        generations["1"] = True
+    elif fault == "extra":
+        generations["4"] = 0
+    elif fault == "opaque":
+        del pin["membership_format"]
+    digest = canonical_json_sha256(
+        ["catalog-placements-v1", cluster, pin["groups"], pin["placement"]]
+    )
+    if fault == "stale":
+        generations["1"] += 1
+    pin["membership_sha256"] = digest
+    document["final"][cluster]["membership_sha256"] = (
+        "ab" * 32 if fault == "wrong_final" else digest
+    )
+    for row in document["voters"]:
+        row["restart"]["membership_sha256"] = digest
+    if fault == "wrong_restart":
+        document["voters"][0]["restart"]["membership_sha256"] = "ab" * 32
+    _bind_live_owners(
+        voter_plan,
+        {
+            f"live-{v}": (
+                f"antfly/data-raft/wal/v1/{int(v):032x}/17/{v}"
+                if backend == "raft"
+                else f"quepaxa-wal/{'61' * 32}/0/17/1/{v}"
+            )
+            for v in pin["order"]
+        },
+    )
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == (
+        evidence.CLEAR if fault == "none" else evidence.UNVERIFIED
+    )
+    assert ("dependency_manifest" in result) == (fault == "none")
+    document.update(voters=[], final={})
+    result = reconcile(rotation_progress=True)
+    valid_plan = fault in {"none", "wrong_final", "wrong_restart"}
+    assert result["status"] == (
+        evidence.PROGRESS if valid_plan else evidence.UNVERIFIED
+    )
+    assert ("clusters" in result) == valid_plan
+    if fault == "none":
+        checkpoint = tmp_path / "placement-progress.json"
+        checkpoint.write_text(json.dumps(result))
+        assert reconcile(rotation_progress=True, resume_from=checkpoint) == result
+        # Re-enrolling the same process roster at a new generation is a valid
+        # fresh plan, but cannot resume an earlier placement's authorization.
+        generations["2"] += 1
+        pin["membership_sha256"] = canonical_json_sha256(
+            ["catalog-placements-v1", cluster, pin["groups"], pin["placement"]]
+        )
+        assert reconcile(rotation_progress=True)["status"] == evidence.PROGRESS
+        with pytest.raises(ValueError, match="changed"):
+            reconcile(rotation_progress=True, resume_from=checkpoint)
