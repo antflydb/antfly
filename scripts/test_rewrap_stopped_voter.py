@@ -45,9 +45,9 @@ def voter(tmp_path, monkeypatch, request):
         path.mkdir(parents=True)
         (path / "wal.protection").write_bytes(bytes(64))
         (path / "directory.key").write_bytes(bytes([i, 0]))
+        (path / "wal").mkdir()
+        (path / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
         if path.name == "change_journal":
-            (path / "wal").mkdir()
-            (path / "wal/index").write_bytes(struct.pack("<16xQQ36x", 1, 0))
             (path / "manifest.bin").write_bytes(b"AFDMCK03" + bytes(80))
             journal_controls.update(
                 path / name for name in ("wal.protection", "wal/index", "manifest.bin")
@@ -93,6 +93,30 @@ def voter(tmp_path, monkeypatch, request):
             envelope.write_bytes(data[:1] + b"\1")
             writes.append(target)
             return
+        if op == "verify-directory-manifest":
+            envelope = Path(owner)
+            _, ring, kind, mid, seq = rest
+            assert ring == rings[envelope.read_bytes()[1]]
+            assert mid == seq == "0"
+            if kind != "wal_current":
+                expected = bytes(64) if kind == "wal_protection" else b"u" * 64
+                if target.read_bytes() != expected:
+                    raise subprocess.CalledProcessError(1, command)
+            return SimpleNamespace(
+                stdout=json.dumps(
+                    dict(
+                        format="directory_manifest_artifact",
+                        kind=kind,
+                        manifest_id=0,
+                        sequence=0,
+                        aes256_gcm_frames=0,
+                        sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
+                        envelope_sha256=hashlib.sha256(
+                            envelope.read_bytes()
+                        ).hexdigest(),
+                    )
+                )
+            )
         assert op == "verify-directory-key"
         data = target.read_bytes()
         if options["check"] is False:
@@ -147,6 +171,33 @@ def voter(tmp_path, monkeypatch, request):
         root=root,
         journal_controls=journal_controls,
     )
+
+
+@pytest.mark.parametrize("kind", ["wal_current", "wal_protection"])
+@pytest.mark.parametrize("phase", ["preflight", "after_rewrap"])
+def test_control_receipts_bound_before_and_after_rewrap(
+    voter, monkeypatch, kind, phase
+):
+    native = rotate.subprocess.run
+    target = voter.paths[-1] if phase == "preflight" else voter.paths[0]
+    ring = voter.rings[0 if phase == "preflight" else 1]
+
+    def substitute(command, **options):
+        result = native(command, **options)
+        if (
+            command[2] == "verify-directory-manifest"
+            and command[4] == target / "directory.key"
+            and command[6:8] == [ring, kind]
+        ):
+            row = json.loads(result.stdout)
+            row["envelope_sha256"] = "a" * 64
+            result.stdout = json.dumps(row)
+        return result
+
+    monkeypatch.setattr(rotate.subprocess, "run", substitute)
+    with pytest.raises(ValueError, match="control differs"):
+        rotate.run([*voter.command, "--max-envelopes", "5"])
+    assert voter.writes == ([] if phase == "preflight" else [target])
 
 
 def test_rotation_resumes_without_rewriting_completed_envelopes(voter):
@@ -634,41 +685,41 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
         check_secondary_coverage(*args)
 
 
-def test_unlogged_rotation_requires_paired_markers_and_no_wal(voter, monkeypatch):
+@pytest.mark.parametrize("fault", ["marker", "index", "mode", "session", "missing"])
+def test_storage_mode_verified_before_first_write(voter, fault):
+    journal = voter.paths[-1]
+    if fault == "marker":
+        (journal / "wal.protection").write_bytes(b"x" * 64)
+    elif fault == "index":
+        (journal / "wal/index").write_bytes(b"short")
+    else:
+        directory = voter.paths[0] if fault == "session" else journal
+        (directory / "wal/index").unlink()
+        if fault != "missing":
+            (directory / "wal.protection").write_bytes(b"u" * 64)
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        rotate.run([*voter.command, "--max-envelopes", "5"])
+    assert not voter.writes
+
+
+def test_unlogged_rotation_requires_paired_markers_and_no_wal(voter):
     import sys
-    import collect_vector_inventory as collector
     from recovery.index_controls import secondary_commitment
     from verify_retained_backup_keys import check_secondary_coverage
 
     primary, journal = voter.paths[1:3]
-    (journal / "wal/index").unlink()
+    for store in (primary, journal):
+        (store / "wal/index").unlink()
+        (store / "wal.protection").write_bytes(b"u" * 64)
     rotate.run([*voter.command, "--max-envelopes", "5"])
     command = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "new"]
-    verified = set()
-
-    def authenticate(args, timeout):
-        _, _, op, path, key, owner, ring, kind, mid, seq = args
-        key = Path(key)
-        assert op == "verify-directory-manifest"
-        assert key == path.parent / "directory.key" and ring == voter.rings[1]
-        assert kind == "unlogged_protection" and mid == seq == "0"
-        if path.read_bytes() != bytes(64):
-            raise subprocess.CalledProcessError(1, args)
-        verified.add(path)
-        return dict(
-            format="directory_manifest_artifact",
-            kind=kind,
-            manifest_id=0,
-            sequence=0,
-            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-            envelope_sha256=hashlib.sha256(key.read_bytes()).hexdigest(),
-        )
-
-    monkeypatch.setattr(collector, "native_report", authenticate)
     rows = rotate.run(command)["copies"]
     markers = [row for row in rows if row.get("kind") == "unlogged_protection"]
     assert len(markers) == 2
-    assert verified == {primary / "wal.protection", journal / "wal.protection"}
+    assert {Path(row["path"]) for row in markers} == {
+        primary / "wal.protection",
+        journal / "wal.protection",
+    }
     results = {row["ref"]: dict(status="requires_key") for row in rows}
     snapshot = rotate.directory_envelope_members(voter.root)
     check_secondary_coverage(
@@ -691,7 +742,7 @@ def test_unlogged_rotation_requires_paired_markers_and_no_wal(voter, monkeypatch
         path.write_bytes(b"x" * 64)
         with pytest.raises(subprocess.CalledProcessError):
             rotate.run(command)
-        path.write_bytes(bytes(64))
+        path.write_bytes(b"u" * 64)
         wal = path.parent / "wal/00000000000000000001.log"
         wal.parent.mkdir(exist_ok=True)
         wal.write_bytes(b"unexpected")

@@ -12336,9 +12336,13 @@ change, it rechecks the roster before returning a plan or continuing the
 batch. A new enrolled group or staged table stops the operation. Resolve
 the placement change and review the approved plan before resuming.
 The tool checks every table, change journal and API session envelope
-before writing. It
-authenticates each changed envelope with the successor key and checks
-its original store ID and protection policy. It also requires the old
+before writing. It authenticates each storage marker and each logged
+store's current WAL control under the corresponding envelope. Table and
+journal modes must match. A missing index cannot substitute for an
+authenticated UNLOGGED marker. Session storage always requires a WAL.
+After each write the tool checks the original store ID and protection
+policy and authenticates the same pinned controls with the successor
+key before advancing to another envelope. It also requires the old
 keyring to return the specific unavailable-key diagnostic. An unrelated
 read error stops the batch. Unlisted table groups,
 staged generations and additional nested envelopes require separate

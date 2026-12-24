@@ -44,6 +44,38 @@ def native_report(command, timeout, *, request=None, scratch=None):
     return json.loads(run.stdout, object_pairs_hook=unique_fields)
 
 
+def verify_directory_control(
+    binary, path, envelope, owner, ring, kind, digest, envelope_digest
+):
+    """Authenticate a direct directory control against its exact pinned envelope."""
+    report = native_report(
+        [
+            binary,
+            "storage",
+            "verify-directory-manifest",
+            path,
+            envelope,
+            owner,
+            ring,
+            kind,
+            "0",
+            "0",
+        ],
+        30,
+    )
+    if (
+        report.get("format") != "directory_manifest_artifact"
+        or report.get("kind") != kind
+        or any(
+            type(report.get(k)) is not int or report[k] != 0
+            for k in ("manifest_id", "sequence", "aes256_gcm_frames")
+        )
+        or report.get("sha256") != digest
+        or report.get("envelope_sha256") != envelope_digest
+    ):
+        raise ValueError("directory control differs from physical owner")
+
+
 def generation_digest(members):
     """Commit to the exact published paths, lengths and bytes for one generation."""
     digest = hashlib.sha256(b"antfly/native-repository/generation/v1\x00")

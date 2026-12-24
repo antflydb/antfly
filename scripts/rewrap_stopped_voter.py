@@ -38,7 +38,9 @@ from recovery.evidence import (
     validate_data_root,
 )
 from recovery.generations import current_generations, recovery_generation
+from recovery.index_controls import WAL_RECEIPTS
 from recovery.key_dependency import EnvelopeDependency
+from recovery.native import verify_directory_control
 from recovery.retained_inventory import directory_envelope_members, inventory
 
 
@@ -181,6 +183,42 @@ def verify(binary, path, owner, keyring, key_id):
     return row
 
 
+def storage_controls(path, pins):
+    # The authenticated mode is invariant under rewrap. A missing index can
+    # select the UNLOGGED verifier but cannot establish the mode on its own.
+    wal = path / "wal"
+    try:
+        info = wal.lstat()
+    except FileNotFoundError:
+        pins[wal] = None
+        logged = False
+    else:
+        require(stat.S_ISDIR(info.st_mode), "invalid WAL directory")
+        pins[wal] = file_generation(info)
+        with os.scandir(wal) as entries:
+            logged = next(entries, None) is not None
+    if not logged:
+        require(path.name != "api-transaction-sessions", "missing session WAL")
+        pins[path / "wal.log"] = None
+    marker = "wal_protection" if logged else "unlogged_protection"
+    controls = {marker: path / "wal.protection"}
+    if logged:
+        current = wal / "index"
+        try:
+            pins[current] = recovery_generation(current)[1]
+        except FileNotFoundError:
+            raise InvalidRotation("unexpected WAL without current index") from None
+        require(
+            pins[current][2] == WAL_RECEIPTS["wal_current"][1],
+            "invalid current WAL control",
+        )
+        controls["wal_current"] = current
+    return {
+        kind: (source, pin_inventory_file(source, pins[source], {})[1])
+        for kind, source in controls.items()
+    }
+
+
 def primary_inventory(args, root, selected, entries, snapshots):
     """Export only the rotated scope, never a claim about the entire voter."""
     binary = shutil.which(args.antfly)
@@ -321,6 +359,21 @@ def reconcile(args, root, fd):
     entries = {}
     pending = []
     identities = set()
+    controls = {path: storage_controls(path, pins) for path in selected}
+
+    def authenticate_controls(path, ring, envelope_digest):
+        for kind, (source, digest) in controls[path].items():
+            verify_directory_control(
+                args.antfly,
+                source,
+                path / "directory.key",
+                selected[path],
+                ring,
+                kind,
+                digest,
+                envelope_digest,
+            )
+
     check()
     for name, path in paths.items():
         envelope = path / "directory.key"
@@ -332,12 +385,21 @@ def reconcile(args, root, fd):
             if args.plan is not None:
                 require(row == before[name], "predecessor receipt changed")
             pending.append(name)
+            ring = args.current
         else:
             row = verified_successor(name)
+            ring = args.successor
+        authenticate_controls(path, ring, physical_digest)
         require(row["sha256"] == physical_digest, "directory receipt differs from disk")
         require(row["store_id"] not in identities, "duplicate voter store")
         identities.add(row["store_id"])
         entries[name] = row
+    for path in controls:
+        if path.name == "change_journal":
+            require(
+                controls[path.parent].keys() == controls[path].keys(),
+                "inconsistent table and journal WAL modes",
+            )
     check()
     if args.plan is None:
         return dict(spec, stores=entries)
@@ -368,6 +430,7 @@ def reconcile(args, root, fd):
         row = verified_successor(name)
         _, physical_digest = pin_inventory_file(envelope, pins[envelope], {})
         require(row["sha256"] == physical_digest, "directory receipt differs from disk")
+        authenticate_controls(path, args.successor, physical_digest)
         entries[name] = row
     remaining = pending[args.max_envelopes :]
     if snapshots is not None:

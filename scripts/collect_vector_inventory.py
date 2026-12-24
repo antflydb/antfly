@@ -23,7 +23,7 @@ import re
 import subprocess
 import sys
 
-from recovery.native import native_report
+from recovery.native import native_report, verify_directory_control
 from recovery.authority import load_recovery_profiles
 from recovery.encrypted_indexes import (
     _stable_index_scan,
@@ -249,27 +249,16 @@ class ReplicaIndexes:
                     path, generations[path], self.secondary_files
                 )
             if identity.get("kind") == "unlogged_protection":
-                report = native_report(
-                    [
-                        self.binary,
-                        "storage",
-                        "verify-directory-manifest",
-                        path,
-                        parent["path"],
-                        parent["owner"],
-                        self.sealed_ring(parent),
-                        "unlogged_protection",
-                        "0",
-                        "0",
-                    ],
-                    120,
+                verify_directory_control(
+                    self.binary,
+                    path,
+                    parent["path"],
+                    parent["owner"],
+                    self.sealed_ring(parent),
+                    identity["kind"],
+                    digest,
+                    parent["sha256"],
                 )
-                if (
-                    any(report.get(k) != v for k, v in identity.items())
-                    or report.get("sha256") != digest
-                    or report.get("envelope_sha256") != parent["sha256"]
-                ):
-                    raise ValueError("unlogged marker differs from physical owner")
             if (
                 identity.get("kind") == "leann_graph"
                 and Path(parent["path"]).parent.name == "primary-lsm"
