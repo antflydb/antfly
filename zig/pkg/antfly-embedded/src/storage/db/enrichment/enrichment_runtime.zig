@@ -206,6 +206,8 @@ pub const Config = struct {
     /// runtimes replace this with their backend executor during `init` so
     /// remote fetches share lifecycle, cancellation, and scheduling policy.
     io: ?Io = null,
+    /// Runtime-owned object-store connections shared by its document fetches.
+    connections: ?*scraping.ConnectionCache = null,
     /// Runtime-owned cancellation propagated through template remote I/O and
     /// provider calls. Set by `start`; callers do not configure this directly.
     cancellation: CancellationToken = .none,
@@ -10379,6 +10381,12 @@ const PlatformEnrichmentRuntime = struct {
         // allocations without releasing another worker's durable lease.
         errdefer runtime.ownership.deinitPreserveLease(alloc);
         if (config.recovery_only) return runtime;
+        if (runtime.config.io) |io| {
+            const connections = try alloc.create(scraping.ConnectionCache);
+            connections.* = .init(io);
+            runtime.config.connections = connections;
+        }
+        errdefer destroyConnections(&runtime);
         if (borrowed_io != null)
             runtime.publication_flights.cleanup_owner = .{ .backend = backend_runtime, .id = try backend_runtime.allocOwnerId() };
         errdefer runtime.publication_flights.deinit(alloc);
@@ -10422,6 +10430,7 @@ const PlatformEnrichmentRuntime = struct {
         self.publication_flights.deinit(self.alloc);
         self.ownership.deinit(self.alloc);
         if (self.owns_store) self.store.deinit();
+        destroyConnections(self);
         releaseConfigProviders(self.alloc, &self.config);
         self.* = undefined;
     }
@@ -12776,6 +12785,21 @@ fn workerRetryDelayAssumeLocked(runtime: *EnrichmentRuntime) u64 {
     return if (new_work) 0 else runtime.next_retry_at_ms -| runtime.clock.nowRealtimeMs();
 }
 
+fn destroyConnections(runtime: *EnrichmentRuntime) void {
+    const connections = runtime.config.connections orelse return;
+    runtime.config.connections = null;
+    connections.deinit();
+    runtime.alloc.destroy(connections);
+}
+
+/// Close stale connections of an idle runtime, and wake again for the rest.
+fn idleWakeMs(runtime: *EnrichmentRuntime, scheduled_ms: ?u64) ?u64 {
+    const connections = runtime.config.connections orelse return scheduled_ms;
+    const due_ns = connections.trim() orelse return scheduled_ms;
+    const due_ms = due_ns / std.time.ns_per_ms + 1;
+    return @min(scheduled_ms orelse due_ms, due_ms);
+}
+
 fn workerStep(runtime: *EnrichmentRuntime) ?u64 {
     if (runtime.shutdown_requested.load(.acquire)) return null;
     maintainIndexDocumentCheckpoints(runtime) catch |err| {
@@ -12804,7 +12828,7 @@ fn workerStep(runtime: *EnrichmentRuntime) ?u64 {
         (runtime.target_sequence <= runtime.applied_sequence and !runtime.retrying and !runtime.graph_stage_recovery_pending))
     {
         runtime.mutex.unlock(io);
-        return if (shutting_down) null else if (runtime.document_checkpoint_gc_pending.load(.acquire)) 1000 else if (verify_parked or runtime.document_checkpoints_present.load(.acquire)) parked_authority_check_ms else null;
+        return if (shutting_down) null else idleWakeMs(runtime, if (runtime.document_checkpoint_gc_pending.load(.acquire)) 1000 else if (verify_parked or runtime.document_checkpoints_present.load(.acquire)) parked_authority_check_ms else null);
     }
     if (runtime.replay_pass_active) {
         runtime.mutex.unlock(io);
@@ -17112,7 +17136,7 @@ const DocumentPreparationPipeline = struct {
             const producer = scopedAssetProducer(&self.context, self.producer.withInvocationContext(context), &cancellation);
             const a = self.allocator();
             try checkCancellation(self);
-            var fetch_config = remoteRenderConfig(self.context.config.secret_store, &self.remote_config, self.context.config.io, .{ .ptr = self, .is_cancelled_fn = isCancelled }, null, null);
+            var fetch_config = remoteRenderConfig(self.context.config.secret_store, &self.remote_config, self.context.config.io, self.context.config.connections, .{ .ptr = self, .is_cancelled_fn = isCancelled }, null, null);
             fetch_config.deadline_ns = producer.invocation_context.deadline_ns;
             const fetched = try self.cache.fetchControlled(self.source_url, if (self.config.credentials.len > 0) self.config.credentials else null, fetch_config, producer.invocation_context.cancellation);
             self.source = switch (fetched) {
@@ -50107,6 +50131,7 @@ fn remoteRenderConfig(
     secret_store: ?*common_secrets.FileStore,
     remote_content: ?*const scraping.RemoteContentConfig,
     io: ?Io,
+    connections: ?*scraping.ConnectionCache,
     cancellation: CancellationToken,
     max_media_parts: ?usize,
     retry_hint: ?template_remote.RetryHintObserver,
@@ -50124,6 +50149,9 @@ fn remoteRenderConfig(
     if (comptime @hasField(template_remote.RenderConfig, "io")) {
         config.io = io;
     }
+    if (comptime @hasField(template_remote.RenderConfig, "connections")) {
+        config.connections = connections;
+    }
     if (comptime @hasField(template_remote.RenderConfig, "cancellation")) {
         config.cancellation = scraping.CancellationToken.fromCallback(
             cancellation.ptr,
@@ -50139,6 +50167,7 @@ test "enrichment remote render config preserves runtime execution context" {
         null,
         null,
         std.Io.Threaded.global_single_threaded.io(),
+        null,
         CancellationToken.fromAtomic(&canceled),
         null,
         null,
@@ -50187,7 +50216,7 @@ fn fetchEnrichmentSource(
 ) !PreparedDocumentSourceCache.FetchOutcome {
     try checkProviderFailureGuard(runtime);
     const cancellation = enrichmentSourceCancellation(runtime);
-    var config = remoteRenderConfig(runtime.config.secret_store, runtime.config.remote_content, runtime.config.io, cancellation.token(), null, scopedRetryHint(runtime.config.fetch_retry_hint, request, raw));
+    var config = remoteRenderConfig(runtime.config.secret_store, runtime.config.remote_content, runtime.config.io, runtime.config.connections, cancellation.token(), null, scopedRetryHint(runtime.config.fetch_retry_hint, request, raw));
     config.deadline_ns = runtime.active_provider_guard.nativeDeadlineNs(null);
     return cache.fetchControlled(source_url, credentials, config, cancellation.token()) catch |err| return providerInvocationFailure(runtime, err);
 }
@@ -50233,7 +50262,7 @@ fn extractModelChunkSourceCached(a: Allocator, config: Config, raw: []const u8, 
         .none => return .{},
         .text => |value| {
             if (@import("../../../chunking/chunk.zig").isRemoteModelLocator(value)) {
-                var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.cancellation, null, scopedRetryHint(config.fetch_retry_hint, request, raw));
+                var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.connections, config.cancellation, null, scopedRetryHint(config.fetch_retry_hint, request, raw));
                 render_config.deadline_ns = owner.deadline_ns;
                 if (comptime @hasField(template_remote.RenderConfig, "cancellation")) {
                     if (context) |controlled| if (controlled.cancellation) |token| {
@@ -50378,7 +50407,7 @@ fn renderSourceTemplateText(
     raw_doc: []const u8,
     source_template: []const u8,
 ) ![]const u8 {
-    var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.cancellation, null, config.fetch_retry_hint);
+    var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.connections, config.cancellation, null, config.fetch_retry_hint);
     render_config.deadline_ns = config.source_deadline_ns;
     const owner: asset_producer_mod.InvocationContext = .{ .deadline_ns = config.source_deadline_ns, .cancellation = config.cancellation };
     try checkPreparedSourceOwner(owner);
@@ -50485,7 +50514,7 @@ fn renderSourceParts(
     max_media_parts: ?usize,
 ) !?[]template.ContentPart {
     if (request.source_template.len == 0) return null;
-    var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.cancellation, max_media_parts, scopedRetryHint(config.fetch_retry_hint, request, raw_doc));
+    var render_config = remoteRenderConfig(config.secret_store, config.remote_content, config.io, config.connections, config.cancellation, max_media_parts, scopedRetryHint(config.fetch_retry_hint, request, raw_doc));
     render_config.deadline_ns = config.source_deadline_ns;
     const owner: asset_producer_mod.InvocationContext = .{ .deadline_ns = config.source_deadline_ns, .cancellation = config.cancellation };
     try checkPreparedSourceOwner(owner);

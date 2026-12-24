@@ -29,6 +29,7 @@ const httpx = @import("httpx");
 const client_mod = @import("client.zig");
 const test_support = @import("test_support.zig");
 const types = @import("types.zig");
+const parallel = @import("parallel.zig");
 const transfer = @import("transfer.zig");
 const retention_time = @import("retention_time.zig");
 pub const auth = @import("azure_auth.zig");
@@ -593,6 +594,21 @@ pub const Client = struct {
         return .{ .alloc = alloc, .cfg = cfg, .request_ctx = request_ctx, .request_fn = request_fn, .owned_httpx = null };
     }
 
+    /// Bound the next operation of a client kept across operations. Requires an
+    /// owned transport with no request in flight.
+    pub fn rearm(self: *Client, timeout_ms: u64, deadline_ns: ?u64, body_allocator: ?Allocator) void {
+        self.cfg.request_timeout_ms = timeout_ms;
+        self.cfg.request_deadline_ns = deadline_ns;
+        const transport = self.owned_httpx.?;
+        transport.client.config.http1_response_body_allocator = body_allocator;
+        transport.client.config.timeouts = .{
+            .connect_ms = timeout_ms,
+            .read_ms = timeout_ms,
+            .write_ms = timeout_ms,
+            .request_ms = timeout_ms,
+        };
+    }
+
     pub fn deinit(self: *Client) void {
         if (self.owned_httpx) |transport| {
             transport.deinit();
@@ -750,6 +766,45 @@ pub const Client = struct {
         return self.putFileWithThreshold(alloc, io, bucket, key, src_path, opts, block_upload_threshold, min_block_bytes);
     }
 
+    const BlockUpload = struct {
+        client: *Client,
+        alloc: Allocator,
+        io: std.Io,
+        source: std.Io.File,
+        size: u64,
+        bucket: []const u8,
+        key: []const u8,
+        block_bytes: u64,
+        nonce: [8]u8,
+
+        const Id = [std.base64.standard.Encoder.calcSize(12)]u8;
+
+        /// Azure requires every block ID of one blob to have the same length.
+        fn blockId(self: *const BlockUpload, index: usize, buffer: *Id) []const u8 {
+            var raw: [12]u8 = undefined;
+            @memcpy(raw[0..8], &self.nonce);
+            std.mem.writeInt(u32, raw[8..], @intCast(index), .big);
+            return std.base64.standard.Encoder.encode(buffer, &raw);
+        }
+
+        pub fn run(self: *const BlockUpload, index: usize, buffer: []u8, cancellation: ?types.CancellationToken) !void {
+            const offset = index * self.block_bytes;
+            const block = buffer[0..@intCast(@min(self.size - offset, self.block_bytes))];
+            if (try transfer.readPositionalAllWithCancellation(self.source, self.io, block, offset, cancellation) != block.len) return error.SourceFileChanged;
+            var id: Id = undefined;
+            var response = try self.client.perform(self.alloc, .{
+                .method = .PUT,
+                .bucket = self.bucket,
+                .key = self.key,
+                .query = &.{ .{ "comp", "block" }, .{ "blockid", self.blockId(index, &id) } },
+                .body = block,
+                .cancellation = cancellation,
+            });
+            defer response.deinit(self.alloc);
+            if (response.status != 201) return statusError(&response);
+        }
+    };
+
     fn putFileWithThreshold(
         self: *Client,
         alloc: Allocator,
@@ -792,34 +847,33 @@ pub const Client = struct {
         // blocks after a week, so failures need no cleanup request.
         var nonce: [8]u8 = undefined;
         io.random(&nonce);
-        const buffer = try alloc.alloc(u8, @intCast(@min(block_bytes, stat.size)));
-        defer alloc.free(buffer);
+        const upload: BlockUpload = .{
+            .client = self,
+            .alloc = alloc,
+            .io = io,
+            .source = source,
+            .size = stat.size,
+            .bucket = bucket,
+            .key = key,
+            .block_bytes = block_bytes,
+            .nonce = nonce,
+        };
+        const block_count: u32 = @intCast(((stat.size - 1) / block_bytes) + 1);
+        try parallel.forEach(&upload, .{
+            .alloc = alloc,
+            .io = if (self.owned_httpx) |transport| transport.client.io else null,
+            .workers = transfer.partWorkers(block_bytes),
+            .count = block_count,
+            .buffer_bytes = @intCast(@min(block_bytes, stat.size)),
+            .cancellation = opts.cancellation,
+        });
+        try ensureUnchanged(source, io, stat, stat.size);
         var commit: std.ArrayList(u8) = .empty;
         try commit.appendSlice(arena, "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>");
-        var offset: u64 = 0;
-        var index: u32 = 0;
-        while (offset < stat.size) : (index += 1) {
-            const wanted: usize = @intCast(@min(stat.size - offset, buffer.len));
-            if (try transfer.readPositionalAllWithCancellation(source, io, buffer[0..wanted], offset, opts.cancellation) != wanted) return error.SourceFileChanged;
-            var raw_id: [12]u8 = undefined;
-            @memcpy(raw_id[0..8], &nonce);
-            std.mem.writeInt(u32, raw_id[8..], index, .big);
-            var id_buffer: [std.base64.standard.Encoder.calcSize(raw_id.len)]u8 = undefined;
-            const block_id = std.base64.standard.Encoder.encode(&id_buffer, &raw_id);
-            var response = try self.perform(alloc, .{
-                .method = .PUT,
-                .bucket = bucket,
-                .key = key,
-                .query = &.{ .{ "comp", "block" }, .{ "blockid", block_id } },
-                .body = buffer[0..wanted],
-                .cancellation = opts.cancellation,
-            });
-            defer response.deinit(alloc);
-            if (response.status != 201) return statusError(&response);
-            try commit.print(arena, "<Uncommitted>{s}</Uncommitted>", .{block_id});
-            offset += wanted;
+        for (0..block_count) |index| {
+            var id: BlockUpload.Id = undefined;
+            try commit.print(arena, "<Uncommitted>{s}</Uncommitted>", .{upload.blockId(index, &id)});
         }
-        try ensureUnchanged(source, io, stat, offset);
         try commit.appendSlice(arena, "</BlockList>");
         var response = try self.perform(alloc, .{
             .method = .PUT,
@@ -1532,6 +1586,49 @@ test "azure listing follows markers past empty pages" {
     try std.testing.expect(last.entries.len == 0 and last.next_continuation_token == null);
     try std.testing.expectError(error.InvalidContinuationToken, listing.listObjects("box", .{ .prefix = "p/", .recursive = true, .max_keys = 2, .continuation_token = "m4" }));
     try std.testing.expectEqual(fake.steps.len, fake.next);
+}
+
+test "azure file upload stages blocks in parallel and commits them in order" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try test_support.UploadServer.init(io);
+    server.await_overlap = true;
+    defer server.deinit();
+    try server.start();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const size = 12 * block_alignment + 17;
+    {
+        var file = try tmp.dir.createFile(io, "blob", .{});
+        defer file.close(io);
+        try file.setLength(io, size);
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "blob", a);
+    defer a.free(path);
+
+    var cfg = try testConfig(a);
+    a.free(cfg.endpoint);
+    cfg.endpoint = try server.endpointAlloc(a, "http://");
+    cfg.io = io;
+    var azure = try Client.init(a, cfg);
+    defer azure.deinit();
+    var result = try azure.putFileWithThreshold(a, io, "box", "k", path, .{}, 0, block_alignment);
+    defer result.deinit(a);
+    try std.testing.expectEqual(13, server.parts.load(.monotonic));
+    try std.testing.expectEqual(size, server.part_bytes.load(.monotonic));
+    try std.testing.expect(server.peak.load(.monotonic) > 1);
+
+    var ids = std.mem.splitSequence(u8, server.committed[0..server.committed_len], "<Uncommitted>");
+    _ = ids.next();
+    var index: u32 = 0;
+    while (ids.next()) |rest| : (index += 1) {
+        var raw: [12]u8 = undefined;
+        try std.base64.standard.Decoder.decode(&raw, rest[0..std.mem.indexOfScalar(u8, rest, '<').?]);
+        try std.testing.expectEqual(index, std.mem.readInt(u32, raw[8..], .big));
+    }
+    try std.testing.expectEqual(13, index);
 }
 
 test "azure block uploads report a lost conditional race as a precondition failure" {

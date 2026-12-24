@@ -411,6 +411,22 @@ pub const JsonApiClient = struct {
         };
     }
 
+    /// Bound the next operation of a client kept across operations. Requires an
+    /// owned transport with no request in flight.
+    pub fn rearm(self: *JsonApiClient, timeout_ms: u64, deadline_ns: ?u64, body_allocator: ?Allocator) void {
+        self.cfg.request_timeout_ms = timeout_ms;
+        self.cfg.request_deadline_ns = deadline_ns;
+        const transport = self.owned_httpx.?;
+        transport.deadline_ns = deadline_ns;
+        transport.client.config.http1_response_body_allocator = body_allocator;
+        transport.client.config.timeouts = .{
+            .connect_ms = timeout_ms,
+            .read_ms = timeout_ms,
+            .write_ms = timeout_ms,
+            .request_ms = timeout_ms,
+        };
+    }
+
     pub fn deinit(self: *JsonApiClient) void {
         if (self.owned_httpx) |transport| {
             transport.deinit();
@@ -1435,6 +1451,7 @@ pub fn clientConfigForCredentialsAlloc(
                 filesystem_io,
             );
             auth_owned = false;
+            source.shareToken();
             var source_owned = true;
             errdefer if (source_owned) source.deinit();
             var value = try jsonApiClientConfigAlloc(alloc);
@@ -1506,6 +1523,7 @@ pub fn jsonApiClientConfigFromEnvWithAuthoritiesAlloc(
             network_io,
             filesystem_io,
         );
+        source.shareToken();
         cfg.auth = .{ .google_token_source = source };
     }
 

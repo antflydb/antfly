@@ -63,6 +63,7 @@ const RenderContext = struct {
     remote_content: ?*const scraping.RemoteContentConfig = null,
     secret_store: ?*common_secrets.FileStore = null,
     io: ?std.Io = null,
+    connections: ?*scraping.ConnectionCache = null,
     deadline_ns: ?u64 = null,
     cancellation: ?scraping.CancellationToken = null,
     remote_bytes_remaining: u64,
@@ -135,6 +136,8 @@ pub const RenderConfig = struct {
     secret_store: ?*common_secrets.FileStore = null,
     /// Request-scoped I/O used by remote template helpers when provided.
     io: ?std.Io = null,
+    /// Object-store connections that outlive this request, when the caller has them.
+    connections: ?*scraping.ConnectionCache = null,
     /// Absolute monotonic request deadline shared by every remote helper.
     deadline_ns: ?u64 = null,
     /// Operation cancellation shared by template evaluation and every remote
@@ -236,6 +239,7 @@ pub fn renderJsonToTextWithConfig(
         .remote_content = config.remote_content,
         .secret_store = config.secret_store,
         .io = config.io,
+        .connections = config.connections,
         .deadline_ns = config.deadline_ns,
         .cancellation = config.cancellation,
         .remote_bytes_remaining = try remoteByteBudget(config.remote_content),
@@ -677,6 +681,7 @@ fn remoteFetchDownloadContext(
     const io = render_ctx.io orelse return error.MissingRemoteFetchIo;
     return .{
         .io = io,
+        .connections = render_ctx.connections,
         // Leave this null when there is no request deadline. HTTP/S3 still
         // apply their configured ceiling; file:// can safely use caller-owned
         // cancellation without pretending std.Io files support a deadline.
@@ -832,6 +837,7 @@ pub fn downloadRemoteContentOutcomeAllocWithRenderConfig(
         .remote_content = config.remote_content,
         .secret_store = config.secret_store,
         .io = config.io,
+        .connections = config.connections,
         .deadline_ns = config.deadline_ns,
         .cancellation = config.cancellation,
         .remote_bytes_remaining = try remoteByteBudget(config.remote_content),

@@ -818,6 +818,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "restore repository contention backoff is bounded and increasing",
             "restore retry deadline wakeup is interruptible without polling",
             "owned backup runtime has a finite worker ceiling",
+            "remote backup prefix deletion runs in parallel within its operation budget",
             "remote backup connection retains network io instead of filesystem io",
             "dynamic gcs credentials borrow distinct network and filesystem authorities",
             "dynamic s3 profile and web identity retain explicit credential authorities",

@@ -1016,21 +1016,40 @@ pub const RemoteBackupStore = struct {
             });
             defer listed.deinit(alloc);
             if (listed.entries.len == 0) return;
-            for (listed.entries) |entry| {
-                try cancellation.check();
-                if (!std.mem.startsWith(u8, entry.key, key_prefix))
-                    return error.InvalidBackupArtifactPath;
-                if (operation_budget.* == 0) return error.BackupCleanupBudgetExceeded;
-                operation_budget.* -= 1;
-                self.client.deleteObject(self.bucket, entry.key, .{
-                    .cancellation = objectCancellationToken(cancellation),
-                }) catch |err| switch (err) {
-                    error.FileNotFound => {},
-                    else => return err,
-                };
-            }
+            for (listed.entries) |entry| if (!std.mem.startsWith(u8, entry.key, key_prefix))
+                return error.InvalidBackupArtifactPath;
+            const allowed = @min(listed.entries.len, operation_budget.*);
+            var deletion: ObjectDeletion = .{ .store = self, .entries = listed.entries[0..allowed] };
+            defer operation_budget.* -= deletion.attempted.load(.acquire);
+            try object_storage.parallel.forEach(&deletion, .{
+                .alloc = alloc,
+                .io = if (self.client.vtable.supports_concurrent_requests) self.io else null,
+                .count = allowed,
+                .cancellation = objectCancellationToken(cancellation),
+            });
+            if (allowed < listed.entries.len) return error.BackupCleanupBudgetExceeded;
         }
     }
+
+    const ObjectDeletion = struct {
+        store: *RemoteBackupStore,
+        entries: []const object_storage.ListEntry,
+        attempted: std.atomic.Value(usize) = .init(0),
+
+        pub fn run(self: *ObjectDeletion, index: usize, _: []u8, cancellation: ?object_storage.CancellationToken) !void {
+            if (cancellation) |token| try token.check();
+            self.store.client.deleteObject(self.store.bucket, self.entries[index].key, .{ .cancellation = cancellation }) catch |err| switch (err) {
+                error.FileNotFound => {},
+                // The request never started and will be attempted again.
+                error.ConcurrencyUnavailable => return err,
+                else => {
+                    _ = self.attempted.fetchAdd(1, .monotonic);
+                    return err;
+                },
+            };
+            _ = self.attempted.fetchAdd(1, .monotonic);
+        }
+    };
 
     pub fn writeFile(
         self: *RemoteBackupStore,

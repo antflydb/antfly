@@ -19,6 +19,7 @@ const client_mod = @import("client.zig");
 const s3_compat = @import("s3_compat.zig");
 const test_support = @import("test_support.zig");
 const types = @import("types.zig");
+const parallel = @import("parallel.zig");
 const transfer = @import("transfer.zig");
 
 const Allocator = std.mem.Allocator;
@@ -826,6 +827,54 @@ pub const Client = struct {
         return try self.putFileWithThreshold(alloc, io, bucket, key, src_path, opts, multipart_upload_threshold);
     }
 
+    const PartUpload = struct {
+        client: *Client,
+        alloc: Allocator,
+        io: std.Io,
+        source: std.Io.File,
+        stat: std.Io.File.Stat,
+        bucket: []const u8,
+        key: []const u8,
+        upload_id: []const u8,
+        part_bytes: u64,
+        /// One slot per part, written only by the worker that owns the part.
+        etags: [][]u8,
+
+        pub fn run(self: *const PartUpload, index: usize, buffer: []u8, cancellation: ?types.CancellationToken) !void {
+            const alloc = self.alloc;
+            if (cancellation) |token| try token.check();
+            const offset = index * self.part_bytes;
+            const part = buffer[0..@intCast(@min(self.stat.size - offset, self.part_bytes))];
+            if (try transfer.readPositionalAllWithCancellation(self.source, self.io, part, offset, cancellation) != part.len)
+                return error.SourceFileChanged;
+            const current_stat = try self.source.stat(self.io);
+            if (current_stat.size != self.stat.size or !std.meta.eql(current_stat.mtime, self.stat.mtime)) return error.SourceFileChanged;
+            const part_number_text = try std.fmt.allocPrint(alloc, "{d}", .{index + 1});
+            defer alloc.free(part_number_text);
+            var query = std.ArrayListUnmanaged(QueryPair).empty;
+            errdefer deinitQueryList(alloc, &query);
+            try appendQueryPair(alloc, &query, "partNumber", part_number_text);
+            try appendQueryPair(alloc, &query, "uploadId", self.upload_id);
+            const query_pairs = try query.toOwnedSlice(alloc);
+            defer freeQueryPairs(alloc, query_pairs);
+            var target = try objectTargetAllocWithQuery(alloc, self.client.cfg, self.bucket, self.key, query_pairs);
+            defer target.deinit(alloc);
+            var response = try self.client.performWithResponseLimitAndCancellationAlloc(
+                alloc,
+                .PUT,
+                target,
+                &.{},
+                part,
+                null,
+                null,
+                cancellation,
+            );
+            defer response.deinit(alloc);
+            if (response.status != 200) return unexpectedStatusError(response.status);
+            self.etags[index] = try alloc.dupe(u8, response.etag orelse return error.MissingMultipartEtag);
+        }
+    };
+
     fn putFileWithThreshold(
         self: *Client,
         alloc: Allocator,
@@ -894,53 +943,37 @@ pub const Client = struct {
                 if (cleanup_deadline) |*deadline| deadline.token() else null,
             ) catch {};
         };
-        var etags = std.ArrayListUnmanaged([]u8).empty;
+        const etags = try alloc.alloc([]u8, @intCast(part_count));
+        @memset(etags, &.{});
         defer {
-            for (etags.items) |etag| alloc.free(etag);
-            etags.deinit(alloc);
+            for (etags) |etag| alloc.free(etag);
+            alloc.free(etags);
         }
-        const buffer = try alloc.alloc(u8, @intCast(part_bytes));
-        defer alloc.free(buffer);
-        var offset: u64 = 0;
-        var part_number: u32 = 1;
-        while (offset < stat.size) : (part_number += 1) {
-            if (opts.cancellation) |token| try token.check();
-            const wanted: usize = @intCast(@min(stat.size - offset, buffer.len));
-            if (try transfer.readPositionalAllWithCancellation(source, io, buffer[0..wanted], offset, opts.cancellation) != wanted)
-                return error.SourceFileChanged;
-            const current_stat = try source.stat(io);
-            if (current_stat.size != stat.size or !std.meta.eql(current_stat.mtime, stat.mtime)) return error.SourceFileChanged;
-            const part_number_text = try std.fmt.allocPrint(alloc, "{d}", .{part_number});
-            defer alloc.free(part_number_text);
-            var query = std.ArrayListUnmanaged(QueryPair).empty;
-            errdefer deinitQueryList(alloc, &query);
-            try appendQueryPair(alloc, &query, "partNumber", part_number_text);
-            try appendQueryPair(alloc, &query, "uploadId", upload_id);
-            const query_pairs = try query.toOwnedSlice(alloc);
-            defer freeQueryPairs(alloc, query_pairs);
-            var target = try objectTargetAllocWithQuery(alloc, self.cfg, bucket, key, query_pairs);
-            defer target.deinit(alloc);
-            var response = try self.performWithResponseLimitAndCancellationAlloc(
-                alloc,
-                .PUT,
-                target,
-                &.{},
-                buffer[0..wanted],
-                null,
-                null,
-                opts.cancellation,
-            );
-            defer response.deinit(alloc);
-            if (response.status != 200) return unexpectedStatusError(response.status);
-            const etag = response.etag orelse return error.MissingMultipartEtag;
-            try etags.append(alloc, try alloc.dupe(u8, etag));
-            offset += wanted;
-        }
+        const upload: PartUpload = .{
+            .client = self,
+            .alloc = alloc,
+            .io = io,
+            .source = source,
+            .stat = stat,
+            .bucket = bucket,
+            .key = key,
+            .upload_id = upload_id,
+            .part_bytes = part_bytes,
+            .etags = etags,
+        };
+        try parallel.forEach(&upload, .{
+            .alloc = alloc,
+            .io = if (self.owned_httpx != null or self.owned_context_httpx != null) self.operationIo() else null,
+            .workers = transfer.partWorkers(part_bytes),
+            .count = etags.len,
+            .buffer_bytes = @intCast(part_bytes),
+            .cancellation = opts.cancellation,
+        });
         var extra: [1]u8 = undefined;
-        if (try source.readPositionalAll(io, &extra, offset) != 0) return error.SourceFileChanged;
+        if (try source.readPositionalAll(io, &extra, stat.size) != 0) return error.SourceFileChanged;
         if (opts.cancellation) |token| try token.check();
 
-        const completion_xml = try completeMultipartXmlAlloc(alloc, etags.items);
+        const completion_xml = try completeMultipartXmlAlloc(alloc, etags);
         defer alloc.free(completion_xml);
         var complete_query = std.ArrayListUnmanaged(QueryPair).empty;
         errdefer deinitQueryList(alloc, &complete_query);
@@ -3597,5 +3630,60 @@ test "s3 version capabilities preserve unversioned compatible endpoints and perm
             state.status = 403;
             try std.testing.expectError(error.AccessDenied, client.supportsObjectVersions("bucket", null));
         }
+    }
+}
+
+test "s3 file upload sends parts in parallel and completes them in order" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const size = 3 * multipart_upload_min_part_bytes + 17;
+    {
+        var file = try tmp.dir.createFile(io, "segment", .{});
+        defer file.close(io);
+        try file.setLength(io, size);
+    }
+    const path = try tmp.dir.realPathFileAlloc(io, "segment", a);
+    defer a.free(path);
+
+    for ([_]?usize{ null, 2 }) |fail_part| {
+        var server = try test_support.UploadServer.init(io);
+        server.await_overlap = true;
+        server.fail_part = fail_part;
+        defer server.deinit();
+        try server.start();
+        var s3_client = try Client.init(a, .{
+            .credentials = .{
+                .endpoint = try server.endpointAlloc(a, ""),
+                .use_ssl = false,
+                .access_key_id = try a.dupe(u8, "key"),
+                .secret_access_key = try a.dupe(u8, "secret"),
+                .region = try a.dupe(u8, "us-east-1"),
+            },
+            .addressing_style = .path,
+            .io = io,
+        });
+        defer s3_client.deinit();
+        if (fail_part != null) {
+            try std.testing.expectError(error.AccessDenied, s3_client.putFileWithThreshold(a, io, "bucket", "segment", path, .{}, 0));
+            try std.testing.expect(server.aborted.load(.acquire));
+            continue;
+        }
+        var result = try s3_client.putFileWithThreshold(a, io, "bucket", "segment", path, .{}, 0);
+        defer result.deinit(a);
+        try std.testing.expectEqualStrings("final", result.etag.?);
+        try std.testing.expectEqual(4, server.parts.load(.monotonic));
+        try std.testing.expectEqual(size, server.part_bytes.load(.monotonic));
+        try std.testing.expect(server.peak.load(.monotonic) > 1);
+        var position: usize = 0;
+        for (1..5) |number| {
+            var expected: [16]u8 = undefined;
+            const etag = try std.fmt.bufPrint(&expected, "part-{d}", .{number});
+            position = std.mem.indexOfPos(u8, server.committed[0..server.committed_len], position, etag) orelse return error.PartsOutOfOrder;
+        }
+        try std.testing.expect(!server.aborted.load(.acquire));
     }
 }

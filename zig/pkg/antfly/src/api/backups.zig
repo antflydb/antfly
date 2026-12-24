@@ -18317,6 +18317,82 @@ test "backup connections enforce capability bucket and segment bounded prefix" {
     try std.testing.expectError(error.ConnectionPrefixDenied, authorizedObjectConnection(&config, "archive", .s3, "prod-archive", "tenant-a/backups-evil", "backup.write"));
 }
 
+test "remote backup prefix deletion runs in parallel within its operation budget" {
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        io: std.Io,
+        remaining: [10]std.atomic.Value(bool) = @splat(.init(true)),
+        active: std.atomic.Value(usize) = .init(0),
+        peak: std.atomic.Value(usize) = .init(0),
+        deletes: std.atomic.Value(usize) = .init(0),
+        missing: ?usize = null,
+        denied: ?usize = null,
+
+        fn list(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, opts: object_storage.ListOptions) !object_storage.ListResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var entries: std.ArrayList(object_storage.ListEntry) = .empty;
+            for (&self.remaining, 0..) |*present, index| if (present.load(.acquire) and entries.items.len < opts.max_keys) {
+                try entries.append(a, .{ .key = try std.fmt.allocPrint(a, "{s}{d}", .{ opts.prefix, index }), .size = 1 });
+            };
+            return .{ .entries = try entries.toOwnedSlice(a) };
+        }
+
+        fn delete(raw: *anyopaque, _: []const u8, key: []const u8, _: object_storage.DeleteOptions) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.peak.fetchMax(self.active.fetchAdd(1, .monotonic) + 1, .monotonic);
+            defer _ = self.active.fetchSub(1, .monotonic);
+            _ = self.deletes.fetchAdd(1, .monotonic);
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+            const index: usize = key[key.len - 1] - '0';
+            if (self.denied == index) return error.AccessDenied;
+            self.remaining[index].store(false, .release);
+            if (self.missing == index) return error.FileNotFound;
+        }
+
+        fn left(self: *const @This()) usize {
+            var count: usize = 0;
+            for (&self.remaining) |*present| count += @intFromBool(present.load(.acquire));
+            return count;
+        }
+    };
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var concurrent = memory.client().vtable.*;
+    concurrent.list_objects = Fake.list;
+    concurrent.delete_object = Fake.delete;
+    concurrent.supports_concurrent_requests = true;
+    var sequential = concurrent;
+    sequential.supports_concurrent_requests = false;
+
+    for ([_]*const object_storage.ObjectStorage.VTable{ &concurrent, &sequential }) |vtable| {
+        // Two listings and ten deletes, one of them already gone.
+        var fake: Fake = .{ .io = threaded.io(), .missing = 3 };
+        var store = try RemoteBackupStore.initWithClient(alloc, .{ .allocator = alloc, .ptr = &fake, .vtable = vtable }, "bucket", "backups");
+        defer store.deinit();
+        var budget: usize = 20;
+        try store.deletePrefix(alloc, "attempt", &budget);
+        try std.testing.expectEqual(0, fake.left());
+        try std.testing.expectEqual(8, budget);
+        try std.testing.expectEqual(vtable.supports_concurrent_requests, fake.peak.load(.monotonic) > 1);
+
+        // One listing and four deletes use up the budget exactly.
+        fake = .{ .io = threaded.io() };
+        budget = 5;
+        try std.testing.expectError(error.BackupCleanupBudgetExceeded, store.deletePrefix(alloc, "attempt", &budget));
+        try std.testing.expectEqual(6, fake.left());
+        try std.testing.expectEqual(0, budget);
+
+        // A failure is reported after charging every attempted delete.
+        fake = .{ .io = threaded.io(), .denied = 2 };
+        budget = 20;
+        try std.testing.expectError(error.AccessDenied, store.deletePrefix(alloc, "attempt", &budget));
+        try std.testing.expectEqual(19 - fake.deletes.load(.monotonic), budget);
+        try std.testing.expect(fake.deletes.load(.monotonic) < 10);
+    }
+}
+
 test "remote backup connection retains network io instead of filesystem io" {
     const alloc = std.testing.allocator;
     const json =

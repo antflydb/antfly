@@ -103,6 +103,9 @@ pub const DownloadContext = struct {
     /// A real request-owned interruption boundary supplied by the runtime.
     /// Filesystem syscalls cannot themselves promise a hard timeout.
     blocking_io: ?BlockingIo = null,
+    /// Keeps object-store connections open between fetches. Ignored when it
+    /// belongs to another runtime than `io`.
+    connections: ?*ConnectionCache = null,
 
     pub const BlockingIo = struct {
         context: *const anyopaque,
@@ -1412,23 +1415,141 @@ pub fn downloadGcsContentAlloc(
     security: ?*const ContentSecurityConfig,
     connection: *const GcsContentConnection,
 ) !DownloadedContent {
-    var transport: httpx.QuotaAllocator = .{ .backing = alloc, .limit = if (maybe_context) |ctx| ctx.transport_memory_limit_bytes else default_download_transport_memory_bytes };
-    return downloadGcsContentAllocInternal(alloc, maybe_context, uri, security, connection, &transport) catch |err| transportError(&transport, err);
-}
-
-fn downloadGcsContentAllocInternal(
-    alloc: Allocator,
-    maybe_context: ?DownloadContext,
-    uri: []const u8,
-    security: ?*const ContentSecurityConfig,
-    connection: *const GcsContentConnection,
-    transport: *httpx.QuotaAllocator,
-) !DownloadedContent {
-    const transport_alloc = transport.allocator();
     var location = try parseGcsLocationAlloc(alloc, uri);
     defer location.deinit(alloc);
     if (!connection.allows(&location)) return error.GcsConnectionNotFoundOrOutOfScope;
-    const joined = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ location.bucket, location.key });
+    return downloadStoreObjectAlloc(alloc, maybe_context, .{ .gcs = .{ .connection = connection, .location = &location } }, security);
+}
+
+/// One authorized object and the connection that may read it.
+const StoreTarget = union(enum) {
+    gcs: struct { connection: *const GcsContentConnection, location: *const GcsLocation },
+    azure: struct { connection: *const AzureContentConnection, location: *const AzureLocation },
+
+    fn bucket(self: StoreTarget) []const u8 {
+        return switch (self) {
+            .gcs => |target| target.location.bucket,
+            .azure => |target| target.location.container,
+        };
+    }
+
+    fn key(self: StoreTarget) []const u8 {
+        return switch (self) {
+            inline else => |target| target.location.key,
+        };
+    }
+
+    /// Everything that shapes a client: credentials, endpoint and policy. The
+    /// whole configuration is covered, so any change opens a new connection.
+    fn digest(self: StoreTarget, security: ?*const ContentSecurityConfig, transport_limit: usize) ConnectionCache.Key {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        updateDigest(&hasher, std.meta.activeTag(self));
+        switch (self) {
+            .gcs => |target| updateDigest(&hasher, target.connection.*),
+            .azure => |target| {
+                updateDigest(&hasher, target.connection.*);
+                // An abfss:// authority also selects the cloud endpoint.
+                updateDigest(&hasher, target.location.bucket[target.location.container.len..]);
+            },
+        }
+        updateDigest(&hasher, if (security) |config| config.* else null);
+        updateDigest(&hasher, transport_limit);
+        return hasher.finalResult();
+    }
+};
+
+fn updateDigest(hasher: *std.crypto.hash.sha2.Sha256, value: anytype) void {
+    switch (@typeInfo(@TypeOf(value))) {
+        .null => hasher.update(&.{0}),
+        .bool => hasher.update(&.{@intFromBool(value)}),
+        .int => hasher.update(std.mem.asBytes(&value)),
+        .@"enum" => updateDigest(hasher, @tagName(value)),
+        .optional => if (value) |present| {
+            hasher.update(&.{1});
+            updateDigest(hasher, present);
+        } else hasher.update(&.{0}),
+        .@"struct" => |info| inline for (info.field_names) |name| updateDigest(hasher, @field(value, name)),
+        .pointer => {
+            hasher.update(std.mem.asBytes(&@as(u64, value.len)));
+            if (@typeInfo(@TypeOf(value)).pointer.child == u8) hasher.update(value) else for (value) |item| updateDigest(hasher, item);
+        },
+        else => @compileError("undigested " ++ @typeName(@TypeOf(value))),
+    }
+}
+
+const StoreClient = union(enum) {
+    gcs: objectstore.Gcs.JsonApiClient,
+    azure: objectstore.Azure.Client,
+
+    /// `http` and everything it borrows must outlive the client.
+    fn open(alloc: Allocator, io: std.Io, target: StoreTarget, security: ?*const ContentSecurityConfig, http: httpx.ClientConfig) !StoreClient {
+        switch (target) {
+            .gcs => |gcs| {
+                var cfg = try objectstore.Gcs.clientConfigForCredentialsAlloc(
+                    alloc,
+                    gcs.connection.credentials,
+                    gcs.connection.project_id,
+                    gcs.connection.endpoint,
+                    null,
+                    io,
+                    io,
+                );
+                errdefer cfg.deinit(alloc);
+                try validateUrlSecurity(try std.Uri.parse(cfg.endpoint), security);
+                cfg.http_client_config = http;
+                return .{ .gcs = try objectstore.Gcs.JsonApiClient.init(alloc, cfg) };
+            },
+            .azure => |azure| {
+                var cfg = objectstore.Azure.configAlloc(alloc, azure.connection.credentials, azure.connection.account, azure.connection.endpoint, azure.location.bucket, io, io) catch |err|
+                    return if (err == error.AzureAccountMismatch) error.AzureConnectionNotFoundOrOutOfScope else err;
+                errdefer cfg.deinit(alloc);
+                try validateUrlSecurity(try std.Uri.parse(cfg.endpoint), security);
+                cfg.http_client_config = http;
+                return .{ .azure = try objectstore.Azure.Client.init(alloc, cfg) };
+            },
+        }
+    }
+
+    fn deinit(self: *StoreClient) void {
+        switch (self.*) {
+            inline else => |*client| client.deinit(),
+        }
+    }
+
+    fn read(
+        self: *StoreClient,
+        alloc: Allocator,
+        target: StoreTarget,
+        cancellation: ?CancellationToken,
+        security: ?*const ContentSecurityConfig,
+        ceiling: DownloadCeiling,
+    ) !DownloadedContent {
+        const remaining = try ceiling.remainingTimeoutMs();
+        const deadline_ns = if (remaining == 0) null else platform_time.monotonicNs() +| (remaining *| std.time.ns_per_ms);
+        const generation = if (target == .gcs) target.gcs.location.generation else null;
+        switch (self.*) {
+            inline else => |*client| {
+                client.rearm(remaining, deadline_ns, alloc);
+                var store = client.client();
+                store.allocator = alloc;
+                const bucket = if (target == .azure) target.azure.location.bucket else target.bucket();
+                return readStoreObjectAlloc(alloc, &store, bucket, target.key(), .{
+                    .version_id = generation,
+                    .skip_metadata_probe = generation != null,
+                    .cancellation = cancellation,
+                }, security, ceiling);
+            },
+        }
+    }
+};
+
+fn downloadStoreObjectAlloc(
+    alloc: Allocator,
+    maybe_context: ?DownloadContext,
+    target: StoreTarget,
+    security: ?*const ContentSecurityConfig,
+) !DownloadedContent {
+    const joined = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ target.bucket(), target.key() });
     defer alloc.free(joined);
     try validateS3PathSecurity(joined, security);
     var local_io: ?std.Io.Threaded = if (maybe_context == null) std.Io.Threaded.init(alloc, .{}) else null;
@@ -1436,32 +1557,209 @@ fn downloadGcsContentAllocInternal(
     const context = maybe_context orelse DownloadContext{ .io = local_io.?.io() };
     const ceiling = try DownloadCeiling.init(context, security);
     try ceiling.check();
-    var cfg = try objectstore.Gcs.clientConfigForCredentialsAlloc(
-        transport_alloc,
-        connection.credentials,
-        connection.project_id,
-        connection.endpoint,
-        null,
-        context.io,
-        context.io,
-    );
-    var config_owned = true;
-    errdefer if (config_owned) cfg.deinit(transport_alloc);
-    try validateUrlSecurity(try std.Uri.parse(cfg.endpoint), security);
-    cfg.http_client_config = downloadHttpConfig(security, alloc);
-    const remaining = try ceiling.remainingTimeoutMs();
-    cfg.request_timeout_ms = remaining;
-    cfg.request_deadline_ns = if (remaining == 0) null else @import("antfly_platform").time.monotonicNs() +| (remaining *| std.time.ns_per_ms);
-    var client = try objectstore.Gcs.JsonApiClient.init(transport_alloc, cfg);
-    config_owned = false;
+    if (context.connections) |cache| if (cache.serves(context.io))
+        return cache.download(alloc, context, target, security, ceiling);
+
+    var transport: httpx.QuotaAllocator = .{ .backing = alloc, .limit = context.transport_memory_limit_bytes };
+    var client = StoreClient.open(transport.allocator(), context.io, target, security, downloadHttpConfig(security, alloc)) catch |err| return transportError(&transport, err);
     defer client.deinit();
-    var store = client.client();
-    store.allocator = alloc;
-    return readStoreObjectAlloc(alloc, &store, location.bucket, location.key, .{
-        .version_id = location.generation,
-        .skip_metadata_probe = location.generation != null,
-        .cancellation = context.cancellation,
-    }, security, ceiling);
+    return client.read(alloc, target, context.cancellation, security, ceiling) catch |err| transportError(&transport, err);
+}
+
+/// Object-store clients kept open between fetches, so a run of documents from
+/// one connection does not repeat DNS, TCP and TLS setup for each. A client
+/// serves one fetch at a time and is found only by a digest of its complete
+/// credentials and policy. Close it before the runtime behind `io`.
+pub const ConnectionCache = struct {
+    pub const Key = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+    pub const max_idle = 8;
+    /// Shorter than the idle timeouts of the services themselves.
+    pub const idle_ns = 30 * std.time.ns_per_s;
+    /// Bounds how long a client keeps using credentials read from a file or the
+    /// environment, and an address that DNS no longer returns.
+    pub const max_age_ns = 5 * std.time.ns_per_min;
+
+    const Entry = struct {
+        key: Key,
+        /// Owned, because the client borrows its address policy from here.
+        security: ?ContentSecurityConfig,
+        quota: httpx.QuotaAllocator,
+        client: StoreClient,
+        opened_ns: u64,
+        idle_since_ns: u64 = 0,
+
+        fn create(key: Key, context: DownloadContext, target: StoreTarget, security: ?*const ContentSecurityConfig) !*Entry {
+            const self = try entry_allocator.create(Entry);
+            errdefer entry_allocator.destroy(self);
+            self.* = .{
+                .key = key,
+                .security = if (security) |config| try clonePolicyAlloc(entry_allocator, config) else null,
+                .quota = .{ .backing = entry_allocator, .limit = context.transport_memory_limit_bytes },
+                .client = undefined,
+                .opened_ns = platform_time.monotonicNs(),
+            };
+            errdefer if (self.security) |*owned| owned.deinit(entry_allocator);
+            var http = httpClientConfig(if (self.security) |*owned| owned else null);
+            http.keep_alive = true;
+            http.pool_filtered_connections = true;
+            self.client = StoreClient.open(self.quota.allocator(), context.io, target, security, http) catch |err| return transportError(&self.quota, err);
+            return self;
+        }
+
+        fn destroy(self: *Entry) void {
+            self.client.deinit();
+            if (self.security) |*owned| owned.deinit(entry_allocator);
+            entry_allocator.destroy(self);
+        }
+
+        fn read(self: *Entry, alloc: Allocator, context: DownloadContext, target: StoreTarget, security: ?*const ContentSecurityConfig, ceiling: DownloadCeiling) !DownloadedContent {
+            self.quota.exceeded = false;
+            return self.client.read(alloc, target, context.cancellation, security, ceiling) catch |err| transportError(&self.quota, err);
+        }
+
+        fn expiresNs(self: *const Entry) u64 {
+            return @min(self.idle_since_ns +| idle_ns, self.opened_ns +| max_age_ns);
+        }
+    };
+
+    io: std.Io,
+    mutex: std.atomic.Mutex = .unlocked,
+    /// Least recently used first.
+    idle: [max_idle]*Entry = undefined,
+    idle_len: usize = 0,
+
+    pub fn init(io: std.Io) ConnectionCache {
+        return .{ .io = io };
+    }
+
+    /// No fetch may be running.
+    pub fn deinit(self: *ConnectionCache) void {
+        for (self.idle[0..self.idle_len]) |entry| entry.destroy();
+        self.* = undefined;
+    }
+
+    /// Close clients that have been idle or open for too long. Returns how long
+    /// until the next one is due, or null when none is left.
+    pub fn trim(self: *ConnectionCache) ?u64 {
+        return self.trimAt(platform_time.monotonicNs());
+    }
+
+    fn trimAt(self: *ConnectionCache, now_ns: u64) ?u64 {
+        var expired: [max_idle]*Entry = undefined;
+        var expired_len: usize = 0;
+        var next_ns: ?u64 = null;
+        {
+            self.lock();
+            defer self.mutex.unlock();
+            var index: usize = 0;
+            while (index < self.idle_len) {
+                const expires = self.idle[index].expiresNs();
+                if (expires <= now_ns) {
+                    expired[expired_len] = self.removeAssumeLocked(index);
+                    expired_len += 1;
+                    continue;
+                }
+                next_ns = @min(next_ns orelse expires, expires);
+                index += 1;
+            }
+        }
+        for (expired[0..expired_len]) |entry| entry.destroy();
+        return if (next_ns) |at| at - now_ns else null;
+    }
+
+    fn serves(self: *const ConnectionCache, io: std.Io) bool {
+        return self.io.userdata == io.userdata and self.io.vtable == io.vtable;
+    }
+
+    fn download(self: *ConnectionCache, alloc: Allocator, context: DownloadContext, target: StoreTarget, security: ?*const ContentSecurityConfig, ceiling: DownloadCeiling) !DownloadedContent {
+        const key = target.digest(security, context.transport_memory_limit_bytes);
+        if (self.take(key)) |entry| {
+            const failure = if (entry.read(alloc, context, target, security, ceiling)) |content| {
+                self.give(entry);
+                return content;
+            } else |err| err;
+            if (failure == error.FileNotFound) self.give(entry) else entry.destroy();
+            // The service may close an idle connection at any time. A read is
+            // safe to repeat, within the same deadline.
+            if (!connectionLost(failure)) return failure;
+            try ceiling.check();
+        }
+        const entry = try Entry.create(key, context, target, security);
+        const content = entry.read(alloc, context, target, security, ceiling) catch |err| {
+            if (err == error.FileNotFound) self.give(entry) else entry.destroy();
+            return err;
+        };
+        self.give(entry);
+        return content;
+    }
+
+    fn connectionLost(err: anyerror) bool {
+        return httpx.isRetryableTransportError(err) or std.mem.startsWith(u8, @errorName(err), "Tls");
+    }
+
+    fn take(self: *ConnectionCache, key: Key) ?*Entry {
+        _ = self.trim();
+        self.lock();
+        defer self.mutex.unlock();
+        var index = self.idle_len;
+        while (index > 0) {
+            index -= 1;
+            if (std.mem.eql(u8, &self.idle[index].key, &key)) return self.removeAssumeLocked(index);
+        }
+        return null;
+    }
+
+    fn give(self: *ConnectionCache, entry: *Entry) void {
+        entry.idle_since_ns = platform_time.monotonicNs();
+        const evicted = blk: {
+            self.lock();
+            defer self.mutex.unlock();
+            const oldest = if (self.idle_len == max_idle) self.removeAssumeLocked(0) else null;
+            self.idle[self.idle_len] = entry;
+            self.idle_len += 1;
+            break :blk oldest;
+        };
+        if (evicted) |oldest| oldest.destroy();
+    }
+
+    fn removeAssumeLocked(self: *ConnectionCache, index: usize) *Entry {
+        const entry = self.idle[index];
+        @memmove(self.idle[index .. self.idle_len - 1], self.idle[index + 1 .. self.idle_len]);
+        self.idle_len -= 1;
+        return entry;
+    }
+
+    fn lock(self: *ConnectionCache) void {
+        while (!self.mutex.tryLock()) platform_time.yieldNow();
+    }
+};
+
+/// Cached clients outlive the fetch and the allocator that opened them.
+const entry_allocator = if (@import("builtin").is_test) std.testing.allocator else @import("antfly_platform").allocator.concurrentFallback();
+const platform_time = @import("antfly_platform").time;
+
+/// The parts of the policy that an HTTP client keeps using.
+fn clonePolicyAlloc(alloc: Allocator, source: *const ContentSecurityConfig) !ContentSecurityConfig {
+    var result: ContentSecurityConfig = .{
+        .block_private_ips = source.block_private_ips,
+        .max_download_size_bytes = source.max_download_size_bytes,
+    };
+    errdefer result.deinit(alloc);
+    if (source.user_agent) |value| result.user_agent = try alloc.dupe(u8, value);
+    if (source.nat64_prefixes) |prefixes| {
+        const owned = try alloc.alloc([]u8, prefixes.len);
+        var copied: usize = 0;
+        errdefer {
+            for (owned[0..copied]) |value| alloc.free(value);
+            alloc.free(owned);
+        }
+        for (prefixes, owned) |prefix, *slot| {
+            slot.* = try alloc.dupe(u8, prefix);
+            copied += 1;
+        }
+        result.nat64_prefixes = owned;
+    }
+    return result;
 }
 
 fn readStoreObjectAlloc(
@@ -1497,45 +1795,10 @@ pub fn downloadAzureContentAlloc(
     security: ?*const ContentSecurityConfig,
     connection: *const AzureContentConnection,
 ) !DownloadedContent {
-    var transport: httpx.QuotaAllocator = .{ .backing = alloc, .limit = if (maybe_context) |ctx| ctx.transport_memory_limit_bytes else default_download_transport_memory_bytes };
-    return downloadAzureContentAllocInternal(alloc, maybe_context, uri, security, connection, &transport) catch |err| transportError(&transport, err);
-}
-
-fn downloadAzureContentAllocInternal(
-    alloc: Allocator,
-    maybe_context: ?DownloadContext,
-    uri: []const u8,
-    security: ?*const ContentSecurityConfig,
-    connection: *const AzureContentConnection,
-    transport: *httpx.QuotaAllocator,
-) !DownloadedContent {
-    const transport_alloc = transport.allocator();
     var location = try parseAzureLocationAlloc(alloc, uri);
     defer location.deinit(alloc);
     if (!connection.allows(&location)) return error.AzureConnectionNotFoundOrOutOfScope;
-    const joined = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ location.container, location.key });
-    defer alloc.free(joined);
-    try validateS3PathSecurity(joined, security);
-    var local_io: ?std.Io.Threaded = if (maybe_context == null) std.Io.Threaded.init(alloc, .{}) else null;
-    defer if (local_io) |*owned| owned.deinit();
-    const context = maybe_context orelse DownloadContext{ .io = local_io.?.io() };
-    const ceiling = try DownloadCeiling.init(context, security);
-    try ceiling.check();
-    var client = blk: {
-        var cfg = objectstore.Azure.configAlloc(transport_alloc, connection.credentials, connection.account, connection.endpoint, location.bucket, context.io, context.io) catch |err|
-            return if (err == error.AzureAccountMismatch) error.AzureConnectionNotFoundOrOutOfScope else err;
-        errdefer cfg.deinit(transport_alloc);
-        try validateUrlSecurity(try std.Uri.parse(cfg.endpoint), security);
-        cfg.http_client_config = downloadHttpConfig(security, alloc);
-        const remaining = try ceiling.remainingTimeoutMs();
-        cfg.request_timeout_ms = remaining;
-        cfg.request_deadline_ns = if (remaining == 0) null else @import("antfly_platform").time.monotonicNs() +| (remaining *| std.time.ns_per_ms);
-        break :blk try objectstore.Azure.Client.init(transport_alloc, cfg);
-    };
-    defer client.deinit();
-    var store = client.client();
-    store.allocator = alloc;
-    return readStoreObjectAlloc(alloc, &store, location.bucket, location.key, .{ .cancellation = context.cancellation }, security, ceiling);
+    return downloadStoreObjectAlloc(alloc, maybe_context, .{ .azure = .{ .connection = connection, .location = &location } }, security);
 }
 
 fn downloadS3Alloc(
@@ -3029,6 +3292,184 @@ test "Azure transport sends the scoped credential and enforces byte bounds" {
             try std.testing.expectEqualStrings("PDF!", downloaded.data);
         }
     }
+}
+
+/// Serves `Content-Length: 4` bodies and closes each connection, without
+/// announcing it, after `requests_per_connection` responses.
+const TestKeepAliveServer = struct {
+    listener: std.Io.net.Server,
+    io: std.Io,
+    requests_per_connection: usize,
+    status: []const u8 = "200 OK",
+    connections: std.atomic.Value(usize) = .init(0),
+
+    fn start(io: std.Io, requests_per_connection: usize) !TestKeepAliveServer {
+        var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        return .{ .listener = try address.listen(io, .{}), .io = io, .requests_per_connection = requests_per_connection };
+    }
+
+    fn run(self: *TestKeepAliveServer) std.Io.Cancelable!void {
+        while (true) {
+            const stream = self.listener.accept(self.io) catch return;
+            defer stream.close(self.io);
+            _ = self.connections.fetchAdd(1, .monotonic);
+            self.answer(stream) catch {};
+            try self.io.checkCancel();
+        }
+    }
+
+    fn answer(self: *TestKeepAliveServer, stream: std.Io.net.Stream) !void {
+        var read_buffer: [4096]u8 = undefined;
+        var write_buffer: [512]u8 = undefined;
+        var reader = stream.reader(self.io, &read_buffer);
+        var writer = stream.writer(self.io, &write_buffer);
+        for (0..self.requests_per_connection) |_| {
+            while (true) if ((try reader.interface.takeDelimiterInclusive('\n')).len == 2) break;
+            try writer.interface.print("HTTP/1.1 {s}\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\ndata", .{self.status});
+            try writer.interface.flush();
+        }
+    }
+};
+
+test "object store fetches reuse a connection only for the same credentials and policy" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try TestKeepAliveServer.start(io, 100);
+    defer server.listener.deinit(io);
+    const endpoint = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
+    defer a.free(endpoint);
+    var serving = try io.concurrent(TestKeepAliveServer.run, .{&server});
+    defer serving.cancel(io) catch {};
+
+    var cache: ConnectionCache = .init(io);
+    defer cache.deinit();
+    const context: DownloadContext = .{ .io = io, .connections = &cache };
+    var security: ContentSecurityConfig = .{ .block_private_ips = false };
+    var buckets = [_][]u8{@constCast("originals")};
+    var azure: AzureContentConnection = .{ .account = @constCast("acct"), .endpoint = endpoint, .buckets = &buckets, .credentials = .{ .source = .sas, .sas_token = @constCast("sv=1&sig=a") } };
+    const gcs: GcsContentConnection = .{ .endpoint = endpoint, .buckets = &buckets, .credentials = .{ .source = .bearer_token, .bearer_token = @constCast("token") } };
+
+    const Fetch = struct {
+        fn azureBlob(ctx: DownloadContext, policy: *const ContentSecurityConfig, connection: *const AzureContentConnection) !void {
+            var content = try downloadAzureContentAlloc(std.testing.allocator, ctx, "az://originals/doc.txt", policy, connection);
+            defer content.deinit(std.testing.allocator);
+            try std.testing.expectEqualStrings("data", content.data);
+        }
+        fn gcsObject(ctx: DownloadContext, policy: *const ContentSecurityConfig, connection: *const GcsContentConnection) !void {
+            var content = try downloadGcsContentAlloc(std.testing.allocator, ctx, "gs://originals/doc.txt?generation=7", policy, connection);
+            defer content.deinit(std.testing.allocator);
+        }
+    };
+    for (0..5) |_| try Fetch.azureBlob(context, &security, &azure);
+    try std.testing.expectEqual(1, cache.idle_len);
+    // The test server handles one connection at a time, so close it before
+    // expecting another.
+    const expectNew = struct {
+        fn check(connections: *ConnectionCache, srv: *TestKeepAliveServer, expected: usize) !void {
+            try std.testing.expectEqual(expected, srv.connections.load(.monotonic));
+            _ = connections.trimAt(std.math.maxInt(u64));
+            try std.testing.expectEqual(0, connections.idle_len);
+        }
+    }.check;
+    try expectNew(&cache, &server, 1);
+
+    // A cached client is never handed to other credentials or another policy.
+    const first = (StoreTarget{ .azure = .{ .connection = &azure, .location = undefined } });
+    var location = try parseAzureLocationAlloc(a, "az://originals/doc.txt");
+    defer location.deinit(a);
+    var target = first;
+    target.azure.location = &location;
+    const base = target.digest(&security, 1);
+    var other = azure;
+    other.credentials.sas_token = @constCast("sv=1&sig=b");
+    target.azure.connection = &other;
+    try std.testing.expect(!std.mem.eql(u8, &base, &target.digest(&security, 1)));
+    target.azure.connection = &azure;
+    security.block_private_ips = true;
+    try std.testing.expect(!std.mem.eql(u8, &base, &target.digest(&security, 1)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &target.digest(null, 1)));
+    // The policy is applied to the endpoint of every fetch, cached or not.
+    try std.testing.expectError(error.PrivateIpBlocked, Fetch.azureBlob(context, &security, &azure));
+    security.block_private_ips = false;
+    try std.testing.expectEqualSlices(u8, &base, &target.digest(&security, 1));
+
+    for (0..3) |_| try Fetch.gcsObject(context, &security, &gcs);
+    try expectNew(&cache, &server, 2);
+
+    // Another runtime's cache is ignored.
+    var foreign: ConnectionCache = .init(std.testing.io);
+    defer foreign.deinit();
+    for (0..2) |_| try Fetch.azureBlob(.{ .io = io, .connections = &foreign }, &security, &azure);
+    try std.testing.expectEqual(0, foreign.idle_len);
+    try std.testing.expectEqual(4, server.connections.load(.monotonic));
+}
+
+test "object store fetches recover when the service closed a cached connection" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try TestKeepAliveServer.start(io, 1);
+    defer server.listener.deinit(io);
+    const endpoint = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
+    defer a.free(endpoint);
+    var serving = try io.concurrent(TestKeepAliveServer.run, .{&server});
+    defer serving.cancel(io) catch {};
+
+    var cache: ConnectionCache = .init(io);
+    defer cache.deinit();
+    const context: DownloadContext = .{ .io = io, .connections = &cache };
+    const security: ContentSecurityConfig = .{ .block_private_ips = false };
+    var buckets = [_][]u8{@constCast("originals")};
+    const connection: AzureContentConnection = .{ .account = @constCast("acct"), .endpoint = endpoint, .buckets = &buckets, .credentials = .{ .source = .sas, .sas_token = @constCast("sv=1&sig=a") } };
+    for (0..4) |_| {
+        var content = try downloadAzureContentAlloc(a, context, "az://originals/doc.txt", &security, &connection);
+        defer content.deinit(a);
+        try std.testing.expectEqualStrings("data", content.data);
+    }
+    try std.testing.expectEqual(4, server.connections.load(.monotonic));
+
+    // Errors from the service itself are returned, not repeated.
+    server.status = "403 Forbidden";
+    _ = cache.trimAt(std.math.maxInt(u64));
+    if (downloadAzureContentAlloc(a, context, "az://originals/doc.txt", &security, &connection)) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expectEqual(5, server.connections.load(.monotonic));
+    try std.testing.expectEqual(0, cache.idle_len);
+}
+
+test "idle object store connections expire and stay bounded" {
+    const a = std.testing.allocator;
+    var cache: ConnectionCache = .init(std.testing.io);
+    defer cache.deinit();
+    var buckets = [_][]u8{@constCast("originals")};
+    const connection: AzureContentConnection = .{ .account = @constCast("acct"), .buckets = &buckets, .credentials = .{ .source = .sas, .sas_token = @constCast("sv=1&sig=a") } };
+    var location = try parseAzureLocationAlloc(a, "az://originals/doc.txt");
+    defer location.deinit(a);
+    const target: StoreTarget = .{ .azure = .{ .connection = &connection, .location = &location } };
+    var prefixes = [_][]u8{@constCast("2001:db8:64::/96")};
+    const security: ContentSecurityConfig = .{ .nat64_prefixes = &prefixes, .user_agent = @constCast("test") };
+    for (0..ConnectionCache.max_idle + 1) |index| {
+        var key: ConnectionCache.Key = @splat(0);
+        key[0] = @intCast(index);
+        cache.give(try .create(key, .{ .io = std.testing.io }, target, &security));
+    }
+    try std.testing.expectEqual(ConnectionCache.max_idle, cache.idle_len);
+    try std.testing.expect(cache.take(@splat(0)) == null);
+    const newest = cache.take(.{@as(u8, ConnectionCache.max_idle)} ++ @as([31]u8, @splat(0))).?;
+    cache.give(newest);
+
+    const now = newest.idle_since_ns;
+    try std.testing.expect(cache.trimAt(now).? <= ConnectionCache.idle_ns);
+    try std.testing.expectEqual(ConnectionCache.max_idle, cache.idle_len);
+    newest.idle_since_ns = now + ConnectionCache.idle_ns;
+    try std.testing.expectEqual(ConnectionCache.idle_ns, cache.trimAt(now + ConnectionCache.idle_ns).?);
+    try std.testing.expectEqual(1, cache.idle_len);
+    // Constant use does not extend a client beyond its maximum age.
+    newest.idle_since_ns = now + ConnectionCache.max_age_ns;
+    try std.testing.expect(cache.trimAt(newest.opened_ns + ConnectionCache.max_age_ns) == null);
+    try std.testing.expectEqual(0, cache.idle_len);
 }
 
 test "GCS canceled requests fail before credential discovery" {

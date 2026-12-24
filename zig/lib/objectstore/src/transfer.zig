@@ -16,10 +16,27 @@
 //! Shared bounded-I/O primitives for provider upload implementations.
 
 const std = @import("std");
+const parallel = @import("parallel.zig");
 const types = @import("types.zig");
 
 const cancellable_file_read_chunk_bytes: usize = 1024 * 1024;
 const failed_upload_cleanup_timeout_ns: i96 = 2 * std.time.ns_per_s;
+
+/// Buffer memory one file upload may hold, unless a single part needs more.
+const upload_buffer_budget: u64 = 64 * 1024 * 1024;
+
+/// How many parts of this size one upload may hold in memory at a time.
+pub fn partWorkers(part_bytes: u64) usize {
+    return @intCast(std.math.clamp(upload_buffer_budget / part_bytes, 1, parallel.max_workers));
+}
+
+test "part concurrency keeps upload buffers within budget" {
+    const mib = 1024 * 1024;
+    try std.testing.expectEqual(@as(usize, 4), partWorkers(16 * mib));
+    try std.testing.expectEqual(@as(usize, 2), partWorkers(32 * mib));
+    try std.testing.expectEqual(@as(usize, 1), partWorkers(512 * mib));
+    try std.testing.expectEqual(@as(usize, 4), partWorkers(5));
+}
 
 pub const CleanupDeadline = struct {
     io: std.Io,

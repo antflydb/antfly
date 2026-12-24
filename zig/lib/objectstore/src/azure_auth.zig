@@ -22,6 +22,9 @@ const builtin = @import("builtin");
 const platform = @import("antfly_platform");
 const httpx = @import("httpx");
 const google_auth = @import("antfly_google").auth;
+const tokens = @import("antfly_google").tokens;
+const AccessToken = tokens.AccessToken;
+const TokenSlot = tokens.TokenSlot;
 
 const Allocator = std.mem.Allocator;
 pub const RequestControl = google_auth.RequestControl;
@@ -58,6 +61,12 @@ pub const Identity = union(enum) {
         }
     }
 
+    fn digest(self: Identity) tokens.SharedTokens.Key {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        self.updateHash(&hasher);
+        return hasher.finalResult();
+    }
+
     pub fn clientSecretAlloc(alloc: Allocator, tenant_id: []const u8, client_id: []const u8, secret: []const u8, authority_host: ?[]const u8) !Identity {
         try validateTenant(tenant_id);
         const tenant = try alloc.dupe(u8, tenant_id);
@@ -85,12 +94,7 @@ pub const Identity = union(enum) {
     }
 };
 
-pub fn updateField(hasher: *std.crypto.hash.sha2.Sha256, value: []const u8) void {
-    var length: [8]u8 = undefined;
-    std.mem.writeInt(u64, &length, value.len, .little);
-    hasher.update(&length);
-    hasher.update(value);
-}
+pub const updateField = tokens.updateField;
 
 /// The tenant is interpolated into a URL path; admit GUIDs and domain names only.
 fn validateTenant(value: []const u8) !void {
@@ -160,82 +164,6 @@ const Transport = struct {
     }
 };
 
-const AccessToken = struct { value: []u8, expires_at_s: u64 };
-
-/// One identity's token and refresh ownership.
-const TokenSlot = struct {
-    alloc: Allocator,
-    mutex: std.atomic.Mutex = .unlocked,
-    cached: ?AccessToken = null,
-    refreshing: bool = false,
-
-    fn lock(self: *TokenSlot) void {
-        while (!self.mutex.tryLock()) platform.time.yieldNow();
-    }
-
-    fn clear(self: *TokenSlot) void {
-        if (self.cached) |token| self.alloc.free(token.value);
-        self.cached = null;
-    }
-};
-
-/// Process-wide tokens keyed by identity, so short-lived clients (one per
-/// fetched document) do not each ask IMDS or Entra for a token. Idle slots are
-/// kept until another identity needs the space.
-const SharedTokens = struct {
-    const Entry = struct {
-        key: [32]u8 = undefined,
-        used: bool = false,
-        references: usize = 0,
-        slot: TokenSlot = .{ .alloc = shared_allocator },
-    };
-
-    mutex: std.atomic.Mutex = .unlocked,
-    entries: [64]Entry = @splat(.{}),
-
-    fn lock(self: *SharedTokens) void {
-        while (!self.mutex.tryLock()) platform.time.yieldNow();
-    }
-
-    /// Null when every slot belongs to a live source.
-    fn acquire(self: *SharedTokens, identity: Identity) ?*TokenSlot {
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        identity.updateHash(&hasher);
-        const key = hasher.finalResult();
-        self.lock();
-        defer self.mutex.unlock();
-        var free: ?*Entry = null;
-        for (&self.entries) |*entry| {
-            if (entry.used and std.mem.eql(u8, &entry.key, &key)) {
-                entry.references += 1;
-                return &entry.slot;
-            }
-            if (entry.references != 0) continue;
-            if (free == null or expiry(entry) < expiry(free.?)) free = entry;
-        }
-        const entry = free orelse return null;
-        entry.slot.clear();
-        entry.key = key;
-        entry.used = true;
-        entry.references = 1;
-        return &entry.slot;
-    }
-
-    fn release(self: *SharedTokens, slot: *TokenSlot) void {
-        const entry: *Entry = @fieldParentPtr("slot", slot);
-        self.lock();
-        defer self.mutex.unlock();
-        entry.references -= 1;
-    }
-
-    fn expiry(entry: *const Entry) u64 {
-        return if (entry.slot.cached) |token| token.expires_at_s else 0;
-    }
-};
-
-const shared_allocator = if (builtin.single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
-var shared_tokens: SharedTokens = .{};
-
 /// Thread-safe cache. One caller refreshes while others keep using a token that
 /// is still valid; a failed proactive refresh falls back to that token.
 pub const TokenSource = struct {
@@ -272,7 +200,7 @@ pub const TokenSource = struct {
             .io = transport.client.io,
             .filesystem_io = filesystem_io orelse if (owned_fs) |owned| owned.io() else transport.client.io,
             .owned_filesystem_io = owned_fs,
-            .shared = shared_tokens.acquire(identity),
+            .shared = tokens.process.acquire(identity.digest()),
             .own = .{ .alloc = alloc },
         };
         return self;
@@ -285,7 +213,7 @@ pub const TokenSource = struct {
             owned.deinit();
             alloc.destroy(owned);
         }
-        if (self.shared) |slot| shared_tokens.release(slot);
+        if (self.shared) |slot| tokens.process.release(slot);
         self.own.clear();
         self.identity.deinit(alloc);
         alloc.destroy(self);
@@ -454,14 +382,14 @@ test "azure managed identity requests the storage audience and caches the token"
 
 test "azure sources with one identity share a token beyond each source's lifetime" {
     const alloc = std.testing.allocator;
-    var tokens: SharedTokens = .{};
-    defer for (&tokens.entries) |*entry| entry.slot.clear();
+    var table: tokens.SharedTokens = .{};
+    defer table.deinit();
     var endpoint: TestEndpoint = .{};
     for (0..3) |_| {
         const source = try endpoint.source(alloc, try Identity.managedIdentityAlloc(alloc, "shared"));
-        source.shared = tokens.acquire(source.identity);
+        source.shared = table.acquire(source.identity.digest());
         defer {
-            tokens.release(source.shared.?);
+            table.release(source.shared.?);
             source.shared = null;
             source.destroy();
         }
@@ -472,21 +400,10 @@ test "azure sources with one identity share a token beyond each source's lifetim
     try std.testing.expectEqual(@as(usize, 1), endpoint.calls);
 
     // Another identity never sees that token.
-    const kept = tokens.acquire(.{ .managed_identity = .{ .client_id = @constCast("shared") } }).?;
+    const kept = table.acquire((Identity{ .managed_identity = .{ .client_id = @constCast("shared") } }).digest()).?;
     try std.testing.expect(kept.cached != null);
-    const other = tokens.acquire(.{ .managed_identity = .{} }).?;
+    const other = table.acquire((Identity{ .managed_identity = .{} }).digest()).?;
     try std.testing.expect(other != kept and other.cached == null);
-
-    // Full tables evict only idle slots, and report when there are none.
-    var ids: [tokens.entries.len][4]u8 = undefined;
-    for (ids[2..], 2..) |*id, index| {
-        std.mem.writeInt(u32, id, @intCast(index), .little);
-        try std.testing.expect(tokens.acquire(.{ .managed_identity = .{ .client_id = id } }) != null);
-    }
-    try std.testing.expect(tokens.acquire(.{ .managed_identity = .{ .client_id = @constCast("extra") } }) == null);
-    tokens.release(kept);
-    const reused = tokens.acquire(.{ .managed_identity = .{ .client_id = @constCast("extra") } }).?;
-    try std.testing.expect(reused == kept and reused.cached == null);
 }
 
 test "azure workload identity rereads the rotated federated token and keeps a valid token on refresh failure" {

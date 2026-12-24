@@ -279,6 +279,10 @@ pub const ClientConfig = struct {
     /// connections and the resolved-address cache are bypassed so every new
     /// connection uses a freshly vetted result.
     address_filter: ?AddressFilter = null,
+    /// Keep HTTP/1 connections alive under `address_filter`. Each connection's
+    /// address is vetted when it is opened and then reused without resolving
+    /// again, so the policy must not change during the client's lifetime.
+    pool_filtered_connections: bool = false,
     /// Send a PING health check after this many ms of no frames received on
     /// an H2 connection. 0 = disabled. Similar to Go's http2.Transport.ReadIdleTimeout.
     h2_read_idle_timeout_ms: u64 = 30_000,
@@ -574,8 +578,74 @@ fn shouldUseHttp2(config: ClientConfig) bool {
 }
 
 fn shouldSendConnectionClose(config: ClientConfig) bool {
-    if (!config.keep_alive) return true;
-    return config.address_filter != null and !shouldUseHttp2(config);
+    return !shouldPoolHttp1(config) and !(config.keep_alive and shouldUseHttp2(config));
+}
+
+fn shouldPoolHttp1(config: ClientConfig) bool {
+    return config.keep_alive and (config.address_filter == null or config.pool_filtered_connections);
+}
+
+test "pooled filtered connections vet each new address and reuse accepted ones" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Policy = struct {
+        accept: bool,
+        calls: usize = 0,
+        fn accepts(raw: ?*const anyopaque, _: Address) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw.?)));
+            self.calls += 1;
+            return self.accept;
+        }
+    };
+    const Server = struct {
+        fn serve(listener: *std.Io.net.Server, server_io: Io, connections: *usize) !void {
+            const stream = try listener.accept(server_io);
+            defer stream.close(server_io);
+            connections.* += 1;
+            var read_buffer: [1024]u8 = undefined;
+            var write_buffer: [128]u8 = undefined;
+            var reader = stream.reader(server_io, &read_buffer);
+            var writer = stream.writer(server_io, &write_buffer);
+            for (0..2) |_| {
+                while (true) if ((try reader.interface.takeDelimiterInclusive('\n')).len == 2) break;
+                try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                try writer.interface.flush();
+            }
+        }
+    };
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+    defer a.free(url);
+
+    var denied: Policy = .{ .accept = false };
+    var rejecting = Client.initWithConfig(a, io, .{
+        .address_filter = .{ .context = &denied, .acceptsFn = Policy.accepts },
+        .pool_filtered_connections = true,
+        .retry_policy = .noRetry(),
+    });
+    defer rejecting.deinit();
+    try std.testing.expectError(error.AddressRejected, rejecting.get(url, .{}));
+    try std.testing.expectEqual(1, denied.calls);
+
+    var connections: usize = 0;
+    var serving = try io.concurrent(Server.serve, .{ &listener, io, &connections });
+    var policy: Policy = .{ .accept = true };
+    var client = Client.initWithConfig(a, io, .{
+        .address_filter = .{ .context = &policy, .acceptsFn = Policy.accepts },
+        .pool_filtered_connections = true,
+    });
+    defer client.deinit();
+    for (0..2) |_| {
+        var response = try client.get(url, .{ .timeout_ms = 5000 });
+        defer response.deinit();
+        try std.testing.expectEqualStrings("ok", response.body.?);
+    }
+    try serving.await(io);
+    try std.testing.expectEqual(1, connections);
+    try std.testing.expectEqual(1, policy.calls);
 }
 
 test "filtered HTTP1 connections advertise close when pools are bypassed" {
@@ -590,6 +660,11 @@ test "filtered HTTP1 connections advertise close when pools are bypassed" {
         .address_filter = .{ .acceptsFn = Policy.acceptAll },
         .http2_enabled = true,
     }));
+    try std.testing.expect(!shouldSendConnectionClose(.{
+        .address_filter = .{ .acceptsFn = Policy.acceptAll },
+        .pool_filtered_connections = true,
+    }));
+    try std.testing.expect(shouldSendConnectionClose(.{ .keep_alive = false, .http2_enabled = true }));
     try std.testing.expect(!shouldSendConnectionClose(.{}));
 }
 
@@ -780,7 +855,7 @@ test "busy H1 pool admission wakes on release without increasing capacity" {
 }
 
 test "busy H1 pool admission uses the original deadline" {
-    var pool = ConnectionPool.initWithConfig(std.testing.allocator, std.testing.io, .{ .max_connections = 0 }, {});
+    var pool = ConnectionPool.initWithConfig(std.testing.allocator, std.testing.io, .{ .max_connections = 0 }, .{});
     defer pool.deinit();
     var interrupt: RequestInterrupt = .{};
     try std.testing.expectError(error.Timeout, acquirePooledConnection(@import("pool.zig").Connection, &pool, null, std.testing.io, "host", 80, common.milliTimestamp(std.testing.io) + 10, &interrupt));
@@ -793,7 +868,7 @@ test "busy H1 pool admission cancels before a socket exists" {
             interrupt.cancelled.store(true, .release);
         }
     };
-    var pool = ConnectionPool.initWithConfig(std.testing.allocator, std.testing.io, .{ .max_connections = 0 }, {});
+    var pool = ConnectionPool.initWithConfig(std.testing.allocator, std.testing.io, .{ .max_connections = 0 }, .{});
     defer pool.deinit();
     var interrupt: RequestInterrupt = .{};
     var cancel = try std.testing.io.concurrent(Cancel.run, .{ &interrupt, std.testing.io });
@@ -1264,10 +1339,11 @@ pub const Client = struct {
             .io = io,
             .config = config,
             .connection_slots = .{ .io = io, .limit = config.pool_max_connections },
-            .pool = ConnectionPool.initWithConfig(allocator, io, pool_cfg, {}),
+            .pool = ConnectionPool.initWithConfig(allocator, io, pool_cfg, .{ .address_filter = config.address_filter }),
             .tls_pool = TlsPool.initWithConfig(allocator, io, pool_cfg, .{
                 .verify_ssl = config.verify_ssl,
                 .ca_file = config.tls_ca_file,
+                .address_filter = config.address_filter,
             }),
         };
     }
@@ -2395,7 +2471,7 @@ pub const Client = struct {
         }
 
         if (req.uri.isTls()) {
-            if (self.config.keep_alive and self.config.address_filter == null) {
+            if (shouldPoolHttp1(self.config)) {
                 var tls_conn = try acquirePreparedConnection(TlsConnection, &self.tls_pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
                 var ok = false;
                 defer {
@@ -2420,7 +2496,7 @@ pub const Client = struct {
             return self.executeOnNewTls(&socket, host, req, deadline_ms);
         }
 
-        if (self.config.keep_alive and self.config.address_filter == null) {
+        if (shouldPoolHttp1(self.config)) {
             var conn = try acquirePreparedConnection(@import("pool.zig").Connection, &self.pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
             var ok = false;
             defer {
@@ -2505,7 +2581,7 @@ pub const Client = struct {
         try ensureRequestDeadline(self.io, deadline_ms);
 
         if (req.uri.isTls()) {
-            if (self.config.keep_alive and self.config.address_filter == null) {
+            if (shouldPoolHttp1(self.config)) {
                 var tls_conn = try acquirePreparedConnection(TlsConnection, &self.tls_pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
                 var ok = false;
                 defer {
@@ -2529,7 +2605,7 @@ pub const Client = struct {
             return self.executeOnNewTlsToWriter(&socket, host, req, deadline_ms, writer, progress_cb, progress_ctx);
         }
 
-        if (self.config.keep_alive and self.config.address_filter == null) {
+        if (shouldPoolHttp1(self.config)) {
             var conn = try acquirePreparedConnection(@import("pool.zig").Connection, &self.pool, self, self.io, host, port, deadline_ms, interrupt, timeout_ms, write_timeout_ms);
             var ok = false;
             defer {
