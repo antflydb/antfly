@@ -29,7 +29,7 @@ const failure_abi = @import("runtime_failure_abi");
 // Version 104 includes physical ownership of the serving vector WAL.
 // Version 105 includes dense map, residency, scratch and allocator counters.
 // Version 106 includes working memory and per-slice live demand.
-pub const abi_version: u32 = 0x8000_006a;
+pub const abi_version: u32 = 0x8000_006b;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -334,11 +334,15 @@ pub const ContextMetricsResult = extern struct {
     scratch_spills: [3]u64 = @splat(0),
     file_pressured: u64 = 0,
     file_faults: u64 = 0,
+    pressure_events: [20]u64 = @splat(0),
+    admission_level: u64 = 0,
     file_refaults: u64 = 0,
     posting_blobs: u64 = 0,
     posting_roots: u64 = 0,
     posting_overlays: u64 = 0,
     posting_superseded: u64 = 0,
+    probe_origins: [16]u64 = @splat(0),
+    origin_missed: u64 = 0,
     probe_sizes: [3]u64 = @splat(0),
     probe_idle_resident: u64 = 0,
     resource_slices: [context_resource_slice_capacity]ContextResourceBudgetStats = @splat(ContextResourceBudgetStats{}),

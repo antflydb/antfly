@@ -3561,10 +3561,19 @@ fn writeResourceMetricsSnapshot(writer: *std.Io.Writer, snapshot: resource_manag
         try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_denied_total", "counter", "Temporary page extents declined", life.declined[ix]);
         try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_overflow_total", "counter", "Temporary allocations forwarded to the original allocator", life.spills[ix]);
     }
-    try health_metrics.appendPromMetric(writer, "antfly_file_cache_pressured", "gauge", "Sustained cgroup memory stalls with fault or refault activity", life.pressured);
+    try health_metrics.appendPromMetric(writer, "antfly_file_cache_pressured", "gauge", "Sustained memory or enabled I/O pressure with file fault activity", life.pressured);
     try health_metrics.appendPromMetric(writer, "antfly_file_cache_major_faults_per_second", "gauge", "Cgroup major faults per second", life.faults);
     try health_metrics.appendPromMetric(writer, "antfly_file_cache_refaults_per_second", "gauge", "Cgroup file page refaults per second", life.refaults);
+    try health_metrics.appendPromMetric(writer, "antfly_cache_admission_level", "gauge", "Pressure level from normal (0) to maximal (4)", life.admission_level);
+    inline for (resource_manager_mod.Lifetime.event_names, 0..) |event, ix| {
+        try health_metrics.appendPromMetric(writer, "antfly_memory_" ++ event ++ "_total", "counter", "Memory policy events for " ++ event, life.events[ix]);
+    }
     if (snapshot.probe_enabled != 0) {
+        inline for (resource_manager_mod.LinkedAllocationProbe.origins, 0..) |scope, ix| {
+            try health_metrics.appendPromMetric(writer, "antfly_probe_medium_" ++ scope ++ "_bytes", "gauge", "Live requests over 32 KiB through 1 MiB by allocation scope", snapshot.probe_origins[ix]);
+            try health_metrics.appendPromMetric(writer, "antfly_probe_large_" ++ scope ++ "_bytes", "gauge", "Live requests over 1 MiB by allocation scope", snapshot.probe_origins[ix + 8]);
+        }
+        try health_metrics.appendPromMetric(writer, "antfly_probe_unclassified_bytes", "gauge", "Live requests omitted by the bounded origin table", snapshot.origin_missed);
         try health_metrics.appendPromMetric(writer, "antfly_posting_live_blob_bytes", "gauge", "Unique posting blobs retained across generations", snapshot.posting_blobs);
         try health_metrics.appendPromMetric(writer, "antfly_posting_live_roots", "gauge", "Posting roots still held including leased readers", snapshot.posting_roots);
         try health_metrics.appendPromMetric(writer, "antfly_posting_superseded_generations", "gauge", "Replaced posting generations pinned by readers or descendants", snapshot.posting_superseded);
@@ -6974,6 +6983,10 @@ pub const DataServer = struct {
         stats.posting_roots = metrics.posting_roots;
         stats.posting_overlays = metrics.posting_overlays;
         stats.posting_superseded = metrics.posting_superseded;
+        stats.probe_origins = metrics.probe_origins;
+        stats.origin_missed = metrics.origin_missed;
+        stats.lifetime.events = metrics.pressure_events;
+        stats.lifetime.admission_level = metrics.admission_level;
         stats.probe_sizes = metrics.probe_sizes;
         stats.hot_posting = metrics.hot_posting;
         stats.idle_workspace = metrics.idle_workspace;
@@ -10549,7 +10562,7 @@ pub const DataServer = struct {
             // Use the existing worker tick. Do not wake unrelated compactions
             // just because foreground searches prevent a normal idle trim.
             const resources = &self.provisioned_storage.resource_manager;
-            if ((resources.post_ingest_read_trim or resources.rss_trim or resources.file_pressure) and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
+            if ((resources.post_ingest_read_trim or resources.rss_trim or resources.monitorFilePressure()) and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
                 // Only the manager that owns the block cache observes both
                 // foreground sessions and the corresponding write epoch.
                 if (comptime linked_storage) {
@@ -42918,6 +42931,10 @@ fn consumerTests() type {
                 .idle_workspace = 1003,
                 .probe_enabled = 1,
                 .probe_live = 9087,
+                .probe_origins = @splat(1234),
+                .origin_missed = 600,
+                .admission_level = 3,
+                .pressure_events = @splat(72),
                 .probe_sizes = .{ 9087, 0, 0 },
                 .scratch_peak = .{ 30, 40, 50 },
                 .posting_superseded = 7,
@@ -42944,6 +42961,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(7800, snapshot.hot_posting);
             try std.testing.expectEqual(1003, snapshot.idle_workspace);
             try std.testing.expectEqual(9087, snapshot.probe_live);
+            try std.testing.expectEqual(1234, snapshot.probe_origins[15]);
+            try std.testing.expectEqual(600, snapshot.origin_missed);
+            try std.testing.expectEqual(3, snapshot.lifetime.admission_level);
+            try std.testing.expectEqual(72, snapshot.lifetime.events[19]);
             try std.testing.expectEqual(9087, snapshot.probe_sizes[0]);
             try std.testing.expectEqual(40, snapshot.lifetime.peak[1]);
             try std.testing.expectEqual(7, snapshot.posting_superseded);

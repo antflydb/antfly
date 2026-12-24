@@ -9726,6 +9726,8 @@ pub const DB = struct {
     }
 
     noinline fn batchInternalCommit(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions) anyerror!void {
+        const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.ingestion);
+        defer saved_origin.leave();
         try types.validateGraphEndpointCleanupCommand(req);
         for (req.writes) |write| if ((@import("group_source_identity.zig").isAnchor(write.key) or @import("group_source_transfer.zig").isKey(write.key))) return error.InvalidBatchRequest;
         for (req.deletes) |document| if ((@import("group_source_identity.zig").isAnchor(document) or @import("group_source_transfer.zig").isKey(document))) return error.InvalidBatchRequest;
@@ -45634,6 +45636,8 @@ pub const DB = struct {
     }
 
     pub fn search(self: *DB, alloc: Allocator, req: types.SearchRequest) !types.SearchResult {
+        const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.query);
+        defer saved_origin.leave();
         if (comptime storage_engine.enabled) return storage_engine.call("search", .{ self, alloc, req });
         return try self.searchWithExecutionContext(alloc, req, .{});
     }
@@ -51173,6 +51177,8 @@ pub const DB = struct {
     }
 
     pub fn trySnapshotDenseSearch(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery, include_profile: bool) !?SearchWithDenseProfileResult {
+        const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.query);
+        defer saved_origin.leave();
         if (comptime storage_engine.enabled) return storage_engine.call("trySnapshotDenseSearch", .{ self, alloc, req, dense, include_profile });
         var txn: SearchReadTransaction = .{ .pinned = (try self.beginSearchRead(alloc, req, include_profile, false)) orelse return null };
         const read = &txn.pinned;
@@ -141776,16 +141782,20 @@ test "db dense streaming replay qualification survives full ingest and reopen" {
     if (platform.env.getenv("ANTFLY_RUN_DENSE_STREAMING_QUALIFICATION") == null) return error.SkipZigTest;
     const doc_count = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_DOCS", 100_000));
     const batch_docs = @max(@as(usize, 1), readEnvUsize("ANTFLY_DENSE_STREAMING_QUALIFICATION_BATCH_DOCS", 1_000));
-    try qualifyDenseStreaming(doc_count, batch_docs, false);
+    try qualifyDenseStreaming(doc_count, batch_docs, false, false);
 }
 
 test "db dense replay subtrees serve new vectors through catch-up and reopen" {
     // Withhold executor notification while writing to make replay debt
     // deterministic. This exercises the actual derived worker and capture.
-    try qualifyDenseStreaming(40 * 128, 128, true);
+    try qualifyDenseStreaming(40 * 128, 128, true, false);
 }
 
-fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool) !void {
+test "db dense replay subtrees fit bounded scratch under pressure and publish once" {
+    try qualifyDenseStreaming(40 * 128, 128, true, true);
+}
+
+fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool, pressure: bool) !void {
     const alloc = if (comptime builtin.link_libc) std.heap.c_allocator else std.testing.allocator;
     const max_rss_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_RSS_BYTES", 0);
     const max_working_set_bytes = readEnvU64("ANTFLY_DENSE_STREAMING_QUALIFICATION_MAX_WORKING_SET_BYTES", 2 * 1024 * 1024 * 1024);
@@ -141804,7 +141814,14 @@ fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool)
     };
     const started_ns = monotonicTimeNs();
     {
+        var constrained = resource_manager_mod.ResourceManager.init(.{});
+        defer constrained.deinit(alloc);
+        if (pressure) {
+            constrained.lifetimes = .{ .limit = 512 * 1024, .enabled = .{ true, false, false }, .flex_windows = true };
+            constrained.lifetimes.pressured.store(true, .monotonic);
+        }
         var db = try DB.open(alloc, std.mem.span(path), .{
+            .resource_manager = if (pressure) &constrained else null,
             .ttl_cleanup = .{ .enabled = false },
         });
         defer db.close();
@@ -141919,7 +141936,15 @@ fn qualifyDenseStreaming(doc_count: usize, batch_docs: usize, replay_case: bool)
             // Exercise the actual startup default and the operator opt-out.
             // Neither changes visibility, update, delete or reopen semantics.
             const enabled = @import("../dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_DENSE_REPLAY_SUBTREES") orelse true;
-            try std.testing.expectEqual(enabled, db.owned_resource_manager.?.dense_replay_subtrees);
+            const manager = if (pressure) &constrained else db.owned_resource_manager.?;
+            try std.testing.expectEqual(enabled, manager.dense_replay_subtrees);
+            if (pressure and enabled) {
+                const life = manager.lifetimes.snapshot();
+                try std.testing.expect(life.events[@backingInt(resource_manager_mod.Lifetime.Event.smaller_window)] > 0);
+                try std.testing.expect(life.acquired[0] > 0 and life.peak[0] <= 128 * 1024);
+                try std.testing.expectEqual(0, life.current[0]);
+                try std.testing.expectEqual(0, life.spills[0]);
+            }
             try std.testing.expectEqual(enabled, profile.appended_run_count > 0);
             try std.testing.expectEqual(enabled, profile.appended_run_rows > 0);
             try std.testing.expect(profile.appended_run_rows < doc_count);

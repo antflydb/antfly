@@ -6917,6 +6917,8 @@ fn prepareAsyncPointBlockRead(
     key: []const u8,
     shared: ?*BatchAsyncBlocks,
 ) !?AsyncPointBlockRead {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     const cache = backend.options.cache orelse return null;
     var directory_run: Run = undefined;
     const run = if (candidate.directory_run) |source| blk: {
@@ -7039,6 +7041,8 @@ fn payloadForAsyncPointRead(
     backend: anytype,
     read: *AsyncPointBlockRead,
 ) ![]const u8 {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     if (read.shared_block) |block| return payloadForAsyncPointRead(backend, &block.read);
     if (read.physical_handle) |*handle| return handle.runTablePhysicalBlock();
     const cache = backend.options.cache orelse return error.RunStateUnavailable;
@@ -8067,6 +8071,8 @@ fn loadRunTableBlockHandleAtOffset(
     checksum: u32,
     retain_block: bool,
 ) !cache_mod.Handle {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     const cache = backend.options.cache orelse return error.RunStateUnavailable;
     const path = run.path orelse return error.RunStateUnavailable;
     const generation = backend.root_generation;
@@ -8107,6 +8113,8 @@ fn loadRunTablePhysicalBlockHandleAtOffset(
     checksum: u32,
     retain_block: bool,
 ) !cache_mod.Handle {
+    const saved_origin = @import("../linked_allocation_probe.zig").Probe.enter(.lsm_read);
+    defer saved_origin.leave();
     const cache = backend.options.cache orelse return error.RunStateUnavailable;
     const path = run.path orelse return error.RunStateUnavailable;
     const generation = backend.root_generation;

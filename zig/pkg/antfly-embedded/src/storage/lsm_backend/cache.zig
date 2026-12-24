@@ -748,6 +748,16 @@ pub const Cache = struct {
         return self.putWithBlockCredit(path, run_id, generation, value, byte_cost, block_offset, block_len, force_transient, null);
     }
 
+    fn bypassColdData(self: *Cache, key: Key) bool {
+        if (!isDataBlockKind(key.kind)) return false;
+        const manager = self.resource_manager orelse return false;
+        const ledger = &manager.lifetimes;
+        if (!ledger.adaptive_blocks) return false;
+        const level = ledger.admission_level.load(.monotonic);
+        if (level == 0) return false;
+        return ledger.bypassBlock(level, (KeyContext{}).hash(key), resource_manager_mod.LinkedAllocationProbe.one_pass);
+    }
+
     fn putWithBlockCredit(self: *Cache, path: []const u8, run_id: u64, generation: u64, value: Value, byte_cost: usize, block_offset: u64, block_len: u32, force_transient: bool, credit: ?*resource_manager_mod.Reservation) !Handle {
         const kind = std.meta.activeTag(value);
         const key = makeKey(path, run_id, generation, kind, block_offset, block_len);
@@ -772,7 +782,8 @@ pub const Cache = struct {
         // Retention is optional. Reserve its aggregate budget before making
         // the entry visible; when the budget cannot be reclaimed, ownership
         // stays in a transient handle so the read still succeeds.
-        const retention_admitted = !force_transient and byte_cost <= self.effectiveMaxBytes() and (if (credit) |construction| self.admitResourceGrowthWithCredit(byte_cost, construction) else self.admitResourceGrowth(byte_cost));
+        const bypass = force_transient or self.bypassColdData(key);
+        const retention_admitted = !bypass and byte_cost <= self.effectiveMaxBytes() and (if (credit) |construction| self.admitResourceGrowthWithCredit(byte_cost, construction) else self.admitResourceGrowth(byte_cost));
         var reservation_active = retention_admitted;
         errdefer if (reservation_active) self.releaseResourceBytes(byte_cost);
 
@@ -802,7 +813,7 @@ pub const Cache = struct {
             entry.ref_count = 0;
             entry.transient_ref_count.store(1, .release);
             self.bumpTransientServe(kind);
-            if (force_transient) self.bumpPolicyBypass(kind);
+            if (bypass) self.bumpPolicyBypass(kind);
             if (locked) shard.mutex.unlock();
             return .{
                 .cache = null,
@@ -2128,4 +2139,45 @@ test "lsm cache construction handoff cleans duplicate winners and allocation fai
         }
     };
     try std.testing.checkAllAllocationFailures(a, Fixture.run, .{});
+}
+
+test "lifetime pressure transient scan leaves room for reused demand data and keeps hits" {
+    const a = std.testing.allocator;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
+    var cache = Cache.init(a, 1024 * 1024);
+    cache.attachResourceManager(&manager);
+    defer cache.deinit();
+    const ledger = &manager.lifetimes;
+    ledger.adaptive_blocks = true;
+    ledger.admission_level.store(4, .monotonic);
+    const Probe = resource_manager_mod.LinkedAllocationProbe;
+    for (0..2) |_| {
+        const background = Probe.enter(.checkpoint);
+        defer background.leave();
+        const nested = Probe.enter(.lsm_read);
+        defer nested.leave();
+        var transient = try cache.putRunTablePhysicalBlock("a", 1, 1, 0, 1, try a.dupe(u8, "x"));
+        defer transient.release();
+        try std.testing.expect(transient.cache == null);
+    }
+    try std.testing.expectEqual(0, cache.currentBytes());
+    var first = try cache.putRunTablePhysicalBlock("a", 1, 1, 0, 1, try a.dupe(u8, "x"));
+    first.release();
+    try std.testing.expectEqual(0, cache.currentBytes());
+    var hot = try cache.putRunTablePhysicalBlock("a", 1, 1, 0, 1, try a.dupe(u8, "x"));
+    defer hot.release();
+    try std.testing.expect(hot.cache == &cache and cache.currentBytes() > 0);
+    const scan = Probe.enter(.dense_replay);
+    defer scan.leave();
+    var same = try cache.putRunTablePhysicalBlock("a", 1, 1, 0, 1, try a.dupe(u8, "x"));
+    defer same.release();
+    try std.testing.expect(same.entry == hot.entry);
+    var different = try cache.putRunTablePhysicalBlock("a", 1, 2, 0, 1, try a.dupe(u8, "y"));
+    defer different.release();
+    try std.testing.expect(different.cache == null);
+    ledger.admission_level.store(0, .monotonic);
+    var normal = try cache.putRunTablePhysicalBlock("a", 1, 2, 0, 1, try a.dupe(u8, "y"));
+    defer normal.release();
+    try std.testing.expect(normal.cache != null);
 }

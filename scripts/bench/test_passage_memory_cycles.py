@@ -19,6 +19,7 @@ from passage_memory_cycles import (
     SCRATCH_FIELDS,
     check_capacity,
     check_order,
+    pressure_counts,
     scratch_coverage,
     scratch_environment,
     scratch_summary,
@@ -220,6 +221,44 @@ class MemoryCycles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reserve"):
                 check_capacity(capacity << 30, threshold << 30)
             check_capacity(capacity << 30, (threshold << 30) + 1)
+
+    def test_pressure_arms_isolate_admission_and_geometry(self):
+        inherited = {
+            "ANTFLY_EXPERIMENT_IO_PRESSURE": "1",
+            "ANTFLY_EXPERIMENT_FLEX_REPLAY": "1",
+        }
+        self.assertEqual(scratch_environment(inherited, "control"), {})
+        pressured = scratch_environment(inherited, "pressured")
+        self.assertEqual(
+            pressured,
+            {
+                "ANTFLY_EXPERIMENT_PHASE_SCRATCH": "1",
+                "ANTFLY_BENCH_MEMORY_PRESSURED": "1",
+            },
+        )
+        admission = scratch_environment({}, "admission")
+        windows = scratch_environment({}, "windows")
+        self.assertEqual(
+            set(admission) - pressured.keys(), {"ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION"}
+        )
+        self.assertEqual(
+            set(windows) - pressured.keys(), {"ANTFLY_EXPERIMENT_FLEX_REPLAY"}
+        )
+        self.assertEqual(
+            admission | windows, scratch_environment(inherited, "combined")
+        )
+        row = {
+            "phase": "idle",
+            "smaller_windows": 2,
+            "transient_scan": 12,
+            "transient_first": 3,
+            "admitted_second": 1,
+        }
+        self.assertEqual(
+            2, pressure_counts([row, {"phase": "closed"}])["smaller_windows"]
+        )
+        with self.assertRaises(ValueError):
+            pressure_counts([{"phase": "idle"}])
 
     def test_scratch_controls_isolate_switches_and_report_inactive_treatments(self):
         env = {

@@ -10764,7 +10764,15 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
     const max_rows = @min(16 * 1024, 32 * 1024 * 1024 / @sizeOf(f32) / dims);
     const leaf: usize = self.config.leaf_size;
     if (max_rows < 2 * leaf) return false;
-    const capacity = @min(items.len, max_rows - max_rows % leaf);
+    // The full permutation and the transaction span all windows. Only
+    // reduce the three window-local arrays when the manager requests it.
+    const maximum = @min(items.len, max_rows - max_rows % leaf);
+    const fixed = items.len * @sizeOf(usize);
+    const row_bytes = dims * @sizeOf(f32) + @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert);
+    const capacity = if (@hasDecl(@TypeOf(self.*), "replayCapacity"))
+        self.replayCapacity(maximum, leaf, fixed + 64, row_bytes)
+    else
+        maximum;
     try self.bindTxnLike(txn);
     {
         var root = try loadNode(self, txn, self.metadata.root_node);
@@ -10779,8 +10787,7 @@ fn appendReplaySubtree(self: anytype, txn: anytype, items: []const hbc_runtime.B
     // Only these four arrays are local to the replay window. Never pass
     // their allocator to nodes, transactions or newly published readers.
     const scoped = @hasDecl(@TypeOf(self.*), "replayRegion");
-    const local_bytes = items.len * @sizeOf(usize) + capacity * (dims * @sizeOf(f32) +
-        @sizeOf(bulk_build.PreparedBulkBuildInput) + @sizeOf(PreparedBatchInsert));
+    const local_bytes = fixed + capacity * row_bytes;
     var region = if (scoped) self.replayRegion(local_bytes + 64) else {};
     defer if (scoped) region.deinit();
     // The region has already reserved its pages. Continue accounting for
