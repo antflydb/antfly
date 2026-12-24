@@ -7172,7 +7172,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const dense_replay_construction_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{
-            "db dense replay subtrees",
+            "dense replay subtrees",
+            "dense record boundaries",
+            "record placement is invariant",
+            "HBC geometry",
             "db dense auto bulk finish wakes weak-sync replay",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

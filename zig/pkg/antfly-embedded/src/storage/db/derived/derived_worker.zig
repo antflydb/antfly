@@ -306,7 +306,8 @@ pub fn catchUpIndexFromMatchingCursor(
     // far the replay cursor happened to lag behind foreground ingestion.
     // Limit collection itself, before key coalescing loses the boundaries.
     const separate_dense = index_ref.kind == .dense_vector and
-        (options.dense_record_boundaries orelse @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_RECORD_BOUNDARIES"));
+        (@import("../../dense_perf_experiments.zig").stableHbcReplay() or
+            (options.dense_record_boundaries orelse @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DENSE_RECORD_BOUNDARIES")));
     const call_started_ns = monotonicTimeNs();
     var call_bytes: u64 = 0;
     // Scratch belongs to this catch-up call, rather than one replay window.
