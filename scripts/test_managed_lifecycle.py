@@ -83,6 +83,14 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
     with pytest.raises(ValueError, match="explicit cancellation"):
         run(dry_run=True)
     assert run(dry_run=True, cancel=True)["phase"] == "cancelling"
+    intent = path.stat()
+    calls = table.rekey_field.call_count
+    table.key_dependencies.return_value = dict(file_id="cc" * 16)
+    with pytest.raises(ValueError, match="source changed before cancellation"):
+        run(cancel=True)
+    assert table.rekey_field.call_count == calls
+    assert os.path.samestat(path.stat(), intent)
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
     table.rekey_field.return_value = dict(
         cancelled=True, file_id=plan["expected_file_id"]
     )
@@ -97,6 +105,8 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
     table.policy.return_value = {}
     with pytest.raises(ValueError, match="missing cancellation record"):
         run(cancel=True)
+    assert os.path.samestat(path.stat(), intent)
+    assert path.stat().st_mtime_ns == intent.st_mtime_ns
     record = dict(
         version=list(bytes.fromhex(version)),
         keys=dict(
@@ -329,7 +339,7 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
     save = lifecycle._save
 
     def interrupted(path, directory, state, secret, prior, *guards):
-        if state["phase"] == "complete":
+        if state["phase"] in {"complete", "cancelled"}:
             raise OSError("lost reply")
         return save(path, directory, state, secret, prior, *guards)
 
@@ -354,6 +364,20 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
         managed.inspect(tmp_path / "db", options, secret)
     (candidate_path,) = (tmp_path / "db" / "embedded" / "tables").glob("*-*.aflite")
     candidate_bytes = candidate_path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle, "_save", interrupted)
+        with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            with pytest.raises(OSError, match="lost reply"):
+                advance(
+                    db,
+                    cancelled,
+                    tmp_path / "aborted",
+                    operator_secret=secret,
+                    cancel=True,
+                )
+    assert not candidate_path.exists()
+    assert json.loads((tmp_path / "aborted").read_bytes())["phase"] == "cancelling"
     with af.open(tmp_path / "db", storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         state = advance(
@@ -442,7 +466,11 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
         preview_retirement(reclaim=True)
     with pytest.raises(ValueError, match="verify before reclaim"):
         step(retire, reclaim=True)
-    assert step(retire)["phase"] == "verified"
+    verification = step(retire)
+    assert verification["phase"] == "verified"
+    receipt = (tmp_path / "retire").stat()
+    assert step(retire) == verification
+    assert os.path.samestat(receipt, (tmp_path / "retire").stat())
     with monkeypatch.context() as patch:
         patch.setattr(lifecycle, "_save", interrupted)
         with pytest.raises(OSError, match="lost reply"):
@@ -2225,6 +2253,51 @@ def test_fleet_verification_never_starts_missing_operation(tmp_path, phase):
     assert not path.exists() and not db.mock_calls
 
 
+@pytest.mark.parametrize("fault", ["replace", "authority"])
+def test_resume_checks_cancellation_intent_after_blocking_read(
+    tmp_path, monkeypatch, fault
+):
+    from recovery import lifecycle
+
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    plan = rotation()
+    db = Mock()
+    table = db.protected_table.return_value
+    table.key_dependencies.return_value = dict(file_id=plan["expected_file_id"])
+    intent = dict(lifecycle._initial(plan, "rotate", None), phase="cancelling", rows=2)
+    original = lifecycle._checkpoint_bytes(intent, secret)
+    path.write_bytes(original)
+    path.chmod(0o600)
+    load = lifecycle._load
+    revoked = False
+
+    def read_receipt(*args, **kwargs):
+        nonlocal revoked
+        state = load(*args, **kwargs)
+        if table.key_dependencies.called:
+            if fault == "authority":
+                revoked = True
+            else:
+                copy = tmp_path / "replacement"
+                copy.write_bytes(original)
+                copy.chmod(0o600)
+                copy.replace(path)
+        return state
+
+    def check():
+        if revoked:
+            raise ValueError("authority changed")
+
+    monkeypatch.setattr(lifecycle, "_load", read_receipt)
+    with pytest.raises(ValueError, match="authority changed|checkpoint changed"):
+        advance(
+            db, plan, path, operator_secret=secret, cancel=True, check_current=check
+        )
+    table.rekey_field.assert_not_called()
+    assert path.read_bytes() == original
+
+
 def test_retirement_rechecks_authority_after_reading_unlink_intent(
     tmp_path, monkeypatch
 ):
@@ -2583,6 +2656,8 @@ def test_migration_checkpoint_covers_exact_schema_sent_to_native(tmp_path):
     "operation,phase,target",
     [
         ("retire", "planned", "reclaiming"),
+        ("retire", "verified", "verified"),
+        ("rotate", "cancelling", "cancelling"),
         ("retire", "verified", "complete"),
         ("retire", "reclaiming", "verified"),
         ("recover", "complete", "planned"),
@@ -2748,7 +2823,13 @@ def test_managed_verify_rechecks_receipt_without_progress(
     assert managed_lifecycle.run(args) == state
     if kind == "recover" or phase == "verified":
         table.verify_retired_file.assert_called_once()
+    if phase == "verified":
+        assert managed_lifecycle.run(resume) == state
+        assert table.verify_retired_file.call_count == 2
     keys["file_id"] = "dd" * 16
+    if phase == "verified":
+        with pytest.raises(ValueError, match="active file changed"):
+            managed_lifecycle.run(resume)
     with pytest.raises(ValueError, match="active file changed"):
         managed_lifecycle.run(args)
     assert checkpoint.stat().st_mtime_ns == before.st_mtime_ns

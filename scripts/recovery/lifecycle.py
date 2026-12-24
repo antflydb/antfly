@@ -240,12 +240,12 @@ _TRANSITIONS = {
     "rotate": {
         "planned": {"planned", "copying", "cancelling", "complete"},
         "copying": {"copying", "cancelling", "complete"},
-        "cancelling": {"cancelling", "cancelled"},
+        "cancelling": {"cancelled"},
     },
     "recover": {"planned": {"planned", "complete"}},
     "retire": {
         "planned": {"planned", "verified"},
-        "verified": {"verified", "reclaiming"},
+        "verified": {"reclaiming"},
         "reclaiming": {"complete"},
     },
 }
@@ -1057,7 +1057,9 @@ def advance(
                 "cancelled generation changed",
             )
             return confirm_terminal()
-        if state["phase"] == "complete" or verify_phase == "verified":
+        if state["phase"] == "complete" or (
+            state["phase"] == "verified" and not reclaim
+        ):
             check()
             # Check current evidence without repeating a side effect, even if
             # the caller repeats the original reclaim or publication request.
@@ -1073,7 +1075,8 @@ def advance(
                 _historical(table, plan, state, operator_secret, False, save)
             return confirm_terminal()
         _require_resume_action(state["phase"], cancel, reclaim)
-        if cancel and state["phase"] != "cancelling":
+        if cancel:
+            check()
             # Publication can commit before the final checkpoint reaches disk.
             # Pinning cancellation then would prevent a normal retry from
             # collecting the native completion receipt.
@@ -1084,8 +1087,10 @@ def advance(
                 keys["file_id"] == plan["expected_file_id"],
                 "rotation source changed before cancellation",
             )
-        if state is initial or cancel:
-            state = save(dict(state, phase="cancelling" if cancel else "planned"))
+            if state["phase"] != "cancelling":
+                state = save(dict(state, phase="cancelling"))
+        elif state is initial:
+            state = save(state)
         # Initial publication and resume both sync the checkpoint directory.
         # Recheck the caller's authority after the sync, before native work.
         check()
@@ -1093,7 +1098,12 @@ def advance(
             result = _migrate(db, plan, state, operator_secret, check)
         elif kind == "rotate":
             table = db.protected_table(plan["table"])
-            check()
+            if cancel:
+                # Resume under the original intent, even if cleanup ran and
+                # the caller lost its response before publishing cancellation.
+                confirm_checkpoint(state, "cancellation intent changed")
+            else:
+                check()
             result = _rotate(table, plan, state, operator_secret, cancel)
         else:
             table = db.protected_table(plan["table"])
