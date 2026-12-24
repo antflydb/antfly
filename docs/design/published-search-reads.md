@@ -13,7 +13,7 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1521 passed 5,844 reads across 1,200 replacements after integration. Upstream returned seven mixed histograms in 1492. | Verify optimized workload and revocation. |
+| No mixed revisions | 1530 passed 3,416 optimized reads across 1,200 replacements. Upstream returned seven mixed histograms in 1492. | Repeat under replacement and revocation on both branches. |
 | No avoidable search failures | 1521 had zero public failures. 1502 returned a 504 and 1519 a QuePaxa 503. | Attribute both failures and repeat on an isolated host. |
 | Bounded readers with writer progress | 1521 retired 1,224 decisions and overlapped up to 11 commits with one scan. Peak combined RSS 2.32 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
@@ -1045,6 +1045,63 @@ The earlier 21.321 s Debug outlier lacks per-query CPU measurements
 and cannot be attributed to a specific wait from these runs.
 
 ### Distinguishing distributed admission from storage work
+
+**Optimized medium comparison, 6a34fe71ac versus e75e514f1d.**
+Use `scripts/ci/zig-statement-compare.py BASE DIR --size medium --optimized`
+with a clean upstream checkout. Run 1526 built the binaries serially
+with `-Dstrip=true -j1 --release=fast`. Competing Zig processes invalidated
+its timings. Run 1527 repeated with `--reuse DIR` and a new output directory.
+Each arm seeded a fresh 16-shard cluster with 12,000 rows and attempted 100
+replacements with three normal readers and one forced scan. Run order was
+upstream, off, migrate, migrate, off, upstream. No sampled compiler overlap.
+Maximum sampled one-minute load stayed below 7 on 14 CPUs.
+
+| Arm | Correct reads / completed | Batches confirmed | Normal / forced p99 ms | Write p99 ms |
+|---|---:|---:|---:|---:|
+| Upstream | 9/16 | 15 | incomplete | incomplete |
+| Off | 16/19 | 100 | 4738 / 3888 | 166 |
+| Migrate | 320/320 | 100 | 278 / 364 | 293 |
+| Migrate | 323/323 | 100 | 322 / 376 | 419 |
+| Off | 25/27 | 100 | 4914 / 4505 | 160 |
+| Upstream | 5/5 | 0 | incomplete | incomplete |
+
+Upstream returned empty-table 404s twice. Seven mixed histograms preceded
+a 503 on confirmation of batch 16 (committed pending). The reverse run
+hit a precommit abort on its first write. Off returned five read 504s.
+Do not infer a throughput ratio from failed controls. Migrate sustained
+23.18 and 22.67 correct reads/s, with 7.36 and 7.05 confirmed batches/s.
+Off sustained 8.44 and 8.31 batches/s. Write cost remains open.
+
+Run 1528 added `--isolated --serial` for 400 reads then 100 writes per
+arm. Both migrate runs passed, averaging 80.0 / 80.7 ms materialized and
+90.8 / 89.8 ms forced, with 8.19 / 8.24 confirmed batches/s. The first
+off run passed at 107.9 and 117.8 ms and 11.57 batches/s. The reverse
+off run and last upstream run overlapped a compiler. Both upstream runs
+failed the empty-table check. These runs qualify neither release timing
+nor automatic activation.
+
+**Activated full-size diagnostic.** Runs 1529 and 1530 used the migration
+executable from 1526 without tracing. Run the single
+`test_hourly_comparison.py::test_hourly_comparison` fixture from zig/e2e/antfly
+using the comparison harness environment with size `release`, workload
+`concurrent`, arm `migrate` and reader period 0. This is a diagnostic on
+one existing binary. The release gate requires fresh builds of all arms.
+1529 passed 3,498 reads but saw a compiler at batch 120. Exclude its timings.
+1530 passed with no sampled competing compiler and peak one-minute load
+7.06 on 14 CPUs. Across 120,000 rows and 16 shards, 1,200 replacements
+completed at 6.73 batches/s with 220 ms write p99. All 3,416 reads were
+correct, including 3,412 before the writer stopped and four drained.
+Both final and sentinel checks passed. Overall throughput was 19.15
+correct reads/s. Sampled peak RSS was 2,738,080 KiB and disk 799,724 KiB.
+
+| Route | Reads | Mean ms | p99 ms |
+|---|---:|---:|---:|
+| Materialized | 2,960 | 181.2 | 330 |
+| Forced scan | 456 | 391.6 | 606 |
+
+These include distributed coordination with four readers. The isolated
+fold timings exclude coordination. This run did not collect per-statement
+CPU or a maximum, so it cannot explain the historical 21-second sample.
 
 - [x] Run 1525 passed 239 component tests in 15 suites with zero reported
   leaks, including the shared transfer budget across uncovered histogram
