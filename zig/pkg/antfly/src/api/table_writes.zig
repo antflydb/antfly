@@ -29733,14 +29733,7 @@ fn commitStatelessBatchWithRetries(
         try context.cancellation.check();
         context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
         const outcome = commit_once(source, alloc, tables, sync_level, context) catch |err| {
-            const retryable = switch (err) {
-                error.TopologyChanged,
-                error.PreDispatchDecisionAdmissionUnavailable,
-                error.PreDispatchCatalogGenerationChanged,
-                error.TransactionPrepareAbortedUnavailable,
-                => true,
-                else => false,
-            };
+            const retryable = @import("../replication/write_outcome.zig").batchFailure(err).mayResubmit();
             if (retry_conflicts and attempt + 1 < stateless_batch_max_attempts and retryable) {
                 try sleepStatelessBatchRetry(source, attempt);
                 continue;

@@ -18181,13 +18181,6 @@ pub const ApiHttpServer = struct {
                     std.log.warn("public batch rejected phase=preparation table={s} class={s}", .{ table_name, @errorName(err) });
                 return error.Conflict;
             },
-            error.CommitVisibilityNotSatisfied,
-            error.CommitPropagationIncomplete,
-            error.EnrichmentWaitCanceled,
-            error.EnrichmentWaitTimeout,
-            error.EnrichmentRetryInProgress,
-            => return error.CommittedPending,
-            error.EnrichmentWorkerFailed => return error.CommittedRepairRequired,
             error.AbortDecisionNotDurable,
             error.TransactionBeginFailed,
             error.PortableImportPublicationInProgress,
@@ -18198,11 +18191,7 @@ pub const ApiHttpServer = struct {
                     std.log.warn("public batch unavailable table={s} class={s}", .{ table_name, @errorName(err) });
                 return error.WriteUnavailable;
             },
-            // This marker exists only after every contacted participant has
-            // a durable abort. Unlike generic 503, the batch cannot later
-            // commit, so callers may safely retry with a new attempt.
             error.TransactionPrepareAbortedRowPolicyDenied => return error.TransactionPrepareAbortedRowPolicyDenied,
-            error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable => return error.WriteDefinitelyAbortedUnavailable,
             error.PreDecisionReadUnavailable => return error.WritePrecommitReadUnavailable,
             // Coverage is checked before coordinator admission. Preserve that
             // definite result instead of the generic unknown-write 503.
@@ -18264,37 +18253,21 @@ pub const ApiHttpServer = struct {
             // (the retry wrapper's form of GenerationTransitionActive), as when
             // an owner is still opening after DDL.
             error.StorageBusy, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.GenerationTransitionActive, error.StorageReadTemporarilyUnavailable => return error.WriteUnavailable,
-            error.HASyncCommitWouldBlock,
-            error.HASyncCommitWaitLimitExceeded,
-            error.HASyncCommitWaitMissingContext,
-            error.HASyncCommitWaitStandbyNotInPolicy,
-            => return error.HAWriteDurabilityPending,
-            // A failed strong read during commit can follow dispatch.
-            // Only PreDecisionReadUnavailable proves non-admission.
-            error.ReadUnavailable,
-            error.RaftBatchWriteOutcomeUnknown,
-            error.DeadlineExceeded,
-            error.Canceled,
-            error.Cancelled,
-            // A transport failure during commit may be on a later RPC.
-            // A failed connect alone cannot establish non-admission.
-            error.AddressUnavailable,
-            error.ClientShuttingDown,
-            => {
-                std.log.warn("public table batch outcome unknown table={s} err={s}", .{ table_name, @errorName(err) });
-                return error.WriteOutcomeUnknown;
-            },
-            // The public batch path is atomic: multi-group writes use 2PC and
-            // the single-group fast path is one Raft command. Preserve the
-            // conservative do-not-retry signal if a legacy adapter reports a
-            // partial outcome, without advertising a partial public commit.
-            error.RaftBatchWritePartialOutcome => return error.WriteOutcomeUnknown,
             error.ExternalLakeReadOnly => return error.ExternalLakeReadOnly,
             error.MaterializedViewReadOnly => return error.MaterializedViewReadOnly,
             error.HAReadOnlyStandby => return error.HAReadOnlyStandby,
             error.HAPromotedStandbyRequiresPrimaryOpen => return error.HAPromotedStandbyRequiresPrimaryOpen,
             error.HAFencedPrimary => return error.HAFencedPrimary,
             else => {
+                if (@import("../replication/write_outcome.zig").classifyBatchFailure(err)) |stage| switch (stage) {
+                    .rejected => return error.WriteDefinitelyAbortedUnavailable,
+                    .committed => return if (err == error.EnrichmentWorkerFailed) error.CommittedRepairRequired else error.CommittedPending,
+                    .applied => return error.HAWriteDurabilityPending,
+                    .unknown => {
+                        std.log.warn("public table batch outcome unknown table={s} err={s}", .{ table_name, @errorName(err) });
+                        return error.WriteOutcomeUnknown;
+                    },
+                };
                 std.log.err("public table batch failed table={s} err={}", .{ table_name, err });
                 public_table_http.setLastBatchFailureName(err);
                 return error.InternalFailure;
@@ -49534,7 +49507,7 @@ test "api http server routes table batches through the batch commit hook" {
 
     // The same failed barrier has a different contract before dispatch.
     try std.testing.expectEqual(error.PreDecisionReadUnavailable, ApiHttpServer.precommitIntegrityPreparationError(error.ReadUnavailable));
-    const unknown_causes = [_]anyerror{ error.ReadUnavailable, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
+    const unknown_causes = [_]anyerror{ error.Timeout, error.ReadUnavailable, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
     for (unknown_causes) |unknown_err| {
         writes.commit_error = unknown_err;
         const calls_before = writes.batch_commit_calls;
@@ -49549,6 +49522,20 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expect(std.mem.indexOf(u8, unknown_resp.body, "write outcome unknown") != null);
         try std.testing.expectEqual(calls_before + 1, writes.batch_commit_calls);
     }
+
+    writes.commit_error = error.HASyncCommitWouldBlock;
+    const before_pending = writes.batch_commit_calls;
+    var pending_ack = try executeHttpxTestRequest(&server, .{
+        .method = .POST,
+        .uri = "/tables/docs/batch",
+        .content_type = "application/json",
+        .body = batch_body,
+    });
+    defer pending_ack.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 503), pending_ack.status);
+    try std.testing.expectEqualStrings("write committed locally; standby durability acknowledgment pending", pending_ack.body);
+    try std.testing.expectEqual(before_pending + 1, writes.batch_commit_calls);
+    writes.commit_error = null;
 
     for ([_]anyerror{ error.DeadlineExceeded, error.EnrichmentWaitTimeout }, [_]u16{ 409, 202 }) |failure, expected_status| {
         writes.expire_during_commit = failure;
@@ -49657,7 +49644,7 @@ test "api http server routes table batches through the batch commit hook" {
     defer legacy_pending_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), legacy_pending_resp.status);
     try std.testing.expect(std.mem.indexOf(u8, legacy_pending_resp.body, "\"status\":\"committed_pending\"") != null);
-    try std.testing.expectEqual(@as(usize, 7) + unknown_causes.len + abort_causes.len + admission_pressures.len + descriptor_pressures.len, writes.batch_commit_calls);
+    try std.testing.expectEqual(@as(usize, 8) + unknown_causes.len + abort_causes.len + admission_pressures.len + descriptor_pressures.len, writes.batch_commit_calls);
     for ([_]anyerror{ error.StorageBusy, error.GenerationTransitionActive }) |unavailable| {
         writes.commit_error = unavailable;
         const calls_before = writes.batch_commit_calls;

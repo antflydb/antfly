@@ -480,7 +480,7 @@ const RowDispatch = enum {
     fn failure(self: RowDispatch, err: anyerror) anyerror {
         const refusal = switch (err) {
             error.StorageBusy, error.GenerationTransitionActive, error.ReadIndexTimeout => error.PreDispatchDecisionAdmissionUnavailable,
-            else => antfly.public_api.distributed_txn.preDispatchRoutingError(err, .{}),
+            else => @import("../replication/write_outcome.zig").preDispatchRoutingError(err, true),
         };
         if (self == .preparing) return refusal;
         if (err == error.Timeout or err == error.DeadlineExceeded or err == error.Canceled or err == error.Cancelled)

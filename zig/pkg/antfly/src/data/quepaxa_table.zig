@@ -3080,7 +3080,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // Retrying an identified request may be recovering an earlier
             // outcome. This proof only authorizes replay of a fresh row batch.
             if (work.identity != null or work.work_token != null or !work.req.hasOnlyOrdinaryDocumentEffects()) return err;
-            return @import("../api/distributed_txn.zig").preDispatchRoutingError(err, .{});
+            return @import("../replication/write_outcome.zig").preDispatchRoutingError(err, true);
         }
 
         fn preflightRows(self: *@This(), a: std.mem.Allocator, req: types.BatchRequest, fence: metadata.CatalogRouteFence, snapshot: metadata.CatalogRoutingSnapshot, deadline: u64, cancellation: types.CancellationToken, preflight_write: bool) !?KernelOwner.LoadedDescriptor {

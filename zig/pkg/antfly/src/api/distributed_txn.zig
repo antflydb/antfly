@@ -4429,24 +4429,7 @@ pub fn preDispatchRoutingError(err: anyerror, options: ExecuteOptions) anyerror 
     // A resumed stable ID may already have a decision despite this attempt
     // stopping before dispatch.
     const fresh = !options.retain_terminal or options.fresh_retained_id;
-    return switch (err) {
-        error.CatalogGenerationChanged => if (fresh) error.PreDispatchCatalogGenerationChanged else err,
-        // A routing deadline before the first dispatch cannot leave a
-        // pending mutation. A resumed request may have an earlier decision.
-        error.Timeout, error.DeadlineExceeded => if (fresh) error.PreDispatchDecisionAdmissionUnavailable else err,
-        error.CatalogRouteFenceUnsupported,
-        error.CatalogRoutingSnapshotTimeout,
-        error.CatalogRoutingUnavailable,
-        error.CatalogProjectionRefreshRequired,
-        error.MetadataSnapshotHeadMismatch,
-        error.ReadUnavailable,
-        error.StorageReadTemporarilyUnavailable,
-        error.GroupLeaderUnavailable,
-        error.LeaderUnavailable,
-        error.NotLeader,
-        => if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable,
-        else => err,
-    };
+    return @import("../replication/write_outcome.zig").preDispatchRoutingError(err, fresh);
 }
 
 fn routeSpecialParticipants(

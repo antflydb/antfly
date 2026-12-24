@@ -48,8 +48,7 @@ else
 const doc_set = @import("antfly_local_sources").storage_db_doc_set;
 const doc_identity = if (control_only_storage_sources) struct {} else @import("antfly_local_sources").storage_db_doc_identity;
 const db_embedder = if (control_only_storage_sources) struct {} else @import("antfly_local_sources").storage_db_enrichment_embedder;
-const hot_standby_public_gate_state = @import("../storage/hot_standby/public_gate_state.zig");
-const hot_standby_read_gate_mod = @import("../replication/hot_standby/read_gate.zig");
+const read_admission_mod = @import("../replication/read_admission.zig");
 const hot_standby_standby_mod = @import("../replication/hot_standby/standby.zig");
 const storage_schema = @import("antfly_local_sources").storage_schema;
 const dynamic_field_capability = @import("antfly_local_sources").storage_db_dynamic_field_capability;
@@ -98,10 +97,7 @@ else
 const aggregation_contract = @import("antfly_local_sources").storage_db_aggregations_contract;
 const table_read_graph = @import("table_reads/graph.zig");
 
-fn earliestDeadline(a: ?u64, b: ?u64) ?u64 {
-    if (a) |left| return if (b) |right| @min(left, right) else left;
-    return b;
-}
+const earliestDeadline = read_admission_mod.earliestDeadline;
 
 fn catalogRouteFenceForGroup(
     alloc: std.mem.Allocator,
@@ -1533,26 +1529,7 @@ pub const GraphReadBarrier = struct {
     }
 };
 
-pub const HotStandbyReadGate = union(enum) {
-    standby: *const hot_standby_standby_mod.Standby,
-    shared: *const hot_standby_public_gate_state.State,
-
-    pub fn check(self: HotStandbyReadGate, consistency: raft_mod.ReadConsistency) !void {
-        const request = hot_standby_read_gate_mod.Request{
-            .consistency = switch (consistency) {
-                .stale => .stale_ok,
-                .leader_lease, .read_index => .primary,
-            },
-        };
-        switch (self) {
-            .shared => |state| try state.checkRead(request),
-            .standby => |standby| {
-                const decision = try hot_standby_read_gate_mod.evaluateStandby(standby, request);
-                try decision.requireLocalRead();
-            },
-        }
-    }
-};
+pub const HotStandbyReadGate = read_admission_mod.HotStandbyReadGate;
 
 pub const ResidentDbLease = struct {
     ptr: *anyopaque,
@@ -3298,18 +3275,7 @@ pub const BoundTableReadSource = struct {
     }
 };
 
-const ProvisionedConsistencyRequest = union(enum) {
-    search: db_mod.types.SearchRequest,
-    lookup: struct {
-        key: []const u8,
-        opts: db_mod.types.LookupOptions,
-    },
-    scan: struct {
-        from_key: []const u8,
-        to_key: []const u8,
-        opts: db_mod.types.ScanOptions,
-    },
-};
+const ProvisionedConsistencyRequest = read_admission_mod.Request;
 
 fn queryRoutingDeadline(catalog: table_catalog.CatalogSource, req: db_mod.types.SearchRequest) ?u64 {
     return catalog.deadlineFrom(.{ .deadline_ns = req.execution_deadline_ns });
@@ -3347,30 +3313,7 @@ fn provisionedConsistencyDeadline(catalog: table_catalog.CatalogSource, request:
     };
 }
 
-fn prepareProvisionedGroupConsistency(
-    read_safety_barrier: raft_mod.ReadSafetyBarrier,
-    group_id: u64,
-    request: ProvisionedConsistencyRequest,
-    consistency: raft_mod.ReadConsistency,
-    fallback_to_stale_on_not_leader: bool,
-) !void {
-    const reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
-    (switch (request) {
-        .search => |req| reads.reads.prepareSearchWithConsistency(group_id, req, consistency),
-        .lookup => |lookup| reads.reads.prepareLookupWithConsistency(group_id, lookup.key, lookup.opts, consistency),
-        .scan => |scan| reads.reads.prepareScanWithConsistency(group_id, scan.from_key, scan.to_key, scan.opts, consistency),
-    }) catch |err| switch (err) {
-        error.NotLeader => {
-            if (!fallback_to_stale_on_not_leader or consistency == .stale) return err;
-            switch (request) {
-                .search => |req| try reads.reads.prepareSearchWithConsistency(group_id, req, .stale),
-                .lookup => |lookup| try reads.reads.prepareLookupWithConsistency(group_id, lookup.key, lookup.opts, .stale),
-                .scan => |scan| try reads.reads.prepareScanWithConsistency(group_id, scan.from_key, scan.to_key, scan.opts, .stale),
-            }
-        },
-        else => return err,
-    };
-}
+const prepareProvisionedGroupConsistency = read_admission_mod.prepareGroup;
 
 /// Quorum synchronization is independent of primary-row authorization. An
 /// empty-key lookup is not an admission primitive on an RLS-protected table.
@@ -4875,14 +4818,10 @@ pub const ProvisionedTableReadSource = struct {
         // that is waiting on it. Multi-range barriers remain bounded-parallel
         // so removing that cycle does not serialize distributed reads.
         if (consistency == .stale or group_ids.len == 0) return;
-        const strict_relational = request == .scan and request.scan.opts.isRelational();
-        // A legacy provider may lack an absence proof. That does not
-        // authorize returning a stale positive result (such as a grant).
-        const allow_stale_fallback = !strict_relational and consistency == .leader_lease;
         const plan = planFanout(.query, self.io_impl, group_ids.len);
         if (!plan.parallel) {
             for (group_ids) |group_id| {
-                prepareProvisionedGroupConsistency(self.read_safety_barrier, group_id, request, consistency, allow_stale_fallback) catch |err| {
+                prepareProvisionedGroupConsistency(self.read_safety_barrier, group_id, request, consistency, true) catch |err| {
                     if (request == .lookup and @import("antfly_local_sources").storage_db_types.write_stall_trace.enabled())
                         std.log.info("antfly_stall_point group={d} phase=routed_read_barrier consistency={s} err={s} at_ns={d}", .{ group_id, @tagName(consistency), @errorName(err), platform_time.monotonicNs() });
                     return err;
@@ -4901,9 +4840,8 @@ pub const ProvisionedTableReadSource = struct {
                 group_id: u64,
                 request_inner: *const ProvisionedConsistencyRequest,
                 consistency_inner: raft_mod.ReadConsistency,
-                allow_stale: bool,
             ) void {
-                prepareProvisionedGroupConsistency(read_safety_barrier, group_id, request_inner.*, consistency_inner, allow_stale) catch |err| {
+                prepareProvisionedGroupConsistency(read_safety_barrier, group_id, request_inner.*, consistency_inner, true) catch |err| {
                     slot.* = err;
                 };
             }
@@ -4914,7 +4852,7 @@ pub const ProvisionedTableReadSource = struct {
             const end = @min(start + plan.width, group_ids.len);
             var group: std.Io.Group = .init;
             for (group_ids[start..end], start..end) |group_id, i| {
-                group.async(self.io_impl.?.io(), Fiber.run, .{ self.read_safety_barrier, &errors[i], group_id, &request, consistency, allow_stale_fallback });
+                group.async(self.io_impl.?.io(), Fiber.run, .{ self.read_safety_barrier, &errors[i], group_id, &request, consistency });
             }
             try group.await(self.io_impl.?.io());
             for (errors[start..end]) |maybe_err| if (maybe_err) |err| return err;
