@@ -794,6 +794,7 @@ def _create_cluster_table_when_admitted(
                     and payload.get("retryable") is True
                 ) or last_response.text.strip() in {
                     "metadata cluster upgrade in progress; retry later",
+                    "catalog index names are being published; retry later",
                     "metadata mutation deadline exceeded before admission; retry later",
                 }
             if not retryable:

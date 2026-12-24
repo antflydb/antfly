@@ -608,6 +608,7 @@ def _create_not_admitted():
     [
         _create_not_admitted()[1],
         b"metadata cluster upgrade in progress; retry later",
+        b"catalog index names are being published; retry later",
         b"metadata mutation deadline exceeded before admission; retry later",
     ],
 )

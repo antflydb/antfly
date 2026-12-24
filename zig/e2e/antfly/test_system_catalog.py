@@ -3005,12 +3005,15 @@ def _assert_table_restore(api, *, cluster=None, scoped=True, long_names=False):
     destination = "destination".ljust(255, "a") if long_names else "destination"
     if scoped:
         api.post(f"/databases/{database}", {})
-    path = f"/databases/{database}/namespaces/public/tables" if scoped else "/tables"
-    api.post(
-        path + "/source",
-        {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}},
-    )
-    if cluster is not None:
+    namespace = f"/databases/{database}/namespaces/public" if scoped else ""
+    path = namespace + "/tables"
+    definition = {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}}
+    if cluster is None:
+        api.post(path + "/source", definition)
+    else:
+        _create_cluster_table_when_admitted(
+            cluster, api.s, "source", definition, namespace_path=namespace
+        )
         read_committed_document(api, path + "/source/documents/probe", 404)
     api.post(
         path + "/source/batch",
