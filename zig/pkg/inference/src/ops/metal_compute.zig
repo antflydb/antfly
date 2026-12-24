@@ -622,6 +622,17 @@ fn enableActiveDecodeFrame() bool {
     return !getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_DECODE_FRAME");
 }
 
+/// How many layers of a pipelined decode step are committed before the step
+/// ahead of it has been waited for. The host needs 0.3 to 0.4 ms between
+/// seeing one frame finish and the next one starting on the device (M4 Max);
+/// four layers of the smallest decoder served here run longer than that, and
+/// a step whose token turns out to end the request wastes no more.
+/// `ANTFLY_METAL_PIPELINED_DECODE_HEAD_LAYERS=0` holds the whole step back.
+fn pipelinedDecodeHeadLayers() usize {
+    const value = platform.env.getenv("ANTFLY_METAL_PIPELINED_DECODE_HEAD_LAYERS") orelse return 4;
+    return std.fmt.parseInt(usize, value, 10) catch 4;
+}
+
 fn sampledNucleusFramePhaseSupported(phase: backend_contracts.DecoderRuntimeDecodePhase) bool {
     return switch (phase) {
         .full, .submit_only, .step => true,
@@ -37095,7 +37106,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer if (ple_vectors_mt) |*tensor| tensor.deinit();
 
         const item = request.items[0];
+        const head_layers = if (request.phase == .step) pipelinedDecodeHeadLayers() else 0;
         for (request.layers, 0..) |layer, layer_index| {
+            // A step encoded behind the frame in flight hands its first
+            // layers over now. They start the moment that frame finishes and
+            // run while the host reads its token and commits the rest, so the
+            // device does not sit idle between two steps.
+            if (head_layers != 0 and layer_index == head_layers) decoderRuntimeStreamFrameAheadOp(ctx);
             const head_dim = layer.head_dim;
             const kv_dim = layer.kv_heads * head_dim;
             const attention_input_size = request.num_attention_heads * head_dim;

@@ -1462,6 +1462,8 @@ typedef void (*antfly_metal_prepared_use_callback)(void *);
     antfly_metal_prepared_use_callback _uncertain_use;
     _Atomic(bool) _submitted;
     _Atomic(bool) _released;
+    // The command buffer whose completion releases the use: the frame's last.
+    _Atomic(void *) _owner;
 }
 - (void)releaseCompletedUse;
 - (void)cancelUnsubmittedUse;
@@ -2726,6 +2728,8 @@ typedef struct antfly_metal_decode_runtime {
     uint64_t active_frame_streamed_mark;
     uint64_t frame_stream_count;
     bool active_frame_streamable;
+    bool active_frame_prepared;
+    bool active_frame_fast_prepared;
     uint64_t last_frame_gpu_nanos;
     id<MTLCounterSet> stage_timestamp_counter_set;
     antfly_metal_stage_timing_snapshot stage_timing;
@@ -3241,6 +3245,31 @@ int antfly_metal_slot_mutation_needs_drain(antfly_metal_decode_runtime *runtime)
 }
 
 
+// Release `use` when `command_buffer` completes. A streamed frame attaches
+// its uses again to the command buffer its later commands land in; the
+// earlier one then completes without releasing them.
+static void antfly_metal_prepared_use_attach(AntflyMetalPreparedUse *use, id<MTLCommandBuffer> command_buffer) {
+    void *context = use->_context;
+    antfly_metal_prepared_use_callback uncertain_use = use->_uncertain_use;
+    atomic_store_explicit(&use->_owner, (__bridge void *)command_buffer, memory_order_release);
+    [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        // Metal also invokes these blocks when a never-submitted CB is
+        // disposed, with NotEnqueued status. Explicit cancel already proved
+        // no submission and retired the independent use. A duplicate terminal
+        // callback must not turn that known cancellation into uncertainty or
+        // release the payload twice. Unknown live/submitted uses still fail
+        // closed below.
+        if (atomic_load_explicit(&use->_released, memory_order_acquire)) return;
+        if (atomic_load_explicit(&use->_owner, memory_order_acquire) != (__bridge void *)buffer) return;
+        if (buffer.status != MTLCommandBufferStatusCompleted && buffer.status != MTLCommandBufferStatusError) {
+            fprintf(stderr, "metal_prepared_use: nonterminal_completed_handler context=%p status=%ld\n", context, (long)buffer.status);
+            uncertain_use(context);
+            abort();
+        }
+        [use releaseCompletedUse];
+    }];
+}
+
 int antfly_metal_frame_retain_prepared_use(
     antfly_metal_decode_runtime *runtime,
     void *context,
@@ -3275,21 +3304,7 @@ int antfly_metal_frame_retain_prepared_use(
     use->_uncertain_use = uncertain_use;
     retain_use(context);
     atomic_store_explicit(&use->_released, false, memory_order_release);
-    [runtime->active_frame_cb addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-        // Metal also invokes these blocks when a never-submitted CB is
-        // disposed, with NotEnqueued status. Explicit cancel already proved
-        // no submission and retired the independent use. A duplicate terminal
-        // callback must not turn that known cancellation into uncertainty or
-        // release the payload twice. Unknown live/submitted uses still fail
-        // closed below.
-        if (atomic_load_explicit(&use->_released, memory_order_acquire)) return;
-        if (buffer.status != MTLCommandBufferStatusCompleted && buffer.status != MTLCommandBufferStatusError) {
-            fprintf(stderr, "metal_prepared_use: nonterminal_completed_handler context=%p status=%ld\n", context, (long)buffer.status);
-            uncertain_use(context);
-            abort();
-        }
-        [use releaseCompletedUse];
-    }];
+    antfly_metal_prepared_use_attach(use, runtime->active_frame_cb);
     CFArrayAppendValue(uses, (__bridge const void *)use);
     return 0;
 }
@@ -82729,6 +82744,8 @@ static int antfly_metal_decode_runtime_begin_frame_internal(
         antfly_metal_snapshot_lighton_frame_policy(runtime);
         antfly_metal_publish_active_frame(runtime, cb);
         runtime->active_frame_streamable = !prepared_request;
+        runtime->active_frame_prepared = prepared_request;
+        runtime->active_frame_fast_prepared = use_fast_prepared_frame;
         runtime->active_frame_streamed_mark = 0;
         runtime->active_frame_encode_started_nanos = antfly_metal_clock_monotonic_nanos();
         runtime->active_frame_trace_begin = antfly_metal_trace_frame_lifecycle_enabled()
@@ -82841,21 +82858,35 @@ int antfly_metal_decode_runtime_stream_active_frame(antfly_metal_decode_runtime 
     id<MTLCommandBuffer> cb = runtime->active_frame_cb;
     // A frame begun behind a submitted one streams only for a caller that
     // asked to run ahead of it.
-    if (cb == nil || !runtime->active_frame_streamable ||
-        (runtime->submitted_frame_cb != nil && !runtime->stream_ahead_of_submitted_frame)) return 0;
-    // Prepared uses, stage samples and encoder timing each belong to the
-    // frame's one command buffer.
-    if (runtime->active_frame_prepared_uses != NULL || runtime->active_stage_sample.selected != 0 ||
+    if (cb == nil || (runtime->submitted_frame_cb != nil && !runtime->stream_ahead_of_submitted_frame)) return 0;
+    // A prepared frame hands over only its head, once, to a caller running
+    // ahead of the frame in flight; its uses move to the command buffer
+    // that takes the rest.
+    const bool prepared_head = runtime->active_frame_prepared && runtime->submitted_frame_cb != nil &&
+        runtime->stream_ahead_of_submitted_frame && runtime->active_frame_streamed_cbs == nil;
+    if (!runtime->active_frame_streamable && !prepared_head) return 0;
+    if (runtime->active_frame_prepared_uses != NULL && !prepared_head) return 0;
+    // Stage samples and encoder timing each belong to the frame's one
+    // command buffer.
+    if (runtime->active_stage_sample.selected != 0 ||
         runtime->workload_profile_active != 0 || antfly_metal_encoder_timing_enabled()) return 0;
     const uint64_t mark = antfly_metal_active_frame_encoded_mark(runtime);
     if (runtime->active_planned_compute_encoder == nil && mark == runtime->active_frame_streamed_mark) return 0;
     @autoreleasepool {
-        id<MTLCommandBuffer> next = antfly_metal_new_command_buffer(runtime->queue, "antfly_metal_decode_runtime_stream_active_frame");
+        id<MTLCommandBuffer> next = runtime->active_frame_fast_prepared
+            ? antfly_metal_new_fast_prepared_command_buffer(runtime, "antfly_metal_decode_runtime_stream_active_frame")
+            : antfly_metal_new_command_buffer(runtime->queue, "antfly_metal_decode_runtime_stream_active_frame");
         if (next == nil) return 0;
         next.label = @"antfly_metal_decode_runtime_frame";
         if (runtime->active_frame_streamed_cbs == nil) runtime->active_frame_streamed_cbs = [NSMutableArray new];
         if (runtime->active_frame_streamed_cbs == nil) return 0;
         antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
+        if (runtime->active_frame_prepared_uses != NULL) {
+            CFArrayRef uses = runtime->active_frame_prepared_uses;
+            for (CFIndex i = 0; i < CFArrayGetCount(uses); ++i) {
+                antfly_metal_prepared_use_attach((__bridge AntflyMetalPreparedUse *)CFArrayGetValueAtIndex(uses, i), next);
+            }
+        }
         antfly_metal_commit(cb);
         [runtime->active_frame_streamed_cbs addObject:cb];
         {

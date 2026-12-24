@@ -50145,6 +50145,113 @@ test "metal prepared frame uses the shared lifecycle and profiling forces fallba
     try workloadProfileEnd(runtime);
 }
 
+test "metal prepared frame hands its head over behind the frame in flight and keeps its uses to the end" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    const Use = struct {
+        retained: std.atomic.Value(u32) = .init(0),
+        released: std.atomic.Value(u32) = .init(0),
+        uncertain: std.atomic.Value(u32) = .init(0),
+
+        fn retain(raw: *anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.retained.fetchAdd(1, .seq_cst);
+        }
+        fn release(raw: *anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.released.fetchAdd(1, .seq_cst);
+        }
+        fn uncertainUse(raw: *anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.uncertain.fetchAdd(1, .seq_cst);
+        }
+    };
+
+    const hidden_size: usize = 32;
+    const weight = try std.testing.allocator.alloc(f32, hidden_size);
+    defer std.testing.allocator.free(weight);
+    @memset(weight, 1.0);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_rms_norm(runtime, 0, weight.ptr, hidden_size));
+    const input = try std.testing.allocator.alloc(f32, hidden_size);
+    defer std.testing.allocator.free(input);
+    for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i + 1));
+    const shape = [_]i32{ 1, @intCast(hidden_size) };
+    var input_tensor = try testDeviceTensorFromSlice(runtime, input, &shape);
+    defer input_tensor.deinit();
+    var head_out = try MetalTensor.deviceAllocate(runtime, hidden_size * @sizeOf(f32), .private, &shape);
+    defer head_out.deinit();
+    var tail_out = try MetalTensor.deviceAllocate(runtime, hidden_size * @sizeOf(f32), .private, &shape);
+    defer tail_out.deinit();
+
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_set_whisper_pipelined_frames(runtime, 1));
+    defer _ = antfly_metal_decode_runtime_set_whisper_pipelined_frames(runtime, 0);
+
+    // Without a frame in flight a prepared frame stays whole.
+    try beginPreparedFrame(runtime);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rms_norm_device(runtime, 0, input_tensor.deviceHandle(), input_tensor.deviceByteOffset(), hidden_size, 1e-5, head_out.deviceHandle(), head_out.deviceByteOffset()));
+    _ = antfly_metal_decode_runtime_set_stream_ahead_of_submitted_frame(runtime, 1);
+    defer _ = antfly_metal_decode_runtime_set_stream_ahead_of_submitted_frame(runtime, 0);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_stream_active_frame(runtime));
+    try submitFrame(runtime);
+
+    // Behind it, the next prepared frame hands over what it has encoded,
+    // once, and its use stays held until the frame's last command buffer.
+    var use = Use{};
+    try beginPreparedFrame(runtime);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_frame_retain_prepared_use(runtime, &use, Use.retain, Use.release, Use.uncertainUse));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rms_norm_device(runtime, 0, head_out.deviceHandle(), head_out.deviceByteOffset(), hidden_size, 1e-5, tail_out.deviceHandle(), tail_out.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_stream_active_frame(runtime));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rms_norm_device(runtime, 0, tail_out.deviceHandle(), tail_out.deviceByteOffset(), hidden_size, 1e-5, head_out.deviceHandle(), head_out.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_stream_active_frame(runtime));
+    try waitFrame(runtime);
+    // The head runs right behind the first frame; give it time to finish.
+    try std.Io.sleep(std.testing.io, .fromMilliseconds(50), .awake);
+    try std.testing.expectEqual(@as(u32, 1), use.retained.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 0), use.released.load(.seq_cst));
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    var waited: usize = 0;
+    while (use.released.load(.seq_cst) == 0 and waited < 200) : (waited += 1) try std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
+    try std.testing.expectEqual(@as(u32, 1), use.released.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 0), use.uncertain.load(.seq_cst));
+
+    // A frame cancelled after its head went out waits for the head and
+    // releases its use without having submitted the rest.
+    var cancelled = Use{};
+    try beginPreparedFrame(runtime);
+    try submitFrame(runtime);
+    try beginPreparedFrame(runtime);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_frame_retain_prepared_use(runtime, &cancelled, Use.retain, Use.release, Use.uncertainUse));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rms_norm_device(runtime, 0, input_tensor.deviceHandle(), input_tensor.deviceByteOffset(), hidden_size, 1e-5, tail_out.deviceHandle(), tail_out.deviceByteOffset()));
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_decode_runtime_stream_active_frame(runtime));
+    try waitFrame(runtime);
+    try cancelFrame(runtime);
+    try std.testing.expectEqual(@as(u32, 1), cancelled.released.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 0), cancelled.uncertain.load(.seq_cst));
+    try std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake);
+    try std.testing.expectEqual(@as(u32, 1), cancelled.released.load(.seq_cst));
+
+    // The head computed what the whole frame would have.
+    const head_host = try std.testing.allocator.alloc(f32, hidden_size);
+    defer std.testing.allocator.free(head_host);
+    const expected_host = try std.testing.allocator.alloc(f32, hidden_size);
+    defer std.testing.allocator.free(expected_host);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, tail_out.deviceHandle(), tail_out.deviceByteOffset(), @ptrCast(head_host.ptr), hidden_size * @sizeOf(f32)));
+    try beginFrame(runtime);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_rms_norm_device(runtime, 0, input_tensor.deviceHandle(), input_tensor.deviceByteOffset(), hidden_size, 1e-5, head_out.deviceHandle(), head_out.deviceByteOffset()));
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, head_out.deviceHandle(), head_out.deviceByteOffset(), @ptrCast(expected_host.ptr), hidden_size * @sizeOf(f32)));
+    try std.testing.expectEqualSlices(f32, expected_host, head_host);
+}
+
 test "metal native decoder runtime frame API batches device ops into one command buffer" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
