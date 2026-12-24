@@ -588,7 +588,7 @@ class ArchiveRecovery:
                 remaining_seconds(self.args.deadline)
 
             confirm()
-            evidence = self.restore(archive, confirm)
+            evidence = self._restore_files(archive, archive.parent)
             # Cleanup can take longer than a keyring rotation on a large
             # restore. Drop only the two disposable files checked above.
             disposable = (archive, archive.parent / "recovered.aflite")
@@ -596,14 +596,30 @@ class ArchiveRecovery:
         remaining_seconds(self.args.deadline)
         if not current_generations(external):
             raise VerificationError("recovery inputs changed during scratch cleanup")
+        # The version, retention window or recovery identity can change
+        # while large scratch trees are deleted. Do the final remote read
+        # here, then recheck the local pins across that round trip.
+        confirm()
+        if not current_generations(external):
+            raise VerificationError(
+                "archive or keyrings changed during final provider verification"
+            )
         remaining_seconds(self.args.deadline)
         return {**report, **evidence}
 
     def restore(self, archive, confirm_provider, *, work=None):
+        evidence = self._restore_files(
+            archive, work if work is not None else archive.parent
+        )
+        confirm_provider()
+        self.check_inputs()
+        return evidence
+
+    def _restore_files(self, archive, work):
         self.check_inputs()
         inputs = (
             self.args,
-            work if work is not None else archive.parent,
+            work,
             archive,
             self.archive_keyring,
             self.destination_keyring,
@@ -612,10 +628,7 @@ class ArchiveRecovery:
             evidence = restore_lite_archive(*inputs, self.observed)
         else:
             evidence = restore_managed_archive(*inputs, *self.checks, self.observed)
-        # Local recovery can outlive a provider retention window. Conversely
-        # the final provider round trip can span a local keyring rotation.
         remaining_seconds(self.args.deadline)
-        confirm_provider()
         if not current_generations(self.observed):
             raise VerificationError(
                 "archive or keyrings changed, recovery checks changed, executable changed, or destination replaced during verification"

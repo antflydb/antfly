@@ -246,6 +246,13 @@ class AwsEncryptionTest(unittest.TestCase):
                 replacement.touch()
                 replacement.replace(destination)
 
+            def confirm_session(*_):
+                # A second identity read must cover scratch cleanup too.
+                staged = list(root.glob("antfly-s3-*"))
+                self.assertEqual(len(staged), int(confirm.call_count == 1))
+                if confirm.call_count == 1 + late:
+                    replace_keyring()
+
             for managed, late in (
                 (False, False),
                 (False, True),
@@ -268,11 +275,7 @@ class AwsEncryptionTest(unittest.TestCase):
                     ) as confirm,
                     patch(
                         "verify_aws_storage_encryption.confirm_recovery_identity",
-                        side_effect=lambda *_: (
-                            replace_keyring()
-                            if confirm.call_count == 1 + late
-                            else None
-                        ),
+                        side_effect=confirm_session,
                     ),
                     patch(
                         "recovery.drills.load_managed_recovery_checks",

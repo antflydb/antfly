@@ -2780,3 +2780,64 @@ def test_fleet_inventory_rechecks_active_envelopes():
     ]
     with pytest.raises(ValueError, match="active dependencies changed"):
         managed._collect("docs", table, secret, {})
+
+
+@pytest.mark.parametrize("fault", ["writer", "sync", "replace"])
+def test_fleet_admits_durable_member_receipts_before_open(tmp_path, monkeypatch, fault):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    control = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=call("--dry-run")["plan_sha256"],
+        phase="running",
+        cursor=0,
+        pending=True,
+        pending_rows=2,
+    )
+    path = state / "fleet.json"
+    original = lifecycle._checkpoint_bytes(control, (tmp_path / "secret").read_bytes())
+    path.write_bytes(original)
+    path.chmod(0o600)
+    child = state / "members"
+    child.mkdir(mode=0o700)
+    current = child / "0.json"
+    # A lost reply left the active member one page ahead of the coordinator.
+    fleet_receipt(tmp_path, "left", current, phase="copying", rows=4)
+    step = Mock(return_value=dict(phase="copying", rows=4))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    sync = os.fsync
+
+    def interrupt(fd):
+        if os.path.samestat(os.fstat(fd), child.stat()):
+            if fault == "sync":
+                raise OSError("member directory sync interrupted")
+            replacement = tmp_path / "replacement"
+            fleet_receipt(tmp_path, "left", replacement, phase="copying", rows=4)
+            replacement.replace(current)
+        sync(fd)
+
+    if fault == "writer":
+        fd = os.open(child, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for flags in ((), ("--dry-run",)):
+                with pytest.raises(BlockingIOError):
+                    call(*flags)
+        finally:
+            os.close(fd)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", interrupt)
+            assert call("--dry-run")["targets"][0]["progress"]["rows"] == 4
+            with pytest.raises(
+                OSError if fault == "sync" else ValueError,
+                match="member directory sync interrupted|fleet member checkpoint changed",
+            ):
+                call()
+    step.assert_not_called()
+    assert path.read_bytes() == original
+    assert call()["pending_rows"] == 4
+    step.assert_called_once()

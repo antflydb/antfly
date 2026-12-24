@@ -313,6 +313,34 @@ def test_gcs_staged_download_must_survive_provider_recheck(
     assert not list((tmp_path / "scratch").iterdir())
 
 
+def test_gcs_rechecks_object_after_scratch_cleanup(
+    tmp_path, capsys, provider, monkeypatch
+):
+    temporary = drills.tempfile.TemporaryDirectory
+
+    @contextmanager
+    def cleanup(**kwargs):
+        with temporary(**kwargs) as directory:
+            yield directory
+        provider.changes = {"softDeleteTime": "2026-05-03T12:00:00Z"}
+
+    monkeypatch.setattr(drills.tempfile, "TemporaryDirectory", cleanup)
+    monkeypatch.setattr(drills, "restore_lite_archive", lambda *_: {"lite_restore": {}})
+    args = arguments(
+        tmp_path,
+        provider.payload,
+        keyring(tmp_path, "archive"),
+        keyring(tmp_path, "destination"),
+    )
+    assert gcs.main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert "metadata changed" in report["reason"]
+    assert "lite_restore" not in report
+    assert provider.downloads == 1
+    assert not list((tmp_path / "scratch").iterdir())
+
+
 @pytest.mark.parametrize(
     "fault",
     [

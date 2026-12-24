@@ -372,7 +372,8 @@ def run(argv=None):
 
         cursor = progress["cursor"]
         phase = progress["phase"]
-        peers, receipts = _admit_members(members, progress, cancel=args.cancel)
+        with lifecycle.admit_checkpoint_set(child, info, dry_run=args.dry_run):
+            peers, receipts = _admit_members(members, progress, cancel=args.cancel)
         if (
             kind == "migrate"
             and progress is not initial

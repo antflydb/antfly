@@ -379,6 +379,34 @@ class CheckpointPin:
         )
 
 
+@contextmanager
+def admit_checkpoint_set(directory, expected, *, dry_run):
+    """Read a fleet's member receipts under the publishers' directory lock."""
+    if expected is None:
+        # An initial preview has no member directory to create or sync.
+        _require(dry_run, "missing fleet checkpoint directory")
+        yield
+        return
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        _require(
+            os.path.samestat(os.fstat(fd), expected), "fleet member directory changed"
+        )
+        yield
+        # The previous process may have lost a reply after renaming a receipt
+        # but before syncing its parent. Confirm the whole cut once before
+        # opening even the first store. The caller rechecks every pin on exit.
+        if not dry_run:
+            os.fsync(fd)
+        _require(
+            os.path.samestat(directory.lstat(), expected),
+            "fleet member directory changed",
+        )
+    finally:
+        os.close(fd)
+
+
 class LockedCheckpoint:
     """Bind one cursor to its loaded generation under a caller-held directory lock."""
 
