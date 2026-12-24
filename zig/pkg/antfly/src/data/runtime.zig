@@ -8467,6 +8467,24 @@ pub const DataServer = struct {
             const alloc = arena.allocator();
             const result = job.decision;
             const committed = result.phase == .committed;
+            // A co-located leader can finish a follower directly without
+            // crossing the qualification fixture's HTTP fault proxy. Decline
+            // only a recovery delivery before proposing it. Never park a
+            // worker, change the decision or bypass retry admission on heal.
+            if (trace_statement_rounds and committed and action == .resolve and group != result.groups[0]) {
+                if (std.c.getenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY")) |marker| {
+                    const runtime = job.server.backend_runtime orelse return error.BackendRuntimeIoUnavailable;
+                    const io = runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
+                    const held = held: {
+                        std.Io.Dir.accessAbsolute(io, std.mem.span(marker), .{}) catch |err| switch (err) {
+                            error.FileNotFound => break :held false,
+                            else => return err,
+                        };
+                        break :held true;
+                    };
+                    if (held) return error.ReadUnavailable;
+                }
+            }
             var request = antfly.db.types.BatchRequest{ .sync_level = .write };
             request.transaction = switch (action) {
                 .resolve => .{ .resolve = .{ .txn_id = job.id, .status = if (committed) .committed else .aborted, .commit_version = result.timestamp, .statement_abort_group = if (committed) 0 else result.groups[0] } },

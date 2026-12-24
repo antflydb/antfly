@@ -99,8 +99,19 @@ def test_seed_retirement_tracks_aborted_attempts(tmp_path):
     reason="requires the opt-in timeline qualification binary",
 )
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
-def test_hourly_committed_participant_loss(debt_cluster, owner_link_fault):
-    exercise_participant_loss(debt_cluster, owner_link_fault)
+def test_hourly_committed_participant_loss(
+    request, owner_link_fault, tmp_path, monkeypatch
+):
+    # Set the marker path before any of the disposable voters start. The
+    # proxy covers foreground delivery, while a co-located recovery worker
+    # can deliver directly after the coordinator's durable commit.
+    marker = tmp_path / "hold-participant-recovery"
+    monkeypatch.setenv("ANTFLY_TEST_HOLD_PARTICIPANT_RECOVERY", str(marker))
+    cluster = request.getfixturevalue("debt_cluster")
+    try:
+        exercise_participant_loss(cluster, owner_link_fault, marker=marker)
+    finally:
+        marker.unlink(missing_ok=True)
 
 
 @pytest.mark.skipif(
@@ -201,7 +212,7 @@ def orphan_prepare(cluster, fault, url, docs, voters, frontend, verify_seed):
 
 
 def exercise_participant_loss(
-    cluster, owner_link_fault, *, disjoint=False, cut="commit"
+    cluster, owner_link_fault, *, disjoint=False, cut="commit", marker=None
 ):
     name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
@@ -288,6 +299,8 @@ def exercise_participant_loss(
                 for index in range(len(urls)):
                     assert verify(index, first) >= baseline
                 return
+            if marker is not None:
+                marker.touch(exist_ok=False)
             gate.hold_commit(
                 name,
                 {key: {"at": second} for key in keys},
@@ -347,7 +360,9 @@ def exercise_participant_loss(
                     }
 
                 assert wait_until(replaced, timeout_s=60, interval_s=0.25)
+                assert (gate.debt, b"retire") not in gate.terminals()
                 owner_link_fault.heal()
+                marker.unlink()
                 # Never resubmit the batch. The original terminal identity must
                 # retire on the surviving quorum before the old owner returns.
                 assert wait_until(

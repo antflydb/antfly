@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1480 passed 569/569 timeline reads across 200 replacements. Main returned five mixed histograms. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1477 and 1478 hit 504s. 1480 with shared descriptors passed both enabled runs under competing load. | Resolve baseline comparison failures and qualify release settings. |
-| Bounded readers with writer progress | 1469 retired all 1,224 decisions before merge. 1481 showed lower isolated write throughput with migration on. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | 1492 passed 592/592 optimized timeline reads across 200 replacements. Main returned seven mixed histograms. | Repeat after integration and verify revocation. |
+| No avoidable search failures | 1490–1493 passed all candidate reads. Main failed and competing builds invalidated timing. | Resolve baseline comparison failures and qualify release settings. |
+| Bounded readers with writer progress | 1495 retired all 1,224 decisions. Peak combined RSS 1.64 GiB. Isolated write cost remains open. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
@@ -924,6 +924,54 @@ and 20 writes. Host load ranged from 27 to 43 on 14 CPUs.
   probes and three background recovery read deferrals in 1491.
   Qualify mounted and multi-server traffic where some leaders receive
   no local commit hint. Verify overhead under optimized sustained load.
+
+### Optimized comparison at d3a4dd1333
+
+- [x] Ran 1492 with `--size medium --optimized` and 1493 with
+  `--size medium --optimized --isolated --reuse <1492-directory>`.
+  Upstream a34bfab879, Zig 0.17.0, arm64 macOS, 16 shards, 12k rows.
+  Both orders used fresh clusters. All builds used `--release=fast
+  -Dstrip=true -j1`. Competing Zig processes invalidated both timing
+  gates. The observations below are diagnostic only.
+
+| Workload | Timeline | Correct reads / attempted | Reads/s | Confirmed batches/s | Write p99 ms |
+|---|---|---|---|---|---|
+| Mixed | Off | 77/77 | 3.12, 2.03 | 7.25, 7.80 | 229, 257 |
+| Mixed | Migrate | 592/592 | 14.26, 13.41 | 4.64, 4.84 | 411, 369 |
+| Isolated | Off | 800/800 | 23.17, 23.04 | 9.95, 10.85 | 145, 139 |
+| Isolated | Migrate | 800/800 | 28.15, 28.33 | 7.34, 7.25 | 222, 230 |
+
+Mixed throughput excludes requests draining after the last batch.
+Both candidate modes confirmed 100 batches per run and passed final
+sentinels. Main aborted batch four with a 503 in the first mixed run.
+The second returned seven mixed histograms and a 503 while confirming
+batch three. Neither provides a speed baseline. Main also returned two
+503s across 800 isolated reads and logged 6,643 internal query scheduling
+failures. Those are attempts, not additional failed client requests.
+
+- [ ] Measure the write cost at equal offered load on a quiet host.
+  Retain the broken controls as correctness evidence. Compare speed
+  only on workloads where every arm completed equivalent valid work.
+
+### Sustained main diagnostic at d3a4dd1333
+
+- [x] 1494 rebuilt the instrumented stripped Debug server with migration
+  and mounted migration on. Run 1495 used the ladder's final profile
+  `distributed-120000-16-20` with 1,200 replacements, 16 shards,
+  retirement, forced scan and resource sampling. All 4,336 reads
+  passed, including 184 forced scans. All 1,224 decisions retired
+  and the writer advanced by up to 12 commits during a scan. Sampled
+  peaks in KiB were 1,724,512 combined RSS, 785,204 combined disk and
+  32,800 metadata WAL. Eight WAL drops were observed. Combined RSS
+  fell from 1,192,720 KiB at retirement to 1,060,112 KiB after 60 s.
+- [ ] Timing remains unqualified. The 644.405 s mixed window yielded
+  6.73 reads/s, materialized p99 1,536 ms, scan p99 12,178 ms and
+  batch p99 1,763 ms. The 21,321 ms maximum scan spanned a host load
+  increase from 11.15 at batch 510 to 24.42 at batch 520 on 14 CPUs.
+  Correlation does not establish a cause. The server log showed 12
+  recovery jobs returning ReadUnavailable and one returning
+  RaftApplyWriterUnavailable. No client request failed. Verify the
+  recovery phase and slow scan cost under controlled load.
 
 Reproduce from the candidate with clean detached controls. The optional
 release control must match the local origin/v0.3.x ref. Only diagnostics
