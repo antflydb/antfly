@@ -13470,6 +13470,17 @@ on each call. Include each `directory.key` file in the same scope's local
 inventory. Reconciliation matches those envelope bytes to the audit before
 counting the named table generations.
 
+Managed lifecycle checkpoints bind the directory path and owner plus
+the device and inode of the root and its `embedded` directory. Rotation,
+recovery and retirement also bind the existing `embedded/tables` directory.
+Migration can create that directory and verifies the staged file separately.
+At admission and before each progress update, the fleet runner checks
+all mounted table directories for overlap with other members or the
+fleet state directory, including mounts created during migration.
+A symlink in either child position fails validation. Replacing a mount
+requires a new inspection and plan. Checkpoints from earlier PR builds
+that pinned only the outer directory cannot restart an operation.
+
 The managed lifecycle runner snapshots the plan, including the migration
 schema, before opening a table. Both `advance` and `verify` authenticate
 existing progress and check the plan digest, store, operation and phase
@@ -18228,7 +18239,7 @@ earlier copies as unverified. The last copy remained recoverable. No
 keys or retained backups were retired. This exercise used local files,
 the real SDK and CLI, and an emulated AWS KMS endpoint.
 
-For fleet plans 3–8, inventory audits of the same bucket must agree
+For fleet plans 3–9, inventory audits of the same bucket must agree
 on the S3 owner, region and default key or the GCS project and default
 key. GCS reports must also agree on the bucket creation time and
 metageneration. Historical metadata-only reports without either revision
@@ -18313,6 +18324,9 @@ receipt's declared generation length.
 The stripped macOS arm64 ReleaseFast
 CLI `15677ad39407` also passed the native Raft recovery, QuePaxa
 relational data-key rotation, and pgcrypto interoperability drills.
+The stripped Debug CLI `e1259336bb70` passed document and relational
+QuePaxa data-key rotation on encrypted APFS with catalog membership
+digests checked during rolling recovery.
 Recovery from retained cloud repositories using production IAM roles
 remains a deployment gate.
 [Encrypted-volume cluster recovery](e2e/antfly/test_encrypted_volume_recovery.py)
@@ -18320,8 +18334,9 @@ remains a deployment gate.
 
 Upgrades preserve upstream data Raft protocols 80 through 82 for split
 finalization acknowledgments, cancellation, and destination apply results.
-Protocol 83 adds OCR recovery. Context and artifact gates begin at
-protocol 98. Versions 84 through 97
+Protocols 83–86 add OCR recovery, visual descriptions, caption selection
+and content-aware OCR. Protocol 87 carries ordered seed effects. Context
+and artifact gates begin at protocol 98. Versions 88 through 97
 are reserved for advertisements from draft builds. Draft encryption
 protocols are unsupported as migration sources.
 

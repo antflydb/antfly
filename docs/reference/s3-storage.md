@@ -802,6 +802,7 @@ achievable with one voter offline. Use one rollout ID per cluster.
 {
   "rolling": {
     "tenant-a-incarnation-9": {
+      "membership_format": "catalog-groups-v1",
       "membership_sha256": "<SHA-256 of the membership export>",
       "order": ["4", "5", "6"],
       "keyrings": {
@@ -817,6 +818,17 @@ achievable with one voter offline. Use one rollout ID per cluster.
   }
 }
 ```
+
+The QuePaxa recovery drill uses `catalog-groups-v1`. Hash the two-element
+JSON array `[cluster_incarnation, groups]` with SHA-256. Use the cluster
+key from the rolling plan as the first element. Sort object keys, preserve
+array order, escape non-ASCII characters and omit whitespace. The
+[canonical encoder](../../scripts/recovery/evidence.py) implements this
+format. The verifier checks the initial group map and every planned
+transition against its own digest before the first restart. The operator
+still has to obtain the roster independently from the cluster. For an
+external membership export with an independently pinned digest, omit
+`membership_format`. Unknown formats are rejected.
 
 When the pinned membership export records a group in joint consensus,
 put its incoming voters at the top level of that group and include the
@@ -1961,13 +1973,17 @@ reviews. Neither version can clear a `native_repository` entry. Use
 version 3 or later with a pinned inventory and [complete repository
 coverage](backup-preflight.md#check-full-repository-coverage) for those
 entries, including a root whose last manifest was destroyed. Plans with
-`backup_recovery` also check signed restore observations. Cipher targets remain specific
-to each scope in all versions.
+`backup_recovery` also check signed restore observations. Cipher targets
+are scope-specific unless a version 3 or later plan also specifies
+`fleet_retiring_archive_ciphers`.
 
 Inspect `fleet.keys` for dependencies and unresolved references by key
 and `fleet.unverified_scopes` for gaps. A scope’s `audit_status` preserves
-its original verdict when fleet reconciliation changes it. Require an
-overall clear result before proceeding. The verifier cannot discover
+its original verdict when fleet reconciliation changes it. A missing
+scope or unresolved cross-scope key alias marks every fleet key and
+cipher verdict unverified. Verified matches remain visible even when
+supplemental evidence such as a tenant backup receipt is incomplete.
+Require an overall clear result before proceeding. The verifier cannot discover
 omitted scopes or identify the same key under unrelated IDs.
 
 | Audit | Required scope fields |

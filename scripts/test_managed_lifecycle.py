@@ -425,14 +425,16 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
         step(verify)
 
 
-@pytest.mark.parametrize("fault", ["plan", "ring", "store", "open_table", "after_page"])
+@pytest.mark.parametrize(
+    "fault", ["plan", "ring", "store", "embedded", "tables", "open_table", "after_page"]
+)
 def test_managed_cli_rechecks_authority_at_durable_boundaries(
     tmp_path, monkeypatch, fault
 ):
     import managed_lifecycle
 
     directory = tmp_path / "db"
-    (directory / "embedded").mkdir(parents=True)
+    (directory / "embedded/tables").mkdir(parents=True)
     secret = tmp_path / "secret"
     secret.write_bytes(secrets.token_bytes(32))
     secret.chmod(0o600)
@@ -493,6 +495,12 @@ def test_managed_cli_rechecks_authority_at_durable_boundaries(
         if fault == "store":
             directory.rename(tmp_path / "original")
             (directory / "embedded").mkdir(parents=True)
+        elif fault in ("embedded", "tables"):
+            target = directory / (
+                "embedded" if fault == "embedded" else "embedded/tables"
+            )
+            target.rename(tmp_path / "original")
+            target.mkdir()
         elif fault in ("plan", "ring"):
             target = tmp_path / fault
             replacement = tmp_path / "replacement"
@@ -1522,6 +1530,133 @@ def test_fleet_pins_inactive_receipts_across_resumed_pages(tmp_path, monkeypatch
     verify.assert_called_once()
 
 
+@pytest.mark.parametrize("boundary", ["reclaims", "coverage"])
+def test_managed_inspection_rechecks_embedded_mount(tmp_path, monkeypatch, boundary):
+    from recovery import managed
+
+    tables = tmp_path / "embedded/tables"
+    tables.mkdir(parents=True)
+    db = Mock()
+    db.pending_plaintext_migrations.return_value = []
+    db.list_tables.return_value = ["docs"]
+    af = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    monkeypatch.setattr(managed, "_collect", Mock(return_value={}))
+
+    def replace_tables(*args):
+        tables.rename(tmp_path / "old_tables")
+        tables.mkdir()
+        return {}
+
+    monkeypatch.setattr(
+        managed,
+        "_completed_reclaims" if boundary == "reclaims" else "_components",
+        replace_tables,
+    )
+    with pytest.raises(ValueError, match="store changed during inspection"):
+        managed.inspect(tmp_path, {}, secrets.token_bytes(32))
+    assert af.open.call_count == int(boundary == "coverage")
+
+
+@pytest.mark.parametrize("target", ["left/embedded", "left", "state"])
+def test_fleet_rejects_aliased_embedded_roots(tmp_path, monkeypatch, target):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    step = Mock()
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    other = tmp_path / "right/embedded"
+    other.rmdir()
+    other.symlink_to(tmp_path / target, target_is_directory=True)
+    for flags in (("--dry-run",), ()):
+        with pytest.raises(ValueError, match="independent managed storage"):
+            call(*flags)
+    step.assert_not_called()
+    assert not list(state.iterdir())
+
+
+@pytest.mark.parametrize("target", ["left/embedded/tables", "state"])
+@pytest.mark.parametrize("during_step", [False, True])
+def test_fleet_migration_checks_table_mounts(
+    tmp_path, monkeypatch, target, during_step
+):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    source = tmp_path / "source"
+    source.write_bytes(b"fixture")
+    (tmp_path / "rotate").write_text(
+        json.dumps(
+            dict(
+                operation="migrate",
+                table="docs",
+                schema={"storage_mode": "protected_document"},
+                source=str(source),
+                source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+            )
+        )
+    )
+    (tmp_path / "left/embedded/tables").mkdir()
+    right = tmp_path / "right/embedded/tables"
+    path_type = type(right)
+    original = path_type.lstat
+
+    def mount(**kwargs):
+        def mounted(path):
+            return original(tmp_path / target if path == right else path)
+
+        monkeypatch.setattr(path_type, "lstat", mounted)
+        return dict(phase="staged", rows=1, file_id="ab" * 16)
+
+    step = Mock(side_effect=mount)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    if not during_step:
+        mount()
+    with pytest.raises(ValueError, match="duplicate or nested|keep fleet state"):
+        call()
+    if during_step:
+        step.assert_called_once()
+        assert json.loads((state / "fleet.json").read_bytes())["phase"] == "planned"
+    else:
+        step.assert_not_called()
+        assert not list(state.iterdir())
+
+
+def test_fleet_approval_and_progress_bind_embedded_directory(tmp_path, monkeypatch):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    embedded = tmp_path / "right/embedded"
+    original = tmp_path / "original"
+    step = Mock()
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    preview = call("--dry-run")
+    embedded.rename(original)
+    embedded.mkdir()
+    with pytest.raises(ValueError, match="approved plan"):
+        call("--expect-plan-sha256", preview["plan_sha256"])
+    step.assert_not_called()
+    assert not list(state.iterdir())
+
+    def swap_peer(**kwargs):
+        embedded.rmdir()
+        original.rename(embedded)
+        return {"phase": "complete"}
+
+    step.side_effect = swap_peer
+    with pytest.raises(ValueError, match="store changed"):
+        call()
+    control = state / "fleet.json"
+    saved = control.read_bytes()
+    assert json.loads(saved)["phase"] == "planned"
+    for flags in (("--dry-run",), (), ("--cancel",)):
+        with pytest.raises(ValueError, match="plan changed"):
+            call(*flags)
+    assert control.read_bytes() == saved
+    step.assert_called_once()
+
+
 def test_fleet_preflight_checks_entire_roster_before_mutation(tmp_path, monkeypatch):
     import managed_fleet
 
@@ -2130,7 +2265,7 @@ def test_managed_verify_rechecks_receipt_without_progress(
     from recovery import lifecycle, managed
 
     directory = tmp_path / "db"
-    (directory / "embedded").mkdir(parents=True)
+    (directory / "embedded/tables").mkdir(parents=True)
     secret = tmp_path / "secret"
     secret.write_bytes(secrets.token_bytes(32))
     secret.chmod(0o600)
@@ -2210,7 +2345,9 @@ def test_managed_verify_rechecks_receipt_without_progress(
     with pytest.raises(ValueError, match="unexpected lifecycle checkpoint phase"):
         managed_lifecycle.run(args)
     assert not checkpoint.exists()
-    initial = lifecycle._initial(plan, kind, managed.store_identity(directory, None))
+    initial = lifecycle._initial(
+        plan, kind, managed.store_identity(directory, None, migration=kind == "migrate")
+    )
 
     def write(state):
         checkpoint.write_bytes(lifecycle._checkpoint_bytes(state, secret.read_bytes()))
@@ -2231,6 +2368,15 @@ def test_managed_verify_rechecks_receipt_without_progress(
     af.open.assert_not_called()
     state = dict(initial, phase=phase, **progress)
     write(state)
+    tables = directory / ("embedded" if kind == "migrate" else "embedded/tables")
+    tables.rename(tmp_path / "old_tables")
+    tables.mkdir()
+    for command in (args, resume):
+        with pytest.raises(ValueError, match="lifecycle store changed"):
+            managed_lifecycle.run(command)
+    af.open.assert_not_called()
+    tables.rmdir()
+    (tmp_path / "old_tables").rename(tables)
     before = checkpoint.stat()
     assert managed_lifecycle.run(args) == state
     if kind == "recover" or phase == "verified":

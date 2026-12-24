@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
 from recovery import lifecycle
@@ -103,9 +104,30 @@ def _binary(value):
     return value.encode() if isinstance(value, str) else bytes(value)
 
 
-def store_identity(directory, owner):
-    info = directory.stat()
-    return [str(directory), info.st_dev, info.st_ino, owner]
+def store_identity(directory, owner, *, migration=False, preview=False, occupied=None):
+    """Bind mounted storage separately from its enclosing directory."""
+    roots = []
+    for name in (".", "embedded", "embedded/tables"):
+        try:
+            info = (directory / name).lstat()
+        except FileNotFoundError:
+            if name == "embedded/tables" or (preview and name == "embedded"):
+                break
+            raise ValueError("expected existing embedded directory") from None
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("expected independent managed storage directories")
+        identity = (info.st_dev, info.st_ino)
+        if identity in roots or (occupied is not None and identity in occupied):
+            raise ValueError("duplicate or nested managed store")
+        # Fleet exclusion uses every live mount, including directories
+        # that cannot be included in the stable migration checkpoint.
+        if occupied is not None:
+            occupied.add(identity)
+        # A migration may create the tables directory between steps. Its
+        # staged file ID and digest bind that publication independently.
+        if name != "embedded/tables" or not migration:
+            roots.append(identity)
+    return dict(directory=str(directory), owner=owner, roots=roots)
 
 
 def _completed_reclaims(pairs, secret, store, sources):
@@ -210,11 +232,18 @@ def inspect(
         or not mount.get("directory_keyring")
     ):
         raise ValueError("mixed table inventory requires encrypted directory mount")
+    owner = (mount or {}).get("directory_owner")
+    store = store_identity(directory, owner)
+
+    def check_store():
+        if store != store_identity(directory, owner):
+            raise ValueError("managed store changed during inspection")
+
     _generation(directory)
-    store = store_identity(directory, (mount or {}).get("directory_owner"))
     reclaimed = tuple(reclaimed)
     sources = []
     approved = _completed_reclaims(reclaimed, secret, store, sources)
+    check_store()
     with af.open(directory, storage=af.Storage.DIRECTORY, **(mount or {})) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         if db.pending_plaintext_migrations(operator_secret=secret):
@@ -237,8 +266,7 @@ def inspect(
             name: _collect(name, db.protected_table(name), secret, approved)
             for name in managed
         }
-    if store != store_identity(directory, (mount or {}).get("directory_owner")):
-        raise ValueError("managed store changed during inspection")
+    check_store()
     if not tables or approved:
         raise ValueError("missing managed table or unmatched reclaim approval")
     receipt = dict(
@@ -249,6 +277,7 @@ def inspect(
         ordinary_tables=ordinary,
     )
     list(_components(directory, receipt))
+    check_store()
     if not current_generations(sources):
         raise ValueError("managed reclaim evidence changed during inspection")
     return receipt

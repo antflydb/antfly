@@ -328,6 +328,60 @@ def handoff():
     return recovery, observed, final, check, reports
 
 
+def bind_catalog_groups(handoff):
+    """Set a reproducible membership export for the entire operator report."""
+    recovery, observed, final, _, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    pin["membership_format"] = "catalog-groups-v1"
+    replacements = {}
+    for stage in [pin, *pin["membership_transitions"]]:
+        bound = digest(["primary", stage["groups"]])
+        replacements[stage["membership_sha256"]] = bound
+        stage["membership_sha256"] = bound
+    for row in observed.values():
+        restart = row["restart"]
+        restart["membership_sha256"] = replacements[restart["membership_sha256"]]
+        if "transition" in restart:
+            transition = restart["transition"]
+            for field in ("membership_sha256", "from_membership_sha256"):
+                transition[field] = replacements[transition[field]]
+    final["membership_sha256"] = replacements[final["membership_sha256"]]
+    return pin
+
+
+@pytest.mark.parametrize("stage_index", [0, 1, 2])
+def test_catalog_export_binds_every_stage_before_rotation(handoff, stage_index):
+    _, _, _, check, _ = handoff
+    pin = bind_catalog_groups(handoff)
+    assert check(0)["next_check"] == "before_restart"
+    assert check()["next_check"] == "verify_retirement"
+    stage = [pin, *pin["membership_transitions"]][stage_index]
+    stage["membership_sha256"] = digest(["other-cluster", stage["groups"]])
+    with pytest.raises(ValueError, match="membership export"):
+        check(0)
+
+
+def test_catalog_export_rejects_different_group_with_matching_receipts(handoff):
+    _, _, _, check, _ = handoff
+    pin = bind_catalog_groups(handoff)
+    # The changed group still covers every voter and survives every restart.
+    # Its export must change even if its quorum and all receipts still match.
+    for stage in [pin, *pin["membership_transitions"]]:
+        groups = stage["groups"]
+        groups["replacement"] = groups.pop("catalog")
+    with pytest.raises(ValueError, match="membership export"):
+        check()
+
+
+@pytest.mark.parametrize("unsupported", [None, "", "catalog-groups-v2"])
+def test_unknown_membership_format_cannot_revert_to_opaque_pins(handoff, unsupported):
+    recovery, _, _, check, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    pin["membership_format"] = unsupported
+    with pytest.raises(ValueError, match="membership format"):
+        check(0)
+
+
 def test_resume_across_both_membership_changes(handoff):
     recovery, observed, _, check, _ = handoff
 

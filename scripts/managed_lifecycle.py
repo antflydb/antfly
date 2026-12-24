@@ -97,10 +97,19 @@ def run(argv=None):
             directory_owner=args.directory_owner,
             directory_keyring=args.directory_keyring,
         )
+    migration = False
     if args.command != "inspect":
         plan_sources = pin_file(args.plan)
         plan = read_document(plan_sources)
-        flags = dict(store=managed.store_identity(directory, args.directory_owner))
+        migration = lifecycle._validate(plan) == "migrate"
+    store = managed.store_identity(
+        directory,
+        args.directory_owner,
+        migration=migration,
+        preview=args.command == "advance" and args.dry_run,
+    )
+    if args.command != "inspect":
+        flags = dict(store=store)
         if args.command == "verify":
             flags["verify_phase"] = args.phase
         else:
@@ -112,8 +121,6 @@ def run(argv=None):
                 if not current_generations(plan_sources):
                     raise ValueError("managed plan changed during preview")
                 return preview
-    if not (directory / "embedded").is_dir():
-        raise ValueError("expected existing embedded directory")
     options, operator, observed = managed_inputs(
         dict(options=args.options, operator_secret=args.operator_secret_file)
     )
@@ -127,9 +134,8 @@ def run(argv=None):
         if not current_generations(observed):
             raise ValueError("managed authority changed during operation")
         if (
-            args.command != "inspect"
-            and managed.store_identity(directory, args.directory_owner)
-            != flags["store"]
+            managed.store_identity(directory, args.directory_owner, migration=migration)
+            != store
         ):
             raise ValueError("managed store changed during operation")
 

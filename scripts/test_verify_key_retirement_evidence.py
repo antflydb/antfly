@@ -6573,6 +6573,31 @@ def compute_plan(inventories, tmp_path):
     return plan, reports, entry, inventory, publish, now
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_unresolved_project_blocks_all_key_and_cipher_verdicts(compute_plan, first):
+    plan, reports, compute, _, publish, now = compute_plan
+    s3 = next(scope for scope in plan["scopes"] if scope["id"] == "s3")
+    plan["scopes"] = [compute, s3] if first else [s3, compute]
+    target = reports["gcs"]["retiring_keys"][0]
+    s3["retiring_keys"].append(target)
+    reports["s3"]["retiring_keys"].append(target)
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    snapshot = reports["compute"]["copies"][-1]
+    snapshot["kms_key_name"] = (
+        target.replace("/123/", "/my-project/") + "/cryptoKeyVersions/1"
+    )
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+    fleet = result["fleet"]
+    assert fleet["unverified_scopes"] == ["compute"]
+    (cipher,) = fleet["archive_ciphers"]
+    assert cipher["dependencies"] == [
+        dict(scope_id="s3", object_key="vault/backup", version_id="pinned")
+    ]
+    assert all(row["status"] == evidence.UNVERIFIED for row in [*fleet["keys"], cipher])
+
+
 def test_compute_fleet_metadata_and_cross_scope_keys(compute_plan):
     plan, reports, entry, inventory, publish, now = compute_plan
 
@@ -6597,6 +6622,10 @@ def test_compute_fleet_metadata_and_cross_scope_keys(compute_plan):
     assert result["status"] == evidence.UNVERIFIED
     row = next(k for k in result["fleet"]["keys"] if k["key"] == target)
     assert row["unresolved"] == [ref]
+    assert result["fleet"]["unverified_scopes"] == ["compute"]
+    # Fleet consumers must see the same failed cut even on unrelated keys.
+    assert len(result["fleet"]["keys"]) > 1
+    assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
     snapshot["kms_key_name"] = entry["retiring_keys"][0]
     reports["compute"]["status"] = evidence.DEPENDENCY
     snapshot["required_retiring_keys"] = entry["retiring_keys"]
@@ -12090,6 +12119,35 @@ def test_fleet_pins_tenant_chain_before_replaying_audit(
     assert result["status"] == evidence.UNVERIFIED
     assert result["fleet"]["unverified_scopes"] == ["local"]
     assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize("failure", ["missing", "changed"])
+def test_failed_tenant_check_preserves_verified_directory_blockers(
+    inventories, tmp_path, failure
+):
+    plan, reports, write, now = inventories
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm"]
+    reports["local"]["copies"][0].update(
+        wrapping_key_id="previous", envelope_cipher="aes256-gcm"
+    )
+    pin = add_tenant_backup(plan, tmp_path)
+    segment = tmp_path / pin["segment"]
+    if failure == "missing":
+        segment.unlink()
+    else:
+        segment.write_bytes(b"changed")
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert "dependency_manifest" not in result
+    fleet = result["fleet"]
+    assert "local" in fleet["unverified_scopes"]
+    expected = dict(scope_id="local", ref="generation", format="directory_key")
+    key = next(row for row in fleet["keys"] if row["key"] == "previous")
+    for row in (key, fleet["archive_ciphers"][0]):
+        assert row["status"] == evidence.UNVERIFIED
+        assert [d for d in row["dependencies"] if d["scope_id"] == "local"] == [
+            expected
+        ]
 
 
 def test_tenant_chain_blocks_fleet_key_and_indexes_each_version(inventories, tmp_path):

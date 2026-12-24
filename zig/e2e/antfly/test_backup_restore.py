@@ -77,6 +77,7 @@ BACKUP_CONNECTION = "e2e-backups"
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
     from collect_vector_inventory import ReplicaIndexes
+    from recovery.evidence import canonical_json_sha256
     from recovery.retained_inventory import directory_envelope_members
     from recovery.quepaxa import Shard as QuePaxaShard
     from recovery.replica_roster import LiveReplicaOwners
@@ -11985,9 +11986,7 @@ def _roll_recovered_voters(
     (group,) = topology[1]
     name = cluster.catalog_incarnation
     groups = {str(group): {"voters": order, "quorum": 2}}
-    membership = hashlib.sha256(
-        json.dumps([name, groups], sort_keys=True).encode()
-    ).hexdigest()
+    membership = canonical_json_sha256([name, groups])
 
     def processes():
         cluster.assert_processes_alive()
@@ -12034,6 +12033,7 @@ def _roll_recovered_voters(
         name: dict(
             order=order,
             groups=groups,
+            membership_format="catalog-groups-v1",
             membership_sha256=membership,
             initial_processes=processes(),
             keyrings={

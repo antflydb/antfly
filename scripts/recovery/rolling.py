@@ -453,7 +453,13 @@ def check_rolling_recovery(
         pin = pins[cluster]
         if (
             not isinstance(pin, dict)
-            or pin.keys() - {"keyrings", "initial_processes", "membership_transitions"}
+            or pin.keys()
+            - {
+                "keyrings",
+                "initial_processes",
+                "membership_transitions",
+                "membership_format",
+            }
             != {"membership_sha256", "order", "groups"}
             or not isinstance(pin["membership_sha256"], str)
             or not re.fullmatch("[0-9a-f]{64}", pin["membership_sha256"])
@@ -485,6 +491,15 @@ def check_rolling_recovery(
                 if used or unknown or not required <= approved:
                     raise ValueError("invalid successor keyring for voter")
         stages = membership_schedule(pin, voters)
+        if "membership_format" in pin:
+            if pin["membership_format"] != "catalog-groups-v1":
+                raise ValueError("unsupported membership format")
+            # An external operator may pin opaque membership exports. The
+            # native drill records the catalog incarnation and exact group
+            # map, so verify even future joint stages before the first step.
+            for stage, _ in stages.values():
+                if stage["membership_sha256"] != digest([cluster, stage["groups"]]):
+                    raise ValueError("membership export differs from rolling plan")
         live = None
         if initial and "keyrings" in pin:
             if audited_stores is None:

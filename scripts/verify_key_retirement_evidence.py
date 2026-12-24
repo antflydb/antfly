@@ -994,12 +994,9 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
             )
         except (KeyError, ValueError, TypeError) as error:
             results[scope_id].update(status=UNVERIFIED, reason=str(error))
-    missing = []
     for identity, result in results.items():
-        if result["status"] == UNVERIFIED:
-            missing.append(identity)
-            if identity not in reports:
-                continue
+        if identity not in reports:
+            continue
         scan = reports[identity][2]
         for kind, findings in (
             ("dependencies", scan.matches),
@@ -1015,6 +1012,14 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
         if scan.unresolved or (scan.matches and result["status"] == CLEAR):
             result["audit_status"] = reports[identity][1]["status"]
             result["status"] = UNVERIFIED if scan.unresolved else DEPENDENCY
+    # Cross-scope lookups can discover an unresolved provider alias even
+    # after every scope-specific audit passed. Finalize the cut before
+    # exposing any individual key or cipher verdict.
+    missing = [
+        identity
+        for identity, result in results.items()
+        if result["status"] == UNVERIFIED
+    ]
     for row in (*by_key.values(), *cipher_rows):
         row["status"] = (
             UNVERIFIED
@@ -1024,11 +1029,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
             else CLEAR
         )
     return {
-        "unverified_scopes": [
-            identity
-            for identity, result in results.items()
-            if result["status"] == UNVERIFIED
-        ],
+        "unverified_scopes": missing,
         "keys": list(by_key.values()),
         **({"archive_ciphers": cipher_rows} if cipher_rows else {}),
     }
@@ -2907,6 +2908,12 @@ def reconcile(
                     fleet.envelope_bindings = bindings
                 result["inventory_sha256"] = entry["inventory_sha256"]
                 if entry["audit"] == LOCAL:
+                    # The report and pinned inventory establish positive
+                    # dependencies independently of supplemental receipts.
+                    # Keep their generation checks live on every failure path.
+                    # The scope stays unverified until all supplements pass.
+                    reports[identity] = (entry, report, fleet)
+                    observed[identity] = sources
                     roster.observe_supplements(entry, sources)
                     match_destruction_records(entry, report, sources, result, roster)
                     if "managed_directories" in entry:

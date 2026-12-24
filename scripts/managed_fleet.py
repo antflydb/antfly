@@ -34,16 +34,21 @@ from recovery.generations import current_generations, recovery_generation
 @dataclass
 class Member:
     directory: Path
-    identity: list
+    identity: dict
     plan: dict
     options: dict
     operator: Path
     mount: dict
     checkpoint: Path
 
-    def check(self):
+    def check(self, occupied=None):
         if (
-            managed.store_identity(self.directory, self.mount.get("directory_owner"))
+            managed.store_identity(
+                self.directory,
+                self.mount.get("directory_owner"),
+                migration=self.plan["operation"] == "migrate",
+                occupied=occupied,
+            )
             != self.identity
         ):
             raise ValueError("managed store changed during rollout")
@@ -125,25 +130,19 @@ def roster(path, state, observed, targets):
             raise ValueError("invalid managed fleet member")
         base = path.parent
         directory = (base / row["directory"]).resolve(strict=True)
-        if not (directory / "embedded").is_dir():
-            raise ValueError("expected existing embedded directory")
         owner = row.get("directory_owner")
-        identity = managed.store_identity(directory, owner)
-        physical = tuple(identity[1:3])
-        if (
-            physical in identities
-            or directory in ancestors
-            or roots.intersection(directory.parents)
-        ):
+        plan_path = base / row["plan"]
+        plan = plan_document(plan_path)
+        kind = lifecycle._validate(plan)
+        identity = managed.store_identity(
+            directory, owner, migration=kind == "migrate", occupied=identities
+        )
+        if directory in ancestors or roots.intersection(directory.parents):
             raise ValueError("duplicate or nested managed store")
-        identities.add(physical)
         roots.add(directory)
         ancestors.update(directory.parents)
         if state.is_relative_to(directory) or directory.is_relative_to(state):
             raise ValueError("keep fleet state separate from stores")
-        plan_path = base / row["plan"]
-        plan = plan_document(plan_path)
-        kind = lifecycle._validate(plan)
         if kind == "migrate" and not Path(plan["source"]).is_absolute():
             raise ValueError("fleet migration requires absolute source paths")
         if members and (plan["table"], kind) != (
@@ -341,12 +340,16 @@ def run(argv=None):
     def check():
         if not current_generations(observed):
             raise ValueError("fleet authority changed during rollout")
+        occupied = set()
         for member in members:
-            member.check()
+            member.check(occupied)
+        if state_identity in occupied:
+            raise ValueError("keep fleet state separate from stores")
 
     fd = os.open(state, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
+        state_identity = (info.st_dev, info.st_ino)
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("expected private fleet state directory")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
