@@ -11303,12 +11303,36 @@ also pass ML-DSA-87 admission against the verifier pinned during staging.
 The [paired recovery drill](bench/consensus/README.md#recover-a-paired-backup-onto-fresh-metadata-disks)
 checks replacement journals and projections under separate wrapping keys.
 
+The local three-voter drill after merging upstream `f43b53c46b` recovered
+a cancellation committed after export, accepted a new job on the recovered
+majority and admitted fresh voters. This run used local keyrings and a
+stripped Debug binary. Hosted key access and restore still need separate
+qualification.
+
 ### QuePaxa replica storage
 
 A QuePaxa catalog can authorize enrolled root lookups and published table
 listings. Managed cohort provisioning, native primary lifecycle commands
 and managed Raft checkpoint policy still require the Raft catalog.
 Selecting a QuePaxa data group does not change that catalog requirement.
+
+On a protected data voter the local pgwire completion outbox remains in
+the rotation inventory even when pgwire is disabled. Startup opens and
+closes the protected outbox in that case. Distributed API sessions keep
+their shared metadata authority.
+
+For derived data, a mounted voter can forward an inbox notice to the
+assigned worker before proposal. That worker must validate the catalog
+fence and acquire its own quorum authorization. Plans and acknowledgements
+stay on their owner. Ranked and graph reads can prefer the worker while
+preserving the original carrier for retained query snapshots.
+
+After the merge, the local encrypted QuePaxa grant tests passed for
+populated three-shard vector search and for graph search on one shard,
+three shards and three populated shards. These runs exercised revocation,
+cold restart and stopped-voter storage checks. Two earlier graph runs on
+the same binary exceeded the 60-second readiness window for dense and
+sparse backfill respectively. Backfill reliability remains unqualified.
 
 Set `ANTFLY_QUEPAXA_WAL_KEYRING` to the path of a private wrapping keyring
 on each metadata and data server before provisioning fresh QuePaxa replica

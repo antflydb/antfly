@@ -1303,6 +1303,18 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn("authority!=.quepaxa", proposal)
         self.assertIn("tryself.requireArtifactJournalStandbys(req)", proposal)
         self.assertIn("mounted.acquireContextWork(", proposal)
+        redirect = proposal.split("mounted.acquireContextWork(", 1)[1].split(
+            "returnmounted.batchOwned(", 1
+        )[0]
+        self.assertLess(
+            redirect.index("err!=error.ShardWorkChangedor!command.isInbox()"),
+            redirect.index("mounted.workOwnerHint(group_id)"),
+        )
+        self.assertIn("dataReadRouterNodeBaseUriForGroup(", redirect)
+        self.assertIn("withInternalServiceAuth(", redirect)
+        self.assertIn(".catalog=fence", redirect)
+        self.assertIn(".forwards_remaining=0", redirect)
+        self.assertIn(".campaign_allowed=false", redirect)
         self.assertIn(
             "remote!=command.isInbox()", function_flow(runtime, "contextPropose")
         )
@@ -2935,6 +2947,20 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         for method in ("bind", "bindPolicy"):
             flow = function_flow(journal, method)
             self.assertLess(flow.index("validateUnbound("), flow.index("install("))
+
+    def test_quepaxa_outbox_enrollment_preserves_shared_api_sessions(self):
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        start = function_flow(runtime, "runFromIterator")
+        branch = start.split(
+            "if(cli.quepaxa_dataandsession_key!=nulland!trusted_pgwire){", 1
+        )[1].split("varsession_backend:", 1)[0]
+        self.assertIn("BackendHandle.open(alloc,sessions_path,", branch)
+        self.assertIn(".directory_key=session_key", branch)
+        self.assertIn("outbox.close()", branch)
+        self.assertIn(
+            "if(trusted_pgwire)tryantfly.lsm_backend.BackendHandle.open", start
+        )
+        self.assertIn(".session_store=if(durable_sessions)|*store|storeelsenull", start)
 
     def test_paired_agent_backup_is_sealed_before_publication_and_admission(self):
         src = ROOT / "antfly/src/metadata"

@@ -13361,7 +13361,32 @@ pub const DataServer = struct {
                 }
                 if (route.? == .mounted) {
                     const mounted = route.?.mounted;
-                    const token = try mounted.acquireContextWork(group_id, cancellation);
+                    const token = mounted.acquireContextWork(group_id, cancellation) catch |err| {
+                        // A mounted replica need not own the destination's work.
+                        // Only redirect an inbox before proposing anything here.
+                        // The receiving voter rechecks the fence and obtains its
+                        // own quorum token. Never delegate a plan or an ack.
+                        if (err != error.ShardWorkChanged or !command.isInbox()) return err;
+                        const node = mounted.workOwnerHint(group_id) orelse return err;
+                        const local = self.store_registration orelse return err;
+                        if (node == local.node_id) return err;
+                        const uri = (try dataReadRouterNodeBaseUriForGroup(self, alloc, group_id, node, .{
+                            .clock = budget,
+                            .cancellation = cancellation,
+                        })) orelse return error.GroupLeaderUnavailable;
+                        defer alloc.free(uri);
+                        const remaining_ms = (budget.deadline_ns.? -| budget.nowNs()) / std.time.ns_per_ms;
+                        if (remaining_ms == 0) return error.DeadlineExceeded;
+                        var client = antfly.public_api.ApiHttpClient.init(alloc, try self.distributedReadExecutor());
+                        _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+                        var writer: @import("../api/completion_participant.zig").HttpWriter = .{ .client = &client, .base_uri = uri };
+                        _ = (try writer.writer().write(alloc, .{ .catalog = fence }, group_id, table_name, req, .{
+                            .remaining_ms = @intCast(remaining_ms),
+                            .forwards_remaining = 0,
+                            .campaign_allowed = false,
+                        }, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = cancellation })) orelse return error.GroupLeaderUnavailable;
+                        return;
+                    };
                     try cancellation.check();
                     if (budget.nowNs() >= budget.deadline_ns.?) return error.DeadlineExceeded;
                     return mounted.batchOwned(alloc, fence, table_name, req, cancellation, token);
@@ -55049,6 +55074,14 @@ pub fn runFromIterator(
     const trusted_pgwire = trusted_principal_secret != null and trusted_principal_issuer != null and
         if (pgwire_config) |pgwire| pgwire.enabled else false;
     const session_config = if (trusted_pgwire) loaded_config.?.transaction_sessions else null;
+    // A protected QuePaxa voter must enroll and reopen its local completion
+    // outbox even with pgwire disabled. Rotation inventories include it, and
+    // disabling a listener must not hide a retained key dependency. Close it
+    // here so ordinary API sessions still use the shared metadata authority.
+    if (cli.quepaxa_data and session_key != null and !trusted_pgwire) {
+        var outbox = try antfly.lsm_backend.BackendHandle.open(alloc, sessions_path, .{ .directory_key = session_key });
+        outbox.close();
+    }
     var session_backend: ?antfly.lsm_backend.BackendHandle =
         if (trusted_pgwire) try antfly.lsm_backend.BackendHandle.open(alloc, sessions_path, .{ .directory_key = session_key }) else null;
     defer if (session_backend) |*backend| backend.close();

@@ -8533,7 +8533,7 @@ pub const HostedProvisionedTableReadSource = struct {
             // Graph-only queries still need a generation stamp before
             // traversal. Obtain it where ordered enrichment can progress.
             var graph_source = self.*;
-            graph_source.prefer_projection_owner = !graphRequestHasRetrievalLane(req) and !searchRequestHasUnserializableResolvedDocFilter(req);
+            graph_source.prefer_projection_owner = needsProjectionOwner(req);
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -9588,7 +9588,13 @@ fn collectProvisionedSearchRequestTextStatsParallel(
 fn needsProjectionOwner(req: db_mod.types.SearchRequest) bool {
     if (searchRequestHasUnserializableResolvedDocFilter(req)) return false;
     if (req.native_query_cut) |cut| return cut.create;
-    return req.hierarchy_children != null;
+    // Capture the projection requirement before reachable filters become
+    // document IDs and before graph coordination strips the retrieval lanes.
+    // A follower may have the base rows but cannot finish ordered enrichment.
+    return req.hierarchy_children != null or req.graph_queries.len != 0 or
+        req.full_text != null or req.dense != null or req.sparse != null or
+        req.full_text_queries.len != 0 or req.dense_queries.len != 0 or
+        req.sparse_queries.len != 0 or distributed_reachable.requestHasLeaf(req);
 }
 
 // The endpoint is only a hint. The selected replica still validates the
@@ -20102,6 +20108,13 @@ fn consumerTests() type {
             req.native_query_cut.?.create = false;
             try std.testing.expect(!needsProjectionOwner(req));
             try std.testing.expect(!needsProjectionOwner(.{}));
+            req.dense = .{ .vector = &.{ 1, 0 }, .k = 2 };
+            try std.testing.expect(!needsProjectionOwner(req));
+            req.native_query_cut = null;
+            try std.testing.expect(needsProjectionOwner(req));
+            req.dense = null;
+            req.filter_query_json = "{\"reachable\":{}}";
+            try std.testing.expect(needsProjectionOwner(req));
             const Fixture = struct {
                 fn route(_: *anyopaque, alloc: std.mem.Allocator, group: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
                     try std.testing.expectEqual(@as(u64, 7), group);
