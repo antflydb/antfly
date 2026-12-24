@@ -3383,7 +3383,14 @@ def replicated_api(three_by_three_backup_cluster, monkeypatch, request):
         "ANTFLY_STATEFUL_URL", three_by_three_backup_cluster.data_urls[0]
     )
     monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
-    return request.getfixturevalue("stateful_api")
+    api = request.getfixturevalue("stateful_api")
+    # This client uses an external URL, so the usual single-process server
+    # reference is absent. Retain only the paths for failure diagnostics.
+    api.cluster_logs = (
+        *three_by_three_backup_cluster.metadata_log_paths,
+        *three_by_three_backup_cluster.data_log_paths,
+    )
+    return api
 
 
 @pytest.fixture(scope="function")
@@ -3438,10 +3445,20 @@ def stateful_api(request: pytest.FixtureRequest):
             self.s = session
             self.url = base_url.rstrip("/")
             self._server = server_ref
+            self.cluster_logs: tuple[Path, ...] = ()
             self._request_lock = threading.Lock()
             self._created_tables: set[str] = set()
 
         def _raise_request_error(self, err: requests.RequestException) -> None:
+            if self.cluster_logs:
+                limit = FAILURE_LOG_TAIL_LIMIT // len(self.cluster_logs)
+                for path in self.cluster_logs:
+                    try:
+                        tail = _read_log_tail(path, limit=limit)
+                    except OSError:
+                        continue
+                    if tail:
+                        err.add_note(f"[{path.name}]\n{tail}")
             raise_request_error_with_logs(err, self._server)
 
         def debug_logs(self) -> str:

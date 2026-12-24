@@ -707,6 +707,39 @@ fn fkPublicationUpgradeRequired(err: anyerror) bool {
     return err == error.TableTopologyProtocolUpgradeRequired;
 }
 
+fn initialFkPublicationError(ctx: *httpx.Context, stage: enum { prepare, begin }, err: anyerror) !httpx.Response {
+    if (fkPublicationUpgradeRequired(err))
+        return AntflyApiHandler.metadataMutationNotAdmittedTextResponse(ctx, fk_publication_upgrade_message);
+    if (err == error.MetadataMutationNotApplied)
+        return AntflyApiHandler.metadataMutationNotAppliedResponse(ctx, "Initial foreign key publication was superseded before application.");
+    if (stage == .prepare and @import("fk_initial_create_plan_builder.zig").transientPreparationRead(err))
+        return AntflyApiHandler.metadataMutationNotAdmittedTextResponse(ctx, "Initial foreign key preparation is temporarily unavailable. No child CREATE was admitted.");
+    return witnessDDLError(ctx, err) catch |unexpected| {
+        std.log.warn("initial foreign key publication failed stage={s} err={s}", .{ @tagName(stage), @errorName(unexpected) });
+        return unexpected;
+    };
+}
+
+test "FK publication distinguishes unavailable preflight from uncertain submission" {
+    const a = std.testing.allocator;
+    var request = try httpx.Request.init(a, .POST, "/tables/child");
+    defer request.deinit();
+    for ([_]anyerror{ error.MetadataSnapshotUnavailable, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown }) |err| {
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        const preparing = err == error.MetadataSnapshotUnavailable;
+        var response = try initialFkPublicationError(&ctx, if (preparing) .prepare else .begin, err);
+        defer response.deinit();
+        const uncertain = err == error.MetadataMutationOutcomeUnknown;
+        try std.testing.expectEqual(@as(u16, if (uncertain) 409 else 503), response.status.code);
+        try std.testing.expectEqual(preparing, response.headers.get(http_common.metadata_mutation_not_admitted_header) != null);
+        if (!preparing) try std.testing.expectEqualStrings(
+            if (uncertain) metadata_http_routes.Routes.raft_mutation_outcome_unknown else metadata_http_routes.Routes.raft_mutation_outcome_not_applied,
+            response.headers.get(metadata_http_routes.Routes.raft_mutation_outcome_header).?,
+        );
+    }
+}
+
 test "FK publication upgrade response excludes unknown mutation outcomes" {
     try std.testing.expect(fkPublicationUpgradeRequired(error.TableTopologyProtocolUpgradeRequired));
     try std.testing.expect(!fkPublicationUpgradeRequired(error.MetadataMutationOutcomeUnknown));
@@ -12372,10 +12405,7 @@ pub const AntflyApiHandler = struct {
                 error.ForeignKeyParentSchemaPending => return jsonErrorResponse(ctx, 503, "parent support-index schema migration is still settling; no child CREATE was admitted, retry after parent maintenance completes"),
                 error.DeadlineExceeded => return jsonErrorResponse(ctx, 503, "initial foreign-key preparation timed out; no child CREATE was admitted, retry after parent maintenance completes"),
                 error.MetadataCapabilityUnavailable, error.UnsupportedOperation => return jsonErrorResponse(ctx, 409, "coordinated initial foreign key publication is unavailable on this deployment"),
-                else => {
-                    if (fkPublicationUpgradeRequired(err)) return metadataMutationNotAdmittedTextResponse(ctx, fk_publication_upgrade_message);
-                    return witnessDDLError(ctx, err);
-                },
+                else => return initialFkPublicationError(ctx, .prepare, err),
             };
             // Build both responses before the durable begin. An allocator
             // failure after commit must not erase the caller's recovery handle.
@@ -12411,10 +12441,7 @@ pub const AntflyApiHandler = struct {
                 error.TableGenerationChanged,
                 => return jsonErrorResponse(ctx, 409, "table name or owner generation changed; refresh and retry"),
                 error.MetadataCapabilityUnavailable, error.UnsupportedOperation => return jsonErrorResponse(ctx, 409, "coordinated initial foreign key publication is unavailable on this deployment"),
-                else => {
-                    if (fkPublicationUpgradeRequired(err)) return metadataMutationNotAdmittedTextResponse(ctx, fk_publication_upgrade_message);
-                    return witnessDDLError(ctx, err);
-                },
+                else => return initialFkPublicationError(ctx, .begin, err),
             };
             return jsonResponse(ctx, fkInitialCreateHttpStatus(accepted), if (accepted.state == .admission_unknown) unknown_response else pending_response);
         }

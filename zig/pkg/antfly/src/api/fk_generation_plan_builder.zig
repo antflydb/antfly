@@ -127,6 +127,9 @@ fn ownerFencesCaptured(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocat
         } else blk: {
             var response = (try reads.lookup(alloc, table.name, range.start_key, .{
                 .relational_topology_json = "{\"mode\":\"identity\"}",
+                // The identity lookup is read-only. Preserve the pinned
+                // catalog and deadline across a remote owner handoff.
+                .retry_remote_read_index = true,
                 .execution_deadline_ns = (try context.platformDeadline()).deadline_ns,
                 .cancellation = context.cancellation,
                 .relation_owner_minter = try @import("sql/catalog/relation_lifetimes.zig").ownerMinterForRelation(server, context, table.sql_persistence),
