@@ -37,6 +37,9 @@ LIVE_FORMAT = "antfly-grant-recovery-live-v1"
 MANIFEST_CONTEXT = b"antfly-grant-recovery-v1"
 PROOF_CONTEXT = b"antfly-grant-current-v1"
 SIGNATURE_BYTES = 4627
+DIGEST_BYTES = hashlib.sha256().digest_size
+NONCE_BYTES = 32
+CHALLENGE_BYTES = DIGEST_BYTES + NONCE_BYTES
 
 
 def unique_object(pairs):
@@ -67,14 +70,18 @@ def check_expiry(expiry):
         raise ValueError("expired recovery manifest")
 
 
-def issuer_key(public_key):
+def require_issuer_key(key):
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
-    key = load_pem_public_key(public_key)
     if not isinstance(key, MLDSA87PublicKey):
         raise TypeError("expected an ML-DSA-87 issuer key")
     return key
+
+
+def issuer_key(public_key):
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+    return require_issuer_key(load_pem_public_key(public_key))
 
 
 def verify_manifest(raw, signature, public_key):
@@ -232,14 +239,20 @@ def write_private(path, data):
         output.write(data)
 
 
-def signing_key(key_path):
+def require_signing_key(key):
     from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
-    from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
-    key = load_pem_private_key(key_path.read_bytes(), password=None)
     if not isinstance(key, MLDSA87PrivateKey):
         raise TypeError("expected an ML-DSA-87 signing key")
     return key
+
+
+def signing_key(key_path):
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    return require_signing_key(
+        load_pem_private_key(key_path.read_bytes(), password=None)
+    )
 
 
 def sign_decisions(proposal, decisions, key_path, output, target):
@@ -310,6 +323,9 @@ def reissue(session, manifest, base, table_id, epoch, *, check_current=None):
 
 
 def check_authority(url, key, digest):
+    require_issuer_key(key)
+    if len(digest) != DIGEST_BYTES:
+        raise ValueError("expected a SHA-256 manifest digest")
     # Never forward operator credentials or environment authentication.
     root = urlsplit(url)
     if (
@@ -323,15 +339,17 @@ def check_authority(url, key, digest):
         )
     ):
         raise ValueError("expected an HTTPS issuer URL or loopback")
-    challenge = digest + secrets.token_bytes(32)
+    challenge = digest + secrets.token_bytes(NONCE_BYTES)
     started = time.monotonic()
     with requests.Session() as session:
         session.trust_env = False
         with session.post(
             url, data=challenge, timeout=5, allow_redirects=False, stream=True
         ) as reply:
-            if reply.status_code != 200 or reply.headers.get("Content-Length") != str(
-                SIGNATURE_BYTES
+            if (
+                reply.status_code != 200
+                or "Transfer-Encoding" in reply.headers
+                or reply.headers.get("Content-Length") != str(SIGNATURE_BYTES)
             ):
                 raise RuntimeError("issuer has not confirmed the current authorization")
             key.verify(
@@ -356,15 +374,21 @@ def apply_signed(
     digest = hashlib.sha256(raw).digest()
     key = issuer_key(public)
 
-    def current():
+    def check_files():
         if (
             signature_path.read_bytes() != signature
             or manifest_path.read_bytes() != raw
             or key_path.read_bytes() != public
         ):
             raise RuntimeError("issuer records changed, keep the destination closed")
+
+    def current():
+        check_files()
         if live:
             check_authority(authority_url, key, digest)
+            # The issuer round trip can overlap a locally published
+            # withdrawal, even on the last check of an idempotent retry.
+            check_files()
 
     if live:
         # Only this path may consume the live envelope. The offline path

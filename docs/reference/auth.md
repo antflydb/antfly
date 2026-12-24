@@ -1747,6 +1747,12 @@ the permission administrator. Use one database and key per grant domain.
 Maintain this database independently of cluster backups. Rolling it
 back could revive old decisions and permit reuse of an epoch.
 
+Live confirmation requires ML-DSA-87 for both loaded key objects and PEM
+files. Preserve the 64-byte challenge (32-byte manifest digest and 32-byte
+nonce) and the 4,627-byte signature through any TLS proxy. Send one
+explicit Content-Length in each direction and disable chunked transfer
+encoding for this endpoint.
+
 Initialize once with the highest epoch ever assigned in this domain.
 Supply a complete `approved.json` from your permission system. It has
 exactly `expires` and `grants` from the decision envelope above. Include
@@ -1816,8 +1822,10 @@ uv run zig/scripts/tenant_grant_recovery.py current.json \
 Live manifests require the confirmation URL. The client sends a digest
 and fresh random challenge over a separate connection without database
 credentials. It verifies the signed answer at startup, immediately
-before each commit and after the last readback. An unreachable issuer,
-a changed decision, a stale answer or an expired list stops recovery.
+before each commit and after the last readback. It checks the local
+manifest, signature and issuer public key on both sides of each request.
+An unreachable issuer, a changed decision, a stale answer or an expired
+list stops recovery.
 Keep the target private if any check fails.
 
 On the issuer, use `revoke` to remove one principal or supply

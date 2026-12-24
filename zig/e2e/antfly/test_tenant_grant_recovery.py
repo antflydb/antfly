@@ -563,3 +563,95 @@ def test_tenant_proof_loaders_require_mldsa87(tmp_path):
             recovery.issuer_key(public.read_bytes())
         with pytest.raises(TypeError, match="ML-DSA-87"):
             tenant_evidence.read_key(public)
+
+
+def test_live_proof_requires_mldsa87_before_io(tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import (
+        MLDSA65PrivateKey,
+        MLDSA87PrivateKey,
+    )
+
+    monkeypatch.setattr(recovery.requests, "Session", lambda: pytest.fail("network"))
+    db = tmp_path / "absent.sqlite"
+    key = MLDSA65PrivateKey.generate()
+    with pytest.raises(TypeError, match="ML-DSA-87"):
+        authority.current_proof(db, key, bytes(64))
+    with pytest.raises(TypeError, match="ML-DSA-87"):
+        authority.confirmation_server(db, key, 0)
+    with pytest.raises(TypeError, match="ML-DSA-87"):
+        recovery.check_authority(BASE, key.public_key(), bytes(32))
+
+    key = MLDSA87PrivateKey.generate()
+    with pytest.raises(ValueError, match="challenge"):
+        authority.current_proof(db, key, bytes(63))
+    with pytest.raises(ValueError, match="digest"):
+        recovery.check_authority(BASE, key.public_key(), bytes(33))
+
+
+def test_live_proof_rejects_ambiguous_framing(monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
+
+    @contextmanager
+    def post(*args, **kwargs):
+        yield SimpleNamespace(
+            status_code=200,
+            headers={
+                "Transfer-Encoding": "chunked",
+                "Content-Length": str(recovery.SIGNATURE_BYTES),
+            },
+        )
+
+    monkeypatch.setattr(recovery.requests.Session, "post", post)
+    with pytest.raises(RuntimeError, match="issuer"):
+        recovery.check_authority(
+            BASE, MLDSA87PrivateKey.generate().public_key(), bytes(32)
+        )
+
+
+@pytest.mark.parametrize("record", ["manifest", "signature", "issuer"])
+@pytest.mark.parametrize("during", ["startup", "commit", "final"])
+def test_issuer_files_changed_during_live_confirmation(
+    tmp_path, monkeypatch, record, during
+):
+    db = tmp_path / "grants.sqlite"
+    authority.initialize(db, 90)
+    proposal = manifest()
+    authority.update(db, 0, decisions=decisions_for(proposal))
+    target = BASE, 37, 91
+    raw = authority.authorize(db, 1, proposal, target)
+    writes = []
+    version = proposal["grants"][0]["version"]
+
+    def read(url, **kwargs):
+        if url.endswith("/tenant_grants"):
+            return SimpleNamespace(status_code=200, json=lambda: {"table_id": 37})
+        return SimpleNamespace(
+            status_code=200,
+            headers={"X-Antfly-Version": str(version + len(writes))},
+            json=lambda: next(iter(writes[-1].values())),
+        )
+
+    def commit(url, *, json, **kwargs):
+        writes.append(json["tables"]["tenant_grants"]["inserts"])
+        return SimpleNamespace(status_code=200, json=lambda: {"status": "committed"})
+
+    with live_issuer(tmp_path, db) as (key, public, url):
+        path = tmp_path / "manifest.json"
+        signature = tmp_path / "manifest.sig"
+        path.write_bytes(raw)
+        signature.write_bytes(key.sign(raw, context=recovery.MANIFEST_CONTEXT))
+        files = {"manifest": path, "signature": signature, "issuer": public}
+        prove = authority.current_proof
+        checks = iter(["startup", "commit", "final"])
+
+        def replace_after_signing(*args):
+            answer = prove(*args)
+            if next(checks) == during:
+                files[record].write_bytes(b"withdrawn")
+            return answer
+
+        monkeypatch.setattr(authority, "current_proof", replace_after_signing)
+        session = SimpleNamespace(get=read, post=commit)
+        with pytest.raises(RuntimeError, match="issuer records changed"):
+            recovery.apply_signed(session, path, signature, public, target, url)
+        assert len(writes) == int(during == "final")

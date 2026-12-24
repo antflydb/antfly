@@ -170,19 +170,22 @@ def authorize(path, expected, proposal, target):
 
 
 def current_proof(path, key, challenge):
-    if len(challenge) != 64:
+    recovery.require_signing_key(key)
+    if len(challenge) != recovery.CHALLENGE_BYTES:
         raise ValueError("invalid challenge")
     with transaction(path) as db:
         digest, expiry = db.execute(
             "SELECT digest, expiry FROM authority WHERE id=1"
         ).fetchone()
-        if digest != challenge[:32] or int(expiry) <= time.time():
+        if digest != challenge[: recovery.DIGEST_BYTES] or int(expiry) <= time.time():
             return None
         return key.sign(challenge, context=recovery.PROOF_CONTEXT)
 
 
 def confirmation_server(path, key, port):
     """Bind only to loopback. Remote operators supply their own TLS front end."""
+
+    recovery.require_signing_key(key)
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -195,13 +198,16 @@ def confirmation_server(path, key, port):
         def do_POST(self):
             if (
                 self.path != "/current"
-                or self.headers.get_all("Content-Length") != ["64"]
+                or self.headers.get_all("Content-Length")
+                != [str(recovery.CHALLENGE_BYTES)]
                 or "Transfer-Encoding" in self.headers
             ):
                 self.send_error(400)
                 return
             try:
-                proof = current_proof(path, key, self.rfile.read(64))
+                proof = current_proof(
+                    path, key, self.rfile.read(recovery.CHALLENGE_BYTES)
+                )
             except (sqlite3.Error, OSError, ValueError, TypeError):
                 self.send_error(503)
                 return
