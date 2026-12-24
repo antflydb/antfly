@@ -43,6 +43,9 @@ directory_key under voter_recovery.retained_directories by scope ID.
 Pin voter_recovery.rolling for a version 2 voter report with per-group
 quorum checks, successor-only restarts and a final cluster-wide check.
 Pin keyrings in each cluster for an exact available-key set per voter.
+On a verifier with the live voter mounts, set voter_recovery.verify_restart_files
+to true to recheck indexed envelopes and transfer files at every rolling step.
+Use verify_mounted_files for the complete walk of quiescent local inventories.
 Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
 and every audited S3 object version. Rolling plans with retained local backups
@@ -165,6 +168,7 @@ from recovery.retirement_targets import (
 from recovery.retirement_targets import (
     NUMBER as GCS_NUMBER,
 )
+from recovery.restart_files import RestartFiles
 from recovery.rolling import (
     check_rolling_recovery,
     publish_checkpoint,
@@ -703,6 +707,15 @@ def read_plan(raw, base):
                 probe["report"] = str((base / probe["report"]).absolute())
         if name == "voter_recovery" and isinstance(recovery, dict):
             fields.update({"retained_directories", "rolling"} & recovery.keys())
+            if "verify_restart_files" in recovery:
+                if (
+                    recovery["verify_restart_files"] is not True
+                    or "rolling" not in recovery
+                ):
+                    raise ValueError(
+                        "restart file verification requires an enabled rolling plan"
+                    )
+                fields.add("verify_restart_files")
         if (
             not isinstance(recovery, dict)
             or recovery.keys() != fields
@@ -2256,6 +2269,7 @@ def match_voter_recovery(
         if (
             progress
             or record_steps
+            or recovery.get("verify_restart_files")
             or any(scan.receipts is not None for _, _, scan in reports.values())
         ):
             result["rolling"]["voter_key_index"] = key_index
@@ -3388,6 +3402,16 @@ def reconcile(
                         rotation_progress,
                         resume_from is not None,
                     )
+                    if recovery.get("verify_restart_files"):
+                        # Keep generations pinned through checkpoint fsync and
+                        # final clearance, including voters not yet restarted.
+                        files = RestartFiles(plan_path.parent, entries)
+                        index = outcome["rolling"]["voter_key_index"]
+                        orders = {
+                            cluster: pin["order"]
+                            for cluster, pin in recovery["rolling"].items()
+                        }
+                        recovery_sources.extend(files.check_fleet(orders, index))
             elif name == "snapshot_recovery":
                 if any(
                     entry["audit"] in (LOCAL, EBS, VAULTS, GCP_DISK)

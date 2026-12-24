@@ -469,7 +469,17 @@ def rotation_step(
 
 
 def require_restart_ready(
-    step, pin, *, voter, membership_sha256, processes, ready, keyrings
+    step,
+    pin,
+    *,
+    voter,
+    membership_sha256,
+    processes,
+    ready,
+    keyrings,
+    cluster,
+    key_index,
+    restart_files,
 ):
     """Check fresh observations against a verified step and its approved plan.
 
@@ -495,6 +505,7 @@ def require_restart_ready(
         or sorted(keyrings[voter]) != step["expected_available_keys"]
     ):
         raise ValueError("live voter keyrings differ from restart plan")
+    restart_files.check(cluster, processes, key_index)
 
 
 def restart_keys(planned, key_index):

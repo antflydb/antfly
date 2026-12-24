@@ -113,6 +113,7 @@ with pytest.MonkeyPatch.context() as patch:
         stable_voter_reports,
     )
     from recovery.rolling import require_restart_ready
+    from recovery.restart_files import RestartFiles
     from recovery.encrypted_indexes import (
         GraphEdge,
         verify_dense_postings,
@@ -15730,6 +15731,7 @@ def _roll_recovered_voters(
     placement = wait_until(observe_placement, timeout_s=30)
     membership = placement_digest(name, groups, placement)
     voter_plan = settings["voter_recovery"]
+    voter_plan["verify_restart_files"] = True
     voter_plan["rolling"] = {
         name: dict(
             order=order,
@@ -15742,10 +15744,12 @@ def _roll_recovered_voters(
         )
     }
     report = {"version": 2, "voters": [], "final": {}}
+    restart_files = RestartFiles(plan.parent, settings["scopes"])
+    key_index = None
     checkpoint = None
 
     def advance():
-        nonlocal checkpoint
+        nonlocal checkpoint, key_index
         recovery.write_text(json.dumps(report))
         voter_plan["sha256"] = file_sha256(recovery).hex()
         plan.write_text(json.dumps(settings))
@@ -15791,6 +15795,10 @@ def _roll_recovered_voters(
             assert {
                 use["voter"] for use in uses if "transfer_role" in use
             } == snapshot_voters
+        if key_index is None:
+            key_index = progress["voter_key_index"]
+        else:
+            assert key_index == progress["voter_key_index"]
         checkpoint = output
         return progress["clusters"][name]
 
@@ -15827,6 +15835,9 @@ def _roll_recovered_voters(
             processes=before_processes,
             ready=before,
             keyrings=keyrings,
+            cluster=name,
+            key_index=key_index,
+            restart_files=restart_files,
         )
         expected_processes = step["expected_processes"].copy()
         proc.kill()
@@ -15895,6 +15906,7 @@ def _roll_recovered_voters(
     )
     step = advance()
     assert step["next_check"] == "verify_retirement"
+    restart_files.check(name, order, key_index)
     assert processes() == step["expected_processes"]
     return checkpoint
 

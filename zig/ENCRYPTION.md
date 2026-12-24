@@ -175,6 +175,30 @@ Progress output always
 withholds retirement clearance. Use the completed checkpoint
 with the full fleet verifier before retiring a key.
 
+When the verifier can read all live voter mounts, set
+`voter_recovery.verify_restart_files` to `true` in the approved rolling
+plan. The [restart check](../scripts/recovery/restart_files.py) resolves
+each voter reference from the pinned inventory. It compares live and
+retained envelopes, Raft snapshot files and QuePaxa selectors and images
+against the audit. It also checks empty Raft snapshot sets and rejects
+unlisted QuePaxa transfer files, including partial images beside the
+selected WAL. Changes during checkpoint publication invalidate the
+decision. Keep this setting fixed through resume and final verification.
+
+Use `require_restart_ready` immediately before stopping each voter with
+the verified checkpoint's key index and the same plan's mounted inventories.
+It rechecks all peers, including voters awaiting their first restart.
+This targeted check allows ordinary writes on serving replicas. Keep
+`verify_mounted_files` for the broader checks of quiescent copies,
+including backups and unrelated retained files. An evidence-only verifier
+without access to the mounts cannot establish their current contents.
+
+The [cluster drills](e2e/antfly/test_backup_restore.py) passed on local
+encrypted APFS volumes with stripped Debug CLI `6594dd7917eb`. They
+covered Raft graph creation and backfill, QuePaxa graph creation and a
+QuePaxa compacted WAL with a selected image. Each rotation rechecked
+the mounted voter files at the restart boundaries and after recovery.
+
 The local QuePaxa document and relational rotation drills passed with
 the full process roster checks and catalog reconciliation enabled. They
 used the existing local CLI and disposable test directories. This run

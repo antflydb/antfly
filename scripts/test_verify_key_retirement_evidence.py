@@ -8873,6 +8873,54 @@ def test_mounted_rolling_resume_rechecks_envelopes_and_archives(
     ]
 
 
+def test_live_restart_inventory_stays_pinned_through_checkpoint(
+    mounted_plan, voter_plan, backup_plan, tmp_path, monkeypatch
+):
+    plan, _ = mounted_plan
+    plan["version"] = 5
+    del plan["snapshot_recovery"]
+    plan["voter_recovery"]["retained_directories"] = {"local": ["generation"]}
+    local_rolling_summary(backup_plan[3], 2)
+    backup_plan[5]()
+    _, _, document, reconcile = make_rolling_plan(voter_plan, "local")
+    document.update(voters=[], final={})
+    recovery = plan["voter_recovery"]
+    for bad in (False, 1, None):
+        recovery["verify_restart_files"] = bad
+        with pytest.raises(ValueError, match="restart file verification"):
+            reconcile(rotation_progress=True)
+    recovery["verify_restart_files"] = True
+    # Mutable user data on a serving replica is outside this targeted check.
+    peer = tmp_path / "replica/3/directory.key"
+    peer.with_name("current.log").write_bytes(b"live")
+    checkpoint = tmp_path / "before-restart.json"
+    options = dict(rotation_progress=True, checkpoint_out=checkpoint)
+    original = peer.read_bytes()
+    peer.write_bytes(b"changed")
+    rejected = reconcile(**options)
+    assert rejected["status"] == evidence.UNVERIFIED, rejected
+    assert not checkpoint.exists()
+    peer.write_bytes(original)
+
+    publish = evidence.publish_checkpoint
+
+    def replace_peer(*args, **kwargs):
+        # Identical bytes on a different generation invalidate a pending cut.
+        staged = tmp_path / "new-peer"
+        staged.write_bytes(original)
+        staged.replace(peer)
+        return publish(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence, "publish_checkpoint", replace_peer)
+        with pytest.raises(ValueError, match="evidence changed"):
+            reconcile(**options)
+    assert not checkpoint.exists()
+    verified = reconcile(**options)
+    assert verified["status"] == evidence.PROGRESS
+    assert json.loads(checkpoint.read_bytes()) == verified
+
+
 def test_local_only_rolling_mount_rechecks_pinned_copies(
     mounted_plan, voter_plan, backup_plan, tmp_path, monkeypatch
 ):
@@ -11738,6 +11786,7 @@ def test_retirement_across_mounted_handoff(
 ):
     from pathlib import Path
     from recovery.evidence import table_owners
+    from recovery.restart_files import RestartFiles
 
     binary, target = mounted_artifact_standby
     plan, _, publish, _ = artifact_plan
@@ -11898,6 +11947,34 @@ def test_retirement_across_mounted_handoff(
             assert use["package_sha256"] == selected["quepaxa_package_sha256"]
     (retained,) = initial["voter_key_index"]["historical"]
     assert retained["retained"] and retained["voter"] == "4"
+    # The handoff has not started. A peer can change after verification
+    # but before the controller acts on the published restart decision.
+    files = RestartFiles(tmp_path, plan["scopes"])
+    files.check("cluster-1", pin["order"], index)
+    if backend == "raft":
+        extra = snapshot.with_name("state-28-2.snap")
+        extra.write_bytes(snapshot.read_bytes())
+        with pytest.raises(ValueError, match="unlisted Raft restart snapshot"):
+            files.check("cluster-1", pin["order"], index)
+        extra.unlink()
+    else:
+        for extra in (
+            snapshot.with_suffix(".v1.partial"),
+            selector.with_suffix(".v1.partial"),
+        ):
+            extra.write_bytes(b"incomplete")
+            with pytest.raises(
+                ValueError, match="unexpected restart selector or snapshot"
+            ):
+                files.check("cluster-1", pin["order"], index)
+            extra.unlink()
+    for member in (destination, frozen, *sidecars):
+        original = member.read_bytes()
+        member.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        with pytest.raises(ValueError, match="restart file differs"):
+            files.check("cluster-1", pin["order"], index)
+        member.write_bytes(original)
+    files.check("cluster-1", pin["order"], index)
     options["resume_from"] = checkpoint
     # Each boundary must be published before the following voter goes offline.
     for count, voter in enumerate(voters, 1):

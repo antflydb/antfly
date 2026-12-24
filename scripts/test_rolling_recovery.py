@@ -15,10 +15,13 @@
 
 """Consistency between rolling recovery evidence and pinned checkpoints."""
 
+import hashlib
+import json
 from copy import deepcopy
 
 import pytest
 
+from recovery.restart_files import RestartFiles
 from recovery.rolling import (
     digest,
     require_continuation,
@@ -1125,9 +1128,44 @@ def test_staging_change_preserves_previous_checkpoint(
         "extra_key",
         "missing_ring",
         "duplicate",
+        "peer_envelope",
+        "missing_peer",
+        "changed_inventory",
     ],
 )
-def test_live_restart_gate_rechecks_peers_before_stop(fault):
+def test_live_restart_gate_rechecks_peers_before_stop(fault, tmp_path):
+    copies, uses = [], []
+    for voter in ORDER:
+        path = tmp_path / voter / "directory.key"
+        path.parent.mkdir()
+        path.write_text(voter)
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        copies.append(
+            dict(
+                ref=voter,
+                format="directory_key",
+                owner=voter,
+                path=str(path.relative_to(tmp_path)),
+                sha256=sha,
+            )
+        )
+        uses.append(
+            dict(
+                cluster="primary",
+                voter=voter,
+                scope_id="local",
+                ref=voter,
+                envelope_sha256=sha,
+            )
+        )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=copies)))
+    scope = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory=inventory.name,
+        inventory_sha256=hashlib.sha256(inventory.read_bytes()).hexdigest(),
+    )
     step = checkpoint(1)["clusters"]["primary"]
     pin = RECOVERY["rolling"]["primary"]
     live = dict(
@@ -1136,6 +1174,9 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault):
         processes=step["expected_processes"].copy(),
         ready=ORDER.copy(),
         keyrings=deepcopy(pin["keyrings"]),
+        cluster="primary",
+        key_index={"successor": uses},
+        restart_files=RestartFiles(tmp_path, [scope]),
     )
     require_restart_ready(step, pin, **live)
     if fault == "peer":
@@ -1154,6 +1195,12 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault):
         del live["keyrings"]["c"]
     elif fault == "duplicate":
         live["keyrings"]["c"].append("successor")
+    elif fault == "peer_envelope":
+        (tmp_path / "c" / "directory.key").write_text("x")
+    elif fault == "missing_peer":
+        uses.pop()
+    elif fault == "changed_inventory":
+        inventory.write_bytes(b"{}")
     with pytest.raises(ValueError):
         require_restart_ready(step, pin, **live)
 
