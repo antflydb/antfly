@@ -162,7 +162,7 @@ class MemoryCycles(unittest.TestCase):
         samples = receipt()
         first, last = [s for s in samples if s["phase"] == "idle"]
         first["ann_checkpoint_through"] = 16
-        for bad in (None, 15):
+        for bad in (None, 15, 19.0, "20"):
             last["ann_checkpoint_through"] = bad
             with self.assertRaisesRegex(ValueError, "serving checkpoint"):
                 summarize(samples, 2, False)
@@ -170,6 +170,39 @@ class MemoryCycles(unittest.TestCase):
             last["ann_checkpoint_through"] = cut
             result = summarize(samples, 2, False)
             self.assertEqual(result["serving_checkpoint_advances"], expected)
+
+            points = result["idle_after_checkpoint"]
+            self.assertEqual(len(points), expected)
+            if expected:
+                self.assertEqual(points[0]["cycle"], last["cycle"])
+                self.assertEqual(points[0]["through"], cut)
+                self.assertIsNone(points[0]["backing_bytes"])
+
+    def test_checkpoint_memory_preserves_remaining_debt(self):
+        samples = receipt()
+        first, last = [s for s in samples if s["phase"] == "idle"]
+        first.update(ann_checkpoint_through=4, ann_wal_bytes=800, anon=123)
+        last.update(
+            ann_checkpoint_through=16,
+            ann_wal_bytes=40,
+            anon=101,
+            live=70,
+            backing_bytes=61,
+        )
+        self.assertEqual(
+            summarize(samples, 2, False)["idle_after_checkpoint"],
+            [
+                {
+                    "cycle": 1,
+                    "through": 16,
+                    "anon": 101,
+                    "live": 70,
+                    "backing_bytes": 61,
+                    "retired": 0,
+                    "wal_bytes": 40,
+                }
+            ],
+        )
 
     def test_live_slots_are_already_in_pool_bytes(self):
         samples = receipt()
