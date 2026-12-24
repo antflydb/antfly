@@ -2050,7 +2050,8 @@ test "backup preflight stored vectors alone cannot establish a model contract" {
     });
     try inspector.visit(.producer_input_batch, payload);
     try std.testing.expectEqual(4, report.artifact_records);
-    try std.testing.expectEqual(before + 1, count(report, .model));
+    // Both the sparse stream and the seeded dense stream lack a catalog.
+    try std.testing.expectEqual(before + 2, count(report, .model));
     const requirement = &report.requirements.items[report.requirements.items.len - 1];
     const caps = [_]Capability{.{ .requirement_sha256 = &requirement.sha256, .supported = true, .query_embedding = true, .future_ingestion = true, .model_revision_verified = true, .preprocessing_verified = true, .vector_space_verified = true, .dimensions = 3 }};
     const result = evaluate(requirement, .{ .version = 1, .configuration_id = "current", .requirements = &caps });

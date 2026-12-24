@@ -377,6 +377,9 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     if (handle.pending_enrollments.get(name)) |pending| {
         if (pending.value.migration != null) return error.TableAlreadyExists;
         if (!pending.value.matches(declaration orelse return error.TableAlreadyExists)) return error.TableAlreadyExists;
+        try handle.context_directory.beginChange();
+        defer handle.context_directory.endChange();
+        @import("sql_ddl.zig").invalidate(handle);
         return finishProtected(handle, pending.value);
     }
     if (std.mem.eql(u8, name, "default") or handle.embedded_table_records.contains(name)) {
@@ -541,6 +544,8 @@ pub fn migratePlaintext(handle: *h.Handle, name: []const u8, secret: []const u8,
         source.len == 0 or std.mem.indexOfScalar(u8, source, 0) != null) return error.InvalidArgument;
     try loadCatalog(handle);
     if (std.mem.eql(u8, name, "default") or handle.embedded_table_records.contains(name)) return error.TableAlreadyExists;
+    try handle.context_directory.beginChange();
+    defer handle.context_directory.endChange();
     var arena = std.heap.ArenaAllocator.init(handle.alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -760,10 +765,10 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
             .successor = .{ .version = version, .wrapping_key_id = key_id },
         };
         plan.tag = try plan.authenticate(handle.alloc, record.value.policy.id, secret);
-        var admitted = record.value;
-        admitted.file_rewrap = plan;
-        admitted.enrolled_file_id = keys.file_id;
-        try replaceProtection(handle, id, admitted);
+        var rewrap_record = record.value;
+        rewrap_record.file_rewrap = plan;
+        rewrap_record.enrolled_file_id = keys.file_id;
+        try replaceProtection(handle, id, rewrap_record);
     }
     var job = record.value.file_rewrap.?;
     if (cancel) {

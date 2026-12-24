@@ -7123,7 +7123,12 @@ and its dependency report, and reverse impact reported incomplete results.
 The graph case checked direct inputs. [Context source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Cohort portable backups can carry output-bound artifact lineage as
-passive records. This requires AFB reader 13. Before replaying primary
+passive records. Producer inputs use AFB reader 10, or 11 for a protected
+cohort. Portable shard bundles use reader 12. Context audience records use
+reader 13 for source copies and 14 for independent restore. Lineage requires
+reader 15. A cohort with row policies and either audience records or lineage
+requires reader 16 so that the policy bundle remains mandatory.
+Before replaying primary
 rows, managed restore checks the sources in those records against the
 archive’s recorded memberships. This bounded pass uses the artifact
 cursor and includes producers absent from both catalogs. It can restrict

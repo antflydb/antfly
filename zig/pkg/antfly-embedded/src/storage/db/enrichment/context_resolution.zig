@@ -867,6 +867,7 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
     var members = std.ArrayListUnmanaged(ctx.ConsumedInput).empty;
     var bytes: u64 = 0;
     var key_ordered = false;
+    var distinct_matches: usize = 0;
     if (!bound.unsatisfiable) {
         const filter = try queryEnvelopeAlloc(a, bound);
         const budget: u32 = if (source.hasResidual()) source.max_candidates else @max(limits.scan_floor, source.max_documents *| limits.scan_factor);
@@ -909,6 +910,7 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
                 if (!try ctx.rowMatchesKeyed(tmp, bound, row.key, parsed, reader.row_filter)) continue;
                 const key = if (key_ordered and source.order_by != null) row.key else try a.dupe(u8, row.key);
                 if (!key_ordered) try seen.put(a, key, {});
+                distinct_matches += 1;
                 if (source.order_by != null) {
                     try top.consider(alloc, tmp, source, key, parsed, row.lineageDigest(work.capture_row_images));
                 } else {
@@ -929,9 +931,9 @@ fn resolveQuery(work: *Workspace, reader: Reader, bound: *const ctx.Bound, limit
                 last.key = &.{};
             }
         }
-        // seen contains every distinct match, even those evicted from
-        // the heap. Only compare counts after the final exhausted page.
-        if (source.order_by != null) exhaustive.* = seen.count() == top.queue.count();
+        // Key scans deduplicate by cursor without populating seen. Count
+        // distinct matches before heap eviction for both reader types.
+        if (source.order_by != null) exhaustive.* = distinct_matches == top.queue.count();
     }
     if (source.order_by != null) return top.finish(work, bound, tuples);
     if (key_ordered) return members.items;
@@ -1643,13 +1645,25 @@ test "ordered context scans retain only winning keys and reject a regressing cur
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     var keep = std.heap.ArenaAllocator.init(alloc);
     defer keep.deinit();
-    var work = Workspace{ .alloc = alloc, .keep = keep.allocator(), .scratch = fixed.allocator(), .row_arena = .init(alloc) };
+    var audience: InputAudience = .{};
+    var work = Workspace{ .alloc = alloc, .keep = keep.allocator(), .scratch = fixed.allocator(), .row_arena = .init(alloc), .audience = &audience, .capture_row_images = true };
     defer work.row_arena.deinit();
     var tuples = std.ArrayListUnmanaged(ctx.SubscriptionTuple).empty;
-    const members = try resolveQuery(&work, reader, &bindings.items[0], .{ .page_rows = 16 }, &tuples);
+    var exhaustive = true;
+    const members = try resolveQuery(&work, reader, &bindings.items[0], .{ .page_rows = 16 }, &tuples, &exhaustive);
+    try testing.expect(!exhaustive);
     try testing.expectEqual(@as(usize, 8), members.len);
     for (members, 0..) |member, i| try testing.expectEqualStrings(tables.rowsFor("own").?.items[511 - i].key, member.key);
     const rows = tables.rowsFor("own").?.items;
+    {
+        const table = tables.rowsFor("own").?;
+        table.items = rows[0..8];
+        defer table.items = rows;
+        var exact = try resolveAlloc(alloc, reader, &bindings, .{ .page_rows = 2, .capture_document_rows = true });
+        defer exact.deinit(alloc);
+        try testing.expect(exact.queries[0].complete);
+        try testing.expectEqual(store.exhaustiveOrderedMembership(exact.inputs, 8), exact.queries[0].membership);
+    }
     std.mem.swap(Row, &rows[15], &rows[16]);
     try testing.expectError(error.ContextSourceUnstable, resolveAlloc(alloc, reader, &bindings, .{ .page_rows = 32 }));
 }

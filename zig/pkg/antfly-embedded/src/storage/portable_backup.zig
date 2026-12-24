@@ -1612,8 +1612,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     try flushDerivedBatches(alloc, out, &emb_batches, &sparse_batches, &edge_batches, &counts);
 
     if (cohort) |proof| {
-        if (proof.row_policy_digest != null and out.min_reader_version >= backup_bundle.context_audience_restore_reader_version)
-            out.min_reader_version = backup_bundle.protected_artifact_reader_version;
+        if (proof.row_policy_digest != null) out.min_reader_version = protectedCohortReader(out.min_reader_version);
     }
 
     // Shard footer
@@ -6193,6 +6192,13 @@ fn validateMetadataBatchPayload(alloc: Allocator, payload: []const u8, archive: 
     while (try reader.next()) |entry| try validateMetadataEntries(alloc, &.{entry}, archive);
 }
 
+/// A later feature can raise the archive minimum after policy export.
+fn protectedCohortReader(minimum: u32) u32 {
+    if (minimum >= backup_bundle.context_audience_restore_reader_version)
+        return @max(minimum, backup_bundle.protected_artifact_reader_version);
+    return minimum;
+}
+
 test "portable row policy metadata requires a protected ordered cohort" {
     const a = std.testing.allocator;
     const ns: doc_identity.Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 };
@@ -6216,12 +6222,21 @@ test "portable row policy metadata requires a protected ordered cohort" {
     try std.testing.expectError(error.BackupIntegrityFailure, validateMetadataEntries(a, &entries, &archive));
     archive.min_afb_reader = backup_bundle.producer_input_reader_version;
     try std.testing.expectError(error.BackupIntegrityFailure, validateMetadataEntries(a, &entries, &archive));
-    archive.min_afb_reader = backup_bundle.protected_producer_input_reader_version;
-    try std.testing.expectError(error.BackupIntegrityFailure, archive.finish(a));
-    try validateMetadataEntries(a, &entries, &archive);
-    try std.testing.expectError(error.BackupIntegrityFailure, validateMetadataEntries(a, &entries, &archive));
-    // A bundle without the active source catalog cannot finish the import.
-    try std.testing.expectError(error.BackupIntegrityFailure, archive.finish(a));
+    for ([_]u32{
+        backup_bundle.protected_producer_input_reader_version,
+        backup_bundle.context_audience_restore_reader_version,
+        backup_bundle.artifact_lineage_reader_version,
+    }) |minimum| {
+        var combined = archive;
+        combined.min_afb_reader = protectedCohortReader(minimum);
+        try std.testing.expect(combined.min_afb_reader >= minimum);
+        try requireProducerInputFormat(&combined);
+        try std.testing.expectError(error.BackupIntegrityFailure, combined.finish(a));
+        try validateMetadataEntries(a, &entries, &combined);
+        try std.testing.expectError(error.BackupIntegrityFailure, validateMetadataEntries(a, &entries, &combined));
+        // A bundle without the active source catalog cannot finish the import.
+        try std.testing.expectError(error.BackupIntegrityFailure, combined.finish(a));
+    }
 }
 
 fn validateMetadataEntries(
@@ -6541,10 +6556,11 @@ fn reserveProducerRows(out: *PortableOutput, batch: *backup_codec.KeyValueBatchW
         try out.writeBlock(.producer_input_batch, batch.bytes.items);
         batch.clearRetainingCapacity();
     }
-    out.min_reader_version = if (backup_bundle.requiresPolicyBundle(out.min_reader_version))
+    const required = if (backup_bundle.requiresPolicyBundle(out.min_reader_version))
         backup_bundle.protected_producer_input_reader_version
     else
-        @max(out.min_reader_version, backup_bundle.producer_input_reader_version);
+        backup_bundle.producer_input_reader_version;
+    out.min_reader_version = @max(out.min_reader_version, required);
 }
 
 fn assetInputStateKey(alloc: Allocator, marker_key: []const u8, encoded_name: []const u8) ![]u8 {

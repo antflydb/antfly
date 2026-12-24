@@ -24876,7 +24876,9 @@ pub const ApiHttpServer = struct {
                         }
                         if (filter) |*f| {
                             const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
-                            if (!try self.docMatchesPreparedRowFilter(reads, dependent.name, row.key, f)) {
+                            // This filter applies to the current dependent row. The
+                            // witness below separately binds the source images.
+                            if (!try self.docMatchesPreparedRowFilter(reads, dependent.name, row.key, f, null)) {
                                 complete = false;
                                 continue;
                             }

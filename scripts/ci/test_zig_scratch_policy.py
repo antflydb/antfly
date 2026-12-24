@@ -3266,12 +3266,17 @@ class StorageKeyPolicy(unittest.TestCase):
 
     def test_complete_image_admission_cannot_use_metadata_only_scans(self):
         storage = ROOT / "antfly-embedded/src/storage"
-        coverage = function_flow(
-            (storage / "db/doc_identity.zig").read_text(),
-            "validatePrimaryDocumentCanonicalCoverageAlloc",
-        )
+        identity = (storage / "db/doc_identity.zig").read_text()
         self.assertIn(
-            "cursor.setVerifiedKeys()",
+            "validatePrimaryDocumentCoverageAndGenerationAlloc(alloc,store,null)",
+            function_flow(identity, "validatePrimaryDocumentCanonicalCoverageAlloc"),
+        )
+        coverage = function_flow(
+            identity, "validatePrimaryDocumentCoverageAndGenerationAlloc"
+        )
+        self.assertIn("sink.visit(sink.context,row.key,row.value)", coverage)
+        self.assertIn(
+            "if(observer==null)cursor.setVerifiedKeys()",
             coverage[: coverage.index("cursor.seekAtOrAfter(")],
         )
         for unsafe in ("setKeysOnly", "setLengthOnly", "openPhysicalKeyCursorAdapter"):
