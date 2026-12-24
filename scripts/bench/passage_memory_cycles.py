@@ -236,6 +236,39 @@ def check_order(samples, baseline):
     return indexed
 
 
+def paired_admission(lines, cycles):
+    """Zig has already checked IDs, projection, revision and scores pairwise."""
+    pairs = [
+        json.loads(line.split("memory_paired ", 1)[1])
+        for line in lines
+        if "memory_paired {" in line
+    ]
+    if len(pairs) != cycles:
+        raise ValueError("missing paired admission results")
+    for i, sample in enumerate(pairs):
+        if (
+            not isinstance(sample, dict)
+            or any(
+                type(sample.get(k)) is not int
+                for k in ("cycle", "queries", "matches", "reclaimed", "bypassed")
+            )
+            or sample["cycle"] != i
+            or sample["queries"] != 8
+            or not 0 <= sample["matches"] <= 80
+            or min(sample["reclaimed"], sample["bypassed"]) < 0
+        ):
+            raise ValueError("invalid paired admission sample")
+    if not any(p["bypassed"] and p["reclaimed"] for p in pairs):
+        raise ValueError("admission bypass not exercised, increase --rows")
+    return {
+        "queries": 8 * cycles,
+        "recall_at_10": sum(p["matches"] for p in pairs) / (80 * cycles),
+        "bypassed": sum(p["bypassed"] for p in pairs),
+        "reclaimed": sum(p["reclaimed"] for p in pairs),
+        "matches_by_cycle": [p["matches"] for p in pairs],
+    }
+
+
 def exact_matches(lines, order, rows):
     """One query per revision. Report counts and never treat repeats as new queries."""
     exact = [
@@ -398,6 +431,11 @@ def main():
         action="store_true",
         help="Compare pressure arms by exhaustive top-ten overlap. Still require identical ordering within a construction policy. Includes truth generation in process elapsed time.",
     )
+    parser.add_argument(
+        "--paired-admission",
+        action="store_true",
+        help="Alternate admission on the same tree for eight filtered queries per cycle. Includes cache reclamation and exhaustive reference work, so exclude this run from throughput comparisons.",
+    )
     args = parser.parse_args()
     base = {k: v for k, v in os.environ.items() if not k.startswith(PREFIX)}
     if (args.isolate_lexical or args.lexical_arena) and not args.read_repeats:
@@ -411,6 +449,8 @@ def main():
         )
     if args.scratch_arms and not args.filtered:
         parser.error("--scratch-arms requires --filtered")
+    if args.paired_admission and (not args.filtered or args.scratch_arms):
+        parser.error("--paired-admission requires --filtered without --scratch-arms")
     if args.compare_geometry and (
         not args.scratch_arms
         or not set(args.scratch_arms) <= set(PRESSURE_ARMS)
@@ -431,6 +471,8 @@ def main():
             READ_REPEATS=str(args.read_repeats),
             IDLE_MS=str(args.idle_ms),
         )
+        if args.paired_admission:
+            config["PAIRED"] = "1"
         if args.compare_geometry:
             config["TRUTH"] = "1"
         if args.filtered:
@@ -490,6 +532,10 @@ def main():
                 summary["truth_top_ten_matches"] = exact_matches(
                     result.stdout.splitlines(), orders[geometry], args.rows
                 )
+        if args.paired_admission:
+            summary["paired_admission"] = paired_admission(
+                result.stdout.splitlines(), args.cycles
+            )
         if scratch := scratch_summary(samples):
             summary["scratch"] = scratch
             summary["filtered"] = args.filtered

@@ -20,6 +20,7 @@ from passage_memory_cycles import (
     check_capacity,
     check_order,
     exact_matches,
+    paired_admission,
     pressure_counts,
     scratch_coverage,
     scratch_environment,
@@ -222,6 +223,18 @@ class MemoryCycles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reserve"):
                 check_capacity(capacity << 30, threshold << 30)
             check_capacity(capacity << 30, (threshold << 30) + 1)
+
+    def test_paired_admission_requires_real_misses_on_the_same_tree(self):
+        def pair(i, count):
+            return f'memory_paired {{"cycle":{i},"queries":8,"matches":60,"reclaimed":4096,"bypassed":{count}}}'
+
+        result = paired_admission([pair(0, 1), pair(1, 3)], 2)
+        self.assertEqual(16, result["queries"])
+        self.assertEqual(4, result["bypassed"])
+        self.assertEqual(0.75, result["recall_at_10"])
+        for bad in ([pair(0, 1)], [pair(0, 0), pair(1, 0)], [pair(1, 1), pair(0, 1)]):
+            with self.assertRaises(ValueError):
+                paired_admission(bad, 2)
 
     def test_geometry_requires_a_complete_exhaustive_reference(self):
         truth = ["memory_truth [0,1,2,3,4,5,6,7,8,9]"]

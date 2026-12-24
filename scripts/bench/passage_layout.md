@@ -880,6 +880,21 @@ The server reads actual pressure. All three new switches default off.
 | `TRANSIENT_ADMISSION` | Under sustained pressure keep one-pass data misses transient and admit interactive data on reuse. Existing hits and metadata retain their usual handling |
 | `FLEX_REPLAY` | With construction scratch active, fit the row matrix and descriptors to available page-aligned headroom. Retain at least two leaves and use the normal fallback on denial |
 
+Check admission separately from the geometry of an independently rebuilt
+tree. For each revision, issue eight filtered queries in alternating
+control-first and treatment-first order. Reclaim evictable LSM entries
+before each search, retaining pinned entries. The check requires equal
+ordered IDs and scores, verifies projections against the current revision,
+and reports recall against exhaustive cosine search. A run that never
+bypasses a first touch after eviction cannot pass. Use the ordinary runs
+for timing because these extra scans and evictions change the workload.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --filtered --rows 49152 --cycles 3 --idle-ms 0 \
+  --paired-admission
+```
+
 The pressure monitor uses leaf cgroup statistics and the inherited-limit
 fallback described above. The cache restores one quarter of ordinary
 admission per quiet sample starting at the third quiet sample. The
