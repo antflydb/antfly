@@ -671,7 +671,7 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                 roots = {
                     i: tmp_path / str(i) / "replicas.quepaxa-agents" for i in node_ids
                 }
-                _rotate_stopped_metadata(
+                check_reopened = _rotate_stopped_metadata(
                     binary,
                     tmp_path,
                     agent_incarnation,
@@ -688,6 +688,7 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                 recovered = (2, 3)
                 start_voters(recovered, recover=True)
                 verify_job_on_quorum(recovered)
+                check_reopened(recovered)
                 return
 
             def read_routing_snapshot(i):

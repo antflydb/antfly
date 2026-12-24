@@ -15,6 +15,7 @@
 
 import hashlib
 import json
+import shutil
 import sys
 
 import pytest
@@ -167,6 +168,8 @@ def rotated_catalog(voter):
                     recovery="cold_reopen_and_read",
                 ),
             )
+        envelope = root / target.path / "directory.key"
+        row["sha256"] = hashlib.sha256(envelope.read_bytes()).hexdigest()
         copies.append(
             dict(
                 path=str(root / target.path / "directory.key"),
@@ -357,6 +360,31 @@ def test_manifest_needs_independent_cold_receipts_for_each_predecessor(
     assert len(resources) == 2
     for row in resources:
         assert row["voter_recovery"]["rotation_plan_sha256"] == pin["plan_sha256"]
+    recovery["verify_mounted_files"] = True
+    mounted = check()
+    assert mounted["status"] == evidence.CLEAR, mounted
+    assert (
+        mounted["fleet"]["voter_recovery"]["mounted_files"]["verified_local_envelopes"]
+        == 2
+    )
+    # A retained clone can have byte-identical envelopes and the same owner.
+    # It cannot establish in-place recovery of the approved live disk.
+    for i, directory in enumerate(
+        (root, root / "wal", root / "metadata/metadata-apply-store")
+    ):
+        original = root.parent / f"original-{i}"
+        directory.rename(original)
+        shutil.copytree(original, directory)
+        changed = check()
+        assert changed["status"] == evidence.UNVERIFIED, changed
+        assert (
+            "mounted metadata directories"
+            in changed["fleet"]["voter_recovery"]["reason"]
+        )
+        assert "dependency_manifest" not in changed
+        directory.rename(root.parent / f"clone-{i}")
+        original.rename(directory)
+    assert check()["status"] == evidence.CLEAR
     cold["local_read"] = False
     recovery["sha256"] = save("cold", dict(version=1, voters=[cold]))
     assert check()["status"] == evidence.UNVERIFIED

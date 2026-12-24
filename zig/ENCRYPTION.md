@@ -13213,6 +13213,16 @@ version 4 or later plan with `voter_recovery`. The local catalog and
 agent drills verified that omitting those observations blocks retirement.
 They did not exercise a hosted fleet approval.
 
+For in-place rotation with `verify_mounted_files`, the approved
+`mount_sha256` binds the device and inode of the voter root, WAL and
+metadata projection directories. The verifier compares the same filesystem
+observations it uses to check the enrolled envelopes and rechecks those
+observations before publishing a decision. A clone with identical envelope
+bytes cannot stand in for any of those directories. This identity is
+local to that mount. Plan a promoted copy as a separate physical root
+and retain the previous disk in the dependency inventory. Detached
+receipt verification alone makes no claim about the current mount.
+
 #### Collect stopped QuePaxa catalog dependencies
 
 Use [collect_quepaxa_catalog_inventory.py](../scripts/collect_quepaxa_catalog_inventory.py)

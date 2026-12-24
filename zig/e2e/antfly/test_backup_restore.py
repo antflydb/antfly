@@ -9370,7 +9370,7 @@ def _quepaxa_session_keys(monkeypatch, work):
 
 def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
     work = cluster.root
-    _rotate_stopped_metadata(
+    return _rotate_stopped_metadata(
         binary,
         work,
         cluster.catalog_incarnation,
@@ -9401,9 +9401,9 @@ def _rotate_stopped_metadata(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
-        from recovery.evidence import pin_inventory_file
+        from recovery.evidence import file_generation, pin_inventory_file
         from recovery.key_dependency import EnvelopeDependency
-        from recovery.quepaxa import catalog_targets
+        from recovery.quepaxa import catalog_targets, metadata_mount_digest
         from recovery.retained_inventory import directory_envelope_members
 
     assert len(roots) == len(processes) == 3 and issuer in roots
@@ -9416,6 +9416,7 @@ def _rotate_stopped_metadata(
     retained = shutil.copytree(roots[issuer], work / "retained-catalog", symlinks=True)
     profiles = {}
     receipts = {}
+    mounts = {}
     next_rings = {}
     for role in ("WAL", "METADATA"):
         successor = f"{role}-next"
@@ -9446,7 +9447,9 @@ def _rotate_stopped_metadata(
         command.extend(
             ["--plan", plan, "--expect-plan-sha256", hashlib.sha256(raw).hexdigest()]
         )
-        return command, json.loads(raw)["stores"]
+        document = json.loads(raw)
+        mounts[root] = document["mount_sha256"]
+        return command, document["stores"]
 
     def payload_hashes():
         hashes = {}
@@ -9688,6 +9691,33 @@ def _rotate_stopped_metadata(
     # Force cold recovery to use the rewrapped retained copy for this voter.
     roots[issuer].rename(work / "parked-catalog")
     retained.rename(roots[issuer])
+    assert mounts[roots[issuer]] != mounts[retained]
+
+    def check_reopened(nodes):
+        for node in nodes:
+            root = roots[node]
+            source = retained if node == issuer else root
+            stores = catalog_targets(node, scope, agent_group=agent_group)
+            directories = [root, *(root / store.path for store in stores)]
+
+            def check_mount():
+                observed = {path: file_generation(path.lstat()) for path in directories}
+                assert metadata_mount_digest(root, observed) == mounts[source]
+
+            check_mount()
+            for store in stores:
+                role = store.role.upper()
+                row = _verify_directory_key(
+                    binary,
+                    root / store.path,
+                    store.owner,
+                    next_rings[role],
+                    role + "-next",
+                )
+                assert row == receipts[source / store.path / "directory.key"]
+            check_mount()
+
+    return check_reopened
 
 
 @e2e_resource("antfly_process")
@@ -9903,8 +9933,11 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
             owner = cluster.quepaxa_metadata_work_owner_once()
             assert owner is not None, cluster.debug_logs()
 
+            check_reopened = None
+
             def inspect():
-                _rotate_stopped_catalog(
+                nonlocal check_reopened
+                check_reopened = _rotate_stopped_catalog(
                     binary,
                     cluster,
                     rings,
@@ -9946,6 +9979,8 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
                     "SELECT note FROM session_seed WHERE id = 3"
                 ).fetchall() == [(replacement,)]
 
+            assert check_reopened is not None
+            check_reopened([node for node in range(1, 4) if node != owner + 1])
             # Require the rewrapped retained voter to participate in a quorum
             # with one voter holding the post-failover write.
             successor = cluster.quepaxa_metadata_work_owner_once()
@@ -9957,6 +9992,7 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
                     db.execute("SELECT note FROM session_seed").fetchall()
                 ) == sorted([(marker,), (replacement,)])
                 db.execute("COMMIT")
+            check_reopened((owner + 1, successor + 1))
         finally:
             cluster.stop()
     record_volume_evidence(request)

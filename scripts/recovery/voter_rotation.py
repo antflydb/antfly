@@ -35,7 +35,7 @@ from .replica_directories import (
     table_owners,
 )
 from .replica_roster import planned_node
-from .quepaxa import catalog_targets
+from .quepaxa import catalog_targets, metadata_mount_digest
 
 DIGEST = re.compile("[0-9a-f]{64}")
 
@@ -236,6 +236,21 @@ class RotatedMetadata:
     predecessors: frozenset[str]
     successors: dict[str, str]
     plan_sha256: str
+    root: Path
+    identity: tuple[int, int]
+    mount_sha256: str
+
+
+def check_metadata_mounts(rotations, observed):
+    """Use the same scan that verified the envelopes and is rechecked at publication."""
+    for voter in rotations.values():
+        if isinstance(voter, RotatedMetadata) and (
+            observed.get(voter.root, ())[:2] != voter.identity
+            or metadata_mount_digest(voter.root, observed) != voter.mount_sha256
+        ):
+            raise ValueError(
+                "mounted metadata directories differ from approved rotation"
+            )
 
 
 def member_identity(member):
@@ -318,6 +333,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             "agent_group",
             "rings",
             "payload_generation_sha256",
+            "mount_sha256",
             "stores",
         }
         or type(plan["version"]) is not int
@@ -326,6 +342,8 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         or any(type(plan[k]) is not int or plan[k] < 0 for k in ("device", "inode"))
         or not re.fullmatch("[0-9a-f]{32}", plan["incarnation"])
         or not DIGEST.fullmatch(plan["payload_generation_sha256"])
+        or not DIGEST.fullmatch(plan["mount_sha256"])
+        or plan["inode"] == 0
         or final.get("pending") != []
         or final.get("plan_sha256") != pin["plan_sha256"]
         or any(
@@ -378,7 +396,14 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         successors[key["ref"]] = new
     if len(predecessors.union(successors.values())) != 4:
         raise ValueError("repeated metadata rotation key")
-    return RotatedMetadata(frozenset(predecessors), successors, pin["plan_sha256"])
+    return RotatedMetadata(
+        frozenset(predecessors),
+        successors,
+        pin["plan_sha256"],
+        root,
+        (plan["device"], plan["inode"]),
+        plan["mount_sha256"],
+    )
 
 
 def reconcile(entry, copies, report, read, *, bindings=None):

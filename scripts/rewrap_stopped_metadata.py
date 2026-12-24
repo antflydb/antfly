@@ -35,7 +35,7 @@ from recovery.envelope_rotation import (
 )
 from recovery.evidence import VerificationError, pin_inventory_file, unique_fields
 from recovery.generations import current_generations
-from recovery.quepaxa import catalog_targets
+from recovery.quepaxa import catalog_targets, metadata_mount_digest
 from recovery.retained_inventory import directory_envelope_members
 
 
@@ -106,6 +106,7 @@ def reconcile(args, root, fd):
         return generations
 
     generations = snapshot()
+    spec["mount_sha256"] = metadata_mount_digest(root, generations)
     # Bind the stopped payload across invocations without reading the WAL.
     # Replacing an envelope also updates its parent directory's timestamps.
     parents = {path.parent for path in paths.values()}

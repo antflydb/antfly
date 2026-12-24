@@ -2624,6 +2624,11 @@ def check_local_mounts(reports, restored, result, generations, verify):
         inventory=inventory,
         generations=generations,
     )
+    for entry, _, scan in reports.values():
+        if entry["audit"] == LOCAL:
+            voter_rotation.check_metadata_mounts(
+                scan.rotated_voters, generations.observed
+            )
 
 
 def local_recovery_check(copy):
