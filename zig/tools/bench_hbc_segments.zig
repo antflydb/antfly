@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Four-bit cosine HBC with one append-only ID range per sealed segment.
-//! Usage: train.f32 queries.f32 truth.u64 dims replay|coalesced|attached|lloyd|global|tiered rows_per_unit output_dir [width_per_tree [consolidated_width]]
+//! Usage: train.f32 queries.f32 truth.u64 dims replay|coalesced|attached|lloyd|global|tiered|geometric|stable rows_per_unit output_dir [width_per_tree [consolidated_width]]
 //! A unit is a mutation batch for replay, or a sealed partition for Lloyd.
 //! Use rows_per_unit >= corpus size for the consolidated Lloyd reference.
 const std = @import("std");
@@ -27,7 +27,7 @@ const k = 100;
 const Top = [k]u64;
 // global is an ANN experiment: merging estimates from differently trained
 // partitions can change the shortlist. Its oracle is exhaustive cosine recall.
-const Mode = enum { replay, coalesced, attached, lloyd, global, tiered };
+const Mode = enum { replay, coalesced, attached, lloyd, global, tiered, geometric, stable };
 const global_limit = 2 * k;
 
 // Only the explicit Linux benchmark mode invalidates the private training
@@ -62,6 +62,118 @@ const ColdInput = struct {
     }
 };
 
+// Counters are collected on the measured caller only. In particular, a
+// concurrent monitor must never add its query work to the foreground wave.
+const Work = struct {
+    trees: u64 = 0,
+    leaves: u64 = 0,
+    scored: u64 = 0,
+    scan_bytes: u64 = 0,
+    reranked: u64 = 0,
+    timings: struct {
+        setup_ns: u64 = 0,
+        child_expand_ns: u64 = 0,
+        leaf_score_ns: u64 = 0,
+        native_leaf_lookup_ns: u64 = 0,
+        rerank_ns: u64 = 0,
+        rerank_vector_load_ns: u64 = 0,
+        admission_wait_ns: u64 = 0,
+        total_ns: u64 = 0,
+    } = .{},
+    exact_scored: u64 = 0,
+};
+threadlocal var observed: ?Work = null;
+
+const Diagnostics = struct {
+    enabled: bool,
+    device: ?[]const u8,
+    io: std.Io,
+
+    // Only the explicit synthetic cold-exact mode drops the caller's
+    // synced training file. Ordinary geometry diagnostics never evict.
+    cold_exact: ?ColdInput = null,
+
+    fn sample(self: Diagnostics) !?ColdInput.bio.Device {
+        const dev = self.device orelse return null;
+        if (comptime @import("builtin").os.tag != .linux) return error.RequiresLinux;
+        return try ColdInput.bio.Device.sampleFile(self.io, "/sys/fs/cgroup/io.stat", dev);
+    }
+
+    fn ioReport(self: Diagnostics, name: []const u8, before: ?ColdInput.bio.Device) !void {
+        const start = before orelse return;
+        const change = try (try self.sample()).?.difference(start);
+        std.debug.print("cgroup stage={s} reads={} read_bytes={} writes={} write_bytes={}\n", .{ name, change.reads, change.bytes, change.writes.?, change.written.? });
+    }
+
+    fn begin(self: Diagnostics, quiet: bool) !?ColdInput.bio.Device {
+        if (quiet) _ = try ColdInput.begin(self.cold_exact);
+        if (self.enabled) observed = .{};
+        return self.sample();
+    }
+
+    fn finish(self: Diagnostics, stage: []const u8, start: ?ColdInput.bio.Device, truth: []const Top, ranked: []const Top) !void {
+        try self.ioReport(stage, start);
+        const w = observed orelse return;
+        observed = null;
+        var hits10: usize = 0;
+        for (truth, ranked) |expected, actual| {
+            for (actual[0..10]) |id| hits10 += @intFromBool(std.mem.indexOfScalar(u64, expected[0..10], id) != null);
+        }
+        std.debug.print("stages stage={s} {f}\n", .{ stage, std.json.fmt(w.timings, .{}) });
+        std.debug.print("work stage={s} queries={} hits10={} trees={} leaves={} scored={} scan_bytes={} reranked={} exact_scored={}\n", .{ stage, ranked.len, hits10, w.trees, w.leaves, w.scored, w.scan_bytes, w.reranked, w.exact_scored });
+    }
+
+    fn read(ctx: *anyopaque, id: u64, buffer: []f32) ![]const f32 {
+        return fixture.Source.loadInto(ctx, id, "", buffer);
+    }
+
+    // Run after timed queries and recovery checks. The scan itself fetches
+    // every exact vector, so putting this before those stages warms the test.
+    fn geometry(self: Diagnostics, stage: []const u8, seg: *Segment) !void {
+        if (!self.enabled) return;
+        const idx = seg.idx.?;
+        var txn = try idx.beginReadTxn();
+        defer txn.abort();
+        var source = seg.source;
+        source.loads = null;
+        const info = try idx.inspectGeometry(&txn, idx.metadata.root_node, idx.alloc, source.count *| 2 +| 1, .{ .ctx = &source, .read = read });
+        if (info.memberships != seg.source.count) return error.InvalidGeometry;
+        std.debug.print("geometry stage={s} {f}\n", .{ stage, std.json.fmt(info, .{}) });
+    }
+};
+
+// Sample outside the query timer. Cgroup charges can be delayed or include
+// concurrent work, so report distributions as observations, never per-file
+// attribution. The wave totals remain authoritative.
+const QueryIo = struct {
+    prior: ?ColdInput.bio.Device,
+    reads: []u64,
+    bytes: []u64,
+    count: usize = 0,
+
+    fn init(arena: std.mem.Allocator, first: ?ColdInput.bio.Device, count: usize) !QueryIo {
+        const n = if (first == null) 0 else count;
+        return .{ .prior = first, .reads = try arena.alloc(u64, n), .bytes = try arena.alloc(u64, n) };
+    }
+    fn observe(self: *QueryIo, diag: Diagnostics) !void {
+        const previous = self.prior orelse return;
+        const current = (try diag.sample()).?;
+        const delta = try current.difference(previous);
+        self.prior = current;
+        self.reads[self.count] = delta.reads;
+        self.bytes[self.count] = delta.bytes;
+        self.count += 1;
+    }
+    fn report(self: QueryIo, stage: []const u8) !void {
+        if (self.count != self.reads.len) return error.MissingQuery;
+        if (self.count == 0) return;
+        std.mem.sort(u64, self.reads, {}, std.sort.asc(u64));
+        std.mem.sort(u64, self.bytes, {}, std.sort.asc(u64));
+        const p95 = (self.count * 95 - 1) / 100;
+        std.debug.print("query_io stage={s} queries={} reads_p50={} reads_p95={} bytes_p50={} bytes_p95={}\n", .{ stage, self.count, self.reads[(self.count - 1) / 2], self.reads[p95], self.bytes[(self.count - 1) / 2], self.bytes[p95] });
+    }
+};
+
 fn orderDigest(rows: []const Top) [64]u8 {
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(rows), &hash, .{});
@@ -72,6 +184,8 @@ const Segment = struct {
     source: fixture.Source,
     path: [:0]const u8,
     idx: ?*hbc.HBCIndex = null,
+    max_cached_nodes: usize = 32,
+    shared_width: bool = false,
     global: bool,
 
     fn open(self: *Segment, budget: *root.memory_budget) !void {
@@ -88,7 +202,7 @@ const Segment = struct {
             .storage_backend = .lsm,
             .max_cached_vectors = 0,
             .max_cached_metadata = 0,
-            .max_cached_nodes = 32,
+            .max_cached_nodes = self.max_cached_nodes,
             .pinned_tree_depth = 0,
             .bulk_build_algo = .recursive,
             .rerank_policy = if (self.global) .never else .boundary,
@@ -113,7 +227,7 @@ const Segment = struct {
         self.idx = null;
     }
 
-    fn replay(self: *Segment, batch_size: usize, coalesced: bool, attached: bool) !void {
+    fn replay(self: *Segment, batch_size: usize, coalesced: bool, attached: bool, arrival: usize, stop: ?*std.atomic.Value(bool)) !void {
         const idx = self.idx.?;
         const a = idx.alloc;
         const dims = self.source.dims;
@@ -127,15 +241,22 @@ const Segment = struct {
         if (coalesced) try idx.beginBulkIngestSession();
         errdefer if (coalesced) idx.abortBulkIngestSession();
         var offset: usize = 0;
+        var available: usize = 0;
         while (offset < count) {
-            const n = @min(count - offset, batch_size);
+            if (stop) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
+            if (available == offset) available = @min(count, available +| arrival);
+            const end = (try runs.recordEnd(offset, available, count, batch_size)) orelse {
+                available = @min(count, available +| arrival);
+                continue;
+            };
+            const n: usize = @intCast(end - offset);
             const bytes = std.mem.sliceAsBytes(values[0 .. n * dims]);
-            if (try self.source.file.?.readPositionalAll(self.source.io, bytes, offset * dims * 4) != bytes.len) return error.InvalidFixture;
+            if (try self.source.file.?.readPositionalAll(self.source.io, bytes, (self.source.start + offset) * dims * 4) != bytes.len) return error.InvalidFixture;
             self.source.count = offset + n;
             for (batch[0..n], 0..) |*item, i| item.* = .{
-                .vector_id = offset + i + 1,
+                .vector_id = self.source.start + offset + i + 1,
                 .vector = values[i * dims ..][0..dims],
-                .metadata = try std.fmt.bufPrint(&keys[i], "doc:{d:0>10}", .{offset + i}),
+                .metadata = try std.fmt.bufPrint(&keys[i], "doc:{d:0>10}", .{self.source.start + offset + i}),
             };
             if (offset == 0 and (!coalesced or n >= 1024)) {
                 try idx.bulkBuildWithMetadataOptions(batch[0..n], .{ .skip_vector_store = true });
@@ -143,7 +264,7 @@ const Segment = struct {
                 try idx.batchApplyOptions(batch[0..n], &.{}, .{
                     .skip_vector_store = true,
                     .assume_absent_ids = true,
-                    .append_replay_subtree = attached,
+                    .append_replay_subtree = attached and runs.Policy.attachRecord(available, end, n, idx.config.leaf_size),
                     .centroid_only_routing = coalesced,
                     .allow_quantized_routing = coalesced,
                     .coalesce_leaf_writes = coalesced,
@@ -182,22 +303,38 @@ fn rank(segments: []Segment, query: []const f32, width: u32, scratch: []f32) !To
     return rankPointers(pointers[0..segments.len], query, width, scratch);
 }
 fn rankPointers(segments: []const *Segment, query: []const f32, width: u32, scratch: []f32) !Top {
+    if (segments[0].shared_width and width < segments.len) return error.InvalidWidth;
     const global = segments[0].global;
     const limit = if (global) @as(usize, global_limit) else k;
     var candidates: [2 * global_limit]Hit = undefined;
     var n: usize = 0;
-    for (segments) |seg| {
+    for (segments, 0..) |seg, ordinal| {
         const len = @min(limit, seg.source.count);
-        var result = try seg.idx.?.searchWithRequest(.{
+        const req = hbc.SearchRequest{
             .query = query,
             .k = len,
             .search_effort = 0.5,
-            .search_width = width,
+            // A fragmented tree gets the same total leaf budget as the
+            // single tree. Always retain k candidates from every run.
+            .search_width = if (seg.shared_width) @intCast(width / segments.len + @as(usize, @intFromBool(ordinal < width % segments.len))) else width,
             .epsilon = 7,
             .rerank_factor = 4,
             .exact_result_scores = !global,
             .load_metadata = false,
-        });
+        };
+        var result = if (observed) |*w| measured: {
+            const profiled = try seg.idx.?.searchProfiledRequest(req);
+            inline for (@typeInfo(@TypeOf(w.timings)).@"struct".field_names) |field| {
+                @field(w.timings, field) += @field(profiled.profile, field);
+            }
+            w.trees += 1;
+            w.leaves += profiled.profile.leaves_explored;
+            w.scored += profiled.profile.approx_vectors_scored;
+            w.scan_bytes += profiled.profile.leaf_scan_bytes;
+            w.reranked += profiled.profile.rerank_candidate_count;
+            w.exact_scored += profiled.profile.exact_vectors_scored;
+            break :measured profiled.results;
+        } else try seg.idx.?.searchWithRequest(req);
         defer result.deinit();
         if (result.getHits().len != len) return error.ShortRanking;
         for (result.getHits(), 0..) |hit, i| {
@@ -327,10 +464,20 @@ pub fn main(init: std.process.Init) !void {
     const dims = try std.fmt.parseInt(u32, args[4], 10);
     const mode = std.meta.stringToEnum(Mode, args[5]) orelse return error.InvalidMode;
     const unit = try std.fmt.parseInt(usize, args[6], 10);
-    const stream = mode == .lloyd or mode == .global or mode == .tiered;
+    const background = mode == .tiered or mode == .geometric;
+    const stream = mode == .lloyd or mode == .global or background;
+    const arrival = if (init.environ_map.get("ANTFLY_BENCH_ARRIVAL_ROWS")) |val| try std.fmt.parseInt(usize, val, 10) else unit;
+    if (arrival == 0) return error.InvalidShape;
+    const record = if (init.environ_map.get("ANTFLY_BENCH_RECORD_ROWS")) |val| try std.fmt.parseInt(usize, val, 10) else @min(1024, unit);
+    if (mode == .geometric and (record == 0 or record > 8192 or record > unit)) return error.InvalidShape;
     if (dims < 2 or dims > 16384 or unit == 0 or width == 0 or (!stream and unit > 8192)) return error.InvalidShape;
     const dir = std.Io.Dir.cwd();
     const io = init.io;
+    var diag = Diagnostics{
+        .enabled = init.environ_map.get("ANTFLY_BENCH_GEOMETRY") != null,
+        .device = init.environ_map.get("ANTFLY_BENCH_GEOMETRY_DEVICE"),
+        .io = io,
+    };
     const file = try dir.openFile(io, args[1], .{});
     defer file.close(io);
     const size = try file.length(io);
@@ -346,24 +493,29 @@ pub fn main(init: std.process.Init) !void {
     };
     const span = if (stream) @min(unit, count) else count;
     const parts = try std.math.divCeil(usize, count, span);
-    if (parts > 64 and mode != .tiered) return error.TooManySegments;
+    if (parts > 64 and !background) return error.TooManySegments;
     const resume_index = init.environ_map.get("ANTFLY_BENCH_RESUME") != null;
     const interrupt = if (init.environ_map.get("ANTFLY_BENCH_INTERRUPT_AFTER")) |v| try std.fmt.parseInt(u64, v, 10) else 0;
-    if ((resume_index or interrupt != 0) and mode != .tiered) return error.InvalidMode;
+    if ((resume_index or interrupt != 0) and !background) return error.InvalidMode;
     const memory_mib = if (init.environ_map.get("ANTFLY_BENCH_MEMORY_MIB")) |v| try std.fmt.parseInt(usize, v, 10) else 512;
     if (memory_mib == 0 or memory_mib > 4096) return error.InvalidBudget;
     if (!resume_index) try dir.createDir(io, args[7], .fromMode(0o700));
     var budget: root.memory_budget = .{ .backing = alloc, .limit = memory_mib * 1024 * 1024 };
-    const segments = try arena.alloc(Segment, if (mode == .tiered) 0 else parts);
+    const segments = try arena.alloc(Segment, if (background) 0 else parts);
     var loads = std.atomic.Value(u64).init(0);
     var opened: usize = 0;
     defer for (segments[0..opened]) |*seg| seg.close(&budget);
     const cold: ?ColdInput = if (init.environ_map.get("ANTFLY_BENCH_COLD_INPUT_DEVICE")) |dev| .{ .io = io, .file = file, .bytes = @intCast(size), .device = dev } else null;
-    if (mode == .tiered) {
+    if (init.environ_map.get("ANTFLY_BENCH_COLD_EXACT") != null) {
+        const dev = diag.device orelse return error.MissingBenchmarkDevice;
+        diag.cold_exact = .{ .io = io, .file = file, .bytes = @intCast(size), .device = dev };
+    }
+    if (background) {
         if (merged_width != 0) return error.InvalidWidth;
-        return tiered(arena, .{ .values = &.{}, .dims = dims, .count = count, .file = file, .io = io, .loads = &loads }, queries, truth, unit, width, args[7], &budget, cold, resume_index, interrupt);
+        return tiered(arena, .{ .values = &.{}, .dims = dims, .count = count, .file = file, .io = io, .loads = &loads }, queries, truth, unit, width, args[7], &budget, cold, resume_index, interrupt, diag, if (mode == .geometric) record else 0, arrival);
     }
     const initial = try ColdInput.begin(cold);
+    const io_start = try diag.sample();
     const start = now();
     for (segments, 0..) |*seg, i| {
         const first = i * span;
@@ -377,13 +529,13 @@ pub fn main(init: std.process.Init) !void {
         const idx = seg.idx.?;
         const before = now();
         switch (mode) {
-            .tiered => unreachable,
+            .tiered, .geometric => unreachable,
             .lloyd, .global => try fixture.spooledBuild(idx, seg.source, seg.path, .{ .algorithm = .lloyd }),
-            .replay, .coalesced, .attached => try seg.replay(unit, mode != .replay, mode == .attached),
+            .replay, .coalesced, .attached, .stable => try seg.replay(unit, mode != .replay, mode == .attached or mode == .stable, if (mode == .stable) arrival else unit, null),
         }
         const built = now();
         const profile = idx.getWriteProfile();
-        if (mode == .attached) {
+        if (mode == .attached or mode == .stable) {
             std.debug.print("attached runs={} rows={}\n", .{ profile.appended_run_count, profile.appended_run_rows });
             if (profile.appended_run_count == 0) return error.NoReplaySubtrees;
         }
@@ -397,19 +549,38 @@ pub fn main(init: std.process.Init) !void {
     }
     const duration = now() - start;
     try ColdInput.finish(cold, initial, "build", duration);
+    try diag.ioReport("build", io_start);
     const build_loads = loads.swap(0, .monotonic);
     const scratch = try arena.alloc(f32, dims);
     const expected = try arena.alloc(Top, truth.len);
     const latencies = try arena.alloc(u64, truth.len);
+    const measured = try diag.begin(true);
+    var samples_io = try QueryIo.init(arena, measured, truth.len);
     var matches: usize = 0;
     for (truth, 0..) |ids, i| {
         const began = now();
         expected[i] = try rank(segments, queries[i * dims ..][0..dims], width, scratch);
         latencies[i] = now() - began;
+        try samples_io.observe(diag);
         for (expected[i]) |id| matches += @intFromBool(std.mem.indexOfScalar(u64, &ids, id) != null);
     }
+    try diag.finish("search", measured, truth, expected);
+    try samples_io.report("search");
     std.mem.sort(u64, latencies, {}, std.sort.asc(u64));
     std.debug.print("external_reads build={} search={} width_per_tree={}\n", .{ build_loads, loads.load(.monotonic), width });
+    if (diag.enabled) {
+        const warm_samples = try arena.alloc(u64, truth.len);
+        const warmed = try diag.begin(false);
+        for (expected, 0..) |ids, i| {
+            const began = now();
+            const actual = try rank(segments, queries[i * dims ..][0..dims], width, scratch);
+            warm_samples[i] = now() - began;
+            if (!std.mem.eql(u64, &ids, &actual)) return error.WarmRankingChanged;
+        }
+        try diag.finish("warm", warmed, truth, expected);
+        std.mem.sort(u64, warm_samples, {}, std.sort.asc(u64));
+        std.debug.print("warm p50_ns={} p95_ns={} ordered=true\n", .{ warm_samples[(truth.len - 1) / 2], warm_samples[(truth.len * 95 - 1) / 100] });
+    }
     const restart = now();
     for (segments) |*seg| seg.close(&budget);
     for (segments) |*seg| try seg.reopen(&budget);
@@ -420,6 +591,30 @@ pub fn main(init: std.process.Init) !void {
     }
     std.debug.print("trial mode={s} dims={} count={} unit={} parts={} build_reopen_ns={} peak_admitted={} queries={} hits={} total={} p50_ns={} p95_ns={} restart_verify_ns={} ordered=true\n", .{ @tagName(mode), dims, count, unit, parts, duration, budget.peak, truth.len, matches, k * truth.len, latencies[(truth.len - 1) / 2], latencies[(truth.len * 95 - 1) / 100], reopened - restart });
     std.debug.print("ranking stage=build digest={s}\n", .{orderDigest(expected)});
+    if (init.environ_map.get("ANTFLY_BENCH_REOPEN_CACHES") != null) {
+        if (segments.len != 1 or merged_width != 0) return error.InvalidCacheControl;
+        const seg = &segments[0];
+        const samples = try arena.alloc(u64, expected.len);
+        for ([_]usize{ 0, 32, 512 }) |capacity| {
+            seg.max_cached_nodes = capacity;
+            try seg.reopen(&budget);
+            if (seg.idx.?.config.max_cached_nodes != capacity) return error.CacheConfigurationMismatch;
+            _ = loads.swap(0, .monotonic);
+            const before_reads = try diag.sample();
+            for (expected, 0..) |ids, i| {
+                const begin = now();
+                const actual = try rank(segments, queries[i * dims ..][0..dims], width, scratch);
+                samples[i] = now() - begin;
+                if (!std.mem.eql(u64, &ids, &actual)) return error.CacheRankingChanged;
+            }
+            var stage_buf: [32]u8 = undefined;
+            const stage = try std.fmt.bufPrint(&stage_buf, "nodes_{}", .{capacity});
+            try diag.ioReport(stage, before_reads);
+            std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+            std.debug.print("cache stage={s} capacity={} queries={} search_loads={} p95_ns={} peak={} ordered=true\n", .{ stage, capacity, samples.len, loads.load(.monotonic), samples[(samples.len * 95 - 1) / 100], budget.peak });
+        }
+    }
+    if (merged_width == 0) for (segments) |*segment| try diag.geometry("build", segment);
     if (merged_width != 0) try verifyConsolidation(cold, arena, &budget, segments, args[7], .{ .values = &.{}, .count = count, .dims = dims, .io = io, .file = file }, queries, truth, expected, width, merged_width, scratch);
 }
 const runs = root.vectorindex.hbc_segments;
@@ -434,6 +629,9 @@ const Host = struct {
     cleanup_failed: std.atomic.Value(bool) = .init(false),
     completed_ns: u64 = 0,
     resumed: bool,
+    single: bool,
+    record: usize,
+    arrival: usize,
     interrupt_after: u64,
     merging: std.atomic.Value(bool) = .init(false),
     paced: std.atomic.Value(bool) = .init(false),
@@ -478,14 +676,14 @@ const Host = struct {
         try directory.sync(io);
         if (layout.through() == self.source.count and layout.len == 1) self.completed_ns = now();
     }
-    fn makeRun(self: *Host, span: runs.Span) !*Run {
+    fn makeRun(self: *Host, span: runs.Span, reclustered: bool) !*Run {
         if (span.start >= span.end or span.end > self.source.count) return error.InvalidRange;
         const run = try alloc.create(Run);
         errdefer alloc.destroy(run);
         var src = self.source;
         src.start = @intCast(span.start);
         src.count = @intCast(span.end - span.start);
-        run.* = .{ .segment = .{ .source = src, .global = false, .path = try std.fmt.allocPrintSentinel(alloc, "{s}/tree-{d}-{d}", .{ self.output, span.start, span.end }, 0) } };
+        run.* = .{ .segment = .{ .source = src, .shared_width = self.record != 0, .global = false, .path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}-{d}-{d}", .{ self.output, if (reclustered) "reclustered" else "tree", span.start, span.end }, 0) } };
         return run;
     }
     const Pacing = struct {
@@ -511,7 +709,7 @@ const Host = struct {
         const start = now();
         if (inputs.len > 0) self.merging.store(true, .release);
         defer if (inputs.len > 0) self.merging.store(false, .release);
-        const run = try self.makeRun(span);
+        const run = try self.makeRun(span, inputs.len == 1);
         errdefer self.release(run);
         const seg = &run.segment;
         // With an exclusive writer lease and a validated CURRENT, an
@@ -534,6 +732,8 @@ const Host = struct {
             defer members.release();
             try fixture.spoolWithMembers(idx, seg.source, seg.path, options, &members);
             if (members.current != inputs.len or members.next_id != span.end + 1) return error.IncompleteMerge;
+        } else if (self.record != 0) {
+            try seg.replay(@min(self.record, seg.source.count), true, true, self.arrival, stop);
         } else try fixture.spooledBuild(idx, seg.source, seg.path, options);
         try check(&pacing);
         idx.setExperimentalPostingAuthorityTransitionPermitted(true);
@@ -553,7 +753,7 @@ const Host = struct {
         var count: usize = 0;
         errdefer for (view.runs[0..count]) |run| self.release(run);
         for (view.layout.runs[0..view.layout.len], 0..) |span, i| {
-            const run = try self.makeRun(span);
+            const run = try self.makeRun(span, self.single and span.generation > 1);
             view.runs[i] = run;
             count += 1;
             try run.segment.open(self.budget);
@@ -643,16 +843,25 @@ fn sourceEpoch(source: fixture.Source) !u64 {
     return std.mem.readInt(u64, digest[0..8], .little);
 }
 
-fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32, truth: []const Top, unit: usize, width: u32, output: []const u8, budget: *root.memory_budget, cold: ?ColdInput, resume_index: bool, interrupt: u64) !void {
-    if (unit < k or unit >= source.count or source.count - unit < unit) return error.RequiresBacklog;
+fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32, truth: []const Top, unit: usize, width: u32, output: []const u8, budget: *root.memory_budget, cold: ?ColdInput, resume_index: bool, interrupt: u64, diag: Diagnostics, record: usize, arrival: usize) !void {
+    const single = record != 0 and unit == source.count;
+    if (!single and (unit < k or unit >= source.count or source.count - unit < unit)) return error.RequiresBacklog;
     const io = source.io;
     const dir = try std.Io.Dir.cwd().openDir(io, output, .{ .iterate = true });
     defer dir.close(io);
     const lock = try dir.createFile(io, "OWNER", .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true });
     defer lock.close(io);
-    var host = Host{ .dir = dir, .output = output, .source = source, .budget = budget, .resumed = resume_index, .interrupt_after = interrupt };
-    const epoch = try sourceEpoch(source);
+    var host = Host{ .dir = dir, .output = output, .source = source, .budget = budget, .resumed = resume_index, .interrupt_after = interrupt, .single = single, .record = record, .arrival = arrival };
+    // A recovered run must use the same logical segmentation scheme.
+    const epoch = if (record == 0) try sourceEpoch(source) else blk: {
+        var hash = std.hash.Wyhash.init(try sourceEpoch(source));
+        hash.update("geometry-v1");
+        hash.update(std.mem.asBytes(&record));
+        hash.update(std.mem.asBytes(&unit));
+        break :blk hash.final();
+    };
     var service = Service{ .io = io, .host = &host, .live = if (resume_index) try host.recover(epoch) else .{ .layout = .{ .epoch = epoch } } };
+    if (single) service.recluster_generation = 1;
     var live = true;
     defer if (live) service.live.release(&host);
     service.high_water = service.live.layout.len;
@@ -664,6 +873,7 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     }
     var monitor = Monitor{ .service = &service, .queries = queries, .width = width };
     const initial = try ColdInput.begin(cold);
+    const io_start = try diag.sample();
     const start = now();
     if (recovered_rows == source.count and service.live.layout.len == 1) host.completed_ns = start;
     const merger = try std.Thread.spawn(.{}, Service.run, .{&service});
@@ -678,7 +888,7 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
         monitor.stop.store(true, .release);
         reader.join();
     };
-    var policy = runs.Policy{ .target = unit, .streaming = resume_index };
+    var policy = runs.Policy{ .target = unit, .streaming = resume_index or single };
     var appends: usize = 0;
     var through = recovered_rows;
     while (through < source.count) {
@@ -706,6 +916,8 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     const scratch = try arena.alloc(f32, source.dims);
     const before_ids = try arena.alloc(Top, truth.len);
     const times = try arena.alloc(u64, truth.len);
+    try diag.ioReport("build_with_background", io_start);
+    const mixed = try diag.begin(false);
     var before_hits: usize = 0;
     for (truth, 0..) |ids, i| {
         const began = now();
@@ -714,6 +926,7 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
         for (before_ids[i]) |id| before_hits += @intFromBool(std.mem.indexOfScalar(u64, &ids, id) != null);
     }
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
+    try diag.finish("pinned_with_background", mixed, truth, before_ids);
     const before_p95 = times[(times.len * 95 - 1) / 100];
     merger.join();
     joined = true;
@@ -727,21 +940,31 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
     std.mem.sort(u64, samples, {}, std.sort.asc(u64));
     std.debug.print("traffic probes={} during_merge={} missed={} p95_ns={} max_ns={}\n", .{ monitor.count, monitor.during_merge, monitor.missed, if (samples.len == 0) 0 else samples[(samples.len * 95 - 1) / 100], if (samples.len == 0) 0 else samples[samples.len - 1] });
     if (service.live.layout.len != 1 or service.live.layout.through() != source.count) return error.IncompleteMerge;
-    const old = try rankView(&previous, queries[0..source.dims], width, scratch);
-    if (!std.mem.eql(u64, &old, &before_ids[0])) return error.PredecessorChanged;
+    const check_count = if (record != 0) before_ids.len else 1;
+    for (before_ids[0..check_count], 0..) |ids, i| {
+        const old = try rankView(&previous, queries[i * source.dims ..][0..source.dims], width, scratch);
+        if (!std.mem.eql(u64, &old, &ids)) return error.PredecessorChanged;
+    }
     held = false;
     previous.release(&host);
     if (host.cleanup_failed.load(.acquire)) return error.RetirementFailed;
     std.debug.print("tiered appends={} max_parts={} merges={} live_merges={} merged_rows={} merge_ns={} consolidated_ns={} retire_ns={}\n", .{ appends, service.high_water, service.merges, service.concurrent_merges, host.merged_rows, host.merged_ns, host.completed_ns - start, now() - start });
     if (cold) |c| try ColdInput.finish(c, initial, "through_merge", now() - start);
     var hits: usize = 0;
+    const settled = try diag.begin(true);
+    var samples_io = try QueryIo.init(arena, settled, truth.len);
+    const exact_start = source.loads.?.load(.monotonic);
     const expected = try arena.alloc(Top, truth.len);
     for (truth, 0..) |ids, i| {
         const began = now();
         expected[i] = try rankView(&service.live, queries[i * source.dims ..][0..source.dims], width, scratch);
         times[i] = now() - began;
+        try samples_io.observe(diag);
         for (expected[i]) |id| hits += @intFromBool(std.mem.indexOfScalar(u64, &ids, id) != null);
     }
+    try diag.finish("merged", settled, truth, expected);
+    try samples_io.report("merged");
+    std.debug.print("merged_external_reads search={}\n", .{source.loads.?.load(.monotonic) - exact_start});
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
     service.live.release(&host);
     live = false;
@@ -754,7 +977,8 @@ fn tiered(arena: std.mem.Allocator, source: fixture.Source, queries: []const f32
         const actual = try rankView(&recovered, queries[i * source.dims ..][0..source.dims], width, scratch);
         if (!std.mem.eql(u64, &ids, &actual)) return error.ReopenRankingChanged;
     }
-    std.debug.print("trial mode=tiered dims={} count={} unit={} parts={} build_reopen_ns={} peak_admitted={} queries={} hits={} total={} p95_ns={} ordered=true\n", .{ source.dims, source.count, unit, parts, all_ready, budget.peak, truth.len, before_hits, truth.len * k, before_p95 });
+    try diag.geometry("merged", &recovered.items()[0].segment);
+    std.debug.print("trial mode={s} dims={} count={} unit={} parts={} build_reopen_ns={} peak_admitted={} queries={} hits={} total={} p95_ns={} ordered=true\n", .{ if (record == 0) "tiered" else "geometric", source.dims, source.count, unit, parts, all_ready, budget.peak, truth.len, before_hits, truth.len * k, before_p95 });
     std.debug.print("ranking stage=build digest={s}\n", .{orderDigest(before_ids)});
     std.debug.print("consolidation stage=merged count={} width={} hits={} total={} p95_ns={} restart_verify_ns={} ordered=true\n", .{ source.count, width, hits, truth.len * k, times[(times.len * 95 - 1) / 100], restart_ns });
     std.debug.print("ranking stage=merged digest={s}\n", .{orderDigest(expected)});
