@@ -12355,6 +12355,15 @@ voter=(python3 scripts/rewrap_stopped_voter.py --antfly "$ANTFLY"
 "${voter[@]}" > "$PLAN"
 ```
 
+For enrolled frozen imports, generation images or installed archives, add
+`--retained-keyring "$HISTORY_RING"` to the voter command before planning.
+Use the single-key ring that opens every frozen envelope on this voter.
+It can be the current ring. The plan pins its fingerprint and the exact
+`retained_stores` receipts. Review these separately. Each batch verifies
+them again and leaves the frozen envelopes unchanged. A changed roster,
+mixed historical keys or an unfinished restore stage blocks rotation.
+Keep the historical key available for recovery after switching live writers.
+
 Review the version 2 plan's group list, store IDs, old envelope digests,
 keyring fingerprints and `storage_modes`. Each mode binds the authenticated
 marker kind and SHA-256 digest to a store path. They must remain unchanged
@@ -12373,11 +12382,13 @@ resume=("${voter[@]}" --plan "$PLAN" --expect-plan-sha256 "$APPROVED_SHA256")
 Without a write limit the command only inspects the disk. A positive
 limit permits up to 128 envelope replacements per call. Check `pending`
 and repeat with the same approved plan until `phase` is `rewrapped`.
-After a lost response, repeat the inspection. The command pins the root
-identity before discovering stores and watches the voter directory and
-all group directories, including groups without a table. If their entries
-change, it rechecks the roster before returning a plan or continuing the
-batch. A new enrolled group or staged table stops the operation. Resolve
+After a lost response, repeat the inspection. Each invocation resolves the
+native CLI once and checks that its executable and mount stay unchanged.
+The command pins the root identity before discovering stores and watches
+the voter directory and all group directories, including groups without
+a table. If their entries change, it rechecks the roster before returning
+a plan or continuing the batch. A new enrolled group or staged table
+stops the operation. Resolve
 the placement change and review the approved plan before resuming.
 The tool checks every table, change journal and API session envelope
 before writing. It authenticates each storage marker and each logged
@@ -12393,9 +12404,17 @@ staged generations and additional nested envelopes require separate
 reconciliation. Keep both keyrings available through verification.
 
 While the voter is fenced, export the completed plan's primary inventory.
-The export is read-only and requires every envelope to verify under the
-successor. The profile name must resolve to the successor keyring in
-the verifier's profile file. Use a separate output file for each voter.
+The export is read-only and requires every live envelope to verify under the
+successor. For a plan with frozen copies, also pass
+`--retained-profile history` to the export and map that profile to
+`$HISTORY_RING`. Add a directory envelope root for each frozen import and
+each sealed generation image to the verification command. Installed archives
+are covered under their parent table. List the historical envelope references
+in the fleet's `retained_directories` separately from live recovery stores.
+A retained predecessor dependency still blocks retirement.
+
+Map `rotated` to the successor keyring in the verifier's profile file.
+Use a separate output file for each voter.
 
 ```bash
 "${resume[@]}" --inventory-profile rotated > "$INVENTORY"

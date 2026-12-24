@@ -21,9 +21,14 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .evidence import table_owners, unique_fields
+from .evidence import (
+    frozen_checkpoint,
+    mutable_table_primary,
+    table_owners,
+    unique_fields,
+)
 from .key_dependency import EnvelopeDependency
-from .replica_directories import transaction_sessions
+from .replica_directories import replica_table_path, transaction_sessions
 from .replica_roster import planned_node
 
 DIGEST = re.compile("[0-9a-f]{64}")
@@ -79,12 +84,24 @@ def _owners(plan):
         or groups != sorted(set(groups))
     ):
         raise ValueError("invalid voter rotation roster")
-    for field in ("current", "successor"):
+    fields = ["current", "successor"]
+    if "retained_stores" in plan or "retained_keyring" in plan:
+        if (
+            not isinstance(plan.get("retained_stores"), dict)
+            or not plan["retained_stores"]
+            or "retained_keyring" not in plan
+        ):
+            raise ValueError("missing retained voter stores or keyring")
+        fields.append("retained_keyring")
+    identities = {}
+    for field in fields:
         ring = plan[field]
         if (
             not isinstance(ring, dict)
             or ring.keys() != {"id", "sha256"}
+            or not isinstance(ring["sha256"], str)
             or not DIGEST.fullmatch(ring["sha256"])
+            or identities.setdefault(ring["sha256"], ring["id"]) != ring["id"]
         ):
             raise ValueError("invalid rotation keyring pin")
     if plan["current"]["sha256"] == plan["successor"]["sha256"]:
@@ -102,6 +119,52 @@ def store_owners(backend, identity, groups):
             backend, identity, group
         )
     return owners
+
+
+def _retained_owners(plan):
+    """Only frozen copies can be exempted from the live rewrap roster."""
+    retained = plan.get("retained_stores", {})
+    groups = {f"group-{group}": group for group in plan["groups"]}
+    frozen = {}
+    for name, receipt in retained.items():
+        normalized, role = replica_table_path(name)
+        group = groups.get(name.partition("/")[0])
+        if (
+            not isinstance(receipt, dict)
+            or group is None
+            or normalized != name
+            or not role
+            or role.start() != 0
+            or not role["frozen"]
+        ):
+            raise ValueError("unexpected retained voter path")
+        journal = bool(role["journal"])
+        primary = Path(name).parent if journal else Path(name)
+        if mutable_table_primary(primary):
+            if (
+                str(primary) not in retained
+                or str(primary / "change_journal") not in retained
+            ):
+                raise ValueError("incomplete frozen voter pair")
+        elif journal or not frozen_checkpoint(primary):
+            raise ValueError("unexpected retained voter role")
+        if group not in frozen:
+            frozen[group] = table_owners(
+                plan["backend"], plan["root_id"], group, frozen=True
+            )
+        yield name, frozen[group][journal]
+
+
+def _audit_envelope(key, row, owner, receipt, reference):
+    if (
+        key["format"] != "directory_key"
+        or key["owner"] != owner
+        or key["sha256"] != receipt["sha256"]
+        or row["object_id"] != receipt["store_id"]
+        or row["wrapping_key_id"] != reference
+        or row["key_dependency"] != receipt["key_dependency"]
+    ):
+        raise ValueError("voter rotation differs from audited envelope")
 
 
 def _controls(store, mode, key, members, receipts):
@@ -207,16 +270,9 @@ def reconcile(entry, copies, report, read):
                 predecessor=plan["current"]["id"],
                 successor=plan["successor"]["id"],
             )
-            if (
-                key["format"] != "directory_key"
-                or key["owner"] != owner
-                or key["sha256"] != after["sha256"]
-                or row["object_id"] != after["store_id"]
-                or row["object_id"] in stores
-                or row["wrapping_key_id"] != dependency.key_reference
-                or row["key_dependency"] != after["key_dependency"]
-            ):
-                raise ValueError("voter rotation differs from audited envelope")
+            _audit_envelope(key, row, owner, after, dependency.key_reference)
+            if row["object_id"] in stores or path in keys:
+                raise ValueError("duplicate voter store")
             refs.add(key["ref"])
             stores.add(row["object_id"])
             keys.add(path)
@@ -225,6 +281,28 @@ def reconcile(entry, copies, report, read):
             elif mode["kind"] != plan["storage_modes"][str(Path(name).parent)]["kind"]:
                 raise ValueError("inconsistent voter table and journal modes")
             _controls(store, mode, key, members, receipts)
+        # Sealed copies can share a store ID with their source. Verify
+        # their exact bytes and owner separately, never as live recovery.
+        for name, owner in _retained_owners(plan):
+            store = root / name
+            path = store / "directory.key"
+            receipt = plan["retained_stores"][name]
+            dependency = EnvelopeDependency.directory_receipt(
+                receipt, owner=owner, path=store
+            )
+            if (
+                path in keys
+                or dependency.key_reference != plan["retained_keyring"]["id"]
+            ):
+                raise ValueError("unexpected retained voter dependency")
+            key = members[path]
+            _audit_envelope(
+                key, receipts[key["ref"]], owner, receipt, dependency.key_reference
+            )
+            keys.add(path)
+            # Installed archives already fall under the live primary walk.
+            if store.name != "change_journal" and store.parent.name != "table-db":
+                roots.add(str(store))
         rotations[plan["root_id"]] = RotatedVoter(
             plan["current"]["id"],
             plan["successor"]["id"],
@@ -236,6 +314,7 @@ def reconcile(entry, copies, report, read):
                 root_id=plan["root_id"],
                 backend=plan["backend"],
                 stores=len(owners),
+                retained_stores=len(plan.get("retained_stores", {})),
                 plan_sha256=pin["plan_sha256"],
                 completion_sha256=pin["completion_sha256"],
             )

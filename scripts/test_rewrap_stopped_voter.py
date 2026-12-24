@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import zlib
 from types import SimpleNamespace
 
@@ -65,6 +66,8 @@ def voter(tmp_path, monkeypatch, request):
         )
         path.chmod(0o600)
     common = [
+        "--antfly",
+        sys.executable,
         "--root",
         str(root),
         "--backend",
@@ -199,6 +202,27 @@ def test_control_receipts_bound_before_and_after_rewrap(
     assert voter.writes == ([] if phase == "preflight" else [target])
 
 
+@pytest.mark.parametrize("phase", ["preflight", "after_write"])
+def test_rotation_pins_native_command(voter, monkeypatch, phase):
+    mounted = voter.plan.with_name("mounted-cli")
+    mounted.symlink_to(sys.executable)
+    native = rotate.subprocess.run
+
+    def replace(command, **options):
+        result = native(command, **options)
+        if mounted.is_symlink() and (
+            phase == "preflight" or command[2] == "rewrap-directory-primary"
+        ):
+            mounted.unlink()
+            mounted.touch()
+        return result
+
+    monkeypatch.setattr(rotate.subprocess, "run", replace)
+    with pytest.raises(rotate.InvalidRotation, match="executable changed"):
+        rotate.run([*voter.command, "--antfly", str(mounted), "--max-envelopes", "5"])
+    assert voter.writes == ([] if phase == "preflight" else voter.paths[:1])
+
+
 def test_rotation_resumes_without_rewriting_completed_envelopes(voter):
     assert len(rotate.run(voter.command)["pending"]) == 5
     assert not voter.writes
@@ -207,6 +231,170 @@ def test_rotation_resumes_without_rewriting_completed_envelopes(voter):
         assert len(result["pending"]) == expected
         assert voter.writes == voter.paths[: 5 - expected]
     assert result["phase"] == "rewrapped"
+
+
+@pytest.fixture
+def frozen_voter(voter):
+    from test_frozen_inventory import history
+
+    frozen, image, archive = history(voter.paths[1].parent)
+    journal = frozen / "change_journal"
+    # The sealed copies can carry the same store identity as their source.
+    for primary in (frozen, image, archive):
+        (primary / "directory.key").write_bytes(b"\x05\x00")
+        (primary / "index_repair.checkpoint").write_bytes(b"repair")
+    (journal / "directory.key").write_bytes(b"\x06\x00")
+    voter.history = frozen, image, archive, journal
+    voter.prepare = voter.command[: voter.command.index("--plan")]
+    voter.retained = ["--retained-keyring", str(voter.rings[0])]
+    return voter
+
+
+def approve_history(voter):
+    plan = rotate.run([*voter.prepare, *voter.retained])
+    voter.plan.write_text(json.dumps(plan))
+    voter.command[-1] = hashlib.sha256(voter.plan.read_bytes()).hexdigest()
+    voter.command.extend(voter.retained)
+    return plan
+
+
+@pytest.mark.parametrize("ring", [0, 1])
+@pytest.mark.parametrize("alias", ["material", "id"])
+def test_retained_ring_cannot_alias_a_rotation_key(frozen_voter, ring, alias):
+    voter = frozen_voter
+    raw = json.loads(voter.rings[ring].read_text())
+    if alias == "material":
+        raw["active"] = raw["keys"][0]["id"] = "different"
+    else:
+        raw["keys"][0]["key"] = "ff" * 32
+    path = voter.plan.with_name("retained")
+    path.write_text(json.dumps(raw))
+    path.chmod(0o600)
+    with pytest.raises(ValueError, match="retained key identity"):
+        rotate.run([*voter.prepare, "--retained-keyring", str(path)])
+    assert not voter.writes
+
+
+def test_retained_cuts_stay_read_only_and_export_under_their_own_profile(frozen_voter):
+    import sys
+    from recovery.evidence import table_owners
+
+    voter = frozen_voter
+    with pytest.raises(ValueError):
+        rotate.run(voter.prepare)
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        rotate.run([*voter.prepare, "--retained-keyring", str(voter.rings[1])])
+    plan = approve_history(voter)
+    pinned = plan["retained_stores"]
+    assert set(pinned) == {str(p.relative_to(voter.root)) for p in voter.history}
+    assert set(plan["stores"]) == {str(p.relative_to(voter.root)) for p in voter.paths}
+    owners = table_owners(plan["backend"], plan["root_id"], 51, frozen=True)
+    for directory in voter.history:
+        row = pinned[str(directory.relative_to(voter.root))]
+        assert row["wrapping_key_id"] == "old"
+        assert (
+            row["key_dependency"]["member"]
+            == owners[directory.name == "change_journal"]
+        )
+        assert (
+            row["sha256"]
+            == hashlib.sha256((directory / "directory.key").read_bytes()).hexdigest()
+        )
+    for remaining in (3, 1, 0):
+        result = rotate.run([*voter.command, "--max-envelopes", "2"])
+        assert len(result["pending"]) == remaining
+    assert voter.writes == voter.paths
+    assert result["stores"].keys() == plan["stores"].keys()
+    export = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "live"]
+    with pytest.raises(ValueError):
+        rotate.run(export)
+    with pytest.raises(ValueError):
+        rotate.run([*export, "--retained-profile", "live"])
+    copies = rotate.run([*export, "--retained-profile", "frozen"])["copies"]
+    by_path = {Path(row["path"]): row for row in copies}
+    assert len(by_path) == len(copies) == len({row["ref"] for row in copies})
+    for directory in voter.paths:
+        assert by_path[directory / "directory.key"]["recovery_profile"] == "live"
+    for directory in voter.history:
+        row = pinned[str(directory.relative_to(voter.root))]
+        key = by_path[directory / "directory.key"]
+        assert key["sha256"] == row["sha256"]
+        assert key["owner"] == row["key_dependency"]["member"]
+        assert key["recovery_profile"] == "frozen"
+        payload = (
+            "wal/index"
+            if directory.name == "change_journal"
+            else "index_repair.checkpoint"
+        )
+        member = by_path[directory / payload]
+        assert member["recovery_profile"] == "frozen"
+        assert member["envelope"] == key["path"]
+        assert member["envelope_sha256"] == key["sha256"]
+
+
+@pytest.mark.parametrize(
+    "fault", ["stage", "frozen_stage", "added", "missing", "changed", "unsealed"]
+)
+def test_resume_rechecks_retained_history_before_more_writes(frozen_voter, fault):
+    import shutil
+
+    voter = frozen_voter
+    approve_history(voter)
+    rotate.run([*voter.command, "--max-envelopes", "1"])
+    frozen, image, archive, journal = voter.history
+    if fault in ("stage", "frozen_stage"):
+        source = voter.paths[1] if fault == "stage" else frozen
+        shutil.copytree(source, source.with_name(source.name + ".restore-stage-1-a"))
+    elif fault == "added":
+        shutil.copytree(image, image.with_name("de" * 32))
+    elif fault == "missing":
+        (journal / "directory.key").unlink()
+    elif fault == "changed":
+        (archive / "directory.key").write_bytes(b"\x07\x00")
+    elif fault == "unsealed":
+        (image / "generation-image.json").unlink()
+    with pytest.raises(ValueError):
+        rotate.run([*voter.command, "--max-envelopes", "4"])
+    assert voter.writes == voter.paths[:1]
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_complete_restore_stage_cannot_be_approved_as_retained_history(
+    frozen_voter, frozen
+):
+    import shutil
+
+    voter = frozen_voter
+    source = voter.history[0] if frozen else voter.paths[3]
+    shutil.copytree(source, source.with_name(source.name + ".restore-stage-1-a"))
+    with pytest.raises(ValueError):
+        rotate.run([*voter.prepare, *voter.retained])
+    assert not voter.writes
+
+
+@pytest.mark.parametrize("change", ["envelope", "archive"])
+def test_retained_envelope_is_pinned_during_batch(frozen_voter, monkeypatch, change):
+    voter = frozen_voter
+    approve_history(voter)
+    native = rotate.subprocess.run
+
+    def mutate(command, **options):
+        result = native(command, **options)
+        if command[2] == "rewrap-directory-primary":
+            if change == "archive":
+                import shutil
+
+                shutil.copytree(
+                    voter.history[2], voter.paths[1] / ("frozen-archive-" + "df" * 32)
+                )
+                return result
+            (voter.history[1] / "directory.key").write_bytes(b"\x07\x00")
+        return result
+
+    monkeypatch.setattr(rotate.subprocess, "run", mutate)
+    with pytest.raises(ValueError):
+        rotate.run([*voter.command, "--max-envelopes", "5"])
+    assert voter.writes == voter.paths[:1]
 
 
 @pytest.mark.parametrize(
@@ -332,6 +520,39 @@ def test_root_identity_is_pinned_before_store_discovery(voter, monkeypatch):
     monkeypatch.setattr(rotate, "directory_envelope_members", change_identity)
     with pytest.raises(ValueError):
         rotate.run([*voter.command, "--max-envelopes", "5"])
+    assert not voter.writes
+
+
+def test_rotation_requires_generation_cleanup_to_finish(voter):
+    directory = voter.paths[1].parent / "table-db.antfly-generation-cleanup-v1"
+    directory.mkdir()
+    assert rotate.run(voter.command)["pending"]
+    (directory / "intent.json").touch()
+    with pytest.raises(rotate.InvalidRotation, match="cleanup"):
+        rotate.run([*voter.command, "--max-envelopes", "1"])
+    assert not voter.writes
+
+
+@pytest.mark.parametrize("fault", [None, "symlink", "payload", "directory", "unknown"])
+def test_completed_checkpoint_lock_files_are_metadata_only(voter, fault):
+    group = voter.paths[1].parent
+    (group / "table-db.antfly-generation-prepare.lock").touch()
+    (group / "table-db.restore-stage-1b-34f.antfly-generation.lock").touch()
+    lock = group / ("table-db.restore-stage-1-" + "b2" * 16 + ".antfly-generation.lock")
+    if fault == "symlink":
+        lock.symlink_to(group / "table-db.antfly-generation.lock")
+    elif fault == "payload":
+        lock.write_bytes(b"unexpected")
+    elif fault == "directory":
+        lock.mkdir()
+    elif fault == "unknown":
+        lock.with_suffix(".extra").touch()
+    else:
+        lock.touch()
+        assert rotate.run(voter.command)["pending"]
+        return
+    with pytest.raises(rotate.InvalidRotation):
+        rotate.run([*voter.command, "--max-envelopes", "1"])
     assert not voter.writes
 
 

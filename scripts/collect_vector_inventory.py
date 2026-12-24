@@ -171,13 +171,21 @@ class ReplicaIndexes:
         cls, binary, profile, ring, retained_wals=(), retained_checkpoints=()
     ):
         """Use a single already approved keyring for a stopped primary cohort."""
-        if not isinstance(profile, str) or not profile.strip():
-            raise ValueError("expected a recovery profile name")
         result = cls(None, None, retained_wals, retained_checkpoints)
         result.binary = binary
-        result.profiles = {profile: {"keyring": ring}}
-        result.inputs.update([recovery_generation(binary), recovery_generation(ring)])
+        result.inputs.update([recovery_generation(binary)])
+        result.add_keyring(profile, ring)
         return result
+
+    def add_keyring(self, profile, ring):
+        """Bind an additional approved recovery profile before inventory starts."""
+        if not isinstance(profile, str) or not profile.strip():
+            raise ValueError("expected a recovery profile name")
+        if profile in self.profiles:
+            raise ValueError("duplicate recovery profile")
+        if ring not in self.inputs:
+            self.inputs.update([recovery_generation(ring)])
+        self.profiles[profile] = {"keyring": ring}
 
     def extend(self, copies, generations, primaries, *, envelopes=None):
         selected = set()

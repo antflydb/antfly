@@ -426,6 +426,7 @@ jobs:
             scripts/test_rolling_recovery.py \
             scripts/rewrap_stopped_voter.py \
             scripts/test_rewrap_stopped_voter.py \
+            scripts/test_retained_voter_rotation.py \
             scripts/test_local_transport.py \
             scripts/test_native_primary.py \
             scripts/test_sdk_packages.py \
@@ -2357,6 +2358,7 @@ jobs:
           scripts/test_revoke_cluster_access.py
           scripts/test_rolling_recovery.py
           scripts/test_rewrap_stopped_voter.py
+          scripts/test_retained_voter_rotation.py
           scripts/test_local_transport.py
           scripts/test_native_primary.py
           scripts/test_sdk_packages.py
