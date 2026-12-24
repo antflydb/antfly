@@ -4394,6 +4394,84 @@ fn deferTowerFrameWait(cb: *const ComputeBackend) bool {
     return @import("../ops/metal_compute.zig").MetalCompute.deferSubmittedFrameWait(cb);
 }
 
+/// Submit a tower's last frame behind the layer still in flight and leave
+/// its wait to the runtime; a backend that cannot defer a wait is waited
+/// for here. Either way `pending` holds nothing when this returns.
+fn submitTowerTail(cb: *const ComputeBackend, tail: *Submission, pending: *PendingSubmission) !void {
+    try tail.submitWithActivationViews(pending);
+    if (deferTowerFrameWait(cb)) pending.active = false else try pending.wait();
+}
+
+test "a tower's tail frame is submitted behind the layer in flight and waited for where no wait can be deferred" {
+    const Probe = struct {
+        active: bool = false,
+        submitted: bool = false,
+        log: [8]u8 = undefined,
+        len: usize = 0,
+        fn note(self: *@This(), what: u8) void {
+            self.log[self.len] = what;
+            self.len += 1;
+        }
+        fn begin(ptr: *anyopaque) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.active = true;
+            return true;
+        }
+        fn activeFrame(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.active;
+        }
+        fn submittedFrame(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.submitted;
+        }
+        fn submit(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(self.active and !self.submitted);
+            self.active = false;
+            self.submitted = true;
+            self.note('s');
+        }
+        fn wait(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.submitted = false;
+            self.note('w');
+        }
+        fn cancel(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.active = false;
+            self.note('c');
+        }
+        fn detach(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.note('d');
+        }
+        fn backendKind(_: *anyopaque) ops.BackendKind {
+            return .native;
+        }
+    };
+    var probe = Probe{};
+    var table: ComputeBackend.VTable = undefined;
+    table.backendKind = Probe.backendKind;
+    table.regions = .{ .commands = .{ .beginFrame = Probe.begin, .hasActiveFrame = Probe.activeFrame, .submitAndWaitFrame = Probe.submit, .submitFrame = Probe.submit, .waitSubmittedFrame = Probe.wait, .hasSubmittedFrame = Probe.submittedFrame, .cancelFrame = Probe.cancel, .detachActivationViews = Probe.detach } };
+    const backend = ComputeBackend{ .ptr = &probe, .vtable = &table };
+
+    // The layer ahead is in flight; the tail holds the last layer and the
+    // projection in one open frame.
+    var layer = try Submission.beginPipelined(&backend);
+    var pending = PendingSubmission{ .backend = &backend };
+    try layer.submitInto(&pending);
+    var tail = try Submission.beginPipelined(&backend);
+    try std.testing.expect(tail.owns and pending.active);
+    try submitTowerTail(&backend, &tail, &pending);
+    // Views detached, the layer ahead waited for, the tail submitted, and
+    // (this backend defers nothing) the tail waited for.
+    try std.testing.expectEqualStrings("sdwsw", probe.log[0..probe.len]);
+    try std.testing.expect(!pending.active and !tail.owns and !probe.active and !probe.submitted);
+    tail.deinit();
+    try std.testing.expectEqualStrings("sdwsw", probe.log[0..probe.len]);
+}
+
 /// Whether a tower runs as chained one-layer frames, as far as the request
 /// decides it: the runtime's frame state is the caller's to check.
 fn chainedTowerSelected(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config, patches: usize, batch: usize) !bool {
@@ -5255,8 +5333,7 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
     if (chained) {
         cb.decoderRuntimeStreamFrameAhead();
         if (defer_tail and projector_frame.owns) {
-            try projector_frame.submitWithActivationViews(&pending);
-            if (deferTowerFrameWait(cb)) pending.active = false else try pending.wait();
+            try submitTowerTail(cb, &projector_frame, &pending);
         } else {
             try pending.wait();
             try projector_frame.finish();
