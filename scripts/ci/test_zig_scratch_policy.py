@@ -1199,25 +1199,29 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(source, "verifyRaw"),
         )
 
-    def test_replica_text_repair_requires_committed_source_coverage(self):
+    def test_replica_repair_requires_committed_source_coverage(self):
         source = (ROOT / "antfly-embedded/src/storage/db/db.zig").read_text()
-        proof = function_flow(source, "replicaTextSourcesComplete")
+        proof = function_flow(source, "replicaRepairSourcesComplete")
         for guard in (
             "intent.trigger!=.catalog_admission",
+            ".dense_vector,.sparse_vector=>{if(intent.source_replay_state!=.pending)returnfalse",
+            "cfg.kind!=intent.kind",
+            "graph.ttl_duration_ns!=0",
+            "edge.topology!=.graphoredge.field_name!=null",
             "types.indexConfigHash(cfg.*)!=intent.config_hash",
             ".authority(&read)==null",
-            ".sourcesComplete(alloc,&read,plan.plan(),self.root_incarnation,sources,false,null)",
+            ".replicaSourcesComplete(alloc,&read,plan.plan(),self.root_incarnation,sources)",
             "plan.generation()==self.core.index_manager.writePlanGeneration()",
         ):
             self.assertIn(guard, proof)
         repair = function_flow(source, "advanceIndexRepairIntentOwned")
         replica = repair.split("if(effective_options.replica_local_only){", 1)[1]
         self.assertLess(
-            replica.index("self.replicaTextSourcesComplete("),
+            replica.index("self.replicaRepairSourcesComplete("),
             replica.index("checkArtifactRepairActivationOwner("),
         )
         source_page = replica.split("if(source_page){", 1)[1]
-        self.assertTrue(source_page.startswith("if(ordered_text){"))
+        self.assertTrue(source_page.startswith("if(ordered_sources){"))
         advance = source_page.split("return.{", 1)[0]
         self.assertIn("tryself.updateIndexRepairIntentWithBindingEffect(", advance)
         self.assertIn("},.retain,entry.intent.revision)", advance)

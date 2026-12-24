@@ -77,7 +77,7 @@ class _QuePaxaArtifactApi(_EncryptedArtifactApi):
     def __init__(self, cluster):
         super().__init__(cluster, api_url=cluster.data_api_urls[0])
 
-    def create_table(self, table_name, payload=None):
+    def create_table(self, table_name, payload=None, *, empty=False):
         from test_backup_restore import _create_cluster_table_when_admitted
 
         definition = payload or {"num_shards": 1}
@@ -101,6 +101,12 @@ class _QuePaxaArtifactApi(_EncryptedArtifactApi):
                 probes[key] = {"title": secrets.token_hex(24)}
             assert len(probes) == definition["num_shards"]
             self.batch_write(table_name, {"inserts": probes, "sync_level": "write"})
+            if empty:
+                # Exercise index admission on empty tables while retaining
+                # encrypted apply stores and marker checks on every voter.
+                self.batch_write(
+                    table_name, {"deletes": list(probes), "sync_level": "write"}
+                )
         return table
 
     def restart(self):
@@ -115,7 +121,50 @@ class _QuePaxaArtifactApi(_EncryptedArtifactApi):
         assert _wait_until(cluster.all_data_nodes_registered, timeout=45)
 
 
-def _physical_table(api, table_id):
+_replicated_artifact_backends = pytest.mark.parametrize(
+    "derived_artifact_auth_api",
+    ["directory", "encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
+    indirect=True,
+)
+
+
+def _create_empty_output(api, name, shards):
+    definition = {"num_shards": shards}
+    if isinstance(api, _QuePaxaArtifactApi):
+        return api.create_table(name, definition, empty=True)
+    return api.create_table(name, definition)
+
+
+def _restart_artifact_cluster(api):
+    if isinstance(api, _QuePaxaArtifactApi):
+        api.restart()
+    else:
+        api._server.restart()
+
+
+def _projection_status(api, table, index):
+    # Do not dump protected documents, credentials or worker logs on timeout.
+    response = api.request_raw("GET", f"/tables/{table}/indexes/{index}", timeout=10)
+    if response.status_code != 200:
+        return {"http_status": response.status_code}
+    status = response.json().get("status") or {}
+    return {
+        field: status.get(field)
+        for field in (
+            "reported_groups",
+            "expected_groups",
+            "rebuilding",
+            "backfill_state",
+            "index_repair_status",
+            "replay_applied_sequence",
+            "replay_target_sequence",
+            "total_indexed",
+            "edge_count",
+        )
+    }
+
+
+def _artifact_metadata(api):
     if isinstance(api, _QuePaxaArtifactApi):
         snapshot = api._server.metadata_snapshot_response(0, request_timeout_s=5)
     else:
@@ -124,9 +173,13 @@ def _physical_table(api, table_id):
             timeout=5,
         )
     snapshot.raise_for_status()
+    return snapshot.json()
+
+
+def _physical_table(api, table_id):
     return next(
         row["name"]
-        for row in snapshot.json()["tables"]
+        for row in _artifact_metadata(api)["tables"]
         if int(row["table_id"]) == int(table_id)
     )
 
@@ -285,12 +338,7 @@ def _create_user(api: AuthApi, name: str, policies: list[tuple[str, ...]]) -> No
 
 
 def _artifact_owner_url(api: AuthApi, table_id: int, key: str) -> str:
-    metadata = requests.get(
-        f"{api._server._server.metadata_admin_url}/metadata/v1/admin/snapshot",
-        timeout=5,
-    )
-    metadata.raise_for_status()
-    snapshot = metadata.json()
+    snapshot = _artifact_metadata(api)
     physical_name = next(
         quote(table["name"], safe="")
         for table in snapshot["tables"]
@@ -2111,6 +2159,7 @@ def _check_rerank_key_revocation(api, server, path, query, reader, markers):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@_replicated_artifact_backends
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_artifact_vector_search_requires_source_access(
     derived_artifact_auth_api: AuthApi,
@@ -2122,8 +2171,8 @@ def test_artifact_vector_search_requires_source_access(
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    for table in ("vector_inputs", "vector_outputs"):
-        api.create_table(table, {"num_shards": num_shards})
+    api.create_table("vector_inputs", {"num_shards": num_shards})
+    _create_empty_output(api, "vector_outputs", num_shards)
     api.batch_write(
         "vector_inputs",
         {"inserts": {"source": {"org": "private", "title": "Protected vector input"}}},
@@ -2313,8 +2362,12 @@ def test_artifact_vector_search_requires_source_access(
         ),
     )
 
+    vector_observations = {}
+
     def vector_ready(query):
         response = api.request_raw("POST", query_path, json=query)
+        code = response.status_code
+        vector_observations[code] = vector_observations.get(code, 0) + 1
         if response.status_code == 503:
             return None
         assert response.status_code == 200, response.text
@@ -2415,11 +2468,11 @@ def test_artifact_vector_search_requires_source_access(
         assert inference_reranker_server.requests_received == before
 
     def assert_search_allowed():
+        vector_observations.clear()
         vector_hits = _wait_until(lambda: vector_ready(search), timeout=30)
         assert vector_hits, (
-            api.get("/tables/vector_outputs/indexes/semantic"),
-            api.get("/tables/vector_outputs/documents/generated?fields=_artifacts"),
-            api.post(query_path, search),
+            vector_observations,
+            _projection_status(api, "vector_outputs", "semantic"),
         )
         statement = _statement(api, "vector_outputs", "generated", "brief") or ""
         assert "Protected vector input" in statement
@@ -2553,7 +2606,7 @@ def test_artifact_vector_search_requires_source_access(
     api.put(filter_path, {"term": {"org": "private"}})
     for restart in (False, True):
         if restart:
-            api._server.restart()
+            _restart_artifact_cluster(api)
         _as(api, "vector_reader", "vector_reader")
         assert _wait_until(
             lambda: (
@@ -2652,7 +2705,9 @@ def test_statement_producer_uses_current_owner_and_api_key_filters(
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("derived_artifact_auth_api", ["encrypted-raft"], indirect=True)
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-raft", "encrypted-quepaxa"], indirect=True
+)
 def test_encrypted_write_during_producer_backfill(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811
@@ -2724,7 +2779,7 @@ def test_encrypted_write_during_producer_backfill(
             assert marker not in str(result)
 
     check()
-    api._server.restart()
+    _restart_artifact_cluster(api)
     check()
 
 
@@ -3183,6 +3238,7 @@ def _check_manual_match(api, path, *, allowed, marker, target_table=None):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@_replicated_artifact_backends
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_generated_graph_and_ranked_index_recheck_source_grants(
     derived_artifact_auth_api,
@@ -3194,8 +3250,8 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    for table in ("edge_inputs", "edge_outputs"):
-        api.create_table(table, {"num_shards": num_shards})
+    api.create_table("edge_inputs", {"num_shards": num_shards})
+    _create_empty_output(api, "edge_outputs", num_shards)
     api.batch_write(
         "edge_inputs",
         {
@@ -3551,8 +3607,12 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     # The traversal checks its starting node and destination.
     stored_walk = with_node_filter(graph, "/body", "public")
 
+    edge_observations = {}
+
     def edge_published():
         response = api.request_raw("POST", query_path, json=reachable)
+        code = response.status_code
+        edge_observations[code] = edge_observations.get(code, 0) + 1
         if response.status_code == 503:
             return None
         assert response.status_code == 200, response.text
@@ -3562,8 +3622,13 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         _as(api, reader, reader)
         assert "classified comet" in str(api.get(path)["_artifacts"]["brief"])
         # Graph contributors publish asynchronously after the generator responds.
+        edge_observations.clear()
         hits = _wait_until(edge_published, timeout=30)
-        assert hits and {hit["_id"] for hit in hits} == {"fact"}, hits
+        assert hits, (
+            edge_observations,
+            _projection_status(api, "edge_outputs", "relations"),
+        )
+        assert {hit["_id"] for hit in hits} == {"fact"}
         walk = api.post(query_path, graph)["responses"][0]["graph_results"]["walk"]
         assert {node["key"] for node in walk["nodes"]} == {"fact"}, walk
         filtered = api.post(query_path, stored_walk)["responses"][0]["graph_results"]
@@ -3771,7 +3836,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     denied()
     assert "brief" not in api.get(path).get("_artifacts", {})
     denied(inherited)
-    api._server.restart()
+    _restart_artifact_cluster(api)
     denied()
     denied(inherited)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -3795,11 +3860,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize(
-    "derived_artifact_auth_api",
-    ["directory", "encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
-    indirect=True,
-)
+@_replicated_artifact_backends
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     derived_artifact_auth_api, num_shards
@@ -3952,11 +4013,7 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize(
-    "derived_artifact_auth_api",
-    ["directory", "encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
-    indirect=True,
-)
+@_replicated_artifact_backends
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_graph_target_rechecks_its_own_artifact_sources(
     derived_artifact_auth_api,
@@ -4205,10 +4262,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     )
     check(False)
     check_key(False)
-    if isinstance(api, _QuePaxaArtifactApi):
-        api.restart()
-    else:
-        api._server.restart()
+    _restart_artifact_cluster(api)
     check(False)
     check_key(False)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -5115,3 +5169,63 @@ def _exercise_restore_binding(
         _as(gateway, reader, reader)
         assert _wait_until(lambda: check_denied(gateway))
         assert _wait_until(lambda: indexed(gateway, public_query)), gateway.url
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-quepaxa"], indirect=True
+)
+def test_vector_backfill_with_unrelated_rows(
+    derived_artifact_auth_api, progressive_openai_embedder
+):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    # Each range starts with a live title-only row. Only the authored body
+    # should produce a vector, even on a shard with no eligible inputs.
+    api.create_table("historical", {"num_shards": NUM_SHARDS})
+    api.batch_write(
+        "historical",
+        {"inserts": {"eligible": {"body": "indexed passage"}}, "sync_level": "write"},
+    )
+    api.markers.add(b"indexed passage")
+    api.put(
+        "/tables/historical/artifacts/dense/enrichment",
+        {
+            "kind": "embedding",
+            "expected_dims": 3,
+            "field": "body",
+            "producer": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": progressive_openai_embedder.url,
+            },
+        },
+    )
+    api.post(
+        "/tables/historical/indexes/semantic",
+        {"type": "embeddings", "sources": [{"artifact": "dense"}]},
+    )
+    query = {
+        "embeddings": {"semantic": [1.0, 0.0, 0.0]},
+        "indexes": ["semantic"],
+        "limit": 10,
+    }
+
+    def projected():
+        response = api.request_raw("POST", "/tables/historical/query", json=query)
+        if response.status_code == 503:
+            return False
+        response.raise_for_status()
+        hits = response.json()["responses"][0]["hits"]["hits"]
+        if not hits:
+            return False
+        assert [hit["_id"] for hit in hits] == ["eligible"]
+        return True
+
+    for cold in (False, True):
+        if cold:
+            api.restart()
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert _wait_until(projected, timeout=60, interval=0.5), _projection_status(
+            api, "historical", "semantic"
+        )

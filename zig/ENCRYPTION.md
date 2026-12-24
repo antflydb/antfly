@@ -17530,6 +17530,28 @@ passed all ten encrypted retrieval cases across Raft and QuePaxa.
 The focused storage tests also verified that a local owner without
 ordered publication authority leaves pending source replay intact.
 
+Replicas can now finish source discovery for ordinary artifact-backed
+graph indexes and dense and sparse vectors. Each declared source needs
+a producer and a complete upstream ledger under the current root and
+catalog. Ordinary graph repair builds the local adjacency projection.
+Field edges, topology constraints and TTL still require the owner.
+Vector repair only verifies the canonical generation and its coverage.
+Replicas cannot use these checks to run a provider. When catalog refresh
+retires an apply owner, the queued historical open resumes before another
+serving owner is created.
+
+Stripped Debug CLI `bb88bad18c01` passed six encrypted QuePaxa cases
+covering ranked revocation, nested vector projections and generated graph
+traversal. The graph and vector tests admit indexes on empty one- and
+three-shard output tables. On three shards, temporary marker rows first
+create the encrypted apply stores, then are deleted before admission.
+Two additional cold-restart tests passed with live rows during backfill.
+One holds generation open across a write and checks the restricted
+reader after restart. The other checks that title-only rows on each
+shard do not produce hits in a body-only dense vector index. These checks
+do not establish that several dependent indexes can backfill together
+while the catalog changes.
+
 CLI `babc762090d2` passed the remaining single-shard replicated portable
 restore. A previous attempt timed out and a retry exposed an enrichment
 wait during snapshot sealing. Local and remote owners now signal a

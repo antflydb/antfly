@@ -22732,16 +22732,34 @@ pub const DB = struct {
         return status == .active;
     }
 
-    // A replica can build a text projection from ordered publications, but
-    // cannot discover source rows or dispatch providers. Recheck the producer
-    // closure on each slice, under the same catalog lease as the config.
-    fn replicaTextSourcesComplete(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
-        if (intent.kind != .full_text or intent.work_class != .initial_build or intent.trigger != .catalog_admission or
-            intent.automation == .paused or intent.root_generation != self.core.root_generation or
-            intent.group_id != self.localRepairGroupId()) return false;
+    // A replica may project committed text and edges or settle discovery for
+    // ordered vectors. It cannot dispatch providers. Completed vector repairs
+    // still take the verify-only path and cannot build a replacement index.
+    fn replicaRepairSourcesComplete(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
+        switch (intent.kind) {
+            .full_text, .graph => if (intent.trigger != .catalog_admission) return false,
+            .dense_vector, .sparse_vector => {
+                if (intent.source_replay_state != .pending) return false;
+                if (intent.trigger != .catalog_admission and intent.trigger != .replay_artifact_unavailable) return false;
+            },
+            else => return false,
+        }
+        if (intent.work_class != .initial_build or intent.automation == .paused or
+            intent.root_generation != self.core.root_generation or intent.group_id != self.localRepairGroupId()) return false;
         if (intent.source_replay_state == .pending and (intent.phase != .detected or intent.candidate_relative_path != null)) return false;
         const cfg = self.core.index_manager.get(intent.index_name) orelse return false;
-        if (cfg.kind != .full_text or types.indexConfigHash(cfg.*) != intent.config_hash) return false;
+        if (cfg.kind != intent.kind or types.indexConfigHash(cfg.*) != intent.config_hash) return false;
+        if (cfg.kind == .graph) {
+            // Only ordinary adjacency over committed, generation-bound edges
+            // can be reconstructed locally. Topology and TTL need an owner.
+            var graph = try index_manager_mod.parseGraphConfig(alloc, cfg.config_json);
+            defer graph.deinit(alloc);
+            if (graph.artifact_sources.len == 0 or graph.shorthand_asset != null or
+                graph.ttl_duration_ns != 0 or graph.edge_type_configs.len == 0) return false;
+            for (graph.edge_type_configs) |edge| {
+                if (edge.topology != .graph or edge.field_name != null) return false;
+            }
+        }
         var plan = try self.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
         const sources = try self.core.index_manager.artifactSourceNamesForIndexAlloc(alloc, intent.index_name);
@@ -22753,7 +22771,7 @@ pub const DB = struct {
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
         if (try @import("artifact_publication.zig").authority(&read) == null) return false;
-        if (!try @import("artifact_producer_readiness.zig").sourcesComplete(alloc, &read, plan.plan(), self.root_incarnation, sources, false, null)) return false;
+        if (!try @import("artifact_producer_readiness.zig").replicaSourcesComplete(alloc, &read, plan.plan(), self.root_incarnation, sources)) return false;
         return plan.generation() == self.core.index_manager.writePlanGeneration();
     }
 
@@ -22777,7 +22795,7 @@ pub const DB = struct {
             return result;
         }
 
-        var ordered_text = false;
+        var ordered_sources = false;
         var verify_only = false;
         if (effective_options.replica_local_only) {
             // Followers can retire an initial-build marker once ordered
@@ -22795,8 +22813,8 @@ pub const DB = struct {
             const local = blk: {
                 var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
                 defer lease.release();
-                ordered_text = try self.replicaTextSourcesComplete(alloc, entry.intent);
-                if (ordered_text) break :blk true;
+                ordered_sources = try self.replicaRepairSourcesComplete(alloc, entry.intent);
+                if (ordered_sources) break :blk true;
                 if (entry.intent.source_replay_state != .not_required) break :blk false;
                 const config = self.core.index_manager.get(entry.intent.index_name) orelse break :blk false;
                 break :blk try self.isReplicaLocalIndexRepair(alloc, config.*);
@@ -22955,10 +22973,10 @@ pub const DB = struct {
         }
 
         if (source_page) {
-            if (ordered_text) {
+            if (ordered_sources) {
                 // The ordered producer ledger supplied the complete source
-                // cut. Advance only local repair progress. The next quantum
-                // must still build and activate a generation under its fence.
+                // cut. The next quantum still needs a fenced projection or
+                // verification of the canonical vector generation.
                 try self.updateIndexRepairIntentWithBindingEffect(alloc, repair_id, .{
                     .source_replay_state = .complete,
                     .replace_source_replay_resume_key = true,
@@ -23208,9 +23226,9 @@ pub const DB = struct {
             return result;
         }
 
-        // An ordered text replica observes the replicated completion ledger
+        // An ordered projection observes the replicated completion ledger
         // above. Its local provider may be disabled or behind that cut.
-        if (!ordered_text and entry.intent.phase == .detected and entry.intent.source_replay_state == .complete) {
+        if (!ordered_sources and entry.intent.phase == .detected and entry.intent.source_replay_state == .complete) {
             // The bounded source-replay phase advances the intent target after
             // every durable page, so its final value is the producer-completion
             // fence. Starting a shadow from artifacts
