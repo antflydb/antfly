@@ -6574,6 +6574,7 @@ pub const ProvisionedTableReadSource = struct {
         const coordinator = if (comptime hosted) &adapter else origin;
         statementPhase(origin, start_ns, "acquire", 0);
         defer statementPhase(origin, start_ns, "released", 0);
+        errdefer statementPhase(origin, start_ns, "failed", 0);
         const prepared = if (comptime hosted) &borrowed else span;
         prepared.ranked_graph_indexes = indexes;
         defer prepared.ranked_graph_indexes = &.{};
@@ -6754,6 +6755,7 @@ pub const ProvisionedTableReadSource = struct {
                     if (try rankedShardRequest(alloc, statementProjectionInput(req))) |shard| capture: {
                         statementPhase(self, start_ns, "acquire", 0);
                         defer statementPhase(self, start_ns, "released", 0);
+                        errdefer statementPhase(self, start_ns, "failed", 0);
                         var ranked = routed.acquireStatement(true, routing_session.tableRanges(prepared.table_id), alloc, table_name, &prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| switch (err) {
                             error.UnsupportedQueryRequest => break :capture,
                             else => return err,
@@ -12295,17 +12297,46 @@ fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
 
 // Workers borrow disjoint owners. Drain the window before inspecting any
 // payload or releasing any lease, including on cancellation.
+// Trace only the synchronous portion of each worker. The CPU clock must
+// start and stop on that worker, including when async runs inline.
+const TemporalWork = if (trace_statement_phases) struct {
+    start: u64 = 0,
+    elapsed: u64 = 0,
+    cpu: ?u64 = null,
+
+    fn finish(self: *@This(), begin: ?u64) void {
+        self.elapsed = platform_time.monotonicNs() -| self.start;
+        if (begin) |first| self.cpu = (platform_time.threadCpuNs() orelse return) -| first;
+    }
+} else void;
+
 fn pinnedTemporalPayloads(a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, input: ?[]const u8, io_impl: ?FanoutIo) ![][]const u8 {
     const Slot = struct {
         arena: std.heap.ArenaAllocator,
+        trace: TemporalWork = if (trace_statement_phases) .{} else {},
         data: []const u8 = "",
         failure: ?anyerror = null,
         fn run(slot: *@This(), pin: *@TypeOf(readers[0].value), body: ?[]const u8) void {
+            const record = trace_statement_phases and slot.trace.start != 0;
+            const begin = if (record) platform_time.threadCpuNs() else null;
+            if (record) slot.trace.start = platform_time.monotonicNs();
+            defer if (record) slot.trace.finish(begin);
             slot.data = pin.temporalReduce(slot.arena.allocator(), body) catch |err| {
                 slot.failure = err;
                 return;
             };
         }
+    };
+    const timed = trace_statement_phases and std.c.getenv("ANTFLY_STATEMENT_PHASES") != null;
+    const started = if (timed) platform_time.monotonicNs() else 0;
+    var worker_cpu: u64 = 0;
+    var measured: usize = 0;
+    var max_dispatch: u64 = 0;
+    var max_worker: u64 = 0;
+    var finished: usize = 0;
+    defer if (timed) {
+        const elapsed = platform_time.monotonicNs() -| started;
+        std.debug.print("statement_fold exact={d} shards={d} finished={d} measured={d} wall_us={d} cpu_us={d} max_dispatch_us={d} max_worker_us={d}\n", .{ @intFromBool(input != null), readers.len, finished, measured, elapsed / 1000, worker_cpu / 1000, max_dispatch / 1000, max_worker / 1000 });
     };
     const plan = planFanout(.query, io_impl, readers.len);
     const payloads = try a.alloc([]const u8, readers.len);
@@ -12319,10 +12350,23 @@ fn pinnedTemporalPayloads(a: std.mem.Allocator, req: db_mod.types.SearchRequest,
         for (slots) |*slot| slot.* = .{ .arena = .init(scratch.allocator()) };
         defer for (slots) |*slot| slot.arena.deinit();
         var group: std.Io.Group = .init;
+        const dispatch = if (timed) platform_time.monotonicNs() else 0;
         for (slots, readers[start..end]) |*slot, *entry| {
+            if (timed) slot.trace.start = dispatch;
             if (plan.parallel) group.async(io_impl.?.io(), Slot.run, .{ slot, &entry.value, input }) else slot.run(&entry.value, input);
         }
         if (plan.parallel) try group.await(io_impl.?.io());
+        if (timed) {
+            for (slots) |slot| {
+                if (slot.failure == null) finished += 1;
+                max_dispatch = @max(max_dispatch, slot.trace.start -| dispatch);
+                max_worker = @max(max_worker, slot.trace.elapsed);
+                if (slot.trace.cpu) |cpu| {
+                    worker_cpu +|= cpu;
+                    measured += 1;
+                }
+            }
+        }
         try checkQueryDeadline(req);
         for (slots) |slot| if (slot.failure) |err| return err;
         for (slots) |slot| if (!transfer.acceptBytes(slot.data.len)) return error.StatementTransferLimit;

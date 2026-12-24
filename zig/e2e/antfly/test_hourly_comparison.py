@@ -30,11 +30,14 @@ import pytest
 import requests
 from conftest import finish_create_table
 from test_hourly_statement import (
+    acquisition_profile,
     activated_read,
     admission_wait_counts,
     admission_wait_samples,
+    alignment_counts,
     confirm_batch,
     enroll_local_owner,
+    fence_profile,
     histogram_errors,
     hourly_config,
     hourly_documents,
@@ -43,6 +46,7 @@ from test_hourly_statement import (
     hourly_resources,
     percentile_99_ms,
     require_retirement,
+    statement_phase_bins,
     write_phase_bins,
 )
 
@@ -134,6 +138,169 @@ def admission_evidence(path):
             scheduling_failures=scheduling,
             samples=admission_wait_samples(stream),
         )
+
+
+def fold_profile(lines, *, trace_duration_ms):
+    """Keep the slowest whole fold together. CPU summed over workers can exceed wall."""
+    fields = "exact shards finished measured wall_us cpu_us max_dispatch_us max_worker_us".split()
+    pattern = re.compile(
+        "statement_fold " + " ".join(rf"{k}=(\d{{1,20}})" for k in fields)
+    )
+    bins = defaultdict(Counter)
+    worst = {}
+    for line in lines:
+        match = pattern.fullmatch(line.rstrip("\r\n"))
+        if not match:
+            continue
+        row = dict(zip(fields, map(int, match.groups()), strict=True))
+        n = row["shards"]
+        wall = row["wall_us"]
+        if (
+            row["exact"] > 1
+            or not n
+            or row["finished"] > n
+            or row["measured"] > n
+            or wall > trace_duration_ms * 1000
+            or max(row["max_worker_us"], row["max_dispatch_us"]) > wall
+        ):
+            continue
+        kind = "exact" if row["exact"] else "materialized"
+        if row["finished"] != n:
+            kind += "_incomplete"
+        if kind not in worst or wall > worst[kind]["wall_us"]:
+            worst[kind] = row
+        for key in fields[4:]:
+            if key == "cpu_us" and row["measured"] != n:
+                continue
+            bins[f"{kind}_{key[:-3]}"][(row[key] + 999) // 1000] += 1
+    return bins, worst
+
+
+def test_fold_profile_keeps_worker_cpu_separate():
+    line = "statement_fold exact=1 shards=16 finished=16 measured=16 wall_us=38000 cpu_us=140000 max_dispatch_us=300 max_worker_us=12000"
+    incomplete = line.replace("finished=16 measured=16", "finished=1 measured=0")
+    bins, worst = fold_profile(
+        [line, incomplete, line + " broken", line.replace("38000", "999999")],
+        trace_duration_ms=200,
+    )
+    assert bins["exact_cpu"] == {140: 1}
+    assert bins["exact_wall"] == {38: 1}
+    assert "exact_incomplete_cpu" not in bins
+    assert worst["exact_incomplete"]["finished"] == 1
+    assert worst["exact"]["max_worker_us"] == 12000
+
+
+def failed_statement_attempts(lines, duration_ms):
+    # A terminal error is logged after the inner cleanup defers. Keep the
+    # phase timestamps together by attempt, even when readers interleave.
+    active = {}
+    failures = []
+    pattern = re.compile(
+        r"statement_phase id=(\d{1,20}) phase=(acquire|pinned|execute|executed|release|released|failed) shard=0 elapsed_ms=(\d{1,12})"
+    )
+    for line in lines:
+        match = pattern.fullmatch(line.rstrip("\r\n"))
+        if not match:
+            continue
+        ident, phase, value = match.groups()
+        elapsed = int(value)
+        if phase == "released" or elapsed > duration_ms:
+            active.pop(ident, None)
+        elif phase == "acquire":
+            if ident in active:
+                active[ident] = None
+            else:
+                active[ident] = {phase: elapsed}
+        elif (attempt := active.get(ident)) is not None:
+            if phase in attempt or elapsed < max(attempt.values()):
+                active[ident] = None
+                continue
+            attempt[phase] = elapsed
+            if phase == "failed":
+                failures.append(attempt.copy())
+                if len(failures) == 16:
+                    break
+    return failures
+
+
+def test_failed_statement_attempts_keep_interleaved_readers_separate():
+    def event(i, phase, ms):
+        return f"statement_phase id={i} phase={phase} shard=0 elapsed_ms={ms}"
+
+    lines = [
+        event(1, "acquire", 1),
+        event(2, "acquire", 0),
+        event(2, "pinned", 10),
+        event(1, "failed", 5010),
+        event(1, "released", 5011),
+        event(2, "execute", 20),
+        event(2, "executed", 5100),
+        event(2, "release", 5101),
+        event(2, "failed", 5102),
+        event(3, "failed", 100),
+        event(4, "acquire", 0),
+        event(4, "failed", 7000),
+    ]
+    assert failed_statement_attempts(lines, 6000) == [
+        {"acquire": 1, "failed": 5010},
+        {
+            "acquire": 0,
+            "pinned": 10,
+            "execute": 20,
+            "executed": 5100,
+            "release": 5101,
+            "failed": 5102,
+        },
+    ]
+
+
+def read_profiles(path, start, end, duration_ms):
+    def lines():
+        with path.open("rb") as stream:
+            stream.seek(start)
+            while stream.tell() < end:
+                line = stream.readline()
+                if not line or stream.tell() > end:
+                    return
+                yield line.decode(errors="replace")
+
+    profiles = {}
+    worst = {}
+    for name, parser in [
+        ("acquisition", acquisition_profile),
+        ("fence", fence_profile),
+        ("fold", fold_profile),
+    ]:
+        bins, worst[name] = parser(lines(), trace_duration_ms=duration_ms)
+        profiles.update({f"{name}_{k}": v for k, v in bins.items()})
+    profiles.update(statement_phase_bins(lines(), trace_duration_ms=duration_ms))
+    return {
+        "slowest": worst,
+        "failed_attempts_ms": failed_statement_attempts(lines(), duration_ms),
+        "alignment_repins": alignment_counts(lines()),
+        "milliseconds": {
+            k: dict(
+                samples=v.total(),
+                mean_ms=sum(t * c for t, c in v.items()) / v.total(),
+                p99_ms=percentile_99_ms(v),
+                max_ms=max(v),
+            )
+            for k, v in profiles.items()
+            if v
+        },
+    }
+
+
+def test_read_profiles_only_observe_selected_window(tmp_path):
+    first = b"statement_phase id=1 phase=acquire shard=0 elapsed_ms=1\n"
+    last = b"statement_phase id=1 phase=pinned shard=0 elapsed_ms=14\n"
+    path = tmp_path / "trace"
+    path.write_bytes((first + last) * 3)
+    size = len(first + last)
+    profile = read_profiles(path, size, 2 * size, 30)
+    assert profile["milliseconds"]["acquire"] == dict(
+        samples=1, mean_ms=13, p99_ms=13, max_ms=13
+    )
 
 
 def overlapping_waits(path, start, end):
@@ -602,6 +769,8 @@ def test_hourly_comparison(stateful_api):
     if retirement:
         require_retirement(api, len(seed_receipts))
     stopped = None
+    if trace:
+        read_start = data_path.stat().st_size
     with ThreadPoolExecutor(workers) as pool:
         futures = [pool.submit(reader, i) for i in range(4)]
         try:
@@ -624,6 +793,8 @@ def test_hourly_comparison(stateful_api):
             stop.set()
             clock.append(time.monotonic_ns())
     end = time.monotonic_ns()
+    if trace:
+        read_end = data_path.stat().st_size
     seconds = ((writer_start if isolated else end) - clock[0]) / 1e9
     if retirement and not stopped:
         require_retirement(api, len(seed_receipts) + rounds)
@@ -753,6 +924,9 @@ def test_hourly_comparison(stateful_api):
         min_free_bytes=min(available),
     )
     if trace:
+        report["read_phases"] = read_profiles(
+            data_path, read_start, read_end, int(seconds * 1000) + 1
+        )
         with api._server.data_log_path.open("rb") as stream:
             stream.seek(phase_start)
             bins = write_phase_bins(
