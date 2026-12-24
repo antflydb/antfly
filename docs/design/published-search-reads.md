@@ -1046,6 +1046,15 @@ and cannot be attributed to a specific wait from these runs.
 
 ### Distinguishing distributed admission from storage work
 
+- [x] Run 1532 passed 78 ranked and boundary checks with no leaks. The
+  RPC fixture declines a temporal probe on one pinned owner, observes
+  one exact fold without recapture, checks hourly counts 2, 2, 1 and
+  denies a repeated delivery after revocation with no returned metadata.
+  A 256 KiB partial signature leaves under 64 KiB in the request arena
+  before delivery. Temporary parser and fold storage use the arena's
+  reclaiming allocator, retaining quota and failure wrappers. Run 1531
+  correctly rejected a test pin missing its identity generation.
+
 **Optimized medium comparison, 6a34fe71ac versus e75e514f1d.**
 Use `scripts/ci/zig-statement-compare.py BASE DIR --size medium --optimized`
 with a clean upstream checkout. Run 1526 built the binaries serially

@@ -100,6 +100,8 @@ for required in \
     "restarts every completion phase from durable state" \
     "aligns sparse logical windows in bounded waves" \
     "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" \
+    "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" \
+    "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" \
     "joins physical windows before interval validation" \
     "cold coordinator rejects a partial batch and recovers one instant" \
     "QuePaxa routed rows survive a linked owner restart" \

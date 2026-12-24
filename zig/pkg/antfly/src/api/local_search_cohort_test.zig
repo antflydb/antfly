@@ -1201,6 +1201,8 @@ const WirePeer = struct {
     ranked_validations: usize = 0,
     pending_once: bool = false,
     pending_captures: usize = 0,
+    temporal_probes: usize = 0,
+    exact_folds: usize = 0,
     reject_pin: bool = false,
     decline_pin: bool = false,
 
@@ -1291,8 +1293,21 @@ const WirePeer = struct {
             return .{ .status = 503, .body = try a.dupe(u8, "ReadUnavailable"), .headers = headers };
         }
 
-        const bytes = try rpc.execute(a, .{ .registry = self.lifetime, .source = .{ .route_fence = route, .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "docs", packet.value);
+        var bytes = try rpc.execute(a, .{ .registry = self.lifetime, .source = .{ .route_fence = route, .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } } }, scope, "docs", packet.value);
         errdefer a.free(bytes);
+        // Exercise the real request, scope and retained-owner checks before
+        // simulating an accelerator that cannot serve this pinned version.
+        if (self.pending_once and packet.value.operation == .ranked_temporal) {
+            if (packet.value.temporal_shards) |body| {
+                if (!std.mem.startsWith(u8, body, "{")) return error.UnexpectedTemporalMerge;
+                self.exact_folds += 1;
+            } else {
+                self.temporal_probes += 1;
+                const decline = try a.dupe(u8, "\"scan_stale_temporal_index\"");
+                a.free(bytes);
+                bytes = decline;
+            }
+        }
         if (self.lose_alignment_reply and packet.value.operation == .ranked_align) {
             self.lose_alignment_reply = false;
             // The remote owner has swapped the reservation. Losing the
@@ -1551,19 +1566,31 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     if (!reopen and !missing_projection) {
         // Admission sees a lagging accelerator on one owner. A second
         // capture would lose a usable statement during replacement.
-        local.pending_once = true;
-        defer local.pending_once = false;
+        peer.pending_once = true;
+        defer peer.pending_once = false;
         var view = try Owner.admitHistogram(&coordinator, alloc, hour_req);
         defer view.deinit();
-        try std.testing.expectEqual(1, local.pending_captures);
-        try std.testing.expect(view.readers[0].proof.projection_ready == false);
-        try std.testing.expect(view.readers[1].proof.projection_ready == true);
+        try std.testing.expectEqual(1, peer.pending_captures);
+        try std.testing.expect(view.readers[0].proof.projection_ready == true);
+        try std.testing.expect(view.readers[1].proof.projection_ready == false);
         var meta = query_api.QueryResponseMeta{};
         defer meta.deinit(alloc);
         var page = try primary_routes.executeRankedCohort(alloc, &.{ 21, 34 }, bounded.req, &view, &meta);
         defer page.deinit();
         try std.testing.expectEqual(5, page.total_hits);
-        try std.testing.expectEqual(3, meta.aggregation_results[0].buckets.len);
+        try std.testing.expectEqualStrings("scan_stale_temporal_index", meta.aggregation_execution.?);
+        try std.testing.expectEqual(1, peer.temporal_probes);
+        try std.testing.expectEqual(1, peer.exact_folds);
+        const bins = meta.aggregation_results[0].buckets;
+        try std.testing.expectEqual(3, bins.len);
+        for (bins, [_]i64{ 2, 2, 1 }) |bin, expected| try std.testing.expectEqual(expected, bin.count);
+        peer.revoke_at_delivery = true;
+        defer peer.revoke_at_delivery = false;
+        var denied = query_api.QueryResponseMeta{};
+        defer denied.deinit(alloc);
+        try std.testing.expectError(error.RetainedReadScopeChanged, primary_routes.executeRankedCohort(alloc, &.{ 21, 34 }, bounded.req, &view, &denied));
+        try std.testing.expectEqual(0, denied.shard_reads.len);
+        try std.testing.expectEqual(0, denied.aggregation_results.len);
     }
     // Capture both owners before either write. A zero-list aggregation
     // must retain scoped rows even after deletion and replacement.

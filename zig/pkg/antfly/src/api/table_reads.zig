@@ -12416,7 +12416,9 @@ fn exactHistogramCoverage(a: std.mem.Allocator, req: db_mod.types.SearchRequest,
 /// Both passes borrow the same cohort. Never re-open an owner to fold
 /// partials against a possibly different catalog or policy generation.
 fn reducePinnedTemporal(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, out: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
-    var arena = std.heap.ArenaAllocator.init(alloc);
+    // A mixed-coverage query can fold one shard at a time. Retire its
+    // wire payloads and parsed partials before visiting the next owner.
+    var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
     defer arena.deinit();
     const a = arena.allocator();
     const shards = try a.alloc(local_query_contract.TemporalShard, ids.len);
@@ -17406,7 +17408,8 @@ fn parseFoldedForStatement(alloc: std.mem.Allocator, response_json: []const u8, 
     if (request) |req| try checkQueryDeadline(req.*);
     // A truncated remote fold can fail after allocating nested buckets.
     // Keep parser scratch separate from caller-owned response allocations.
-    var parsed = std.json.parseFromSlice([]db_mod.aggregations.SearchAggregationResult, alloc, response_json, .{}) catch |err| switch (err) {
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    var parsed = std.json.parseFromSlice([]db_mod.aggregations.SearchAggregationResult, scratch, response_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.StorageKernelFailure,
     };
@@ -36358,6 +36361,37 @@ fn implementationTests() type {
                 }
             };
             try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+        }
+
+        test "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" {
+            const Pin = struct {
+                pub fn temporalReduce(_: *@This(), a: std.mem.Allocator, body: ?[]const u8) ![]u8 {
+                    if (body != null) return a.dupe(u8,
+                        \\[{"name":"h","field":"at","type":"date_histogram","buckets":[{"key_json":"0","count":1}]}]
+                    );
+                    const signature = try a.alloc(u8, 256 * 1024);
+                    @memset(signature, 'x');
+                    return std.json.Stringify.valueAlloc(a, .{ .signature = signature, .partials = .{.{}} }, .{});
+                }
+                pub fn identity(_: *@This()) ?u64 {
+                    return 1;
+                }
+                pub fn revision(_: *@This()) u64 {
+                    return 7;
+                }
+            };
+            var readers = [_]struct { value: Pin, proof: struct { target_revision: u64 } }{.{ .value = .{}, .proof = .{ .target_revision = 7 } }};
+            var request = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer request.deinit();
+            const a = request.allocator();
+            var meta = query_api.QueryResponseMeta{};
+            defer meta.deinit(a);
+            var budget = local_query_contract.TemporalTransferBudget{};
+            var result = try reducePinnedTemporal(null, a, .{}, &.{21}, &readers, &budget, &meta);
+            defer result.deinit();
+            try std.testing.expect(request.queryCapacity() < 64 * 1024);
+            try std.testing.expectEqualStrings("h", meta.aggregation_results[0].name);
+            try std.testing.expectEqual(1, result.total_hits);
         }
 
         test "aggregation completeness over pinned ranked rows releases partial and malformed remote folds" {
