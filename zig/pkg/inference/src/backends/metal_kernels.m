@@ -48588,23 +48588,28 @@ static int antfly_metal_apply_attention_f32_device_batched(
             const uint32_t chunk32 = (uint32_t)split_chunk;
             const uint32_t splits32 = (uint32_t)split_count;
             const size_t row_bytes = num_heads * head_dim * sizeof(float);
+            // Each query has its own partials region and output row, so
+            // every stage runs before one barrier and every reduce after it.
+            antfly_metal_set_compute_pipeline(encoder, (runtime->attention_f32_decode_1x_hd64_split_stage_pipeline));
+            [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16((split_chunk + 8u + 64u) * sizeof(float)) atIndex:0];
             for (size_t qi = 0; qi < q_len; ++qi) {
                 antfly_metal_attention_f32_params qparams = params;
                 qparams.q_len = 1u;
                 qparams.query_position_offset = (uint32_t)(query_position_offset + qi);
-                const size_t part_offset = qi * per_query_bytes;
-                antfly_metal_set_compute_pipeline(encoder, (runtime->attention_f32_decode_1x_hd64_split_stage_pipeline));
-                antfly_metal_bind_four_buffers(encoder, q_buffer, q_offset + qi * row_bytes, k_buffer, k_offset, v_buffer, v_offset, split_partials, part_offset, &qparams, sizeof(qparams));
+                antfly_metal_bind_four_buffers(encoder, q_buffer, q_offset + qi * row_bytes, k_buffer, k_offset, v_buffer, v_offset, split_partials, qi * per_query_bytes, &qparams, sizeof(qparams));
                 [encoder setBytes:&chunk32 length:sizeof(chunk32) atIndex:5];
                 antfly_metal_bind_attention_key_mask(encoder, 6u, key_mask_buffer, key_mask, key_mask_bytes);
-                [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16((split_chunk + 8u + 64u) * sizeof(float)) atIndex:0];
                 antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(num_heads, split_count, 1), MTLSizeMake(128u, 1, 1));
-                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                antfly_metal_set_compute_pipeline(encoder, (runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline));
-                antfly_metal_bind_two_buffers(encoder, split_partials, part_offset, output_buffer, output_offset + qi * row_bytes, &qparams, sizeof(qparams));
+            }
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            antfly_metal_set_compute_pipeline(encoder, (runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline));
+            for (size_t qi = 0; qi < q_len; ++qi) {
+                antfly_metal_attention_f32_params qparams = params;
+                qparams.q_len = 1u;
+                qparams.query_position_offset = (uint32_t)(query_position_offset + qi);
+                antfly_metal_bind_two_buffers(encoder, split_partials, qi * per_query_bytes, output_buffer, output_offset + qi * row_bytes, &qparams, sizeof(qparams));
                 [encoder setBytes:&splits32 length:sizeof(splits32) atIndex:3];
                 antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(num_heads, 1, 1), MTLSizeMake(64u, 1, 1));
-                if (qi + 1u < q_len) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
             runtime->attention_1x_hd64_dispatches += 1;
             if (!planned_encoder) [encoder endEncoding];
