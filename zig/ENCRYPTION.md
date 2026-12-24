@@ -18088,6 +18088,12 @@ classical delivery, a new completion still requires the countersignature.
 Standby replay preserves previously accepted bytes and checks a new
 completion independently. Recovery verifies retained hybrid proofs
 against the enrolled key and preserves historical classical receipts.
+The [architecture checks](../scripts/ci/test_zig_scratch_policy.py)
+inventory direct delivery and completion command constructors and require
+the same serialized bytes to pass live validation before standalone apply
+or cluster proposal. They also trace the validation request through the
+storage client and owner. Dynamic command construction and runtime
+behavior need separate review.
 
 The stripped Debug publication suite covers native and Raft receipts,
 activation between delivery and completion, tampering, cross-domain

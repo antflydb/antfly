@@ -142,6 +142,16 @@ def operations(
             continue
         # A literal @field can name a file method or a policy field without a
         # dotted reference. Require review even when the method is aliased.
+        if token.value == "@unionInit" and receiver is None and i + 1 in pairs:
+            # The second argument is the field name. Skip type expressions
+            # with nested calls and commas.
+            arg = i + 2
+            while arg < pairs[i + 1] and ts[arg].value != ",":
+                arg = pairs[arg] + 1 if ts[arg].value in ("(", "[", "{") else arg + 1
+            if arg + 1 < pairs[i + 1]:
+                field = ts[arg + 1]
+                if field.kind == "string" and field.value[1:-1] in methods:
+                    yield function, "@unionInit:" + field.value[1:-1]
         if token.value == "@field" and receiver is None and i + 1 in pairs:
             last = pairs[i + 1] - 1
             field = ts[last - 1] if ts[last].value == "," else ts[last]
@@ -163,7 +173,10 @@ def operations(
                 i + 1 >= len(ts) or ts[i + 1].value != "(" or pairs[i + 1] == i + 2
             ):
                 continue
-            if token.value in writes_only and ts[i + 1].value != "=":
+            # The lexer splits => and == into separate tokens.
+            if token.value in writes_only and (
+                ts[i + 1].value != "=" or ts[i + 2].value in ("=", ">")
+            ):
                 continue
             if receiver and (i < 2 or ts[i - 2].value != receiver):
                 continue
@@ -993,6 +1006,130 @@ class HybridProofPolicy(unittest.TestCase):
             replay.index("request.verifyBootPq(verifier)"),
             replay.index("stageSqlBindingProofTxn("),
         )
+
+    def test_command_inventory_distinguishes_writes_from_switch_arms(self):
+        source = """
+            fn submit() void {
+                const first = Command{ .accept = bytes };
+                switch (first) { .accept => return, else => {} }
+                _ = first.accept == bytes;
+                _ = @unionInit(Type(A, B), "accept", bytes);
+                @field(first, "accept") = bytes;
+            }
+            test "fixture" { _ = Command{ .accept = bytes }; }
+        """
+        self.assertEqual(
+            list(operations(source, {"accept"}, writes_only={"accept"})),
+            [
+                ("submit", "accept"),
+                ("submit", "@unionInit:accept"),
+                ("submit", "@field:accept"),
+            ],
+        )
+
+    def test_index_delivery_command_constructors_require_review(self):
+        root = ROOT / "antfly/src"
+        accept = "accept_relational_index_delivery"
+        complete = "complete_relational_index_source"
+        commands = {accept, complete}
+        store = "metadata/storage/apply_store.zig"
+        catalog = "system_catalog/operations.zig"
+        reviewed = [
+            (catalog, "acceptRelationalIndexSource", accept),
+            (catalog, "completeRelationalIndexSource", complete),
+            (store, "testDurableSourceAcceptance", accept),
+        ]
+        for command in commands:
+            reviewed.extend(
+                [
+                    ("standalone/runtime.zig", "systemCatalogAdmitted", command),
+                    (store, "decodeTransitionCommand", command),
+                    (store, "testDurableSourceCompletion", command),
+                ]
+            )
+        actual = []
+        for path in root.rglob("*.zig"):
+            source = path.read_text()
+            if not any(command in source for command in commands):
+                continue
+            for owner, operation in operations(source, commands, writes_only=commands):
+                if operation != "protect_pages":
+                    actual.append((path.relative_to(root).as_posix(), owner, operation))
+        self.assertCountEqual(actual, reviewed)
+
+    def test_index_delivery_submissions_require_hybrid_preflight(self):
+        # Ordered replay can use the original decoder. Live callers must
+        # validate the exact command before submitting it, even when the
+        # request itself contains no PQ fields to raise its decoder floor.
+        root = ROOT / "antfly/src"
+        store = (root / "metadata/storage/apply_store.zig").read_text()
+        catalog = (root / "system_catalog/operations.zig").read_text()
+        standalone = function_flow(
+            (root / "standalone/runtime.zig").read_text(), "systemCatalogAdmitted"
+        )
+        client = (root / "storage/metadata_raft_apply_client.zig").read_text()
+        owner = function_flow(
+            (root / "capi/server_owner.zig").read_text(), "metadataApplyStoreProjection"
+        )
+        for action, suffix, command, changed in (
+            (
+                "accept",
+                "Acceptance",
+                "accept_relational_index_delivery",
+                "prepared.changed",
+            ),
+            (
+                "complete",
+                "Completion",
+                "complete_relational_index_source",
+                "prepared.source_bytes!=null",
+            ),
+        ):
+            with self.subTest(action=action):
+                method = "validateRelationalIndexSource" + suffix
+                validate = function_flow(store, method)
+                self.assertIn(
+                    "varprepared=tryself.parseRelationalIndexSource"
+                    + suffix
+                    + "Txn(&txn,group,bytes);deferprepared.deinit();"
+                    + f"if({changed})_=tryself.requireTopologyActivationTxn("
+                    + "&txn,group,ProofPolicy.index_publication.version());",
+                    validate,
+                )
+                submit = function_flow(catalog, action + "RelationalIndexSource")
+                self.assertIn(
+                    f"trystore.{method}(svc.metadata_group_id,bytes);"
+                    "trycontext.ensureActive();"
+                    "constreceipt=trysvc.proposeTransitionCommandWithReceipt(.{."
+                    + command
+                    + "=bytes});",
+                    submit,
+                )
+                arm = ".relational_index_source_" + action
+                local = standalone.split(arm + "=>|request|{", 1)[1]
+                self.assertIn(
+                    f"trystore.{method}(group_ids.main_metadata_group_id,bytes);"
+                    "trycontext.ensureActive();constprior_revision=self.durable_revision;"
+                    "store.applyStandaloneCommand(group_ids.main_metadata_group_id,.{."
+                    + command
+                    + "=bytes})",
+                    local,
+                )
+                route = arm + "_preflight"
+                self.assertIn(
+                    "if(!tryself.catalogProjection(bool,self.alloc,group_id,.{"
+                    + route
+                    + "=bytes}))returnerror.InvalidPrivateIndexClaimReceipt;",
+                    function_flow(client, method),
+                )
+                self.assertIn(
+                    route
+                    + "=>|input|{handle.store."
+                    + method
+                    + "(group_id,input)catch|err|break:blkstorageOwnerStatusFromError(err);"
+                    + "break:blkmetadataProjectionJson(alloc,out_json,true);",
+                    owner,
+                )
 
     def test_consensus_receipts_require_shared_hybrid_proofs(self):
         root = ROOT / "antfly/src"
