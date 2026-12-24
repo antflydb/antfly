@@ -19,6 +19,7 @@ import hashlib
 import json
 import re
 import subprocess
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from .evidence import canonical_json_sha256 as document_digest
 from .evidence import string_set, timestamp, unique_fields
 from .generations import recovery_generation, scratch_environment
 from .key_dependency import valid_source_pin
+from .manifest_trust import match_trust, trust_pin
 
 
 def native_report(command, timeout, *, request=None, scratch=None):
@@ -97,9 +99,18 @@ def generation_digest(members):
     return digest.hexdigest()
 
 
-def observe(voters, read, document_key):
+def process_ids(processes, roster):
+    if not isinstance(processes, dict) or processes.keys() != roster:
+        raise ValueError("incomplete native recovery roster")
+    return string_set(list(processes.values()))
+
+
+def observe(voters, read, document_key, roster, prior=None):
     """The adapter reads a live document and returns its body and OCC version."""
-    processes = voters()
+    processes = deepcopy(voters())
+    current = process_ids(processes, roster)
+    if prior is not None and current.intersection(prior["processes"].values()):
+        raise ValueError("native recovery reused a voter")
     body, version = read(document_key)
     if voters() != processes:
         raise ValueError("voters changed during document read")
@@ -111,6 +122,123 @@ def observe(voters, read, document_key):
     }
 
 
+def check_stage(staged):
+    pin = trust_pin(staged)
+    if (
+        type(staged.get("version")) is not int
+        or staged["version"] != 1
+        or staged.get("status") != "staged"
+        or not valid_source_pin(staged.get("manifest_sha256"))
+        or type(staged.get("verified_object_count")) is not int
+        or staged["verified_object_count"] <= 0
+        or not isinstance(staged.get("backup_id"), str)
+        or not staged["backup_id"]
+        or type(staged.get("manifest_policy_generation")) is not int
+        or staged["manifest_policy_generation"] != pin["generation"]
+    ):
+        raise ValueError("invalid native staging receipt")
+    return pin
+
+
+def check_admission(staged, job, probe):
+    """Match the admitted historical policy before trusting the restored data."""
+    pin = check_stage(staged)
+    if (
+        any(
+            job.get(key) != probe[key]
+            for key in (
+                "table_name",
+                "idempotency_key",
+                "destination_primary_key_policy_id",
+            )
+        )
+        or job.get("native_manifest_sha256") != staged["manifest_sha256"]
+        or job.get("backup_id") != staged["backup_id"]
+        or type(job.get("manifest_policy_generation")) is not int
+        or job["manifest_policy_generation"] != pin["generation"]
+        or any(
+            job.get("manifest_" + field) != pin[field]
+            for field in ("repository_id", "mldsa_key_sha256", "slhdsa_key_sha256")
+        )
+        or not re.fullmatch("[1-9][0-9]{0,18}", job["job_id"])
+        or job["scope"] != "table"
+        or job["phase"] != "succeeded"
+        or job["cancel_requested"] is not False
+        or job["result"] != {"restore": "committed", "durability": "durable"}
+        or any(
+            type(job[key]) is not int or job[key] != count
+            for key, count in (
+                ("total_table_count", 1),
+                ("completed_table_count", 1),
+                ("published_table_count", 1),
+                ("durability_pending_table_count", 0),
+            )
+        )
+    ):
+        raise ValueError(
+            "native restore admission or completion differs from staged trust"
+        )
+
+
+def check_plan(staged, probe, inventory_sha256, copy, require_generation=True):
+    check_stage(staged)
+    match_trust(copy, staged)
+    fields = {
+        "table_name",
+        "idempotency_key",
+        "destination_primary_key_policy_id",
+        "manifest_policy_generation",
+        "document_key",
+        "document_sha256",
+        "voters",
+    }
+    if require_generation or "generation_sha256" in probe:
+        fields.add("generation_sha256")
+        if (
+            not valid_source_pin(probe.get("generation_sha256"))
+            or staged["generation_sha256"] != probe["generation_sha256"]
+        ):
+            raise ValueError("native restore differs from pinned publication")
+    if set(probe) != fields or any(
+        not isinstance(probe[key], str) or not probe[key].strip()
+        for key in probe.keys() - {"voters", "manifest_policy_generation"}
+    ):
+        raise ValueError("invalid native probe")
+    generation = probe["manifest_policy_generation"]
+    roster = string_set(probe["voters"])
+    if (
+        not roster
+        or type(generation) is not int
+        or not 0 < generation < 2**64
+        or not re.fullmatch("[0-9a-f]{32}", probe["destination_primary_key_policy_id"])
+        or not re.fullmatch("[0-9a-f]{64}", probe["document_sha256"])
+        or staged["manifest_policy_generation"] != generation
+        or staged["inventory_sha256"] != inventory_sha256
+        or not valid_source_pin(inventory_sha256)
+        or staged["ref"] != copy["ref"]
+        or staged["manifest_sha256"] != copy["sha256"]
+    ):
+        raise ValueError("native restore does not match staged generation")
+    return roster
+
+
+def check_observations(probe, roster, *observations):
+    seen = set()
+    for read in observations:
+        processes = read["processes"]
+        current = process_ids(processes, roster)
+        if (
+            seen & current
+            or read["document_key"] != probe["document_key"]
+            or read["document_sha256"] != probe["document_sha256"]
+            or type(read["document_version"]) is not int
+            or not 0 < read["document_version"] < 2**64
+            or read["document_version"] != observations[0]["document_version"]
+        ):
+            raise ValueError("unverified native cold reopen")
+        seen.update(current)
+
+
 def drill(
     *,
     identity,
@@ -119,14 +247,22 @@ def drill(
     restore,
     voters,
     read,
-    document_key,
+    expected,
+    inventory_sha256,
+    copy,
     detach_and_restart,
 ):
     """Run inside the trusted recovery controller. Never load callbacks from a plan."""
-    job = restore()
-    before = observe(voters, read, document_key)
+    staged = deepcopy(staged)
+    expected = deepcopy(expected)
+    roster = check_plan(staged, expected, inventory_sha256, copy)
+    job = deepcopy(restore())
+    check_admission(staged, job, expected)
+    before = observe(voters, read, expected["document_key"], roster)
+    check_observations(expected, roster, before)
     detach_and_restart()
-    after = observe(voters, read, document_key)
+    after = observe(voters, read, expected["document_key"], roster, before)
+    check_observations(expected, roster, before, after)
     return {
         "version": 1,
         "recovery_identity": identity,
@@ -162,38 +298,14 @@ def verify_native(
     require_generation=True,
 ):
     """Replay the controller's pinned observations without refreshing their time."""
-    fields = {
-        "report",
-        "report_sha256",
-        "table_name",
-        "idempotency_key",
-        "destination_primary_key_policy_id",
-        "manifest_policy_generation",
-        "document_key",
-        "document_sha256",
-        "voters",
-    }
-    if require_generation or "generation_sha256" in probe:
-        fields.add("generation_sha256")
-        if (
-            not valid_source_pin(probe.get("generation_sha256"))
-            or report["staged"]["generation_sha256"] != probe["generation_sha256"]
-        ):
-            raise ValueError("native restore differs from pinned publication")
-    if set(probe) != fields or any(
-        not isinstance(probe[key], str) or not probe[key].strip()
-        for key in probe.keys() - {"voters", "manifest_policy_generation"}
+    if not {"report", "report_sha256"} <= probe.keys() or not all(
+        isinstance(probe[k], str) and probe[k].strip()
+        for k in ("report", "report_sha256")
     ):
-        raise ValueError("invalid native probe")
-    generation = probe["manifest_policy_generation"]
-    roster = string_set(probe["voters"])
+        raise ValueError("invalid native report")
+    expected = {k: v for k, v in probe.items() if k not in {"report", "report_sha256"}}
     if (
-        not roster
-        or type(generation) is not int
-        or not 0 < generation < 2**64
-        or not re.fullmatch("[0-9a-f]{32}", probe["destination_primary_key_policy_id"])
-        or not re.fullmatch("[0-9a-f]{64}", probe["document_sha256"])
-        or type(report["version"]) is not int
+        type(report["version"]) is not int
         or report["version"] != 1
         or report["recovery_identity"] != identity
         or report["scope_id"] != scope_id
@@ -201,65 +313,9 @@ def verify_native(
     ):
         raise ValueError("native recovery identity or policy mismatch")
     staged = report["staged"]
-    job = report["job"]
-    if (
-        type(staged["version"]) is not int
-        or staged["version"] != 1
-        or staged["status"] != "staged"
-        or staged["inventory_sha256"] != inventory_sha256
-        or staged["ref"] != copy["ref"]
-        or staged["manifest_sha256"] != copy["sha256"]
-        or type(staged["verified_object_count"]) is not int
-        or staged["verified_object_count"] <= 0
-        or not isinstance(staged["backup_id"], str)
-        or not staged["backup_id"]
-        or job["backup_id"] != staged["backup_id"]
-        or job["native_manifest_sha256"] != copy["sha256"]
-        or any(
-            type(item["manifest_policy_generation"]) is not int
-            or item["manifest_policy_generation"] != generation
-            for item in (staged, job)
-        )
-        or any(
-            job[key] != probe[key]
-            for key in (
-                "table_name",
-                "idempotency_key",
-                "destination_primary_key_policy_id",
-            )
-        )
-        or not re.fullmatch("[1-9][0-9]{0,18}", job["job_id"])
-        or job["scope"] != "table"
-        or job["phase"] != "succeeded"
-        or job["cancel_requested"] is not False
-        or job["result"] != {"restore": "committed", "durability": "durable"}
-        or any(
-            type(job[key]) is not int or job[key] != count
-            for key, count in (
-                ("total_table_count", 1),
-                ("completed_table_count", 1),
-                ("published_table_count", 1),
-                ("durability_pending_table_count", 0),
-            )
-        )
-    ):
-        raise ValueError("native restore does not match staged generation")
-    seen = set()
-    for read in (report["before"], report["after"]):
-        processes = read["processes"]
-        if not isinstance(processes, dict) or processes.keys() != roster:
-            raise ValueError("incomplete native recovery roster")
-        current = string_set(list(processes.values()))
-        if (
-            seen & current
-            or read["document_key"] != probe["document_key"]
-            or read["document_sha256"] != probe["document_sha256"]
-            or type(read["document_version"]) is not int
-            or not 0 < read["document_version"] < 2**64
-            or read["document_version"] != report["before"]["document_version"]
-        ):
-            raise ValueError("unverified native cold reopen")
-        seen.update(current)
+    roster = check_plan(staged, expected, inventory_sha256, copy, require_generation)
+    check_admission(staged, report["job"], expected)
+    check_observations(expected, roster, report["before"], report["after"])
     return report["recovered_at"]
 
 
@@ -306,7 +362,11 @@ def replay_native(
         identity=identity,
         scope_id=row["scope_id"],
         inventory_sha256=row["inventory_sha256"],
-        copy={"ref": manifest["ref"], "sha256": manifest["expected_sha256"]},
+        copy={
+            "ref": manifest["ref"],
+            "sha256": manifest["expected_sha256"],
+            "manifest_trust": manifest["manifest_trust"],
+        },
         require_generation=require_generation,
     )
     staged = report["staged"]
@@ -336,6 +396,7 @@ def replay_native(
             else {}
         ),
         "job_id": job["job_id"],
+        "manifest_trust": manifest["manifest_trust"],
         "manifest_policy_generation": job["manifest_policy_generation"],
         "destination_primary_key_policy_id": job["destination_primary_key_policy_id"],
     }

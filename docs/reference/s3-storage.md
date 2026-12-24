@@ -1463,6 +1463,12 @@ plan. The following example shows the additional field inside
 ```
 
 The local receipt includes `native_report_sha256` for each such reference.
+The staged observation and independent local retention audit must agree
+with the inventory's [manifest trust pin](backup-preflight.md#pin-a-signed-native-repository)
+on repository identity, both verifier fingerprints, generation and
+detached signature digest. Fleet manifests retain this pin in
+`native_restore`. When linking a signed GCS publication, the attestation
+object digest must also match that signature digest.
 Version 2 requires the independent `generation_sha256` pin in the local
 and fleet probes. The digest covers the entire staged publication, including
 its seal and attestation. Fleet manifests preserve it in `native_restore`.

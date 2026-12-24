@@ -25,6 +25,16 @@ from recovery import retained_dependencies as retained_model
 from recovery.evidence import canonical_json_sha256
 
 
+def manifest_trust():
+    return dict(
+        repository_id="ab" * 32,
+        generation=3,
+        mldsa_key_sha256="dc" * 32,
+        slhdsa_key_sha256="ea" * 32,
+        signature_set_sha256="14" * 32,
+    )
+
+
 @pytest.fixture
 def retirement(tmp_path):
     now = datetime.now(UTC).replace(microsecond=0)
@@ -1597,6 +1607,84 @@ def test_local_inventory_binds_components_and_destruction(
     row.update(incomplete)
     with pytest.raises(ValueError):
         evidence.match_local_inventory(raw, {"copies": [row]})
+
+
+def test_native_repository_generation_pins_one_signer_pair_across_scopes(
+    inventories, tmp_path
+):
+    plan, reports, write, now = inventories
+    original = next(entry for entry in plan["scopes"] if entry["id"] == "local")
+    for name in ("daily", "weekly"):
+        root = str(tmp_path / name)
+        entry = dict(
+            deepcopy(original),
+            id=name,
+            inventory=name + ".inventory.json",
+            report=name + ".json",
+        )
+        entry["scope"].update(directory_envelope_roots=[], repository_roots=[root])
+        report = reports[name] = dict(
+            deepcopy(reports["local"]),
+            directory_envelope_coverage=[],
+            repository_coverage=[
+                dict(path=root, status="verified", manifest_count=1, blob_count=2)
+            ],
+        )
+        plan["scopes"].append(entry)
+        manifest = hashlib.sha256(name.encode()).hexdigest()
+        identity = dict(
+            format="native_repository",
+            ref=name,
+            manifest_trust=dict(manifest_trust(), signature_set_sha256=manifest),
+        )
+        item = dict(
+            **identity,
+            path=name,
+            sha256=manifest,
+            policy="policy",
+            signature_set=name + ".sigset",
+        )
+        row = dict(
+            **identity,
+            expected_sha256=manifest,
+            manifest_sha256=manifest,
+            verified_object_count=2,
+            manifest_policy_generation=3,
+            status="verified_other_key",
+            wrappers=[
+                dict(
+                    path="catalog.afe",
+                    role="catalog",
+                    content_sha256="aa" * 32,
+                    stream_id="aa" * 16,
+                    wrapping_key_id="catalog",
+                ),
+                dict(
+                    path="shard-1.afe",
+                    role="encrypted_shard",
+                    content_sha256="bb" * 32,
+                    stream_id="bb" * 16,
+                    wrapping_key_id="shard",
+                ),
+            ],
+        )
+        report["copies"] = [row]
+        path = tmp_path / entry["inventory"]
+        path.write_text(json.dumps(dict(version=1, copies=[item])))
+        entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            path.read_bytes()
+        ).hexdigest()
+    assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    # Both the second audit and its independent inventory claim the same
+    # different signer for the existing generation. They conflict with the first.
+    row["manifest_trust"]["slhdsa_key_sha256"] = "fe" * 32
+    path.write_text(json.dumps(dict(version=1, copies=[item])))
+    entry["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"daily", "weekly"}
 
 
 @pytest.mark.parametrize(
@@ -3355,7 +3443,9 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
         ("first", [shard, catalog]),
         ("second", [dict(catalog), dict(shard)]),
     ):
-        identity = dict(ref=ref, format="native_repository")
+        identity = dict(
+            ref=ref, format="native_repository", manifest_trust=manifest_trust()
+        )
         document["copies"].append(
             dict(
                 **identity,
@@ -3370,6 +3460,7 @@ def test_native_repository_blobs_reconcile_with_independent_afe(
                 **identity,
                 expected_sha256="fa" * 32,
                 manifest_sha256="fa" * 32,
+                manifest_policy_generation=3,
                 verified_object_count=2,
                 wrappers=wrappers,
                 status="verified_other_key",
@@ -3726,7 +3817,9 @@ def test_replay_native_repository_coverage(inventories, tmp_path, change):
         wrapping_key_id="catalog",
     )
     for ref, digest, shard in (("one", "d1", "b1"), ("two", "d2", "b2")):
-        identity = dict(ref=ref, format="native_repository")
+        identity = dict(
+            ref=ref, format="native_repository", manifest_trust=manifest_trust()
+        )
         document["copies"].append(
             dict(
                 **identity,
@@ -3741,6 +3834,7 @@ def test_replay_native_repository_coverage(inventories, tmp_path, change):
                 **identity,
                 expected_sha256=digest * 32,
                 manifest_sha256=digest * 32,
+                manifest_policy_generation=3,
                 verified_object_count=2,
                 wrappers=[
                     catalog,
@@ -9314,6 +9408,8 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
         "extra",
         "scope",
         "generation",
+        "verifier",
+        "signature_change",
         "missing_publication_pin",
         "different_publication",
         "missing_publication",
@@ -9347,12 +9443,14 @@ def test_fleet_replays_signed_native_recovery(
             envelope_cipher="aes256-gcm",
             wrapping_key_id="disposable",
         )
-    publication = "0" * 64 if fault == "zero_publication" else "c7" * 32
+    publication = "c7" * 32
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     inventory = tmp_path / scope["inventory"]
     contents = json.loads(inventory.read_bytes())
     manifest = "ad" * 32
-    identity = dict(ref="saved", format="native_repository")
+    identity = dict(
+        ref="saved", format="native_repository", manifest_trust=manifest_trust()
+    )
     contents["copies"].append(
         dict(
             **identity,
@@ -9413,7 +9511,15 @@ def test_fleet_replays_signed_native_recovery(
     report = drill(
         identity="operator",
         scope_id="local",
-        document_key="row",
+        expected=dict(
+            **destination,
+            generation_sha256=publication,
+            voters=list(processes),
+            document_key="row",
+            document_sha256=document_digest({"value": 7}),
+        ),
+        copy=contents["copies"][-1],
+        inventory_sha256=digest,
         staged=dict(
             version=1,
             status="staged",
@@ -9421,6 +9527,7 @@ def test_fleet_replays_signed_native_recovery(
             inventory_sha256=digest,
             manifest_sha256=manifest,
             generation_sha256=publication,
+            manifest_trust=manifest_trust(),
             backup_id="signed",
             manifest_policy_generation=3,
             verified_object_count=2,
@@ -9432,6 +9539,9 @@ def test_fleet_replays_signed_native_recovery(
             updated_at_ms=start_ms + (1000 if fault == "after_recovery" else 999),
             backup_id="signed",
             native_manifest_sha256=manifest,
+            manifest_repository_id="ab" * 32,
+            manifest_mldsa_key_sha256="dc" * 32,
+            manifest_slhdsa_key_sha256="ea" * 32,
             scope="table",
             phase="succeeded",
             cancel_requested=False,
@@ -9451,6 +9561,8 @@ def test_fleet_replays_signed_native_recovery(
         report["after"]["document_version"] += 1
     if fault == "roster":
         report["after"]["processes"]["data"] = "p2"
+    if fault == "zero_publication":
+        publication = report["staged"]["generation_sha256"] = "0" * 64
     if fault == "different_publication":
         report["staged"]["generation_sha256"] = "cf" * 32
     if fault == "missing_publication":
@@ -9488,8 +9600,16 @@ def test_fleet_replays_signed_native_recovery(
         pins["other"] = pins.pop("local")
     elif fault == "generation":
         audit["manifest_policy_generation"] += 1
-    elif fault == "object_count":
-        report["staged"]["verified_object_count"] += 1
+    elif fault in ("object_count", "signature_change", "verifier"):
+        if fault == "object_count":
+            report["staged"]["verified_object_count"] += 1
+        else:
+            field = (
+                "signature_set_sha256"
+                if fault == "signature_change"
+                else "slhdsa_key_sha256"
+            )
+            report["staged"]["manifest_trust"][field] = "bb" * 32
         path.write_text(json.dumps(report))
         row["native_report_sha256"] = pin["report_sha256"] = hashlib.sha256(
             path.read_bytes()
@@ -9534,6 +9654,7 @@ def test_fleet_replays_signed_native_recovery(
             "job_id": "123",
             "generation_sha256": publication,
             "manifest_policy_generation": 3,
+            "manifest_trust": manifest_trust(),
             "destination_primary_key_policy_id": "ab" * 16,
         }
         # Existing v1 observations can be replayed without a publication pin.
@@ -12108,6 +12229,8 @@ def test_native_gcs_indexes_repository_blobs_by_content_and_not_manifest():
         "seal",
         "manifest",
         "signature",
+        "same_generation_new_signers",
+        "decimal_path",
         "shard",
         "extra",
         "control",
@@ -12129,7 +12252,11 @@ def test_complete_signed_native_generation_on_gcs(
     local["repository_coverage"] = [
         dict(path=root, status="verified", manifest_count=1, blob_count=2)
     ]
-    identity = dict(ref="daily", format="native_repository")
+    identity = dict(
+        ref="daily",
+        format="native_repository",
+        manifest_trust=dict(manifest_trust(), generation=42),
+    )
     manifest = "ad" * 32
     path = tmp_path / owner["inventory"]
     document = json.loads(path.read_bytes())
@@ -12151,7 +12278,7 @@ def test_complete_signed_native_generation_on_gcs(
         "refs/example-backup": "12" * 32,
         "seals/" + manifest: "13" * 32,
         "manifests/" + manifest: manifest,
-        "attestations/v1/3/" + manifest: "14" * 32,
+        "attestations/v1/2a/" + manifest: "14" * 32,
     }
     for i, (name, role) in enumerate(
         [("catalog.afe", "catalog"), ("shard-4.afe", "encrypted_shard")], 1
@@ -12190,7 +12317,7 @@ def test_complete_signed_native_generation_on_gcs(
             backup_id=native["backup_id"],
             expected_sha256=manifest,
             manifest_sha256=manifest,
-            manifest_policy_generation=3,
+            manifest_policy_generation=42,
             verified_object_count=2,
             wrappers=wrappers,
             status="verified_other_key",
@@ -12207,9 +12334,10 @@ def test_complete_signed_native_generation_on_gcs(
         backup_id=native["backup_id"],
         inventory_sha256=owner["inventory_sha256"],
         manifest_sha256=manifest,
-        manifest_policy_generation=3,
+        manifest_policy_generation=42,
         verified_object_count=2,
         generation_sha256=generation_digest(members),
+        manifest_trust=dict(manifest_trust(), generation=42),
     )
     if fault == "backup":
         native["backup_id"] = "unrelated"
@@ -12219,12 +12347,21 @@ def test_complete_signed_native_generation_on_gcs(
         staged["inventory_sha256"] = "fe" * 32
     elif fault == "policy":
         staged["manifest_policy_generation"] = True
+    elif fault == "decimal_path":
+        members["attestations/v1/42/" + manifest] = members.pop(
+            "attestations/v1/2a/" + manifest
+        )
+        staged["generation_sha256"] = generation_digest(members)
     elif fault == "legacy":
         del staged["generation_sha256"]
+    elif fault == "same_generation_new_signers":
+        staged["manifest_trust"]["mldsa_key_sha256"] = "bb" * 32
     elif fault in ("ref", "seal", "manifest", "signature", "shard"):
         name = list(files)[dict(ref=0, seal=1, manifest=2, signature=3, shard=5)[fault]]
         members[name]["sha256"] = "ff" * 32
-        if fault in ("manifest", "shard"):
+        if fault in ("manifest", "shard", "signature"):
+            # Recomputing the generation digest must never replace the separately
+            # approved signature pin in the local repository audit.
             staged["generation_sha256"] = generation_digest(members)
     elif fault == "control":
         members["control/repository.epoch"] = template

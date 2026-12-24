@@ -3312,7 +3312,15 @@ requires a restore, cold reopen and data verification.
 
 [Native recovery evidence](../docs/reference/backup-preflight.md#record-native-recovery-evidence)
 binds the original inventory and staged generation to the restore job's
-admitted manifest digest, verifier generation and destination policy.
+admitted manifest digest, repository ID, verifier generation, both public
+key fingerprints and destination policy. The controller checks the
+historical verifier pair, destination, durable completion and roster
+before probing data. It verifies the document before detaching storage
+and requires a fresh process for every voter before reading again.
+Stripped Debug CLI `639cb473f495` passed both [local signer
+drills](e2e/antfly/test_hosted_backup_signers.py), including staging
+generation 42 under `attestations/v1/2a/`. These drills used disposable
+clusters and local signers.
 The local fleet verifier checks the document digest and version across
 a complete voter restart and retains the controller's observation time.
 Fleet reconciliation replays the pinned native observations against
@@ -3526,6 +3534,26 @@ antfly backup verify-manifest --manifest manifest.json \
   --openssl-library "$TRUSTED_LIBCRYPTO" --mldsa-signature manifest.mldsa \
   --slhdsa-signature manifest.slhdsa --out manifest.sigset
 ```
+
+The JSON receipt from `backup verify-manifest` includes `manifest_trust`.
+It records the verified repository ID, policy generation, SHA-256
+fingerprints of the decoded ML-DSA-87 and SLH-DSA-SHA2-256s public keys
+and the digest of the exact detached signature set. The same fields
+apply when the CLI assembles two signatures or installs the set. Compare
+these fields with the independently approved enrollment and retained
+signature digest. The recovery tools require this binding on each signed
+repository inventory entry before accepting any encrypted member.
+
+Regenerate earlier inventory entries and receipts that lack this binding
+before staging or retirement. The archive and its signatures do not
+change. See the [inventory example](../docs/reference/backup-preflight.md#pin-a-signed-native-repository).
+
+The stripped Debug CLI `639cb473f495` passed the [signed cold-worker
+restore](e2e/antfly/test_managed_enrollment.py). The test compared the
+repository and both public key fingerprints at admission, while the
+worker lacked its historical verifier, after recovery with the retained
+policy and during idempotent replay. These local tests use generated
+credentials and archives. Released artifacts require their original bytes.
 
 The offline CLI test rotated both signers from policy generation 42 to
 43 for one unchanged manifest. Each installed signature set verified
@@ -12088,8 +12116,14 @@ four after an outage.
 Published indexes can remain under `.repair-shadow-*` directories.
 The [inventory collector](../scripts/recovery/evidence.py) binds a repaired
 index WAL to its enclosing physical table envelope, including a staged
-restore's own key. A missing primary key blocks retirement even if a
-different generation is still available. Archived consensus WALs require
+restore's own key. Vector inventory assigns each artifact to its nearest
+physical primary. A local test used two independently encrypted stores
+in a nested layout to check that a parent receipt cannot cover a nested
+index. It did not exercise a live generation handoff. Text probes also
+separate frozen segments from live segments. A graph probe requires
+authenticated forward and reverse data under the same physical index
+root. A repair shadow can supply both directions. A missing primary key
+blocks retirement even if a different generation is still available. Archived consensus WALs require
 their own envelopes.
 
 The document and indexed relational drills also replaced a voter, split
@@ -17201,13 +17235,23 @@ The stripped CLI qualified migration of the complete data voter roster
 in a plaintext QuePaxa group through full-history and compacted handoff.
 Rolling migration of existing QuePaxa catalog and agent replicas is qualified
 on encrypted APFS.
-The stripped Debug CLI `0ab34c906454` passed 29 focused cases in
-[test_context_sources_auth.py](e2e/antfly/test_context_sources_auth.py).
-The selection covered source grants for artifact vector search, generated
-graphs, ranked indexes and graph targets, plus revocation during model
-calls, retries, fallback and lineage waits. It included directory,
-encrypted Raft and encrypted-volume fixtures. The remaining 57 cases
-in that file were outside this run.
+Across focused runs, all 92 cases in
+[test_context_sources_auth.py](e2e/antfly/test_context_sources_auth.py)
+passed on stripped Debug builds. CLI `0ab34c906454` covered 85 of the
+original 86 cases. One encrypted Raft teardown exhausted local sockets
+and passed on an isolated rerun. CLI `639cb473f495` passed six new cases
+covering physical, logical and unqualified same-table graph edges on
+directory, encrypted Raft and encrypted-volume fixtures. They check
+traversal and MATCH after narrowing the owner's row grant, removing
+that constraint and revoking the scoped key.
+
+CLI `babc762090d2` passed the remaining single-shard replicated portable
+restore. A previous attempt timed out and a retry exposed an enrichment
+wait during snapshot sealing. Local and remote owners now signal a
+pending enrichment to the coordinator. It waits under the original
+deadline without changing the snapshot fence, pin or checkpoint revision.
+The [cohort driver test](pkg/antfly/src/api/backup_cohort_driver.zig)
+also checks that an unrelated repository error still stops preparation.
 
 Antfly also owns general SQL over protected values and verification of
 inherited authorization across the remaining query and derivative paths.

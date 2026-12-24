@@ -27,6 +27,7 @@ from .authority import pin_file, read_bytes
 from .evidence import timestamp, unique_fields
 from .key_dependency import BACKUP_FORMATS, require_descriptors
 from .native import generation_digest
+from .manifest_trust import attestation_path, match_trust
 
 
 PIN_FIELDS = {"generation", "metageneration", "size_bytes", "sha256", "kms_key_name"}
@@ -356,12 +357,14 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
             or copy["backup_id"] != inventory["backup_id"]
         ):
             raise ValueError("native backup identity or signing policy differs")
+        trust = match_trust(copy, staged)
         objects = inventory["objects"]
+        attestation = attestation_path(policy, digest)
         expected = {
             "refs/" + copy["backup_id"],
             "manifests/" + digest,
             "seals/" + digest,
-            f"attestations/v1/{policy}/{digest}",
+            attestation,
         }
         for wrapper in copy["wrappers"]:
             content = wrapper["content_sha256"]
@@ -376,6 +379,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
                 raise ValueError("native backup blob differs from signed repository")
         if (
             objects.keys() != expected
+            or objects[attestation]["sha256"] != trust["signature_set_sha256"]
             or objects["manifests/" + digest]["sha256"] != digest
         ):
             raise ValueError("incomplete signed native generation")
@@ -403,6 +407,7 @@ def link_repositories(scan, reports, results, *, local_audit, unverified):
             "manifest_sha256": digest,
             "generation_sha256": fields["generation_sha256"],
             "manifest_policy_generation": policy,
+            "manifest_trust": trust,
             "verified_object_count": len(copy["wrappers"]),
             "report_sha256": receipt,
             "stage_sha256": pin["stage_sha256"],

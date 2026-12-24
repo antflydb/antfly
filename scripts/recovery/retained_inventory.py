@@ -22,6 +22,7 @@ import stat
 from itertools import pairwise
 from pathlib import Path
 
+from recovery.manifest_trust import policy_binding, trust_pin
 from recovery.replica_directories import table_owners
 from recovery.quepaxa import require_ready_cut
 from recovery.archives import managed_table_inventory
@@ -259,6 +260,7 @@ def inventory(raw):
     if not isinstance(copies, list) or not copies:
         raise ValueError("expected a nonempty copies array")
     seen = set()
+    signers = {}
     for i, copy in enumerate(copies):
         if not isinstance(copy, dict) or any(
             not isinstance(copy.get(k), str) or not copy[k].strip()
@@ -271,6 +273,12 @@ def inventory(raw):
         ):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
         validate_authority_pin(copy)
+        if fmt == "native_repository" and "disposition" not in copy:
+            generation, pair = policy_binding(trust_pin(copy))
+            if signers.setdefault(generation, pair) != pair:
+                raise ValueError("conflicting native repository verifier keys")
+        elif "manifest_trust" in copy:
+            raise ValueError("unexpected native manifest trust pin")
         if "secondary_index_version" in copy and (
             type(copy["secondary_index_version"]) is not int
             or copy["secondary_index_version"] != SECONDARY_INDEX_VERSION

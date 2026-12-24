@@ -224,13 +224,17 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
         slhdsa = ManifestSigner(
             openssl, tmp_path / "slhdsa", "SLH-DSA-SHA2-256s", 64, slhdsa_port
         )
+        # Generation 42 is stored in path component 2a. Cover both a
+        # single-digit policy and a rotated policy with hex letters.
+        policy_generation = 42 if coordinator == "metadata" else 1
+        generation_path = "2a" if coordinator == "metadata" else "1"
         policy = tmp_path / "policy.json"
         policy.write_text(
             json.dumps(
                 {
                     "version": 1,
                     "repository_id": secrets.token_hex(32),
-                    "generation": 1,
+                    "generation": policy_generation,
                     "mldsa_public_key": mldsa.public_key,
                     "slhdsa_public_key": slhdsa.public_key,
                 }
@@ -345,7 +349,9 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 encoded = manifest.read_bytes()
                 assert hashlib.sha256(encoded).hexdigest() == digest
                 assert hashlib.sha512(encoded).digest() == first[-64:]
-                signatures = repository / "attestations" / "v1" / "1" / digest
+                signatures = (
+                    repository / "attestations" / "v1" / generation_path / digest
+                )
                 reply = subprocess.run(
                     [
                         binary,
@@ -408,14 +414,28 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
 
             def retained_copy(backup_id, published):
                 digest = published["manifest_sha256"]
+                signatures = (
+                    repository / "attestations" / "v1" / generation_path / digest
+                )
                 return dict(
                     ref=backup_id,
                     path=str(repository),
                     format="native_repository",
                     sha256=digest,
                     policy=str(policy),
-                    signature_set=str(
-                        repository / "attestations" / "v1" / "1" / digest
+                    signature_set=str(signatures),
+                    manifest_trust=dict(
+                        repository_id=json.loads(policy.read_text())["repository_id"],
+                        generation=policy_generation,
+                        mldsa_key_sha256=hashlib.sha256(
+                            bytes.fromhex(mldsa.public_key)
+                        ).hexdigest(),
+                        slhdsa_key_sha256=hashlib.sha256(
+                            bytes.fromhex(slhdsa.public_key)
+                        ).hexdigest(),
+                        signature_set_sha256=hashlib.sha256(
+                            signatures.read_bytes()
+                        ).hexdigest(),
                     ),
                 )
 
@@ -456,7 +476,21 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                         pytest.fail(audit.stdout.decode() or audit.stderr.decode())
                     return json.loads(audit.stdout)
 
+                # A valid publication under a different approved verifier
+                # or signature set must not qualify the retained generation.
+                trust = copies[0]["manifest_trust"]
+                for field in (
+                    "mldsa_key_sha256",
+                    "slhdsa_key_sha256",
+                    "signature_set_sha256",
+                ):
+                    copies[0]["manifest_trust"] = {**trust, field: "ab" * 32}
+                    denied = audit_repository(2)["copies"][0]
+                    assert denied["status"] == "unverified"
+                    assert "wrappers" not in denied
+                copies[0]["manifest_trust"] = trust
                 complete = audit_repository(0)
+                assert complete["copies"][0]["manifest_trust"] == trust
                 assert complete["repository_coverage"][0]["status"] == "verified"
                 shard = next(
                     entry
@@ -740,10 +774,12 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     "restore": "committed",
                     "durability": "durable",
                 }
-                destination = cluster.data_api_urls[0] + name
-                assert wait_until(lambda: read(destination), timeout_s=30) == {
-                    "value": expected
-                }, cluster.debug_logs()
+                # The cold drill owns the first read after admission checks.
+                if expected is not None:
+                    destination = cluster.data_api_urls[0] + name
+                    assert wait_until(lambda: read(destination), timeout_s=30) == {
+                        "value": expected
+                    }, cluster.debug_logs()
                 assert restored["job_id"] == job["job_id"]
                 return restored
 
@@ -763,7 +799,11 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 )
 
             signature_set = (
-                repository / "attestations" / "v1" / "1" / ref["manifest_sha256"]
+                repository
+                / "attestations"
+                / "v1"
+                / generation_path
+                / ref["manifest_sha256"]
             )
             original_signatures = signature_set.read_bytes()
             magic = b"AFMS\x01"
@@ -1211,31 +1251,40 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     )
                     for i in range(len(group))
                 ]
+                expected_probe = {
+                    "generation_sha256": generation_pins[backup_id],
+                    "table_name": "restored",
+                    "destination_primary_key_policy_id": new_key,
+                    "idempotency_key": f"restore-{backup_id}-{new_key}",
+                    "manifest_policy_generation": policy_generation,
+                    "voters": roster,
+                    "document_key": "row",
+                    "document_sha256": document_digest({"value": expected_value}),
+                }
                 evidence = drill(
                     identity="disposable",
                     scope_id="local",
                     staged=staged_report,
                     restore=lambda: recover(
-                        backup_id, destination_name, new_key, expected=expected_value
+                        backup_id, destination_name, new_key, expected=None
                     ),
                     voters=voters,
                     read=lookup,
-                    document_key="row",
+                    expected=expected_probe,
+                    inventory_sha256=audited["inventory_sha256"],
+                    copy=next(
+                        c
+                        for c in json.loads(inventory.read_bytes())["copies"]
+                        if c["ref"] == backup_id
+                    ),
                     detach_and_restart=restart,
                 )
                 report = tmp_path / f"native-{backup_id}.json"
                 report.write_text(json.dumps(evidence))
                 probes[backup_id] = {
-                    "generation_sha256": generation_pins[backup_id],
+                    **expected_probe,
                     "report": report.name,
                     "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
-                    "table_name": "restored",
-                    "destination_primary_key_policy_id": new_key,
-                    "idempotency_key": f"restore-{backup_id}-{new_key}",
-                    "manifest_policy_generation": 1,
-                    "voters": roster,
-                    "document_key": "row",
-                    "document_sha256": document_digest({"value": expected_value}),
                 }
                 write_and_confirm(target, 11)
                 cluster.cold_restart_data_voters()

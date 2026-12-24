@@ -31,6 +31,7 @@ from recovery.authority import (
     read_pinned,
 )
 from recovery.native import generation_digest
+from recovery.manifest_trust import attestation_path
 from recovery.generations import current_generations, recovery_generation
 from recovery.evidence import unique_fields
 from recovery.retained_inventory import (
@@ -100,7 +101,17 @@ def stage(args):
     refs = args.ref
     if len(set(refs)) != len(refs) or (len(refs) > 1 and args.reference_file):
         raise ValueError("duplicate or ambiguous generation selection")
-    if len({copies[ref]["path"] for ref in refs}) != 1:
+    # The engine's active and retained verifier policies share one repository
+    # identity. A common filesystem root alone cannot establish that identity.
+    if (
+        len(
+            {
+                (copies[ref]["path"], copies[ref]["manifest_trust"]["repository_id"])
+                for ref in refs
+            }
+        )
+        != 1
+    ):
         raise ValueError("stage each repository independently")
     args.native_profiles = {}
     if args.native_recovery_profiles is not None:
@@ -130,13 +141,11 @@ def stage(args):
             raise ValueError("recovery inputs changed")
         for result in results:
             digest = result["manifest_sha256"]
-            attestation = (
-                destination
-                / "attestations/v1"
-                / str(result["manifest_policy_generation"])
+            attestation = destination / attestation_path(
+                result["manifest_policy_generation"], digest
             )
-            attestation.mkdir(parents=True, exist_ok=True)
-            (destination / "signatures.pending" / digest).rename(attestation / digest)
+            attestation.parent.mkdir(parents=True, exist_ok=True)
+            (destination / "signatures.pending" / digest).rename(attestation)
         (destination / "signatures.pending").rmdir()
         # Publish the whole set in one directory rename. No restore can
         # resolve an earlier ref while a later signature is still pending.
@@ -228,7 +237,7 @@ def stage_generation(args, copy, destination, observed, copied, blob_reports):
     publication_files = {
         "refs/" + manifest["backup_id"]: ref,
         "seals/" + digest: seal,
-        f"attestations/v1/{policy}/{digest}": signature,
+        attestation_path(policy, digest): signature,
     }
     members = {
         name: {"size_bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
@@ -250,6 +259,7 @@ def stage_generation(args, copy, destination, observed, copied, blob_reports):
         "generation_sha256": generation_digest(members),
         "backup_id": manifest["backup_id"],
         "manifest_policy_generation": report["manifest_policy_generation"],
+        "manifest_trust": report["manifest_trust"],
         "verified_object_count": report["verified_object_count"],
     }
 

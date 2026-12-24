@@ -27,6 +27,7 @@ from .archives import PLAIN_AFE_PAYLOADS
 from .authority import open_pinned
 from .evidence import file_generation, unique_fields
 from .generations import current_generations
+from .manifest_trust import trust_pin
 from .native import native_report
 from .retained_dependencies import local_archive_ciphers, retirement_result
 
@@ -146,6 +147,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             return {"status": "unverified", "reason": "digest_mismatch"}
         manifest = json.loads(encoded, object_pairs_hook=unique_fields)
         objects = native_objects(manifest)
+        trust = trust_pin(copy)
         verified = native_report(
             [
                 args.antfly,
@@ -171,7 +173,11 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
         ):
             return {"status": "unverified", "reason": "digest_mismatch"}
         policy_generation = verified["policy_generation"]
-        if type(policy_generation) is not int or policy_generation <= 0:
+        if (
+            type(policy_generation) is not int
+            or policy_generation != trust["generation"]
+            or trust_pin(verified) != trust
+        ):
             return {"status": "unverified", "reason": "invalid_identity"}
         new_reports = {}
         wrappers = []
@@ -256,6 +262,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             "manifest_sha256": expected,
             "backup_id": verified["backup_id"],
             "manifest_policy_generation": policy_generation,
+            "manifest_trust": trust,
             "verified_object_count": len(wrappers),
             "wrappers": wrappers,
         },

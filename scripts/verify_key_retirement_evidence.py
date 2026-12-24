@@ -118,6 +118,7 @@ from recovery.key_dependency import (
 from recovery.key_dependency import (
     physical_wrapper_locations as physical_wrapper_locations,
 )
+from recovery.manifest_trust import match_trust, policy_binding
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.replica_roster import LiveReplicaOwners
@@ -1632,6 +1633,8 @@ def match_local_inventory(
         if destroyed:
             continue
         match_local_artifact(item, row)
+        if item["format"] == "native_repository":
+            bindings.append(policy_binding(match_trust(item, row)))
         # Register repository members once from the full root audit below,
         # including orphaned blobs and repositories with no live manifest.
         if snapshot_paths is not None and item["format"] != "native_repository":

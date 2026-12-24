@@ -146,7 +146,12 @@ def test_incomplete_local_recovery_never_publishes(files, fault, capsys, monkeyp
         ("probe", "generation_sha256", "0" * 64),
         ("probe", "generation_sha256", None),
         ("staged", "manifest_policy_generation", True),
+        ("staged", "manifest_trust", {}),
         ("job", "manifest_policy_generation", 2),
+        ("job", "manifest_repository_id", "ef" * 32),
+        ("job", "manifest_mldsa_key_sha256", "ba" * 32),
+        ("job", "manifest_slhdsa_key_sha256", "ef" * 32),
+        ("job", "manifest_slhdsa_key_sha256", None),
         ("job", "destination_primary_key_policy_id", "a" * 32),
         ("job", "native_manifest_sha256", "f" * 64),
         ("job", "idempotency_key", "other"),
@@ -155,6 +160,8 @@ def test_incomplete_local_recovery_never_publishes(files, fault, capsys, monkeyp
         ("job", "durability_pending_table_count", 1),
         ("job", "result", {"restore": "committed", "durability": "pending"}),
         ("before", "document_key", "other"),
+        ("before", "document_sha256", "f" * 64),
+        ("before", "processes", {"data": "1"}),
         ("after", "document_version", 8),
         ("after", "document_sha256", "b" * 64),
         ("after", "processes", {"data": "3"}),
@@ -174,6 +181,13 @@ def test_native_recovery_requires_pinned_cold_observations(
         path="repository",
         policy="policy",
         signature_set="signatures",
+        manifest_trust=dict(
+            repository_id="ab" * 32,
+            generation=1,
+            mldsa_key_sha256="dc" * 32,
+            slhdsa_key_sha256="ea" * 32,
+            signature_set_sha256="14" * 32,
+        ),
     )
     pin = write(inventory, {"version": 1, "copies": [portable, row]})
     recovered = []
@@ -184,7 +198,9 @@ def test_native_recovery_requires_pinned_cold_observations(
 
     monkeypatch.setattr(local, "recover_copy", recover_portable)
     scope["inventory_sha256"] = pin
-    document = dict(document_key="row", document_sha256="a" * 64)
+    from recovery.native import document_digest
+
+    document = dict(document_key="row", document_sha256=document_digest({"value": 7}))
     destination = dict(
         table_name="restored",
         idempotency_key="restore-1",
@@ -205,6 +221,7 @@ def test_native_recovery_requires_pinned_cold_observations(
             ref="one",
             backup_id="signed",
             manifest_policy_generation=1,
+            manifest_trust=row["manifest_trust"],
             verified_object_count=2,
         ),
         job=dict(
@@ -212,6 +229,9 @@ def test_native_recovery_requires_pinned_cold_observations(
             job_id="123",
             backup_id="signed",
             native_manifest_sha256=row["sha256"],
+            manifest_repository_id="ab" * 32,
+            manifest_mldsa_key_sha256="dc" * 32,
+            manifest_slhdsa_key_sha256="ea" * 32,
             scope="table",
             phase="succeeded",
             cancel_requested=False,
@@ -232,12 +252,62 @@ def test_native_recovery_requires_pinned_cold_observations(
         report[field] = value
     elif section and section != "probe":
         report[section][field] = value
-    probe = scope["probes"]["one"] = dict(
+    # The controller must see the same refusal as offline replay before
+    # reading protected rows or taking the repository and voters offline.
+    expected = dict(
         **destination,
         **document,
         voters=["metadata", "data"],
-        report="native.json",
         generation_sha256="ed" * 32,
+    )
+    if section in {"job", "staged", "before", "after"} and field != "document_key":
+        from recovery.native import drill
+
+        calls = []
+
+        def restore():
+            calls.append("restore")
+            return report["job"]
+
+        def restart():
+            calls.append("restart")
+
+        def current():
+            return report["after" if "restart" in calls else "before"]
+
+        def read(key):
+            calls.append("read")
+            return {
+                "value": 7
+                if current()["document_sha256"] == document["document_sha256"]
+                else 9
+            }, current()["document_version"]
+
+        with pytest.raises(ValueError):
+            drill(
+                identity="drill",
+                scope_id="local",
+                staged=report["staged"],
+                restore=restore,
+                voters=lambda: current()["processes"],
+                read=read,
+                expected=expected,
+                inventory_sha256=pin,
+                copy=row,
+                detach_and_restart=restart,
+            )
+        expected_calls = {
+            "staged": [],
+            "job": ["restore"],
+            "before": ["restore", "read"],
+            "after": ["restore", "read", "restart", "read"],
+        }[section]
+        if field == "processes":
+            expected_calls.pop()  # Reject the voter set before reading the row.
+        assert calls == expected_calls
+    probe = scope["probes"]["one"] = dict(
+        **expected,
+        report="native.json",
         report_sha256=write(inventory.parent / "native.json", report),
     )
     if section == "probe":

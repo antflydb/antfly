@@ -578,10 +578,43 @@ envelope cipher, per-shard checkpoint and projection summaries, and total
 unclassified artifacts across mirrors. Correct any conflicting evidence
 before retirement. A key-only audit cannot substitute for cipher coverage.
 
+#### Pin a signed native repository
+
 For a signed `native_repository` copy, set `path` to the local repository
 directory and `sha256` to the retained manifest digest. Set `policy` and
 `signature_set` to the paths of the independently trusted verifier policy
-and retained signature set. Supply `--manifest-openssl-library`,
+and retained signature set. Each live entry also requires a `manifest_trust`
+object, including when a recovery profile selects the policy. Obtain the
+repository ID and generation from the approved version 1 verifier policy
+for that backup. Hash each decoded public key separately and hash the
+exact retained signature-set file. For example, include this object in
+the independently approved inventory entry.
+
+```json
+{
+  "manifest_trust": {
+    "repository_id": "<64 lowercase hex digits>",
+    "generation": 3,
+    "mldsa_key_sha256": "<SHA-256 of the 2592-byte ML-DSA-87 public key>",
+    "slhdsa_key_sha256": "<SHA-256 of the 64-byte SLH-DSA-SHA2-256s public key>",
+    "signature_set_sha256": "<SHA-256 of the complete detached signature set>"
+  }
+}
+```
+
+Use lowercase hex for all digests. Take the signer fingerprints from
+independently approved enrollment records. Keep the inventory digest
+outside the repository. Each repository ID and generation must select
+the same two verifiers across fleet scopes. Different manifests may use
+different signature sets under one verifier pair. Reformatting a policy
+JSON file preserves the verifier identity. Regenerate inventories and
+audit receipts that lack these pins before using them for retirement.
+The encrypted backup files remain unchanged. Compare the approved record
+with the `manifest_trust` object from `antfly backup verify-manifest`.
+The repository uses lowercase hexadecimal generation directories, so
+generation 42 stores its detached signatures under `attestations/v1/2a/`.
+
+Supply `--manifest-openssl-library`,
 `--native-catalog-keyring` and `--archive-keyring`. The audit opens the
 manifest by digest and verifies both signatures. It authenticates the
 catalog and every named shard object using the repository's immutable
@@ -616,12 +649,13 @@ audit. If the live ref has advanced, pass the original retained ref with
 `--reference-file`. Keep that file and the matching completion seal when
 archiving a generation. A manifest and its blobs alone cannot be restored.
 
-Keep the staging report with the audit. Each generation's
-`generation_sha256` covers the relative path, byte length and SHA-256
+Keep the staging report with the audit. Each staged generation includes
+the approved `manifest_trust` after the CLI verifies both signatures.
+Its `generation_sha256` covers the relative path, byte length and SHA-256
 of the ref, completion seal, manifest, signature attestation and every
 encrypted blob. Shared blobs contribute to each generation that uses them.
 
-Repeat `--ref` to stage multiple backup IDs from the same repository,
+Repeat `--ref` to stage multiple backup IDs with the same repository ID and path,
 for example `--ref daily:1 --ref weekly:1`. The command copies shared
 blobs once. It authenticates each manifest separately and reuses an
 object verification only under the same unchanged recovery keyring.
@@ -659,9 +693,13 @@ Staging alone provides no cold-recovery receipt or key retirement approval.
 ### Record native recovery evidence
 
 After the inventory audit, run [the native drill](../../scripts/recovery/native.py)
-in the trusted recovery controller. Pass the staging JSON as `staged`, the
-plan's recovery identity and scope ID, and the known document key. The
-controller supplies four callbacks.
+in the trusted recovery controller. Supply the plan's recovery identity and
+scope ID. Pass the staging JSON as `staged`, the independently approved
+inventory row as `copy` and its inventory file digest as `inventory_sha256`.
+Pass the planned probe as `expected`, omitting `report` and `report_sha256`
+until the controller has recorded the observations. The controller checks
+the staged generation before submission and checks the destination,
+voters and document before the cold restart. Supply four callbacks.
 
 - `restore()` submits the restore with a unique idempotency key, waits for
   that job ID and returns its terminal JSON from `GET /restore/jobs/{job_id}`.
@@ -684,8 +722,12 @@ independently before recovery. Compute the document digest with
 that signed the selected manifest.
 
 The verifier matches the staged publication to the independent generation
-pin. It compares the job's admitted manifest digest with the staging
-report and inventory, checks durable publication and requires the same
+pin. Before reading the recovered document or detaching storage, the
+controller checks the completed job's manifest digest, backup ID, durable
+publication and historical verifier identity against staging. Signed jobs
+expose `manifest_repository_id`, `manifest_mldsa_key_sha256` and
+`manifest_slhdsa_key_sha256` alongside `manifest_policy_generation`.
+The verifier rechecks these values against the inventory and requires the same
 document digest and version across disjoint process incarnations. The
 controller remains responsible for isolation, identity, key detachment
 and authentic observation collection. A file digest only binds those

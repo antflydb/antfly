@@ -48,12 +48,48 @@ def verification_cli(tmp_path, monkeypatch):
     return binary
 
 
+def _native_policy(path, generation):
+    policy = {
+        "version": 1,
+        "repository_id": "a1" * 32,
+        "generation": generation,
+        "mldsa_public_key": "b1" * 2592,
+        "slhdsa_public_key": "c1" * 64,
+    }
+    path.write_text(json.dumps(policy))
+    return dict(
+        repository_id=policy["repository_id"],
+        generation=generation,
+        mldsa_key_sha256=hashlib.sha256(bytes.fromhex("b1" * 2592)).hexdigest(),
+        slhdsa_key_sha256=hashlib.sha256(bytes.fromhex("c1" * 64)).hexdigest(),
+        signature_set_sha256=hashlib.sha256(b"signed").hexdigest(),
+    )
+
+
+def _cli_trust(command):
+    # Model the verifier's receipt from its own inputs, independently of
+    # the roster under test. No encrypted blob is opened by this operation.
+    policy = json.loads(Path(command[command.index("--policy") + 1]).read_bytes())
+    signatures = Path(command[command.index("--signature-set") + 1]).read_bytes()
+    return dict(
+        repository_id=policy["repository_id"],
+        generation=policy["generation"],
+        mldsa_key_sha256=hashlib.sha256(
+            bytes.fromhex(policy["mldsa_public_key"])
+        ).hexdigest(),
+        slhdsa_key_sha256=hashlib.sha256(
+            bytes.fromhex(policy["slhdsa_public_key"])
+        ).hexdigest(),
+        signature_set_sha256=hashlib.sha256(signatures).hexdigest(),
+    )
+
+
 @pytest.fixture
 def native_inventory(tmp_path, monkeypatch):
     root = tmp_path / "repo"
     (root / "manifests").mkdir(parents=True)
     (root / "blobs" / "sha256").mkdir(parents=True)
-    (tmp_path / "active-policy").write_text("{}")
+    trust = _native_policy(tmp_path / "active-policy", 1)
     (tmp_path / "manifest.sigset").write_bytes(b"signed")
     (tmp_path / "catalog").write_text("{}")
     (tmp_path / "shards").write_text("{}")
@@ -120,6 +156,7 @@ def native_inventory(tmp_path, monkeypatch):
                         "sha256": digest,
                         "policy": "active-policy",
                         "signature_set": "manifest.sigset",
+                        "manifest_trust": trust,
                     }
                 ],
             }
@@ -136,7 +173,10 @@ def native_inventory(tmp_path, monkeypatch):
                 == tmp_path / "manifest.sigset"
             )
             report = dict(
-                manifest_sha256=digest, backup_id="daily", policy_generation=1
+                manifest_sha256=digest,
+                backup_id="daily",
+                policy_generation=1,
+                manifest_trust=_cli_trust(command),
             )
         else:
             report = reports[command[command.index("--input") + 1]]
@@ -163,6 +203,80 @@ def native_audit_args(inventory, retiring):
         "/lib/libcrypto.so.3",
     ]
     return args if retiring is None else [*args, "--retiring-key", retiring]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "repository_id",
+        "generation",
+        "mldsa_public_key",
+        "slhdsa_public_key",
+        "signature_set",
+        "equivalent_json",
+        "mounted_policy",
+    ],
+)
+def test_native_repository_pins_both_verifiers_and_signature_before_open(
+    native_inventory, capsys, field
+):
+    inventory, _, calls, _ = native_inventory
+    path = inventory.parent / "active-policy"
+    policy = json.loads(path.read_text())
+    if field == "signature_set":
+        (path.parent / "manifest.sigset").write_bytes(b"second")
+    elif field == "generation":
+        policy[field] += 1
+    elif field == "mounted_policy":
+        mounted = path.with_suffix(".json")
+        path.rename(mounted)
+        path.symlink_to(mounted.name)
+    elif field != "equivalent_json":
+        policy[field] = "f" * len(policy[field])
+    path.write_text(json.dumps(policy, sort_keys=True, indent=2))
+    args = native_audit_args(inventory, "retiring")
+    if field in {"equivalent_json", "mounted_policy"}:
+        assert retention.main(args) == 0
+        row = json.loads(capsys.readouterr().out)["copies"][0]
+        assert (
+            row["manifest_trust"]
+            == json.loads(inventory.read_bytes())["copies"][0]["manifest_trust"]
+        )
+    else:
+        assert retention.main(args) == 2
+        assert [cmd[3] for cmd in calls] == ["verify-manifest"]
+        assert json.loads(capsys.readouterr().out)["status"] == "unverified"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("generation", True),
+        ("generation", 1.0),
+        ("generation", 0),
+        ("generation", 2**64),
+        ("mldsa_key_sha256", "0" * 64),
+        ("slhdsa_key_sha256", None),
+        ("signature_set_sha256", "AB" * 32),
+        ("repository_id", "aa" * 31),
+        ("other", 0),
+        ("missing", None),
+        ("conflicting", None),
+    ],
+)
+def test_native_repository_rejects_invalid_trust_roster(native_inventory, field, value):
+    inventory, *_ = native_inventory
+    doc = json.loads(inventory.read_bytes())
+    row = doc["copies"][0]
+    if field == "missing":
+        del row["manifest_trust"]
+    elif field == "conflicting":
+        changed = dict(row["manifest_trust"], mldsa_key_sha256="ab" * 32)
+        doc["copies"].append(dict(row, ref="daily:2", manifest_trust=changed))
+    else:
+        row["manifest_trust"][field] = value
+    with pytest.raises(ValueError, match="trust pin|verifier keys"):
+        retention.inventory(json.dumps(doc))
 
 
 @pytest.mark.parametrize(
@@ -939,8 +1053,15 @@ def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
     inventory = json.loads(manifest.read_text())
     copy = inventory["copies"][0]
     copy.pop("policy")
+    previous_pin = _native_policy(root / "previous-policy", 1)
+    current_pin = _native_policy(root / "active-policy", 2)
     inventory["copies"] = [
-        {**copy, "ref": name, "recovery_profile": name}
+        {
+            **copy,
+            "ref": name,
+            "recovery_profile": name,
+            "manifest_trust": previous_pin if name == "previous" else current_pin,
+        }
         for name in ("previous", "current", "unknown")
     ]
     manifest.write_text(json.dumps(inventory))
@@ -955,6 +1076,7 @@ def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
                 manifest_sha256=copy["sha256"],
                 backup_id="daily",
                 policy_generation=1 if previous else 2,
+                manifest_trust=_cli_trust(command),
             )
         else:
             used = command[command.index("--keyring") + 1]
@@ -5532,6 +5654,7 @@ def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
         "changed_ref",
         "existing",
         "bad_signature",
+        "generation_mismatch",
         "changed_blob",
         "source_rotated",
         "wrong_digest",
@@ -5547,6 +5670,8 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
     doc = json.loads(inventory.read_bytes())
     copy = doc["copies"][0]
     digest = copy["sha256"]
+    copy["manifest_trust"] = _native_policy(tmp_path / "active-policy", 42)
+    inventory.write_text(json.dumps(doc))
     root = tmp_path / "repo"
     dest = tmp_path / "staged"
     (root / "seals").mkdir()
@@ -5624,7 +5749,12 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
             )
             if case == "bad_signature":
                 raise subprocess.CalledProcessError(1, command)
-            return dict(manifest_sha256=digest, backup_id="daily", policy_generation=3)
+            return dict(
+                manifest_sha256=digest,
+                backup_id="daily",
+                policy_generation=43 if case == "generation_mismatch" else 42,
+                manifest_trust=_cli_trust(command),
+            )
         blob = command[command.index("--input") + 1]
         assert blob.parent == dest / "blobs/sha256"
         if case == "staged_seal_changed":
@@ -5668,6 +5798,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         report = json.loads(console.out)
         assert report["verified_object_count"] == 2
         assert report["status"] == "staged"
+        assert report["manifest_trust"] == copy["manifest_trust"]
         published = {
             path.relative_to(dest).as_posix(): dict(
                 size_bytes=path.stat().st_size,
@@ -5679,7 +5810,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         assert len(published) == 6
         assert report["generation_sha256"] == staging.generation_digest(published)
         assert (dest / "refs/daily").read_bytes() == original
-        assert (dest / "attestations/v1/3" / digest).read_bytes() == b"signed"
+        assert (dest / "attestations/v1/2a" / digest).read_bytes() == b"signed"
         assert not (dest / "refs/unrelated").exists()
         assert (dest / "seals" / digest).read_bytes() == seal.read_bytes()
     else:
@@ -5704,6 +5835,7 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         "duplicate",
         "same_backup_id",
         "mixed_roots",
+        "mixed_repository_ids",
         "ambiguous_reference",
         "unknown",
     ],
@@ -5725,9 +5857,21 @@ def test_stage_native_set_publishes_only_complete_selection(
         manifest["backup_id"] = "weekly"
     encoded = json.dumps(manifest).encode()
     digest = hashlib.sha256(encoded).hexdigest()
-    second = dict(first, ref="weekly:1", sha256=digest)
+    second = dict(
+        first,
+        ref="weekly:1",
+        sha256=digest,
+        policy="next-policy",
+        manifest_trust=_native_policy(tmp_path / "next-policy", 2),
+    )
     if case == "mixed_roots":
         second["path"] = "other"
+    if case == "mixed_repository_ids":
+        second["manifest_trust"]["repository_id"] = "aa" * 32
+        policy = tmp_path / second["policy"]
+        policy.write_text(
+            json.dumps(dict(json.loads(policy.read_text()), repository_id="aa" * 32))
+        )
     if case == "separate_keys":
         for copy, profile in ((first, "a"), (second, "b")):
             del copy["policy"]
@@ -5781,6 +5925,7 @@ def test_stage_native_set_publishes_only_complete_selection(
                 manifest_sha256=path.name,
                 backup_id=backup_id,
                 policy_generation=len(verified),
+                manifest_trust=_cli_trust(command),
             )
         blob = command[command.index("--input") + 1]
         scans.append(blob.name)
@@ -5810,7 +5955,7 @@ def test_stage_native_set_publishes_only_complete_selection(
             json.dumps(
                 {
                     name: dict(
-                        policy="active-policy",
+                        policy="active-policy" if name == "a" else "next-policy",
                         catalog_keyring="catalog",
                         shard_keyring=shards,
                     )
@@ -5834,6 +5979,8 @@ def test_stage_native_set_publishes_only_complete_selection(
     output = capsys.readouterr()
     if case not in ("shared", "separate_keys"):
         assert status == 2 and not output.out and not dest.exists()
+        if case == "mixed_repository_ids":
+            assert not verified and not scans
         if case.startswith("changed_") or case == "second_signature":
             assert verified == ["daily", "weekly"]
         return
