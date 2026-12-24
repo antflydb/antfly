@@ -52450,7 +52450,11 @@ static bool antfly_metal_f16_encoder_mpp_shape(size_t rows, size_t in_dim, size_
         (in_dim == 2048 && out_dim == 512) || (in_dim == 4096 && out_dim == 1024);
     const bool text = (in_dim == 768 && (out_dim == 768 || out_dim == 3072)) ||
         (in_dim == 3072 && out_dim == 768) || (in_dim == 1024 && out_dim == 768);
-    return vision || down || text;
+    // Speech encoder widths outside the lists above: a square projection and
+    // the feed-forward pair at four times the width.
+    const bool speech = ((in_dim == 384 || in_dim == 1280) && (out_dim == in_dim || out_dim == 4 * in_dim)) ||
+        (in_dim == 1536 && out_dim == 384) || (in_dim == 5120 && out_dim == 1280);
+    return vision || down || text || speech;
 }
 
 static int antfly_metal_try_f16_encoder_mpp(antfly_metal_decode_runtime *runtime, size_t slot,

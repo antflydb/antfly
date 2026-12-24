@@ -50479,6 +50479,62 @@ test "metal native decoder runtime MPS linear transitions from planned encoder" 
     }
 }
 
+test "metal float16 projection over speech encoder widths matches the host product" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    // 130 rows: four full row tiles of the TensorOps schedule and a tail.
+    const rows: usize = 130;
+    const Shape = struct { in_dim: usize, out_dim: usize };
+    for ([_]Shape{ .{ .in_dim = 384, .out_dim = 384 }, .{ .in_dim = 384, .out_dim = 1536 }, .{ .in_dim = 1536, .out_dim = 384 }, .{ .in_dim = 1280, .out_dim = 1280 } }, 0..) |shape, slot| {
+        const weights = try allocator.alloc(f16, shape.out_dim * shape.in_dim);
+        defer allocator.free(weights);
+        for (weights, 0..) |*value, i| value.* = @as(f16, @floatFromInt(@as(i32, @intCast((i * 7 + i / shape.in_dim) % 13)) - 6)) / 64.0;
+        const bias = try allocator.alloc(f32, shape.out_dim);
+        defer allocator.free(bias);
+        for (bias, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 5)) - 2)) * 0.5;
+        const bytes = std.mem.sliceAsBytes(weights);
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_linear_f16(runtime, slot, bytes.ptr, bytes.len, bias.ptr, shape.in_dim, shape.out_dim));
+
+        const input_data = try allocator.alloc(f32, rows * shape.in_dim);
+        defer allocator.free(input_data);
+        for (input_data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 3 + i / shape.in_dim) % 11)) - 5)) * 0.125;
+        const input_shape = [_]i32{ @intCast(rows), @intCast(shape.in_dim) };
+        const output_shape = [_]i32{ @intCast(rows), @intCast(shape.out_dim) };
+        var input = try testDeviceTensorFromSlice(runtime, input_data, &input_shape);
+        defer input.deinit();
+        var output = try MetalTensor.deviceAllocate(runtime, rows * shape.out_dim * @sizeOf(f32), .private, &output_shape);
+        defer output.deinit();
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_apply_linear_multi_row_device(
+            runtime,
+            slot,
+            input.deviceHandle(),
+            input.deviceByteOffset(),
+            rows,
+            shape.in_dim,
+            shape.out_dim,
+            output.deviceHandle(),
+            output.deviceByteOffset(),
+        ));
+        const actual = try output.toHostSlice();
+        try std.testing.expectEqual(rows * shape.out_dim, actual.len);
+        // First, a middle and the tail row, every output column.
+        for ([_]usize{ 0, 63, rows - 1 }) |row| {
+            for (0..shape.out_dim) |column| {
+                var expected: f64 = bias[column];
+                for (0..shape.in_dim) |k| expected += @as(f64, input_data[row * shape.in_dim + k]) * @as(f64, weights[column * shape.in_dim + k]);
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), actual[row * shape.out_dim + column], 2e-3);
+            }
+        }
+    }
+}
+
 test "metal in-frame buffer reuse never hands a host-writable buffer to a private request" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
