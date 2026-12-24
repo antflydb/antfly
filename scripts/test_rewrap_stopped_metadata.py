@@ -21,6 +21,7 @@ import sys
 
 import pytest
 import rewrap_stopped_metadata as rotate
+from recovery.envelope_rotation import InvalidRotation
 
 
 @pytest.fixture
@@ -131,18 +132,18 @@ def test_refuses_stale_or_incomplete_plan_before_writing(voter, fault):
         data = json.loads(ring.read_bytes())
         data["keys"][0]["key"] = "00" * 32
         ring.write_text(json.dumps(data))
-        with pytest.raises(rotate.InvalidRotation, match="independent"):
+        with pytest.raises(InvalidRotation, match="independent"):
             rotate.run(command)
     else:
         root.rename(work / "moved")
         root.mkdir()
-    with pytest.raises(rotate.InvalidRotation):
+    with pytest.raises(InvalidRotation):
         rotate.run([*approved, "--advance"])
 
 
 def test_advance_requires_approved_plan(voter):
     _, command, approved = voter
-    with pytest.raises(rotate.InvalidRotation, match="pinned plan"):
+    with pytest.raises(InvalidRotation, match="pinned plan"):
         rotate.run([*command, "--advance"])
     assert rotate.run(approved)["pending"] == ["wal", "metadata"]
 
@@ -565,14 +566,14 @@ def test_approved_rotation_rejects_null_predecessor(voter):
     spec["stores"]["wal"] = None
     plan.write_text(json.dumps(spec))
     approved[-1] = hashlib.sha256(plan.read_bytes()).hexdigest()
-    with pytest.raises(rotate.InvalidRotation, match="changed metadata plan"):
+    with pytest.raises(InvalidRotation, match="changed metadata plan"):
         rotate.run([*approved, "--advance"])
 
 
 def test_successful_command_without_replacement_cannot_advance(voter, monkeypatch):
     _, _, approved = voter
     monkeypatch.setattr(rotate, "rewrap", lambda *args: None)
-    with pytest.raises(rotate.InvalidRotation, match="left predecessor"):
+    with pytest.raises(InvalidRotation, match="left predecessor"):
         rotate.run([*approved, "--advance"])
     assert rotate.run(approved)["pending"] == ["wal", "metadata"]
 
@@ -641,7 +642,7 @@ def test_fleet_rechecks_rotated_catalog_generation_on_mount(rotated_catalog):
         observed = {p: file_generation(p.lstat()) for p in paths}
         if marker.exists():
             observed[marker] = file_generation(marker.lstat())
-        fleet.check_metadata_mounts(rotations, observed)
+        fleet.check_rotation_mounts(rotations, observed)
 
     with pytest.raises(ValueError, match="generation"):
         verify()

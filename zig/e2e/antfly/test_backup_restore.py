@@ -9562,15 +9562,15 @@ def _check_voter_fleet(
     transfer_scope=None,
     lost_scope=None,
     rotated=False,
-    metadata_pins=(),
+    rotation_pins=(),
 ):
     # Verify that the independently pinned inventory and receipt set yield
     # the same retirement decision when consumed by the fleet verifier.
     audit_file = inventory.parent / f"{inventory.stem}-audit.json"
     audit_file.write_text(json.dumps(report))
     plan = inventory.parent / f"{inventory.stem}-plan.json"
-    rotations = list(metadata_pins)
-    if metadata_pins:
+    rotations = list(rotation_pins)
+    if rotation_pins:
         rotated = True
     elif rotated:
         for root in roots:
@@ -9860,6 +9860,7 @@ def _rotate_stopped_metadata(
     *,
     agent_group=None,
     prior_root=None,
+    fleet_scopes=None,
     voter_generation=None,
 ):
     """Authenticate and rewrap one stopped metadata group and a retained issuer."""
@@ -9996,7 +9997,9 @@ def _rotate_stopped_metadata(
     profile_file = work / "catalog-rings.json"
     profile_file.write_text(json.dumps(profiles))
 
-    def audit(code, *, omit=None, live_only=False):
+    def audit(
+        code, *, omit=None, live_only=False, retained_only=False, output=manifest
+    ):
         command = [
             sys.executable,
             "-B",
@@ -10021,6 +10024,13 @@ def _rotate_stopped_metadata(
                     role.upper() if role in pending else f"{role.upper()}-next"
                 )
         candidate = json.loads(subprocess.check_output(command, timeout=15))
+        if retained_only:
+            audited = [retained]
+            candidate["copies"] = [
+                row
+                for row in candidate["copies"]
+                if Path(row["path"]).is_relative_to(retained)
+            ]
         rows = candidate["copies"]
         envelopes = [row for row in rows if row["format"] == "directory_key"]
         expected_paths = {Path(row["path"]) for row in envelopes}
@@ -10051,13 +10061,13 @@ def _rotate_stopped_metadata(
             if omit is None
             or (row["ref"] != omit and not row["ref"].startswith(omit + "/"))
         ]
-        manifest.write_text(json.dumps(candidate))
+        output.write_text(json.dumps(candidate))
         result = subprocess.run(
             [
                 sys.executable,
                 "-B",
                 REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
-                manifest,
+                output,
                 "--antfly",
                 binary,
                 "--require-key-descriptors",
@@ -10124,7 +10134,7 @@ def _rotate_stopped_metadata(
         audit(0, live_only=True),
         ["WAL", "METADATA"],
         2,
-        metadata_pins=pins,
+        rotation_pins=pins,
     )
     for target in targets:
         partial = audit(2, omit=retained_ref + target.role)
@@ -10161,6 +10171,38 @@ def _rotate_stopped_metadata(
         json.loads(subprocess.check_output([*command, "--advance"], timeout=30))
         == report
     )
+    if fleet_scopes is not None:
+        for name, disks in (
+            ("catalog", list(roots.values())),
+            ("retained", [retained]),
+        ):
+            output = work / f"{name}-rotation-inventory.json"
+            audited = audit(
+                0,
+                live_only=name == "catalog",
+                retained_only=name == "retained",
+                output=output,
+            )
+            audit_file = work / f"{name}-rotation-report.json"
+            audit_file.write_text(json.dumps(audited))
+            fleet_scopes.append(
+                dict(
+                    id=name,
+                    audit="retained-backup-keys",
+                    key_dependency_version=1,
+                    scope=dict(
+                        repository_roots=[],
+                        directory_envelope_roots=list(map(str, disks)),
+                    ),
+                    inventory=output.name,
+                    inventory_sha256=file_sha256(output).hex(),
+                    report=audit_file.name,
+                    report_sha256=file_sha256(audit_file).hex(),
+                    retiring_keys=["WAL", "METADATA"],
+                    retiring_archive_ciphers=[],
+                    **({"voter_rotations": pins} if name == "catalog" else {}),
+                )
+            )
     assert payload_hashes() == original
     for role, ring in next_rings.items():
         env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)

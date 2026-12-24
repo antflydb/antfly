@@ -21,10 +21,13 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import consensus_rotation
+from .consensus_rotation import RotatedConsensus
 from .envelope_rotation import check_store_controls
 from .index_controls import WAL_CONTROLS
 from .evidence import (
     check_catalog_generation,
+    validate_data_root,
     validate_voter_generation,
     frozen_checkpoint,
     mutable_table_primary,
@@ -39,7 +42,12 @@ from .replica_directories import (
     table_owners,
 )
 from .replica_roster import planned_node
-from .quepaxa import catalog_targets, metadata_mount_digest
+from .quepaxa import (
+    DataLineage,
+    catalog_targets,
+    metadata_mount_digest,
+    consensus_mount_digest,
+)
 
 DIGEST = re.compile("[0-9a-f]{64}")
 
@@ -226,10 +234,25 @@ class RotatedMetadata:
     mount_sha256: str
     voter_generation: str | None = None
 
+    @property
+    def refs(self):
+        return self.successors.keys()
 
-def check_metadata_mounts(rotations, observed):
+
+def check_rotation_mounts(rotations, observed):
     """Use the same scan that verified the envelopes and is rechecked at publication."""
-    for voter in rotations.values():
+    for identity, voter in rotations.items():
+        if isinstance(voter, RotatedConsensus):
+            validate_data_root(voter.root, observed, {}, identity)
+            if (
+                observed.get(voter.root, ())[:2] != voter.identity
+                or consensus_mount_digest(voter.root, observed, voter.directories)
+                != voter.mount_sha256
+            ):
+                raise ValueError(
+                    "mounted consensus directories differ from approved rotation"
+                )
+            continue
         if not isinstance(voter, RotatedMetadata):
             continue
         check_catalog_generation(voter.root, observed, voter.voter_generation)
@@ -254,6 +277,12 @@ def require_live_roster(rotations, members, *, rolling=None):
     for member in members:
         node = planned_node(member)
         voter = remaining.pop(member_identity(member), None)
+        if isinstance(voter, RotatedConsensus):
+            if node != voter.node or member["stores"] != (
+                voter.successors | voter.unchanged
+            ):
+                raise ValueError("consensus recovery differs from approved rotation")
+            continue
         if isinstance(voter, RotatedMetadata):
             if member["stores"] != voter.successors:
                 raise ValueError("metadata recovery differs from approved rotation")
@@ -436,9 +465,67 @@ def reconcile(entry, copies, report, read, *, bindings=None):
     fingerprints = {}
     summaries = []
     metadata_group = None
+    consensus_nodes = set()
+    consensus_catalog = None
+    lineage = DataLineage()
     for pin in entry["voter_rotations"]:
         plan = _document(pin, "plan", read)
         final = _document(pin, "completion", read)
+        if "shards" in plan:
+            rotation = consensus_rotation.validate(
+                pin, plan, final, members, receipts, keys, stores, fingerprints
+            )
+            identity = plan["root_id"]
+            if (
+                identity in rotations
+                or rotation.node in consensus_nodes
+                or (rotations and consensus_catalog != plan["incarnation"])
+            ):
+                raise ValueError("mixed or duplicate consensus rotation roster")
+            consensus_catalog = plan["incarnation"]
+            consensus_nodes.add(rotation.node)
+            for shard in plan["shards"]:
+                lineage.live(consensus_catalog, **shard)
+            # Require a complete physical disk audit even though this plan
+            # never authorizes changes to table, journal or session keys.
+            primary = store_owners(
+                "quepaxa", identity, [shard["group"] for shard in plan["shards"]]
+            )
+            for name, owner in primary.items():
+                path = rotation.root / name / "directory.key"
+                item = members.get(path)
+                if (
+                    not item
+                    or item["owner"] != owner
+                    or item["format"] != "directory_key"
+                ):
+                    raise ValueError(
+                        "missing or mismatched primary store during consensus rotation"
+                    )
+                row = receipts[item["ref"]]
+                if path in keys or row["object_id"] in stores:
+                    raise ValueError(
+                        "duplicate primary store during consensus rotation"
+                    )
+                keys.add(path)
+                stores.add(row["object_id"])
+                rotation.unchanged[item["ref"]] = row["wrapping_key_id"]
+            rotations[identity] = rotation
+            roots.add(str(rotation.root))
+            summaries.append(
+                dict(
+                    backend="quepaxa",
+                    node=rotation.node,
+                    root_id=identity,
+                    incarnation=consensus_catalog,
+                    stores=len(rotation.successors),
+                    plan_sha256=pin["plan_sha256"],
+                    completion_sha256=pin["completion_sha256"],
+                )
+            )
+            continue
+        if consensus_nodes:
+            raise ValueError("mixed consensus rotation roster")
         if "rings" in plan:
             rotation = _metadata_rotation(
                 pin, plan, final, members, receipts, keys, stores, fingerprints

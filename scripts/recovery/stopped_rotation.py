@@ -1,0 +1,247 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Resumable rotation of logged envelopes on one stopped voter."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+
+from .authority import pin_executable, pin_file, read_bytes
+from .envelope_rotation import (
+    InvalidRotation,
+    inspect_rotation,
+    storage_controls,
+    read_ring,
+    require,
+)
+from .evidence import VerificationError, unique_fields
+from .generations import current_generations
+from .retained_inventory import directory_envelope_members
+
+
+def reconcile_logged(args, root, fd, *, targets, spec, inspect_mount, rewrap, family):
+    cli = pin_executable(args.antfly)
+    binary = cli[-1][0]
+    require(re.fullmatch("[0-9a-f]{32}", args.incarnation), "invalid incarnation")
+    paths = {name: root / t.path / "directory.key" for name, t in targets.items()}
+    pins = dict(cli)
+    rings = {}
+    material = set()
+    names = set()
+    for role in sorted({t.role for t in targets.values()}):
+        rings[role] = []
+        for path in getattr(args, role):
+            ring, keys = read_ring(path, pins)
+            names.add(ring["id"])
+            material.update(keys.values())
+            rings[role].append(ring)
+    require(
+        len(material) == len(names) == 4,
+        "expected independent role and generation keys",
+    )
+    spec = dict(
+        **spec,
+        version=1,
+        root=str(root),
+        device=os.fstat(fd).st_dev,
+        inode=os.fstat(fd).st_ino,
+        incarnation=args.incarnation,
+        node=args.node,
+        rings=rings,
+    )
+    before = {}
+    if args.plan:
+        plan_pins = pin_file(args.plan)
+        pins.update(plan_pins)
+        raw = read_bytes(plan_pins, limit=16 * 1024 * 1024)
+        require(
+            hashlib.sha256(raw).hexdigest() == args.expect_plan_sha256,
+            f"unapproved {family} plan",
+        )
+        plan = json.loads(raw, object_pairs_hook=unique_fields)
+        before = plan.pop("stores")
+    require(
+        all(not p.resolve(strict=True).is_relative_to(root) for p in pins),
+        "keep inputs outside voter root",
+    )
+
+    def snapshot():
+        require(
+            os.path.samestat(os.fstat(fd), root.lstat())
+            and current_generations(pins.items()),
+            "rotation inputs changed",
+        )
+        envelopes, required, generations, snapshots = directory_envelope_members(
+            root, track_payloads=True
+        )
+        require(
+            required <= envelopes and not snapshots,
+            "incomplete or unexpected voter storage",
+        )
+        mount = inspect_mount(root, generations, envelopes)
+        if "mount_sha256" in spec:
+            require(mount == spec["mount_sha256"], "rotation mount changed")
+        else:
+            spec["mount_sha256"] = mount
+        return generations
+
+    generations = snapshot()
+    # Bind the stopped payload across invocations without reading the WAL.
+    # Replacing an envelope also updates its parent directory's timestamps.
+    target_envelopes = set(paths.values())
+    parents = {path.parent for path in target_envelopes}
+    digest = hashlib.sha256()
+    for path, generation in sorted(generations.items()):
+        if path not in target_envelopes:
+            digest.update(
+                json.dumps(
+                    [
+                        str(path.relative_to(root)),
+                        generation[:2] if path in parents else generation,
+                    ]
+                ).encode()
+            )
+    spec["payload_generation_sha256"] = digest.hexdigest()
+    controls = {
+        role: storage_controls(envelope.parent, pins, require_logged=True)
+        for role, envelope in paths.items()
+    }
+    spec["wal_protection"] = {
+        role: rows["wal_protection"][1] for role, rows in controls.items()
+    }
+    if args.plan:
+        require(
+            json.dumps(plan, sort_keys=True) == json.dumps(spec, sort_keys=True)
+            and before.keys() == paths.keys()
+            and all(isinstance(receipt, dict) for receipt in before.values()),
+            f"changed {family} plan",
+        )
+    entries = {}
+    pending = []
+
+    def inspect(name, changed):
+        target = targets[name]
+        role = target.role
+        envelope = paths[name]
+        entries[name], needs_rewrap = inspect_rotation(
+            binary,
+            envelope.parent,
+            target.owner,
+            generations[envelope],
+            controls[name],
+            *getattr(args, role),
+            *rings[role],
+            before[name] if args.plan else None,
+            after_write=changed,
+        )
+        if needs_rewrap:
+            pending.append(name)
+
+    for name in targets:
+        inspect(name, False)
+    require(
+        len({row["store_id"] for row in entries.values()}) == len(targets),
+        f"duplicate {family} identity",
+    )
+    require(snapshot() == generations, f"{family} changed during verification")
+    if not args.plan:
+        document = dict(spec, stores=entries)
+        require(len(json.dumps(document)) < 16 * 1024 * 1024, "rotation plan too large")
+        return document
+    if args.advance and pending:
+        name = pending.pop(0)
+        target = targets[name]
+        envelope = paths[name]
+        rewrap(binary, envelope.parent, target.owner, *getattr(args, target.role))
+        fresh = snapshot()
+        # Atomic envelope replacement changes its parent directory timestamps.
+        require(
+            fresh.keys() == generations.keys()
+            and all(
+                fresh[path] == pin
+                or path == envelope
+                or (path == envelope.parent and fresh[path][:2] == pin[:2])
+                for path, pin in generations.items()
+            ),
+            f"{family} changed during rewrap",
+        )
+        generations = fresh
+        inspect(name, True)
+        require(snapshot() == generations, f"{family} changed after rewrap")
+    return dict(
+        spec,
+        plan_sha256=args.expect_plan_sha256,
+        stores=entries,
+        pending=pending,
+    )
+
+
+def run_locked(args, reconcile):
+    require(
+        (args.plan is None) == (args.expect_plan_sha256 is None)
+        and (args.plan or not args.advance),
+        "advance requires a pinned plan",
+    )
+    root = args.root.absolute()
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return reconcile(args, root, fd)
+    finally:
+        os.close(fd)
+
+
+def rotation_parser(description, projection):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--antfly", required=True)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--incarnation", required=True)
+    parser.add_argument("--node", type=int, required=True)
+    for role in ("wal", projection):
+        parser.add_argument(
+            "--" + role,
+            type=Path,
+            nargs=2,
+            metavar=("CURRENT", "SUCCESSOR"),
+            required=True,
+        )
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--expect-plan-sha256")
+    parser.add_argument(
+        "--advance", action="store_true", help="rewrap at most one pending envelope"
+    )
+    return parser
+
+
+def main(run, family):
+    try:
+        print(json.dumps(run(), sort_keys=True, allow_nan=False))
+    except (
+        OSError,
+        VerificationError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        reason = str(exc) if isinstance(exc, InvalidRotation) else type(exc).__name__
+        raise SystemExit(f"{family} rotation failed: {reason}") from None

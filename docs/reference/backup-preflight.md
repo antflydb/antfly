@@ -1448,6 +1448,14 @@ unavailable copies. To retire a predecessor, include `voter_recovery` in a
 version 4 or later fleet plan. Bind each rotated root to a live member's
 `data_root_id` and verify every successor envelope after cold restart.
 
+For QuePaxa, use separate live scopes for
+[catalog or agent rotation](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-metadata-rotation)
+and [data WAL and apply rotation](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-data-wal-and-apply-rotation).
+Include the unchanged primary, journal and session envelopes in the data
+audit and cold recovery roster. Only stores covered by the specific
+rewrap carry its plan digest. Reconcile all scopes sharing a WAL key
+together, including retained voter disks.
+
 For an ordinary `raft_snapshot`, supply the trusted `transfer_scope`
 and `--snapshot-transfer-keyring` in addition to the WAL recovery key.
 The local receipt separates the WAL's `envelope_cipher` from its frame

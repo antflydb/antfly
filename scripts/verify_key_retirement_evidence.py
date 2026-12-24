@@ -2240,7 +2240,9 @@ def match_voter_recovery(
                         recovery["sha256"],
                         final,
                         node_id=consensus_nodes.get((receipt["scope_id"], ref)),
-                        rotation_plan_sha256=rotation.plan_sha256 if rotation else None,
+                        rotation_plan_sha256=rotation.plan_sha256
+                        if rotation and ref in rotation.refs
+                        else None,
                         transition_sha256=transition_sha256,
                     )
     return result
@@ -2700,7 +2702,7 @@ def check_local_mounts(reports, restored, result, generations, verify):
     )
     for entry, _, scan in reports.values():
         if entry["audit"] == LOCAL:
-            voter_rotation.check_metadata_mounts(
+            voter_rotation.check_rotation_mounts(
                 scan.rotated_voters, generations.observed
             )
 

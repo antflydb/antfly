@@ -680,7 +680,11 @@ authority.
 Run `test_tenant_catalog_replacement` and `test_tenant_data_replacement`
 with the QuePaxa fixture enabled. The catalog case retries interrupted
 publication, rejects the retired root and commits a new table with one
-donor offline. The data case reuses the service address, changes the
+donor offline. The protected case also rotates the shared WAL key across
+catalog and data voters. It verifies a local read on each data voter
+after cold recovery and reconciles the retained catalog disk with the
+six live voters. See the [data rotation procedure](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-data-wal-and-apply-rotation).
+The data case reuses the service address, changes the
 physical owner and checks both grant decisions on the successor.
 
 ## Scope and validation

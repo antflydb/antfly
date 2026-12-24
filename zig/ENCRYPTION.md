@@ -13372,6 +13372,51 @@ local to that mount. Plan a promoted copy as a separate physical root
 and retain the previous disk in the dependency inventory. Detached
 receipt verification alone makes no claim about the current mount.
 
+#### Resume a stopped QuePaxa data WAL and apply rotation
+
+Use [rewrap_stopped_consensus.py](../scripts/rewrap_stopped_consensus.py)
+on a fenced, stable data voter. Supply the approved catalog incarnation,
+physical data root ID and complete placement roster. Repeat `--shard`
+once for each group with its application ID and epoch. Extra envelopes,
+including sealed or frozen history outside the current roster, block
+this command. Keep those copies in inventory and preserve their keys.
+
+Keep the executable, four independent private single-key rings, plan
+and completion outside the voter root. Coordinate any shared WAL key
+change with catalog and agent voters. This command replaces only the
+data WAL and apply-store envelopes. Primary, change journal and session
+keys remain unchanged.
+
+```bash
+umask 077
+rotate=(python3.12 scripts/rewrap_stopped_consensus.py
+  --antfly "$ANTFLY_BINARY" --root "$replica" --node "$voter_id"
+  --incarnation "$incarnation" --root-id "$data_root_id"
+  --shard "$group" "$application" "$epoch"
+  --wal "$wal_current" "$wal_next" --data "$data_current" "$data_next")
+"${rotate[@]}" > "$plan"
+```
+
+Review the complete store roster and pin the plan SHA-256 independently.
+Inspect on every retry, keeping the same root mounted and offline. Each
+advance authenticates the logged controls and changes at most one envelope.
+Repeat the advance step until the pending list is empty.
+
+```bash
+resume=("${rotate[@]}" --plan "$plan" --expect-plan-sha256 "$approved_digest")
+"${resume[@]}"
+"${resume[@]}" --advance
+"${resume[@]}" > "$completion"  # require pending: []
+```
+
+Pin the plan and final inspection for every live voter in a separate
+data `voter_rotations` scope. Audit all physical directories, including
+unchanged stores, and bind each cold observation to the voter, root ID,
+store identities and successor inventory. Verify local reads after a
+cold restart and check quorum health. Reconcile the catalog, data and
+retained scopes together before retiring a shared key. A completed
+rewrap alone cannot authorize retirement.
+
 #### Collect stopped QuePaxa catalog dependencies
 
 Use [collect_quepaxa_catalog_inventory.py](../scripts/collect_quepaxa_catalog_inventory.py)
@@ -17314,10 +17359,19 @@ committed a new table on voters 2 and 3 after rebuilding voter 3. It
 stopped all processes and rotated the catalog WAL and projection keys on
 all three live disks and the retired disk. The retired disk still failed
 the generation check. Voters 1 and 3 recovered the table before voter 2
-rejoined. After the data processes restarted with their original keys,
-the drill checked the authorized ranked read and the withdrawn reader on
-all three endpoints. This result covers the catalog keys only. Data WAL
-copies still require their original key.
+rejoined. Before restarting the data voters, the drill also rewrapped
+nine data WALs and twelve apply stores. The three data voters reopened
+with the successor WAL and data keys. Each served a direct read of the
+row committed after the rebuild. The tenant endpoints continued to
+enforce the grant withdrawal.
+
+The local fleet verifier reconciled 48 live stores across six voters and
+two retained envelopes. The dependency manifest attributed 27 live
+envelopes to their rotation plans. The other 21 live primary, journal
+and session envelopes kept their existing keys. Omitting one cold
+observation blocked clearance and suppressed the manifest. This was a
+stopped-cluster drill with disposable keys. It did not exercise rolling
+rotation, hosted copies or provider key deletion.
 
 The protected QuePaxa data replacement drill with stripped Debug CLI
 `babc762090d2805f` also verified both shard activations against all three

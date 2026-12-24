@@ -426,8 +426,11 @@ jobs:
             scripts/test_raft_placement.py \
             scripts/test_rolling_recovery.py \
             scripts/rewrap_stopped_metadata.py \
+            scripts/rewrap_stopped_consensus.py \
             scripts/rewrap_stopped_voter.py \
             scripts/test_rewrap_stopped_metadata.py \
+            scripts/test_rewrap_stopped_consensus.py \
+            scripts/test_consensus_rotation.py \
             scripts/test_rewrap_stopped_voter.py \
             scripts/test_retained_voter_rotation.py \
             scripts/test_local_transport.py \
@@ -2363,6 +2366,8 @@ jobs:
           scripts/test_raft_placement.py
           scripts/test_rolling_recovery.py
           scripts/test_rewrap_stopped_metadata.py
+          scripts/test_rewrap_stopped_consensus.py
+          scripts/test_consensus_rotation.py
           scripts/test_rewrap_stopped_voter.py
           scripts/test_retained_voter_rotation.py
           scripts/test_local_transport.py

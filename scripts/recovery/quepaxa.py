@@ -184,12 +184,27 @@ def catalog_targets(node, incarnation, *, agent_group=None):
 
 def metadata_mount_digest(root, generations):
     """Identify the three physical directories across an in-place metadata restart."""
-    digest = hashlib.sha256(b"antfly/quepaxa/metadata-mount/v1\x00")
+    return _mount_digest(
+        root,
+        generations,
+        CATALOG_STORES.values(),
+        b"antfly/quepaxa/metadata-mount/v1\x00",
+    )
+
+
+def consensus_mount_digest(root, generations, directories):
+    return _mount_digest(
+        root, generations, directories, b"antfly/quepaxa/consensus-mount/v1\x00"
+    )
+
+
+def _mount_digest(root, generations, directories, domain):
+    digest = hashlib.sha256(domain)
     identities = set()
-    for suffix in ("", *sorted(CATALOG_STORES.values())):
+    for suffix in ("", *sorted(directories)):
         generation = generations.get(root / suffix)
         if not generation or not generation[1] or generation[:2] in identities:
-            raise ValueError("missing or repeated metadata rotation directory")
+            raise ValueError("missing or repeated rotation directory")
         identities.add(generation[:2])
         digest.update(f"{suffix}\x00{generation[0]}:{generation[1]}\n".encode())
     return digest.hexdigest()

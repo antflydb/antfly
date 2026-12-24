@@ -7982,6 +7982,339 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
         c.assert_processes_alive()
 
 
+def _verify_tenant_fleet(c, catalog_scopes):
+    """Require independent reads and key receipts across both process roles."""
+    import sys
+    from datetime import UTC, datetime
+    from test_backup_restore import (
+        REPO_ROOT,
+        _assert_group_local_rows,
+        _verify_directory_key,
+        file_sha256,
+    )
+
+    work = c.root
+    # Tenant rows require a grant even on the internal document route.
+    # Exercise those via the authorized and revoked clients above. Use
+    # the independent post-rebuild probe for direct per-voter reads.
+    topology = wait_until(
+        lambda: c.fully_replicated_topology("after_rebuild", shard_count=1),
+        timeout_s=45,
+    )
+    assert topology
+    _assert_group_local_rows(c, topology, {"probe": {"value": "committed"}})
+
+    settings = json.loads((work / "data-inventory-plan.json").read_bytes())
+    settings["scopes"].extend(catalog_scopes)
+    settings["fleet_retiring_keys"].append("METADATA")
+    roster, observations, retained = [], [], []
+    for scope in settings["scopes"]:
+        report = json.loads((work / scope["report"]).read_bytes())
+        settings["not_before"] = min(settings["not_before"], report["started_at"])
+        items = json.loads((work / scope["inventory"]).read_bytes())["copies"]
+        keys = {
+            Path(row["path"]): row for row in items if row["format"] == "directory_key"
+        }
+        if scope["id"] == "retained":
+            retained.extend(row["ref"] for row in keys.values())
+            continue
+        for pin in scope["voter_rotations"]:
+            root = Path(pin["root"])
+            plan = json.loads((work / pin["plan"]).read_bytes())
+            member = dict(
+                cluster=c.catalog_incarnation,
+                voter=str(plan["node"]),
+                rollout=c.voter_generation,
+                scope_id=scope["id"],
+            )
+            stores = {}
+            for path in tuple(keys):
+                if not path.is_relative_to(root):
+                    continue
+                item = keys.pop(path)
+                key = item["recovery_profile"]
+                role = key.removesuffix("-next")
+                ring = c.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"]
+                receipt = _verify_directory_key(
+                    c.cli_binary, path.parent, item["owner"], ring, key
+                )
+                assert receipt["sha256"] == item["sha256"]
+                stores[item["ref"]] = dict(
+                    store_id=receipt["store_id"],
+                    wrapping_key_id=key,
+                    envelope_sha256=receipt["sha256"],
+                )
+            row = dict(
+                **member,
+                stores={ref: store["wrapping_key_id"] for ref, store in stores.items()},
+            )
+            if "root_id" in plan:
+                row["data_root_id"] = plan["root_id"]
+            roster.append(row)
+            observations.append(
+                dict(
+                    **member,
+                    stores=stores,
+                    inventory_sha256=scope["inventory_sha256"],
+                    cold_reopen=True,
+                    local_read=True,
+                    quorum_healthy=True,
+                    recovered_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+            )
+        assert not keys
+    assert len(retained) == 2 and len(roster) == 6
+    evidence = work / "tenant-recovery.json"
+    evidence.write_text(json.dumps(dict(version=1, voters=observations)))
+    settings.update(
+        version=4,
+        voter_recovery=dict(
+            roster=roster,
+            path=evidence.name,
+            sha256=file_sha256(evidence).hex(),
+            retained_directories={"retained": retained},
+        ),
+    )
+    plan_path = work / "tenant-retirement.json"
+
+    def verify():
+        plan_path.write_text(json.dumps(settings))
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                REPO_ROOT.parent / "scripts/verify_key_retirement_evidence.py",
+                plan_path,
+                "--dependency-manifest",
+            ],
+            capture_output=True,
+            timeout=45,
+        )
+        return result.returncode, json.loads(result.stdout)
+
+    code, result = verify()
+    assert code == 0, (
+        result.get("fleet", {}).get("voter_recovery"),
+        result.get("scopes"),
+    )
+    assert result["fleet"]["voter_recovery"]["store_count"] == 48
+    assert result["fleet"]["voter_recovery"]["retained_directory_count"] == 2
+    live = [
+        r
+        for scope in result["dependency_manifest"]["scopes"]
+        for r in scope["resources"]
+        if "voter_recovery" in r
+    ]
+    assert len(live) == 48
+    assert sum("rotation_plan_sha256" in r["voter_recovery"] for r in live) == 27
+    observations.pop()
+    evidence.write_text(json.dumps(dict(version=1, voters=observations)))
+    settings["voter_recovery"]["sha256"] = file_sha256(evidence).hex()
+    code, rejected = verify()
+    assert code == 2 and "dependency_manifest" not in rejected
+
+
+def _rotate_tenant_consensus(c, groups, original):
+    """Use the catalog WAL successor on every data voter before cold recovery."""
+    import sys
+    from test_backup_restore import (
+        REPO_ROOT,
+        QuePaxaShard,
+        _check_voter_fleet,
+        _quepaxa_application,
+        _verify_directory_key,
+        file_sha256,
+        quepaxa_inventory,
+    )
+    from test_encrypted_volume_recovery import keyring
+
+    assert len(groups) == 3 and all(p.poll() is not None for p in c.data_procs)
+    work = c.root
+    roots = {n: c._data_volume(n) / f"data-{n}-replicas" for n in c.data_node_ids}
+    identities = c._replacement_roots(roots)
+    current = dict(
+        WAL=original["WAL"], DATA=Path(c.process_env["ANTFLY_QUEPAXA_DATA_KEYRING"])
+    )
+    successor = dict(
+        WAL=Path(c.process_env["ANTFLY_QUEPAXA_WAL_KEYRING"]),
+        DATA=keyring(work / "DATA-next.json", "DATA-next"),
+    )
+    scripts = REPO_ROOT.parent / "scripts"
+    shards = []
+    for group in sorted(groups):
+        applications = {
+            _quepaxa_application(root / QuePaxaShard.wal_path(group, node, 1), group)
+            for node, root in roots.items()
+        }
+        (application,) = applications
+        shards.append(QuePaxaShard(group, application))
+    profiles = work / "data-profiles.json"
+    pins = []
+    manifest = work / "data-inventory.json"
+
+    def audit(rotated):
+        suffix = "-next" if rotated else ""
+        profiles.write_text(
+            json.dumps(
+                {
+                    name + suffix: {"keyring": str(path)}
+                    for name, path in (successor if rotated else current).items()
+                }
+                | {
+                    "PRIMARY": {
+                        "keyring": c.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"]
+                    }
+                }
+            )
+        )
+        voters = [
+            (
+                str(n),
+                root,
+                identities[n].to_bytes(16, "little").hex(),
+                "WAL" + suffix,
+                "DATA" + suffix,
+                "PRIMARY",
+            )
+            for n, root in roots.items()
+        ]
+        inventory = quepaxa_inventory.collect(
+            c.catalog_incarnation, sorted(roots), shards, voters
+        )
+        manifest.write_text(json.dumps(inventory))
+        envelopes = [
+            item for item in inventory["copies"] if item["format"] == "directory_key"
+        ]
+        assert len(envelopes) == 3 * (2 + 4 * len(groups))
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                scripts / "verify_retained_backup_keys.py",
+                manifest,
+                "--antfly",
+                c.cli_binary,
+                "--require-key-descriptors",
+                "--keyring-profiles",
+                profiles,
+                "--retiring-key",
+                "WAL",
+                "--retiring-key",
+                "DATA",
+                *[
+                    arg
+                    for root in roots.values()
+                    for arg in ("--directory-envelope-root", root)
+                ],
+            ],
+            capture_output=True,
+            timeout=90,
+        )
+        assert result.returncode == (0 if rotated else 1), (
+            result.stderr[:500],
+            result.stdout[:600],
+        )
+        report = json.loads(result.stdout)
+        if not rotated:
+            for key, count in (("WAL", 9), ("DATA", 12)):
+                assert (
+                    sum(
+                        row["format"] == "directory_key"
+                        and row["status"] == "requires_key"
+                        and row["wrapping_key_id"] == key
+                        for row in report["copies"]
+                    )
+                    == count
+                )
+        _check_voter_fleet(
+            manifest,
+            list(roots.values()),
+            report,
+            ["WAL", "DATA"],
+            2 if rotated else 1,
+            rotation_pins=pins,
+        )
+        return {
+            row["ref"]: row["object_id"]
+            for row in report["copies"]
+            if row["format"] == "directory_key"
+        }
+
+    before = audit(False)
+    completed = {}
+    for node, root in roots.items():
+        cmd = [
+            sys.executable,
+            "-B",
+            scripts / "rewrap_stopped_consensus.py",
+            "--antfly",
+            c.cli_binary,
+            "--root",
+            root,
+            "--node",
+            str(node),
+            "--root-id",
+            identities[node].to_bytes(16, "little").hex(),
+            "--incarnation",
+            c.catalog_incarnation,
+        ]
+        for shard in shards:
+            cmd.extend(
+                ("--shard", str(shard.group), str(shard.application), str(shard.epoch))
+            )
+        for role in ("WAL", "DATA"):
+            cmd.extend(("--" + role.lower(), current[role], successor[role]))
+        plan = work / f"consensus-{node}.json"
+        plan.write_bytes(subprocess.check_output(cmd, timeout=60))
+        digest = file_sha256(plan).hex()
+        cmd.extend(("--plan", plan, "--expect-plan-sha256", digest))
+        pending = set(json.loads(plan.read_bytes())["stores"])
+        assert len(pending) == 7
+        while pending:
+            raw = subprocess.check_output([*cmd, "--advance"], timeout=60)
+            result = json.loads(raw)
+            assert (
+                set(result["pending"]) < pending
+                and len(result["pending"]) == len(pending) - 1
+            )
+            pending = set(result["pending"])
+            if len(pending) == 6 or not pending:
+                assert json.loads(subprocess.check_output(cmd, timeout=60)) == result
+        completion = work / f"consensus-{node}-completed.json"
+        completion.write_bytes(raw)
+        completed[node] = result["stores"]
+        pins.append(
+            dict(
+                root=str(root),
+                plan=plan.name,
+                plan_sha256=digest,
+                completion=completion.name,
+                completion_sha256=file_sha256(completion).hex(),
+            )
+        )
+    assert audit(True) == before
+    for role, ring in successor.items():
+        c.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
+
+    def verify():
+        assert c._replacement_roots(roots) == identities
+        for node, stores in completed.items():
+            for name, receipt in stores.items():
+                role = "WAL" if name.endswith("/wal") else "DATA"
+                assert (
+                    _verify_directory_key(
+                        c.cli_binary,
+                        roots[node] / name,
+                        receipt["key_dependency"]["member"],
+                        successor[role],
+                        role + "-next",
+                    )
+                    == receipt
+                )
+
+    return verify
+
+
 @pytest.mark.parametrize(
     "tenant_cluster",
     [_quepaxa_case("quepaxa"), _quepaxa_case("quepaxa-protected")],
@@ -8129,6 +8462,19 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
                 int(table["table_id"]) == int(created.json()["table_id"])
                 for table in snapshot["tables"]
             )
+            if protected:
+                c.table_ids["after_rebuild"] = int(created.json()["table_id"])
+                _batch_cluster_docs_when_writable(
+                    c,
+                    admin,
+                    "after_rebuild",
+                    inserts={"probe": {"value": "committed"}},
+                    offline_metadata=0,
+                    timeout_s=45,
+                )
+                groups = {
+                    record["group_id"] for record in _recovery_snapshot(c, 2)["ranges"]
+                }
     finally:
         if not protected:
             c.restart_crashed_node(metadata=True, index=0)
@@ -8142,8 +8488,7 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
             role: Path(c.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"])
             for role in ("WAL", "METADATA")
         }
-        data_env = c.process_env
-        c.process_env = data_env.copy()
+        fleet_scopes = []
         check = _rotate_stopped_metadata(
             c.cli_binary,
             c.root,
@@ -8155,8 +8500,10 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
             3,
             [b"after_rebuild"],
             prior_root=parked,
+            fleet_scopes=fleet_scopes,
             voter_generation=c.voter_generation,
         )
+        check_data = _rotate_tenant_consensus(c, groups, rings)
         rejected = subprocess.run(
             stale,
             env=c.process_env,
@@ -8181,8 +8528,6 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
                 c.restart_crashed_node(metadata=True, index=1)
                 check((2,))
             assert wait_until(lambda: committed(index), timeout_s=45)
-        # The data WAL is a separate key domain and was not rotated here.
-        c.process_env = data_env
         c.restart_crashed_nodes(metadata=False, indices=(0, 1, 2))
         assert wait_until(c.all_data_nodes_registered, timeout_s=50)
         for index, endpoint in enumerate(endpoints):
@@ -8190,4 +8535,6 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
             assert wait_until(
                 lambda: _replacement_grant_probe(endpoint, cursor), timeout_s=30
             )
+        check_data()
         c.assert_processes_alive()
+        _verify_tenant_fleet(c, fleet_scopes)

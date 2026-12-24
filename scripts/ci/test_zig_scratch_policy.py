@@ -3794,6 +3794,7 @@ class StorageKeyPolicy(unittest.TestCase):
         package = ROOT.parents[1] / "scripts/recovery"
         direct = []
         commands = [
+            "rewrap_stopped_consensus.py",
             "rewrap_stopped_metadata.py",
             "rewrap_stopped_voter.py",
             "stage_native_recovery.py",

@@ -1,0 +1,262 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Detached verification of stopped QuePaxa WAL and projection rotations."""
+
+from copy import deepcopy
+import hashlib
+from pathlib import Path
+
+import pytest
+
+import rewrap_stopped_consensus as rotate
+from recovery.consensus_rotation import validate
+from recovery.envelope_rotation import standalone_control_inventory
+import test_rewrap_stopped_consensus as stopped
+
+voter = stopped.voter
+
+
+def _digest(label):
+    return hashlib.sha256(label.encode()).hexdigest()
+
+
+@pytest.fixture
+def rotation(voter):
+    # Use the stopped command's actual plan and completion schemas. Build
+    # detached membership from the resulting on-disk keys and WAL controls.
+    for _ in voter.active:
+        final = rotate.run([*voter.approved, "--advance"])
+    plan = voter.plan
+    pin = dict(root=str(voter.root), plan_sha256=voter.approved[-1])
+    members, receipts = {}, {}
+    for name, target in voter.active.items():
+        path = voter.root / name / "directory.key"
+        key = members[path] = dict(
+            format="directory_key",
+            path=str(path),
+            owner=target.owner,
+            ref="ref/" + name,
+            sha256=stopped.digest(path),
+            recovery_profile=target.role,
+        )
+        row = final["stores"][name]
+        receipt = receipts[key["ref"]] = dict(
+            ref=key["ref"],
+            object_id=row["store_id"],
+            wrapping_key_id=row["wrapping_key_id"],
+            key_dependency=deepcopy(row["key_dependency"]),
+        )
+        for item in standalone_control_inventory(key):
+            members[Path(item["path"])] = item
+            receipts[item["ref"]] = dict(receipt, ref=item["ref"])
+    return pin, plan, final, members, receipts, set(), set(), {}
+
+
+def test_detached_consensus_replay(rotation):
+    pin, plan, _, members, _, keys, stores, fingerprints = rotation
+    result = validate(*rotation)
+    assert result.predecessors == {"wal-0", "data-0"}
+    assert result.successors == {
+        item["ref"]: item["recovery_profile"] + "-1"
+        for item in members.values()
+        if item["format"] == "directory_key"
+    }
+    assert result.node == 4
+    assert result.identity == (plan["device"], plan["inode"])
+    assert str(result.root) == pin["root"]
+    assert result.plan_sha256 == pin["plan_sha256"]
+    assert result.mount_sha256 == plan["mount_sha256"]
+    assert result.directories == tuple(plan["stores"])
+    assert len(keys) == len(stores) == len(result.successors) == 5
+    assert len(fingerprints) == 4
+    with pytest.raises(ValueError, match="duplicate"):
+        validate(*rotation)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "version",
+        "node",
+        "epoch",
+        "duplicate_shard",
+        "reordered",
+        "extra_field",
+        "pending",
+        "mount",
+        "payload",
+        "plan",
+        "reused_key",
+        "fingerprint",
+        "wrong_ring",
+        "missing_projection",
+        "extra_session",
+        "owner",
+        "old_owner",
+        "store_id",
+        "wrong_member",
+        "missing_envelope",
+        "missing_current",
+        "marker",
+        "profile",
+        "control_key",
+    ],
+)
+def test_detached_consensus_rejects_inconsistent_evidence(rotation, fault):
+    pin, plan, final, members, receipts, _, _, fingerprints = rotation
+    wal = "group-12/node-4-quepaxa-epoch-2/wal"
+    projection = "data-apply-groups/group-12"
+    store = Path(pin["root"]) / wal
+    current = store / "wal/index"
+    if fault == "pending":
+        final["pending"] = [wal]
+    elif fault == "mount":
+        final["mount_sha256"] = _digest("clone")
+    elif fault == "payload":
+        final["payload_generation_sha256"] = _digest("changed")
+    elif fault == "plan":
+        final["plan_sha256"] = _digest("stale")
+    elif fault == "fingerprint":
+        fingerprints[plan["rings"]["wal"][0]["sha256"]] = plan["rings"]["data"][0]
+    elif fault == "owner":
+        members[store / "directory.key"]["owner"] = "wrong"
+    elif fault == "wrong_member":
+        receipts["ref/" + projection]["key_dependency"]["member"] = "another"
+    elif fault == "missing_envelope":
+        del members[store / "directory.key"]
+    elif fault == "missing_current":
+        del members[current]
+    elif fault == "marker":
+        members[store / "wal.protection"]["sha256"] = _digest("changed")
+    elif fault == "profile":
+        members[current]["recovery_profile"] = "data"
+    elif fault == "control_key":
+        receipts[members[current]["ref"]]["wrapping_key_id"] = "data-1"
+    elif fault == "old_owner":
+        plan["stores"][wal]["key_dependency"]["member"] = "wrong"
+    elif fault == "store_id":
+        final["stores"][wal]["store_id"] = "ed" * 16
+    else:
+        for document in (plan, final):
+            if fault == "version":
+                document["version"] = True
+            elif fault == "node":
+                document["node"] = 7
+            elif fault == "epoch":
+                document["shards"][0]["epoch"] = 3
+            elif fault == "duplicate_shard":
+                document["shards"].append(document["shards"][0])
+            elif fault == "reordered":
+                document["shards"].reverse()
+            elif fault == "extra_field":
+                document["shards"][0]["skip"] = True
+            elif fault == "reused_key":
+                document["rings"]["wal"][0] = document["rings"]["data"][0]
+            elif fault == "wrong_ring":
+                document["rings"]["wal"].reverse()
+            elif fault == "missing_projection":
+                del document["stores"][projection]
+                del document["wal_protection"][projection]
+            elif fault == "extra_session":
+                document["stores"]["api-transaction-sessions"] = document["stores"][wal]
+                document["wal_protection"]["api-transaction-sessions"] = _digest(
+                    "marker"
+                )
+            else:
+                raise AssertionError(fault)
+    with pytest.raises(ValueError):
+        validate(*rotation)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "root",
+        "switch",
+        "omitted",
+        "wrong_node",
+        "primary_key",
+        "owner",
+        "receipt",
+    ],
+)
+def test_fleet_consensus_requires_complete_cold_disk(rotation, voter, fault):
+    import json
+    from recovery import voter_rotation as fleet
+    from recovery.retained_inventory import directory_envelope_members
+
+    pin, plan, final, members, receipts, *_ = rotation
+    docs = {"plan": json.dumps(plan).encode(), "completion": json.dumps(final).encode()}
+    pin.update(
+        plan="plan",
+        completion="completion",
+        completion_sha256=hashlib.sha256(docs["completion"]).hexdigest(),
+    )
+    entry = dict(
+        voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(voter.root)])
+    )
+    primary = fleet.store_owners(
+        "quepaxa", plan["root_id"], [s["group"] for s in plan["shards"]]
+    )
+    for name, owner in primary.items():
+        path = voter.root / name / "directory.key"
+        members[path] = dict(
+            path=str(path), owner=owner, format="directory_key", ref=name
+        )
+        receipts[name] = dict(
+            ref=name, object_id=_digest(name)[:32], wrapping_key_id="primary"
+        )
+    roster = {
+        key["ref"]: receipts[key["ref"]]["wrapping_key_id"]
+        for key in members.values()
+        if key["format"] == "directory_key"
+    }
+    member = dict(voter="4", data_root_id=plan["root_id"], stores=roster)
+    if fault == "owner":
+        members[path]["owner"] = "unrelated"
+    elif fault == "omitted":
+        del members[path]
+    elif fault == "wrong_node":
+        member["voter"] = "7"
+    elif fault == "primary_key":
+        roster[name] = "new"
+    elif fault == "receipt":
+        del roster["ref/" + next(iter(final["stores"]))]
+    elif fault == "root":
+        entry["scope"]["directory_envelope_roots"] = [str(voter.root.parent)]
+    elif fault == "switch":
+        store = voter.root / next(iter(final["stores"]))
+        store.rename(store.with_name("previous"))
+        store.mkdir()
+
+    def verify():
+        _, rotations = fleet.reconcile(
+            entry,
+            list(members.values()),
+            dict(copies=list(receipts.values())),
+            docs.__getitem__,
+        )
+        fleet.require_live_roster(rotations, [member])
+        fleet.check_rotation_mounts(
+            rotations, directory_envelope_members(voter.root, track_payloads=True)[2]
+        )
+
+    if fault:
+        with pytest.raises(ValueError):
+            verify()
+    else:
+        verify()

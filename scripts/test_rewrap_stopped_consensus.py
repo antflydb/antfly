@@ -1,0 +1,283 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Bounded offline rotation of QuePaxa data WALs and apply stores."""
+
+import hashlib
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+import rewrap_stopped_consensus as rotate
+from recovery.quepaxa import data_directories
+from test_collect_quepaxa_data_inventory import ROOT, SCOPE, SHARDS, replica
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def voter(tmp_path, monkeypatch):
+    _, root, *_ = replica(tmp_path, 4)
+    targets = data_directories(4, SCOPE.encode().hex(), ROOT, SHARDS)
+    active = {t.path: t for t in targets if t.role in ("wal", "data")}
+    primary = {
+        t.path: digest(root / t.path / "directory.key")
+        for t in targets
+        if t.role == "primary"
+    }
+    command = [
+        "--antfly",
+        sys.executable,
+        "--root",
+        str(root),
+        "--node",
+        "4",
+        "--incarnation",
+        SCOPE,
+        "--root-id",
+        ROOT,
+    ]
+    for shard in SHARDS:
+        command.extend(
+            ["--shard", str(shard.group), str(shard.application), str(shard.epoch)]
+        )
+    rings = {}
+    for i, role in enumerate(("wal", "data")):
+        command.append("--" + role)
+        rings[role] = []
+        for j in (0, 1):
+            key = f"{role}-{j}"
+            path = tmp_path / key
+            path.write_text(
+                json.dumps(
+                    dict(
+                        active=key, keys=[dict(id=key, key=f"{2 * i + j + 1:02x}" * 32)]
+                    )
+                )
+            )
+            path.chmod(0o600)
+            rings[role].append(path)
+            command.append(str(path))
+    for name in active:
+        (root / name / "payload").write_bytes(name.encode())
+    state = SimpleNamespace(
+        root=root,
+        command=command,
+        active=active,
+        primary=primary,
+        writes=[],
+        denied=set(),
+        lose_reply=False,
+    )
+
+    def native(argv, **options):
+        _, storage, op, path, *args = argv
+        assert storage == "storage"
+        if op == "verify-directory-manifest":
+            envelope, owner, ring, kind, mid, seq = args
+            assert mid == seq == "0"
+        elif op == "verify-directory-key":
+            envelope = path
+            owner, ring = args
+        else:
+            assert op == "rewrap-directory-primary"
+            envelope = path / "directory.key"
+            owner, current, successor = args
+        name = str(envelope.parent.relative_to(root))
+        target = active[name]
+        assert owner == target.owner
+        old, new = rings[target.role]
+        wrapped = envelope.read_bytes()
+        assert wrapped in (name.encode(), name.encode() + b"-new")
+        changed = wrapped.endswith(b"-new")
+        if op == "rewrap-directory-primary":
+            assert (current, successor) == (old, new)
+            assert not changed
+            replacement = envelope.with_suffix(".tmp")
+            replacement.write_bytes(wrapped + b"-new")
+            replacement.replace(envelope)
+            state.writes.append(name)
+            if state.lose_reply:
+                state.lose_reply = False
+                raise subprocess.TimeoutExpired(argv, 60)
+            return subprocess.CompletedProcess(argv, 0)
+        if options["check"] is False:
+            assert changed and op == "verify-directory-key" and ring == old
+            state.denied.add(name)
+            return subprocess.CompletedProcess(
+                argv, 1, stdout=b"", stderr=b"antfly storage: key (error.Unavailable)\n"
+            )
+        assert ring == (new if changed else old)
+        if op == "verify-directory-manifest":
+            assert kind in ("wal_current", "wal_protection")
+            result = dict(
+                format="directory_manifest_artifact",
+                kind=kind,
+                manifest_id=0,
+                sequence=0,
+                aes256_gcm_frames=0,
+                sha256=digest(path),
+                envelope_sha256=digest(envelope),
+            )
+        else:
+            result = dict(
+                format="directory_key",
+                store_id=hashlib.sha256(name.encode()).hexdigest()[:32],
+                index_format="primary",
+                required_wal_cipher="aes256-gcm",
+                envelope_cipher="aes256-gcm",
+                sha256=digest(envelope),
+                wrapping_key_id=ring.name,
+                key_dependency=dict(
+                    version=1,
+                    role="directory",
+                    scope="antfly/directory-primary-key/v1",
+                    member=owner,
+                    revision=1,
+                    key_reference=ring.name,
+                    key_version=None,
+                    cipher="aes256-gcm",
+                    recovery="cold_reopen_and_read",
+                ),
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(result).encode())
+
+    monkeypatch.setattr(subprocess, "run", native)
+    plan = tmp_path / "plan.json"
+    state.plan = rotate.run(command)
+    assert state.plan["stores"].keys() == active.keys()
+    assert not state.writes
+    plan.write_text(json.dumps(state.plan))
+    state.approved = [
+        *command,
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        digest(plan),
+    ]
+    yield state
+    for name, original in primary.items():
+        envelope = root / name / "directory.key"
+        assert digest(envelope) == original
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_bounded_resume_checks_every_successor_and_leaves_primaries_alone(voter, lost):
+    def inspect():
+        observed = rotate.run(voter.approved)
+        assert set(observed["pending"]) == voter.active.keys() - set(voter.writes)
+        assert set(observed["stores"]) == voter.active.keys()
+        for name, row in observed["stores"].items():
+            assert row["store_id"] == voter.plan["stores"][name]["store_id"]
+            assert row["sha256"] == digest(voter.root / name / "directory.key")
+            assert (
+                row["wrapping_key_id"]
+                == f"{voter.active[name].role}-{int(name in voter.writes)}"
+            )
+
+    inspect()
+    assert not voter.writes
+    voter.lose_reply = lost
+    for count in range(1, len(voter.active) + 1):
+        if lost and count == 1:
+            with pytest.raises(subprocess.TimeoutExpired):
+                rotate.run([*voter.approved, "--advance"])
+        else:
+            rotate.run([*voter.approved, "--advance"])
+        inspect()
+        assert len(voter.writes) == count
+    assert voter.denied == voter.active.keys()
+    assert rotate.run([*voter.approved, "--advance"])["pending"] == []
+    assert len(voter.writes) == len(voter.active)
+
+
+@pytest.mark.parametrize(
+    "name", [t.path for t in data_directories(4, SCOPE.encode().hex(), ROOT, SHARDS)]
+)
+def test_missing_envelope_blocks_plan_and_resume(voter, name):
+    voter.primary.pop(name, None)
+    (voter.root / name / "directory.key").unlink()
+    for args in (voter.command, [*voter.approved, "--advance"]):
+        with pytest.raises((ValueError, FileNotFoundError)):
+            rotate.run(args)
+    assert not voter.writes
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "approval",
+        "root",
+        "checkpoint",
+        "node",
+        "epoch",
+        "application",
+        "duplicate",
+        "incarnation",
+        "payload",
+        "wal_index",
+        "keyring",
+        "missing_plan",
+    ],
+)
+def test_invalid_approval_stops_before_rewrap(voter, fault):
+    args = list(voter.approved)
+    if fault == "approval":
+        args[-1] = "00" * 32
+    elif fault == "root":
+        args[args.index("--root-id") + 1] = "ef" * 16
+    elif fault == "checkpoint":
+        (voter.root / "root_identity.checkpoint").write_bytes(b"broken")
+    elif fault == "node":
+        args[args.index("--node") + 1] = "3"
+    elif fault == "epoch":
+        args[args.index("--shard") + 3] = "1"
+    elif fault == "application":
+        args[args.index("--shard") + 2] = "93"
+    elif fault == "duplicate":
+        args.extend(["--shard", "12", "91", "2"])
+    elif fault == "incarnation":
+        args[args.index("--incarnation") + 1] = "bc" * 16
+    elif fault == "payload":
+        (voter.root / "data-apply-groups/group-13/payload").write_bytes(b"changed")
+    elif fault == "wal_index":
+        (voter.root / "group-12/node-4-quepaxa-epoch-2/wal/wal/index").unlink()
+    elif fault == "keyring":
+        args[args.index("--wal") + 1] = args[args.index("--data") + 1]
+    elif fault == "missing_plan":
+        args = voter.command
+    with pytest.raises((ValueError, FileNotFoundError)):
+        rotate.run([*args, "--advance"])
+    assert not voter.writes
+
+
+@pytest.mark.parametrize("when", ["completed", "pending"])
+def test_payload_change_after_partial_rotation_blocks_next_write(voter, when):
+    rotate.run([*voter.approved, "--advance"])
+    (first,) = voter.writes
+    store = (
+        first
+        if when == "completed"
+        else next(name for name in voter.active if name != first)
+    )
+    (voter.root / store / "payload").write_bytes(b"later checkpoint")
+    with pytest.raises(ValueError):
+        rotate.run([*voter.approved, "--advance"])
+    assert voter.writes == [first]
