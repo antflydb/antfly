@@ -19,6 +19,7 @@
 import argparse
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -253,6 +254,48 @@ def site_totals(lines, cycles):
     return totals
 
 
+SCRATCH_DOMAINS = ("construction", "checkpoint", "query")
+SCRATCH_ARMS = ("control", *SCRATCH_DOMAINS, "phase")
+SCRATCH_KEYS = {
+    arm: "ANTFLY_EXPERIMENT_" + arm.upper() + "_SCRATCH" for arm in SCRATCH_ARMS[1:]
+}
+
+
+def scratch_environment(base, arm):
+    if arm is None:
+        return base
+    # Keep every other setting identical and remove inherited phase overrides.
+    env = {k: v for k, v in base.items() if k not in SCRATCH_KEYS.values()}
+    if arm != "control":
+        env[SCRATCH_KEYS[arm]] = "1"
+    return env
+
+
+def scratch_coverage(arm, scratch):
+    if not scratch or not scratch["scratch_admitted"]:
+        raise ValueError("missing scratch measurements")
+    counts = scratch["scratch_admitted"][-1]
+    result = {}
+    for domain, admitted in zip(SCRATCH_DOMAINS, counts, strict=True):
+        if arm not in ("phase", domain):
+            if admitted:
+                raise ValueError("unexpected scratch activation in " + arm)
+        else:
+            result[domain] = "admitted" if admitted else "unexercised"
+    return result
+
+
+def check_capacity(total, free):
+    # ResourceManager's default reserve. The fixture uses std.testing.tmpDir
+    # and no override. A permanently full device otherwise leaves replay
+    # retrying CapacityUnavailable while the test waits for full indexing.
+    floor = max(1 << 30, min(total // 20, 16 << 30))
+    if free <= floor:
+        raise ValueError(
+            f"fixture disk has {free} bytes free at or below Antfly's {floor}-byte reserve. Increase disk or tmpfs capacity."
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -296,6 +339,12 @@ def main():
         choices=CASES,
         default=["primary", "text", "dense", "both", "sync", "collect"],
     )
+    parser.add_argument(
+        "--scratch-arms",
+        nargs="+",
+        choices=SCRATCH_ARMS,
+        help="Run the requested Linux policies in order, in separate processes. Requires --filtered. Always compare ordered hits.",
+    )
     args = parser.parse_args()
     base = {k: v for k, v in os.environ.items() if not k.startswith(PREFIX)}
     if (args.isolate_lexical or args.lexical_arena) and not args.read_repeats:
@@ -307,8 +356,13 @@ def main():
         parser.error(
             "use --read-repeats with both indexes and at most 100000 repetitions"
         )
+    if args.scratch_arms and not args.filtered:
+        parser.error("--scratch-arms requires --filtered")
     order = None
-    for name in args.cases:
+    cases = (
+        (arm, name) for arm in (args.scratch_arms or [None]) for name in args.cases
+    )
+    for arm, name in cases:
         config = dict(
             CASES[name],
             ROWS=str(args.rows),
@@ -326,7 +380,18 @@ def main():
             config["LEXICAL_ARENA"] = "1"
         if args.sites:
             config["SITES"] = "1"
-        env = {**base, **{PREFIX + k: v for k, v in config.items()}}
+        env = {
+            **scratch_environment(base, arm),
+            **{PREFIX + k: v for k, v in config.items()},
+        }
+        root = Path(".zig-cache/tmp")
+        while not root.exists():
+            root = root.parent
+        usage = shutil.disk_usage(root)
+        try:
+            check_capacity(usage.total, usage.free)
+        except ValueError as exc:
+            parser.error(str(exc))
         print(f"measuring {name}", file=sys.stderr, flush=True)
         started = time.monotonic_ns()
         result = subprocess.run(
@@ -353,7 +418,7 @@ def main():
             args.read_repeats,
             args.isolate_lexical,
         )
-        if args.check_order:
+        if args.check_order or arm is not None:
             order = check_order(samples, order)
         if scratch := scratch_summary(samples):
             summary["scratch"] = scratch
@@ -373,6 +438,9 @@ def main():
                     )
                 }
             }
+        if arm is not None:
+            summary["scratch_arm"] = arm
+            summary["scratch_coverage"] = scratch_coverage(arm, scratch)
         summary["elapsed_ms"] = elapsed_ms
         if "WAL_POOL" in config and not any(summary["idle"]["serving_wal_pool"]):
             raise ValueError("no large WAL batch exercised the pool")

@@ -17,7 +17,10 @@ import unittest
 
 from passage_memory_cycles import (
     SCRATCH_FIELDS,
+    check_capacity,
     check_order,
+    scratch_coverage,
+    scratch_environment,
     scratch_summary,
     site_totals,
     summarize,
@@ -211,6 +214,38 @@ class MemoryCycles(unittest.TestCase):
         samples[3]["small_resident_without_live_bytes"] = 12288
         with self.assertRaisesRegex(ValueError, "live allocation page coverage"):
             summarize(samples, 2, False)
+
+    def test_capacity_guard_uses_absolute_and_proportional_reserves(self):
+        for capacity, threshold in ((2, 1), (100, 5), (1000, 16)):
+            with self.assertRaisesRegex(ValueError, "reserve"):
+                check_capacity(capacity << 30, threshold << 30)
+            check_capacity(capacity << 30, (threshold << 30) + 1)
+
+    def test_scratch_controls_isolate_switches_and_report_inactive_treatments(self):
+        env = {
+            "ANTFLY_EXPERIMENT_PHASE_SCRATCH": "1",
+            "ANTFLY_EXPERIMENT_CONSTRUCTION_SCRATCH": "0",
+            "PATH": "unchanged",
+        }
+        self.assertEqual(scratch_environment(env, None), env)
+        self.assertEqual(scratch_environment(env, "control"), {"PATH": "unchanged"})
+        self.assertEqual(
+            scratch_environment(env, "query"),
+            {"PATH": "unchanged", "ANTFLY_EXPERIMENT_QUERY_SCRATCH": "1"},
+        )
+        sample = {"scratch_admitted": [[0, 1, 203]]}
+        self.assertEqual(
+            scratch_coverage("phase", sample),
+            {
+                "construction": "unexercised",
+                "checkpoint": "admitted",
+                "query": "admitted",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            scratch_coverage("control", sample)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            scratch_coverage("phase", None)
 
     def test_scratch_requires_consistent_domain_counts_through_close(self):
         self.assertIsNone(scratch_summary([]))
