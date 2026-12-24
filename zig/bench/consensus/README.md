@@ -11,6 +11,19 @@ command, source revision, executable digest, host, durability settings and
 summary here. Link to a retained artifact for the trial data. Historical
 links below point to the files as merged in [PR #2102](https://github.com/antflydb/antfly/pull/2102).
 
+## QuePaxa qualification evidence
+
+These macOS arm64 runs provide a baseline for follow-up work. Raft remains
+the default. See the [production qualification notes](../../lib/quepaxa/README.md#production-qualification)
+for workload details and remaining release checks.
+
+| Evidence | What the run established | Scope |
+| --- | --- | --- |
+| [Public API and recovery](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-24-137-debug-macos-arm64.json) | Both engines passed the same 137 workflows on December 24. | Stripped Debug builds |
+| [Rolling restarts](#rolling-restarts-of-the-distributed-servers) | Each build passed 34 cases, including four rolling upgrades. | Development builds within the first release series |
+| [Disk exhaustion](#a-full-disk-on-a-quepaxa-data-voter) | Three data and four metadata cases recovered acknowledged writes and accepted new ones. | QuePaxa on capacity-limited APFS images |
+| [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
+
 ## Workload and faults
 
 Three voting replicas replicate 96 writes of three bytes each, arriving every
