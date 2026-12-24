@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Collect candidate key dependencies for a stopped epoch-one QuePaxa catalog."""
+"""Collect candidate key dependencies for a stopped epoch-one QuePaxa catalog or agent group."""
 
 import argparse
 import json
@@ -24,13 +24,21 @@ from recovery.quepaxa import catalog_targets
 from recovery.quepaxa_inventory import collect_replicas
 
 
-def collect(incarnation, members, voters, retained=()):
+def collect(incarnation, members, voters, retained=(), *, agent_group=None):
     """Bind every live voter and separately supplied historical disk to trusted owners."""
+
+    if agent_group is not None and len(members) != 3:
+        raise ValueError("expected three QuePaxa agent voters")
 
     def targets(node, scope, _root, wal, metadata):
         profiles = {"wal": wal, "metadata": metadata}
-        for target in catalog_targets(node, scope):
-            yield target.role, target, profiles[target.role]
+        for target in catalog_targets(node, scope, agent_group=agent_group):
+            label = (
+                target.role
+                if agent_group is None
+                else f"agent-{agent_group}/{target.role}"
+            )
+            yield label, target, profiles[target.role]
 
     return collect_replicas(incarnation, members, voters, retained, targets)
 
@@ -38,6 +46,11 @@ def collect(incarnation, members, voters, retained=()):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--incarnation", required=True)
+    parser.add_argument(
+        "--agent-group",
+        type=int,
+        help="Collect this agent group using its own incarnation instead of the main catalog",
+    )
     parser.add_argument("--members", type=int, nargs="+", required=True)
     for flag in ("--voter", "--retained"):
         parser.add_argument(
@@ -50,7 +63,13 @@ def main():
         )
     args = parser.parse_args()
     try:
-        result = collect(args.incarnation, args.members, args.voter, args.retained)
+        result = collect(
+            args.incarnation,
+            args.members,
+            args.voter,
+            args.retained,
+            agent_group=args.agent_group,
+        )
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))
     json.dump(result, sys.stdout, sort_keys=True)

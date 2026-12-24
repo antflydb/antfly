@@ -20,6 +20,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -31,7 +32,9 @@ import requests
 
 import conftest as harness
 from helpers import wait_until
+from recovery_files import assert_no_cleartext, embedded_markers
 from test_backup_restore import (
+    LiveReplicaOwners,
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
     _batch_cluster_docs_when_writable,
@@ -39,6 +42,7 @@ from test_backup_restore import (
     _lookup_doc_from_url,
     _metadata_quorum_leader_id,
     _seed_cluster_docs_when_writable,
+    _verify_directory_key,
 )
 
 
@@ -654,32 +658,68 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                     ),
                     timeout_s=10,
                 ), accepted.read_text()
+                # Inventory the stopped disks. Verify independently derived
+                # owners against both the manifest and the packaged CLI.
+                for i in survivors:
+                    stop(processes[i])
+                collector = [
+                    sys.executable,
+                    Path(__file__).resolve().parents[3]
+                    / "scripts/collect_quepaxa_catalog_inventory.py",
+                    "--incarnation",
+                    agent_incarnation,
+                    "--agent-group",
+                    "901",
+                    "--members",
+                    *map(str, node_ids),
+                ]
+                for i in node_ids:
+                    collector.extend(
+                        [
+                            "--voter",
+                            str(i),
+                            tmp_path / str(i) / "replicas.quepaxa-agents",
+                            "agent",
+                            "agent",
+                        ]
+                    )
+                manifest = json.loads(subprocess.check_output(collector, timeout=30))
+                copies = manifest["copies"]
+                paths = {row["ref"]: Path(row["path"]) for row in copies}
+                owners = {row["ref"]: row["owner"] for row in copies}
+                by_path = {Path(row["path"]): row for row in copies}
+                assert len(paths) == len(by_path) == len(copies) == 6
+                roster = LiveReplicaOwners()
+                roster.index_scope("agents", paths, tmp_path, owners)
                 application = int.from_bytes(b"AFMJOBS4", "big")
                 owner_scope = agent_incarnation.encode("ascii").hex()
                 store_ids = set()
                 for i in node_ids:
                     root = tmp_path / str(i) / "replicas.quepaxa-agents"
+                    assert_no_cleartext(root, embedded_markers(query.encode()))
+                    stores = {}
                     for directory, purpose in (
                         ("wal", "quepaxa-wal"),
                         ("metadata/metadata-apply-store", "quepaxa-metadata"),
                     ):
-                        result = subprocess.run(
-                            [
-                                binary,
-                                "storage",
-                                "verify-directory-key",
-                                root / directory / "directory.key",
-                                f"{purpose}/{owner_scope}/{application}/901/1/{i}",
-                                keyring,
-                            ],
-                            capture_output=True,
-                            text=True,
-                            timeout=10,
+                        owner = f"{purpose}/{owner_scope}/{application}/901/1/{i}"
+                        row = by_path[root / directory / "directory.key"]
+                        assert row["owner"] == owner
+                        envelope = _verify_directory_key(
+                            binary, root / directory, owner, keyring, "agent"
                         )
-                        assert result.returncode == 0, result.stderr
-                        envelope = json.loads(result.stdout)
-                        assert envelope["wrapping_key_id"] == "agent"
+                        assert row["sha256"] == envelope["sha256"]
+                        stores[row["ref"]] = envelope["wrapping_key_id"]
                         store_ids.add(envelope["store_id"])
+                    member = dict(
+                        cluster=agent_incarnation,
+                        voter=str(i),
+                        scope_id="agents",
+                        stores=stores,
+                    )
+                    assert roster.bind_member(
+                        member, paths, owners, tmp_path
+                    ) == dict.fromkeys(stores, i)
                 assert len(store_ids) == 6
                 return
 

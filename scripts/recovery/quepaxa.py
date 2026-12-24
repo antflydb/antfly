@@ -75,23 +75,31 @@ def _validate_voter(node, incarnation_hex):
 
 CATALOG_GROUP = (1 << 63) | 1
 CATALOG_APP = int.from_bytes(b"AFMCATL1", "big")
+AGENT_APP = int.from_bytes(b"AFMJOBS4", "big")
 CATALOG_STORES = {"wal": "wal", "metadata": "metadata/metadata-apply-store"}
 
 
-def catalog_role(owner):
-    """Classify a catalog owner independently of a retained disk's location."""
+def metadata_role(owner):
+    """Classify a catalog or agent owner independently of a retained disk's location."""
     parts = owner.split("/") if isinstance(owner, str) else []
-    if len(parts) != 6 or parts[3] != str(CATALOG_GROUP):
+    if len(parts) != 6 or (
+        parts[3] != str(CATALOG_GROUP) and parts[2] != str(AGENT_APP)
+    ):
         return None
     if parts[0] in ("quepaxa-wal", "quepaxa-metadata"):
         return parts[0].removeprefix("quepaxa-")
     return None
 
 
-def catalog_targets(node, incarnation):
-    """Derive the epoch-one WAL and projection owners from the voter roster."""
+def catalog_targets(node, incarnation, *, agent_group=None):
+    """Derive epoch-one owners for one catalog or independently enrolled agent."""
     _validate_voter(node, incarnation)
-    suffix = f"{incarnation}/{CATALOG_APP}/{CATALOG_GROUP}/1/{node}"
+    application, group = CATALOG_APP, CATALOG_GROUP
+    if agent_group is not None:
+        if not _positive(agent_group, 64) or agent_group == CATALOG_GROUP:
+            raise ValueError("invalid QuePaxa agent group")
+        application, group = AGENT_APP, agent_group
+    suffix = f"{incarnation}/{application}/{group}/1/{node}"
     return [
         Directory(role, path, f"quepaxa-{role}/{suffix}")
         for role, path in CATALOG_STORES.items()

@@ -12848,7 +12848,21 @@ and regrant. The graph and vector cases include both one and three shards.
 The fixture puts the server root and temporary directory on the mounted
 volume. The encrypted Raft variants verify independent store keys and
 scan the stopped replica for source values before reporting evidence.
-They also cover backfill, revocation during lineage waits and additional
+The vector case also checks a value produced only by the generation
+fixture. It verifies the generated statement on read and scans disk for
+the raw value and complete base64 groups at each possible alignment.
+A row-filter change followed by immediate regrant during query embedding
+must stop the request before reranking. A fresh request must reach the
+reranker and return the expected parent bucket.
+
+The [shared recovery scanner](e2e/antfly/recovery_files.py) rejects
+missing or empty required roots, unreadable directories, symlinks and
+special files. Replacement and cross-backend handoff checks scan the
+replica and any sibling data, generation or snapshot directories for
+the same node. Marker scans supplement authenticated envelope checks
+and cover only the supplied values and encodings.
+
+The derived tests also cover backfill, revocation during lineage waits and additional
 ranked snapshot projections.
 
 #### Offline enrollment recovery
@@ -13073,6 +13087,23 @@ after SQLSTATE `53300`. Startup failures, changed scopes and uncertain
 outcomes fail the run. The JSON report separates `raft_session_continuity`
 and `quepaxa_session_continuity` from the ordinary expiry measurements.
 
+QuePaxa SQL lock reads and mutations use the original command and
+fence when another catalog update wins the prefix before submission.
+Four immediate attempts can be followed by four more, with waits of
+1, 2, 4 and 8 milliseconds subject to the request deadline. Each retry
+reads a fresh prefix and repeats admission checks. An unknown outcome
+stops the retry loop. This logic never replays a pgwire handshake or
+a SQL statement.
+
+Stripped Debug CLI `ba371f7ed1e8` passed strict reconnect on encrypted
+APFS without a client startup retry. Voter 2 replaced voter 1 and
+admitted fresh clients at 122.26 and 190.08 seconds after 34 and 11
+quota denials. The same build passed catalog promotion and both Raft
+and QuePaxa replacement-voter checks. The metadata tests exercise
+prefix conflicts, cancellation, exhaustion and unknown outcomes
+directly. A successful reconnect run does not establish the cause
+of the earlier intermittent startup error.
+
 During command admission, native lease renewal can race a scope read or
 the subsequent local write. The controller checks that only renewal state,
 expiry and revision changed on the idle source. It can help finish that
@@ -13149,6 +13180,21 @@ python3.12 scripts/verify_retained_backup_keys.py "$inventory" \
   --directory-envelope-root "$node3" --directory-envelope-root "$previous" \
   --retiring-key "$old_wal_id" --retiring-key "$old_catalog_id"
 ```
+
+For a bound QuePaxa agent group, run the same collector separately
+with `--agent-group "$agent_group"` and the agent incarnation in
+`--incarnation`. Supply all three stopped agent roots and their
+retained copies. Agent references include the group ID to keep them
+distinct from catalog references when combining inventories. Each
+group must supply both envelopes under one physical root on each
+voter. A catalog projection cannot satisfy an agent recovery receipt.
+
+The local TLS drill with stripped Debug CLI `ba371f7ed1e8`, HAProxy
+3.5.0 and OpenSSL 3.5.9 read a durable job from the two surviving
+agent voters after stopping its worker. It then stopped the other
+voters, collected the three agent roots and authenticated six distinct
+envelopes. Each digest and owner matched the independent CLI result.
+The scan found no raw or base64-embedded query marker on those disks.
 
 The collector derives the expected owners, hashes the two envelopes per
 root and rechecks file generations across the supplied trees. The verifier

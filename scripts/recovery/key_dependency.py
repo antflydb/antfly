@@ -19,7 +19,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, fields
 
-from .quepaxa import catalog_role
+from .quepaxa import metadata_role
 from .replica_directories import (
     group_projection,
     replica_table_path,
@@ -405,9 +405,9 @@ class EnvelopeDependency:
         if table and row["index_format"] != "graph":
             raise ValueError("indexed replica requires graph enrollment")
         # Generic archive names are arbitrary. Use the authenticated owner
-        # for detached catalogs and the native layout for mounted replicas.
+        # for detached catalogs and agents and the native layout for mounted replicas.
         if (
-            catalog_role(owner) is not None
+            metadata_role(owner) is not None
             or directory == "wal"
             or replica_wal_path(directory)
             or re.search(

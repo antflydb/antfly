@@ -114,3 +114,77 @@ def test_rechecks_first_voter_after_last_payload_pin(tmp_path, monkeypatch):
     monkeypatch.setattr(quepaxa_inventory, "pin_inventory_file", change)
     with pytest.raises(ValueError, match="changed during collection"):
         collector.collect(SCOPE, [1, 2], [first, last])
+
+
+def test_agent_inventory_uses_bound_application_and_distinct_incarnation(tmp_path):
+    voters = [replica(tmp_path, i) for i in (1, 2, 3)]
+    retained = shutil.copytree(voters[0][1], tmp_path / "agent-history")
+    copies = collector.collect(
+        SCOPE,
+        [1, 2, 3],
+        voters,
+        [("1", retained, "wal-old", "metadata-old")],
+        agent_group=901,
+    )["copies"]
+    assert len(copies) == 8
+    assert all("/agent-901/" in row["ref"] for row in copies)
+    for row, node in zip(copies, (1, 1, 2, 2, 3, 3, 1, 1), strict=True):
+        role = "wal" if row["recovery_profile"].startswith("wal-") else "metadata"
+        application = int.from_bytes(b"AFMJOBS4", "big")
+        assert (
+            row["owner"]
+            == f"quepaxa-{role}/{SCOPE.encode().hex()}/{application}/901/1/{node}"
+        )
+
+
+@pytest.mark.parametrize("group", [True, 0, -1, 2**64, 2**63 + 1])
+def test_agent_inventory_rejects_invalid_group(tmp_path, group):
+    voters = [replica(tmp_path, i) for i in (1, 2, 3)]
+    with pytest.raises(ValueError, match="agent group"):
+        collector.collect(SCOPE, [1, 2, 3], voters, agent_group=group)
+    with pytest.raises(ValueError, match="three QuePaxa agent voters"):
+        collector.collect(SCOPE, [1], voters[:1], agent_group=901)
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "missing", "mixed", "swapped", "collocated", "data"]
+)
+def test_colocated_catalog_and_agent_need_independent_complete_roots(tmp_path, fault):
+    from recovery.quepaxa import catalog_targets
+    from recovery.replica_roster import LiveReplicaOwners
+
+    paths, owners = {}, {}
+    for name, group, scope in (("main", None, "61"), ("agent", 901, "62")):
+        for store in catalog_targets(1, scope * 32, agent_group=group):
+            ref = name + "-" + store.role
+            paths[ref] = tmp_path / name / store.path / "directory.key"
+            owners[ref] = store.owner
+    if fault == "missing":
+        del paths["agent-wal"]
+    if fault == "mixed":
+        paths["agent-wal"] = tmp_path / "retained/wal/directory.key"
+    if fault == "swapped":
+        owners["agent-wal"], owners["main-wal"] = (
+            owners["main-wal"],
+            owners["agent-wal"],
+        )
+    if fault == "collocated":
+        for role in ("metadata", "wal"):
+            paths["agent-" + role] = paths["main-" + role]
+    if fault == "data":
+        paths["agent-wal"] = tmp_path / "group-901/node-1/wal/directory.key"
+    member = dict(
+        cluster="cluster",
+        voter="1",
+        scope_id="local",
+        stores=dict.fromkeys(paths, "new"),
+    )
+    live = LiveReplicaOwners()
+    live.index_scope("local", paths, tmp_path, owners)
+    if fault == "none":
+        assert live.bind_member(member, paths, owners, tmp_path) == dict.fromkeys(
+            paths, 1
+        )
+    else:
+        with pytest.raises(ValueError):
+            live.bind_member(member, paths, owners, tmp_path)

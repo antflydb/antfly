@@ -23,7 +23,14 @@ from pathlib import Path
 from .evidence import canonical_json_sha256, enrollment_envelopes
 from .key_dependency import validate_wal_owner
 from .replica_directories import replica_table_path, replica_wal_path, table_owners
-from .quepaxa import CATALOG_APP, CATALOG_GROUP, CATALOG_STORES, Shard, catalog_role
+from .quepaxa import (
+    AGENT_APP,
+    CATALOG_APP,
+    CATALOG_GROUP,
+    CATALOG_STORES,
+    Shard,
+    metadata_role,
+)
 
 
 class VoterReportsPending(ValueError):
@@ -329,7 +336,11 @@ def _require_data_owner(directory, owner):
         and directory.parent.name.startswith("node-")
         and directory.parent.parent.name.startswith("group-")
     ):
-        if not owner.startswith("quepaxa-wal/") or int(owner.split("/")[-3]) >= 2**63:
+        if (
+            not owner.startswith("quepaxa-wal/")
+            or int(owner.split("/")[-3]) >= 2**63
+            or metadata_role(owner) is not None
+        ):
             raise ValueError("expected QuePaxa data WAL owner")
     elif directory.name == "data-apply-store" or (
         directory.parent.name == "data-apply-groups"
@@ -344,8 +355,8 @@ def _require_data_owner(directory, owner):
 
 
 def _catalog_directory(directory, owner):
-    """Recognize a native main-catalog path after validating the consensus owner."""
-    role = catalog_role(owner)
+    """Recognize a native catalog or agent path after validating the consensus owner."""
+    role = metadata_role(owner)
     if role is None:
         return None
     for expected, path in CATALOG_STORES.items():
@@ -519,8 +530,8 @@ class LiveReplicaOwners:
         node = planned_node(member)
         root_id = member.get("data_root_id")
         disk = None
-        catalog = None
-        catalog_roles = set()
+        metadata_roots = {}
+        metadata_roles = {}
         tables = {}
         table_backends = {}
         groups = set()
@@ -555,10 +566,10 @@ class LiveReplicaOwners:
             location = _catalog_directory(directory, owner)
             if location is not None:
                 root, role = location
-                if catalog is not None and root != catalog:
+                group = int(owner.split("/")[3])
+                if metadata_roots.setdefault(group, root) != root:
                     raise ValueError("mixed QuePaxa catalog roots")
-                catalog = root
-                catalog_roles.add(role)
+                metadata_roles.setdefault(group, set()).add(role)
                 if self._indexed_scopes:
                     unique = self._directories.get(directory.absolute()) == (
                         member.get("scope_id"),
@@ -577,6 +588,8 @@ class LiveReplicaOwners:
                     raise ValueError("ambiguous QuePaxa catalog directory")
             if verified is not None:
                 bound[ref] = verified
+            if location is not None:
+                continue
             journal = directory.name == "change_journal"
             primary = directory.parent if journal else directory
             if primary.parent.name.startswith("group-") and primary.name.startswith(
@@ -645,8 +658,8 @@ class LiveReplicaOwners:
                 bind_root(root, directory.parents[len(relative) - 1])
                 bound[ref] = node
 
-        if catalog is not None:
-            if catalog_roles != CATALOG_STORES.keys():
+        for pair_roles in metadata_roles.values():
+            if pair_roles != CATALOG_STORES.keys():
                 raise ValueError("incomplete live QuePaxa catalog recovery")
         if root_id is not None:
             key = (member["cluster"], root_id)
@@ -692,7 +705,7 @@ class LiveReplicaOwners:
                 self.history_refs.setdefault(identity, set()).add((scope, ref))
         # Each native root belongs to one voter even when its groups,
         # envelope IDs and recovery scopes are all distinct.
-        for root in (catalog, disk):
+        for root in (*metadata_roots.values(), disk):
             if root is None:
                 continue
             key = (member["cluster"], root.absolute())
@@ -734,7 +747,7 @@ class LiveReplicaOwners:
             config = (incarnation, application, epoch)
             if self.groups.setdefault((cluster, group), config) != config:
                 raise ValueError("mixed live QuePaxa group configurations")
-            if group < 2**63:
+            if group < 2**63 and application != AGENT_APP:
                 live = self._catalog_groups.setdefault(
                     (incarnation, group), (application, epoch)
                 )
