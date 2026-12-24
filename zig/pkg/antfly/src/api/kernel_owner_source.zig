@@ -2065,6 +2065,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         projection_failure: ?anyerror = null, // Completed result, protected by the registry mutex.
         prepare_graph_indexes: bool = false,
         refresh_serving_catalog: bool = false,
+        // Control worker only. Keep refresh_serving_catalog set until the
+        // historical owner opens so apply cannot borrow a stale warm lease.
+        serving_catalog_refreshed: bool = false,
         retry_delay_ms: u32 = 2,
         next_log_ns: u64 = 0,
 
@@ -2620,11 +2623,17 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn acquireApplyControlOwner(self: *ProvisionedKernelOwnerSource, request: *ApplyOpen, projection_failure: *?anyerror) !Lease {
-        if (request.refresh_serving_catalog) {
+        if (request.refresh_serving_catalog and !request.serving_catalog_refreshed) {
             const result = try self.reconcileServingCatalogAtRoot(request.group_id, request.table_name, .{
                 .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
             });
             if (result.state == .busy) return error.StorageKernelOwnerTransitionRequired;
+            // A pending repair can require an ordered publication to make
+            // progress. The exact historical open below may first have to
+            // retire the serving owner and yield for a retry. Repeating the
+            // refresh on every retry would recreate that same owner forever.
+            if (result.state == .complete or result.state == .repair_pending)
+                request.serving_catalog_refreshed = true;
         }
         var physical = self.acquireOwnerCatalog(request.group_id, request.descriptor) catch |err| switch (err) {
             error.CatalogProjectionBusy => return error.StorageKernelOwnerTransitionRequired,
@@ -15829,6 +15838,43 @@ fn applyCommittedForTest(source: *ProvisionedKernelOwnerSource, alloc: std.mem.A
         };
         return;
     }
+}
+
+test "committed owner apply resumes the historical open after serving refresh" {
+    const a = std.testing.allocator;
+    const Source = ProvisionedKernelOwnerSource;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    // There is no catalog resolver after refresh. A retry that attempts to
+    // refresh again cannot satisfy this request.
+    var source = Source.init(a, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const historical: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":1}",
+    };
+    const request = try Source.ApplyOpen.init(a, root, 1, "docs", historical);
+    defer request.deinit(a);
+    request.entry = .{ .term = 1, .index = 2 };
+    request.refresh_serving_catalog = true;
+    request.prepare_graph_indexes = true;
+    try std.testing.expect(!request.serving_catalog_refreshed);
+    var serving = historical;
+    serving.schema_json = "{\"version\":2}";
+    var lease = try source.acquireDescriptorOnce(1, "docs", request.path, serving, .shared, .resident, .{});
+    lease.deinit();
+    request.serving_catalog_refreshed = true;
+    var failure: ?anyerror = null;
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireApplyControlOwner(request, &failure));
+    try std.testing.expect(failure == null and request.refresh_serving_catalog);
+    var opened = try source.acquireApplyControlOwner(request, &failure);
+    defer opened.deinit();
+    try std.testing.expect(opened.entry.opened_for_historical_apply);
+    try std.testing.expect(opened.entry.graph_replay_indexes_prepared);
+    try std.testing.expectEqualStrings(historical.schema_json, opened.entry.schema_json);
 }
 
 test "committed owner apply yields admission conflicts and retries the exact entry once" {
