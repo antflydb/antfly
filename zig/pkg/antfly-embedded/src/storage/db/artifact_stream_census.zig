@@ -34,6 +34,8 @@ pub const Progress = struct {
     scan_cursor: []const u8 = "",
     logical_scan_cursor: []const u8 = "",
     members: u64 = 0,
+    // A verified member can be a removal. Count only a live vector effect
+    // toward document production, carrying the result across bounded pages.
     produced: bool = false,
     chain: publication.Digest = @splat(0),
     enumerated: bool = false,
@@ -75,7 +77,8 @@ pub const Progress = struct {
         }
         number(&hash, self.members);
         hash.update(&self.chain);
-        hash.update(&.{ @intFromBool(self.enumerated), @intFromBool(self.produced) });
+        hash.update(&.{@intFromBool(self.enumerated)});
+        if (self.produced) hash.update("live-vector");
         var result: publication.Digest = undefined;
         hash.final(&result);
         return result;
@@ -140,7 +143,35 @@ fn captureSession(alloc: std.mem.Allocator, txn: anytype, request: Request, plan
     return bound;
 }
 
+/// A unit-derived producer has no root chunk manifest. Its receiver-local
+/// census verifies every desired and retired scope, including empty sets.
+/// Join that proof to the vector scan at the same materialization revision.
+pub fn observeUpstream(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Request, plan: *const Plan, observation: *Observation) !void {
+    const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
+    const chunks = @import("artifact_chunk_publication.zig");
+    if (completion.unit_children.contains(request.artifact_name)) {
+        if (root == 0) return error.ArtifactPublicationPending;
+        const child = try completion.unitChild(request.artifact_name);
+        const ordinal = child.parent_template orelse return error.ArtifactPublicationPending;
+        if (ordinal >= plan.generated_templates.len) return error.ArtifactCatalogDrift;
+        var parent = plan.generated_templates[ordinal];
+        parent.doc_key = request.doc_key;
+        const session = (try chunks.unitVerificationSession(alloc, txn, parent, child.name, plan)) orelse return error.ArtifactCatalogDrift;
+        var closure = try @import("artifact_unit_progress.zig").prepareClosure(alloc, root, session);
+        defer closure.deinit();
+        try observation.merge(closure.observation);
+        return;
+    }
+    var upstream = try chunks.readAcceptedRoot(alloc, txn, request.doc_key, request.artifact_name);
+    defer upstream.deinit();
+    try observation.observeProof(request.doc_key, upstream.proof);
+}
+
 pub fn scan(alloc: std.mem.Allocator, txn: anytype, request: Request, plan: *const Plan, start: Progress, limits: Limits) !Page {
+    return scanAtRoot(alloc, txn, 0, request, plan, start, limits);
+}
+
+pub fn scanAtRoot(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Request, plan: *const Plan, start: Progress, limits: Limits) !Page {
     try limits.validate();
     try start.validate();
     if (start.enumerated) return error.InvalidBatchRequest;
@@ -159,13 +190,7 @@ pub fn scan(alloc: std.mem.Allocator, txn: anytype, request: Request, plan: *con
     var budget: candidates.Budget = .{ .max_visits = limits.visits, .max_bytes = limits.bytes };
     while (true) switch (try cursor.poll(&budget)) {
         .end => {
-            // EOF alone cannot distinguish a finished empty producer from
-            // one that has not published. The root manifest also carries
-            // inherited inputs that no member can expose for an empty set.
-            // Unit/DAG closure remains a separate activation requirement.
-            var upstream = try @import("artifact_chunk_publication.zig").readAcceptedRoot(alloc, txn, request.doc_key, request.artifact_name);
-            defer upstream.deinit();
-            try result.observation.observeProof(request.doc_key, upstream.proof);
+            try observeUpstream(alloc, txn, root, request, plan, &result.observation);
             result.enumerated = true;
             result.scan_cursor = "";
             result.logical_scan_cursor = "";
@@ -212,8 +237,12 @@ pub fn scan(alloc: std.mem.Allocator, txn: anytype, request: Request, plan: *con
 /// The future commit stage must recheck the input witness and predecessor CAS
 /// in the writer; this owned result alone does not authorize completion.
 pub fn verify(alloc: std.mem.Allocator, txn: anytype, request: Request, plan: *const Plan, durable_start: Progress, limits: Limits, claimed: Claim) !Page {
+    return verifyAtRoot(alloc, txn, 0, request, plan, durable_start, limits, claimed);
+}
+
+pub fn verifyAtRoot(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Request, plan: *const Plan, durable_start: Progress, limits: Limits, claimed: Claim) !Page {
     if (!std.mem.eql(u8, &try boundDigest(request, plan, durable_start), &claimed.before)) return error.EnrichmentSourceChanged;
-    var page = try scan(alloc, txn, request, plan, durable_start, limits);
+    var page = try scanAtRoot(alloc, txn, root, request, plan, durable_start, limits);
     errdefer page.deinit();
     if (!std.mem.eql(u8, &page.claim.after, &claimed.after)) return error.InvalidBatchRequest;
     return page;

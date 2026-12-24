@@ -15,6 +15,11 @@
 
 """Public document mutations and recovery assertions shared by the replication fixtures."""
 
+import json
+from collections.abc import Callable
+from typing import TypeVar
+
+import pytest
 import requests
 from conftest import lookup_key_path
 from helpers import wait_until
@@ -29,6 +34,105 @@ UPDATED_ROWS = {
 }
 DELETED_KEYS = ("doc:deleted",)
 RECOVERY_INDEX = "recovery_text"
+RECOVERY_SCHEMA = {
+    "default_type": "doc",
+    "document_schemas": {
+        "doc": {
+            "schema": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}},
+                "required": ["title"],
+            }
+        }
+    },
+}
+
+
+def withhold_batch_reply(
+    session: requests.Session,
+    api_url: str,
+    table: str,
+    batch: dict,
+    *,
+    headers: dict[str, str] | None = None,
+) -> requests.Response:
+    """Send the batch once and let only the test harness observe the response."""
+
+    class ReplyLost(requests.ConnectionError):
+        def __init__(self, response: requests.Response):
+            super().__init__("batch reply withheld from caller", response=response)
+
+    def withhold(response, **_kwargs):
+        # Buffer the response for the test oracle before losing the connection.
+        _ = response.content
+        response.close()
+        raise ReplyLost(response)
+
+    with pytest.raises(ReplyLost) as lost:
+        session.post(
+            f"{api_url}/tables/{table}/batch",
+            json=batch,
+            headers=headers,
+            hooks={"response": withhold},
+            timeout=30,
+        )
+    return lost.value.response
+
+
+def withhold_recovery_batch_reply(
+    session: requests.Session, api_url: str, table: str
+) -> requests.Response:
+    return withhold_batch_reply(
+        session,
+        api_url,
+        table,
+        {
+            "sync_level": "write",
+            "inserts": UPDATED_ROWS,
+            "deletes": list(DELETED_KEYS),
+        },
+    )
+
+
+_Proof = TypeVar("_Proof")
+
+
+def establish_recovery_prefix(
+    session: requests.Session,
+    api_url: str,
+    table: str,
+    table_id: int,
+    confirm: Callable[[requests.Response], _Proof],
+) -> _Proof:
+    """Lose one reply, confirm the backend's durability boundary, then check
+    the same prefix that must survive the fixture's failure and recovery.
+    Never retry the mutation, including when standby acknowledgement lags.
+    """
+    proof = confirm(withhold_recovery_batch_reply(session, api_url, table))
+    assert_workload_state(
+        session, api_url, table, table_id, rows=UPDATED_ROWS, deleted_keys=DELETED_KEYS
+    )
+    return proof
+
+
+def read_recovery_sql(
+    session: requests.Session, api_url: str, table: str
+) -> requests.Response:
+    return session.post(
+        f"{api_url}/sql",
+        json={"statement": f'SELECT "title" FROM "{table}" ORDER BY "title"'},
+        headers={"X-Antfly-Timeout-Ms": "5000"},
+        timeout=10,
+    )
+
+
+def assert_recovery_sql_rows(
+    session: requests.Session, api_url: str, table: str, rows: dict
+) -> None:
+    reply = read_recovery_sql(session, api_url, table)
+    assert reply.status_code == 200, (reply.url, reply.text)
+    titles = sorted(row["title"] for row in rows.values())
+    assert reply.json()["rows"] == [[title] for title in titles], reply.text
 
 
 def create_recovery_index(session: requests.Session, api_url: str, table: str) -> None:
@@ -73,11 +177,11 @@ def assert_recovery_index(
                     json={
                         "full_text_index": RECOVERY_INDEX,
                         "full_text_search": {"field": "title", "match": term},
-                        "limit": 10,
+                        "limit": max(10, len(keys) + 1),
                     },
                     timeout=5,
                 )
-                last = (term, query.status_code, query.text)
+                last = (term, query.status_code, query.text, index["status"])
                 if query.status_code in (503, 504):
                     return False
                 assert query.status_code == 200, last
@@ -94,6 +198,100 @@ def assert_recovery_index(
             return False
 
     assert wait_until(searchable, timeout_s=60), (index_url, last)
+
+
+def assert_strong_document_reads_unavailable(
+    session: requests.Session, api_url: str, table: str, key: str
+) -> None:
+    headers = {"X-Antfly-Timeout-Ms": "5000"}
+    lookup = session.get(
+        f"{api_url}{lookup_key_path(table, key)}",
+        params={"consistency": "read_index"},
+        headers=headers,
+        timeout=10,
+    )
+    assert lookup.status_code in (503, 504), (lookup.url, lookup.text)
+    scan = session.post(
+        f"{api_url}/tables/{table}/documents",
+        json={"limit": 10, "fields": ["title"]},
+        headers=headers,
+        timeout=10,
+    )
+    assert scan.status_code in (503, 504), (scan.url, scan.text)
+    search = session.post(
+        f"{api_url}/tables/{table}/query",
+        json={
+            "full_text_index": RECOVERY_INDEX,
+            "full_text_search": {"field": "title", "match": "updated"},
+            "limit": 10,
+            "execution": {"timeout_ms": 5000},
+        },
+        headers=headers,
+        timeout=10,
+    )
+    if search.status_code == 200:
+        (result,) = search.json()["responses"]
+        assert result["status"] in (503, 504), (search.url, search.text)
+        assert not (result.get("hits") or {}).get("hits"), search.text
+    else:
+        assert search.status_code in (503, 504), (search.url, search.text)
+
+
+def assert_strong_scan(
+    session: requests.Session, api_url: str, table: str, rows: dict
+) -> None:
+    url = f"{api_url}/tables/{table}/documents"
+    last = None
+
+    def visible():
+        nonlocal last
+        try:
+            scan = session.post(url, json={"limit": 10, "fields": ["title"]}, timeout=5)
+        except (requests.ConnectionError, requests.Timeout) as err:
+            last = str(err)
+            return False
+        last = (scan.status_code, scan.text)
+        if scan.status_code in (503, 504):
+            return False
+        assert scan.status_code == 200, last
+        documents = [json.loads(line) for line in scan.text.splitlines() if line]
+        assert sorted(doc["title"] for doc in documents) == sorted(
+            doc["title"] for doc in rows.values()
+        ), last
+        return True
+
+    assert wait_until(visible, timeout_s=30), (url, last)
+
+
+def assert_recovered_scan_pages(
+    session: requests.Session, api_url: str, table: str
+) -> None:
+    """Verify the recovered primary-key order and projection at each page boundary."""
+    url = f"{api_url}/tables/{table}/documents"
+
+    def scan(**options):
+        def read():
+            response = session.post(url, json=options, timeout=10)
+            if response.status_code in (503, 504):
+                return None
+            assert response.status_code == 200, response.text
+            return [json.loads(line) for line in response.text.splitlines() if line]
+
+        page = wait_until(read, timeout_s=30, ready_when=lambda rows: rows is not None)
+        assert page is not None, (url, options)
+        return page
+
+    first, last = sorted(UPDATED_ROWS)
+    # The deleted key sorts before both survivors. It must not consume the
+    # first page, and a cursor names the last returned key exclusively.
+    assert scan(limit=1) == [{"_id": first}]
+    assert scan(**{"from": first, "to": last}, fields=["title"], limit=1) == [
+        {"_id": last, **UPDATED_ROWS[last]}
+    ]
+    assert scan(**{"from": last}, limit=1) == []
+    assert scan(
+        **{"from": first, "to": last}, inclusive_from=True, exclusive_to=True
+    ) == [{"_id": first}]
 
 
 def assert_workload_state(
@@ -137,3 +335,29 @@ def assert_workload_state(
     for key in deleted_keys:
         row = read(lookup_key_path(table, key), consistency="read_index")
         assert row.status_code == 404, (row.url, row.status_code, row.text)
+
+
+def assert_recovered_workload(
+    session: requests.Session,
+    api_url: str,
+    table: str,
+    table_id: int,
+    *,
+    extra_deleted_keys: tuple[str, ...] = (),
+) -> None:
+    assert_workload_state(
+        session,
+        api_url,
+        table,
+        table_id,
+        rows=UPDATED_ROWS,
+        deleted_keys=(*DELETED_KEYS, *extra_deleted_keys),
+    )
+    assert_strong_scan(session, api_url, table, UPDATED_ROWS)
+    assert_recovered_scan_pages(session, api_url, table)
+    assert_recovery_index(
+        session,
+        api_url,
+        table,
+        expected={"updated": ["doc:first"], "delete": [], "intermediate": []},
+    )

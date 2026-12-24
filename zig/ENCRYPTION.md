@@ -26,15 +26,15 @@ is read-only support for AFSE v1. New records use AFSE v2. Storage key
 envelopes reject AFSE v1. Previously released signed artifacts may require
 historical verifier keys and policy. Those keys do not authorize new proofs.
 
-Topology decoder 282 is reserved for the tenant writer barrier. Decoder 283
-binds catalog revisions to individual entries. The unreleased managed-file and proof extensions begin at 284. Do not reuse
+Topology decoder 315 is reserved for the tenant writer barrier. Decoder 316
+binds catalog revisions to individual entries. The unreleased managed-file and proof extensions begin at 317. Do not reuse
 metadata or decoder advertisements from earlier PR builds. The thresholds
 below refer to the merged protocol. Historical test results refer to the
 binaries used in those runs.
 
 QuePaxa split cutovers, successor readiness and native Raft return
 receipts require both Ed25519 and ML-DSA-87. Upgrade metadata voters to
-decoder 359 and QuePaxa data voters to decoder 118. Enroll the physical
+decoder 387 and QuePaxa data voters to decoder 121. Enroll the physical
 and post-quantum keys of participating store roots before starting these
 transitions. A key included in a receipt
 cannot establish its own authority. Catalog apply checks the enrolled key,
@@ -477,8 +477,8 @@ inventory.
 Managed rotation admission and replay use
 [`RotationState.protocolVersion`](pkg/antfly/src/metadata/managed_table_file.zig).
 Replay also accounts for the retained predecessor's storage requirements.
-A countersigned cutover requires decoder 327 even before activation of the
-separate managed installation policy at version 340.
+A countersigned cutover requires decoder 360 even before activation of the
+separate managed installation policy at version 368.
 
 Historical proof readers use
 [`Identity.confirmedIdentity`](pkg/antfly/src/metadata/store_root_enrollment.zig)
@@ -3444,12 +3444,12 @@ For hosted recovery, set
 `ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY` to absolute paths on
 each process eligible to admit or resume native restore work. Enrollment
 checks the verifier and keys at startup. Once metadata activates
-decoder 321, signed restore jobs persist the exact recovery policy
+decoder 354, signed restore jobs persist the exact recovery policy
 generation and both key fingerprints with the manifest digest. The
 worker pauses while the matching policy is unavailable and can resume
 from its retained manifest after the mutable repository ref is removed.
 Keep the matching policy available until its admitted jobs finish.
-Starting with decoder 323, the first new signed restore admission
+Starting with decoder 356, the first new signed restore admission
 records a group-wide signature requirement in the same Raft transaction.
 Fresh native restore jobs require manifest verification after that commit,
 including after the verifier configuration is removed. Raft snapshots carry
@@ -4353,7 +4353,7 @@ against each deployed endpoint.
 
 Store roots and SELinux use the same [ML-DSA-87 codec](pkg/antfly-embedded/src/common/mldsa87.zig)
 with independent keys and protocol contexts. SELinux CREATE and relabel
-approvals share the same signing and verification code. Metadata decoder 360 gates enrollment, rotation, withdrawal
+approvals share the same signing and verification code. Metadata decoder 388 gates enrollment, rotation, withdrawal
 and signed relabel commands. The catalog supplies the trusted 2,592-byte
 verifier and the approval carries a 4,627-byte signature over a commitment
 specific to the operation. A withdrawal keeps its epoch in the snapshot.
@@ -4376,15 +4376,15 @@ Track post-quantum-only enforcement for each family independently.
 
 | Proof | Signer and location to qualify |
 | --- | --- |
-| QuePaxa split, successor readiness and native Raft return | Decoder 359 requires paired signatures from enrolled roots. Verify quorum publication, destination identity and historical enrollment after snapshot recovery. Local stripped Debug tests recovered the encrypted relational index after both three-voter and five-voter splits. The local native return drill rejected altered receipts, recovered rows and replay receipts after cold majority restarts and committed a new write. |
-| Initial foreign-key retirement discovery and acknowledgments | Decoder 341 and an enrolled ML-DSA-87 verifier are required before discovery. The worker loads the ML-DSA-87 key and checks any existing pin before requesting a page. The signer checks both keys against the same root incarnation and returns both signatures together. Each request binds the metadata group, root, reporter, cursor and page limit. The worker checks the returned key fingerprint before unlinking or replaying a journal, then countersigns the acknowledgment with the same key. Metadata checks enrollment again at apply. Classical receipts can only confirm work already acknowledged in both indexes. [Verifier](pkg/antfly/src/metadata/fk_initial_retirement_ack.zig) · [Worker](pkg/antfly/src/data/fk_retirement_worker.zig) |
+| QuePaxa split, successor readiness and native Raft return | Decoder 387 requires paired signatures from enrolled roots. Verify quorum publication, destination identity and historical enrollment after snapshot recovery. Local stripped Debug tests recovered the encrypted relational index after both three-voter and five-voter splits. The local native return drill rejected altered receipts, recovered rows and replay receipts after cold majority restarts and committed a new write. |
+| Initial foreign-key retirement discovery and acknowledgments | Decoder 369 and an enrolled ML-DSA-87 verifier are required before discovery. The worker loads the ML-DSA-87 key and checks any existing pin before requesting a page. The signer checks both keys against the same root incarnation and returns both signatures together. Each request binds the metadata group, root, reporter, cursor and page limit. The worker checks the returned key fingerprint before unlinking or replaying a journal, then countersigns the acknowledgment with the same key. Metadata checks enrollment again at apply. Classical receipts can only confirm work already acknowledged in both indexes. [Verifier](pkg/antfly/src/metadata/fk_initial_retirement_ack.zig) · [Worker](pkg/antfly/src/data/fk_retirement_worker.zig) |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
-| Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs require ML-DSA-87 with metadata decoder 307. Hosted foreign-key child provisioning and release require hybrid root receipts and decoder 322 or later. Each proof family sets its own durable group minimum on acceptance of the first hybrid receipt. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
+| Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs require ML-DSA-87 with metadata decoder 340. Hosted foreign-key child provisioning and release require hybrid root receipts and decoder 355 or later. Each proof family sets its own durable group minimum on acceptance of the first hybrid receipt. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
 | SQL relation lifecycle and restore authorization | Storage owners sign relation bindings and boot requests. Once the metadata protocol gate and root enrollment are active, claims, drains and group reports require an ML-DSA-87 boot countersignature. Focused metadata tests reject stripped and spliced signatures and allow a correctly signed claim after a drain. Stripped Debug CLI `ab30f0c7315a` retained enrollment across clean and forced standalone restarts with both legacy and hybrid relation images. A different physical replica root failed to start under that pin. Stripped Debug CLI `27e2ffdaa758` passed three consecutive Raft clean restart cases with separate data and metadata processes. The data process answered an enrollment challenge before proposal, advanced its boot generation and adopted the signed image without changing its physical root or row. A six-process Raft test also verified the pin and signed image on a new metadata leader while the original leader stayed offline through owner restart. Stripped Debug CLI `324cb04d208f` passed all four [enrollment tests](e2e/antfly/test_sql_boot_enrollment.py), including six-process Raft and QuePaxa clusters. After enrollment, each QuePaxa voter advertised registration decoder 341 while ordinary table admission stayed at its previous version. With one metadata voter offline, another verified the pin and signed UNLOGGED image across a clean owner restart. The row and physical root survived. The [protected cluster drill](#encrypted-unlogged-relations) also exercises owner crash reset. Membership replacement and mixed-version rollout remain separate gates. For an unpublished SQL target, repeat cancellation staging and cold retirement lookup verify the detached ML-DSA-87 signature on hybrid images. Cancellation capture and cold lookup recompute the stored plan digest and check the plan ID. The image must come from the same metadata incarnation and cannot postdate cancellation. For the same boot, the instance must match and capture also checks the registered root and reporter. A later boot can still cancel an earlier image. The cold test rejects missing and damaged signatures and permits historical version 1 images after later enrollment. Before superseding an empty-target restore receipt, reservation and cold verification check its plan, origin, previous image, attempt and original enrollment. The same boot must have the same reporter, instance and initialized image digest. A later adoption cannot reuse the original instance, even after intervening boots. The metadata tests reject both inconsistencies with valid hybrid signatures. Invalid evidence leaves the previous attempt intact. [Target images](pkg/antfly/src/metadata/sql/relation_lifecycle/target_images.zig) [Cancellation proof](pkg/antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig) Recover a pending boot and a retained terminal restore proof across physical-root rotation. Check that a historical binding cannot authorize a fresh boot or publish a replacement root. [Relation bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig) · [Boot requests](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) · [Terminal restore proof](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig) |
-| Native empty-target restore acceptance | New receipts require an enrolled ML-DSA-87 countersignature from the first restore. The coordinator rejects classical-only replies from older owners. Activate metadata decoder 306 and upgrade owners to capability 4 before restoring. The first verified hybrid receipt makes the requirement durable for that store. Any replacement physical root for the same store must enroll its own verifier before it can acknowledge a restore. Previously admitted receipts retain their format, and hybrid receipts can be reverified against the historical root after rotation. [Restore acceptance](pkg/antfly/src/metadata/native_restore_acceptance.zig) |
-| Managed relational index and foreign-key generation | Enrolled owners countersign index receipts at decoder 343 and native foreign-key generation evidence at decoder 345. Resume a retained build across verifier rotation and require the new proof algorithm for fresh publication and claim delivery. [Index proof](pkg/antfly/src/metadata/relational_index/root_attestation.zig) · [Foreign-key generation](pkg/antfly/src/api/relational_fk_generation_publication.zig) |
-| Replication source-apply and acknowledgement | Decoder 344 supports ML-DSA-87 countersignatures over the signed stage and physical acknowledgement commitments. Replay an in-flight decision with a retained verifier and check that a newly submitted classical acknowledgement cannot advance it. [Source proofs](pkg/antfly/src/api/replication_source_apply_attestation.zig) · [Prepared transactions](pkg/antfly/src/system_catalog/prepared_transactions.zig) |
-| Managed table-file offers, work requests and acknowledgments | Fresh managed reads, cohort attestations, reservation offers, installation receipts and rotation confirmations require topology protocol 340 or later and an enrolled ML-DSA-87 verifier. Replicas countersign the first request, including checkpoint authority reads. Missing or stale keys stop the operation. The coordinator checks the assigned verifier and metadata rechecks enrollment at commit. Observing an existing installation requires exact agreement with the durable evidence. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
+| Native empty-target restore acceptance | New receipts require an enrolled ML-DSA-87 countersignature from the first restore. The coordinator rejects classical-only replies from older owners. Activate metadata decoder 339 and upgrade owners to capability 4 before restoring. The first verified hybrid receipt makes the requirement durable for that store. Any replacement physical root for the same store must enroll its own verifier before it can acknowledge a restore. Previously admitted receipts retain their format, and hybrid receipts can be reverified against the historical root after rotation. [Restore acceptance](pkg/antfly/src/metadata/native_restore_acceptance.zig) |
+| Managed relational index and foreign-key generation | Enrolled owners countersign index receipts at decoder 371 and native foreign-key generation evidence at decoder 373. Resume a retained build across verifier rotation and require the new proof algorithm for fresh publication and claim delivery. [Index proof](pkg/antfly/src/metadata/relational_index/root_attestation.zig) · [Foreign-key generation](pkg/antfly/src/api/relational_fk_generation_publication.zig) |
+| Replication source-apply and acknowledgement | Decoder 372 supports ML-DSA-87 countersignatures over the signed stage and physical acknowledgement commitments. Replay an in-flight decision with a retained verifier and check that a newly submitted classical acknowledgement cannot advance it. [Source proofs](pkg/antfly/src/api/replication_source_apply_attestation.zig) · [Prepared transactions](pkg/antfly/src/system_catalog/prepared_transactions.zig) |
+| Managed table-file offers, work requests and acknowledgments | Fresh managed reads, cohort attestations, reservation offers, installation receipts and rotation confirmations require topology protocol 368 or later and an enrolled ML-DSA-87 verifier. Replicas countersign the first request, including checkpoint authority reads. Missing or stale keys stop the operation. The coordinator checks the assigned verifier and metadata rechecks enrollment at commit. Observing an existing installation requires exact agreement with the durable evidence. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
 | Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
 | Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Managed cohort checkpoint offers, grants and receipts require an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
 
@@ -4423,7 +4423,7 @@ Upgrade metadata voters, participant owners and standby readers to decoder
 344 before accepting new source receipts. Stage and physical acknowledgment
 observations require the enrolled countersignature from the first request.
 The first accepted mutation persists the receipt requirement in the same
-transaction, independently of the bootstrap minimum at decoder 307.
+transaction, independently of the bootstrap minimum at decoder 340.
 Retrying a decision preserves its terminal roster
 digest because the detached signature authenticates the existing signed
 commitment. Standby effects carrying this sixth policy bit use `AFT0`
@@ -4451,7 +4451,7 @@ and hot-standby validators also check classical enrollments against
 the metadata cluster incarnation. Missing and foreign incarnations
 fail recovery before a new snapshot can become active.
 
-Once a metadata group has activated protocol 340 or later, Raft
+Once a metadata group has activated protocol 368 or later, Raft
 snapshot replacement and standby replay must retain at least that
 version in the same cluster incarnation. This preserves the managed
 file requirement at 340 and the foreign-key retirement requirement at
@@ -4459,7 +4459,7 @@ file requirement at 340 and the foreign-key retirement requirement at
 the expected activation separately. An empty store has no earlier
 activation to compare against.
 
-Managed cohorts require decoder 340 or later. Each voter countersigns
+Managed cohorts require decoder 368 or later. Each voter countersigns
 its attestation and records its ML-DSA-87 verifier fingerprint. Assembly
 skips candidates that reuse a selected voter's verifier. Admission and
 recovery independently reject duplicate pins, missing signatures and
@@ -4730,7 +4730,7 @@ the historical store-root proof only.
 After upgrading the metadata voters and data owners, resubmit the same
 enrollment to request the native restore receipt decoder on hosted Raft.
 Metadata advances the decoder only when its protected membership supports
-it. Confirm decoder 306 and native restore owner capability 4 before
+it. Confirm decoder 339 and native restore owner capability 4 before
 qualifying an empty-target restore with that verifier.
 Upgrade standalone standby receivers before the first hybrid restore
 receipt. The metadata effect that pins the verifier and any later seed
@@ -4904,7 +4904,7 @@ The committed enrollment includes the suite in its policy digest, which
 binds the authorized file and replica checkpoint identities. Each data
 owner creates and opens the Lite primary with the enrolled suite.
 Checkpoint recovery writes the recipient's primary with the same suite
-and fresh keys. Metadata requires decoder protocol 288 for the reservation.
+and fresh keys. Metadata requires decoder protocol 321 for the reservation.
 
 The packaged document test rejected enrollment with a protocol-286 metadata
 voter and succeeded after that voter upgraded. The relational test recovered
@@ -7157,7 +7157,7 @@ Embedded context-asset publications bind the exact stored bytes to their
 lineage manifest with a SHA-256 digest in the same commit. The storage
 owner can read the payload and its verified manifest from one snapshot.
 Replicated context-asset publications write the same binding after their
-data Raft group activates batch protocol 98. The activation checks every
+data Raft group activates batch protocol 104. The activation checks every
 applying member. The publication entry carries the selected semantics, so
 older log entries replay with their original manifest format. The
 standby mutation format also carries the selection. Upgrade standby
@@ -7224,9 +7224,9 @@ audiences, legacy manifests without row commitments, unqualified query
 membership, or conflicting versions of a source row.
 Manifest format 4 can retain a complete set of inherited rows and bind it
 to the published output. Public reports omit those row keys and digests.
-Format 4 intents require data Raft protocol 113. Standby formats 54 and 55
+Format 4 intents require data Raft protocol 119. Standby formats 54 and 55
 carry committed effects and intent batches, respectively. The replicated
-producer uses the row evidence only after the owner activates protocol 113
+producer uses the row evidence only after the owner activates protocol 119
 and its attached standby readers support format 55. Older source owners
 can still supply the table audience. Changes to inherited row images change
 the downstream execution fingerprint even when the upstream artifact bytes
@@ -7261,11 +7261,11 @@ from an earlier archive cannot satisfy the current archive’s requirements.
 
 After artifact, audience and primary row import, managed restore processes
 eligible records in bounded pages to rebuild lineage. This requires data
-Raft protocol 114 and standby journal reader 57.
+Raft protocol 120 and standby journal reader 57.
 The ordered journal retains the Raft receipt for both the audience and
 lineage pages.
 The verified cohort plan rebinds eligible stored source declarations by
-table identity. Metadata protocol 289 permits a verified portable cohort
+table identity. Metadata protocol 322 permits a verified portable cohort
 restore to bind a single selected table with eligible lineage.
 Each restored manifest needs an injective common-cut mapping, matching
 producer declarations, the exact archived output, and recorded destination
@@ -7274,7 +7274,7 @@ fresh execution to establish subscriptions and freshness. For an exhaustive
 live filter query, the owner also checks the archived member count and
 membership digest, then matches the archived predicate identity against
 the restored dependent row and derives the destination predicate identity.
-The query lineage page requires data Raft protocol 115 and standby journal
+The query lineage page requires data Raft protocol 121 and standby journal
 reader 59. Unmapped records and independent restores retain the existing
 audience checks. The sealed-cohort owner test restored both members
 of a bound query and replayed each ordered journal page twice on a
@@ -7338,23 +7338,23 @@ the lineage of individual candidates before scoring. Selected physical
 index incarnations are checked by the executor where they are recorded.
 
 Embedded publications and replicated publications after data Raft
-protocol 99 retain one historical audience entry per context artifact
+protocol 105 retain one historical audience entry per context artifact
 and source table. The owner writes the entry with the accepted output
 and its lineage. The entries include sources that returned no rows and
 survive manifest pruning. A range split carries the source audience to
 each child because an index can retain effects of earlier publications.
 Older Raft entries replay without adding audience entries. Upgrade
-standby readers before enabling protocol 99 on writers.
+standby readers before enabling protocol 105 on writers.
 
 A certified online merge copy also carries the donor's recorded audience
 at the pinned snapshot. This private AFB2 stream stays within the same
 table and requires reader version 11 when it contains audience records.
 The receiver adds those memberships through ordered merge pages after
-its data Raft group activates protocol 100. Standby readers need mutation
+its data Raft group activates protocol 106. Standby readers need mutation
 format 30 to replay those pages. The receiving shard retains imported
 memberships conservatively if the merge rolls back. New merge admissions
 and pages carrying audience records from the retained tail require data
-Raft protocol 101 and standby mutation format 31. The donor records new
+Raft protocol 107 and standby mutation format 31. The donor records new
 memberships in the same transaction as publication. Repeated publications
 with the same artifact and source table require no additional audience
 record. Upgrades preserve the negotiated format of merges already in
@@ -7381,7 +7381,7 @@ for each distinct name on the page and commits missing-access markers
 with the page cursor before row replay. Recorded memberships still use
 the normal archive and destination identity checks. The unresolved
 entry survives later publications. Coordinate metadata
-protocol 300, data Raft protocol 104 and standby mutation format 35
+protocol 333, data Raft protocol 110 and standby mutation format 35
 before starting these restores. Rebuilding and qualifying derived data
 from older archives remains open when both catalogs, retained dependency
 records and archived lineage omit a producer, or when evidence for an
@@ -7518,7 +7518,7 @@ version 2 manifest bound to the output and writes the corresponding
 audience entries in the same transaction. It verifies the entries before
 serving that manifest and withholds it if restore left an unresolved
 identity. Distributed writers negotiate this format through data Raft
-protocol 105 and the standby reader check described below.
+protocol 111 and the standby reader check described below.
 The storage owner exposes a private read for that capture. It returns
 the generated values and source identities from one read transaction.
 The response marks the capture incomplete when publication evidence
@@ -7534,7 +7534,7 @@ the pending intent whenever it carries an inherited audience. If a
 capture cannot prove its audience, the publication records an unresolved
 identity. Older readers keep their existing fingerprint and manifest
 format until the new capture is enabled.
-Inherited-audience intents require data Raft protocol 105. Standby
+Inherited-audience intents require data Raft protocol 111. Standby
 mutation format 36 identifies the intent command. The primary journals
 the selected effects of a Raft plan carrying an inherited audience as
 standby format 37, in the transaction that commits the plan and its Raft
@@ -7543,7 +7543,7 @@ receipt, then advances its replay cursor in the same transaction.
 Formats 38 and 39 identify a successful publication or upload
 finalization that consumed an inherited intent. A standby receiving
 one of these records requires the matching intent and publication
-inputs before advancing its replay cursor. Data Raft protocol 106 and
+inputs before advancing its replay cursor. Data Raft protocol 112 and
 standby format 40 support journaled uploads. The begin record binds
 that choice into the manifest root, and recovery retains the choice
 when it submits finalization or abandonment. A standby refuses a
@@ -7593,14 +7593,14 @@ Format 46 records an abort before the source seals its upload. It binds
 the upload incarnation to the external decision owner and decision
 version. The standby resolves the transaction, removes the unclaimed
 upload, and advances the Raft receipt and replay cursor in one batch,
-including when its seed predates BEGIN. Data Raft protocol 107 carries
-this scoped abort command. Metadata protocol 301 binds the journal
+including when its seed predates BEGIN. Data Raft protocol 113 carries
+this scoped abort command. Metadata protocol 334 binds the journal
 choice into the prepared transaction manifest so coordinator recovery
 uses the same policy. Format 47 records an authority prepare vote with
 its routed namespace and exact transaction identity. A separately routed
 standby can recreate the authority’s BEGIN from the journal. A co-located
 authority checks the upload and binding from the source seal. The vote
-and replay cursor commit together. Data Raft protocol 108 carries the
+and replay cursor commit together. Data Raft protocol 114 carries the
 prepare command. Format 48 binds commit activation to a digest of the
 prepared authority vote and, for a co-located source, to its seal. On
 replay the standby checks these bindings before installing the read
@@ -7612,16 +7612,16 @@ the terminal fence on a standby seeded before BEGIN. Data Raft protocol
 109 carries the scoped authority resolution command. Format 50 binds
 receipt release to the retained authority vote or the exact source
 upload. The standby can collect that transaction metadata after the
-coordinator acknowledges it. Data Raft protocol 110 carries the release
-command. Journal format 51 and Data Raft protocol 111 bind the graph
+coordinator acknowledges it. Data Raft protocol 116 carries the release
+command. Journal format 51 and Data Raft protocol 117 bind the graph
 format into the upload manifest when it is created. Recovery can
 identify a staged graph from the manifest before replaying its
 coordinator. With `ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1`, a fresh graph upload
 checks the source and bound authority groups before it chooses this format.
-The source requires Data Raft protocol 111 and standby reader 51. A separate
-authority requires Data Raft protocol 110 and standby reader 50. A shared
+The source requires Data Raft protocol 117 and standby reader 51. A separate
+authority requires Data Raft protocol 116 and standby reader 50. A shared
 group uses the source requirement. The metadata leader must report durable
-protocol 301 or later for the metadata group and incarnation in the route.
+protocol 334 or later for the metadata group and incarnation in the route.
 The ordered writes enforce their protocol floors again. An older decoder
 or an unavailable readiness endpoint selects the legacy format for a fresh
 upload. A conflicting owner or metadata identity stops the attempt.
@@ -7653,11 +7653,11 @@ storage regression exercises recovery after a failed delivery and
 repeat delivery of the same record.
 [Graph standby tests](pkg/antfly/src/storage/hot_standby/graph_endpoint_cleanup_test.zig)
 
-Once data Raft protocol 105 is durable on the publication owner, the
+Once data Raft protocol 111 is durable on the publication owner, the
 resolver selects the qualified input reader once per resolution. It
 uses that reader for every generated input in the resolution. An
 unavailable capability check or qualified read fails the attempt. The
-write path can negotiate protocol 105 from protocol 99 when every Data
+write path can negotiate protocol 111 from protocol 105 when every Data
 Raft member and attached standby supports it. Inherited-audience
 intents still check standby support at proposal time.
 The packaged cluster test verifies that a second producer records the
@@ -8179,17 +8179,17 @@ counter. An exact retry keeps the original ID. The live namespace registry
 records the managed name as pending, so ordinary DDL cannot claim it while
 provisioning is in progress. Reconciliation derives that claim from the
 durable request. Snapshot readers check the retained claim and cluster
-incarnation. Protocol 268 also retains the effective tablespace role, shard
+incarnation. Protocol 319 also retains the effective tablespace role, shard
 and replica counts, and the range generation. Raft rechecks this plan against
 the catalog and rejects collisions with existing ranges, staged restores,
-and initial foreign-key creates. Protocol 269 owns each derived data group
+and initial foreign-key creates. Protocol 320 owns each derived data group
 through a compact reverse record tied to the pending table and shard ordinal.
 Ordinary topology changes, restores, and replica intents cannot take those
 groups. Snapshot recovery checks for missing and orphaned range claims.
 The storage owner can look up one pending range by data-group ID. It checks
 the metadata incarnation, hidden name and range generation in one read,
 then supplies the provisioner with that shard's bounds and encryption policy.
-Protocol 270 admits an initial replica cohort through an administrative grant
+Protocol 321 admits an initial replica cohort through an administrative grant
 bound to the request. Each selected store signs readiness after validating
 its local primary keyring. Metadata checks the current reporter, root
 enrollment, placement role and replica count before recording the cohort.
@@ -8204,7 +8204,7 @@ attestations. It admits the exact configured voter count in canonical node
 order. A lost admission response can be recovered from the committed cohort
 without asking data nodes to sign again.
 
-Protocol 279 gates declarations with multiple protected document paths.
+Protocol 330 gates declarations with multiple protected document paths.
 Metadata activates the decoder for the current membership before proposing
 a reservation. Each initial data replica signs a scope that binds the
 multi-path decoder and the digest of the complete policy before metadata
@@ -8225,7 +8225,7 @@ operation before creating a multi-path table. In testing, restarting one
 such follower on the previous build failed with `InvalidCatalogRecord`.
 Plan the rollback around the group's durable catalog floor.
 
-Protocol 280 admits clustered relational column lists. The metadata
+Protocol 331 admits clustered relational column lists. The metadata
 reservation and each replica's signed enrollment scope bind this
 capability and the policy digest. A distinct Raft row kind keeps earlier
 decoders from interpreting the multi-column binary frame as a scalar.
@@ -8259,7 +8259,7 @@ independent decryption roles restarted all three data voters. Both
 recovered the protected column values and the same oversized update
 outcome from the original operation ticket.
 
-Protocol 281 adds independent decryption roles for document fields and
+Protocol 332 adds independent decryption roles for document fields and
 relational columns. A declaration can supply `decrypt_roles` in the same
 order as `fields`, with one entry per field. For example, for
 `"fields": ["patient.notes", "patient.diagnosis"]` use
@@ -9213,14 +9213,14 @@ metadata, derives a stable file identity for that slot, and signs an offer
 with its enrolled root. The operator secret stays on the data node. Metadata
 stores the expected proof digest for the file. A retry skips durable
 reservations and resumes with the missing replicas.
-Protocol 271 binds each file reservation to the committed cohort and its
+Protocol 322 binds each file reservation to the committed cohort and its
 assigned replica slot. Metadata can record a root-signed installation
 receipt for a hidden range once the same store reports its runtime generation.
-Protocol 272 lets the assigned store request a provisioning ticket signed by
+Protocol 323 lets the assigned store request a provisioning ticket signed by
 its enrolled root. The store validates its local keyrings and opens the exact
 reserved Lite file before signing a receipt. A fresh reporter on the same
 root can resume the reservation. An acknowledged file that disappears
-requires recovery. Protocol 273 gives each enrolled store a signed, paged
+requires recovery. Protocol 324 gives each enrolled store a signed, paged
 view of its own file reservations. The index retains acknowledged work so
 a fresh reporter can find files it needs to reopen. Metadata rebuilds the
 index from the file journal on snapshot recovery. A data server configured
@@ -9285,7 +9285,7 @@ ReadIndex and waits for durable apply before reading the retained owner
 with the requested grants. It returns the redacted document or public
 columns by default. Access to the private value requires the decrypt
 grant. Multi-range cohorts sign the shard count under metadata topology
-protocol 274. The store checks the ticket's key bounds against the
+protocol 325. The store checks the ticket's key bounds against the
 deterministic layout and enforces those bounds at write admission, Raft
 replay, and point reads. Previously enrolled single-range cohorts can
 still serve internal row operations. Older multi-range enrollments
@@ -9294,7 +9294,7 @@ administrative readiness read at the metadata leader checks every
 reserved range and replica in one committed catalog snapshot. The
 result includes a digest of the signed cohorts and verified file
 receipts. A missing receipt or a changed active reporter or file
-selection invalidates readiness. Under metadata topology protocol 275,
+selection invalidates readiness. Under metadata topology protocol 326,
 the administrative seal rechecks that evidence in the commit transaction
 and writes one immutable decision for the table. The decision commits
 the installed files and signed cohorts, so a retry can observe it after
@@ -9317,7 +9317,7 @@ local append reports an unknown outcome. The coordinator can request
 the active data endpoints for the exact enrolled roots in the same
 catalog lookup. It retries a write on another voter only when the
 transport proves it was never sent or the peer confirms it was never
-proposed. Metadata topology protocol 294 lets an administrator advance
+proposed. Metadata topology protocol 327 lets an administrator advance
 the installed table's grant revision with a compare-and-swap. Managed
 point operations re-resolve the current revision and update the mounted
 verifier without reopening its encrypted file. Earlier grants fail
@@ -9330,7 +9330,7 @@ requirements and revision in the same metadata cut as the destination.
 The user manager checks the live credential, account incarnation,
 table permission and required role membership under its mutation lock.
 The coordinator rejects identities with row filters until managed point
-operations can enforce those filters. Metadata topology protocol 277
+operations can enforce those filters. Metadata topology protocol 328
 lets an administrator promote the exact sealed installation from a
 reserved name to an active managed relation. The installation digest
 and namespace claim commit together. Managed coordinator operations
@@ -9391,7 +9391,7 @@ range reads retain the admitting credential and repeat the check before
 accepting each page. A local policy change during a read invalidates the
 result.
 
-Metadata protocol 355 requires live confirmation for managed document
+Metadata protocol 383 requires live confirmation for managed document
 point reads, writes and batches. Upgrade the coordinators and voters
 before activating it. Earlier protocols allow a grant already sent to
 another process to remain valid until expiry or an administrative
@@ -9607,7 +9607,7 @@ highlighted hits, generated MATCH results and two chained traversals.
 Reusing the key returned HTTP 401 before another model request. A new
 request authenticated as the owner still succeeded.
 
-From metadata protocol 354, relational routes add the current SQL
+From metadata protocol 382, relational routes add the current SQL
 catalog revision to the table's persisted grant counter. Both point and
 range coordinators and the data voter use the same rule. A role change
 invalidates previously issued SQL grants, including retained pages.
@@ -9897,7 +9897,7 @@ returns the next shard when work remains in that pass. Once metadata
 observes every required installation, the operation commits the seal and
 publishes the exact installation. A retry can finish from an existing seal
 and recover a published result without a new round of replica reports.
-Protocol 278 adds reservation admission for a durable SQL command. Metadata
+Protocol 329 adds reservation admission for a durable SQL command. Metadata
 checks the command's catalog and database identity and verifies that the
 command still owns the accepting lease before it stages a new reservation.
 An exact retry by the same SQL principal observes the original reservation
@@ -10214,7 +10214,7 @@ the policy digest. Make both named keys available on every prospective
 replica before enrolling. The replica selects them independently of the
 keyring defaults. Each owner checks the wrappers before it
 acknowledges installation, including when it resumes a file it already
-created. The option requires metadata decoder 324 and upgraded data owners.
+created. The option requires metadata decoder 357 and upgraded data owners.
 The macOS arm64 package with SHA-256 prefix `a13d48b78249` completed staged
 AES-256-GCM document enrollment after the issuing pgwire client disconnected.
 
@@ -10225,7 +10225,7 @@ stream at the selected Raft receipt. Before making the candidate available
 to the installer, it cold-opens it with both successor providers and checks
 the receipt, including its conditional outcome. Ordinary checkpoint
 recovery uses the receiving owner's configured providers. The explicit
-successor keys are a storage operation. Metadata decoder 325 can reserve
+successor keys are a storage operation. Metadata decoder 358 can reserve
 a rotation for an installed replica of a published managed table. The
 administrator binds the reservation to the digest of the signed installation proof,
 checkpoint term and index, manifest digest, and digest of both successor
@@ -10267,7 +10267,7 @@ rotation at the same checkpoint only for the same cut and manifest.
 Cold startup uses the recorded sequence to locate the generation and
 checks its authenticated wrappers before admitting the primary. A later
 selection must retain a valid rotation sequence and wrapping digest.
-Managed file installation requires topology protocol 340 and an enrolled
+Managed file installation requires topology protocol 368 and an enrolled
 ML-DSA-87 verifier. The replica owner signs the installation receipt with
 its Ed25519 store root and countersigns the commitment with ML-DSA-87.
 The rotation proof binds the live reporter, installed replica, reservation
@@ -10287,13 +10287,13 @@ after a committed metadata decision by opening the prepared generation
 and checking the cut and wrapping digest. A signed recovery lookup can
 also confirm cancellation and restore the exact predecessor selection. If
 the predecessor used the original local owner, recovery clears the
-selection record. Decoder 328 gives a rotation reservation a `resume_cutover`
+selection record. Decoder 361 gives a rotation reservation a `resume_cutover`
 option to authorize startup submission of a fenced cutover. The recovering owner reopens the candidate
 at the recorded Raft cut before signing. It uses the current reporter on
 the same enrolled physical root and the enrolled ML-DSA verifier when
 present. Startup reads metadata again before selecting the candidate. If
 the submit result is uncertain, the fence stays in place until that read
-confirms a decision. Decoder 329 lets a resumable reservation require a
+confirms a decision. Decoder 362 lets a resumable reservation require a
 durable selection acknowledgment with `confirm_selection`. Before
 mounting, the owner reopens the selected generation, verifies the
 wrapping digest and syncs the selection directory. It then signs the
@@ -10319,7 +10319,7 @@ enforces it during mount. The macOS arm64
 recovery runner at SHA-256 prefix `14fe78f9313b` rejected a missing local
 selection and a replayed selection from the same root. It reopened the
 committed generation and accepted a newer checkpoint with the same
-wrapping policy. Decoder 330 permits another rotation after the previous
+wrapping policy. Decoder 363 permits another rotation after the previous
 one has a signed selection acknowledgment. The successor reservation
 binds the predecessor sequence and the digest of its exact selection
 record. A pending or cancelled successor preserves the last committed
@@ -10334,7 +10334,7 @@ successful cutovers under different wrapping policies, with a cancelled
 reservation between them. It rejected an incorrect predecessor digest
 and snapshot rollback after advancing the committed policy.
 
-Decoder 331 adds the `live` reservation option. The managed-file sweep
+Decoder 364 adds the `live` reservation option. The managed-file sweep
 visits an opted-in reservation even when the running reporter already
 acknowledged installation. The storage owner checks only the candidate
 paths derived from the reserved cut and enrolled voters. It reopens an
@@ -10358,7 +10358,7 @@ verifiers or the cohort's retained policy requires it. The target checks
 that its local Raft state and membership still match before it fences,
 within one second of starting the probes. Two-voter, joint-consensus,
 and insufficient-quorum configurations defer the cutover.
-Decoder 332 lets a live reservation carry fingerprints of the successor
+Decoder 365 lets a live reservation carry fingerprints of the successor
 file and field wrapping key IDs. After authenticating a checkpoint
 transfer, the receiver compares its cut and sealed manifest with the
 reservation. It resolves both fingerprints in its configured keyrings
@@ -10368,7 +10368,7 @@ and cold-verifies an existing candidate on redelivery. A restarted reporter can 
 same enrolled physical root. Ordinary checkpoint recovery still runs if rotation
 preparation is deferred.
 
-Decoder 333 adds the node-local admin route
+Decoder 366 adds the node-local admin route
 `POST /admin/v1/raft/groups/{group_id}/replica-rotation`. Send it to the
 target data store with the normal admin credentials and the expected
 next sequence. The store ID fences requests routed to the wrong node.
@@ -10392,7 +10392,7 @@ an applied index beyond the current selected checkpoint. Cutover still
 requires the exact Raft state. If the replica advances beyond the reserved cut,
 cancellation and a new sequence are needed.
 
-Decoder 334 adds
+Decoder 367 adds
 `POST /admin/v1/raft/groups/{group_id}/replica-rotation/cancel`.
 Send the same target `store_id` and exact `sequence`. The request returns
 `202` with `rotation_cancelled` while recovery is pending. A retry returns
@@ -11473,7 +11473,7 @@ restores the historical verifier set for each side of the promotion using
 the approved checkpoint digest, even when the classical root is unchanged.
 
 The leader can compact the log for a stable multi-voter group once
-its local projection has applied protocol 120 and each voter advertises
+its local projection has applied protocol 123 and each voter advertises
 support for chunked transfer. Enroll each physical store root with
 `internal store-root proof` and submit its output once with
 `internal store-root enroll --file`. The proof command prepares a private
@@ -11522,7 +11522,7 @@ into fresh keyed Raft document and relational tables on encrypted APFS.
 Both cases passed cold reads after remounting the volume.
 
 A leader can compact a multi-voter log after its local projection has
-applied protocol 120 and all members of the stable voter set advertise
+applied protocol 123 and all members of the stable voter set advertise
 chunked transfer support. A term or configuration change invalidates
 that approval. A lagging voter may have missed the activation entry.
 The transfer binds the two enrolled roots, membership, table namespace
@@ -13630,7 +13630,7 @@ route. The destination install requires the private restore scope.
 commit to the generation proof across voter changes. Metadata checks the
 published job and current range before reserving a replacement. Ordinary
 routed plans omit the optional fields and retain their existing digest.
-Generation replacement requires catalog decoder 361 and a retained
+Generation replacement requires catalog decoder 389 and a retained
 majority advertising data capability 121 before the first seal. Capability
 121 requires protected snapshot transfer and does not change the stored
 batch version.
@@ -16612,7 +16612,7 @@ can sign a readiness receipt with the store root's Ed25519 and
 ML-DSA-87 keys. Verification requires both enrolled signatures from every
 assigned voter over the same policy, range, schema and placement versions.
 Changing any assignment invalidates the old set of receipts.
-Metadata decoder 308 can commit the verified plan through Raft. At
+Metadata decoder 341 can commit the verified plan through Raft. At
 application it reads the current range, table, voter assignments and
 enrollments from the same transaction. A stale or incomplete submission
 leaves the recorded readiness unchanged. Metadata snapshots retain the
@@ -16627,7 +16627,7 @@ its own linearizable catalog read before touching storage. The coordinator
 commits one complete range at a time and skips ranges whose admission is
 still current on retry.
 
-Metadata decoder 309 can reserve the initial table identity, range groups,
+Metadata decoder 342 can reserve the initial table identity, range groups,
 and enrolled voter rosters in private Raft records. Ordinary catalog and
 placement readers cannot see these records. The coordinator and each
 recipient can read a bounded preparation cut for the requested group.
@@ -16980,7 +16980,7 @@ A new voter can use the legacy cut for ordinary owners when an older
 metadata endpoint lacks the scoped request. A persisted restore
 checkpoint waits for metadata that can bind its exact admitted plan.
 
-With metadata decoder 320 activated, cancellation records the exact
+With metadata decoder 353 activated, cancellation records the exact
 unpublished reservation and destination key policy in metadata Raft.
 The record survives job expiry and metadata snapshot recovery. It
 closes ordinary preparation, mounting, replay and publication for that
@@ -17720,7 +17720,7 @@ original enrollment. A missing enrollment, a successor incarnation or a
 different verifier prevents recovery of that receipt. This test uses a
 generated catalog fixture.
 
-Decoder 353 binds schema validation initiated by a PostgreSQL command
+Decoder 381 binds schema validation initiated by a PostgreSQL command
 to that command's executor, principal, database and sequence. The
 [immutable plan](pkg/antfly/src/metadata/schema_validation/plan.zig)
 includes the fence in its digest. Dispatch compares the submitted
@@ -17729,7 +17729,7 @@ staging a new admission. An exact retry of accepted work can recover
 the recorded outcome after the command expires. Unfenced historical
 plans retain their original encoding and digest.
 
-Decoder 352 adds ML-DSA-87 to [schema validation receipts](pkg/antfly/src/metadata/schema_validation/attestation.zig).
+Decoder 380 adds ML-DSA-87 to [schema validation receipts](pkg/antfly/src/metadata/schema_validation/attestation.zig).
 Upgrade data owners before activating the policy. Preparation, native
 observation, Raft observation, snapshot parent and bootstrap use separate
 signature contexts. Bootstrap authenticates the enclosed preparation and
@@ -17737,7 +17737,7 @@ the outer certificate. Every new receipt requires both signatures and an
 enrolled ML-DSA-87 verifier. Rechecking an accepted classical observation at install
 or publish still checks live owner authority. A retained countersignature
 must verify if present. A snapshot carrying hybrid evidence requires
-decoder 352 or later, and a retained fenced plan requires 353.
+decoder 380 or later, and a retained fenced plan requires 381.
 
 The [packaged schema test](e2e/antfly/test_pgwire_replication.py) on
 stripped Debug CLI `a3d658151083` returned SQLSTATE `55000` for both
@@ -17954,7 +17954,7 @@ to read a separate classical receipt with its own enrollment. This uses
 a ledger fixture. Replacing the schema owner during pending validation
 in a packaged cluster remains a separate drill.
 
-Decoder 351 extends hybrid verification to all six logical capture
+Decoder 379 extends hybrid verification to all six logical capture
 families. Upgrade data owners before activating the decoder. The
 [receipt types](pkg/antfly/src/api/logical_replication_publisher_attestation.zig)
 use distinct ML-DSA-87 contexts for the observation, owner guard,
@@ -17978,10 +17978,10 @@ with their original Ed25519 proofs. It excludes the detached admission
 signatures so re-signing leaves the plan digest unchanged. Replay of
 an accepted plan does not require the current key to attest an old
 operation. A new receipt for a pending step uses the active policy.
-The metadata snapshot check rejects a restore that drops decoder 351
+The metadata snapshot check rejects a restore that drops decoder 379
 after activation.
 
-Decoder 350 adds ML-DSA-87 to [logical publication cleanup
+Decoder 378 adds ML-DSA-87 to [logical publication cleanup
 receipts](pkg/antfly/src/api/logical_replication_publisher_attestation.zig).
 Upgrade Raft data owners before activating that decoder. A data owner
 checks that the cleanup request is still authorized, then obtains the
@@ -17997,7 +17997,7 @@ action. A classical-only acknowledgment leaves cleanup pending.
 
 The cleanup journal retains the observation, so historical entries need
 no rewritten signatures. Enroll the replacement verifier and activate
-the decoder before handing collection work to a new owner. The QuePaxa catalog advertises decoder 359 and does not
+the decoder before handing collection work to a new owner. The QuePaxa catalog advertises decoder 387 and does not
 admit this command.
 
 Raft voters keep distinct physical root identities for the same capture.
@@ -18031,7 +18031,7 @@ the indeterminate rollback.
 
 At decoder 349 the packaged journal test enrolled
 a classical root, added its ML-DSA-87 verifier and confirmed activation of
-decoder 349. It prepared a published insert, withheld the second signer
+decoder 377. It prepared a published insert, withheld the second signer
 and rolled the transaction back. The pending purge referenced the prepared
 capture and survived a crash of both processes. Restoring the signer
 allowed the purge and marker clearance to finish. The test also required
@@ -18071,7 +18071,7 @@ stops enrollment. A cluster that supports key enrollment at 302 can stage
 the verifier and renew it after upgrading. QuePaxa still checks its own
 catalog command allowlist.
 
-Decoder 356 requires an ML-DSA-87 countersignature on fresh standalone
+Decoder 384 requires an ML-DSA-87 countersignature on fresh standalone
 native reporter registrations. Under the exclusive physical lease, startup
 enrolls the Ed25519 and ML-DSA-87 verifier together before the first
 registration. An existing classical enrollment can gain its first pin.
@@ -18123,7 +18123,7 @@ across distinct owners and an enrolled replacement voter on each backend.
 These results cover the local fixtures only.
 
 Upgrade native data owners to restore capability 6 before activating
-decoder 345. When an owner with an enrolled ML-DSA-87 key publishes
+decoder 373. When an owner with an enrolled ML-DSA-87 key publishes
 a native foreign-key parent or source receipt, metadata requires a
 countersignature over its signed commitment. This includes initial parent
 publication and table retirement. An older reporter can still read its
@@ -18134,7 +18134,7 @@ owner, boot and enrolled key in the accepting transaction. A retry can
 re-attest the same physical effect without changing the generation digest.
 Raft positions keep their existing representation.
 
-At decoder 346 a single unlogged child can retire its old read layout
+At decoder 374 a single unlogged child can retire its old read layout
 in the same catalog transaction that records the final foreign-key
 coverage acknowledgment. Metadata checks the locked table and range
 definitions, the child installation receipt and the full parent roster.
@@ -18142,7 +18142,7 @@ A changed owner, an earlier migration or an independent index change
 precludes this path. Raft placement progress still governs replicated
 table layouts.
 
-Decoder 347 adds a durable metadata decision for activation pages that
+Decoder 375 adds a durable metadata decision for activation pages that
 span multiple tables and include an unlogged participant. Each page
 pins its participants' generation and schema version. Only the current
 locked child can admit backfill against a transitioning read layout.
@@ -18150,7 +18150,7 @@ The registry records the prepared decision before commit and retains
 the participants until delivery completes. A single native table still
 uses its local atomic write.
 
-Decoder 348 and data owner capability 7 support inline foreign keys on
+Decoder 376 and data owner capability 7 support inline foreign keys on
 a single unlogged child. Upgrade the metadata voters and learners and
 the selected data owner before creating the table. Enrollment negotiates
 the decoder and the registered owner must advertise the capability.
@@ -18219,7 +18219,7 @@ Arbitrary endpoint forwarding, interrupted validation and rolling upgrades
 still need qualification. Use upgraded data and metadata members for
 cross-owner recovery.
 
-Decoder 349 adds recovery for an unpublished unlogged child when the
+Decoder 377 adds recovery for an unpublished unlogged child when the
 child and every parent lost their images on the same owner. Upgrade the
 data owner and metadata members before relying on automatic cancellation.
 The [owner](pkg/antfly/src/data/runtime.zig) submits a cancellation bound
@@ -18229,7 +18229,7 @@ checks the current registration, recovering boot, sealed reservation and
 each parent lifetime in the same transaction. A clean boot, surviving
 parent, different owner or partition birth cannot use this path.
 
-Decoder 357 extends private child recovery to surviving unlogged parents
+Decoder 385 extends private child recovery to surviving unlogged parents
 on other owners. Upgrade all data owners and metadata voters before
 using this path. The sealed plan determines which ranges require remote
 receipts. While any are outstanding, metadata keeps the job in
@@ -18245,7 +18245,7 @@ can release its barrier only for the same fence and transitions.
 Metadata verifies the signed receipt against the current parent boot,
 owner binding and enrolled verification policy for every remote range.
 
-Decoder 358 handles a remote unlogged parent that also crashed. Upgrade
+Decoder 386 handles a remote unlogged parent that also crashed. Upgrade
 all participating owners and metadata voters before using this path.
 For the next pending parent, the recovering child proposes the signed
 image digest, table ID, boot generation and claim digest. Metadata
@@ -18293,7 +18293,7 @@ child remains accessible with its constraint enforced.
 The [QuePaxa catalog](pkg/antfly/src/metadata/quepaxa_catalog_http.zig)
 admits a single unlogged child after membership activation of decoder
 348. It advertises the matching store registration capability separately
-from the general DDL version. Loss cancellation requires decoder 349 for
+from the general DDL version. Loss cancellation requires decoder 377 for
 one owner and 357 for surviving remote parents. These versions leave the
 restore command ceiling unchanged. Upgrade the catalog
 voters and re-register the data owner before creating these tables.
@@ -18373,7 +18373,7 @@ Raft runs of the mixed-parent scenario passed in 63.73, 79.85 and
 recovery deadline. These runs do not cover failure before the signed
 binding is accepted or a rolling upgrade during recovery.
 
-At topology version 343, an enrolled Raft or native physical root must countersign
+At topology version 371, an enrolled Raft or native physical root must countersign
 new [relational index publication acknowledgments](pkg/antfly/src/metadata/relational_index/publication.zig)
 with ML-DSA-87. The signature binds the Ed25519 receipt commitment, the
 enrolled key fingerprint and the digest of the canonical receipt and
@@ -18421,7 +18421,7 @@ of the standalone proof paths and deployed peer transport remains open.
 
 Native SQL relation initialization, empty replacement and adoption use
 [version 2 bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig)
-when metadata has activated topology version 342, the store reports native
+when metadata has activated topology version 370, the store reports native
 restore capability 5 and the physical root has enrolled its ML-DSA-87 key.
 Re-enroll roots staged during a rolling upgrade to advance activation.
 The first accepted hybrid binding pins the requirement for that store
@@ -18579,7 +18579,7 @@ verification. It does not rotate the WAL key. Signed SQL group reports
 and ordinary Raft inventory updates share one publication cursor. A
 directly consecutive signed update for a separate group can preserve the
 previous inventory base. QuePaxa can use complete WAL history before
-protocol 119 enables protected native snapshots. A mandatory snapshot
+protocol 122 enables protected native snapshots. A mandatory snapshot
 still requires an available protected image. This drill keeps metadata
 membership and software versions fixed.
 
@@ -19800,7 +19800,7 @@ Upgrades preserve upstream data Raft protocols 80 through 82 for split
 finalization acknowledgments, cancellation, and destination apply results.
 Protocols 83–86 add OCR recovery, visual descriptions, caption selection
 and content-aware OCR. Protocol 87 carries ordered seed effects. Context
-and artifact gates begin at protocol 98. Versions 88 through 97
+and artifact gates begin at protocol 104. Versions 88 through 97
 are reserved for advertisements from draft builds. Draft encryption
 protocols are unsupported as migration sources.
 

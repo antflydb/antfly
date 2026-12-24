@@ -1237,7 +1237,7 @@ pub const BoundTableWriteSource = struct {
         metric_name: []const u8,
         action: []const u8,
     ) !?db_mod.types.GraphMetricStatus {
-        return try graphMetricActionWithCancellation(ptr, alloc, table_name, index_name, metric_name, action, .none);
+        return try graphMetricActionWithCancellation(ptr, alloc, table_name, index_name, metric_name, action, null, .none);
     }
 
     pub fn graphMetricActionWithCancellation(
@@ -1247,11 +1247,13 @@ pub const BoundTableWriteSource = struct {
         index_name: []const u8,
         metric_name: []const u8,
         action: []const u8,
+        control: ?db_mod.types.GraphMetricControl,
         cancellation: db_mod.types.CancellationToken,
     ) !?db_mod.types.GraphMetricStatus {
         const self: *BoundTableWriteSource = @ptrCast(@alignCast(ptr));
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         if (cancellation.isCancelled()) return error.Canceled;
+        if (control) |decision| return try (try self.activeDb()).applyGraphMetricControl(alloc, index_name, metric_name, decision);
         return try applyGraphMetricActionToDb(alloc, try self.activeDb(), index_name, metric_name, action);
     }
 

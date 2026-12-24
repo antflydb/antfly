@@ -2039,14 +2039,17 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         var txn_id: db_types.TxnId = undefined;
         _ = std.fmt.hexToBytes(&txn_id, txn_value.string) catch return error.InvalidBatchRequest;
         const external_history_begin = std.mem.eql(u8, phase_value.string, "external_begin_completion_v1");
-        const external_history_prepare = std.mem.eql(u8, phase_value.string, "external_prepare_completion_v1");
+        const dag_history_source = std.mem.eql(u8, phase_value.string, "external_prepare_dag_source_completion_v1");
+        const dag_history_authority = std.mem.eql(u8, phase_value.string, "external_prepare_dag_authority_completion_v1");
+        const external_history_prepare = dag_history_source or dag_history_authority or std.mem.eql(u8, phase_value.string, "external_prepare_completion_v1");
         const external_vote_admitted_at_ns = if (object.get("external_vote_admitted_at_ns")) |admission_value| admitted: {
             if (!external_history_prepare) return error.InvalidBatchRequest;
             const admitted = try parseInternalU64(admission_value);
             if (admitted == 0) return error.InvalidBatchRequest;
             break :admitted admitted;
         } else 0;
-        const external_history_resolve = std.mem.eql(u8, phase_value.string, "external_resolve_completion_v1");
+        const dag_history_resolve = std.mem.eql(u8, phase_value.string, "external_resolve_dag_completion_v1");
+        const external_history_resolve = dag_history_resolve or std.mem.eql(u8, phase_value.string, "external_resolve_completion_v1");
         const revision_begin = std.mem.eql(u8, phase_value.string, "external_begin_revisions_v1") or
             (external_history_begin and object.contains("document_revision_scope"));
         const external_begin = external_history_begin or revision_begin or std.mem.eql(u8, phase_value.string, "external_begin_v1");
@@ -2059,11 +2062,11 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             defer parsed.deinit();
             break :upload parsed.value;
         } else null;
-        const dag_provisional = std.mem.eql(u8, phase_value.string, "external_prepare_dag_source_v1");
+        const dag_provisional = dag_history_source or std.mem.eql(u8, phase_value.string, "external_prepare_dag_source_v1");
         const journaled_dag_authority = std.mem.eql(u8, phase_value.string, "external_prepare_dag_authority_journal_v1");
-        const external_dag_authority = journaled_dag_authority or std.mem.eql(u8, phase_value.string, "external_prepare_dag_authority_v1");
+        const external_dag_authority = dag_history_authority or journaled_dag_authority or std.mem.eql(u8, phase_value.string, "external_prepare_dag_authority_v1");
         const external_prepare = external_dag_authority or dag_provisional or dag_seal or external_history_prepare or std.mem.eql(u8, phase_value.string, "external_prepare_v1") or std.mem.eql(u8, phase_value.string, "external_prepare_ranges_v1");
-        const dag_resolve = std.mem.eql(u8, phase_value.string, "external_resolve_dag_v1");
+        const dag_resolve = dag_history_resolve or std.mem.eql(u8, phase_value.string, "external_resolve_dag_v1");
         if (dag_resolve != object.contains("dag_source_acceptances")) return error.InvalidBatchRequest;
         const dag_publication_cycle = std.mem.eql(u8, phase_value.string, "external_resolve_dag_cycle_v1");
         const dag_abort_upload_phase = std.mem.eql(u8, phase_value.string, "external_resolve_dag_abort_upload_v1");
@@ -2316,7 +2319,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             if (dag_resolve) {
                 const evidence = object.get("dag_source_acceptances").?;
                 if (status != .committed or evidence != .array or evidence.array.items.len == 0 or evidence.array.items.len > 64 or
-                    completion_owner != null or out.req.restore_staging_scope != null) return error.InvalidBatchRequest;
+                    out.req.restore_staging_scope != null) return error.InvalidBatchRequest;
                 out.dag_source_acceptances = std.json.parseFromValue([]const db_types.DagSourceAcceptance, alloc, evidence, .{ .allocate = .alloc_always }) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     return error.InvalidBatchRequest;
@@ -3388,7 +3391,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     prepare.completion_owner != null or prepare.publication_capture != null or prepare.replication_source_permit != null))
                     return error.InvalidBatchRequest;
                 if (prepare.dag_source_provisional and (prepare.external_decision_owner == null or prepare.external_activation or
-                    prepare.dag_source_seal_version != null or prepare.dag_domains.len != 0 or prepare.completion_owner != null or
+                    prepare.dag_source_seal_version != null or prepare.dag_domains.len != 0 or
                     prepare.publication_capture != null or prepare.replication_source_permit != null or req.restore_staging_scope != null))
                     return error.InvalidBatchRequest;
                 if (prepare.external_vote_admitted_at_ns != 0 and (prepare.external_decision_owner == null or prepare.completion_owner == null or prepare.external_activation)) return error.InvalidBatchRequest;
@@ -3414,7 +3417,9 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     if (owner.topology_epoch != prepare.topology_epoch) return error.InvalidBatchRequest;
                 }
                 const txn_hex = std.fmt.bytesToHex(prepare.txn_id, .lower);
-                try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"topology_epoch\":\"{d}\"", .{ if (prepare.dag_authority_journal) "external_prepare_dag_authority_journal_v1" else if (prepare.dag_source_seal_version != null) "external_prepare_dag_seal_v1" else if (prepare.dag_source_provisional) "external_prepare_dag_source_v1" else if (prepare.dag_domains.len != 0) (if (prepare.external_decision_owner != null) "external_prepare_dag_authority_v1" else "prepare_dag_v1") else if (prepare.external_decision_owner != null) (if (prepare.completion_owner != null) "external_prepare_completion_v1" else if (req.range_guards.len != 0) "external_prepare_ranges_v1" else "external_prepare_v1") else if (prepare.legacy_producer) (if (prepare.completion_owner != null) "prepare_legacy_completion_v1" else "prepare_legacy_v1") else if (prepare.ordinary_producer) (if (prepare.completion_owner != null) "prepare_ordinary_completion_v1" else "prepare_ordinary_v1") else if (prepare.source_scope != null) "prepare_source_scope_v1" else if (prepare.source_checkpoint != null and prepare.source_checkpoint.?.receipt_window != 0) "prepare_source_checkpoint_v2" else if (prepare.source_checkpoint != null) "prepare_source_checkpoint_v1" else if (prepare.source_purpose != null) "prepare_source_completion_v1" else if (prepare.completion_owner != null) "prepare_completion_v1" else if (req.range_guards.len != 0) "prepare_ranges_v1" else "prepare", &txn_hex, prepare.topology_epoch });
+                const dag_source_phase = if (prepare.completion_owner != null) "external_prepare_dag_source_completion_v1" else "external_prepare_dag_source_v1";
+                const dag_authority_phase = if (prepare.completion_owner != null) "external_prepare_dag_authority_completion_v1" else "external_prepare_dag_authority_v1";
+                try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"topology_epoch\":\"{d}\"", .{ if (prepare.dag_authority_journal) "external_prepare_dag_authority_journal_v1" else if (prepare.dag_source_seal_version != null) "external_prepare_dag_seal_v1" else if (prepare.dag_source_provisional) dag_source_phase else if (prepare.dag_domains.len != 0) (if (prepare.external_decision_owner != null) dag_authority_phase else "prepare_dag_v1") else if (prepare.external_decision_owner != null) (if (prepare.completion_owner != null) "external_prepare_completion_v1" else if (req.range_guards.len != 0) "external_prepare_ranges_v1" else "external_prepare_v1") else if (prepare.legacy_producer) (if (prepare.completion_owner != null) "prepare_legacy_completion_v1" else "prepare_legacy_v1") else if (prepare.ordinary_producer) (if (prepare.completion_owner != null) "prepare_ordinary_completion_v1" else "prepare_ordinary_v1") else if (prepare.source_scope != null) "prepare_source_scope_v1" else if (prepare.source_checkpoint != null and prepare.source_checkpoint.?.receipt_window != 0) "prepare_source_checkpoint_v2" else if (prepare.source_checkpoint != null) "prepare_source_checkpoint_v1" else if (prepare.source_purpose != null) "prepare_source_completion_v1" else if (prepare.completion_owner != null) "prepare_completion_v1" else if (req.range_guards.len != 0) "prepare_ranges_v1" else "prepare", &txn_hex, prepare.topology_epoch });
                 if (prepare.ordinary_producer) try writer.writeAll(",\"ordinary_producer\":true");
                 if (prepare.legacy_producer) try writer.writeAll(",\"legacy_producer\":true");
                 if (prepare.completion_owner) |owner| try writer.print(",\"completion_owner\":{f}", .{std.json.fmt(owner, .{})});
@@ -3434,7 +3439,9 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     try writer.print(",\"dag_source_seal_version\":\"{d}\"", .{version});
                 }
                 if (prepare.dag_domains.len != 0) {
-                    if (prepare.dag_domains.len > 64 or req.restore_staging_scope != null) return error.InvalidBatchRequest;
+                    if (prepare.dag_domains.len > 64 or req.restore_staging_scope != null or
+                        (prepare.completion_owner != null and prepare.external_decision_owner == null))
+                        return error.InvalidBatchRequest;
                     try writer.print(",\"domains\":{f}", .{std.json.fmt(prepare.dag_domains, .{ .emit_strings_as_arrays = true })});
                 }
             },
@@ -3455,7 +3462,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
                     return error.InvalidBatchRequest;
                 if (dag_resolve and (resolve.dag_source_acceptances.len > 64 or resolve.status != .committed or
-                    resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
+                    resolve.external_decision_owner == null or req.restore_staging_scope != null))
                     return error.InvalidBatchRequest;
                 if (resolve.external_decision_owner != null and (resolve.source_purpose != null or resolve.source_scope != null)) return error.InvalidBatchRequest;
                 try validateSourceCompletionPurpose(resolve.source_purpose, resolve.completion_owner);
@@ -3473,7 +3480,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     if (resolve.status == .pending or resolve.commit_version == 0) return error.InvalidBatchRequest;
                 }
                 try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"status\":{f},\"commit_version\":\"{d}\"", .{
-                    if (resolve.dag_authority_terminal_journal) "external_resolve_dag_authority_journal_v1" else if (resolve.dag_abort_upload != null) "external_resolve_dag_abort_upload_v1" else if (resolve.dag_publication_cycle) "external_resolve_dag_cycle_v1" else if (dag_resolve) "external_resolve_dag_v1" else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
+                    if (resolve.dag_authority_terminal_journal) "external_resolve_dag_authority_journal_v1" else if (resolve.dag_abort_upload != null) "external_resolve_dag_abort_upload_v1" else if (resolve.dag_publication_cycle) "external_resolve_dag_cycle_v1" else if (dag_resolve) (if (resolve.completion_owner != null) "external_resolve_dag_completion_v1" else "external_resolve_dag_v1") else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
                 });
                 if (resolve.dag_abort_upload) |upload| try writer.print(",\"dag_abort_upload\":{f}", .{std.json.fmt(upload, .{})});
                 if (dag_resolve) try writer.print(",\"dag_source_acceptances\":{f}", .{std.json.fmt(resolve.dag_source_acceptances, .{ .emit_strings_as_arrays = true })});
@@ -5255,6 +5262,10 @@ pub fn completionPrepareInput(a: std.mem.Allocator, request: db_types.BatchReque
         input.transaction.?.prepare.external_vote_admitted_at_ns = 0;
         input.transaction.?.prepare.publication_capture = null;
         input.transaction.?.prepare.document_revision_handoff = null;
+        // Graph votes are authorized against the sealed source packets.
+        // The retained-history admission binds the immutable row input.
+        input.transaction.?.prepare.dag_source_provisional = false;
+        input.transaction.?.prepare.dag_domains = &.{};
         input.trigger_preparation_proof = "";
         input.trigger_preparation_group_id = 0;
         input.trigger_preparation_command_digest = null;
@@ -5713,7 +5724,7 @@ test "completion begin wire scoped source phases retain attempts and reject down
     try std.testing.expectError(error.SourceTransactionIdentityConflict, encodeBatchRequest(a, changed));
 }
 
-test "external completion wire preserves both authorities and rejects downgrade" {
+test "completion begin wire and external DAG votes preserve both authorities and reject downgrade" {
     const a = std.testing.allocator;
     const completion = @import("../storage/transaction_completion.zig");
     const owner: completion.RoutedOwner = .{
@@ -5735,6 +5746,12 @@ test "external completion wire preserves both authorities and rejects downgrade"
     const external_input = try completionPrepareInput(a, external_prepare);
     defer a.free(external_input);
     try std.testing.expectEqualStrings(input, external_input);
+    var dag_source = external_prepare;
+    dag_source.transaction.?.prepare.dag_source_provisional = true;
+    dag_source.transaction.?.prepare.external_vote_admitted_at_ns = 150;
+    const dag_input = try completionPrepareInput(a, dag_source);
+    defer a.free(dag_input);
+    try std.testing.expectEqualStrings(input, dag_input);
     const members = [_]completion.Participant{.{ .namespace = owner.namespace, .owner_fence = owner.digest(), .input_digest = completion.preparedInputDigest(owner.namespace, input), .roles = completion.Roles.effects, .locator = "table2:00000004:docs:2", .routed_owner = owner }};
     const admission: completion.Admission = .{
         .version = completion.physical_participant_version,
@@ -5764,7 +5781,16 @@ test "external completion wire preserves both authorities and rejects downgrade"
         .completion_owner = owner,
         .external_decision_owner = external,
     } } };
-    for ([_]db_types.BatchRequest{ begin, external_prepare, resolve }, [_][]const u8{ "begin", "prepare", "resolve" }) |request, phase| {
+    const vote = db_types.DagDomainPrepare.fromSourceEffects(@splat(5), 1, 2, id, @splat(6), &.{});
+    var dag_authority = external_prepare;
+    dag_authority.writes = &.{};
+    dag_authority.transaction.?.prepare.dag_domains = &.{vote};
+    var unbound_vote = dag_authority;
+    unbound_vote.transaction.?.prepare.external_decision_owner = null;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, unbound_vote));
+    var dag_resolve = resolve;
+    dag_resolve.transaction.?.resolve.dag_source_acceptances = &.{.{ .vote = vote }};
+    for ([_]db_types.BatchRequest{ begin, external_prepare, resolve, dag_source, dag_authority, dag_resolve }, [_][]const u8{ "begin", "prepare", "resolve", "prepare_dag_source", "prepare_dag_authority", "resolve_dag" }) |request, phase| {
         const tag = try std.fmt.allocPrint(a, "external_{s}_completion_v1", .{phase});
         defer a.free(tag);
         const old = try std.fmt.allocPrint(a, "external_{s}_v1", .{phase});

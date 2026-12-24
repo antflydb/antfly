@@ -303,6 +303,7 @@ pub const ResolvedTable = struct {
     logical_relation_id: ?u64 = null,
     sql_incoming_foreign_keys: ?QualifiedIncomingForeignKeys = null,
     sql_trigger_functions_active: bool = false,
+    sql_publication_capture: bool = false,
     sql_persistence: ?RelationPersistence.Descriptor = null,
     native_service: ?ServiceOwner = null,
     table_id: u64,
@@ -327,11 +328,13 @@ pub const ResolvedTable = struct {
         if (self.sql_persistence) |descriptor| try descriptor.requireConnectionOwner(owner);
     }
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        if (self.restored_document_version != 0) {
+        if (self.restored_document_version != 0 or self.sql_publication_capture) {
             try jw.beginObject();
-            inline for (comptime std.meta.fieldNames(@This())) |name| {
-                try jw.objectField(name);
-                try jw.write(@field(self, name));
+            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+                if (!std.mem.eql(u8, field, "sql_publication_capture") or self.sql_publication_capture) {
+                    try jw.objectField(field);
+                    try jw.write(@field(self, field));
+                }
             }
             return jw.endObject();
         }
@@ -365,7 +368,7 @@ pub const ResolvedTable = struct {
             try value.validate(self);
             break :family try value.clone(alloc);
         } else null;
-        return .{ .managed_relational = managed, .restored_document_version = self.restored_document_version, .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
+        return .{ .managed_relational = managed, .restored_document_version = self.restored_document_version, .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_publication_capture = self.sql_publication_capture, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
     }
 
     pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
@@ -2561,7 +2564,7 @@ pub fn httpStatus(err: anyerror) u16 {
         error.InvalidSuccessorPlan, error.InvalidSuccessorReadiness => 400,
         error.ConflictingSuccessorPlan, error.SuccessorPlanNotApplied, error.IncompleteSuccessorReadiness, error.ConflictingSuccessorReadiness, error.SuccessorPlacementChanged => 409,
         error.SuccessorReadinessNotApplied => 503,
-        error.SqlInvalidParameterValue, error.SqlWrongObjectType, error.SqlAmbiguousFunction => 400,
+        error.SqlInvalidParameterValue, error.SqlWrongObjectType, error.SqlAmbiguousFunction, error.UnsupportedSqlShape => 400,
         error.SqlUndefinedProcedure => 404,
         error.CatalogSourceUntracked => 409,
         error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.ScopeRetirementChanged, error.SequenceAdmissionConflict => 409,
@@ -2584,15 +2587,15 @@ pub fn httpStatus(err: anyerror) u16 {
         error.InvalidNativePrimaryReadiness => 400,
         error.Forbidden, error.StoredDestinationAuthorizationRevoked => 403,
         error.InvalidInitialFkRetirementSignature, error.InitialFkRetirementSigningKeyUnavailable => 403,
-        error.StoreRootEnrollmentChanged, error.ResolverCurationConflict, error.IndexOwnerReceiptChanged => 409,
+        error.StoreRootEnrollmentChanged, error.StoreRootHasRaftPlacements, error.ResolverCurationConflict, error.IndexOwnerReceiptChanged => 409,
         error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated, error.IncompleteCheckpointActivation => 409,
         error.CheckpointLeaderUnavailable => 503,
         error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier => 400,
         error.InvalidIndexOwnerReceipt => 400,
         error.InvalidStoreRootEnrollment, error.InvalidInitialFkRetirementAck => 400,
         error.InitialChildRootReceiptChanged, error.InitialFkRetirementReporterChanged, error.InitialFkRetirementWorkChanged, error.InitialFkRetirementPublicationChanged, error.InitialFkRetirementReservationChanged => 409,
-        error.UnsupportedOperation, error.MetadataIncarnationUnavailable, error.InvalidMetadataIncarnation, error.MetadataIncarnationMismatch, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.ResourceTemporarilyUnavailable => 503,
-        error.MetadataMutationOutcomeUnknown, error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.Timeout, error.Cancelled, error.Canceled, error.DeadlineExceeded => 503,
+        error.UnsupportedOperation, error.MetadataIncarnationUnavailable, error.InvalidMetadataIncarnation, error.MetadataIncarnationMismatch, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.MetadataLinearizableReadTimeout, error.ResourceTemporarilyUnavailable => 503,
+        error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.Timeout, error.Cancelled, error.Canceled, error.DeadlineExceeded => 503,
         else => 500,
     };
 }
@@ -2601,14 +2604,14 @@ pub fn httpStatus(err: anyerror) u16 {
 /// mutation outcome. Unknown/committed responses must never become retryable
 /// admission failures merely because their bodies resemble these names.
 pub fn definiteNamingError(status: u16, body: []const u8) ?anyerror {
-    inline for (.{ error.CatalogAlreadyExists, error.TableAlreadyExists, error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.CatalogOccupancyNotReady, error.UndefinedColumn, error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced, error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
+    inline for (.{ error.CatalogAlreadyExists, error.TableAlreadyExists, error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.CatalogOccupancyNotReady, error.UndefinedColumn, error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced, error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.DatabaseNotEmpty, error.NamespaceNotEmpty, error.TablespaceInUse, error.ProtectedCatalogResource, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
         if (status == httpStatus(err) and std.mem.eql(u8, body, @errorName(err))) return err;
     }
     return null;
 }
 
 test "system catalog definite naming diagnostics require exact status and error identity" {
-    inline for (.{ error.CatalogAlreadyExists, error.TableAlreadyExists, error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.CatalogOccupancyNotReady, error.UndefinedColumn, error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced, error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
+    inline for (.{ error.CatalogAlreadyExists, error.TableAlreadyExists, error.SqlIndexAlreadyExists, error.SqlConstraintAlreadyExists, error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.ProgramLimitExceeded, error.CatalogOccupancyNotReady, error.UndefinedColumn, error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive, error.ForeignKeyReferenced, error.DatabaseNotFound, error.NamespaceNotFound, error.TablespaceNotFound, error.DatabaseNotEmpty, error.NamespaceNotEmpty, error.TablespaceInUse, error.ProtectedCatalogResource, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
         try std.testing.expectEqual(err, definiteNamingError(httpStatus(err), @errorName(err)).?);
         try std.testing.expect(definiteNamingError(200, @errorName(err)) == null);
     }

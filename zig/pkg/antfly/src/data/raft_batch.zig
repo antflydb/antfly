@@ -188,11 +188,13 @@ fn encodeWithStorageOwnerDescriptorOwned(
     if (internal_batch_forwarding.graphTransactionProtocol(req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
     }
-    if (req.replicationSourcePermit() != null and protocol_version < @import("../common/data_raft_protocol.zig").batch_replication_source_prepare_protocol_version)
-        return error.UnsupportedRaftBatchProtocolVersion;
-    if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, req)) |required| if (protocol_version < required)
-        return error.UnsupportedRaftBatchProtocolVersion;
     if (@import("../common/data_raft_protocol.zig").contextArtifactProtocolVersion(req)) |required| {
+        if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
+    }
+    if (@import("../common/data_raft_protocol.zig").replicationSourceProtocol(req)) |required| {
+        if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
+    }
+    if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
     }
     if (purpose == .proposal and req.commit_requires == .direct_enrichments and req.prepared_enrichments_json == null)
@@ -374,8 +376,9 @@ fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedRepli
     if (internal_batch_forwarding.graphTransactionProtocol(batch.req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
     }
-    if (batch.req.replicationSourcePermit() != null and protocol_version < @import("../common/data_raft_protocol.zig").batch_replication_source_prepare_protocol_version)
-        return error.UnsupportedRaftBatchProtocolVersion;
+    if (@import("../common/data_raft_protocol.zig").replicationSourceProtocol(batch.req)) |required| {
+        if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
+    }
     if (batch.req.transaction) |transaction| {
         if (transaction == .prepare and transaction.prepare.publication_capture != null and protocol_version < @import("../common/data_raft_protocol.zig").batch_publication_capture_protocol_version)
             return error.UnsupportedRaftBatchProtocolVersion;

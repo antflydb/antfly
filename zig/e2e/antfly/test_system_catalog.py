@@ -18,13 +18,17 @@
 import hashlib
 import json
 import os
+import shutil
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import pytest
 import requests
@@ -32,17 +36,33 @@ from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     E2E_BACKUP_CONNECTION,
     internal_service_headers,
+    setting_authority_header,
 )
-from helpers import wait_until
+from helpers import execute_distributed_sql as _execute_distributed_sql
+from helpers import (
+    read_committed_document,
+    retryable_precommit_read,
+    wait_for_ddl_restore,
+    wait_until,
+)
 from test_backup_restore import (
+    _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
+    _precommit_batch_retry_delay,
     _quepaxa_backend,
     _replication_backends,
+    _seed_cluster_docs_when_writable,
+    _wait_for_terminal_restore_job,
     both_replication_backends,
 )
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+from test_cdc import pg_cdc_source as _pg_cdc_source
+from test_online_merge_recovery import wait_for_constraint_activation
+from test_relational_integrity_recovery import policy_credentials as _policy_credentials
 
 three_by_three_backup_cluster = _cluster_fixture
+policy_credentials = _policy_credentials
+pg_cdc_source = _pg_cdc_source
 
 
 def _committed_sql_catalog_receipt(cluster, session, origin, token):
@@ -61,38 +81,6 @@ def _committed_sql_catalog_receipt(cluster, session, origin, token):
 
     result = wait_until(outcome, timeout_s=45)
     assert result, cluster.debug_logs()
-    return result
-
-
-def _execute_distributed_sql(cluster, session, origin, statement):
-    def submit_once():
-        response = session.post(
-            origin + "/sql", json={"statement": statement}, timeout=20
-        )
-        if response.status_code == 503:
-            diagnostic = response.json()
-            message = diagnostic.get("message", "")
-            unavailable_read = statement.startswith("SELECT ") and message.startswith(
-                "A consistent SQL statement read is temporarily unavailable."
-            )
-            unavailable_ddl = message.startswith(
-                "The relation catalog publication is not ready to authorize "
-                "this DDL. No schema change was admitted."
-            )
-            if (
-                diagnostic.get("code") == "53300"
-                and diagnostic.get("retryable") is True
-                and (unavailable_read or unavailable_ddl)
-            ):
-                return None
-        assert response.ok, (
-            f"{statement}: {response.status_code} {response.text}\n"
-            f"{cluster.debug_logs()}"
-        )
-        return response.json()
-
-    result = wait_until(submit_once, timeout_s=30)
-    assert result, (statement, cluster.debug_logs())
     return result
 
 
@@ -122,29 +110,43 @@ def test_distributed_catalog_renames_preserve_table_identity(
 
         database_id = post(database, {}).json()["database_id"]
         namespace_id = post(namespace, {}).json()["namespace_id"]
-        created = post(source, {"num_shards": 2}).json()
+        created = _create_cluster_table_when_admitted(
+            cluster, session, "events", {"num_shards": 2}, namespace_path=namespace
+        )
         assert len(created["shards"]) == 2
 
         def write_row(path, key, row):
-            response = session.post(
-                writer + path + "/batch",
-                json={"inserts": {key: row}, "sync_level": "full_index"},
-                timeout=10,
-            )
-            if (
-                response.status_code == 503
-                and response.text.strip() == "write unavailable"
-            ):
-                return False
-            assert response.ok, (
+            deadline = time.monotonic() + 30
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    pytest.fail(
+                        f"Batch admission deadline expired for {key}\n{cluster.debug_logs()}"
+                    )
+                # Never send an anonymous write again after a transport failure
+                # or an ambiguous reply. Only retry proven non-admission.
+                response = session.post(
+                    writer + path + "/batch",
+                    json={"inserts": {key: row}, "sync_level": "full_index"},
+                    timeout=min(10, remaining),
+                )
+                if response.ok:
+                    return
+                delay = _precommit_batch_retry_delay(response)
+                if (
+                    response.status_code == 503
+                    and response.text.strip() == "write unavailable"
+                ):
+                    delay = 0.25
+                if delay is None or delay >= deadline - time.monotonic():
+                    break
+                time.sleep(delay)
+            pytest.fail(
                 f"{response.status_code} {response.text}\n{cluster.debug_logs()}"
             )
-            return True
 
         for key, row in rows.items():
-            assert wait_until(
-                lambda: write_row(source, key, row), timeout_s=30, interval_s=0.25
-            ), cluster.debug_logs()
+            write_row(source, key, row)
         post(source + "/rename", {"name": "logs"})
         for statement in (
             "ALTER TABLE serving.logs RENAME TO archive",
@@ -205,9 +207,9 @@ def test_distributed_catalog_renames_preserve_table_identity(
             process.kill()
             process.wait(timeout=10)
         for base in cluster.data_api_urls[:2]:
-            assert wait_until(lambda: renamed_row_visible(base), timeout_s=30), (
-                cluster.debug_logs()
-            )
+            assert wait_until(
+                lambda base=base: renamed_row_visible(base), timeout_s=30
+            ), cluster.debug_logs()
             database_status = session.get(base + renamed_database, timeout=5)
             database_status.raise_for_status()
             assert database_status.json()["database_id"] == database_id
@@ -226,17 +228,153 @@ def test_distributed_catalog_renames_preserve_table_identity(
         assert result["table"] == f"{db}_renamed.reports.archive"
         assert {hit["_id"] for hit in result["hits"]["hits"]} == rows.keys()
         rows["0:event"] = {"title": "after rename"}
-        assert wait_until(
-            lambda: write_row(target, "0:event", rows["0:event"]),
-            timeout_s=30,
-            interval_s=0.25,
-        ), cluster.debug_logs()
+        write_row(target, "0:event", rows["0:event"])
         assert wait_until(
             lambda: renamed_row_visible(cluster.data_api_urls[1]), timeout_s=30
         ), cluster.debug_logs()
 
 
 @both_replication_backends
+def test_distributed_graph_and_saved_source_survive_cold_catalog(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer, reader = cluster.data_api_urls[:2]
+    graph_path = "/graphs/catalog_graph"
+    source_path = "/sources/catalog_source"
+    table = "catalog_graph_rows"
+    archive = "catalog_archive_rows"
+    source = {"union": [{"table": table}, {"table": archive}]}
+    definition = {"labels": [{"name": "Document", "table": table}], "relationships": []}
+    replacement = {"labels": [{"name": "Article", "table": table}], "relationships": []}
+
+    with requests.Session() as session:
+
+        def call(origin, method, path, body=None, *, accepted):
+            response = session.request(method, origin + path, json=body, timeout=20)
+            assert response.status_code in accepted, (
+                f"{method} {path}: {response.status_code} {response.text}\n"
+                f"{cluster.debug_logs()}"
+            )
+            return response.json() if response.content else None
+
+        for name in (table, archive):
+            _create_cluster_table_when_admitted(
+                cluster, session, name, {"num_shards": 1}
+            )
+        call(writer, "POST", graph_path, definition, accepted=(201,))
+        original = call(reader, "GET", graph_path, accepted=(200,))
+        assert original["revision"] == "1"
+        saved = call(writer, "POST", source_path, {"source": source}, accepted=(201,))
+        assert saved["source"] == source
+        update = {"expected_revision": original["revision"], "definition": replacement}
+        updated = call(writer, "PUT", graph_path, update, accepted=(200,))
+        assert updated["graph_id"] == original["graph_id"]
+        assert updated["revision"] == "2"
+        assert call(reader, "PUT", graph_path, update, accepted=(409,))["code"] == (
+            "CatalogGenerationChanged"
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=60,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            cluster.wait_for_group_leader(next(iter(topology[1])))
+        call(
+            writer,
+            "POST",
+            f"/tables/{table}/batch",
+            {"inserts": {"shared:one": {"title": "preserved"}}},
+            accepted=(200, 201),
+        )
+
+        for process in cluster.metadata_procs[:2]:
+            process.kill()
+        for index, process in enumerate(cluster.metadata_procs[:2]):
+            process.wait(timeout=10)
+            cluster.restart_crashed_node(metadata=True, index=index)
+        cluster.metadata_procs[2].kill()
+        cluster.metadata_procs[2].wait(timeout=10)
+
+        recovered = call(reader, "GET", graph_path, accepted=(200,))
+        assert recovered["graph_id"] == original["graph_id"]
+        assert recovered["revision"] == "2"
+        assert recovered["definition"]["labels"] == replacement["labels"]
+        assert call(reader, "GET", source_path, accepted=(200,)) == saved
+
+        def listed(origin, collection, key, resource):
+            return [
+                row
+                for row in call(origin, "GET", collection, accepted=(200,))
+                if row[key] == resource[key]
+            ]
+
+        assert listed(reader, "/graphs", "graph_id", original) == [recovered]
+        assert listed(reader, "/sources", "source_id", saved) == [saved]
+        queried = call(
+            reader,
+            "POST",
+            graph_path + "/query",
+            {"query": "MATCH (n:Article) RETURN n.title"},
+            accepted=(200,),
+        )
+        assert queried["rows"] == [[{"type": "string", "value": "preserved"}]]
+        call(reader, "DELETE", graph_path, accepted=(204,))
+        call(reader, "DELETE", source_path, accepted=(204,))
+        call(writer, "GET", graph_path, accepted=(404,))
+        call(writer, "GET", source_path, accepted=(404,))
+        assert not listed(writer, "/graphs", "graph_id", original)
+        assert not listed(writer, "/sources", "source_id", saved)
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_sql_cast_requires_all_voters_without_quorum_activation(
+    three_by_three_backup_cluster,
+):
+    # The absence of a user-defined cast also needs a capability proof.
+    # An ordinary majority cannot substitute for the missing voter's proof.
+    cluster = three_by_three_backup_cluster
+    with requests.Session() as session:
+
+        def cast():
+            return session.post(
+                cluster.data_api_urls[1] + "/sql",
+                json={"statement": """SELECT ('{"kind":"custom"}'::jsonb)::text"""},
+                timeout=20,
+            )
+
+        def converted():
+            response = cast()
+            assert response.status_code == 200, response.text
+            assert json.loads(response.json()["rows"][0][0]) == {"kind": "custom"}
+
+        converted()
+        cluster.restart_cold_majority(metadata=True)
+        denied = cast()
+        assert denied.status_code == 503, denied.text
+        result = denied.json()
+        assert result["code"] == "53300" and result["retryable"] is True
+        assert "rows" not in result
+        cluster.restart_crashed_node(metadata=True, index=0)
+        converted()
+        cluster.assert_processes_alive()
+
+
+# Both workloads resolve SQL routines while one catalog voter stays offline.
+_cold_routine_backends = pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft"}, id="raft"),
+        _quepaxa_backend(quorum_ranked_sql=True),
+    ],
+    indirect=True,
+)
+
+
+@_cold_routine_backends
 def test_distributed_sql_type_catalog_survives_cold_majority(
     three_by_three_backup_cluster,
 ):
@@ -315,6 +453,229 @@ def test_distributed_sql_type_catalog_survives_cold_majority(
         )
         assert json.loads(result["rows"][0][0]) == {"kind": "custom"}, result
         assert cluster.metadata_procs[0].poll() is not None
+
+
+@_replication_backends(auth_enabled=True)
+@pytest.mark.parametrize(
+    "foreign_key", [False, True], ids=["independent", "foreign-key"]
+)
+def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
+    three_by_three_backup_cluster,
+    foreign_key,
+):
+    cluster = three_by_three_backup_cluster
+    writer, observer, _ = cluster.data_api_urls
+
+    if foreign_key and cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        sql(writer, "CREATE TYPE retirement_phase AS ENUM ('queued','done')")
+        child_constraint = (
+            "REFERENCES retirement_parent(phase)" if foreign_key else "UNIQUE"
+        )
+        for name, definition in (
+            (
+                "retirement_parent",
+                "id BIGINT PRIMARY KEY, phase retirement_phase UNIQUE, "
+                "payload TEXT, seq BIGINT GENERATED ALWAYS AS IDENTITY",
+            ),
+            (
+                "retirement_child",
+                f"id BIGINT PRIMARY KEY, phase retirement_phase {child_constraint}, payload TEXT",
+            ),
+        ):
+            created = sql(writer, f"CREATE TABLE {name} ({definition})")
+            cluster.table_ids[name] = int(created["ddl_receipt"]["table_id"])
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(name, shard_count=1),
+                timeout_s=90,
+            )
+            assert topology, cluster.debug_logs()
+            if cluster.backend == "raft":
+                for group in sorted(topology[1]):
+                    cluster.wait_for_group_leader(group)
+            if foreign_key and name == "retirement_child":
+                wait_for_constraint_activation(cluster, session, name)
+            sql(
+                writer,
+                f"INSERT INTO {name}(id,phase,payload) VALUES (1,'queued','retained')",
+            )
+
+        if foreign_key:
+            rejected = session.post(
+                writer + "/sql",
+                json={
+                    "statement": "INSERT INTO retirement_child(id,phase,payload) "
+                    "VALUES (2,'done','orphan')"
+                },
+                timeout=20,
+            )
+            assert rejected.json().get("code") == "23503", rejected.text
+
+        def coordinator():
+            if cluster.backend == "quepaxa":
+                return cluster.quepaxa_metadata_work_owner_once()
+            leader = cluster.metadata_leader_id_once(request_timeout_s=1)
+            return None if leader is None else leader - 1
+
+        owner = wait_until(
+            coordinator, timeout_s=45, ready_when=lambda index: index is not None
+        )
+        assert owner is not None, cluster.debug_logs()
+        result = sql(
+            cluster.metadata_public_urls[owner], "DROP TYPE retirement_phase CASCADE"
+        )
+        receipt = result["catalog_receipt"]
+        token = receipt["recovery_token"]
+        committed = _committed_sql_catalog_receipt(cluster, session, observer, token)
+        assert committed["name"] == "retirement_phase", committed
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        assert (
+            _committed_sql_catalog_receipt(cluster, session, observer, token)
+            == committed
+        )
+        for name, columns, row in (
+            ("retirement_parent", ["id", "payload", "seq"], ["1", "retained", "1"]),
+            ("retirement_child", ["id", "payload"], ["1", "retained"]),
+        ):
+            rows = _execute_distributed_sql(
+                cluster,
+                session,
+                observer,
+                f"SELECT * FROM {name}",
+                restart_read_snapshot=True,
+            )
+            assert [column["name"] for column in rows["columns"]] == columns, rows
+            assert rows["rows"] == [row], rows
+
+        # nextval has effects even in a SELECT. Issue it exactly once and
+        # verify the recovered counter before any retryable insert can use it.
+        def next_identity():
+            response = session.post(
+                observer + "/sql",
+                json={"statement": "SELECT nextval('retirement_parent_seq_seq')"},
+                timeout=20,
+            )
+            assert response.ok, response.text
+            return int(response.json()["rows"][0][0])
+
+        assert next_identity() == 2
+        attempts = 0
+
+        def insert_once():
+            nonlocal attempts
+            attempts += 1
+            response = session.post(
+                observer + "/sql",
+                json={
+                    "statement": "INSERT INTO retirement_parent(id,payload) VALUES (2,'new') RETURNING seq"
+                },
+                timeout=20,
+            )
+            if response.status_code == 503 and retryable_precommit_read(
+                response.json()
+            ):
+                return None
+            assert response.ok, response.text
+            return int(response.json()["rows"][0][0])
+
+        # An aborted statement can consume its one nontransactional value.
+        assigned = wait_until(
+            insert_once, timeout_s=30, ready_when=lambda value: value is not None
+        )
+        assert assigned is not None and 3 <= assigned <= 2 + attempts, (
+            assigned,
+            attempts,
+        )
+        rows = _execute_distributed_sql(
+            cluster,
+            session,
+            observer,
+            "SELECT id, seq FROM retirement_parent ORDER BY id",
+            restart_read_snapshot=True,
+        )
+        assert rows["rows"] == [["1", "1"], ["2", str(assigned)]], rows
+        assert next_identity() == assigned + 1
+
+
+@_replication_backends(auth_enabled=True)
+def test_credential_filtered_documents_survive_cold_owners(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "filtered_docs"
+    path = f"/tables/{table}/documents/"
+    user = f"{cluster.data_urls[0]}/auth/v1/users/scoped_reader"
+    password = uuid.uuid4().hex
+    with requests.Session() as admin, requests.Session() as reader:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        reader.auth = ("scoped_reader", password)
+        _create_cluster_table_when_admitted(cluster, admin, table, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        docs = {
+            key: {"tenant": key, "title": f"{key} only"} for key in ("east", "west")
+        }
+        _seed_cluster_docs_when_writable(cluster, admin, table, docs)
+        created = admin.post(
+            user,
+            json={
+                "password": password,
+                "initial_policies": [
+                    {"resource": table, "resource_type": "table", "type": "read"}
+                ],
+            },
+            timeout=10,
+        )
+        assert created.ok, created.text
+
+        def grant(tenant):
+            response = admin.put(
+                f"{user}/row-filters/{table}",
+                json={"term": {"tenant": tenant}},
+                timeout=10,
+            )
+            assert response.ok, response.text
+
+        def lookup(key, expected_status):
+            def read():
+                response = reader.get(
+                    cluster.data_api_urls[0] + path + key,
+                    params={"consistency": "read_index", "fields": "title"},
+                    timeout=30,
+                )
+                if response.status_code == 503:
+                    return None
+                assert response.status_code == expected_status, response.text
+                return response
+
+            response = wait_until(
+                read, timeout_s=40, ready_when=lambda r: r is not None
+            )
+            assert response is not None, cluster.debug_logs()
+            return response
+
+        def check(visible, hidden):
+            assert docs[hidden]["title"] not in lookup(hidden, 404).text
+            assert lookup(visible, 200).json() == {"title": docs[visible]["title"]}
+
+        grant("east")
+        check("east", "west")
+        grant("west")
+        check("west", "east")
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False, voters=(0, 2))
+        check("west", "east")
 
 
 @_replication_backends(auth_enabled=True)
@@ -650,7 +1011,7 @@ def sql_extension_store(tmp_path, monkeypatch):
     return publish_update
 
 
-@both_replication_backends
+@_cold_routine_backends
 def test_distributed_sql_extension_package_lifecycle(
     sql_extension_store, three_by_three_backup_cluster
 ):
@@ -1168,31 +1529,56 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
     with requests.Session() as session:
 
         def sql(origin, statement):
-            return _execute_distributed_sql(cluster, session, origin, statement)
+            return _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+            )
+
+        def post_to_owner(statement, *, admin=False):
+            # Discovery cannot reserve a worker. A non-owner can refuse
+            # before the SQL handler checks credentials. Only that explicit
+            # refusal permits another POST, even for the anonymous probe.
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                owner = owner_index()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if owner is not None:
+                    url = (
+                        cluster.metadata_admin_urls[owner] + "/db/v1"
+                        if admin
+                        else cluster.metadata_public_urls[owner]
+                    )
+                    response = session.post(
+                        url + "/sql",
+                        json={"statement": statement},
+                        timeout=min(10 if admin else 20, remaining),
+                    )
+                    if (
+                        response.status_code != 503
+                        or not _is_metadata_not_leader_response(response)
+                    ):
+                        return response
+                cluster.assert_processes_alive()
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+            pytest.fail(
+                f"SQL worker unavailable for {statement}\n{cluster.debug_logs()}"
+            )
 
         def rewrite(statement):
-            def admit():
-                owner = owner_index()
-                if owner is None:
-                    return None
-                origin = cluster.metadata_public_urls[owner]
-                response = session.post(
-                    origin + "/sql", json={"statement": statement}, timeout=20
-                )
-                if response.status_code == 503 and _is_metadata_not_leader_response(
-                    response
-                ):
-                    return None
-                assert response.ok, (
-                    f"{statement}: {response.status_code} {response.text}\n"
-                    f"{cluster.debug_logs()}"
-                )
-                result = response.json()
-                assert result["command_tag"] == "DDL PENDING", result
-                return result["ddl_receipt"]["restore_job_id"]
-
-            job_id = wait_until(admit, timeout_s=45)
-            assert job_id, cluster.debug_logs()
+            response = post_to_owner(statement)
+            assert response.ok, (
+                f"{statement}: {response.status_code} {response.text}\n"
+                f"{cluster.debug_logs()}"
+            )
+            result = response.json()
+            assert result["command_tag"] == "DDL PENDING", result
+            job_id = result["ddl_receipt"]["restore_job_id"]
+            assert job_id, result
             return job_id
 
         def job_succeeded(job_id):
@@ -1231,16 +1617,8 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
                 cluster.wait_for_group_leader(group)
         sql(writer, f"INSERT INTO {name} VALUES (1,'original','remove me')")
 
-        owner = wait_until(
-            owner_index, timeout_s=45, ready_when=lambda i: i is not None
-        )
-        assert owner is not None, cluster.debug_logs()
         rename = f"ALTER TABLE {name} RENAME COLUMN title TO headline"
-        anonymous = session.post(
-            cluster.metadata_admin_urls[owner] + "/db/v1/sql",
-            json={"statement": rename},
-            timeout=10,
-        )
+        anonymous = post_to_owner(rename, admin=True)
         assert anonymous.status_code in (401, 403), anonymous.text
 
         rename_job = rewrite(rename)
@@ -1282,6 +1660,1136 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
         assert absent.json().get("code") == "42703", absent.text
 
 
+@_replication_backends(metadata_auth_enabled=False)
+def test_distributed_materialized_view_lifecycle(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    survivors = (1, 2)
+
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+            )
+
+        def population(statement):
+            def submit():
+                response = session.post(
+                    writer + "/sql",
+                    json={"statement": statement},
+                    headers={"X-Antfly-Timeout-Ms": "45000"},
+                    timeout=50,
+                )
+                result = response.json()
+                if (
+                    response.status_code == 503
+                    and result.get("code") == "53300"
+                    and result.get("retryable") is True
+                    and result.get("transaction_status") == "idle"
+                    and (
+                        "No schema change was admitted." in result.get("message", "")
+                        or result.get("message", "").startswith(
+                            "A consistent SQL statement read is temporarily unavailable."
+                        )
+                    )
+                    and all(
+                        result.get(key) is None
+                        for key in (
+                            "transaction_id",
+                            "mutation_outcome",
+                            "admission_outcome",
+                            "ddl_receipt",
+                            "catalog_receipt",
+                        )
+                    )
+                ):
+                    return None
+                assert response.ok, (
+                    f"{statement}: {response.status_code} {response.text}\n"
+                    f"{cluster.debug_logs()}"
+                )
+                return result
+
+            result = wait_until(submit, timeout_s=15)
+            assert result, cluster.debug_logs()
+            receipt = result["ddl_receipt"]
+            wait_for_ddl_restore(cluster, session, statement, receipt)
+            return receipt
+
+        created = sql(
+            writer,
+            "CREATE TABLE materialized_source(id BIGINT PRIMARY KEY, label TEXT)",
+        )
+        cluster.table_ids["materialized_source"] = int(
+            created["ddl_receipt"]["table_id"]
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(
+                "materialized_source", shard_count=1
+            ),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+
+        sql(writer, "INSERT INTO materialized_source VALUES (1, 'original')")
+        original = population(
+            "CREATE MATERIALIZED VIEW materialized_report AS "
+            "SELECT id, label FROM materialized_source",
+        )
+        assert sql(writer, "SELECT label FROM materialized_report")["rows"] == [
+            ["original"]
+        ]
+
+        sql(writer, "UPDATE materialized_source SET label = 'refreshed' WHERE id = 1")
+        assert sql(writer, "SELECT label FROM materialized_report")["rows"] == [
+            ["original"]
+        ]
+        refreshed = population("REFRESH MATERIALIZED VIEW materialized_report")
+        assert refreshed["table_id"] == original["table_id"]
+
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        for voter in survivors:
+            assert sql(
+                cluster.data_api_urls[voter], "SELECT label FROM materialized_report"
+            )["rows"] == [["refreshed"]]
+
+        observer = cluster.data_api_urls[survivors[0]]
+        sql(observer, "DROP MATERIALIZED VIEW materialized_report")
+        assert sql(observer, "SELECT label FROM materialized_source")["rows"] == [
+            ["refreshed"]
+        ]
+        not_found = session.post(
+            observer + "/sql",
+            json={"statement": "SELECT label FROM materialized_report"},
+            timeout=15,
+        )
+        assert not_found.json().get("code") == "42P01", not_found.text
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_memory_worker_recovers_on_cold_data_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    space = "worker_recovery"
+    collection = "/memory/v1/spaces"
+    path = f"{collection}/{space}"
+    survivors = (1, 2)
+    # Each process bootstraps its own salted verifier. Seed a common synthetic
+    # credential so the durable grants can be checked after changing workers.
+    for proc in cluster.data_procs:
+        proc.kill()
+    for proc in cluster.data_procs:
+        proc.wait(timeout=10)
+    auth_roots = [
+        cluster.root / f"data-{node_id}" / "metadata" / "auth"
+        for node_id in cluster.data_node_ids
+    ]
+    source, *destinations = auth_roots
+    for destination in destinations:
+        shutil.rmtree(destination)
+        shutil.copytree(source, destination, ignore=shutil.ignore_patterns("*.lock"))
+    with ThreadPoolExecutor(max_workers=len(auth_roots)) as pool:
+        restarts = [
+            pool.submit(cluster.restart_crashed_node, metadata=False, index=index)
+            for index in range(len(auth_roots))
+        ]
+        for restart in restarts:
+            restart.result()
+
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def create():
+            # Provisioning the table and writing its control row can span
+            # placement readiness. Retry with the identical operation key.
+            response = session.post(
+                cluster.data_urls[0] + collection,
+                json={"space": space},
+                headers={"Idempotency-Key": "create-memory-space"},
+                timeout=15,
+            )
+            if response.status_code in (503, 504):
+                return None
+            assert response.ok, (
+                response.status_code,
+                response.text,
+                cluster.debug_logs(),
+            )
+            return response.json()
+
+        created = wait_until(create, timeout_s=45)
+        assert created, cluster.debug_logs()
+
+        def state(voter):
+            response = session.get(cluster.data_urls[voter] + path, timeout=10)
+            if response.status_code in (503, 504) or (
+                response.status_code == 409
+                and response.json().get("code") == "MemoryRevisionConflict"
+            ):
+                return None
+            assert response.ok, (
+                response.status_code,
+                response.text,
+                cluster.debug_logs(),
+            )
+            return response.json()["state"]
+
+        def advanced(voter, after):
+            observed = state(voter)
+            return observed if observed and observed["revision"] > after else None
+
+        def schedule_retention(voter, retention_ms):
+            revision = None
+
+            def attempt():
+                nonlocal revision
+                if revision is None:
+                    observed = state(voter)
+                    if not observed:
+                        return None
+                    revision = observed["revision"]
+                response = session.patch(
+                    cluster.data_urls[voter] + path,
+                    json={
+                        "expected_revision": revision,
+                        "config": {"retention_ms": retention_ms},
+                    },
+                    headers={"Idempotency-Key": f"memory-retention-{revision}"},
+                    timeout=15,
+                )
+                if response.status_code in (503, 504):
+                    return None
+                if (
+                    response.status_code == 409
+                    and response.json().get("code") == "MemoryRevisionConflict"
+                ):
+                    revision = None
+                    return None
+                assert response.ok, (
+                    response.status_code,
+                    response.text,
+                    cluster.debug_logs(),
+                )
+                return response.json()
+
+            return wait_until(attempt, timeout_s=30)
+
+        initial_config = schedule_retention(0, 90000)
+        assert initial_config, cluster.debug_logs()
+        assert initial_config["revision"] > created["revision"]
+        warmed = wait_until(
+            lambda: advanced(0, initial_config["revision"]), timeout_s=45
+        )
+        assert warmed, cluster.debug_logs()
+
+        # Exercise a real peer scan from a server that has no replica yet.
+        with cluster.additional_data_frontend() as (frontend, log, _):
+
+            def read_changes():
+                response = session.get(
+                    urljoin(frontend, f"{path}/changes"),
+                    params={"start": "beginning", "limit": 16},
+                    timeout=10,
+                )
+                if response.status_code in (503, 504):
+                    return None
+                assert response.ok, (response.status_code, response.text, log)
+                return response.json()
+
+            feed = wait_until(read_changes, timeout_s=30)
+            assert feed, cluster.debug_logs()
+            assert any(
+                event["kind"] == "configuration_changed"
+                and event["revision"] == initial_config["revision"]
+                for event in feed["items"]
+            ), feed
+
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        configured = schedule_retention(survivors[0], 60000)
+        assert configured, cluster.debug_logs()
+        for voter in survivors:
+            progressed = wait_until(
+                lambda: advanced(voter, configured["revision"]), timeout_s=45
+            )
+            assert progressed, cluster.debug_logs()
+            assert progressed["table_id"] == warmed["table_id"]
+            assert progressed["config"]["retention_ms"] == 60000
+
+        current = wait_until(lambda: state(survivors[0]), timeout_s=30)
+        assert current, cluster.debug_logs()
+        stale = session.delete(
+            cluster.data_urls[survivors[0]] + path,
+            json={
+                "expected_revision": current["revision"],
+                "table_id": current["table_id"] + 1,
+            },
+            headers={"Idempotency-Key": "delete-memory-stale-table"},
+            timeout=15,
+        )
+        assert stale.status_code == 409, stale.text
+        assert stale.json()["code"] == "MemorySpaceBindingChanged"
+
+        def delete_space():
+            observed = state(survivors[0])
+            if not observed:
+                return None
+            response = session.delete(
+                cluster.data_urls[survivors[0]] + path,
+                json={
+                    "expected_revision": observed["revision"],
+                    "table_id": current["table_id"],
+                },
+                headers={"Idempotency-Key": f"delete-memory-{observed['revision']}"},
+                timeout=15,
+            )
+            if (
+                response.status_code == 409
+                and response.json().get("code") == "MemoryRevisionConflict"
+            ):
+                return None
+            assert response.ok, (response.text, cluster.debug_logs())
+            return response.json()
+
+        assert wait_until(delete_space, timeout_s=30) == {"deleted": True}
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        for voter in survivors:
+            missing = session.get(cluster.data_urls[voter] + path, timeout=10)
+            assert missing.status_code == 404, (missing.text, cluster.debug_logs())
+
+
+@both_replication_backends
+def test_distributed_enrichment_removal_survives_cold_catalog(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "enrichment_removal"
+    path = f"/tables/{table}/artifacts/turns/enrichment"
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        definition = {
+            "kind": "group",
+            "source": {
+                "group_by": "thread",
+                "order_by": "ordinal",
+                "segment_by": "turn",
+                "field": "text",
+                "max_bytes": 8192,
+                "max_members": 16,
+            },
+        }
+        created = session.put(
+            cluster.data_api_urls[0] + path, json=definition, timeout=20
+        )
+        assert created.ok, (created.text, cluster.debug_logs())
+        removed = session.delete(cluster.data_api_urls[1] + path, timeout=20)
+        assert removed.status_code == 201, (removed.text, cluster.debug_logs())
+        cluster.restart_cold_majority(metadata=True)
+        missing = session.delete(cluster.data_api_urls[1] + path, timeout=20)
+        assert missing.status_code == 404, (missing.text, cluster.debug_logs())
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_sql_login_defaults_survive_cold_catalog(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    initial, reader = cluster.data_api_urls[:2]
+    database = "default_recovery"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def connect(origin):
+            response = session.post(
+                origin + "/sql/connections", json={"database": database}, timeout=10
+            )
+            assert response.ok, (response.text, cluster.debug_logs())
+            return response.json()["connection_id"]
+
+        def timeout(origin, connection):
+            response = session.post(
+                origin + "/sql",
+                json={
+                    "statement": "SELECT current_setting('statement_timeout')",
+                    "connection_id": connection,
+                },
+                timeout=10,
+            )
+            assert response.ok, (response.text, cluster.debug_logs())
+            return response.json()["rows"][0][0]
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(cluster, session, origin, statement)
+
+        def setting(origin, mutation):
+            response = session.post(origin + "/settings", json=mutation, timeout=20)
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            return response.json()
+
+        definition = {
+            "name": "app.region",
+            "kind": "string",
+            "default": {"string": "west"},
+        }
+        setting(initial, {"put": definition})
+        read_setting = "SELECT current_setting('app.region')"
+        assert sql(reader, read_setting)["rows"] == [["west"]]
+        sql(initial, f"CREATE DATABASE {database}")
+        sql(initial, f"ALTER DATABASE {database} SET statement_timeout TO '0ms'")
+        old = connect(initial)
+        assert timeout(initial, old) == "0"
+        sql(initial, f"ALTER DATABASE {database} SET statement_timeout TO '10000ms'")
+        assert timeout(initial, old) == "0"
+        inherited = timeout(reader, connect(reader))
+        assert inherited == "10s"
+
+        sql(
+            initial,
+            f"ALTER ROLE admin IN DATABASE {database} SET statement_timeout TO '15000ms'",
+        )
+        cluster.restart_cold_majority(metadata=True)
+        assert sql(reader, read_setting)["rows"] == [["west"]]
+        setting(reader, {"drop": "app.region"})
+        missing = session.post(
+            initial + "/sql", json={"statement": read_setting}, timeout=20
+        )
+        assert missing.status_code == 400 and missing.json()["code"] == "42704", (
+            missing.text
+        )
+        assert timeout(initial, connect(initial)) == "15s"
+        sql(initial, f"ALTER ROLE admin IN DATABASE {database} RESET statement_timeout")
+        assert timeout(reader, connect(reader)) == inherited
+        sql(reader, f"ALTER DATABASE {database} RESET statement_timeout")
+        assert timeout(reader, connect(reader)) == "0"
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_sql_security_labels_survive_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    name = f"label_scope_{uuid.uuid4().hex[:12]}"
+    renamed = f"{name}_renamed"
+    survivors = (1, 2)
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        origin = cluster.data_api_urls[0]
+
+        def sql(statement, tag):
+            result = _execute_distributed_sql(cluster, session, origin, statement)
+            assert result["command_tag"] == tag, result
+            return result
+
+        def schema_record(voters, schema):
+            body = b'{"snapshot":{}}'
+            headers = {
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            }
+            for voter in voters:
+                try:
+                    response = session.post(
+                        cluster.metadata_admin_urls[voter]
+                        + "/internal/v1/system-catalog",
+                        data=body,
+                        headers=headers,
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if response.status_code in (409, 503, 504):
+                    continue
+                assert response.ok, response.text
+                for resource in response.json()["resources"]:
+                    if resource["kind"] == "namespace" and resource["name"] == schema:
+                        return resource
+            return None
+
+        sql(f"CREATE SCHEMA {name}", "CREATE SCHEMA")
+        applied = sql(
+            f"SECURITY LABEL FOR antfly ON SCHEMA {name} IS 'internal'",
+            "SECURITY LABEL",
+        )["catalog_receipt"]
+        assert applied["state"] == "committed"
+        sql(f"ALTER SCHEMA {name} RENAME TO {renamed}", "ALTER SCHEMA")
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        origin = cluster.data_api_urls[survivors[0]]
+        recovered = _committed_sql_catalog_receipt(
+            cluster, session, origin, applied["recovery_token"]
+        )
+        assert recovered["object_id"] == applied["object_id"]
+        record = wait_until(lambda: schema_record(survivors, renamed), timeout_s=45)
+        assert record, cluster.debug_logs()
+        (label,) = record["sql_security_labels"]
+        assert (label["provider"], label["label"]) == ("antfly", "internal")
+        assert str(record["id"]) == str(recovered["object_id"])
+
+        sql(f"SECURITY LABEL FOR antfly ON SCHEMA {renamed} IS NULL", "SECURITY LABEL")
+        cleared = schema_record(survivors, renamed)
+        assert cleared and not cleared.get("sql_security_labels"), cleared
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_sql_collation_catalog_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer = cluster.data_api_urls[0]
+    survivors = (1, 2)
+    create = (
+        "CREATE COLLATION case_insensitive (provider = icu, locale = 'und-u-ks-level2')"
+    )
+    rename = "ALTER COLLATION case_insensitive RENAME TO ci_text"
+    drop = "DROP COLLATION ci_text"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(origin, statement, command_tag):
+            result = _execute_distributed_sql(cluster, session, origin, statement)
+            assert result["command_tag"] == command_tag, result
+            receipt = result["catalog_receipt"]
+            assert receipt["state"] == "committed", receipt
+            return receipt
+
+        created = sql(writer, create, "CREATE COLLATION")
+        renamed = sql(writer, rename, "ALTER COLLATION")
+        assert created["object_id"] == renamed["object_id"]
+        assert int(renamed["catalog_revision"]) > int(created["catalog_revision"])
+
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        for index in survivors:
+            origin = cluster.data_api_urls[index]
+            for receipt in (created, renamed):
+                recovered = _committed_sql_catalog_receipt(
+                    cluster, session, origin, receipt["recovery_token"]
+                )
+                assert recovered["catalog_revision"] == receipt["catalog_revision"]
+                assert recovered["object_id"] == created["object_id"]
+
+        origin = cluster.data_api_urls[survivors[0]]
+
+        def assert_absent(name):
+            skipped = _execute_distributed_sql(
+                cluster, session, origin, f"DROP COLLATION IF EXISTS {name}"
+            )
+            assert skipped["command_tag"] == "DROP COLLATION", skipped
+            assert skipped["notices"] == [
+                {
+                    "code": "00000",
+                    "message": f'collation "{name}" does not exist, skipping',
+                }
+            ]
+
+        assert_absent("case_insensitive")
+        dropped = sql(origin, drop, "DROP COLLATION")
+        assert int(dropped["catalog_revision"]) > int(renamed["catalog_revision"])
+        assert_absent("ci_text")
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_empty_publication_survives_cold_catalog_owner(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    writer = cluster.data_api_urls[0]
+    publication = "qualification_publication"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        created = _execute_distributed_sql(
+            cluster, session, writer, f"CREATE PUBLICATION {publication} FOR ALL TABLES"
+        )["catalog_receipt"]
+        assert created["kind"] == "publication", created
+        committed = _committed_sql_catalog_receipt(
+            cluster, session, writer, created["recovery_token"]
+        )
+
+        cluster.restart_cold_majority(metadata=True, voters=(1, 2))
+        survivor = cluster.data_api_urls[1]
+        recovered = _committed_sql_catalog_receipt(
+            cluster, session, survivor, created["recovery_token"]
+        )
+        assert recovered["object_id"] == committed["object_id"]
+        assert recovered["catalog_revision"] == committed["catalog_revision"]
+
+        dropped = _execute_distributed_sql(
+            cluster, session, survivor, f"DROP PUBLICATION {publication}"
+        )["catalog_receipt"]
+        retired = _committed_sql_catalog_receipt(
+            cluster, session, survivor, dropped["recovery_token"]
+        )
+        assert int(retired["catalog_revision"]) > int(committed["catalog_revision"])
+
+
+@_replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_distributed_table_publication_captures_writes_after_cold_catalog(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    table = "qualification_publication_rows"
+    publication = "qualification_table_publication"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _execute_distributed_sql(
+            cluster,
+            session,
+            writer,
+            f"CREATE TABLE {table} (id BIGINT PRIMARY KEY, payload TEXT)",
+        )
+        created = _execute_distributed_sql(
+            cluster,
+            session,
+            writer,
+            f"CREATE PUBLICATION {publication} FOR TABLE {table}",
+        )["catalog_receipt"]
+        committed = _committed_sql_catalog_receipt(
+            cluster, session, writer, created["recovery_token"]
+        )
+        _execute_distributed_sql(
+            cluster,
+            session,
+            writer,
+            f"INSERT INTO {table} VALUES (1, 'before recovery')",
+        )
+
+        cluster.restart_cold_majority(metadata=True, voters=(1, 2))
+        survivor = cluster.data_api_urls[1]
+        recovered = _committed_sql_catalog_receipt(
+            cluster, session, survivor, created["recovery_token"]
+        )
+        assert recovered["object_id"] == committed["object_id"]
+        _execute_distributed_sql(
+            cluster,
+            session,
+            survivor,
+            f"UPDATE {table} SET payload = 'after recovery' WHERE id = 1",
+        )
+        rows = _execute_distributed_sql(
+            cluster,
+            session,
+            survivor,
+            f"SELECT payload FROM {table} WHERE id = 1",
+            restart_read_snapshot=True,
+        )
+        assert rows["rows"] == [["after recovery"]]
+        _execute_distributed_sql(
+            cluster, session, survivor, f"DELETE FROM {table} WHERE id = 1"
+        )
+        deleted_rows = _execute_distributed_sql(
+            cluster,
+            session,
+            survivor,
+            f"SELECT payload FROM {table} WHERE id = 1",
+            restart_read_snapshot=True,
+        )
+        assert deleted_rows["rows"] == []
+        dropped = _execute_distributed_sql(
+            cluster, session, survivor, f"DROP PUBLICATION {publication}"
+        )["catalog_receipt"]
+        retired = _committed_sql_catalog_receipt(
+            cluster, session, survivor, dropped["recovery_token"]
+        )
+        assert int(retired["catalog_revision"]) > int(committed["catalog_revision"])
+
+
+@_replication_backends(metadata_auth_enabled=False, shared_document_artifacts=True)
+@pytest.mark.postgres_integration
+def test_distributed_connected_subscription_resumes_after_cold_majorities(
+    pg_cdc_source,
+    three_by_three_backup_cluster,
+):
+    _exercise_connected_subscription(three_by_three_backup_cluster, pg_cdc_source)
+
+
+@_replication_backends(auth_enabled=True, shared_document_artifacts=True)
+@pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.postgres_integration
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_PG_PASSWORD_AUTH") != "1",
+    reason="requires a PostgreSQL test DSN with password authentication",
+)
+def test_distributed_connected_subscription_recovers_with_credential_issuer(
+    pg_cdc_source,
+    three_by_three_backup_cluster,
+):
+    _exercise_connected_subscription(three_by_three_backup_cluster, pg_cdc_source)
+
+
+@_replication_backends(metadata_auth_enabled=False, shared_document_artifacts=True)
+@pytest.mark.postgres_integration
+def test_distributed_disabled_subscription_survives_cold_majorities(
+    pg_cdc_source,
+    three_by_three_backup_cluster,
+):
+    _exercise_connected_subscription(
+        three_by_three_backup_cluster, pg_cdc_source, pause=True
+    )
+
+
+def _exercise_connected_subscription(cluster, pg_cdc_source, *, pause=False):
+    from test_cdc import _pg_dsn, _psql_scalar_best_effort, _run_psql
+
+    cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    table = pg_cdc_source["table_name"]
+    publication = pg_cdc_source["publication_name"]
+    subscription = pg_cdc_source["slot_name"]
+    connection = _pg_dsn().replace("'", "''")
+    _run_psql(f"CREATE PUBLICATION {publication} FOR TABLE {table}")
+
+    with requests.Session() as session:
+        if cluster.auth_enabled:
+            session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def ddl(origin, statement, *, diagnostic_label=None):
+            result = _execute_distributed_sql(
+                cluster, session, origin, statement, diagnostic_label=diagnostic_label
+            )
+            if receipt := result.get("catalog_receipt"):
+                _committed_sql_catalog_receipt(
+                    cluster, session, origin, receipt["recovery_token"]
+                )
+
+        ddl(writer, f"CREATE TABLE {table} (id TEXT PRIMARY KEY, name TEXT, tier TEXT)")
+        subscription_options = (
+            "" if cluster.auth_enabled else " WITH (password_required = false)"
+        )
+        ddl(
+            writer,
+            f"CREATE SUBSCRIPTION {subscription} CONNECTION '{connection}' "
+            f"PUBLICATION {publication}{subscription_options}",
+            diagnostic_label=f"CREATE SUBSCRIPTION {subscription}",
+        )
+
+        def rows_match(origin, expected):
+            result = _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                f"SELECT name FROM {table} ORDER BY id",
+                restart_read_snapshot=True,
+            )
+            return result["rows"] == expected
+
+        def expect_rows(origin, expected):
+            assert wait_until(lambda: rows_match(origin, expected), timeout_s=60), (
+                cluster.debug_logs()
+            )
+
+        expect_rows(writer, [["Alice"]])
+        _run_psql(
+            f"UPDATE {table} SET name = 'streamed' WHERE id = 'user-1'; "
+            f"INSERT INTO {table} VALUES ('user-2', 'second', 'gold')"
+        )
+        expect_rows(writer, [["streamed"], ["second"]])
+
+        if pause:
+            ddl(writer, f"ALTER SUBSCRIPTION {subscription} DISABLE")
+            assert wait_until(
+                lambda: (
+                    _psql_scalar_best_effort(
+                        "SELECT active FROM pg_replication_slots "
+                        f"WHERE slot_name = '{subscription}'"
+                    )
+                    == "f"
+                ),
+                timeout_s=30,
+            ), cluster.debug_logs()
+
+        cluster.restart_cold_majority(metadata=True, voters=(1, 2))
+        cluster.restart_cold_majority(metadata=False, voters=(1, 2))
+        survivor = cluster.data_api_urls[1]
+        _run_psql(f"DELETE FROM {table} WHERE id = 'user-2'")
+        if pause:
+            expect_rows(survivor, [["streamed"], ["second"]])
+            assert not wait_until(
+                lambda: rows_match(survivor, [["streamed"]]), timeout_s=5
+            ), "disabled subscription applied WAL after restart"
+            ddl(survivor, f"ALTER SUBSCRIPTION {subscription} ENABLE")
+        if cluster.auth_enabled:
+            expect_rows(survivor, [["streamed"], ["second"]])
+            assert not wait_until(
+                lambda: rows_match(survivor, [["streamed"]]), timeout_s=5
+            ), "subscription applied WAL without its credential issuer"
+            cluster.restart_crashed_node(metadata=False, index=0)
+
+        expect_rows(survivor, [["streamed"]])
+        drop_origin = writer if cluster.auth_enabled else survivor
+        ddl(drop_origin, f"DROP SUBSCRIPTION {subscription}")
+        assert wait_until(
+            lambda: (
+                _psql_scalar_best_effort(
+                    "SELECT count(*) FROM pg_replication_slots "
+                    f"WHERE slot_name = '{subscription}'"
+                )
+                == "0"
+            ),
+            timeout_s=30,
+        ), cluster.debug_logs()
+
+
+@both_replication_backends
+def test_distributed_sql_view_cascade_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    survivors = (1, 2)
+    with requests.Session() as session:
+
+        def sql(origin, statement):
+            return _execute_distributed_sql(
+                cluster,
+                session,
+                origin,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+            )
+
+        created = sql(
+            writer, "CREATE TABLE view_source(id BIGINT PRIMARY KEY, label TEXT)"
+        )
+        cluster.table_ids["view_source"] = int(created["ddl_receipt"]["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology("view_source", shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+        sql(writer, "INSERT INTO view_source VALUES (1, 'preserved')")
+        sql(writer, "CREATE VIEW view_root AS SELECT id, label FROM view_source")
+        sql(writer, "CREATE VIEW view_leaf AS SELECT id, label FROM view_root")
+        sql(writer, "CREATE VIEW view_tip AS SELECT label FROM view_leaf")
+        sql(writer, "CREATE VIEW view_sibling AS SELECT label FROM view_source")
+        assert sql(writer, "SELECT label FROM view_tip")["rows"] == [["preserved"]]
+
+        restricted = session.post(
+            writer + "/sql",
+            json={"statement": "DROP VIEW view_root RESTRICT"},
+            timeout=15,
+        )
+        assert restricted.json().get("code") == "2BP01", restricted.text
+        assert sql(writer, "SELECT label FROM view_tip")["rows"] == [["preserved"]]
+
+        dropped = sql(writer, "DROP VIEW view_root CASCADE")
+        receipt = dropped["catalog_receipt"]
+        assert receipt["state"] == "committed", receipt
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        for voter in survivors:
+            origin = cluster.data_api_urls[voter]
+            assert sql(origin, "SELECT label FROM view_source")["rows"] == [
+                ["preserved"]
+            ]
+            assert sql(origin, "SELECT label FROM view_sibling")["rows"] == [
+                ["preserved"]
+            ]
+            recovered = _committed_sql_catalog_receipt(
+                cluster, session, origin, receipt["recovery_token"]
+            )
+            assert recovered["catalog_revision"] == receipt["catalog_revision"]
+            for view in ("view_root", "view_leaf", "view_tip"):
+                missing = session.post(
+                    origin + "/sql",
+                    json={"statement": f"SELECT label FROM {view}"},
+                    timeout=15,
+                )
+                assert missing.json().get("code") == "42P01", missing.text
+
+        # Reuse both names to exercise removal of the original dependency edges.
+        origin = cluster.data_api_urls[survivors[0]]
+        sql(origin, "CREATE VIEW view_root AS SELECT id FROM view_source")
+        sql(origin, "CREATE VIEW view_leaf AS SELECT id FROM view_source")
+        sql(origin, "DROP VIEW view_root RESTRICT")
+        assert sql(origin, "SELECT label FROM view_source")["rows"] == [["preserved"]]
+
+
+@_replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_distributed_guarded_document_view_survives_cold_majority(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    table = "view_docs"
+    path = f"/databases/default/namespaces/public/tables/{table}"
+    index_path = path + "/indexes/support_fts"
+    survivors = (1, 2)
+    create_view = (
+        "CREATE VIEW support_view WITH(security_invoker=true) AS "
+        "SELECT _id,plan FROM view_docs"
+    )
+    query = "SELECT _id, plan FROM support_view WHERE plan = 'pro' LIMIT 10"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def post(relative_path, body):
+            response = session.post(writer + relative_path, json=body, timeout=20)
+            assert response.ok, (
+                f"{relative_path}: {response.status_code} {response.text}\n"
+                f"{cluster.debug_logs()}"
+            )
+            return response.json()
+
+        created = post(
+            path,
+            {
+                "schema": {
+                    "storage_mode": "document",
+                    "default_type": "doc",
+                    "document_schemas": {
+                        "doc": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {"metadata": {}},
+                                "additionalProperties": True,
+                            }
+                        }
+                    },
+                    "document_sql_columns": [
+                        {
+                            "name": "plan",
+                            "path": ["metadata", "plan"],
+                            "type": "keyword",
+                        }
+                    ],
+                    "sql_view_requirements": [
+                        {
+                            "view_name": "support_view",
+                            "required_indexes": ["support_fts"],
+                        }
+                    ],
+                }
+            },
+        )
+
+        def observed_table():
+            response = session.get(writer + path, timeout=5)
+            if response.status_code in (404, 503, 504):
+                return None
+            response.raise_for_status()
+            return response.json()
+
+        observed = wait_until(observed_table, timeout_s=30)
+        assert observed, (created, cluster.debug_logs())
+        assert observed["schema"]["sql_view_requirements"] == [
+            {"view_name": "support_view", "required_indexes": ["support_fts"]}
+        ]
+        cluster.table_ids[table] = int(observed["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        if cluster.backend == "raft":
+            for group in sorted(topology[1]):
+                cluster.wait_for_group_leader(group)
+        post(
+            path + "/batch",
+            {
+                "inserts": {
+                    "doc:a": {"title": "alpha", "metadata": {"plan": "pro"}},
+                    "doc:b": {"title": "17", "metadata": {"plan": "free"}},
+                },
+                "sync_level": "full_text",
+            },
+        )
+
+        missing_index = session.post(
+            writer + "/sql", json={"statement": create_view}, timeout=20
+        )
+        assert missing_index.json().get("code") == "42704", missing_index.text
+
+        post(index_path, {"name": "support_fts", "type": "full_text"})
+
+        def completed_index():
+            response = session.get(writer + index_path, timeout=5)
+            if response.status_code in (404, 409, 503, 504):
+                return False
+            response.raise_for_status()
+            status = response.json().get("status") or {}
+            return (status.get("milestones") or {}).get("complete", {}).get("reached")
+
+        assert wait_until(completed_index, timeout_s=60), cluster.debug_logs()
+        committed = _execute_distributed_sql(cluster, session, writer, create_view)
+        receipt = committed["catalog_receipt"]
+        assert receipt["state"] == "committed", receipt
+        assert _execute_distributed_sql(
+            cluster, session, writer, query, restart_read_snapshot=True
+        )["rows"] == [["doc:a", "pro"]]
+
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        for voter in survivors:
+            origin = cluster.data_api_urls[voter]
+            recovered = _committed_sql_catalog_receipt(
+                cluster, session, origin, receipt["recovery_token"]
+            )
+            assert recovered["catalog_revision"] == receipt["catalog_revision"]
+            assert _execute_distributed_sql(
+                cluster, session, origin, query, restart_read_snapshot=True
+            )["rows"] == [["doc:a", "pro"]]
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(catalog_compact_after_entries=1)],
+    indirect=True,
+)
+@pytest.mark.parametrize("recovery", ["restart", "live"])
+def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
+    three_by_three_backup_cluster, recovery
+):
+    cluster = three_by_three_backup_cluster
+    original = f"before_checkpoint_{uuid.uuid4().hex[:8]}"
+    latest = f"after_checkpoint_{uuid.uuid4().hex[:8]}"
+    base = cluster.data_api_urls[0]
+    source_root = cluster.root / "metadata-1-replicas"
+    source_selector = source_root / "quepaxa-voter-wal.v1"
+
+    def checkpoint_index(selection):
+        # QWG1 encodes the catalog snapshot index at bytes 60 through 67.
+        assert selection[:4] == b"QWG1"
+        return int.from_bytes(selection[60:68], "little")
+
+    with requests.Session() as session:
+
+        def create_table(name):
+            url = f"{base}/tables/{name}"
+            response = session.post(url, json={"num_shards": 1}, timeout=15)
+            if response.status_code == 202:
+                assert response.json()["status"] in (
+                    "committed_visibility_pending",
+                    "committed_repair_required",
+                ), response.text
+
+                def observe_committed_table():
+                    observed = session.get(url, timeout=5)
+                    if observed.status_code in (404, 503):
+                        return None
+                    assert observed.status_code == 200, observed.text
+                    return int(observed.json()["table_id"])
+
+                table_id = wait_until(observe_committed_table, timeout_s=30)
+                assert table_id is not None, cluster.debug_logs()
+                return table_id
+            assert response.status_code in (200, 201), response.text
+            return int(response.json()["table_id"])
+
+        first = create_table(original)
+
+        def live_checkpoint():
+            cluster.assert_processes_alive()
+            snapshots = cluster.metadata_snapshots(request_timeout_s=3)
+            if any(
+                snapshot is None
+                or not any(int(row["table_id"]) == first for row in snapshot["tables"])
+                for snapshot in snapshots
+            ):
+                return None
+            try:
+                selection = source_selector.read_bytes()
+            except FileNotFoundError:
+                return None
+            if (
+                checkpoint_index(selection) < first_observed_index
+                or (source_root / "wal").exists()
+            ):
+                return None
+            return selection
+
+        first_observed_index = int(
+            cluster.metadata_snapshot(0, request_timeout_s=5)["status"][
+                "metadata_epoch"
+            ]
+        )
+        original_pid = cluster.metadata_procs[0].pid
+        live_selection = wait_until(live_checkpoint, timeout_s=45)
+        assert live_selection is not None, cluster.debug_logs()
+        assert cluster.metadata_procs[0].pid == original_pid
+        recipient = cluster.metadata_procs[2]
+        receiver_selector = cluster.root / "metadata-3-replicas/quepaxa-voter-wal.v1"
+        paused = recovery == "live"
+        if paused:
+            recipient.send_signal(signal.SIGSTOP)
+        else:
+            recipient.kill()
+            recipient.wait(timeout=10)
+        try:
+            recent = create_table(latest)
+            recent_snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+            assert any(
+                int(row["table_id"]) == recent for row in recent_snapshot["tables"]
+            )
+            recent_index = int(recent_snapshot["status"]["metadata_epoch"])
+            assert checkpoint_index(source_selector.read_bytes()) < recent_index
+            cluster.metadata_procs[0].kill()
+            cluster.metadata_procs[0].wait(timeout=10)
+            cluster.restart_crashed_node(metadata=True, index=0, startup_timeout_s=45)
+            cold_selection = source_selector.read_bytes()
+            assert checkpoint_index(cold_selection) >= recent_index
+
+            # The recipient has only the compacted donor to fill its gap.
+            cluster.metadata_procs[1].kill()
+            cluster.metadata_procs[1].wait(timeout=10)
+            if paused:
+                recipient.send_signal(signal.SIGCONT)
+                paused = False
+
+                def donor_checkpoint_installed():
+                    assert recipient.poll() is None, cluster.debug_logs()
+                    try:
+                        selection = receiver_selector.read_bytes()
+                    except FileNotFoundError:
+                        return False
+                    return (
+                        selection[:4] == b"QWG2"
+                        and int.from_bytes(selection[60:68], "little") >= recent_index
+                    )
+
+                assert wait_until(donor_checkpoint_installed, timeout_s=45), (
+                    cluster.debug_logs()
+                )
+                assert cluster.metadata_procs[2] is recipient
+            else:
+                cluster.restart_crashed_node(
+                    metadata=True, index=2, startup_timeout_s=45
+                )
+                assert receiver_selector.read_bytes()[:4] == b"QWG2"
+        finally:
+            if paused and recipient.poll() is None:
+                recipient.send_signal(signal.SIGCONT)
+        snapshot = cluster.metadata_snapshot(2, request_timeout_s=10)
+        assert {first, recent} <= {int(row["table_id"]) for row in snapshot["tables"]}
+
+        later = create_table(f"recovered_catalog_{uuid.uuid4().hex[:8]}")
+        assert any(
+            int(row["table_id"]) == later
+            for row in cluster.metadata_snapshot(2, request_timeout_s=5)["tables"]
+        )
+
+
 @both_replication_backends
 def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
@@ -1305,9 +2813,9 @@ def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
 
         last_receipt = None
 
-        def retired(token):
+        def retired(token, origins):
             nonlocal last_receipt
-            for base in cluster.data_api_urls:
+            for base in origins:
                 try:
                     response = session.post(
                         base + "/sql/operations/status",
@@ -1332,7 +2840,11 @@ def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
         def retire(statement, target_database):
             result = post("/sql", {"database": target_database, "statement": statement})
             token = result["catalog_receipt"]["recovery_token"]
-            assert wait_until(lambda: retired(token), timeout_s=90, interval_s=0.5), (
+            assert wait_until(
+                lambda: retired(token, cluster.data_api_urls),
+                timeout_s=90,
+                interval_s=0.5,
+            ), (
                 f"{statement} did not commit, last observation {last_receipt}\n"
                 f"{cluster.debug_logs()}"
             )
@@ -1385,10 +2897,24 @@ def test_distributed_sql_scope_retirement(three_by_three_backup_cluster):
         database_receipt = retire(f"DROP DATABASE {database} WITH (FORCE)", "default")
         replacement = post(db_path, {})
         assert replacement["database_id"] != original["database_id"]
-        assert retired(schema_receipt) and retired(database_receipt)
-        fresh = session.get(reader + db_path, timeout=5)
-        fresh.raise_for_status()
-        assert fresh.json()["database_id"] == replacement["database_id"]
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        survivors = cluster.data_api_urls[1:]
+        for base in survivors:
+            for token in (schema_receipt, database_receipt):
+                assert wait_until(
+                    lambda: retired(token, (base,)), timeout_s=30, interval_s=0.25
+                ), cluster.debug_logs()
+
+            fresh = session.get(base + db_path, timeout=5)
+            fresh.raise_for_status()
+            assert fresh.json()["database_id"] == replacement["database_id"]
+            for table in (retired_table, preserved_table):
+                missing = session.get(base + table, timeout=5)
+                assert missing.status_code == 404, missing.text
+
+        assert cluster.metadata_procs[0].poll() is not None
+        assert cluster.data_procs[0].poll() is not None
 
 
 def test_catalog_rename_restart_and_placement(stateful_api):
@@ -1470,54 +2996,99 @@ def test_catalog_rename_restart_and_placement(stateful_api):
 
 @pytest.mark.parametrize("long_names", [False, True])
 def test_catalog_restore_to_qualified_destination(backup_api, long_names):
-    api = backup_api
+    _assert_table_restore(backup_api, long_names=long_names)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("scoped", [False, True])
+def test_distributed_table_restore_preserves_destination_identity(
+    three_by_three_backup_cluster, replicated_api, scoped
+):
+    _assert_table_restore(
+        replicated_api, cluster=three_by_three_backup_cluster, scoped=scoped
+    )
+
+
+def _assert_table_restore(api, *, cluster=None, scoped=True, long_names=False):
     database = "restore_" + uuid.uuid4().hex[:12]
     if long_names:
         database = database.ljust(128, "a")
     destination = "destination".ljust(255, "a") if long_names else "destination"
-    api.post(f"/databases/{database}", {})
-    path = f"/databases/{database}/namespaces/public/tables"
-    api.post(
-        path + "/source",
-        {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}},
-    )
+    if scoped:
+        api.post(f"/databases/{database}", {})
+    namespace = f"/databases/{database}/namespaces/public" if scoped else ""
+    path = namespace + "/tables"
+    definition = {"num_shards": 1, "storage": {"dense_embeddings": "primary_lsm"}}
+    if cluster is None:
+        api.post(path + "/source", definition)
+    else:
+        _create_cluster_table_when_admitted(
+            cluster, api.s, "source", definition, namespace_path=namespace
+        )
+        read_committed_document(api, path + "/source/documents/probe", 404)
     api.post(
         path + "/source/batch",
         {"inserts": {"doc1": {"title": "restored"}}, "sync_level": "full_index"},
     )
-    with tempfile.TemporaryDirectory(prefix="antfly-catalog-backup-") as directory:
+    # The distributed reclaimer can write a cursor until the cluster stops.
+    repository = (
+        nullcontext(tempfile.mkdtemp(prefix="catalog-backup-", dir=cluster.root))
+        if cluster is not None
+        else tempfile.TemporaryDirectory(prefix="antfly-catalog-backup-")
+    )
+    with repository as directory:
         body = {
             "backup_id": "catalog",
             "location": Path(directory).resolve().as_uri(),
             "connection": "e2e-backups",
         }
-        api.post(path + "/source/backup", body)
+        try:
+            api.post(path + "/source/backup", body)
+        except requests.HTTPError as exc:
+            # The public response deliberately omits the internal error.
+            # Preserve the server's failure class before fixture teardown.
+            if cluster is not None and exc.response.status_code == 500:
+                raise AssertionError(cluster.debug_logs()) from exc
+            raise
+        control = api
+        if cluster is not None:
+            if cluster.backend == "raft":
+                url = cluster.metadata_leader_public_url()
+            else:
+                owner = wait_until(
+                    cluster.quepaxa_metadata_work_owner_once,
+                    timeout_s=30,
+                    ready_when=lambda value: value is not None,
+                )
+                assert owner is not None, cluster.debug_logs()
+                url = cluster.metadata_public_urls[owner]
+            control = type(api)(api.s, url, None)
         response = api.s.post(
-            api.url + path + f"/{destination}/restore",
+            control.url + path + f"/{destination}/restore",
             json=body,
             headers={"Idempotency-Key": "catalog-restore"},
             timeout=30,
         )
         assert response.status_code == 202, response.text
         accepted = response.json()
-        assert accepted["table_name"] == f"{database}.public.{destination}"
-
-        def terminal():
-            job = api.get("/restore/jobs/" + accepted["job_id"])
-            return job if job["phase"] in {"succeeded", "failed", "cancelled"} else None
-
-        completed = wait_until(terminal, timeout_s=60, interval_s=0.1)
-        assert completed["phase"] == "succeeded", (
-            json.dumps(completed) + api.debug_logs()
+        assert accepted["table_name"] == (
+            f"{database}.public.{destination}" if scoped else destination
         )
-        assert api.get(path + f"/{destination}/documents/doc1") == {"title": "restored"}
+
+        completed = _wait_for_terminal_restore_job(control, response, timeout_s=60)
+        assert completed["phase"] == "succeeded", (
+            json.dumps(completed) + (cluster or api).debug_logs()
+        )
+        assert read_committed_document(
+            api, path + f"/{destination}/documents/doc1"
+        ) == {"title": "restored"}
         assert api.get(path + "/source/documents/doc1") == {"title": "restored"}
         assert (
             api.get(path + "/source")["table_id"]
             != api.get(path + f"/{destination}")["table_id"]
         )
         replay = api.s.post(
-            api.url + path + f"/{destination}/restore",
+            control.url + path + f"/{destination}/restore",
             json=body,
             headers={"Idempotency-Key": "catalog-restore"},
             timeout=30,
@@ -1533,13 +3104,51 @@ def test_catalog_restore_to_qualified_destination(backup_api, long_names):
             {"full_text_search": {"match_all": {}}, "limit": 10},
         )
         assert result["responses"][0]["hits"]["total"]["value"] == 2
+    if cluster is not None:
+        return
     api.delete(path + "/source")
     api.delete(path + f"/{destination}")
     api.delete(f"/databases/{database}")
 
 
 def test_catalog_scope_indexes_and_placement_overrides(stateful_api):
-    api = stateful_api
+    _assert_scoped_placement(stateful_api, replicas=1)
+
+
+@both_replication_backends
+def test_distributed_scope_indexes_and_placement_overrides(
+    three_by_three_backup_cluster, replicated_api
+):
+    _assert_scoped_placement(
+        replicated_api, replicas=len(three_by_three_backup_cluster.data_urls)
+    )
+
+
+def _create_scoped_table(api, path, options, *, success=(200, 201)):
+    response = api._request("POST", path, options)
+    if response.status_code != 202:
+        assert response.status_code in success, response.text
+        return response.json()
+    assert response.json()["status"] in (
+        "committed_visibility_pending",
+        "committed_repair_required",
+    ), response.text
+
+    # A committed create must not be replayed. Observe the original path
+    # so a pending create cannot be satisfied by its sibling.
+    def observe():
+        observed = api._request("GET", path)
+        if observed.status_code in (404, 503):
+            return None
+        assert observed.status_code == 200, observed.text
+        return observed.json()
+
+    table = wait_until(observe, timeout_s=30)
+    assert table is not None, f"committed table not visible at {path}"
+    return table
+
+
+def _assert_scoped_placement(api, *, replicas):
     database = "scopes_" + uuid.uuid4().hex[:12]
     root = f"/databases/{database}"
     assert (
@@ -1557,26 +3166,37 @@ def test_catalog_scope_indexes_and_placement_overrides(stateful_api):
             f"/tablespaces/{name}",
             {
                 "placement_policy_json": json.dumps(
-                    {"min_ranges": ranges, "desired_replica_count": 1}
+                    {"min_ranges": ranges, "desired_replica_count": replicas}
                 )
             },
         )
     api.put(root + "/tablespace", {"tablespace_name": database + "_db"})
+    bound = api.get(root)
+    assert bound["tablespace_name"] == database + "_db"
+    assert bound in api.get("/databases")
+    original = api.get("/tablespaces/" + database + "_ns")
+    assert json.loads(original["placement_policy_json"])["min_ranges"] == 3
     left = root + "/namespaces/left"
     right = root + "/namespaces/right"
     api.put(left + "/tablespace", {"tablespace_name": database + "_ns"})
     left_table = left + "/tables/events"
     right_table = right + "/tables/events"
-    left_created = api.post(left_table, {})
-    right_created = api.post(right_table, {})
+
+    left_created = _create_scoped_table(api, left_table, {})
+    right_created = _create_scoped_table(api, right_table, {})
     assert len(left_created["shards"]) == 3
     assert len(right_created["shards"]) == 2
     assert left_created["table_id"] != right_created["table_id"]
-    override = api.post(
-        left + "/tables/override", {"tablespace_name": database + "_table"}
+    nonempty = api._request("DELETE", left)
+    assert nonempty.status_code == 409, nonempty.text
+    assert nonempty.json()["code"] == "NamespaceNotEmpty", nonempty.text
+    override = _create_scoped_table(
+        api, left + "/tables/override", {"tablespace_name": database + "_table"}
     )
     assert len(override["shards"]) == 1
     for path, scope in ((left_table, "left"), (right_table, "right")):
+        if replicas > 1:
+            read_committed_document(api, path + "/documents/same_key", 404)
         api.post(
             path + "/batch",
             {"inserts": {"same_key": {"scope": scope}}, "sync_level": "full_index"},
@@ -1601,20 +3221,35 @@ def test_catalog_scope_indexes_and_placement_overrides(stateful_api):
     assert api._request("GET", left_table + "/indexes/vectors").status_code == 404
     renamed_policy = database + "_renamed"
     api.post("/tablespaces/" + database + "_ns/rename", {"name": renamed_policy})
+    renamed = api.get("/tablespaces/" + renamed_policy)
+    assert renamed == {**original, "name": renamed_policy}
+    policies_after = api.get("/tablespaces")
+    assert [
+        p for p in policies_after if p["tablespace_id"] == original["tablespace_id"]
+    ] == [renamed]
+    assert api._request("GET", "/tablespaces/" + database + "_ns").status_code == 404
     assert (
         next(ns for ns in api.get(root + "/namespaces") if ns["name"] == "left")[
             "tablespace_name"
         ]
         == renamed_policy
     )
-    assert api._request("DELETE", "/tablespaces/" + renamed_policy).status_code == 409
+    in_use = api._request("DELETE", "/tablespaces/" + renamed_policy)
+    assert in_use.status_code == 409, in_use.text
+    assert in_use.json()["code"] == "TablespaceInUse", in_use.text
     api.delete(left + "/tablespace")
-    inherited = api.post(left + "/tables/inherited", {})
+    inherited = _create_scoped_table(api, left + "/tables/inherited", {})
     assert len(inherited["shards"]) == 2
     # Parent changes are defaults for future creation, not implicit resharding.
     assert len(api.get(left_table)["shards"]) == 3
     api.put(left_table + "/tablespace", {"tablespace_name": database + "_table"})
     api.delete(left_table + "/tablespace")
+    api.delete(root + "/tablespace")
+    unbound = api.get(root)
+    assert unbound["database_id"] == bound["database_id"]
+    assert unbound.get("tablespace_name") is None
+    assert unbound in api.get("/databases")
+    assert len(api.get(right_table)["shards"]) == 2
     for path in (
         left_table,
         right_table,
@@ -1918,7 +3553,10 @@ def test_concurrent_catalog_drop_never_reclassifies_private_tables(stateful_api)
 
 
 def test_catalog_pagination_preserves_scope_order_and_detects_ddl(stateful_api):
-    api = stateful_api
+    _assert_catalog_pagination(stateful_api, [stateful_api.url])
+
+
+def _assert_catalog_pagination(api, gateways):
     database = "pages_" + uuid.uuid4().hex[:12]
     api.post(f"/databases/{database}", {})
     path = f"/databases/{database}/namespaces/public/tables"
@@ -1928,14 +3566,19 @@ def test_catalog_pagination_preserves_scope_order_and_detects_ddl(stateful_api):
     try:
         for name in names:
             api.post(path + "/" + quote(name, safe=""), {"num_shards": 1})
+        rejected = api._request("DELETE", f"/databases/{database}")
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["code"] == "DatabaseNotEmpty", rejected.text
         seen = []
         cursor = None
         first_cursor = None
-        for _ in range(len(names) + 1):
+        for page in range(len(names) + 1):
             params = {"limit": 2, "prefix": "item_"}
             if cursor:
                 params["cursor"] = cursor
-            response = api.s.get(api.url + path, params=params, timeout=30)
+            response = api.s.get(
+                gateways[page % len(gateways)] + path, params=params, timeout=30
+            )
             assert response.status_code == 200, response.text
             rows = response.json()
             assert len(rows) <= 2
@@ -1960,7 +3603,7 @@ def test_catalog_pagination_preserves_scope_order_and_detects_ddl(stateful_api):
             assert response.status_code == 400, response.text
         api.post(path + "/new", {"num_shards": 1})
         response = api.s.get(
-            api.url + path,
+            gateways[-1] + path,
             params={"cursor": first_cursor, "prefix": "item_"},
             timeout=30,
         )
@@ -1975,7 +3618,10 @@ def test_catalog_pagination_preserves_scope_order_and_detects_ddl(stateful_api):
 
 
 def test_catalog_failures_use_shared_error_contract(stateful_api):
-    api = stateful_api
+    _assert_catalog_errors(stateful_api)
+
+
+def _assert_catalog_errors(api):
     name = "catalog_errors_" + uuid.uuid4().hex[:10]
     response = api._request("GET", f"/databases/{name}")
     assert response.status_code == 404
@@ -1993,7 +3639,19 @@ def test_catalog_failures_use_shared_error_contract(stateful_api):
 
 
 def test_catalog_relational_rows_keep_scope_and_identity_after_rename(stateful_api):
-    api = stateful_api
+    _assert_scoped_relational_rows(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_relational_rows_keep_scope_and_identity_after_rename(
+    three_by_three_backup_cluster, replicated_api
+):
+    _assert_scoped_relational_rows(
+        replicated_api, cluster=three_by_three_backup_cluster
+    )
+
+
+def _assert_scoped_relational_rows(api, *, cluster=None):
     database = "relational_" + uuid.uuid4().hex[:10]
     renamed = database + "_renamed"
     api.post(f"/databases/{database}", {})
@@ -2015,11 +3673,12 @@ def test_catalog_relational_rows_keep_scope_and_identity_after_rename(stateful_a
             }
         },
     }
-    response = api._request("POST", path, payload={"schema": schema})
-    assert response.status_code == 201, response.text
-    created = response.json()
+    created = _create_scoped_table(api, path, {"schema": schema}, success=(201,))
     literal = f"{database}.public.rows"
     api.post(f"/tables/{literal}", {})
+    if cluster is not None:
+        read_committed_document(api, path + "/documents/row1", 404)
+        read_committed_document(api, f"/tables/{literal}/documents/row1", 404)
     api.post(
         f"/tables/{literal}/batch",
         {"inserts": {"row1": {"scope": "literal"}}, "sync_level": "full_index"},
@@ -2027,10 +3686,24 @@ def test_catalog_relational_rows_keep_scope_and_identity_after_rename(stateful_a
     row = {"id": "row1", "count": 42}
     api.post(path + "/batch", {"inserts": {"row1": row}, "sync_level": "full_index"})
     assert api.get(path + "/documents/row1") == row
-    projected = api._request(
-        "POST", path + "/rows/query", payload={"fields": ["id", "count"]}
-    )
-    assert projected.status_code == 200, projected.text
+
+    def project_row():
+        # This POST only reads the row version. Never replay the conditional
+        # mutation below, or retry an empty or incorrect projection.
+        response = api._request(
+            "POST", path + "/rows/query", payload={"fields": ["id", "count"]}
+        )
+        if (
+            cluster is not None
+            and response.status_code == 503
+            and response.json() == {"error": "relational read unavailable"}
+        ):
+            return None
+        assert response.status_code == 200, response.text
+        return response
+
+    projected = wait_until(project_row, timeout_s=40)
+    assert projected is not None, f"relational read unavailable for {path}"
     typed_row = json.loads(projected.text.strip())
     assert typed_row["row"] == row
     row = {"id": "row1", "count": 43}
@@ -2054,20 +3727,41 @@ def test_catalog_relational_rows_keep_scope_and_identity_after_rename(stateful_a
     api.post(f"/databases/{database}/rename", {"name": renamed})
     destination = f"/databases/{renamed}/namespaces/public/tables/events"
     assert api.get(destination)["table_id"] == created["table_id"]
-    api.restart_server()
+    if cluster is None:
+        api.restart_server()
+    else:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        api = type(api)(api.s, cluster.data_api_urls[1], None)
     assert api.get(destination)["table_id"] == created["table_id"]
-    assert api.get(destination + "/documents/row1") == row
-    assert api.get(f"/tables/{literal}/documents/row1") == {"scope": "literal"}
-    api.delete(destination)
-    api.delete(f"/databases/{renamed}")
-    api.delete(f"/tables/{literal}")
+    assert read_committed_document(api, destination + "/documents/row1") == row
+    assert read_committed_document(api, f"/tables/{literal}/documents/row1") == {
+        "scope": "literal"
+    }
+    if cluster is None:
+        api.delete(destination)
+        api.delete(f"/databases/{renamed}")
+        api.delete(f"/tables/{literal}")
 
 
 @pytest.mark.parametrize("scoped", [False, True])
 def test_catalog_constraint_drop_rejection_preserves_durable_identity(
     stateful_api, scoped
 ):
-    api = stateful_api
+    _assert_constraint_drop_rejection(stateful_api, scoped)
+
+
+@_replication_backends(enroll_store_roots=True)
+@pytest.mark.parametrize("scoped", [False, True])
+def test_distributed_constraint_drop_rejection_preserves_durable_identity(
+    three_by_three_backup_cluster, replicated_api, scoped
+):
+    _assert_constraint_drop_rejection(
+        replicated_api, scoped, cluster=three_by_three_backup_cluster
+    )
+
+
+def _assert_constraint_drop_rejection(api, scoped, *, cluster=None):
     suffix = uuid.uuid4().hex[:10]
     database = "guarded_" + suffix
     if scoped:
@@ -2106,14 +3800,36 @@ def test_catalog_constraint_drop_rejection_preserves_durable_identity(
     identities = {}
     for name, schema in ((parent, definition()), (child, definition(parent))):
         path = root + "/" + name
-        identities[name] = api.post(path, {"schema": schema})["table_id"]
-        assert wait_until(
-            lambda: api.get(path + "/constraints/status").get("state") == "enforced",
-            timeout_s=30,
-            retry_not_found=True,
+        created = api.post(path, {"schema": schema, "num_shards": 1})
+        if cluster is None:
+            identities[name] = created["table_id"]
+            assert wait_until(
+                lambda: (
+                    api.get(path + "/constraints/status").get("state") == "enforced"
+                ),
+                timeout_s=30,
+                retry_not_found=True,
+            )
+        else:
+            wait_for_constraint_activation(cluster, api.s, name, tables_path=root)
+            identities[name] = api.get(path)["table_id"]
+        api.post(
+            path + "/batch", {"inserts": {"row": {"id": 1}}, "sync_level": "full_index"}
         )
-        api.post(path + "/batch", {"inserts": {"row": {"id": 1}}})
 
+    # Table endpoints encode uint64 IDs as decimal strings, cluster ranges as numbers.
+    table_ids = sorted(map(int, identities.values()))
+
+    def range_identities():
+        ranges = api.get("/cluster")["data"]["ranges"]
+        return sorted(
+            (row["table_id"], row["range_id"], row["group_id"])
+            for row in ranges
+            if row["table_id"] in table_ids
+        )
+
+    original_ranges = range_identities()
+    assert [row[0] for row in original_ranges] == table_ids
     for name in (parent, child):
         rejected = api._request("DELETE", root + "/" + name)
         assert rejected.status_code == 409, rejected.text
@@ -2122,11 +3838,17 @@ def test_catalog_constraint_drop_rejection_preserves_durable_identity(
     # after reopen; a refusal is not an ambiguous or partially committed drop.
     for restart in (False, True):
         if restart:
-            api.restart_server()
+            if cluster is None:
+                api.restart_server()
+            else:
+                cluster.restart_cold_majority(metadata=True)
+                cluster.restart_cold_majority(metadata=False)
+                api = type(api)(api.s, cluster.data_api_urls[1], None)
         for name in (parent, child):
             path = root + "/" + name
             assert api.get(path)["table_id"] == identities[name]
-            assert api.get(path + "/documents/row") == {"id": 1}
+            assert read_committed_document(api, path + "/documents/row") == {"id": 1}
+        assert range_identities() == original_ranges
     ordinary = root + "/ordinary_" + suffix
     api.post(ordinary, {})
     api.delete(ordinary)
@@ -2134,7 +3856,21 @@ def test_catalog_constraint_drop_rejection_preserves_durable_identity(
 
 
 def test_catalog_mutation_results_keep_resource_and_binding_identities(stateful_api):
-    api = stateful_api
+    _assert_catalog_identities(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_catalog_receipts_and_pagination(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    _assert_catalog_errors(api)
+    _assert_catalog_identities(api)
+    _assert_catalog_pagination(api, cluster.data_api_urls)
+
+
+def _assert_catalog_identities(api):
     suffix = uuid.uuid4().hex[:12]
     database, space = "receipt_" + suffix, "space_" + suffix
     first = api.post(f"/databases/{database}", {})
@@ -2159,34 +3895,164 @@ def test_catalog_mutation_results_keep_resource_and_binding_identities(stateful_
 
 
 def test_catalog_graph_metric_actions_follow_identity_after_rename(stateful_api):
-    api = stateful_api
+    _assert_graph_metric_identity(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_graph_metric_actions_follow_identity_after_rename(
+    three_by_three_backup_cluster, replicated_api
+):
+    try:
+        _assert_graph_metric_identity(
+            replicated_api, cluster=three_by_three_backup_cluster
+        )
+    except Exception:
+        print(three_by_three_backup_cluster.debug_logs())
+        raise
+
+
+def _assert_graph_metric_identity(api, *, cluster=None):
     database = "graph_catalog_" + uuid.uuid4().hex[:12]
     api.post(f"/databases/{database}", {})
     tables = f"/databases/{database}/namespaces/public/tables"
     path = tables + "/documents"
-    created = api.post(path, {})
+    api.post(path, {"num_shards": 1})
+    if cluster is not None:
+        read_committed_document(api, path + "/documents/probe", 404)
+    # Asynchronous creation may return an admission receipt. Capture
+    # identity from the same catalog representation used after recovery.
+    original_id = api.get(path)["table_id"]
     api.post(
         path + "/indexes/graph_idx",
         {"type": "graph", "metrics": {"rank": {"kind": "pagerank"}}},
     )
     metric = "/indexes/graph_idx/graph-metrics/rank"
+
+    def await_publication(table_path):
+        last = None
+
+        def published():
+            nonlocal last
+            response = api._request(
+                "POST",
+                table_path + "/query",
+                {"limit": 0, "graph_metric": {"index": "graph_idx", "metric": "rank"}},
+            )
+            if response.status_code == 503:
+                last = (503, response.text[:512])
+                return None
+            assert response.status_code == 200, response.text
+            result = response.json()["responses"][0]["graph_metric_results"]["rank"]
+            last = result["status"]
+            return last if last["state"] == "fresh" else None
+
+        status = wait_until(published, timeout_s=30)
+        assert status is not None, (table_path, last)
+        return status
+
+    initial = await_publication(path)
+    assert initial and not initial["maintenance_paused"], initial
+    # Give the short route a different table with the same leaf name and
+    # metric as the renamed table in the explicitly selected database.
+    leaf = "renamed_" + uuid.uuid4().hex[:12]
+    default_path = "/tables/" + leaf
+    api.post(default_path, {"num_shards": 1})
+    if cluster is not None:
+        read_committed_document(api, default_path + "/documents/probe", 404)
+    default_id = api.get(default_path)["table_id"]
+    assert default_id != original_id
+    api.post(
+        default_path + "/indexes/graph_idx",
+        {"type": "graph", "metrics": {"rank": {"kind": "pagerank"}}},
+    )
+    default_initial = await_publication(default_path)
+    assert default_initial and not default_initial["maintenance_paused"]
     paused = api.post(path + metric + ":pause", {})
     assert paused["status"]["maintenance_paused"] is True
-    api.post(path + "/rename", {"name": "renamed"})
-    renamed = tables + "/renamed"
-    assert api.get(renamed)["table_id"] == created["table_id"]
+    api.post(path + "/rename", {"name": leaf})
+    renamed = tables + "/" + leaf
+    if cluster is not None:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        api = type(api)(api.s, cluster.data_api_urls[1], None)
+        read_committed_document(api, renamed + "/documents/probe", 404)
+    assert api.get(renamed)["table_id"] == original_id
     assert api._request("POST", path + metric + ":resume", {}).status_code == 404
+    recovered = await_publication(renamed)
+    assert recovered and recovered["maintenance_paused"], recovered
+    for resource in (renamed, renamed + "/indexes", renamed + "/indexes/graph_idx"):
+        assert "_graph_metric_controls" not in json.dumps(api.get(resource))
+    other = await_publication(default_path)
+    assert other and not other["maintenance_paused"], other
+    other_paused = api.post(default_path + metric + ":pause", {})
+    assert other_paused["status"]["maintenance_paused"] is True, other_paused
     resumed = api.post(renamed + metric + ":resume", {})
     assert resumed["status"]["maintenance_paused"] is False
+    if cluster is not None:
+        # Bring the original voter back after it missed resume and
+        # exclude the gateway that just acknowledged resume.
+        cluster.restart_cold_majority(metadata=True, voters=(0, 2))
+        cluster.restart_cold_majority(metadata=False, voters=(0, 2))
+        api = type(api)(api.s, cluster.data_api_urls[0], None)
+        read_committed_document(api, renamed + "/documents/probe", 404)
+        reopened = await_publication(renamed)
+        assert reopened and not reopened["maintenance_paused"], reopened
+    assert api.get(default_path)["table_id"] == default_id
+    other = await_publication(default_path)
+    assert other and other["maintenance_paused"], other
+    other_resumed = api.post(default_path + metric + ":resume", {})
+    assert other_resumed["status"]["maintenance_paused"] is False, other_resumed
+    api.delete(default_path)
     api.delete(renamed)
     api.delete(f"/databases/{database}")
 
 
 def test_catalog_transaction_session_keeps_bound_identity_through_rename(stateful_api):
-    api = stateful_api
+    _assert_session_binding(stateful_api, stateful_api.restart_server)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("first_use", [False, True], ids=["activated", "first-use"])
+def test_distributed_session_binding_survives_name_reuse(
+    three_by_three_backup_cluster, replicated_api, first_use
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+
+    def reopen():
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False, voters=(0, 1))
+
+    _assert_session_binding(api, reopen, cluster=cluster, first_use=first_use)
+
+
+def _assert_session_binding(api, reopen, *, cluster=None, first_use=False):
+    def create(name, marker):
+        if cluster is None:
+            api.post(f"/tables/{name}", {})
+            return
+        _create_cluster_table_when_admitted(cluster, api.s, name, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(name, shard_count=1), timeout_s=90
+        ), cluster.debug_logs()
+
+        if first_use:
+            _seed_cluster_docs_when_writable(
+                cluster, api.s, name, {"marker": {"id": marker}}
+            )
+            return
+
+        # Exercise the transaction protocol while every voter can attest
+        # support. A cold Raft quorum cannot activate a new wire version.
+        seed = api.begin_transaction_session(sync_level="write")["transaction_id"]
+        status, result = api.commit_transaction_session(
+            seed, tables={name: {"inserts": {"marker": {"id": marker}}}}
+        )
+        assert status == 200, result
+
     original = "txn_catalog_" + uuid.uuid4().hex[:12]
     renamed = original + "_renamed"
-    api.post(f"/tables/{original}", {})
+    create(original, "bound")
     session = api.begin_transaction_session(sync_level="write")
     txn_id = session["transaction_id"]
     api.stage_transaction_session(
@@ -2196,7 +4062,7 @@ def test_catalog_transaction_session_keeps_bound_identity_through_rename(statefu
         f"/databases/default/namespaces/public/tables/{original}/rename",
         {"name": renamed},
     )
-    api.post(f"/tables/{original}", {})
+    create(original, "replacement")
     conflicting_stage = api._request(
         "POST",
         f"/transactions/{txn_id}/stage",
@@ -2207,8 +4073,60 @@ def test_catalog_transaction_session_keeps_bound_identity_through_rename(statefu
     )
     assert conflicting_stage.status_code == 409, conflicting_stage.text
     # Reopen exercises durable bindings, not an in-memory name lookup cache.
-    api.restart_server()
-    status, result = api.commit_transaction_session(txn_id)
+    reopen()
+
+    if cluster is not None:
+
+        def visible(name, marker):
+            # A cold voter may not have a read proof within this attempt.
+            # Retry only the GET within the existing shared 40-second budget.
+            try:
+                response = api.s.get(
+                    api.url + f"/tables/{name}/documents/marker",
+                    params={"consistency": "read_index"},
+                    timeout=5,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return False
+            if response.status_code in (404, 503):
+                return False
+            response.raise_for_status()
+            assert response.json() == {"id": marker}
+            return True
+
+        assert wait_until(
+            lambda: visible(renamed, "bound") and visible(original, "replacement"),
+            timeout_s=40,
+        ), cluster.debug_logs()
+
+    if first_use and cluster.data_backend == "raft":
+
+        def commit():
+            try:
+                return api.commit_transaction_session(txn_id)
+            except requests.HTTPError as exc:
+                response = exc.response
+                if (
+                    response is None
+                    or response.status_code != 503
+                    or response.text
+                    != "transaction outcome is unknown; retry this transaction id"
+                ):
+                    raise
+                return None
+
+        outcome = commit()
+        if outcome is None:
+            assert (
+                api.get(f"/transactions/{txn_id}/status")["disposition"]
+                == "outcome_unknown"
+            )
+            cluster.restart_crashed_node(metadata=False, index=2)
+            outcome = wait_until(commit, timeout_s=45)
+            assert outcome is not None, cluster.debug_logs()
+        status, result = outcome
+    else:
+        status, result = api.commit_transaction_session(txn_id)
     assert status == 200, result
     assert original in result["tables"]
     assert api.get(f"/tables/{renamed}/documents/doc:1") == {"value": "bound"}
@@ -2216,12 +4134,26 @@ def test_catalog_transaction_session_keeps_bound_identity_through_rename(statefu
     retry_status, retry_result = api.commit_transaction_session(txn_id)
     assert retry_status == 200, retry_result
     assert original in retry_result["tables"]
-    api.delete(f"/tables/{original}")
-    api.delete(f"/tables/{renamed}")
+    if cluster is None:
+        api.delete(f"/tables/{original}")
+        api.delete(f"/tables/{renamed}")
 
 
 def test_catalog_write_validation_refreshes_after_schema_change(stateful_api):
-    api = stateful_api
+    _assert_schema_validation(stateful_api, stateful_api, stateful_api)
+
+
+@both_replication_backends
+def test_distributed_schema_validation_across_gateways(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    editor, reader = (type(api)(api.s, url, None) for url in cluster.data_api_urls[1:])
+    _assert_schema_validation(api, editor, reader, cluster=cluster)
+
+
+def _assert_schema_validation(api, editor, reader, *, cluster=None):
     database = "validation_" + uuid.uuid4().hex[:10]
     api.post(f"/databases/{database}", {})
     path = f"/databases/{database}/namespaces/public/tables/events"
@@ -2241,54 +4173,88 @@ def test_catalog_write_validation_refreshes_after_schema_change(stateful_api):
             },
         }
 
-    api.post(path, {"schema": schema("integer")})
+    def reject_stale_batch(gateway):
+        invalid = gateway._request(
+            "POST",
+            path + "/batch",
+            payload={"inserts": {"partial": {"value": "valid"}, "bad": {"value": 2}}},
+        )
+        assert invalid.status_code == 400, invalid.text
+
+    def assert_contents(gateway):
+        assert read_committed_document(gateway, path + "/documents/good") == {
+            "value": "current"
+        }
+        for key in ("bad", "partial"):
+            read_committed_document(gateway, path + f"/documents/{key}", 404)
+
+    api.post(path, {"schema": schema("integer"), "num_shards": 1})
     try:
+        if cluster is not None:
+            read_committed_document(api, path + "/documents/warm", 404)
         api.post(
             path + "/batch",
             {"inserts": {"warm": {"value": 1}}, "sync_level": "full_index"},
         )
         api.post(path + "/batch", {"deletes": ["warm"], "sync_level": "full_index"})
-        updated = api.put(path + "/schema", schema("string"))
+        updated = editor.put(path + "/schema", schema("string"))
         version = updated["schema"]["version"]
 
         def stable():
-            current = api.get(path)
+            current = reader.get(path)
             return (
                 current["schema"]["version"] == version
                 and current.get("migration") is None
             )
 
         assert wait_until(stable, timeout_s=120, interval_s=0.1)
-        patched = api._request(
+        patched = editor._request(
             "PATCH", path + "/schema", payload={"description": "validated events"}
         )
         assert patched.status_code == 200, patched.text
         assert patched.json()["schema"]["version"] == version + 1
         version += 1
         assert wait_until(stable, timeout_s=120, interval_s=0.1)
-        invalid = api._request(
-            "POST", path + "/batch", payload={"inserts": {"bad": {"value": 2}}}
-        )
-        assert invalid.status_code == 400, invalid.text
+        reject_stale_batch(api)
         api.post(
             path + "/batch",
             {"inserts": {"good": {"value": "current"}}, "sync_level": "full_index"},
         )
-        assert api.get(path + "/documents/good") == {"value": "current"}
-        assert api._request("GET", path + "/documents/bad").status_code == 404
+        assert_contents(reader)
+        if cluster is not None:
+            cluster.restart_cold_majority(metadata=True)
+            cluster.restart_cold_majority(metadata=False)
+            assert wait_until(stable, timeout_s=40), cluster.debug_logs()
+            reject_stale_batch(reader)
+            assert_contents(editor)
     finally:
-        api.delete(path)
-        api.delete(f"/databases/{database}")
+        if cluster is None:
+            api.delete(path)
+            api.delete(f"/databases/{database}")
 
 
 def test_catalog_concurrent_reads_follow_rename_and_deletion(stateful_api):
-    api = stateful_api
+    _assert_concurrent_catalog_reads(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_concurrent_reads_follow_rename_and_deletion(
+    three_by_three_backup_cluster, replicated_api
+):
+    _assert_concurrent_catalog_reads(
+        replicated_api, cluster=three_by_three_backup_cluster
+    )
+
+
+def _assert_concurrent_catalog_reads(api, *, cluster=None):
     database = "peer_reads_" + uuid.uuid4().hex[:10]
     api.post(f"/databases/{database}", {})
     scope = f"/databases/{database}/namespaces/public/tables"
     path = scope + "/events"
     api.post(path, {})
     try:
+        if cluster is not None:
+            read_committed_document(api, path + "/documents/doc", 404)
         api.post(
             path + "/batch",
             {"inserts": {"doc": {"value": "retained"}}, "sync_level": "full_index"},
@@ -2297,22 +4263,27 @@ def test_catalog_concurrent_reads_follow_rename_and_deletion(stateful_api):
         def read_wave(path, present):
             barrier = threading.Barrier(8, timeout=30)
 
-            def reader(_):
+            def reader(index):
                 with requests.Session() as session:
+                    gateway = None
+                    if cluster is not None:
+                        urls = cluster.data_api_urls
+                        gateway = type(api)(session, urls[index % len(urls)], None)
+
+                    def read(key, status):
+                        url = f"{path}/documents/{key}"
+                        if gateway is not None:
+                            return read_committed_document(gateway, url, status)
+                        response = session.get(api.url + url, timeout=30)
+                        assert response.status_code == status, response.text
+                        return response.json() if status == 200 else None
+
                     barrier.wait()
                     for _ in range(5):
-                        response = session.get(
-                            api.url + path + "/documents/doc", timeout=30
-                        )
-                        assert response.status_code == (200 if present else 404), (
-                            response.text
-                        )
+                        row = read("doc", 200 if present else 404)
                         if present:
-                            assert response.json() == {"value": "retained"}
-                            missing = session.get(
-                                api.url + path + "/documents/missing", timeout=30
-                            )
-                            assert missing.status_code == 404, missing.text
+                            assert row == {"value": "retained"}
+                            read("missing", 404)
 
             with ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(reader, range(8)))
@@ -2326,6 +4297,368 @@ def test_catalog_concurrent_reads_follow_rename_and_deletion(stateful_api):
         api.delete(path)
         read_wave(path, False)
     finally:
-        cleanup = api._request("DELETE", path)
-        assert cleanup.status_code in (204, 404), cleanup.text
-        api.delete(f"/databases/{database}")
+        if cluster is None:
+            cleanup = api._request("DELETE", path)
+            assert cleanup.status_code in (204, 404), cleanup.text
+            api.delete(f"/databases/{database}")
+
+
+def _native_lifecycle_reads(cluster, session, query):
+    yield from _lifecycle_catalog_reads(
+        cluster.metadata_admin_urls, session, {"sql_relation_boot_read": query}
+    )
+
+
+def _lifecycle_catalog_reads(origins, session, query):
+    body = json.dumps(query).encode()
+    for origin in origins:
+        response = session.post(
+            origin + "/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=5,
+        )
+        if response.status_code in (409, 503, 504):
+            continue
+        assert response.ok, (response.status_code, response.text)
+        yield response.json()
+
+
+def _native_relation_boot(cluster, session, node, *, previous_generation=0):
+    for observed in _native_lifecycle_reads(cluster, session, {"node": node}):
+        boot = observed.get("record") or {}
+        if (
+            observed["registration_current"]
+            and boot.get("phase") == "ready"
+            and boot["generation"] > previous_generation
+        ):
+            return boot
+    return None
+
+
+@_replication_backends(auth_enabled=True)
+def test_distributed_unlogged_relation_reinitializes_after_owner_crash(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "native_unlogged_crash"
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(statement):
+            return _execute_distributed_sql(
+                cluster, session, cluster.data_api_urls[0], statement
+            )
+
+        def native_boot(node, *, previous_generation=0):
+            return _native_relation_boot(
+                cluster, session, node, previous_generation=previous_generation
+            )
+
+        initial = wait_until(
+            lambda: native_boot(cluster.data_node_ids[0]), timeout_s=40
+        )
+        assert initial, cluster.debug_logs()
+        created = sql(f"CREATE UNLOGGED TABLE {table} (n INTEGER)")
+        table_id = int(created["ddl_receipt"]["table_id"])
+
+        def binding():
+            for record in cluster.metadata_snapshot(0)["tables"]:
+                if int(record["table_id"]) == table_id:
+                    return record.get("sql_persistence")
+            return None
+
+        descriptor = wait_until(binding, timeout_s=30)
+        assert descriptor, cluster.debug_logs()
+        assert descriptor["kind"] == "unlogged", descriptor
+        owner_node = descriptor["owner_node_id"]
+        owner_index = list(cluster.data_node_ids).index(owner_node)
+        before_crash = wait_until(lambda: native_boot(owner_node), timeout_s=40)
+        assert before_crash, cluster.debug_logs()
+
+        def rows(statement):
+            response = session.post(
+                cluster.data_api_urls[0] + "/sql",
+                json={"statement": statement},
+                timeout=10,
+            )
+            result = response.json()
+            if (
+                response.status_code == 503
+                and result.get("code") in ("55000", "53300")
+                and result.get("retryable") is True
+            ):
+                return None
+            assert response.ok, (result, cluster.debug_logs())
+            return result["rows"]
+
+        assert wait_until(
+            lambda: rows(f"SELECT count(*) FROM {table}"), timeout_s=30
+        ) == [["0"]]
+        assert sql(f"INSERT INTO {table} VALUES (17)")["rows_affected"] == 1
+        assert sql(f"SELECT n FROM {table}")["rows"] == [["17"]]
+
+        owner = cluster.data_procs[owner_index]
+        owner.kill()
+        owner.wait(timeout=15)
+        cluster.restart_crashed_node(metadata=False, index=owner_index)
+        recovered = wait_until(
+            lambda: native_boot(
+                owner_node, previous_generation=before_crash["generation"]
+            ),
+            timeout_s=45,
+        )
+        assert recovered, cluster.debug_logs()
+
+        assert wait_until(
+            lambda: rows(f"SELECT count(*) FROM {table}"), timeout_s=30
+        ) == [["0"]]
+        assert sql(f"INSERT INTO {table} VALUES (23)")["rows_affected"] == 1
+        assert sql(f"SELECT n FROM {table}")["rows"] == [["23"]]
+
+
+@_replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_distributed_temporary_relation_is_private_and_expires_after_owner_crash(
+    three_by_three_backup_cluster,
+):
+    _temporary_owner_recovery(three_by_three_backup_cluster, lose_catalog_owner=False)
+
+
+@_replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_distributed_temporary_close_survives_catalog_owner_loss(
+    three_by_three_backup_cluster,
+):
+    _temporary_owner_recovery(three_by_three_backup_cluster, lose_catalog_owner=True)
+
+
+def _temporary_owner_recovery(cluster, *, lose_catalog_owner):
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    node = cluster.data_node_ids[0]
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        initial = wait_until(
+            lambda: _native_relation_boot(cluster, session, node), timeout_s=40
+        )
+        assert initial, cluster.debug_logs()
+
+        def connect():
+            response = session.post(writer + "/sql/connections", json={}, timeout=10)
+            assert response.ok, (response.text, cluster.debug_logs())
+            return response.json()["connection_id"]
+
+        completed = []
+
+        def execute(connection, statement, *, expected_errors=()):
+            response = session.post(
+                writer + "/sql",
+                json={"statement": statement, "connection_id": connection},
+                timeout=20,
+            )
+            result = response.json()
+            if not expected_errors:
+                assert response.ok, (
+                    f"{statement}: {response.status_code} {response.text}\n"
+                    f"Prior responses: {completed[-3:]}\n"
+                    f"{cluster.debug_logs()}"
+                )
+            else:
+                assert (
+                    response.status_code >= 400
+                    and result.get("code") in expected_errors
+                ), (
+                    statement,
+                    result,
+                    cluster.debug_logs(),
+                )
+            completed.append(
+                (
+                    statement,
+                    response.status_code,
+                    result.get("mutation_outcome"),
+                    result.get("transaction_id"),
+                )
+            )
+            return result
+
+        def retirement_state():
+            def read(query):
+                return next(_lifecycle_catalog_reads(origins, session, query), None)
+
+            state = {}
+            try:
+                work = read({"scope_retirement_work": 0})
+                if not work:
+                    return "no active scope observed"
+                head = work["head"]
+                state["scope"] = head["progress"]["phase"]
+                state["revision"] = head["progress"]["revision"]
+                state["namespace"] = head["lookup"]["reference"]["root"]
+                child = work.get("child")
+                if child:
+                    lookup = {
+                        "group": child["lookup"]["group"],
+                        "table": child["table"],
+                        "id": child["id"],
+                    }
+                    state["table"] = child["table"]
+                    task = read({"table_retirement_owner_work": lookup})
+                    if task:
+                        state["phase"] = task["head"]["phase"]
+                        physical = task["head"].get("physical") or {}
+                        state["physical"] = physical.get("phase")
+                        state["counts"] = physical.get("counts")
+            except (
+                requests.RequestException,
+                AssertionError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                state["observation_error"] = type(exc).__name__
+            return state
+
+        def close(connection):
+            # Closing the successor also drives durable namespace retirement.
+            # Native.foregroundContext allows 30s for retirement. Allow the
+            # server to return its deadline error before the transport expires.
+            try:
+                response = session.delete(
+                    writer + "/sql/connections/" + connection, timeout=(5, 35)
+                )
+            except requests.Timeout as exc:
+                raise AssertionError(
+                    (
+                        "TEMP close exceeded the transport deadline",
+                        retirement_state(),
+                        cluster.debug_logs(),
+                    )
+                ) from exc
+            assert response.status_code in (200, 204), (
+                response.text,
+                retirement_state(),
+                cluster.debug_logs(),
+            )
+
+        origins = list(cluster.metadata_admin_urls)
+
+        def namespaces():
+            query = {"temporary_namespaces": {"issuer": node}}
+            page = next(
+                _lifecycle_catalog_reads(
+                    origins, session, {"sql_relation_boot_read": query}
+                ),
+                None,
+            )
+            if page is None:
+                return None
+            assert page.get("next") is None, page
+            return {item["reference"]["namespace_id"] for item in page["entries"]}
+
+        owner, other = connect(), connect()
+        table = "private_native_session"
+        select = f"SELECT n FROM {table}"
+        created = execute(owner, f"CREATE TEMP TABLE {table} (n INTEGER)")
+        inserted = execute(owner, f"INSERT INTO {table} VALUES (17)")
+        assert inserted["rows_affected"] == 1, (created, inserted)
+        assert execute(owner, select)["rows"] == [["17"]]
+        execute(other, select, expected_errors=("42P01",))
+        close(other)
+        original = wait_until(namespaces, timeout_s=20)
+        assert original and len(original) == 1, cluster.debug_logs()
+
+        process = cluster.data_procs[0]
+        process.kill()
+        process.wait(timeout=15)
+        cluster.restart_crashed_node(metadata=False, index=0)
+        assert wait_until(
+            lambda: _native_relation_boot(
+                cluster, session, node, previous_generation=initial["generation"]
+            ),
+            timeout_s=45,
+        ), cluster.debug_logs()
+
+        successor = connect()
+        stale = execute(owner, select, expected_errors=("08003", "40001"))
+        if stale["code"] == "40001":
+            assert stale["message"].startswith(
+                "The SQL connection scope or setting overlay changed during this request."
+            )
+            assert stale.get("transaction_id") is None
+        # The old namespace can retire between resolution and execution.
+        # Never allow the successor to read it, even during that transition.
+        probe = execute(successor, select, expected_errors=("42P01", "40001"))
+        if probe["code"] == "40001":
+            assert probe["message"].startswith(
+                "The table or policy definition changed before the statement"
+            )
+            assert probe.get("retryable") is True
+            assert probe.get("transaction_status") == "idle"
+            assert probe.get("transaction_id") is None
+        assert wait_until(lambda: namespaces() == set(), timeout_s=45), (
+            cluster.debug_logs()
+        )
+        # Require definitive absence after retirement on this same connection.
+        execute(successor, select, expected_errors=("42P01",))
+        execute(successor, f"CREATE TEMP TABLE {table} (n INTEGER)")
+        replacement = wait_until(namespaces, timeout_s=20)
+        assert (
+            replacement and len(replacement) == 1 and original.isdisjoint(replacement)
+        )
+        execute(successor, f"INSERT INTO {table} VALUES (23)")
+        assert execute(successor, select)["rows"] == [["23"]]
+        if lose_catalog_owner:
+            worker = cluster.wait_for_metadata_work_owner()
+            owner_origin = origins.pop(worker)
+            with (
+                requests.Session() as observer,
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                observer.auth = session.auth
+                closing = pool.submit(close, successor)
+
+                def reserved():
+                    if closing.done():
+                        closing.result()
+                        pytest.fail("TEMP close finished before the owner fault")
+                    job = next(
+                        _lifecycle_catalog_reads(
+                            [owner_origin], observer, {"scope_retirement_work": 0}
+                        ),
+                        None,
+                    )
+                    if not job:
+                        return False
+                    head = job["head"]
+                    return (
+                        head.get("temporary_owner") is not None
+                        and head["lookup"]["reference"]["root"] in replacement
+                    )
+
+                assert wait_until(reserved, timeout_s=15, interval_s=0.05), (
+                    cluster.debug_logs()
+                )
+                assert not closing.done(), "TEMP close finished before the owner fault"
+                cluster.metadata_procs[worker].kill()
+                cluster.metadata_procs[worker].wait(timeout=10)
+                closing.result()
+            assert cluster.wait_for_metadata_work_owner() != worker
+            cluster.assert_processes_alive(offline_metadata=worker)
+        else:
+            close(successor)
+        assert wait_until(lambda: namespaces() == set(), timeout_s=30), (
+            cluster.debug_logs()
+        )

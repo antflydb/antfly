@@ -1547,6 +1547,19 @@ pub const Store = struct {
     /// Reads and computation outside a write transaction remain concurrent.
     write_gate: ?*std.atomic.Mutex = null,
     write_serialization: WriteSerialization = .unsupported,
+    /// Borrowed from the DB executor. A native sleep on its only thread
+    /// would prevent the current writer from running to commit or abort.
+    write_gate_io: ?std.Io = null,
+
+    fn lockWriteGate(self: *Store) void {
+        const gate = self.write_gate orelse return;
+        if (gate.tryLock()) return;
+        const io = self.write_gate_io orelse return platform.sync.lockYielding(gate);
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        // A zero duration can complete inline on cooperative executors.
+        while (!gate.tryLock()) io.sleep(.fromMicroseconds(100), .awake) catch std.atomic.spinLoopHint();
+    }
 
     pub fn writeSerialization(self: *const Store) WriteSerialization {
         return if (self.write_gate != null) .intrinsic else self.write_serialization;
@@ -1686,7 +1699,18 @@ pub const Store = struct {
     }
 
     pub fn beginWrite(self: *Store) !WriteTxn {
-        if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
+        self.lockWriteGate();
+        return self.openWriteWithGate();
+    }
+
+    /// Skip this attempt if another transaction holds the serialization gate.
+    /// The underlying backend open can still perform I/O.
+    pub fn tryBeginWrite(self: *Store) !?WriteTxn {
+        if (self.write_gate) |mutex| if (!mutex.tryLock()) return null;
+        return try self.openWriteWithGate();
+    }
+
+    fn openWriteWithGate(self: *Store) !WriteTxn {
         errdefer if (self.write_gate) |mutex| mutex.unlock();
         var txn = try BoundaryAbi.call("begin_write", self.boundary_dispatch, self.vtable.begin_write, .{ self.allocator, self.ptr });
         txn.write_gate = self.write_gate;
@@ -1694,7 +1718,7 @@ pub const Store = struct {
     }
 
     pub fn beginBatch(self: *Store) !Batch {
-        if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
+        self.lockWriteGate();
         errdefer if (self.write_gate) |mutex| mutex.unlock();
         var batch = try BoundaryAbi.call("begin_batch", self.boundary_dispatch, self.vtable.begin_batch, .{ self.allocator, self.ptr });
         batch.write_gate = self.write_gate;
@@ -1703,7 +1727,7 @@ pub const Store = struct {
 
     pub fn beginBatchWithOptions(self: *Store, options: backend_types.BatchOptions) !Batch {
         if (self.vtable.begin_batch_with_options) |begin_batch_with_options| {
-            if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
+            self.lockWriteGate();
             errdefer if (self.write_gate) |mutex| mutex.unlock();
             var batch = try BoundaryAbi.call("begin_batch_with_options", self.boundary_dispatch, begin_batch_with_options, .{ self.allocator, self.ptr, options });
             batch.write_gate = self.write_gate;
@@ -3323,6 +3347,8 @@ test "runtime store erases concrete single-namespace store handles" {
     try std.testing.expectEqualStrings("a", (try current_scan_cur.first()).?.key);
 
     var write = try store.beginWrite();
+    try std.testing.expect(!gate.tryLock());
+    try std.testing.expect(try store.tryBeginWrite() == null);
     try std.testing.expect(!gate.tryLock());
     try write.put("k", "w");
     try std.testing.expectEqualStrings("w", try write.get("k"));

@@ -44,7 +44,15 @@ const native_pin_property_bytes: usize = blk: {
     // Remove the two object braces and include the separating comma.
     break :blk writer.buffered().len - 1;
 };
-pub const max_wire_bytes = 512 * 1024 + (max_parts + 1) * native_pin_property_bytes +
+const quepaxa_prefix_property_bytes: usize = blk: {
+    @setEvalBranchQuota(10000);
+    const cut: publication.SignedReceipt.QuePaxaPrefix = .{ .incarnation = @splat(255), .configuration = std.math.maxInt(u64), .index = std.math.maxInt(u64), .hash = @splat(255) };
+    var bytes: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    std.json.Stringify.value(.{ .quepaxa_prefix = cut }, .{}, &writer) catch @compileError("QuePaxa prefix exceeds its bounded JSON accounting buffer");
+    break :blk writer.buffered().len - 1;
+};
+pub const max_wire_bytes = 512 * 1024 + (max_parts + 1) * @as(usize, @max(native_pin_property_bytes, quepaxa_prefix_property_bytes)) +
     max_parts * hybrid_proof.Family.index_target_claim.jsonBytes() + hybrid_proof.Family.index_source_closure.jsonBytes();
 
 pub const Delivered = struct { index: u16, signed: publication.SignedClaimDelivery };
@@ -293,7 +301,14 @@ pub const Signed = struct {
         hybrid_proof.requireVerifier(self.closure_mldsa87, public) catch return error.InvalidPrivateIndexClaimReceipt;
     }
 
+    pub fn hasQuePaxaPrefix(self: Signed) bool {
+        if (self.proof.quepaxa_prefix != null) return true;
+        for (self.data.parts.items) |part| if (part.target.proof.quepaxa_prefix != null) return true;
+        return false;
+    }
+
     pub fn verify(self: Signed) !void {
+        if (self.proof.quepaxa_prefix) |prefix| if (!prefix.covers(try self.data.header.orderedPosition())) return error.InvalidPrivateIndexClaimReceipt;
         if ((self.proof.authority == .native) != (self.data.source.authority == .native)) return error.InvalidPrivateIndexClaimReceipt;
         if (self.proof.authority == .native) (publication.NativeSigningView{ .identity = self.proof.identity, .reporter_incarnation = self.proof.reporter_incarnation, .binding_digest = self.proof.authority.native, .native_pin = self.proof.native_pin }).validate(self.proof.identity.metadata_incarnation) catch return error.InvalidPrivateIndexClaimReceipt;
         hybrid_proof.verifyDelivery(.index_source_closure, self.proof, try self.data.digest(), self.closure_mldsa87) catch return error.InvalidPrivateIndexClaimReceipt;

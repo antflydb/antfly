@@ -31,7 +31,10 @@ test {
     _ = runtime;
     _ = @import("data/runtime_status_group_index_test.zig");
     _ = @import("quepaxa/follower.zig");
+    _ = @import("quepaxa/handoff_client.zig");
+    _ = @import("quepaxa/results.zig");
     _ = @import("data/quepaxa_table.zig");
+    _ = @import("data/quepaxa_shards.zig");
     _ = raft_batch;
     _ = runtime_status;
     _ = indexes;
@@ -54,6 +57,16 @@ pub const linked_owner_fixture = @import("api/linked_owner_test_fixture.zig");
 
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
+
+test "data runtime reports committed visibility when the storage owner is unavailable" {
+    const VisibilityWait = @import("data/visibility_wait.zig").VisibilityWait;
+    var wait: VisibilityWait = .{ .clock = .{}, .cancellation = .none };
+    try std.testing.expectEqual(@as(anyerror, error.EnrichmentRetryInProgress), wait.classify(error.StorageKernelOwnerTransitionRequired));
+    try std.testing.expectEqual(@as(anyerror, error.EnrichmentRetryInProgress), wait.classify(error.StorageOwnerAdmissionPending));
+    try std.testing.expectEqual(@as(anyerror, error.EnrichmentWorkerFailed), wait.classify(error.Corrupted));
+    wait.clock.deadline_ns = 0;
+    try std.testing.expectEqual(@as(anyerror, error.EnrichmentWaitTimeout), wait.classify(error.Cancelled));
+}
 
 test "data runtime commit requirements activate prepared effects before source admission" {
     const protocol = @import("common/data_raft_protocol.zig");
@@ -182,6 +195,7 @@ test "data runtime commit requirements prepare seeds only where a packet is safe
 test "QuePaxa holds a returned shard route until Raft publishes it" {
     const host = try @import("data/quepaxa_shards.zig").Host.init(std.testing.allocator, std.testing.io, @splat(1));
     defer host.deinit();
+    try std.testing.expectEqual(host.peerConfig().max_frame_bytes, host.executor.cfg.max_response_bytes);
     const group = 7;
     const sibling = 8;
 
@@ -253,6 +267,117 @@ test "QuePaxa metadata history survives a linked owner restart" {
         const restored_row = (try restored.getJobState(a, group, key)).?;
         defer a.free(restored_row);
         try std.testing.expectEqualStrings(row, restored_row);
+    }
+}
+
+test "QuePaxa graph receipt decoder activation survives a linked catalog restart" {
+    const qp = @import("quepaxa");
+    const storage = @import("storage/wal_runtime.zig");
+    const metadata = @import("metadata/storage/mod.zig");
+    const catalog = @import("metadata/quepaxa_catalog.zig");
+    const protocol = @import("metadata/topology_protocol.zig");
+    const transport = @import("raft/transport/mod.zig");
+    const Log = qp.ReplicaLog(1, storage.WAL);
+    const Voter = catalog.Voter(transport.QuePaxaPeer(Log));
+    const Local = struct {
+        fn unexpected(_: *anyopaque, _: std.mem.Allocator, _: transport.HttpRequest) !transport.HttpResponse {
+            return error.UnexpectedRemotePeer;
+        }
+    };
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const group = 41;
+    const incarnation = "0123456789abcdef0123456789abcdef".*;
+    const cfg = Log.Config{ .node = 11, .group = group, .members = .{11}, .epoch = 1, .ordered_membership = true, .application = catalog.application_id, .incarnation = incarnation };
+    const wal_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/catalog-voter/wal", .{tmp.sub_path}, 0);
+    defer a.free(wal_path);
+    const projection = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog-voter/metadata", .{tmp.sub_path});
+    defer a.free(projection);
+    for (0..2) |pass| {
+        var genesis = try Voter.openDirectory(io, tmp.dir, "catalog-voter", cfg, if (pass == 0) .provision else .recover);
+        defer genesis.deinit();
+        var wal = try storage.WAL.open(wal_path.ptr, storage.WalOptions{ .backend = .lsm });
+        defer wal.close();
+        var log = try genesis.openLog(a, &wal);
+        defer log.deinit();
+        var store = try metadata.ApplyStore.init(a, .{ .root_dir = projection });
+        defer store.deinit();
+        var voter: Voter = undefined;
+        try voter.init(a, &genesis, &log, &store, .{ .ptr = &wal, .vtable = &.{ .execute = Local.unexpected } }, .{
+            .key = @splat(37),
+            .max_frame_bytes = 1 << 20,
+            .request_timeout_ms = 2000,
+            .decoder_version = protocol.graph_request_receipt_version,
+        });
+        defer voter.deinit();
+        var router = transport.QuePaxaRouter(qp.wire){ .io = io, .alloc = a };
+        defer router.deinit();
+        const registration = try voter.mount(&genesis, &router);
+        defer registration.unmount() catch unreachable;
+        try voter.catalog.activate();
+
+        const required = voter.catalog.topologyActivation(protocol.graph_request_receipt_version);
+        if (pass == 0) {
+            const encoded = try std.json.Stringify.valueAlloc(a, required, .{});
+            defer a.free(encoded);
+            const command: metadata.TransitionCommand = .{ .activate_topology_protocol = encoded };
+            const cut = try voter.catalog.readCut();
+            voter.peer.config.decoder_version = protocol.quepaxa_unpublished_fk_cancel_version;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, voter.catalog.proposeAfter(cut, 41, command));
+            try std.testing.expectEqual(cut.index, log.committed);
+            voter.peer.config.decoder_version = protocol.graph_request_receipt_version;
+            const receipt = try voter.catalog.proposeAfter(cut, 41, command);
+            _ = try voter.catalog.waitForApplied(receipt);
+        }
+        try std.testing.expectEqualDeep(required, (try store.topologyActivation(group)).?);
+        const changed = try voter.catalog.proposeAfter(try voter.catalog.readCut(), 42 + pass, .{ .compare_and_set_job_state = .{
+            .key = if (pass == 0) "catalog-graph-receipt-first-job" else "catalog-graph-receipt-second-job",
+            .expected_hash = "",
+            .value = "{}",
+        } });
+        _ = try voter.catalog.waitForApplied(changed);
+        if (pass == 0) {
+            const snapshot = try voter.catalog.exportSnapshot(a);
+            defer a.free(snapshot);
+            const cold_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog-recovered", .{tmp.sub_path});
+            defer a.free(cold_root);
+            var cold = try metadata.ApplyStore.init(a, .{ .root_dir = cold_root });
+            defer cold.deinit();
+            const compact_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/catalog-recovered/wal", .{tmp.sub_path}, 0);
+            defer a.free(compact_path);
+            const compacted = blk: {
+                var candidate = try storage.WAL.open(compact_path.ptr, storage.WalOptions{ .backend = .lsm });
+                defer candidate.close();
+                break :blk try voter.catalog.stageCompactedWal(&candidate, snapshot);
+            };
+            try std.testing.expectEqual(wal.lastLsn(), compacted.source_lsn);
+            var compact_wal = try storage.WAL.open(compact_path.ptr, storage.WalOptions{ .backend = .lsm });
+            defer compact_wal.close();
+            var compact_log = try Log.recoverCompactedVoter(a, &compact_wal, cfg, compacted.cut, compacted.compaction);
+            defer compact_log.deinit();
+            var compact_peer: @TypeOf(voter.peer) = .{
+                .alloc = a,
+                .io = io,
+                .log = &compact_log,
+                .transport = voter.peer.transport,
+                .config = voter.peer.config,
+            };
+            var recovery = try catalog.Group(@TypeOf(voter.peer)).open(&compact_peer, &cold, .enroll);
+
+            snapshot[0] ^= 1;
+            try std.testing.expectError(error.InvalidMetadataSnapshot, recovery.installSnapshot(snapshot));
+            snapshot[0] ^= 1;
+            try std.testing.expectEqual(@as(u64, 0), (try cold.latestCheckpoint(group)).?.commit_index);
+            try recovery.installSnapshot(snapshot);
+            try recovery.installSnapshot(snapshot);
+            try compact_log.confirmCompactedApplication(compacted.compaction.snapshot);
+            try std.testing.expectEqualDeep(required, (try cold.topologyActivation(group)).?);
+            try std.testing.expectEqualDeep(try voter.catalog.readCut(), try recovery.readCut());
+            const replayed = try recovery.waitForApplied(changed);
+            try std.testing.expectEqual(changed.index, replayed.applied_index);
+        }
     }
 }
 
@@ -558,7 +683,7 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
     altered.restore_binding.?.scope_digest[0] ^= 1;
     try std.testing.expect(try altered.applicationId() != try binding.applicationId());
 
-    const cfg = Log.Config{ .group = 77, .epoch = 1, .node = 1, .members = .{1}, .application = try binding.applicationId() };
+    const cfg = Log.Config{ .group = 77, .epoch = 1, .node = 1, .members = .{1}, .ordered_membership = true, .incarnation = binding.metadata_incarnation, .application = try binding.applicationId() };
     const descriptor: @import("storage/kernel_owner_descriptor.zig").Descriptor = .{
         .lsm_root_generation = @import("api/table_reads.zig").backend_current_root_generation,
         .identity = .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
@@ -661,16 +786,23 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
             var abort_validation = validation_begin;
             abort_validation.sync_level = .propose;
             abort_validation.transaction = .{ .resolve = .{ .txn_id = @splat(17), .status = .aborted, .commit_version = 0 } };
-            const resolved = try table_host.restore(a, cfg.group, binding.table, .{ .batch = abort_validation, .predecessor = validation_index }, descriptor, .{});
-            try std.testing.expectEqual(5, resolved);
+            const paused = try table_host.claimWork(cfg.group, 0, .none);
+            const current = try table_host.claimWork(cfg.group, paused.generation, .none);
+            const prefix = try table_host.restore(a, cfg.group, binding.table, null, descriptor, .{});
+            try std.testing.expectEqual(validation_index + 2, prefix);
+            try std.testing.expectError(error.ShardWorkChanged, table_host.restore(a, cfg.group, binding.table, .{ .batch = abort_validation, .predecessor = prefix, .recovery_work = paused }, descriptor, .{}));
+            try std.testing.expectError(error.RestoreStagingProgressChanged, table_host.restore(a, cfg.group, binding.table, .{ .batch = abort_validation, .predecessor = validation_index, .recovery_work = current }, descriptor, .{}));
+            try std.testing.expectError(error.InvalidRestoreStagingCommand, table_host.restore(a, cfg.group, binding.table, .{ .batch = validation_begin, .predecessor = prefix, .recovery_work = current }, descriptor, .{}));
+            const resolved = try table_host.restore(a, cfg.group, binding.table, .{ .batch = abort_validation, .predecessor = prefix, .recovery_work = current }, descriptor, .{});
+            try std.testing.expectEqual(7, resolved);
 
             var cancel = begin;
             cancel.restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .canceled } };
             try std.testing.expectError(error.RestoreStagingProgressChanged, table_host.restore(a, cfg.group, binding.table, .{ .batch = cancel, .predecessor = 0 }, descriptor, .{}));
-            try std.testing.expectEqual(6, try table_host.restore(a, cfg.group, binding.table, .{ .batch = cancel, .predecessor = resolved }, descriptor, .{}));
+            try std.testing.expectEqual(8, try table_host.restore(a, cfg.group, binding.table, .{ .batch = cancel, .predecessor = resolved }, descriptor, .{}));
         }
-        try std.testing.expectEqual(6, try sink.appliedIndex(cfg.group));
-        try std.testing.expectEqual(6, try table_host.restore(a, cfg.group, binding.table, null, descriptor, .{}));
+        try std.testing.expectEqual(8, try sink.appliedIndex(cfg.group));
+        try std.testing.expectEqual(8, try table_host.restore(a, cfg.group, binding.table, null, descriptor, .{}));
         local_descriptor.restore_cancel_recovery = true;
         const status = try bound.owner.restoreOwnerControl(a, cfg.group, binding.table, local_descriptor, .{ .scope = scope, .action = .status }, null, .{}, .{});
         try std.testing.expectEqual(.canceled, status.phase);
@@ -757,6 +889,8 @@ test "QuePaxa routed rows survive a linked owner restart" {
         store: *CatalogStore = undefined,
         snapshot: *app.metadata_api.AdminSnapshot,
         reject_publication: std.atomic.Value(bool) = .init(false),
+        observed_calls: std.atomic.Value(usize) = .init(0),
+        authoritative_calls: std.atomic.Value(usize) = .init(0),
         stale_catalog_incarnation: std.atomic.Value(bool) = .init(false),
         catalog_leader_lost: std.atomic.Value(bool) = .init(false),
         pause_next_capture: std.atomic.Value(bool) = .init(false),
@@ -800,6 +934,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
         const Routing = app.public_api.table_catalog.TestAdminRoutingAdapter(admin, free);
         fn point(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.authoritative_calls.fetchAdd(1, .monotonic);
             if (self.pause_next_capture.swap(false, .acq_rel)) {
                 self.entered.set(std.testing.io);
                 try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } });
@@ -812,6 +947,11 @@ test "QuePaxa routed rows survive a linked owner restart" {
             }
             return result;
         }
+        fn observed(ptr: *anyopaque, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.observed_calls.fetchAdd(1, .monotonic);
+            return Routing.routingSnapshot(ptr, deadline);
+        }
         fn observedPoint(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
             return Routing.routingSnapshot(ptr, deadline);
         }
@@ -823,7 +963,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
     const catalog = app.public_api.table_catalog.CatalogSource{ .ptr = &fixture, .vtable = &.{
         .admin_snapshot = Catalog.admin,
         .free_admin_snapshot = Catalog.free,
-        .routing_snapshot = Catalog.Routing.routingSnapshot,
+        .routing_snapshot = Catalog.observed,
         .linearizable_routing_snapshot = Catalog.Routing.routingSnapshot,
         .table_routing_snapshot = Catalog.observedPoint,
         .linearizable_table_routing_snapshot = Catalog.point,
@@ -838,6 +978,20 @@ test "QuePaxa routed rows survive a linked owner restart" {
         var log = if (pass == 0) try Log.create(a, &wal, cfg) else try Log.recover(a, &wal, cfg);
         defer log.deinit();
         var peer = Peer{ .alloc = a, .io = std.testing.io, .log = &log, .transport = .{ .ptr = &snapshot, .vtable = &.{ .execute = Catalog.remote } }, .config = .{ .key = @splat(71), .endpoints = .{""}, .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 } };
+        const expired_entropy: std.Random.IoSource = .{ .io = peer.io };
+        const before_expired = log.committed;
+        const before_lsn = wal.lastLsn();
+        try std.testing.expectError(error.ProposalNotStarted, peer.submitSlotBoundAfterUntil(before_expired, 1, "expired", expired_entropy.interface(), 1, 0));
+        {
+            try peer.mutex.lock(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            var blocked = try peer.io.concurrent(Peer.submitSlotBoundAfterUntil, .{
+                &peer, before_expired, 2, "canceled", expired_entropy.interface(), 1, std.math.maxInt(u64),
+            });
+            try std.testing.expectError(error.ProposalNotStarted, blocked.cancel(peer.io));
+        }
+        try std.testing.expectEqual(before_expired, log.committed);
+        try std.testing.expectEqual(before_lsn, wal.lastLsn());
         var apply = try runtime.RaftTableApplyStateMachine.init(a, root, catalog, null);
         var bound = linked_owner_fixture.Bound.init(&apply.write_source) catch |err| {
             apply.deinit();
@@ -899,6 +1053,20 @@ test "QuePaxa routed rows survive a linked owner restart" {
         const Registration = mounted.TableHost.ReplicaRegistration(Router);
         var first_registration: ?Registration = try table_host.mountReplica(&peer_routes, &mount);
         defer if (first_registration) |reg| reg.unmount() catch unreachable;
+        // The first two checks admit the wrapper and mounted proof. Expire
+        // on the caller's first checkpoint after launching the proof task.
+        const ReadExpiry = struct {
+            checks: usize = 0,
+            fn check(ptr: *const anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+                self.checks += 1;
+                if (self.checks == 3) return error.DeadlineExceeded;
+            }
+        };
+        var expiry: ReadExpiry = .{};
+        try std.testing.expectError(error.DeadlineExceeded, mount.readSafetyBarrier().waitReadSafeControlled(cfg.group, "scoped-expiry", .{
+            .cancellation = .{ .ptr = &expiry, .check_fn = ReadExpiry.check },
+        }));
         const Replica = @import("data/quepaxa_replica.zig").Replica(1);
         const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
         const seed: [32]u8 = @splat(71);
@@ -1318,7 +1486,27 @@ test "QuePaxa routed rows survive a linked owner restart" {
         _ = reads.withLocalReadSource(bound.owner.readSource());
         const http = app.public_api.http_server;
         const service_key = "quepaxa-multishard-internal-test-key";
-        var api = http.ApiHttpServer.init(a, .{ .routed_raft_batch_writer = table_host.forwardedWriter(), .internal_service_secret = service_key, .internal_service_issuer = "quepaxa-table-test" }, .{
+        const ClaimPort = struct {
+            fn claim(ptr: *anyopaque, alloc: std.mem.Allocator, fence: app.metadata_api.CatalogRouteFence, table_name: []const u8, req: app.db.types.BatchRequest, cancellation: app.db.types.CancellationToken, id: u128) !mounted.TableHost.GraphRequestClaim {
+                const shard_host: *mounted.TableHost = @ptrCast(@alignCast(ptr));
+                return shard_host.claimGraphRequest(alloc, fence, table_name, req, cancellation, id);
+            }
+        };
+        const IssuePort = struct {
+            fn issue(ptr: *anyopaque, group: u64, table: []const u8, request: app.public_api.operation.RequestContext) !app.public_api.operation.ShardWriteIdentity {
+                const shard_host: *mounted.TableHost = @ptrCast(@alignCast(ptr));
+                const key = try shard_host.issueWindowedKey(group, table, request);
+                return .{ .group = key.group, .id = key.request, .windowed_incarnation = key.incarnation };
+            }
+        };
+        var api = http.ApiHttpServer.init(a, .{
+            .routed_raft_batch_writer = table_host.forwardedWriter(),
+            .internal_service_secret = service_key,
+            .internal_service_issuer = "quepaxa-table-test",
+            .graph_request_claim = .{ .ptr = &table_host, .claim_fn = ClaimPort.claim },
+            .windowed_batch_key_issuer = .{ .ptr = &table_host, .issue_fn = IssuePort.issue },
+            .local_windowed_batch_key_issuer = .{ .ptr = &table_host, .issue_fn = IssuePort.issue },
+        }, .{
             .ptr = &fixture,
             .routing = try catalog.routingSource(),
             .vtable = &.{ .status = Catalog.status, .system_catalog = Catalog.systemCatalog, .admin_snapshot = Catalog.admin, .free_admin_snapshot = Catalog.free },
@@ -1329,10 +1517,25 @@ test "QuePaxa routed rows survive a linked owner restart" {
         defer private_read.deinit(a);
         try std.testing.expectEqual(@as(u16, 404), private_read.status);
         if (pass == 0) {
-            var inserted = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"abc\":{\"count\":8}},\"sync_level\":\"full_index\"}" });
+            var inserted = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"abc\":{\"count\":5}},\"sync_level\":\"full_index\"}" });
             defer inserted.deinit(a);
             if (inserted.status != 201) std.debug.print("QuePaxa HTTP batch returned {d}: {s}\n", .{ inserted.status, inserted.body });
             try std.testing.expectEqual(@as(u16, 201), inserted.status);
+            // The queue sends repeated counter transforms in one ordered
+            // command. The second must see the first postimage, including
+            // after reopening the owner and replaying the identified +1.
+            const prior = log.committed;
+            var chained = try execute(a, &api, .{
+                .method = .POST,
+                .uri = "/tables/docs/batch",
+                .content_type = "application/json",
+                .body =
+                \\{"transforms":[{"key":"abc","operations":[{"op":"$inc","path":"count","value":1}]},{"key":"abc","operations":[{"op":"$inc","path":"count","value":2}]}],"sync_level":"write"}
+                ,
+            });
+            defer chained.deinit(a);
+            try std.testing.expectEqual(@as(u16, 201), chained.status);
+            try std.testing.expectEqual(prior + 1, log.committed);
         }
         {
             const increment = "{\"transforms\":[{\"key\":\"abc\",\"operations\":[{\"op\":\"$inc\",\"path\":\"count\",\"value\":1}]}],\"sync_level\":\"write\"}";
@@ -1373,11 +1576,19 @@ test "QuePaxa routed rows survive a linked owner restart" {
         const right_fence = routing.fenceForRoute(routing.resolveRouteForKey("zulu").?);
         try std.testing.expectEqual(second_cfg.group, right_fence.route.group_id);
         try std.testing.expectError(error.TopologyChanged, table_host.batcher().batchGroupRoutedWithCancellation(a, right_fence, "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
+        // The rejected write reaches the proposal gate, but no apply work.
+        // It must use one authoritative capture without a full catalog lookup.
+        const observed_before = fixture.observed_calls.load(.monotonic);
+        const authoritative_before = fixture.authoritative_calls.load(.monotonic);
         fixture.stale_catalog_incarnation.store(true, .release);
         try std.testing.expectError(error.TopologyChanged, mount.batcher().batchGroupRoutedWithCancellation(a, routing.fenceForRoute(routing.resolveRouteForKey("abc").?), "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
         fixture.stale_catalog_incarnation.store(false, .release);
+        try std.testing.expectEqual(observed_before, fixture.observed_calls.load(.monotonic));
+        try std.testing.expectEqual(authoritative_before + 1, fixture.authoritative_calls.load(.monotonic));
         try std.testing.expectError(error.UnknownGroup, mount.readSafetyBarrier().waitReadSafe(cfg.group + 1, "misrouted"));
-        try std.testing.expectEqual(@as(u64, if (pass == 0) 3 else 4), try sink.appliedIndex(cfg.group));
+        // Activation, insert, chained transforms and the identified increment.
+        // The second pass also recovers three later decisions.
+        try std.testing.expectEqual(@as(u64, if (pass == 0) 4 else 7), try sink.appliedIndex(cfg.group));
         fixture.catalog_leader_lost.store(true, .release);
         // A raw NotLeader from this barrier would let a lease read serve the local row.
         try std.testing.expectError(error.CatalogRoutingUnavailable, bound.owner.readSource().lookupGroupLocal(a, cfg.group, binding.table, "abc", .{}, .leader_lease));
@@ -1387,6 +1598,64 @@ test "QuePaxa routed rows survive a linked owner restart" {
         try std.testing.expectEqualStrings("{\"count\":9}", record.json);
         try std.testing.expect(record.version != 0);
         if (pass == 0) version = record.version else try std.testing.expectEqual(version.?, record.version);
+
+        const claim_fence = routing.fenceForRoute(routing.resolveRouteForKey("claimed").?);
+        const ClaimChecks = struct {
+            fn run(mounted_host: *mounted.TableHost, alloc: std.mem.Allocator, client: *app.public_api.ApiHttpClient, address: []const u8, fence: app.metadata_api.CatalogRouteFence, table: *app.metadata.table_manager.TableRecord, replica_log: *Log, first: bool) !u64 {
+                const ordinary = app.db.types.BatchRequest{ .deletes = &.{"absent"}, .sync_level = .write };
+                const reserved_batch = app.db.types.BatchRequest{ .writes = &.{.{ .key = "claimed", .value = "{\"count\":41}" }}, .sync_level = .write };
+                const ordinary_id = 701;
+                const reserved_id = 702;
+                const before_claim = replica_log.committed;
+                if (first) {
+                    try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
+                    try std.testing.expectError(error.GraphConstraintNotReady, client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
+                    try std.testing.expectEqual(before_claim + 1, replica_log.committed);
+                    table.routing_has_dag = true;
+                }
+                const after_ordinary = replica_log.committed;
+                if (first) {
+                    try mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, ordinary_id);
+                    try std.testing.expectError(error.IdentifiedGraphRequired, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                }
+                try std.testing.expectEqual(.ordinary_applied, try client.claimGraphRequest(address, fence, table.name, ordinary, ordinary_id, .{}));
+                try std.testing.expectEqual(after_ordinary, replica_log.committed);
+                try std.testing.expectEqual(.graph_reserved, try client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
+                table.routing_has_dag = false;
+                const after_claim = after_ordinary + if (first) @as(u64, 1) else 0;
+                try std.testing.expectEqual(after_claim, replica_log.committed);
+                try std.testing.expectEqual(.graph_reserved, try client.claimGraphRequest(address, fence, table.name, reserved_batch, reserved_id, .{}));
+                try std.testing.expectError(error.IdentifiedGraphRequired, mounted_host.batchIdentified(alloc, fence, table.name, reserved_batch, .none, reserved_id));
+                try std.testing.expectError(error.RequestConflict, client.claimGraphRequest(address, fence, table.name, ordinary, reserved_id, .{}));
+                try std.testing.expectError(error.RequestConflict, mounted_host.batchIdentified(alloc, fence, table.name, ordinary, .none, reserved_id));
+                try std.testing.expectEqual(after_claim, replica_log.committed);
+                return after_claim;
+            }
+        };
+        const after_claim = claim: {
+            // These calls cross the linked storage boundary, as they do on
+            // the production runtime's request workers.
+            var workers = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+            defer workers.deinit();
+            const io = workers.io();
+            var listener = try @import("api/http_test_runtime.zig").Runtime.startOwned(a, &api);
+            defer listener.deinit();
+            const address = try listener.baseUri(a);
+            defer a.free(address);
+            var transport = app.raft.transport.StdHttpExecutor.init(a, .{});
+            defer transport.deinit();
+            var client = app.public_api.ApiHttpClient.init(a, transport.executor());
+            const unauthorized_batch: app.db.types.BatchRequest = .{ .deletes = &.{"claimed"}, .sync_level = .write };
+            const before = log.committed;
+            _ = client.withInternalServiceAuth("wrong-quepaxa-internal-test-key", "quepaxa-table-test");
+            try std.testing.expectError(error.Unauthorized, client.claimGraphRequest(address, claim_fence, "docs", unauthorized_batch, 703, .{}));
+            try std.testing.expectEqual(before, log.committed);
+            _ = client.withInternalServiceAuth(service_key, "quepaxa-table-test");
+            var verification = try io.concurrent(ClaimChecks.run, .{ &table_host, a, &client, address, claim_fence, &tables[0], &log, pass == 0 });
+            break :claim try verification.await(io);
+        };
+        try std.testing.expect((try bound.owner.readSource().lookupGroupLocal(a, cfg.group, binding.table, "claimed", .{}, .read_index)) == null);
+
         if (pass == 0) {
             // Park an admitted read inside the authoritative catalog check.
             // Removal must close admission without stalling the sibling shard.
@@ -1400,6 +1669,8 @@ test "QuePaxa routed rows survive a linked owner restart" {
             }
             try fixture.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
             const old = first_registration.?;
+            const scheduled = try table_host.deferWork(cfg.group);
+            try std.testing.expectError(error.ShardWorkChanged, table_host.acquireAvailableWorkAt(second_cfg.group, .none, scheduled));
             var retiring = try io.concurrent(Registration.unmount, .{old});
             first_registration = null;
             defer {
@@ -1443,7 +1714,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             defer sibling.deinit(a);
             try std.testing.expectEqual(@as(u16, 201), sibling.status);
             try std.testing.expectEqual(@as(u64, 2), try second_replica.appliedIndex());
-            try std.testing.expectEqual(@as(u64, 3), log.committed);
+            try std.testing.expectEqual(after_claim, log.committed);
             // Hold a signed peer request inside this mount after its local
             // read completes. The group stays reserved throughout both drains.
             {
@@ -1494,7 +1765,14 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 defer offline.deinit(a);
                 try std.testing.expectEqual(@as(u16, 404), offline.status);
             }
+            try std.testing.expectError(error.TableNotMounted, table_host.deferWork(cfg.group));
             first_registration = try table_host.mountReplica(&peer_routes, &mount);
+            // The same group, table, peer and WAL reopened. A queued native
+            // observation cannot claim the new mount's worker assignment.
+            const reopened = try table_host.deferWork(cfg.group);
+            try std.testing.expect(reopened.generation > scheduled.generation);
+            try std.testing.expectError(error.ShardWorkChanged, table_host.acquireAvailableWorkAt(cfg.group, .none, scheduled));
+            try std.testing.expectEqual(after_claim, log.committed);
             try std.testing.expectError(error.TableNotMounted, old.unmount());
             var online = try peer_routes.executor().execute(a, peer_request);
             defer online.deinit(a);
@@ -1503,8 +1781,8 @@ test "QuePaxa routed rows survive a linked owner restart" {
             var pending = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .body = "{\"inserts\":{\"pending\":{\"count\":11}},\"sync_level\":\"propose\"}" });
             defer pending.deinit(a);
             try std.testing.expectEqual(@as(u16, 201), pending.status);
-            try std.testing.expectEqual(@as(u64, 4), log.committed);
-            try std.testing.expectEqual(@as(u64, 3), try sink.appliedIndex(cfg.group));
+            try std.testing.expectEqual(after_claim + 1, log.committed);
+            try std.testing.expectEqual(after_claim, try sink.appliedIndex(cfg.group));
             mount.max_entries = 0;
             // Exhaust the local apply budget. Neither a stale row nor a
             // negative answer is admissible. Leave the new entry for reopen.
@@ -1544,6 +1822,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectError(error.ShardWorkChanged, second_replica.mount.acquireWork(.none));
             const token = try second_replica.mount.claimWork(0, .none);
             try std.testing.expectEqual(@as(u64, 3), token.generation);
+            try std.testing.expect(try second_replica.log.matchesCommittedSlotBound(token.generation, token.decision));
             try std.testing.expectEqualDeep(token, try second_replica.mount.claimWork(0, .none));
             // Stop between the raw projection and native application. The
             // cold host must accept the one exact pending projection and
@@ -1592,8 +1871,32 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try second_replica.startFollowing();
             const suspended = try second_replica.mount.acquireWork(.none);
             try std.testing.expectEqual(@as(u64, 3), suspended.generation);
+            try std.testing.expect(try second_replica.log.matchesCommittedSlotBound(suspended.generation, suspended.decision));
+            try std.testing.expect(table_host.stillAssigned(suspended));
             const replacement = try second_replica.mount.claimWork(suspended.generation, .none);
+            try std.testing.expect(!table_host.stillAssigned(suspended));
+            try std.testing.expect(table_host.stillAssigned(replacement));
             try std.testing.expect(replacement.generation > suspended.generation);
+            // A request routed before handoff must not schedule a local
+            // replay after losing the assignment. No DB should be opened.
+            {
+                const Lost = struct {
+                    const port = @import("storage/artifact_publication_dispatch.zig");
+                    fn acquire(_: *anyopaque, _: u64) !?port.WorkToken {
+                        return error.NotLeader;
+                    }
+                    fn enqueue(_: *anyopaque, _: u64, _: port.Namespace, _: []const u8) !void {
+                        unreachable;
+                    }
+                };
+                recipient.artifact_work = .{ .ptr = &recipient, .enqueue_fn = Lost.enqueue, .acquire_work_fn = Lost.acquire };
+                defer recipient.artifact_work = null;
+                // Only a single-document refusal before submission allows
+                // the gateway to rediscover ownership and retry. A range may
+                // span multiple attempts and retains its pending outcome.
+                try std.testing.expectError(error.ArtifactReplayNotSubmitted, recipient.source().reprocessDocumentArtifactGroupLocal(a, second_cfg.group, "docs", "zulu", "resolved"));
+                try std.testing.expectError(error.ArtifactPublicationPending, recipient.source().reprocessDocumentArtifactRangeGroupLocal(a, second_cfg.group, "docs", "resolved", .{}));
+            }
             const publish: app.db.types.BatchRequest = .{
                 .writes = &.{.{ .key = "zulu", .value = "{\"count\":25}" }},
                 .sync_level = .write,
@@ -1621,6 +1924,94 @@ test "QuePaxa routed rows survive a linked owner restart" {
             defer published.deinit(a);
             try std.testing.expectEqual(@as(u16, 200), published.status);
             try std.testing.expectEqualStrings("{\"count\":25}", published.body);
+
+            const Windowed = struct {
+                fn verify(shard_host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, replica: *Replica, client: *app.public_api.ApiHttpClient, address: []const u8, server: *http.ApiHttpServer) !void {
+                    const before = try replica.appliedIndex();
+                    const request: qp.WindowedKey = .{
+                        .group = replica.log.config.group,
+                        .incarnation = replica.log.config.incarnation.?,
+                        .request = @TypeOf(replica.log).windowedRequest(before, 41),
+                    };
+                    const batch: app.db.types.BatchRequest = .{ .deletes = &.{"z-windowed-absent"}, .sync_level = .write };
+                    try shard_host.batcher().batchGroupIdentified(alloc, route, "docs", batch, .none, .{
+                        .group = request.group,
+                        .id = request.request,
+                        .windowed_incarnation = request.incarnation,
+                    });
+                    try std.testing.expectError(error.TopologyChanged, shard_host.batcher().batchGroupIdentified(alloc, route, "docs", batch, .none, .{
+                        .group = request.group + 1,
+                        .id = request.request,
+                        .windowed_incarnation = request.incarnation,
+                    }));
+                    const fence_json = try std.json.Stringify.valueAlloc(alloc, route, .{});
+                    defer alloc.free(fence_json);
+                    const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(alloc, batch);
+                    defer alloc.free(body);
+                    const hop = app.public_api.internal_batch_forwarding.Context{ .remaining_ms = 3000, .forwards_remaining = 0, .campaign_allowed = false };
+                    var replay = try client.fetchGroupBatchWithIdentity(address, request.group, "docs", body, 3000, hop, null, fence_json, .{
+                        .id = request.request,
+                        .windowed_scope = .{ .group = request.group, .incarnation = request.incarnation },
+                    });
+                    defer replay.deinit(alloc);
+                    try std.testing.expectEqual(@as(u16, 201), replay.status);
+                    var different = batch;
+                    different.deletes = &.{"zulu"};
+                    try std.testing.expectError(error.RequestConflict, shard_host.batchWindowed(alloc, route, "docs", different, .none, request));
+                    var stale = request;
+                    stale.incarnation[0] ^= 1;
+                    try std.testing.expectError(error.WrongRequestScope, client.fetchGroupBatchWithIdentity(address, request.group, "docs", body, 3000, hop, null, fence_json, .{
+                        .id = stale.request,
+                        .windowed_scope = .{ .group = stale.group, .incarnation = stale.incarnation },
+                    }));
+                    const future = @TypeOf(replica.log).windowedRequest(before + 10, 42);
+                    try std.testing.expectError(error.RequestFromFuture, client.fetchGroupBatchWithIdentity(address, request.group, "docs", body, 3000, hop, null, fence_json, .{
+                        .id = future,
+                        .windowed_scope = .{ .group = request.group, .incarnation = request.incarnation },
+                    }));
+                    try std.testing.expectEqual(before + 1, try replica.appliedIndex());
+                    var cancellation = app.raft.transport.http_common.RequestCancellation.fromToken(.none);
+                    _ = client.withInternalServiceAuth("invalid-windowed-issuer-key", "quepaxa-table-test");
+                    try std.testing.expectError(error.Unauthorized, client.fetchGroupWindowedBatchKey(address, request.group, "docs", 3000, &cancellation));
+                    _ = client.withInternalServiceAuth(service_key, "quepaxa-table-test");
+                    const remote_key = try client.fetchGroupWindowedBatchKey(address, request.group, "docs", 3000, &cancellation);
+                    try std.testing.expectEqual(request.group, remote_key.group);
+                    try std.testing.expectEqual(request.incarnation, remote_key.windowed_incarnation.?);
+                    try std.testing.expectEqual(before + 1, @as(u64, @truncate(remote_key.id >> 64)));
+                    try std.testing.expectEqual(before + 1, try replica.appliedIndex());
+                    const issue = try std.fmt.allocPrint(alloc, "issue:{d}", .{request.group});
+                    defer alloc.free(issue);
+                    const uri = "/tables/docs/batch";
+                    const public_body = "{\"deletes\":[\"z-windowed-public-absent\"],\"sync_level\":\"write\"}";
+                    var issued = try execute(alloc, server, .{ .method = .POST, .uri = uri, .content_type = "application/json", .body = public_body, .headers = &.{.{ .name = "Idempotency-Key", .value = issue }} });
+                    defer issued.deinit(alloc);
+                    try std.testing.expectEqual(@as(u16, 200), issued.status);
+                    try std.testing.expectEqual(before + 1, try replica.appliedIndex());
+                    const key = try std.json.parseFromSlice(struct { idempotency_key: []const u8 }, alloc, issued.body, .{});
+                    defer key.deinit();
+                    for (0..2) |_| {
+                        var mutation = try execute(alloc, server, .{ .method = .POST, .uri = uri, .content_type = "application/json", .body = public_body, .headers = &.{.{ .name = "Idempotency-Key", .value = key.value.idempotency_key }} });
+                        defer mutation.deinit(alloc);
+                        try std.testing.expectEqual(@as(u16, 201), mutation.status);
+                    }
+                    try std.testing.expectEqual(before + 2, try replica.appliedIndex());
+                    try replica.peer.mutex.lock(replica.peer.io);
+                    defer replica.peer.mutex.unlock(replica.peer.io);
+                    try std.testing.expectEqual(before + 2, replica.log.committed);
+                }
+            };
+            {
+                var listener = try @import("api/http_test_runtime.zig").Runtime.startOwned(a, &api);
+                defer listener.deinit();
+                const address = try listener.baseUri(a);
+                defer a.free(address);
+                var transport = app.raft.transport.StdHttpExecutor.init(a, .{});
+                defer transport.deinit();
+                var client = app.public_api.ApiHttpClient.init(a, transport.executor());
+                _ = client.withInternalServiceAuth(service_key, "quepaxa-table-test");
+                var windowed_check = try worker_io.concurrent(Windowed.verify, .{ &table_host, a, right_fence, second_replica, &client, address, &api });
+                try windowed_check.await(worker_io);
+            }
 
             {
                 try dir.dir.createDirPath(std.testing.io, "group-85");
@@ -1696,7 +2087,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 // Use the old advertised decoder to prove that admission is
                 // closed until this membership can activate cancellation.
                 initial_split_replica.peer.config.decoder_version = protocol.batch_document_retirement_protocol_version;
-                try std.testing.expectError(error.ApplicationDecoderUnavailable, Split.submit(&table_host, a, route, cancel, owner));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, Split.submit(&table_host, a, route, cancel, owner));
                 try std.testing.expectEqual(prior_index, try initial_split_replica.appliedIndex());
                 try std.testing.expectEqual(mounted.row_protocol, try projection.raftBatchProtocolVersionForRequest(split_group));
                 initial_split_replica.peer.config.decoder_version = mounted.decoder_version;
@@ -2208,7 +2599,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             const Archive = archives.Archive(Replica);
             const catalog_identity = options.authority.catalog;
             var live_name: [48]u8 = undefined;
-            const live = (try Archive.publish(a, std.testing.io, root, second_replica, catalog_identity, &live_name)) orelse return error.MissingHistoryArchive;
+            const live = (try Archive.publish(a, std.testing.io, root, second_replica, catalog_identity, &live_name, .mounted)) orelse return error.MissingHistoryArchive;
             {
                 const archive = (try Archive.open(a, std.testing.io, root, live, config.node, catalog_identity, peer_config, options.executor)) orelse return error.MissingHistoryArchive;
                 defer archive.deinit(a);
@@ -2229,10 +2620,15 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqual(seal_cut, (try archive.log.handoffInfo(a)).anchor);
             try std.testing.expectEqual(@as(u64, 4), archive.log.compacted_snapshot.?.index);
             try std.testing.expectError(error.ConfigurationSealed, archive.log.readUpperBound());
-            try archive.reclaimOriginalWal(a, options.root);
-            try archive.reclaimOriginalWal(a, options.root);
+            try archive.reclaimOriginalRecoveryFiles(a, options.root);
+            try archive.reclaimOriginalRecoveryFiles(a, options.root);
             const replica_dir = try std.Io.Dir.cwd().openDir(io, options.root, .{});
             defer replica_dir.close(io);
+            const voter_wal = @import("quepaxa/voter_wal.zig");
+            const generation = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
+            const selected = try generation.openDir(io, replica_dir);
+            defer selected.close(io);
+            try std.testing.expectError(error.FileNotFound, selected.access(io, voter_wal.snapshot_name, .{}));
             // Even an unrelated WAL directory cannot override the selector.
             try replica_dir.createDir(io, "wal", .default_dir);
             try std.testing.expectError(error.FileNotFound, Replica.open(&table_host, &peer_routes, options));
@@ -2255,6 +2651,19 @@ test "QuePaxa shard work transfers between voters" {
         return scenario.await(io);
     }
     var scenario = try io.concurrent(QuePaxaWorkHandoff.run, .{ io, dir.dir, root });
+    try scenario.await(io);
+}
+
+test "QuePaxa index owner controls require current shard work" {
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    defer a.free(root);
+    var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+    defer worker.deinit();
+    const io = worker.io();
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.runIndexOwnerControl, .{ io, dir.dir, root });
     try scenario.await(io);
 }
 
@@ -2744,11 +3153,13 @@ const QuePaxaWorkHandoff = struct {
         // Make the compacted donor the only source while the follower
         // discovers that its first missing command has been pruned.
         network.isolated.store(members[1].node_id, .release);
+        lagging.replica = try Replica.open(lagging.table_host, &network.router, lagging_options);
+        try std.testing.expectError(error.FileNotFound, lagging_root.access(io, &abandoned.name(), .{}));
+        lagging.host.publish(group, .{ .three = lagging.replica }, null);
+        try lagging.host.scheduleFollowing(.{ .three = lagging.replica });
+        const late_command = "payload retained while the snapshot stage was live";
+        const late_value = @TypeOf(lagging.replica.log).digest(57, late_command);
         for ([_]bool{ true, false }) |superseded| {
-            lagging.replica = try Replica.open(lagging.table_host, &network.router, lagging_options);
-            try std.testing.expectError(error.FileNotFound, lagging_root.access(io, &abandoned.name(), .{}));
-            lagging.host.publish(group, .{ .three = lagging.replica }, null);
-            try lagging.host.scheduleFollowing(.{ .three = lagging.replica });
             const hint_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
             while (!lagging.replica.hasSnapshotHint()) {
                 if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, hint_deadline)) return error.MissingSnapshotHint;
@@ -2761,7 +3172,7 @@ const QuePaxaWorkHandoff = struct {
             {
                 defer network.release_snapshot.set(io);
                 try lagging.host.scheduleSnapshotRepair(group, lagging_options);
-                try std.testing.expect(lagging.host.mountedReplica(group) == null);
+                try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
                 if (superseded) {
                     const transfer_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(10) });
                     while (!network.snapshot_entered.load(.acquire)) {
@@ -2769,6 +3180,7 @@ const QuePaxaWorkHandoff = struct {
                         try io.sleep(.fromMilliseconds(1), .awake);
                     }
                     try std.testing.expect(!try lagging.host.finishSnapshotRepair(group, lagging_options));
+                    try std.testing.expectEqual(old_index, try donor.replica.peer.probeVoter(members[2].node_id));
                     network.hold_snapshot.store(false, .release);
                 }
             }
@@ -2783,7 +3195,13 @@ const QuePaxaWorkHandoff = struct {
                 changed.authority.assignment.intent.record.metadata_version += 1;
                 try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.finishSnapshotRepair(group, changed));
                 try std.testing.expectEqual(null, try Generation.read(io, lagging_root));
+                try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
             } else {
+                {
+                    try lagging.replica.peer.mutex.lock(io);
+                    defer lagging.replica.peer.mutex.unlock(io);
+                    try lagging.replica.log.retain(late_value, 57, late_command);
+                }
                 try std.testing.expect(try lagging.host.finishSnapshotRepair(group, lagging_options));
                 try std.testing.expect((try Generation.read(io, lagging_root)) != null);
             }
@@ -2820,6 +3238,16 @@ const QuePaxaWorkHandoff = struct {
         try lagging.init(io, dir, root, &network, catalog, 2);
         opened += 1;
         try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
+        const retained = try lagging.replica.log.fetch(a, late_value);
+        defer retained.deinit(a);
+        try std.testing.expectEqualStrings(late_command, retained.bytes());
+        const Results = @import("quepaxa/results.zig").Results;
+        const restored_results = lagging.replica.checkpoint.results.?;
+        try std.testing.expectEqual(cut, restored_results.archive.?.index);
+        // All commands in this cut succeeded. The archive has no sparse codes.
+        try std.testing.expectEqual(0, restored_results.archive.?.sparse_tail_bytes);
+        try std.testing.expectEqual(100 + cut * 32 + ((cut + 15) / 16) * 86, try restored_results.archive.?.file.length(io));
+        try std.testing.expectEqual(0, try restored_results.file.length(io));
         try lagging.table_host.batchIdentified(a, fence, binding.table, after, .none, 42);
         try std.testing.expectEqual(cut, try lagging.replica.appliedIndex());
         try lagging.expectRow(io, "{\"count\":3}");
@@ -2838,6 +3266,8 @@ const QuePaxaWorkHandoff = struct {
         defer replica_dir.close(io);
         const restored = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(restored.checkpoint == .install_snapshot);
+        const restored_dir = try restored.openDir(io, replica_dir);
+        defer restored_dir.close(io);
         try std.testing.expectError(error.FileNotFound, replica_dir.access(io, voter_wal.wal_name, .{}));
         var reopened_options = lagging.replicaOptions(lagging.layout.root_dir, group, 2, null, null, null);
         reopened_options.mode = .recover;
@@ -2853,6 +3283,18 @@ const QuePaxaWorkHandoff = struct {
         const image = try lagging.replica.captureApplicationSnapshot(a, @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes);
         defer a.free(image);
         const image_cut = try lagging.replica.appliedIndex();
+        {
+            // A local checkpoint is enough to stage a rewrite. The same
+            // isolated voter still needs a surviving quorum to select it.
+            network.isolated.store(members[2].node_id, .release);
+            defer network.isolated.store(0, .release);
+            var blocked_at: ?u64 = null;
+            const local = try lagging.replica.captureMountedCompaction(&blocked_at);
+            const local_cut = local.generation.snapshot.index;
+            try std.testing.expectError(error.ApplicationDecoderUnavailable, lagging.host.publishMountedCompaction(local, reopened_options.authority));
+            try std.testing.expectEqual(image_cut, local_cut);
+            try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
+        }
         const snapshot_limit = @import("quepaxa").wire.Protocol(3).max_handoff_snapshot_bytes;
         const pin = pinned: {
             try lagging.replica.peer.mutex.lock(io);
@@ -2869,6 +3311,19 @@ const QuePaxaWorkHandoff = struct {
         var changed = reopened_options.authority;
         changed.assignment.intent.record.metadata_version += 1;
         try std.testing.expectError(error.WrongReplicaPlacement, lagging.host.publishMountedCompaction(stale, changed));
+        try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
+
+        const modified = try lagging.replica.prepareMountedCompaction(image);
+        {
+            const staged_dir = try modified.generation.openDir(io, replica_dir);
+            defer staged_dir.close(io);
+            const file = try staged_dir.openFile(io, voter_wal.snapshot_name, .{ .mode = .read_write });
+            defer file.close(io);
+            try file.setLength(io, image.len - 1);
+            try file.sync(io);
+        }
+        try std.testing.expectError(error.InvalidApplicationSnapshot, lagging.host.publishMountedCompaction(modified, reopened_options.authority));
+        try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
         try std.testing.expectEqualDeep(restored, (try voter_wal.Generation.read(io, replica_dir)).?);
 
         // A WAL reader can stage a rewrite while this voter accepts writes.
@@ -2896,13 +3351,16 @@ const QuePaxaWorkHandoff = struct {
 
             // The pin must fail if its previously validated prefix changes,
             // even if the file retains its original length.
-            const journal = lagging.replica.checkpoint.results.?.file;
+            const verified = try pin.results.validate();
+            const journal = try restored_dir.openFile(io, Results.Archive.filename, .{ .mode = .read_write });
+            defer journal.close(io);
             var byte: [1]u8 = undefined;
-            try std.testing.expectEqual(byte.len, try journal.readPositionalAll(io, &byte, 64));
-            try journal.writePositionalAll(io, &.{byte[0] ^ 1}, 64);
+            const archived_receipt = 100 + 32;
+            try std.testing.expectEqual(byte.len, try journal.readPositionalAll(io, &byte, archived_receipt));
+            try journal.writePositionalAll(io, &.{byte[0] ^ 1}, archived_receipt);
             var discarded = std.Io.Writer.Discarding.init(&.{});
-            try std.testing.expectError(error.InvalidApplicationResult, pin.results.writeTo(&discarded.writer));
-            try journal.writePositionalAll(io, &byte, 64);
+            try std.testing.expectError(error.InvalidApplicationResult, verified.writePackedTo(&discarded.writer));
+            try journal.writePositionalAll(io, &byte, archived_receipt);
             try journal.sync(io);
         }
         try std.testing.expect(staged_cut < recompaction_cut);
@@ -2913,13 +3371,29 @@ const QuePaxaWorkHandoff = struct {
         donor.host.publish(group, .{ .three = donor.replica }, null);
         const stage = prepared.?;
         prepared = null;
+        const results = lagging.replica.checkpoint.results.?;
+        try std.testing.expectEqual(.compact, results.format);
+        const old_receipts = try results.file.stat(io);
+        try std.testing.expectEqual((recompaction_cut - cut) * 128, old_receipts.size);
+        const receipt_name = Results.filenameFor(results.format);
+        const old_mount_generation = lagging.host.localMountGeneration(group).?;
         try lagging.host.publishMountedCompaction(stage, reopened_options.authority);
+        try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
+        try std.testing.expect(lagging.host.localMountGeneration(group).? > old_mount_generation);
+        try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
+        try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
         const compacted = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
         try std.testing.expect(compacted.checkpoint == .copied);
         try std.testing.expectEqual(image_cut, compacted.snapshot.index);
         try std.testing.expectEqual(staged_cut, compacted.cut.index);
         const compacted_dir = try compacted.openDir(io, replica_dir);
         defer compacted_dir.close(io);
+        const new_receipts = try compacted_dir.statFile(io, receipt_name, .{});
+        try std.testing.expectEqual((recompaction_cut - image_cut) * 128, new_receipts.size);
+        try std.testing.expect(new_receipts.size < old_receipts.size);
+        const archive = try compacted_dir.statFile(io, Results.Archive.filename, .{});
+        try std.testing.expectEqual(100 + image_cut * 32 + ((image_cut + 15) / 16) * 86, archive.size);
+        lagging.host.retire(group);
         {
             // Reopen must authenticate the full file even though local
             // compaction reuses the already installed application image.
@@ -2931,7 +3405,7 @@ const QuePaxaWorkHandoff = struct {
             try file.writePositionalAll(io, &.{byte[0] ^ 1}, midpoint);
             try file.sync(io);
             try std.testing.expectError(error.InvalidApplicationSnapshot, Replica.open(lagging.table_host, &network.router, reopened_options));
-            try replica_dir.access(io, &restored.name(), .{});
+            try std.testing.expectEqualDeep(compacted, (try voter_wal.Generation.read(io, replica_dir)).?);
             try file.writePositionalAll(io, &byte, midpoint);
             try file.sync(io);
         }
@@ -2939,7 +3413,7 @@ const QuePaxaWorkHandoff = struct {
         const parked = "parked-cursor";
         try std.Io.Dir.renamePreserve(compacted_dir, cursor, compacted_dir, parked, io);
         try std.testing.expectError(error.FileNotFound, Replica.open(lagging.table_host, &network.router, reopened_options));
-        try replica_dir.access(io, &restored.name(), .{});
+        try std.testing.expectEqualDeep(compacted, (try voter_wal.Generation.read(io, replica_dir)).?);
         try std.testing.expectError(error.ReadUnavailable, lagging.table_host.readSafetyBarrier().waitReadSafe(group, "missing copied cursor"));
         try std.Io.Dir.renamePreserve(compacted_dir, parked, compacted_dir, cursor, io);
         lagging.replica = try Replica.open(lagging.table_host, &network.router, reopened_options);
@@ -2969,6 +3443,55 @@ const QuePaxaWorkHandoff = struct {
         try lagging.expectRow(io, "{\"count\":4}");
         try lagging.expectRowInGroup(io, group, "after-capture", "{\"count\":5}");
         try lagging.expectRowInGroup(io, group, "after-stage", "{\"count\":6}");
+
+        const reused = try lagging.replica.prepareMountedCompaction(image);
+        try lagging.host.publishMountedCompaction(reused, reopened_options.authority);
+        const next = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
+        const next_dir = try next.openDir(io, replica_dir);
+        defer next_dir.close(io);
+        const reused_archive = try next_dir.statFile(io, Results.Archive.filename, .{});
+        try std.testing.expectEqual(archive.inode, reused_archive.inode);
+        try std.testing.expectEqual(lagging.replica, lagging.host.mountedReplica(group).?.as(Replica).?);
+        try std.testing.expectError(error.FileNotFound, replica_dir.access(io, &compacted.name(), .{}));
+        try lagging.table_host.batchIdentified(a, fence, binding.table, new, .none, 44);
+        try lagging.table_host.batchIdentified(a, fence, binding.table, post_stage, .none, 46);
+        try std.testing.expectEqual(recompaction_cut, try lagging.replica.appliedIndex());
+
+        // A peer can learn a duplicate decision while the local projection
+        // is catching up. A mismatched snapshot must leave the selected WAL
+        // intact and become eligible as soon as that decision is applied.
+        const pending = try lagging.replica.log.slot(recompaction_cut + 1);
+        {
+            try lagging.replica.peer.mutex.lock(io);
+            defer lagging.replica.peer.mutex.unlock(io);
+            try lagging.replica.log.catchUp(members[1].node_id, pending, tail.value, tail.content.request, tail.content.bytes());
+        }
+        const current_mount = Host.MountedReplica{ .three = lagging.replica };
+        lagging.host.compaction_requested = group;
+        {
+            const builder = lagging.replica.machine.snapshot_builder.?;
+            var mismatch = builder.vtable.*;
+            mismatch.prepare_snapshot = struct {
+                fn prepare(_: *anyopaque, _: u64, _: u64) anyerror!?raft_engine.runtime.storage_iface.SnapshotSource {
+                    return error.AppliedSnapshotIndexMismatch;
+                }
+            }.prepare;
+            lagging.replica.machine.snapshot_builder.?.vtable = &mismatch;
+            defer lagging.replica.machine.snapshot_builder = builder;
+            defer lagging.host.drainCompaction();
+            try std.testing.expect(!try lagging.host.reconcileCompaction(group, reopened_options.authority));
+            const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) });
+            while (!lagging.host.compactionNeedsReconciliation(group, current_mount)) {
+                if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline)) return error.SnapshotStagingTimeout;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+            try std.testing.expectError(error.AppliedSnapshotIndexMismatch, lagging.host.reconcileCompaction(group, reopened_options.authority));
+        }
+        try std.testing.expect(!lagging.host.compactionNeedsReconciliation(group, current_mount));
+        try std.testing.expectEqualDeep(next, (try voter_wal.Generation.read(io, replica_dir)).?);
+        try lagging.replica.peer.applyThrough(pending.index, &lagging.replica.checkpoint, 1);
+        try std.testing.expectEqual(pending.index, try lagging.replica.appliedIndex());
+        try std.testing.expect(lagging.host.compactionNeedsReconciliation(group, current_mount));
     }
 
     fn runHostedSplitSource(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
@@ -3316,6 +3839,34 @@ const QuePaxaWorkHandoff = struct {
                 }
             }
         }
+
+        successor.server.kernel_owner_source = voters[1].bound.owner;
+        defer successor.server.kernel_owner_source = null;
+        receiver.server.kernel_owner_source = destinations[1].bound.owner;
+        defer receiver.server.kernel_owner_source = null;
+        const receiver_ops = receiver.server.localShardOperationAdapter();
+        const topology_read: @import("raft/shard_ops.zig").TopologyReadRequest = .{
+            .transition_id = record.transition_id,
+            .attempt_epoch = record.attempt_epoch,
+            .mode = .status,
+        };
+        const source_status = try recovered.topologyRead(a, group, binding.table, topology_read, .none);
+        defer a.free(source_status);
+        const target_status = try receiver_ops.topologyRead(a, split.destination_group, binding.table, topology_read, .none);
+        defer a.free(target_status);
+        const Topology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
+        for ([_][]const u8{ source_status, target_status }) |bytes| {
+            const decoded = try std.json.parseFromSlice(Topology.Status, a, bytes, .{});
+            defer decoded.deinit();
+            try std.testing.expect(decoded.value.fence == null);
+        }
+        try std.testing.expectError(error.GroupLeaderUnavailable, recovered.topologyRead(a, split.destination_group, binding.table, topology_read, .none));
+        var wrong_attempt = topology_read;
+        wrong_attempt.attempt_epoch += 1;
+        try std.testing.expectError(error.TopologyChanged, receiver_ops.topologyRead(a, split.destination_group, binding.table, wrong_attempt, .none));
+        network.isolated.store(members[1].node_id, .release);
+        try std.testing.expectError(error.ReadUnavailable, receiver_ops.topologyRead(a, split.destination_group, binding.table, topology_read, .none));
+        network.isolated.store(members[0].node_id, .release);
 
         const source_read = voters[1].table_host.readSafetyBarrier();
         try std.testing.expectError(error.TopologyChanged, source_read.waitReadSafe(group, "old split range"));
@@ -3670,6 +4221,9 @@ const QuePaxaWorkHandoff = struct {
         }
 
         var owner: history.history_resolution_wire.completion.RoutedOwner = undefined;
+        const source_scope = @import("antfly_local_sources").storage_source_scope_control;
+        var scope_command: source_scope.Command = undefined;
+        var scope_receipt: ?app.db.types.OrderedApplyReceipt = null;
         var admission_digest: [32]u8 = undefined;
         var manifest_digest: [32]u8 = undefined;
         {
@@ -3700,6 +4254,31 @@ const QuePaxaWorkHandoff = struct {
             owner = try prepared.plan.admission.coordinatorOwner();
             admission_digest = prepared.plan.admission.digest();
             manifest_digest = (try prepared.plan.admission.manifest(commit_version)).digest();
+
+            scope_command = .{
+                .version = 2,
+                .intent = .{
+                    .version = 1,
+                    .owner = owner,
+                    .spec = .{
+                        .actor_table_id = binding.table_id,
+                        .source_id = @splat(71),
+                        .generation = 1,
+                        .binding = @splat(72),
+                        .checkpoint_owner = try source_scope.scope.Basis.fromOwner(owner),
+                    },
+                    .minimum_metadata_index = 17,
+                    .action = .bind,
+                },
+                .metadata_cut = .{ .group_id = binding.metadata_group, .incarnation = binding.metadata_incarnation, .index = 17 },
+            };
+            var stale_scope = scope_command;
+            stale_scope.intent.owner.root_generation += 1;
+            stale_scope.intent.spec.checkpoint_owner = try source_scope.scope.Basis.fromOwner(stale_scope.intent.owner);
+            try std.testing.expectError(error.TopologyChanged, voters[0].table_host.submitOrderedControl(a, fences[0], binding.table, .{ .source_scope = stale_scope }, &scope_receipt));
+            try std.testing.expect(scope_receipt == null);
+            try voters[0].table_host.submitOrderedControl(a, fences[0], binding.table, .{ .source_scope = scope_command }, &scope_receipt);
+            try std.testing.expect(scope_receipt != null);
         }
 
         // Lose the original voter and every in-memory transaction or work
@@ -3721,6 +4300,15 @@ const QuePaxaWorkHandoff = struct {
             survivor.server.kernel_owner_source = null;
             survivor.server.data_raft_apply = null;
         }
+
+        const scope_outcome = try survivor.server.recoverSourceScopeControlLocal(a, fences[0], binding.table, .{
+            .command = scope_command,
+            .entry = .{ .term = scope_receipt.?.term, .index = scope_receipt.?.index },
+            .minimum_applied_index = scope_receipt.?.index,
+        });
+        // First bind requires a persisted producer closure. The ordered
+        // rejection must survive loss of the submitter and its reply.
+        try std.testing.expectEqual(@as(@TypeOf(scope_outcome), .{ .rejected = .pending }), scope_outcome);
 
         const decision_request: decision_ops.Request = .{ .version = 1, .owner = owner, .transaction_id = txn_id, .minimum_applied_index = 1 };
         var observed = try survivor.server.historyDecisionPort().read(a, fences[0], binding.table, decision_request, .{});
@@ -3795,11 +4383,28 @@ const QuePaxaWorkHandoff = struct {
         try survivor.run();
         const repeated = try survivor.server.historyPublicationPort().read(a, fences[0], binding.table, publication, .{});
         try std.testing.expectEqualDeep(coordinator_result.publication, repeated.publication);
+
+        // The live quorum can close legacy producers and bind the original
+        // source scope using the decoder floor installed before the outage.
+        const closed = try survivor.server.submitSourceProducerClosureLocal(a, fences[0], binding.table, owner);
+        const closure = closed.outcome orelse return error.MissingSourceProducerClosure;
+        try std.testing.expect(closure.closure != null);
+        scope_receipt = null;
+        try voters[1].table_host.submitOrderedControl(a, fences[0], binding.table, .{ .source_scope = scope_command }, &scope_receipt);
+        const binding_receipt = scope_receipt orelse return error.MissingSourceScopeReceipt;
+        const bound = try survivor.server.recoverSourceScopeControlLocal(a, fences[0], binding.table, .{
+            .command = scope_command,
+            .entry = .{ .term = binding_receipt.term, .index = binding_receipt.index },
+            .minimum_applied_index = binding_receipt.index,
+        });
+        try std.testing.expect(bound == .applied);
+        try std.testing.expectEqualDeep(scope_command.intent.spec, (bound.applied.record orelse return error.MissingSourceScopeRecord).spec);
     }
 
     fn runRewriteDonor(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
         const wire = @import("replication/online_merge_write.zig");
         const merge_io = @import("api/online_merge_io.zig").contract;
+        const Scope = @import("antfly_local_sources").storage_db_online_source_contract.Scope;
         const staging = @import("metadata/restore_staging.zig");
         const operation = app.public_api.operation;
         const Fixtures = struct {
@@ -3814,7 +4419,7 @@ const QuePaxaWorkHandoff = struct {
                 .engine = .quepaxa,
             };
             const Authority = struct {
-                scope: @FieldType(wire.Rewrite, "scope"),
+                scope: Scope,
                 state: staging.State = .preparing_sources,
                 calls: usize = 0,
 
@@ -3827,7 +4432,7 @@ const QuePaxaWorkHandoff = struct {
                     try context.ensureActive();
                     self.calls += 1;
                     const proof = input.rewrite_donor orelse return error.TestUnexpectedResult;
-                    try std.testing.expectEqual(self.scope, proof.scope);
+                    try std.testing.expectEqual(self.scope, proof.scope orelse return error.TestUnexpectedResult);
                     try std.testing.expectEqual(1, proof.placement_version);
                     try std.testing.expectEqual(try staging.idForAttempt(transition, 1), input.plan_id);
                     try std.testing.expectEqual(group, input.owner_group);
@@ -3902,7 +4507,7 @@ const QuePaxaWorkHandoff = struct {
         try voters[0].table_host.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, .{
             .writes = &.{.{ .key = "doc:a", .value = "{}" }},
         }, .none);
-        var scope: @FieldType(wire.Rewrite, "scope") = .{
+        var scope: Scope = .{
             .fence = .{
                 .role = .rewrite_source,
                 .transition_id = Fixtures.transition,
@@ -3942,7 +4547,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.RestoreStagingScopeChanged, Fixtures.apply(&first.server, admit, assignment, stale));
         var mixed = admit;
         mixed.deletes = &.{"doc:a"};
-        try std.testing.expectError(error.InvalidOnlineMergeCommand, current.authority(mixed, placement, group));
+        try std.testing.expectError(error.InvalidOnlineMergeCommand, current.authority(a, mixed, placement, group));
         const missing_json = try reader.execute(a, group, binding.table, .{ .scope = scope, .operation = .{ .status = .donor } }, assignment, .{});
         defer a.free(missing_json);
         const missing = try std.json.parseFromSlice(merge_io.SourceStatus, a, missing_json, .{});
@@ -4363,6 +4968,126 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqualStrings(expected, row.bytes());
     }
 
+    fn runIndexOwnerControl(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+        var phase: []const u8 = "prepare the routed table";
+        errdefer std.debug.print("index owner control failed while {s}\n", .{phase});
+        const local = @import("antfly_local_sources");
+        const control = local.storage_db_relational_index_raft_contract;
+        const schema_json =
+            \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+        ;
+        var tables = [_]app.metadata.table_manager.TableRecord{.{
+            .table_id = binding.table_id,
+            .name = binding.table,
+            .placement_role = "data",
+            .schema_json = schema_json,
+        }};
+        var ranges = [_]app.metadata.table_manager.RangeRecord{.{
+            .group_id = group,
+            .range_id = group,
+            .table_id = binding.table_id,
+            .start_key = "",
+            .end_key = null,
+        }};
+        var catalog_fixture = Catalog{ .snapshot = .{
+            .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
+            .tables = &tables,
+            .ranges = &ranges,
+            .stores = &.{},
+            .placement_intents = &.{},
+            .split_transitions = &.{},
+            .merge_transitions = &.{},
+        } };
+        const catalog = catalog_fixture.source();
+        var routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
+        defer routing.deinit(a);
+        const fence = routing.fenceForRoute(routing.resolveRouteForKey("doc").?);
+        const namespace = fence.route.identity_namespace;
+        var schema = try local.schema_mod.parseValidatedTableSchema(a, schema_json);
+        defer schema.deinit(a);
+        var prior = try local.schema_relational_declarations.compileCatalog(a, schema, binding.table_id, null);
+        defer prior.deinit();
+        const intent: control.Admission = .{
+            .id = @splat(1),
+            .plan_digest = @splat(2),
+            .owner_digest = @splat(3),
+            .ordinal = 0,
+            .fence = .{
+                .transition_id = 9,
+                .attempt = 1,
+                .owner_group_id = group,
+                .peer_group_id = group,
+                .role = .index_build,
+                .namespace = .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id },
+                .catalog_digest = local.storage_db_relational_index_inputs.digest(prior.value),
+            },
+            .candidate_digest = @splat(4),
+            .reservation_digest = @splat(5),
+        };
+        const req: app.db.types.BatchRequest = .{ .sync_level = .write, .relational_index_owner_control = .{ .cancel_intent = intent } };
+
+        var network = Network{ .router = .{ .alloc = a, .io = io } };
+        defer network.router.deinit();
+        var voters: [3]Voter = undefined;
+        var opened: usize = 0;
+        defer for (voters[0..opened]) |*voter| voter.deinit();
+        for (&voters, 0..) |*voter, index| {
+            try voter.init(io, dir, root, &network, catalog, index);
+            opened += 1;
+        }
+        const original = voters[0].table_host;
+        const successor = voters[1].table_host;
+        phase = "claiming work and preparing the initial owner";
+        const old = try original.claimWork(group, 0, .none);
+        var write: [1]app.db.types.BatchWrite = undefined;
+        try original.batchOwned(a, fence, binding.table, batch("{\"id\":1}", &write), .none, old);
+        phase = "transferring work and checking invalid submissions";
+        const current = try successor.claimWork(group, old.generation, .none);
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, req, .none, old));
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, req, .none));
+        var wrong_owner = req;
+        wrong_owner.relational_index_owner_control.?.cancel_intent.fence.namespace.range_id += 1;
+        try std.testing.expectError(error.IdentityNamespaceMismatch, successor.batchOwned(a, fence, binding.table, wrong_owner, .none, current));
+        var mixed = req;
+        mixed.writes = &write;
+        try std.testing.expectError(error.InvalidBatchRequest, successor.batchOwned(a, fence, binding.table, mixed, .none, current));
+
+        phase = "applying cancellation through the current owner";
+        var receipt: app.db.types.OrderedApplyReceipt = .{ .term = 0, .index = 0 };
+        try successor.batchOwnedObserved(a, fence, binding.table, req, .none, current, &receipt);
+        try std.testing.expect(receipt.index > current.generation);
+        try std.testing.expectError(error.ShardWorkChanged, original.captureWorkPrefix(binding.table_id, old, .{}));
+        try std.testing.expectError(error.ShardWorkChanged, successor.captureWorkPrefix(binding.table_id + 1, current, .{}));
+        const prefix = try successor.captureWorkPrefix(binding.table_id, current, .{});
+        try std.testing.expectEqual(@as(u64, 2), prefix.replica_id);
+        try std.testing.expectEqual(receipt.index, prefix.completed.applied_index);
+        try std.testing.expectEqual(try voters[1].replica.log.prefixHash(receipt.index), prefix.completed.quepaxa.?.prefix);
+
+        phase = "committing a rejection and retrying the accepted intent";
+        var conflicting = req;
+        conflicting.relational_index_owner_control.?.cancel_intent.id[0] ^= 1;
+        try std.testing.expectError(error.PrivateIndexOwnerJobChanged, successor.batchOwned(a, fence, binding.table, conflicting, .none, current));
+        const mount_generation = prefix.completed.quepaxa.?.mount_generation;
+        const request: control.CancellationRequest = .{ .cancel = intent };
+        const root_generation = rooted: {
+            var session = try voters[1].bound.owner.acquireRaftIndexOwnerSession(group, binding.table, request.identity(), .{});
+            defer session.deinit();
+            break :rooted session.rootGeneration();
+        };
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, successor.batchIndexOwner(a, fence, binding.table, req, .none, current, mount_generation + 1, root_generation));
+        try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, successor.batchIndexOwner(a, fence, binding.table, req, .none, current, mount_generation, root_generation + 1));
+        try successor.batchIndexOwner(a, fence, binding.table, req, .none, current, mount_generation, root_generation);
+        phase = "reading the stored cancellation intent";
+        var session = try voters[1].bound.owner.acquireRaftIndexOwnerSession(group, binding.table, request.identity(), .{});
+        defer session.deinit();
+        var observed = try session.cancelStep(a, request, false);
+        defer observed.deinit();
+        const persisted = observed.value.progress.cancel.intent orelse return error.MissingPrivateIndexCancellation;
+        try std.testing.expect(persisted.intent.eql(intent));
+        try std.testing.expectEqual(receipt.index, persisted.position.raft.index);
+        try std.testing.expectEqual(receipt.term, persisted.position.raft.term);
+    }
+
     fn run(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
         var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
         var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
@@ -4475,6 +5200,12 @@ const QuePaxaWorkHandoff = struct {
         network.isolated.store(0, .release);
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));
         try std.testing.expectEqualDeep(replacement, try successor.acquireWork(group, .none));
+        const leann: app.db.types.BatchRequest = .{
+            .leann_record = .{ .index_name = "vectors", .record = "former worker record" },
+            .sync_level = .write,
+        };
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, leann, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, leann, .none, suspended));
         const cleanup: app.db.types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .cleanup = .{
             .txn_id = @splat(22),
             .cutoff_timestamp = 100,
@@ -4482,6 +5213,28 @@ const QuePaxaWorkHandoff = struct {
         } } };
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, cleanup, .none));
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, cleanup, .none, suspended));
+
+        const Progress = local.storage_db_relational_integrity_generation_retirement.GcProgress;
+        const gc_before = try (Progress{ .revision = 1 }).encode(a);
+        defer a.free(gc_before);
+        const gc_after = try (Progress{ .revision = 1, .tombstones = true }).encode(a);
+        defer a.free(gc_after);
+        const gc: app.db.types.BatchRequest = .{
+            .sync_level = .write,
+            .relational_generation_gc = .{
+                .owner_group_id = group,
+                .namespace = .{ .table_id = identity.table_id, .shard_id = identity.shard_id, .range_id = identity.range_id },
+                .expected = gc_before,
+                .next = gc_after,
+                .deletions = &.{},
+                .inspected = 0,
+            },
+        };
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, gc, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, gc, .none, suspended));
+        const pre_gc = try voters[1].replica.appliedIndex();
+        try successor.batchOwned(a, fence, binding.table, gc, .none, replacement);
+        try std.testing.expect((try voters[1].replica.appliedIndex()) > pre_gc);
 
         const graph_cleanup = (app.db.types.GraphEndpointCleanupStatus{}).request();
         try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, graph_cleanup, .none));
@@ -4491,6 +5244,14 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.InvalidBatchRequest, successor.batchOwned(a, fence, binding.table, unsafe_cleanup, .none, replacement));
         try successor.batchOwned(a, fence, binding.table, graph_cleanup, .none, replacement);
         try voters[1].expectRow(io, "{\"count\":2}");
+
+        const context_plan: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .reads = &.{.{ .key = "00" }} } };
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, context_plan, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, context_plan, .none, suspended));
+        try successor.batchOwned(a, fence, binding.table, context_plan, .none, replacement);
+        const inbox: app.db.types.BatchRequest = .{ .sync_level = .write, .context_dependency = .{ .inbox = &.{"context-notice"} } };
+        try successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none);
+        try successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, inbox, .none);
 
         const retirement: app.db.types.BatchRequest = .{ .relational_topology = .{
             .action = .begin,
@@ -4576,7 +5337,20 @@ const QuePaxaWorkHandoff = struct {
         var accepted: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
         defer accepted.release();
         try successor_port.enqueue_owned_fn.?(successor_port.ptr, group, namespace, payload, producer_after, &accepted);
-        try successor_dispatch.run();
+        // Deliver a delayed copy to the same server while the current job is
+        // still queued. It must not borrow the current worker's receipt.
+        {
+            const current_job = successor_dispatch.takeJob() orelse return error.MissingPublicationJob;
+            defer current_job.deinit(current_job.ptr);
+            var delayed: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
+            defer delayed.release();
+            try successor_port.enqueue_owned_fn.?(successor_port.ptr, group, namespace, payload, producer_before, &delayed);
+            try std.testing.expect(delayed.ctx != accepted.ctx);
+            try std.testing.expectError(error.ShardWorkChanged, successor_dispatch.run());
+            try std.testing.expect(delayed.abandoned());
+            try std.testing.expectEqual(.active, accepted.observe().?.state);
+            try current_job.run(current_job.ptr);
+        }
         const scoped = accepted.observe() orelse return error.MissingPublicationReceipt;
         try std.testing.expectEqual(.ordered, scoped.state);
         try std.testing.expectEqual(before_artifact + 4, scoped.index);
@@ -4609,6 +5383,22 @@ const QuePaxaWorkHandoff = struct {
         }, .sync_level = .write };
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, finalize, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, finalize, .none, replacement);
+        try std.testing.expectEqual(before_artifact + 7, try voters[1].replica.appliedIndex());
+
+        // A worker that was paused with a planned generated upload may not
+        // seal that upload through ordinary transaction participant admission.
+        const seal: app.db.types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .prepare = .{
+            .txn_id = @splat(17),
+            .topology_epoch = fence.topology_epoch,
+            .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(17), .admission_digest = @splat(18), .expires_at_unix_ns = 1000 },
+            .dag_source_seal_version = 10,
+            .dag_publication_upload = .{
+                .upload = .{ .namespace = namespace, .digest = chunk.publication_digest, .root = chunk.manifest_root, .created_index = before_artifact + 5 },
+                .source_binding_digest = @splat(19),
+            },
+        } } };
+        try std.testing.expectError(error.ShardWorkChanged, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, seal, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, seal, .none, suspended));
         try std.testing.expectEqual(before_artifact + 7, try voters[1].replica.appliedIndex());
 
         {
@@ -5135,7 +5925,7 @@ const QuePaxaWorkHandoff = struct {
             .vtable = &.{ .status = HttpCatalog.status, .admin_snapshot = HttpCatalog.admin, .free_admin_snapshot = Catalog.free, .system_catalog = HttpCatalog.systemCatalog },
         };
         var leader_cfg = cfg;
-        leader_cfg.routed_raft_batch_writer = server.routedRaftBatchWriter();
+        leader_cfg.routed_raft_batch_writer = server.routedBatchWriter();
         var leader_api = http.ApiHttpServer.init(a, leader_cfg, source, server.read_source.source(), server.write_source.source());
         defer leader_api.deinit();
         const http_test = @import("api/http_test_runtime.zig");
@@ -5438,7 +6228,16 @@ const QuePaxaWorkHandoff = struct {
 };
 
 test "OCR recovery catalog requires every replica to decode duf11" {
+    const mounted = @import("data/quepaxa_table.zig");
     const protocol = @import("common/data_raft_protocol.zig");
+    // A released OCR reader cannot certify five-voter graph transfers.
+    try std.testing.expectEqual(@as(u16, 83), protocol.batch_ocr_recovery_protocol_version);
+    try std.testing.expectEqual(@as(u16, 84), protocol.batch_visual_description_protocol_version);
+    try std.testing.expectEqual(@as(u16, 85), protocol.batch_caption_selection_protocol_version);
+    try std.testing.expectEqual(@as(u16, 86), protocol.batch_content_aware_ocr_protocol_version);
+    try std.testing.expect(protocol.quepaxa_five_voter_merge_decoder_version > protocol.batch_content_aware_ocr_protocol_version);
+    try std.testing.expect(mounted.five_voter_successor_decoder_version > protocol.quepaxa_five_voter_merge_decoder_version);
+    try std.testing.expect(mounted.decoder_version >= protocol.batch_online_merge_history_protocol_version);
     const sources = @import("antfly_local_sources");
     const inventory = sources.storage_db_artifact_inventory;
     var request: sources.storage_db_selected_root.db.types.BatchRequest = .{ .artifact_catalog = .{

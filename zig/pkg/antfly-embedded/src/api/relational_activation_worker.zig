@@ -81,7 +81,7 @@ fn runPageMode(alloc: Allocator, reader: reads.TableReadSource, writer: writes.T
     // the same absolute deadline; no cursor advances until its complete 2PC.
     for (0..8) |_| {
         try control.ensureActive();
-        switch (try runAttempt(alloc, reader, writer, tables, ranges, table.name, owner.start_key, &budget, validation_id, control)) {
+        switch (try runAttempt(alloc, reader, writer, tables, ranges, table, owner.start_key, &budget, validation_id, control)) {
             .idle => return false,
             .progressed => return true,
             .shrink => continue,
@@ -108,10 +108,16 @@ fn deterministicValidationFailure(err: anyerror) bool {
     };
 }
 
-fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.TableWriteSource, tables: []const records.TableRecord, ranges: []const records.RangeRecord, table_name: []const u8, range_key: []const u8, budget: *AdaptiveBudget, validation_id: ?[16]u8, control: RequestContext) !Attempt {
+fn runAttempt(alloc: Allocator, reader: reads.TableReadSource, writer: writes.TableWriteSource, tables: []const records.TableRecord, ranges: []const records.RangeRecord, table: records.TableRecord, range_key: []const u8, budget: *AdaptiveBudget, validation_id: ?[16]u8, control: RequestContext) !Attempt {
+    const table_name = table.name;
     const request_json = try std.json.Stringify.valueAlloc(alloc, .{ .mode = if (validation_id != null) "validation_page" else "page", .max_rows = budget.rows, .validation_id = validation_id }, .{ .emit_null_optional_fields = false });
     defer alloc.free(request_json);
-    var response = (try reader.lookup(alloc, table_name, range_key, .{ .relational_activation_json = request_json, .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation }, .read_index)) orelse return .idle;
+    var response = (try reader.lookup(alloc, table_name, range_key, .{
+        .relational_activation_json = request_json,
+        .execution_deadline_ns = control.deadline_ns,
+        .cancellation = control.cancellation,
+        .relation_owner_minter = try planner.activationOwnerMinter(table.sql_persistence, control),
+    }, .read_index)) orelse return .idle;
     defer response.deinit(alloc);
     var parsed = try std.json.parseFromSlice(struct {
         rows: []planner.BackfillRow,
@@ -215,7 +221,7 @@ pub fn commitActivation(alloc: Allocator, writer: writes.TableWriteSource, table
             if (std.mem.eql(u8, table.name, request.table_name)) break table.sql_persistence;
         } else return error.CatalogGenerationChanged;
         if (request.sql_persistence != null and !std.meta.eql(request.sql_persistence, persistence)) return error.SqlRelationOwnerChanged;
-        if (persistence) |descriptor| try descriptor.requireConnectionOwner(null);
+        if (persistence) |descriptor| try descriptor.requireConnectionOwner(if (request.relation_owner_minter) |minter| minter.owner else null);
         request.sql_persistence = persistence;
     }
     return writer.commitBatchWithCancellation(alloc, requests, .write, cancellation);
@@ -245,7 +251,13 @@ pub fn recordFailure(alloc: Allocator, reader: reads.TableReadSource, writer: wr
     failed.next = encoded;
     failed.diagnostic = diagnostic;
     const requests = if (prepared) |page| try owned.dupe(contract.TableCommitRequest, page.tables) else try owned.alloc(contract.TableCommitRequest, 1);
-    if (prepared == null) requests[0] = .{ .table_name = table };
+    if (prepared == null) {
+        const persistence = for (tables) |candidate| {
+            if (std.mem.eql(u8, candidate.name, table)) break candidate.sql_persistence;
+        } else return error.CatalogGenerationChanged;
+        requests[0] = .{ .table_name = table };
+        try planner.bindActivationParticipant(&requests[0], persistence, control);
+    }
     for (requests) |*request| {
         request.integrity_commands = &.{};
         if (std.mem.eql(u8, request.table_name, table)) {

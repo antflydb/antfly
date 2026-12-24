@@ -2674,6 +2674,57 @@ def test_standalone_postgres_cdc_snapshot_completes_with_embeddings_index(
     )
 
 
+def _writable_iceberg_table(warehouse, *, indexes=False):
+    return {
+        "storage": {"engine": "object"},
+        **(
+            {"indexes": {"name_text": {"type": "full_text", "field": "name"}}}
+            if indexes
+            else {}
+        ),
+        "schema": {
+            "storage_mode": "relational",
+            "default_type": "row",
+            "enforce_types": True,
+            "document_schemas": {
+                "row": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            name: {"type": "string"} for name in ("id", "name", "tier")
+                        },
+                        "required": ["id", "name", "tier"],
+                        "additionalProperties": False,
+                    }
+                },
+            },
+            "base_source": {
+                "kind": "external",
+                "table_id": "cdc-iceberg",
+                "format": "iceberg",
+                "uri": warehouse.as_uri(),
+                "write_policy": "iceberg_writer",
+                "catalog": {"type": "managed"},
+                "row_identity": {"key_columns": ["id"]},
+            },
+        },
+    }
+
+
+def _initialize_iceberg_catalog():
+    return {
+        "commit_id": "initialize",
+        "schema": {
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {"id": index, "name": name, "required": True, "type": "string"}
+                for index, name in enumerate(("id", "name", "tier"), 1)
+            ],
+        },
+    }
+
+
 @pytest.mark.parametrize(
     "deployment, extra_rows",
     [
@@ -2812,57 +2863,11 @@ def test_postgres_bootstraps_and_streams_to_writable_iceberg(
         call(
             "POST",
             table,
-            {
-                "storage": {"engine": "object"},
-                **(
-                    {"indexes": {"name_text": {"type": "full_text", "field": "name"}}}
-                    if publication_failure
-                    else {}
-                ),
-                "schema": {
-                    "storage_mode": "relational",
-                    "default_type": "row",
-                    "enforce_types": True,
-                    "document_schemas": {
-                        "row": {
-                            "schema": {
-                                "type": "object",
-                                "properties": {
-                                    name: {"type": "string"}
-                                    for name in ("id", "name", "tier")
-                                },
-                                "required": ["id", "name", "tier"],
-                                "additionalProperties": False,
-                            }
-                        },
-                    },
-                    "base_source": {
-                        "kind": "external",
-                        "table_id": "cdc-iceberg",
-                        "format": "iceberg",
-                        "uri": (tmp_path / "warehouse").as_uri(),
-                        "write_policy": "iceberg_writer",
-                        "catalog": {"type": "managed"},
-                        "row_identity": {"key_columns": ["id"]},
-                    },
-                },
-            },
+            _writable_iceberg_table(
+                tmp_path / "warehouse", indexes=publication_failure
+            ),
         )
-        call(
-            "POST",
-            table + "/lake/catalog",
-            {
-                "commit_id": "initialize",
-                "schema": {
-                    "type": "struct",
-                    "schema-id": 0,
-                    "fields": [
-                        {"id": index, "name": name, "required": True, "type": "string"}
-                        for index, name in enumerate(("id", "name", "tier"), 1)
-                    ],
-                },
-            },
-        )
+        call("POST", table + "/lake/catalog", _initialize_iceberg_catalog())
         attached = call("GET", table + "/sources/managed")
         assert attached["cdc_supported"], attached
         destination = attached["destination_contract"]
@@ -3246,19 +3251,28 @@ def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
         server.stop()
 
 
-def _exercise_partitioned_changefeed(client, base, table, debug_logs, restart=None):
+def _exercise_partitioned_changefeed(
+    client,
+    base,
+    table,
+    debug_logs,
+    restart=None,
+    *,
+    feed_client=None,
+    stream_row=None,
+    rejected_cycle=None,
+):
     seeds = {f"{letter}-seed": {"phase": "snapshot"} for letter in "amz"}
     table_url = f"{base}/tables/{table}"
 
     def write(rows):
-        reply = client.post(
+        return client.post(
             f"{table_url}/batch",
             json={"inserts": rows, "sync_level": "write"},
             timeout=15,
         )
-        reply.raise_for_status()
 
-    write(seeds)
+    write(seeds).raise_for_status()
     table_state = client.get(table_url, timeout=10)
     table_state.raise_for_status()
     assert len(table_state.json()["shards"]) == 3
@@ -3271,13 +3285,21 @@ def _exercise_partitioned_changefeed(client, base, table, debug_logs, restart=No
     headers = {"Idempotency-Key": table}
 
     def call(method, url, **options):
-        return _changefeed_call(client, method, url, **options)
+        return _changefeed_call(feed_client or client, method, url, **options)
 
     enrollment = call("POST", feeds, headers=headers, json=definition).json()
     assert call("POST", feeds, headers=headers, json=definition).json() == enrollment
     feed = f"{feeds}/{enrollment['id']}"
     cursor = enrollment["cursor"]
-    write({"post-cut": {"phase": "stream"}})
+    if rejected_cycle is not None:
+        reply = write(rejected_cycle)
+        assert reply.status_code == 409 and reply.json()["code"] == "graph_cycle", (
+            reply.text,
+            debug_logs(),
+        )
+    if stream_row is None:
+        stream_row = {"phase": "stream"}
+    write({"post-cut": stream_row}).raise_for_status()
     delivered = set()
     for page_number in range(8):
         reply = call("GET", f"{feed}/events", params={"after": cursor, "limit": 1})
@@ -3307,7 +3329,7 @@ def _exercise_partitioned_changefeed(client, base, table, debug_logs, restart=No
         events = reply.json()["events"]
         if events:
             assert [(event["key"]["value"], event["after"]) for event in events] == [
-                ("post-cut", {"phase": "stream"})
+                ("post-cut", stream_row)
             ]
             break
         cursor = reply.headers["Antfly-Changefeed-Cursor"]
@@ -3443,10 +3465,14 @@ def _changefeed_call(client, method, url, *, timeout=15, **options):
     replay_safe = method == "GET" or (
         method == "POST" and options.get("headers", {}).get("Idempotency-Key")
     )
+    last_unavailable = None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(f"{method} {url} exceeded the changefeed retry deadline")
+            raise TimeoutError(
+                f"{method} {url} exceeded the changefeed retry deadline "
+                f"(last response: {last_unavailable})"
+            )
         try:
             reply = client.request(
                 method, url, timeout=min(timeout, remaining), **options
@@ -3467,6 +3493,7 @@ def _changefeed_call(client, method, url, *, timeout=15, **options):
                 exc.add_note(reply.text[:2048])
                 raise
             return reply
+        last_unavailable = f"{reply.status_code}: {reply.text[:256]}"
         time.sleep(0.2)
 
 
@@ -4250,7 +4277,9 @@ def test_public_changefeed_resets_stalled_lease_under_native_history_pressure():
         server.stop()
 
 
-def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None):
+def _exercise_changefeed_pressure(
+    client, api, name, debug_logs, read_state=None, cold_restart=None
+):
     table = f"{api}/tables/{name}"
     feeds = f"{api}/changefeeds"
     stalled = _changefeed_call(
@@ -4262,6 +4291,20 @@ def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None
     ).json()
     path = f"{feeds}/{stalled['id']}"
     payload = "x" * (9 * 1024**2)
+
+    def committed(table_url, index):
+        try:
+            row = client.get(
+                f"{table_url}/documents/row-{index}",
+                params={"consistency": "read_index", "fields": "ordinal"},
+                timeout=5,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            return False
+        if row.status_code in (404, 503, 504):
+            return False
+        row.raise_for_status()
+        return row.json().get("ordinal") == index
 
     def write(index):
         try:
@@ -4281,23 +4324,9 @@ def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None
         if response.status_code == 409 and response.text == "write outcome unknown":
             # This unique key was submitted once. Check only the small marker
             # field so recovery does not depend on forwarding a 9 MiB read.
-            def committed():
-                try:
-                    row = client.get(
-                        f"{table}/documents/row-{index}",
-                        params={"consistency": "read_index", "fields": "ordinal"},
-                        timeout=5,
-                    )
-                except (requests.ConnectionError, requests.Timeout):
-                    return False
-                if row.status_code in (404, 503, 504):
-                    return False
-                row.raise_for_status()
-                return row.json().get("ordinal") == index
-
-            assert wait_until(committed, timeout_s=30, interval_s=0.2), (
-                f"Write {index} remained uncertain\n{debug_logs()}"
-            )
+            assert wait_until(
+                lambda: committed(table, index), timeout_s=30, interval_s=0.2
+            ), f"Write {index} remained uncertain\n{debug_logs()}"
             return True
         assert response.ok, f"Write {index}: {response.text}\n{debug_logs()}"
         return True
@@ -4322,17 +4351,34 @@ def _exercise_changefeed_pressure(client, api, name, debug_logs, read_state=None
     assert wait_until(reset, timeout_s=60), (
         f"stalled feed remained active\n{debug_logs()}"
     )
-    expired = client.get(
-        f"{path}/events", params={"after": stalled["cursor"]}, timeout=15
-    )
-    assert expired.status_code == 409
+    # The owner has recorded the reset. A gateway may still need a new
+    # authoritative read before it can reject this cursor. Keep the cursor
+    # fixed across the same bounded GET retries as normal changefeed reads.
+    with pytest.raises(requests.HTTPError) as rejected:
+        _changefeed_call(
+            client, "GET", f"{path}/events", params={"after": stalled["cursor"]}
+        )
+    expired = rejected.value.response
+    assert expired.status_code == 409, f"{expired.text}\n{debug_logs()}"
     assert expired.json()["error"] == "changefeed_resynchronization_required"
     # Drive the workload past the hard 256 MiB limit. The public reset can
     # precede physical retirement, so the same write may first be throttled.
     for index in range(22, 29):
-        assert wait_until(lambda: write(index), timeout_s=60, interval_s=1), (
-            f"Write {index} stayed backpressured\n{debug_logs()}"
-        )
+        assert wait_until(
+            lambda index=index: write(index), timeout_s=60, interval_s=1
+        ), f"Write {index} stayed backpressured\n{debug_logs()}"
+
+    if cold_restart is not None:
+        # Reopen the entire retained prefix and its tail without a warm donor.
+        # Verify markers through a different gateway without rewriting a row.
+        recovered = f"{cold_restart()}/tables/{name}"
+        deadline = time.monotonic() + 90
+        for index in range(29):
+            assert wait_until(
+                lambda index=index: committed(recovered, index),
+                timeout_s=max(0, deadline - time.monotonic()),
+                interval_s=0.2,
+            ), f"Missing row {index} after cold restart\n{debug_logs()}"
 
 
 def test_public_changefeed_oversized_update_requires_narrower_projection():

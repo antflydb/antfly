@@ -1342,6 +1342,8 @@ test "API kernel combined privacy profile rejects34 and mismatched types before 
         .out_request_alloc = &request_alloc,
     };
     try std.testing.expectEqual(error.UnsupportedVersion, abi.errorFromStatus(create(&context)));
+    context.abi_version = 55;
+    try std.testing.expectEqual(error.UnsupportedVersion, abi.errorFromStatus(create(&context)));
     context.abi_version = 34;
     try std.testing.expectEqual(error.UnsupportedVersion, abi.errorFromStatus(create(&context)));
     context.abi_version = 33;

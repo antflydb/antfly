@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from attrs import define as _attrs_define
 
+from ..types import UNSET, Unset
+
 if TYPE_CHECKING:
     from ..models.store_root_enrollment_identity import StoreRootEnrollmentIdentity
     from ..models.store_root_mldsa_87_binding import StoreRootMldsa87Binding
@@ -20,11 +22,14 @@ class StoreRootEnrollmentRequest:
         identity (StoreRootEnrollmentIdentity):
         signature (str): Ed25519 proof-of-possession signature in lowercase hex.
         mldsa87 (StoreRootMldsa87Binding):
+        replaces_root (str | Unset): Decimal u128 incarnation of the former root to fence. The replacement proof binds
+            this incarnation to the new root.
     """
 
     identity: StoreRootEnrollmentIdentity
     signature: str
     mldsa87: StoreRootMldsa87Binding
+    replaces_root: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         identity = self.identity.to_dict()
@@ -32,6 +37,7 @@ class StoreRootEnrollmentRequest:
         signature = self.signature
 
         mldsa87 = self.mldsa87.to_dict()
+        replaces_root = self.replaces_root
 
         field_dict: dict[str, Any] = {}
 
@@ -42,6 +48,8 @@ class StoreRootEnrollmentRequest:
                 "mldsa87": mldsa87,
             }
         )
+        if replaces_root is not UNSET:
+            field_dict["replaces_root"] = replaces_root
 
         return field_dict
 
@@ -56,11 +64,13 @@ class StoreRootEnrollmentRequest:
         signature = d.pop("signature")
 
         mldsa87 = StoreRootMldsa87Binding.from_dict(d.pop("mldsa87"))
+        replaces_root = d.pop("replaces_root", UNSET)
 
         store_root_enrollment_request = cls(
             identity=identity,
             signature=signature,
             mldsa87=mldsa87,
+            replaces_root=replaces_root,
         )
 
         return store_root_enrollment_request

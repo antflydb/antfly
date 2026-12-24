@@ -232,6 +232,7 @@ fn describeMember(a: A, attempt: Attempt, member: Member, ordinal: u16) !Permit 
         .policy_epoch = member.policy_epoch,
         .pregrant_body_digest = witnesses.body,
         .request_digest = witnesses.request,
+        .ordered_image = if (member.image) |image| image.physical_root_incarnation == Permit.orderedImageIncarnation(custody_digest) else true,
     };
 }
 

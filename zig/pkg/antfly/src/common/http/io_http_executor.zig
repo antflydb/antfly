@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const httpx = @import("httpx");
+const wire = @import("httpx_request.zig");
 const common = @import("antfly_local_sources").common_http_http_common;
 
 pub const IoHttpExecutorConfig = struct {
@@ -109,63 +110,10 @@ pub const IoHttpExecutor = struct {
         }
     }
 
-    fn requestHeaders(self: *IoHttpExecutor, req: common.HttpRequest) ![][2][]const u8 {
-        const extra_count = @as(usize, @intFromBool(req.content_type != null)) +
-            @as(usize, @intFromBool(req.authorization != null));
-        const header_pairs = try self.alloc.alloc([2][]const u8, req.headers.len + extra_count);
-        var header_index: usize = 0;
-        if (req.content_type) |content_type| {
-            header_pairs[header_index] = .{ "content-type", content_type };
-            header_index += 1;
-        }
-        if (req.authorization) |authorization| {
-            header_pairs[header_index] = .{ "authorization", authorization };
-            header_index += 1;
-        }
-        for (req.headers) |header| {
-            header_pairs[header_index] = .{ header.name, header.value };
-            header_index += 1;
-        }
-
-        return header_pairs;
-    }
-
-    fn requestOptions(req: common.HttpRequest, headers: []const [2][]const u8) httpx.RequestOptions {
-        return .{
-            .delivery_observer = if (req.delivery_tracker) |tracker| .{
-                .context = tracker,
-                .before_send = struct {
-                    fn mark(context: *anyopaque) void {
-                        const observer: *common.RequestDeliveryTracker = @ptrCast(@alignCast(context));
-                        observer.markMayHaveBeenSent();
-                    }
-                }.mark,
-            } else null,
-            .headers = headers,
-            .body = if (req.body.len == 0) null else req.body,
-            .timeout_ms = if (req.timeout_ms) |timeout_ms| timeout_ms else null,
-            .cancellation = if (req.cancellation) |cancellation| blk: {
-                const token = cancellation.token();
-                break :blk httpx.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn);
-            } else null,
-            .follow_redirects = false,
-        };
-    }
-
-    fn requestMethod(method: common.Method) httpx.Method {
-        return switch (method) {
-            .GET => .GET,
-            .POST => .POST,
-            .PUT => .PUT,
-            .DELETE => .DELETE,
-            .PATCH => .PATCH,
-        };
-    }
-
     fn executeStream(ptr: *anyopaque, response_alloc: std.mem.Allocator, req: common.HttpRequest, downstream: common.StreamWriter) !bool {
         const self: *IoHttpExecutor = @ptrCast(@alignCast(ptr));
         try checkRequest(req);
-        const headers = try self.requestHeaders(req);
+        const headers = try wire.requestHeaders(self.alloc, req);
         defer self.alloc.free(headers);
         const Adapter = struct {
             alloc: std.mem.Allocator,
@@ -192,9 +140,9 @@ pub const IoHttpExecutor = struct {
             }
         };
         var adapter = Adapter{ .alloc = response_alloc, .downstream = downstream };
-        var options = requestOptions(req, headers);
+        var options = wire.requestOptions(req, headers);
         options.max_response_size = if (req.max_response_bytes != null) req.responseLimit(self.max_response_bytes) else null;
-        var response = self.client.requestToWriter(requestMethod(req.method), req.uri, options, &adapter, null, null) catch |err|
+        var response = self.client.requestToWriter(wire.requestMethod(req.method), req.uri, options, &adapter, null, null) catch |err|
             return common.canonicalTransportError(err);
         defer response.deinit();
         try downstream.flush();
@@ -208,11 +156,11 @@ pub const IoHttpExecutor = struct {
     ) !common.HttpResponse {
         const self: *IoHttpExecutor = @ptrCast(@alignCast(ptr));
         try checkRequest(req);
-        const headers_in = try self.requestHeaders(req);
+        const headers_in = try wire.requestHeaders(self.alloc, req);
         defer self.alloc.free(headers_in);
-        var options = requestOptions(req, headers_in);
+        var options = wire.requestOptions(req, headers_in);
         options.max_response_size = req.responseLimit(self.max_response_bytes);
-        var response = self.client.request(requestMethod(req.method), req.uri, options) catch |err|
+        var response = self.client.request(wire.requestMethod(req.method), req.uri, options) catch |err|
             return common.canonicalTransportError(err);
         defer response.deinit();
 
@@ -279,10 +227,13 @@ test "I/O HTTP executor rejects an already-cancelled request without transport w
 }
 
 test "I/O HTTP executor preserves not-sent proof when concurrency admission fails" {
-    // One task permits the watchdog but rejects the network task. Neither
-    // partial task admission nor its cancellation may lose not-sent proof.
+    // Occupy the only worker. A buffered request uses its caller for the
+    // deadline and needs one free worker to reach the network.
     var runtime = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
     defer runtime.deinit();
+    var blocked: std.Io.Event = .unset;
+    var busy = try runtime.io().concurrent(std.Io.Event.wait, .{ &blocked, runtime.io() });
+    defer busy.cancel(runtime.io()) catch {};
     var executor = IoHttpExecutor.init(std.testing.allocator, runtime.io(), .{});
     defer executor.deinit();
     var tracker: common.RequestDeliveryTracker = .{};

@@ -412,7 +412,7 @@ pub const Fixture = struct {
     public_response_ready_count: u64 = 0,
     replication_batch_attempts: u64 = 0,
     replication_batch_successes: u64 = 0,
-    replication_last_status: u16 = 0,
+    replication_last_participants: usize = 0,
     replication_owner_restart_enabled: bool = false,
     replication_owner_restart_injected: bool = false,
     replication_owner_restart_target_index: usize = 0,
@@ -433,6 +433,8 @@ pub const Fixture = struct {
     write_outcome_unknowns: [3]u64 = .{ 0, 0, 0 },
     request_lifecycle_counts: [std.meta.fieldNames(data_runtime.DataRequestLifecyclePhase).len]u64 =
         @splat(0),
+    row_failure_phase: ?data_runtime.DataRequestLifecyclePhase = null,
+    row_failures: usize = 0,
     last_request_lifecycle_group: u64 = 0,
     last_request_lifecycle_index: u64 = 0,
     last_request_lifecycle_phase: data_runtime.DataRequestLifecyclePhase = .routing_started,
@@ -1052,46 +1054,39 @@ pub const Fixture = struct {
     /// as public batch JSON and deliberately crosses the ordinary HTTP router,
     /// DataServer leader forwarding, data-Raft apply, and index visibility
     /// path. It is not a direct DB test hook.
+    const ReplicationTxn = @import("antfly_local_sources").api_local_table_writes.distributed_txn;
+
     pub fn replicationWriteSource(self: *Fixture) api_table_write_source.TableWriteSource {
-        return .{ .ptr = self, .vtable = &.{ .batch = applyReplicationBatch } };
+        return .{ .ptr = self, .supports_transaction_producers = true, .vtable = &.{ .batch = rejectReplicationBatch, .commit_batch = commitReplicationBatch } };
     }
 
-    fn applyReplicationBatch(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        table_name: []const u8,
-        req: db_types.BatchRequest,
-    ) !?void {
-        const self: *Fixture = @ptrCast(@alignCast(ptr));
-        if (req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
-            req.predicates.len != 0 or
-            req.split_checkpoint != null or req.split_replication != null or
-            req.split_transition != null or req.merge_checkpoint != null or
-            req.merge_replication != null or req.merge_source_transition != null or
-            req.transaction != null)
-            return error.UnsupportedReplicationPublicBatchShape;
-        const body_slice = try api_batch.encodeBatchRequest(allocator, req);
-        defer allocator.free(body_slice);
+    fn rejectReplicationBatch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_types.BatchRequest) !?void {
+        return error.UnexpectedUncoordinatedReplicationWrite;
+    }
 
-        if (self.replication_owner_restart_enabled and
-            self.replication_batch_successes == 1 and
-            !self.replication_owner_restart_injected)
-        {
-            try self.injectReplicationOwnerRestart(allocator, table_name, body_slice);
+    fn commitReplicationBatch(ptr: *anyopaque, allocator: std.mem.Allocator, requests: []const ReplicationTxn.TableCommitRequest, sync: db_types.SyncLevel) !?ReplicationTxn.CommitOutcome {
+        const self: *Fixture = @ptrCast(@alignCast(ptr));
+        if (requests.len != 1 or requests[0].source_producer != .legacy_cdc) return error.UnsupportedReplicationRoute;
+        const table = requests[0];
+        if (self.replication_owner_restart_enabled and self.replication_batch_successes == 1 and !self.replication_owner_restart_injected) {
+            // Only the stopped-listener probe uses public batch JSON. A CDC
+            // commit must preserve producer identity through transaction prepare.
+            const body = try api_batch.encodeBatchRequest(allocator, .{ .writes = table.writes, .transforms = table.transforms, .deletes = table.deletes, .sync_level = sync });
+            defer allocator.free(body);
+            try self.injectReplicationOwnerRestart(allocator, table.table_name, body);
             unreachable;
         }
 
         const route_index: usize = @intCast(self.replication_batch_attempts % self.data_api_uri_count);
         self.replication_batch_attempts +|= 1;
-        var response = try self.client.fetchBatch(
-            self.data_api_uris[route_index],
-            table_name,
-            body_slice,
-        );
-        defer response.deinit(self.alloc);
-        self.replication_last_status = response.status;
+        const writer = self.data_servers[route_index].write_source.source();
+        const outcome = (try writer.commitBatch(allocator, requests, sync)) orelse return error.UnsupportedReplicationRoute;
+        if (outcome == .conflict) return outcome;
+        const result = outcome.committed;
+        if (result.propagation_pending or result.visibility_pending or result.visibility_retry_pending or result.visibility_repair_required) return outcome;
+        self.replication_last_participants = result.participant_count;
         self.replication_batch_successes +|= 1;
-        return {};
+        return outcome;
     }
 
     fn injectReplicationOwnerRestart(
@@ -1142,7 +1137,6 @@ pub const Fixture = struct {
         };
         defer unexpected_response.deinit(self.alloc);
         self.replication_batch_successes +|= 1;
-        self.replication_last_status = unexpected_response.status;
         self.reconstructReplicationOwner(target_index) catch |restart_err| {
             self.replication_owner_restart_failure = restart_err;
             return restart_err;
@@ -1901,6 +1895,10 @@ pub const Fixture = struct {
         self.last_request_lifecycle_group = event.group_id;
         self.last_request_lifecycle_index = event.log_index;
         self.last_request_lifecycle_phase = event.phase;
+        if (self.row_failure_phase == event.phase and std.mem.eql(u8, event.table_name, "docs")) {
+            self.row_failures += 1;
+            return error.LeaderUnavailable;
+        }
         if (event.phase == .query_result_assembled and
             std.mem.eql(u8, event.operation_id, "public.global.multi_query"))
         {
@@ -4909,15 +4907,49 @@ pub const Fixture = struct {
             std.mem.indexOf(u8, body, "doc:k") == null;
     }
 
+    // Inject the same failure on either side of the real Raft proposal.
+    // Every pre-dispatch attempt must fail. Once accepted, the gateway must
+    // report uncertainty without submitting a second time.
+    fn checkRowDispatch(self: *Fixture, phase: data_runtime.DataRequestLifecyclePhase) !void {
+        const proposals = &self.request_lifecycle_counts[@backingInt(data_runtime.DataRequestLifecyclePhase.proposal_accepted)];
+        const before = proposals.*;
+        self.row_failures = 0;
+        self.row_failure_phase = phase;
+        defer self.row_failure_phase = null;
+        const probe =
+            \\{"inserts":{"pressure:dispatch":{"title":"dispatch","body":"accepted-before-interruption"}},"sync_level":"write"}
+        ;
+        var reply = try self.client.fetchBatchResponse(self.data_api_uris[0], "docs", probe);
+        defer reply.deinit(self.alloc);
+        self.row_failure_phase = null;
+        if (self.row_failures == 0) return error.RowDispatchFaultNotReached;
+        if (phase == .routing_started) {
+            if (proposals.* != before or reply.status != 503) return error.UnsafeRowAdmissionRefusal;
+            const rejection = try std.json.parseFromSlice(struct { status: []const u8, code: []const u8, retryable: bool }, self.alloc, reply.body, .{ .ignore_unknown_fields = true });
+            defer rejection.deinit();
+            if (!rejection.value.retryable or !std.mem.eql(u8, rejection.value.status, "aborted") or !std.mem.eql(u8, rejection.value.code, "transaction_precommit_aborted"))
+                return error.UnsafeRowAdmissionRefusal;
+        } else {
+            if (proposals.* != before + 1 or self.row_failures != 1 or reply.status != 409 or !std.mem.eql(u8, reply.body, "write outcome unknown"))
+                return error.UnsafeRowAdmissionReplay;
+            if (!try self.lookupContains("docs", "pressure:dispatch", "accepted-before-interruption"))
+                return error.AcceptedRowNotRecovered;
+        }
+    }
+
     /// Consume every remaining byte in each real DataServer process envelope,
     /// then drive the ordinary public write path while the metadata-owned
     /// split is durably nonterminal. Pressure may reject before proposal with
-    /// a retryable 503 or cross the proposal boundary and return an explicit
+    /// a capacity refusal or cross the proposal boundary and return an explicit
     /// 409 outcome-unknown. The latter is always resolved by a read before the
     /// known-idempotent fixed-ID upsert may be retried. Recovery is not
     /// complete until the value is publicly visible; the caller separately
     /// verifies it again after split publication.
     fn runResourcePressureDuringSplit(self: *Fixture) !void {
+        if (self.fault_mode == .resource_pressure) {
+            try self.checkRowDispatch(.routing_started);
+            try self.checkRowDispatch(.proposal_accepted);
+        }
         try self.saturateNodeMemory();
         defer self.releaseNodeMemory();
         self.resource_pressure_observed = self.allNodeMemorySaturated();
@@ -4937,15 +4969,21 @@ pub const Fixture = struct {
         self.resource_denial_body_digest = std.hash.Wyhash.hash(0, denied.body);
         self.resource_proposals_after = self.request_lifecycle_counts[proposal_phase];
         const body = std.mem.trim(u8, denied.body, " \t\r\n");
-        self.resource_preproposal_denial = denied.status == 503 and
-            std.mem.eql(u8, body, "write unavailable") and
+        const backpressure =
+            \\{"code":"table_backpressured","message":"write capacity is temporarily exhausted","retryable":true,"retry_after_ms":1000}
+        ;
+        self.resource_preproposal_denial =
+            ((denied.status == 429 and std.mem.eql(u8, body, backpressure)) or
+                (denied.status == 503 and std.mem.eql(u8, body, "write unavailable"))) and
             self.resource_proposals_after == self.resource_proposals_before;
         self.resource_outcome_unknown = denied.status == 409 and
             std.mem.eql(u8, body, "write outcome unknown") and
             self.resource_proposals_after > self.resource_proposals_before;
         self.resource_denial_sound = self.resource_preproposal_denial or self.resource_outcome_unknown;
-        if (!self.resource_denial_sound)
+        if (!self.resource_denial_sound) {
+            std.log.err("resource probe status={} body={s}", .{ denied.status, body });
             return error.ProductionDataResourcePressureDidNotFailSafe;
+        }
 
         self.releaseNodeMemory();
         self.resource_read_before_retry = true;

@@ -36,11 +36,19 @@ Enroll each participating data store before using these workflows.
    ```
 
    The equivalent public operation is `POST /db/v1/store-roots/enroll`.
-   Metadata must support protocol 300 or later. Enrollment commits both
+   Metadata must support protocol 335 or later. Enrollment commits both
    verifiers in one transaction. A historical Ed25519 enrollment can acquire
    its first ML-DSA-87 pin through this same command. A classical proof alone
-   cannot enroll a root. A retry must preserve the pinned verifier. Replacing
-   a disk or changing its signing key requires enrollment of a new root.
+   cannot enroll a root. A retry must preserve the pinned verifier.
+
+   For a disk or signing key replacement, add `--replaces-root OLD_INCARNATION`
+   to the proof command on the new root. Use the approved former root's decimal
+   incarnation. Both signatures bind this value to the new identity. Check
+   the former and new identities before submitting the replacement.
+
+   A `503` with `X-Antfly-Raft-Mutation-Outcome: not-applied-v1` confirms
+   that the attempt did not apply. Retry the same proof after the delay in
+   `Retry-After`.
 4. If the response is lost or reports an uncertain outcome, check the same
    identity without submitting another mutation:
 

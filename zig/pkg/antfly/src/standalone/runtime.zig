@@ -1193,11 +1193,11 @@ const LocalStandaloneMetadata = struct {
         };
     }
 
-    fn privacyAuthorityTerm(ptr: *anyopaque) !?u64 {
+    fn privacyAuthority(ptr: *anyopaque) !?antfly.metadata.table_manager.PrivacyAuthority {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        return if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else @as(u64, 1);
+        return .{ .standalone = if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else 1 };
     }
     fn nextPrivacyWork(ptr: *anyopaque, a: std.mem.Allocator, now: i64) !?antfly.metadata.table_manager.PrivacyWork {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
@@ -1205,7 +1205,7 @@ const LocalStandaloneMetadata = struct {
         defer self.mutex.unlock();
         const id = self.manager.privacy_work.first(now) orelse return null;
         const table = self.manager.tables.get(id) orelse return error.InvalidPrivacyCatalog;
-        return .{ .term = if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else @as(u64, 1), .table = try antfly.metadata.table_manager.cloneTable(a, table) };
+        return .{ .authority = .{ .standalone = if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else 1 }, .table = try antfly.metadata.table_manager.cloneTable(a, table) };
     }
     fn acknowledgeCatalogReplay(ptr: *anyopaque, context: antfly.public_api.operation.RequestContext) !void {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
@@ -1259,7 +1259,8 @@ const LocalStandaloneMetadata = struct {
             } else null,
             .vtable = &.{
                 .status = status,
-                .privacy_authority_term = privacyAuthorityTerm,
+                .privacy_authority = privacyAuthority,
+                .replace_privacy_definition = replacePrivacyDefinition,
                 .privacy_work = nextPrivacyWork,
                 .table_record = tableRecord,
                 .acknowledge_catalog_replay = acknowledgeCatalogReplay,
@@ -3478,6 +3479,7 @@ const LocalStandaloneMetadata = struct {
         }
         switch (call) {
             // These private RPC envelopes are terminated by the hosted metadata service.
+            .transaction_session_read, .transaction_session_compare => return error.UnsupportedOperation,
             .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => return error.UnsupportedOperation,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_read, .backup_cohort_first, .backup_cohort_write, .quepaxa_replica_admission, .native_raft_return_cutover => return error.UnsupportedOperation,
             .store_report_basis => |store_id| {
@@ -4004,7 +4006,7 @@ const LocalStandaloneMetadata = struct {
                 } else self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
                 // Apply may safely discard a stale enrollment proposal. Only
                 // its exact durable identity proves a successful outcome.
-                return store.storeRootControlJson(alloc, group_ids.main_metadata_group_id, .{ .enrollment_status = request.identity }) catch
+                return store.storeRootControlJson(alloc, group_ids.main_metadata_group_id, if (request.replaces_root != null) .{ .replacement_status = request } else .{ .enrollment_status = request.identity }) catch
                     return error.MetadataMutationOutcomeUnknown;
             },
             .resolver_authority_mutate => |input| {
@@ -4099,7 +4101,7 @@ const LocalStandaloneMetadata = struct {
                 const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
                 defer alloc.free(bytes);
                 if (bytes.len > publication.max_bytes) return error.CatalogCommandTooLarge;
-                if (command.plan) |plan| if (plan.constraint_name_guard != null)
+                if (command.plan) |plan| if (plan.command_fence != null or plan.constraint_name_guard != null)
                     try store.preflightFkGenerationNameAdmission(group_ids.main_metadata_group_id, plan);
                 try context.ensureActive();
                 const prior_projection_revision = self.durable_revision;
@@ -5508,9 +5510,22 @@ const LocalStandaloneMetadata = struct {
     }
 
     fn replaceTableDefinition(ptr: *anyopaque, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {
+        return replaceDefinition(ptr, null, expected, replacement);
+    }
+
+    fn replacePrivacyDefinition(ptr: *anyopaque, authority: antfly.metadata.table_manager.PrivacyAuthority, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {
+        if (authority != .standalone) return error.NotLeader;
+        return replaceDefinition(ptr, authority.standalone, expected, replacement);
+    }
+
+    fn replaceDefinition(ptr: *anyopaque, expected_epoch: ?u64, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var locked = try self.lockMutation();
         defer locked.deinit();
+        if (expected_epoch) |epoch| {
+            const current = if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else @as(u64, 1);
+            if (current != epoch) return error.NotLeader;
+        }
 
         const current = self.findTableByNameLocked(replacement.name) orelse return error.TableNotFound;
         if (!antfly.metadata.table_manager.tableDefinitionsEqual(current.*, expected) or replacement.table_id != expected.table_id) return error.TableGenerationChanged;
@@ -7626,16 +7641,51 @@ pub fn runFromIterator(
     try validateEffectiveStandaloneStorage(cli, storage_engine, lite_path, if (loaded_config) |*cfg| cfg else null);
     if (loaded_config) |*cfg| cfg.deployment_mode = .standalone;
 
-    const data_dir = try resolveLocalBaseDir(alloc, cli, if (loaded_config) |*cfg| cfg else null);
-    defer alloc.free(data_dir);
-    if (storage_engine == .local) try antfly.common.data_format.ensureCompatible(alloc, setup_io.io(), data_dir);
-    // Validate and freeze the HA role before any startup helper can mutate a
-    // primary-local sidecar that is not part of the continuous HA WAL.
+    const volume_root = try resolveLocalBaseDir(alloc, cli, if (loaded_config) |*cfg| cfg else null);
+    defer alloc.free(volume_root);
+    // Validate the role and the seed before opening the catalog and replicas.
+    // An activated checkpoint's replay position applies only to its live image.
     try validateHotStandbyRole(cli);
+    try validateHotStandbyPathsUnderRoot(cli, volume_root);
+    const hot_standby_startup_expectation = try hotStandbyStartupExpectationFromCli(cli);
+    const hot_standby_startup_checkpoint_lsn = if (hot_standby_startup_expectation) |expectation| blk: {
+        if (comptime control_only_storage_sources) {
+            const request_json = try std.json.Stringify.valueAlloc(alloc, expectation, .{});
+            defer alloc.free(request_json);
+            break :blk kernel_owner_client.hotStandbySeedValidateActivatedGeneration(request_json) catch |err| {
+                std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
+                return err;
+            };
+        }
+        break :blk antfly.hot_standby.seed_activation.validateActivatedGeneration(alloc, expectation) catch |err| {
+            std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
+            return err;
+        };
+    } else null;
+    const live_generation_root = if (hot_standby_startup_expectation) |expectation|
+        try std.fs.path.join(alloc, &.{
+            expectation.target_root,
+            @import("../storage/hot_standby/seed_activation_contract.zig").live_generations_dir_name,
+            expectation.expected.generation,
+        })
+    else
+        null;
+    defer if (live_generation_root) |root| alloc.free(root);
+    const data_dir = live_generation_root orelse volume_root;
+    if (storage_engine == .local) try antfly.common.data_format.ensureCompatible(alloc, setup_io.io(), data_dir);
     const hot_standby_role_requested = hotStandbyPrimaryRequested(cli) or hotStandbyStandbyRequested(cli);
     const hot_standby_mutation_guard_enabled = hotStandbyContinuousMutationGuardEnabled(cli);
 
-    const resolved = try resolvePaths(alloc, cli, if (loaded_config) |*cfg| cfg else null);
+    var storage_cli = cli;
+    if (live_generation_root) |root| {
+        storage_cli.data_dir = root;
+        storage_cli.replica_root_dir = null;
+        storage_cli.replica_catalog_path = null;
+        storage_cli.snapshot_root_dir = null;
+        storage_cli.extension_package_store_dir = try std.fs.path.join(alloc, &.{ root, "extensions" });
+    }
+    defer if (live_generation_root != null) alloc.free(storage_cli.extension_package_store_dir.?);
+    const resolved = try resolvePaths(alloc, storage_cli, if (loaded_config) |*cfg| cfg else null);
     defer resolved.deinit(alloc);
 
     try ensureDirPath(setup_io.io(), resolved.replica_root_dir);
@@ -8250,22 +8300,6 @@ pub fn runFromIterator(
         std.log.info("standalone synced extension package store path={s} packages={d}", .{ resolved.extension_package_store_dir, synced_extension_packages });
     }
 
-    try validateHotStandbyPathsUnderRoot(cli, data_dir);
-    const hot_standby_startup_expectation = try hotStandbyStartupExpectationFromCli(cli);
-    const hot_standby_startup_checkpoint_lsn = if (hot_standby_startup_expectation) |expectation| blk: {
-        if (comptime control_only_storage_sources) {
-            const request_json = try std.json.Stringify.valueAlloc(alloc, expectation, .{});
-            defer alloc.free(request_json);
-            break :blk kernel_owner_client.hotStandbySeedValidateActivatedGeneration(request_json) catch |err| {
-                std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
-                return err;
-            };
-        }
-        break :blk antfly.hot_standby.seed_activation.validateActivatedGeneration(alloc, expectation) catch |err| {
-            std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
-            return err;
-        };
-    } else null;
     // A reseed may rotate a persisted Lease fence only after the complete,
     // immutable activation chain on this exact target volume has validated.
     // A generic checkpoint or caller-selected startup generation never reaches
@@ -21252,7 +21286,10 @@ test "privacy standalone compact bindings refresh on policy publication and surv
     var before = try antfly.metadata.table_manager.cloneTable(a, metadata.findTableByNameLocked("private").?.*);
     var installed = before;
     installed.indexes_json = try privacy.install(a, "{}", resource);
-    try LocalStandaloneMetadata.replaceTableDefinition(&metadata, before, installed);
+    const source = metadata.statusSource();
+    const authority = (try source.privacyAuthority()).?;
+    try std.testing.expectError(error.NotLeader, source.replacePrivacyDefinition(.{ .standalone = authority.standalone + 1 }, before, installed));
+    try source.replacePrivacyDefinition(authority, before, installed);
     const protected = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", null);
     try std.testing.expectEqual(resource.policy_version, protected.policy_version);
     const epoch = metadata.privacy_binding_epoch;

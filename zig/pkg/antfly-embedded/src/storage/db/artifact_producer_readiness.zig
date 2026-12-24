@@ -158,7 +158,7 @@ pub fn mark(alloc: std.mem.Allocator, txn: anytype, authority: publication.Autho
     }
 }
 
-fn matchesDurableCatalog(txn: anytype, plan: *const Manager.WritePlanSnapshot, authority: publication.Authority) !bool {
+pub fn matchesDurableCatalog(txn: anytype, plan: *const Manager.WritePlanSnapshot, authority: publication.Authority) !bool {
     // The plan serializes empty catalogs, while a durable empty catalog may
     // have no record. Bind authority to the exact stored bytes and independently
     // prove that the pinned plan represents those definitions.

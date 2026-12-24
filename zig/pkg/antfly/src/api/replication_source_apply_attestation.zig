@@ -119,6 +119,7 @@ pub const Receipt = struct {
         // never masquerade as ordinary native Source target provenance.
         if (self.proof.native_pin != null or !std.mem.eql(u8, &self.proof.identity.metadata_incarnation, &self.value.permit.semantic.metadata_incarnation) or
             ((self.value.position == .native) != (self.proof.authority == .native))) return error.InvalidReplicationCutoverIntent;
+        if (self.proof.quepaxa_prefix) |cut| if (!cut.covers(self.value.position)) return error.InvalidReplicationCutoverIntent;
         try self.proof.verify(try self.value.digest(a));
     }
     pub fn require(self: @This(), permit: apply.Permit, stage: @FieldType(apply.ApplyReceipt, "stage"), a: A) !void {
@@ -224,6 +225,7 @@ pub const Acknowledged = struct {
         if (self.proof.native_pin != null or ((self.value.position == .native) != (self.proof.authority == .native)) or
             !std.mem.eql(u8, &self.proof.identity.metadata_incarnation, &self.value.completion.permit.semantic.metadata_incarnation))
             return error.ReplicationCutoverAuthorityLost;
+        if (self.proof.quepaxa_prefix) |cut| if (!cut.covers(self.value.position)) return error.ReplicationCutoverAuthorityLost;
         try self.proof.verify(self.value.marker_digest);
     }
 

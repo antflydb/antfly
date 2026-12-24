@@ -95,7 +95,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-metadata-scope-retirement-test", "Verify exact ancestor retirement membership and native cold capture").dependOn(&scope_retirement_run.step);
     const graph_logical_contract = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "graph preparation binds nonce", "SQL logical relation", "SQL relation OID", "SQL trigger logical identity", "SQL trigger restore takes logical identity", "SQL trigger frame uses stable logical identity", "metadata module compiles", "metadata storage module compiles" },
+        .filters = &.{ "SQL prepared graph request", "graph preparation binds nonce", "SQL logical relation", "SQL relation OID", "SQL trigger logical identity", "SQL trigger restore takes logical identity", "SQL trigger frame uses stable logical identity", "metadata module compiles", "metadata storage module compiles" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const graph_logical_contract_run = addFilteredTestRunArtifact(b, graph_logical_contract);
@@ -247,7 +247,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, query_artifact_tests).step);
     const online_merge_driver_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "metadata.online_merge_driver.", "metadata module compiles" },
+        .filters = &.{ "metadata.online_merge_driver.", "metadata transition driver DAG cutover", "metadata raft apply store online merge DAG cutover", "metadata module compiles" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-metadata-online-merge-driver-test", "Run bounded online merge probes, authority and preparation contracts")

@@ -63,7 +63,7 @@ from test_standby import (
     _wait_for_standby_applied,
     _wait_for_standby_lookup,
 )
-from test_standby_empty_bootstrap import _bootstrap_empty
+from test_standby_empty_bootstrap import _bootstrap_seed
 from test_standby_empty_bootstrap import ha_cluster as standby_cluster_fixture
 
 three_by_three_backup_cluster = replicated_cluster_fixture
@@ -119,6 +119,11 @@ def test_index_alias_cutovers_during_ingestion_and_metadata_failover(
         base = cluster.data_api_urls[0]
         for name in INDEXES:
             wait_for_target(session, base, table, name)
+        # Isolate seed visibility from alias resolution. A successful but
+        # incomplete query on any gateway is a failure even before the race.
+        for gateway in cluster.data_api_urls:
+            for name in INDEXES:
+                assert query(session, gateway, table, index=name) == name
         swap(session, base, table, "space_a", "initial")
 
         def failover():
@@ -159,6 +164,46 @@ def test_index_alias_cutovers_during_ingestion_and_metadata_failover(
         assert query(session, peer, table) == "space_a"
         swap(session, recovered, table, "space_b", "after-cold-recovery", "space_a")
         assert query(session, peer, table) == "space_b"
+
+        observed = session.get(alias_url(peer, table), timeout=10)
+        assert checked(observed)["index"] == "space_b"
+        checked(
+            session.delete(
+                alias_url(recovered, table),
+                headers={"If-Match": observed.headers["ETag"]},
+                timeout=30,
+            )
+        )
+        # A lost swap response can be retried after the alias itself has
+        # disappeared. Replaying its receipt must never recreate the alias.
+        assert session.get(alias_url(peer, table), timeout=10).status_code == 404
+        assert (
+            swap(session, peer, table, "space_b", "swap-0-space_b", "space_a") == replay
+        )
+        assert session.get(alias_url(recovered, table), timeout=10).status_code == 404
+
+        # The qualified route and the default route must resolve to one
+        # catalog identity, including the retained pre-deletion receipt.
+        scoped = recovered + "/databases/default/namespaces/public"
+        assert (
+            swap(session, scoped, table, "space_b", "swap-0-space_b", "space_a")
+            == replay
+        )
+        assert session.get(alias_url(scoped, table), timeout=10).status_code == 404
+        swap(session, scoped, table, "space_a", "qualified-recreation")
+        assert query(session, peer, table) == "space_a"
+        qualified = session.get(alias_url(scoped, table), timeout=10)
+        current = session.get(alias_url(peer, table), timeout=10)
+        assert checked(qualified) == checked(current)
+        assert qualified.headers["ETag"] == current.headers["ETag"]
+        checked(
+            session.delete(
+                alias_url(scoped, table),
+                headers={"If-Match": current.headers["ETag"]},
+                timeout=30,
+            )
+        )
+        assert session.get(alias_url(peer, table), timeout=10).status_code == 404
 
 
 @pytest.mark.objectstore_integration
@@ -346,7 +391,7 @@ def test_index_alias_object_runtime_cutover_and_cold_restart(tmp_path, monkeypat
 @pytest.mark.ha_standby
 def test_index_alias_replicates_restarts_and_survives_standby_promotion(ha_cluster):
     cluster = ha_cluster
-    _bootstrap_empty(cluster)
+    _bootstrap_seed(cluster)
     table = "standby_alias_cutover"
     primary = cluster.primary.url + DB_API_ROOT
     standby = cluster.standby.url + DB_API_ROOT
@@ -432,6 +477,8 @@ def test_index_alias_replicates_restarts_and_survives_standby_promotion(ha_clust
             checked(session.get(alias_url(standby, table), timeout=30))["index"]
             == "space_b"
         )
+        prior = session.get(alias_url(primary, table), timeout=30)
+        assert checked(prior)["index"] == "space_b"
         fence = _promotion_fence_request(cluster, lsn)
         cluster.primary.admin_post("/fence", fence)
         cluster.standby.admin_post("/fence", fence)
@@ -459,7 +506,22 @@ def test_index_alias_replicates_restarts_and_survives_standby_promotion(ha_clust
             timeout=30,
         )
         assert rejected.status_code == 409, rejected.text
+        fence_errors = ("HAFencedPrimary", "HAPromotedStandbyRequiresPrimaryOpen")
+        # PUT checks target readiness before the catalog mutation. A fenced
+        # node can already have stopped reporting queryable indexes. DELETE
+        # with the exact pre-fence ETag must reach the authority check itself.
         assert rejected.json()["error"] in (
-            "HAFencedPrimary",
-            "HAPromotedStandbyRequiresPrimaryOpen",
+            *fence_errors,
+            "IndexAliasTargetNotReady",
         ), rejected.text
+        deletion = session.delete(
+            alias_url(primary, table),
+            headers={"If-Match": prior.headers["ETag"]},
+            timeout=30,
+        )
+        assert deletion.status_code == 409, deletion.text
+        assert deletion.json()["error"] in fence_errors, deletion.text
+        assert (
+            checked(session.get(alias_url(primary, table), timeout=30))["index"]
+            == "space_b"
+        )

@@ -1219,25 +1219,37 @@ pub fn mirrorGroupBatchToActiveReplicas(
         if (cluster.node(i).status(group_id) != .active) continue;
         var response = try client.fetchGroupBatch(base_uri, group_id, table_name, body);
         defer response.deinit(client.alloc);
-        // This coarse fixture has no DataServer repair scheduler, so nothing
-        // else will ever wait out a scheduler-paced retry backoff on this
-        // repair's behalf; `force` tells the synchronous fallback that this
-        // call is the next attempt and must not stall behind that backoff
-        // (see `req.force`'s handling in repairIndexGenerationIssuesWithRequest).
-        // Own the bounded initial-index materialization through the
-        // production repair endpoint before treating the mirrored replica as
-        // query-ready.
-        for (0..40) |_| {
-            var repair = try client.fetchGroupArtifactRepairRun(base_uri, group_id, table_name,
-                \\{"target":"index","index_name":"full_text_index_v0","limit":16,"force":true}
-            );
-            defer repair.deinit(client.alloc);
-            var result = try std.json.parseFromSlice(struct { debt_remaining: bool, has_more: bool }, cluster.alloc, repair.body, .{ .ignore_unknown_fields = true });
-            defer result.deinit();
-            if (!result.value.debt_remaining and !result.value.has_more) break;
-            try cluster.stepAll();
-        } else return error.VoprIndexMaterializationIncomplete;
+        try finishHostedIndexRepair(cluster, client, base_uri, group_id, table_name, api_tables.default_full_text_index_name);
     }
+}
+
+fn finishHostedIndexRepair(
+    cluster: *MetadataHttpClusterVopr,
+    client: *api_http_client.ApiHttpClient,
+    base_uri: []const u8,
+    group_id: u64,
+    table_name: []const u8,
+    index_name: []const u8,
+) !void {
+    // A forced first call creates an operator rebuild even for a healthy
+    // index. Ask for outstanding work first. Only override scheduler backoff
+    // when a preceding pass reported debt and this fixture owns the retry.
+    for (0..40) |attempt| {
+        const request = try std.json.Stringify.valueAlloc(client.alloc, .{
+            .target = "index",
+            .index_name = index_name,
+            .limit = 16,
+            .force = attempt != 0,
+        }, .{});
+        defer client.alloc.free(request);
+        var response = try client.fetchGroupArtifactRepairRun(base_uri, group_id, table_name, request);
+        defer response.deinit(client.alloc);
+        var result = try std.json.parseFromSlice(struct { debt_remaining: bool, has_more: bool }, client.alloc, response.body, .{ .ignore_unknown_fields = true });
+        defer result.deinit();
+        if (!result.value.debt_remaining and !result.value.has_more) return;
+        try cluster.stepAll();
+    }
+    return error.VoprIndexMaterializationIncomplete;
 }
 
 const split_seed_batch_body =
@@ -6971,6 +6983,8 @@ pub const MetadataAdminVoprSource = struct {
             .admit_managed_replica_cohort,
             .managed_raft_bootstrap_ticket,
             .resolver_authority_mutate,
+            .transaction_session_read,
+            .transaction_session_compare,
             .restore_coordinator_read,
             .restore_coordinator_progress,
             .restore_coordinator_receipt,
@@ -7963,7 +7977,10 @@ pub const VoprPublicClusterFixture = struct {
             self.store_count += 1;
             self.modeled_devices[index] = storage_sim.ModeledDevice.init(alloc);
             self.modeled_device_count += 1;
+            var budgets = resource_manager_mod.Options.defaultBudgets();
+            budgets[@backingInt(resource_manager_mod.Slice.relational_preparation_working_set)].hard_limit_bytes = 16 * 1024 * 1024;
             self.resource_managers[index] = resource_manager_mod.ResourceManager.init(.{
+                .budgets = budgets,
                 .memory_budget = .{
                     .soft_limit_bytes = 384 * 1024 * 1024,
                     .hard_limit_bytes = 512 * 1024 * 1024,
@@ -8646,7 +8663,7 @@ pub const VoprPublicClusterFixture = struct {
         // ambiguous transaction or Raft outcomes must remain visible failures.
         for (0..16) |_| {
             return self.client.fetchBatch(self.api_base_uris[route_index], table_name, body) catch |err| switch (err) {
-                error.LeaderUnavailable => {
+                error.PreDecisionReadUnavailable, error.ConstraintActivationPending, error.TransactionPrepareAbortedUnavailable => {
                     try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                     continue;
                 },
@@ -8706,20 +8723,7 @@ pub const VoprPublicClusterFixture = struct {
             for (self.api_base_uris[0..self.uri_count], 0..) |base_uri, node_index| {
                 if (self.cluster.node(node_index).status(group_id) != .active) continue;
                 for ([_][]const u8{ graph_index_name, api_tables.default_full_text_index_name }) |index_name| {
-                    // `force` tells the synchronous fallback this call is the
-                    // next attempt; this coarse fixture has no DataServer
-                    // scheduler to ever wait out a scheduler-paced retry
-                    // backoff on its behalf (see mirrorGroupBatchToActiveReplicas).
-                    const body = try std.fmt.allocPrint(self.alloc, "{{\"target\":\"index\",\"index_name\":\"{s}\",\"limit\":16,\"force\":true}}", .{index_name});
-                    defer self.alloc.free(body);
-                    for (0..40) |_| {
-                        var response = try repair_client.fetchGroupArtifactRepairRun(base_uri, group_id, "docs", body);
-                        defer response.deinit(self.alloc);
-                        var result = try std.json.parseFromSlice(struct { debt_remaining: bool, has_more: bool }, self.alloc, response.body, .{ .ignore_unknown_fields = true });
-                        defer result.deinit();
-                        if (!result.value.debt_remaining and !result.value.has_more) break;
-                        try self.cluster.stepAll();
-                    } else return error.VoprIndexMaterializationIncomplete;
+                    try finishHostedIndexRepair(&self.cluster, &repair_client, base_uri, group_id, "docs", index_name);
                 }
             }
         }
@@ -9140,13 +9144,18 @@ pub const VoprPublicClusterFixture = struct {
     fn saturateNodeMemory(self: *VoprPublicClusterFixture) !void {
         errdefer self.releaseNodeMemory();
         for (self.resource_managers[0..self.resource_manager_count], 0..) |*manager, index| {
-            const stats = manager.snapshot().memory;
-            if (stats.hard_limit_bytes == 0 or stats.used_bytes >= stats.hard_limit_bytes)
-                return error.InvalidFullClusterResourceEnvelope;
-            self.resource_reservations[index] = try manager.reserveBatchClassified(&.{.{
-                .slice = .inference_model_residency,
-                .bytes = stats.hard_limit_bytes - stats.used_bytes,
-            }});
+            // A host at its aggregate limit can still evict idle caches.
+            // Hold the foreground preparation budget too, so admission
+            // remains blocked even if a background owner releases memory.
+            const memory = manager.snapshot().memory;
+            const planning = manager.sliceStats(.relational_preparation_working_set);
+            const available = memory.hard_limit_bytes -| memory.used_bytes;
+            const plans = planning.hard_limit_bytes -| planning.used_bytes;
+            if (plans == 0 or available <= plans) return error.InvalidFullClusterResourceEnvelope;
+            self.resource_reservations[index] = try manager.reserveBatchClassified(&.{
+                .{ .slice = .relational_preparation_working_set, .bytes = plans },
+                .{ .slice = .inference_model_residency, .bytes = available - plans },
+            });
         }
     }
 
@@ -9165,12 +9174,26 @@ pub const VoprPublicClusterFixture = struct {
         return self.resource_manager_count == node_count;
     }
 
+    fn isResourceDenial(self: *VoprPublicClusterFixture, response: api_http_client.BatchResponse) bool {
+        if (response.status != 429) return false;
+        const Receipt = struct {
+            code: []const u8,
+            message: []const u8,
+            retryable: bool,
+            retry_after_ms: u64,
+        };
+        const parsed = std.json.parseFromSlice(Receipt, self.alloc, response.body, .{}) catch return false;
+        defer parsed.deinit();
+        return std.mem.eql(u8, parsed.value.code, "table_backpressured") and
+            parsed.value.retryable and parsed.value.retry_after_ms > 0;
+    }
+
     fn runResourcePressure(self: *VoprPublicClusterFixture) void {
         // Background owners can release bytes after injection. Observe the
         // actual admission rejection, not exact occupancy at a later tick.
         var rejections_before: u64 = 0;
         for (self.resource_managers[0..self.resource_manager_count]) |*manager|
-            rejections_before +|= manager.snapshot().memory.hard_limit_rejections;
+            rejections_before +|= manager.sliceStats(.relational_preparation_working_set).hard_limit_rejections;
         if (self.client.fetchBatchResponse(self.api_base_uris[self.client_index], "docs",
             \\{"inserts":{"pressure:probe":{"title":"pressure","body":"node-local-resource-pressure"}}}
         )) |response| {
@@ -9178,9 +9201,9 @@ pub const VoprPublicClusterFixture = struct {
             defer denied.deinit(self.alloc);
             var rejections_after: u64 = 0;
             for (self.resource_managers[0..self.resource_manager_count]) |*manager|
-                rejections_after +|= manager.snapshot().memory.hard_limit_rejections;
+                rejections_after +|= manager.sliceStats(.relational_preparation_working_set).hard_limit_rejections;
             self.resource_denial_sound = self.resource_pressure_observed and
-                denied.status == 503 and rejections_after > rejections_before;
+                self.isResourceDenial(denied) and rejections_after > rejections_before;
             if (!self.resource_denial_sound) std.debug.print("resource pressure status={d} body={s} injected={} rejections={d}->{d}\n", .{
                 denied.status, denied.body, self.resource_pressure_observed, rejections_before, rejections_after,
             });
@@ -9190,8 +9213,23 @@ pub const VoprPublicClusterFixture = struct {
         }
 
         self.releaseNodeMemory();
-        self.resource_recovered.set(self.sim.io());
+        defer self.resource_recovered.set(self.sim.io());
 
+        // An uncertain outcome cannot authorize a replay. Verify the rejected
+        // request left the key absent before retrying it after pressure lifts.
+        if (!self.resource_denial_sound) {
+            self.fault_finished = true;
+            return;
+        }
+        var prior = self.client.fetchLookupResponse(self.api_base_uris[self.client_index], "docs", "pressure:probe", null) catch {
+            self.fault_finished = true;
+            return;
+        };
+        defer prior.deinit(self.alloc);
+        if (prior.status != 404) {
+            self.fault_finished = true;
+            return;
+        }
         var recovered = self.client.fetchBatch(self.api_base_uris[self.client_index], "docs",
             \\{"inserts":{"pressure:probe":{"title":"pressure","body":"node-local-resource-pressure"}}}
         ) catch {

@@ -300,6 +300,8 @@ pub const Primitives = struct {
     artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     inherited_rows_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
+    begin_work_fn: ?*const fn (*anyopaque, Allocator, u64) anyerror![]u8 = null,
+    propose_work_fn: ?*const fn (*anyopaque, Allocator, u64, []const u8, []const u8, command_mod.Command) anyerror!void = null,
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
     /// The group owning `key` in `table_name`.
@@ -470,6 +472,16 @@ pub const Host = struct {
                 };
                 const ready = if (check) |f| try f(p.ptr, group_id) else false;
                 return alloc.dupe(u8, if (ready) "1" else "0");
+            },
+            .begin_work => {
+                const begin = p.begin_work_fn orelse return error.ContextDependencyNotOwner;
+                return begin(p.ptr, alloc, group_id);
+            },
+            .propose_work => {
+                const submit = p.propose_work_fn orelse return error.ContextDependencyNotOwner;
+                const body = try std.json.parseFromSliceLeaky(struct { scope: []const u8, command: command_mod.Command }, a, request, .{ .allocate = .alloc_always });
+                try submit(p.ptr, alloc, group_id, table_name, body.scope, body.command);
+                return alloc.dupe(u8, "");
             },
             .deliver => {
                 // One call carries a batch of notices for one dependent table

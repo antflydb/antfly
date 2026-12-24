@@ -235,6 +235,11 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, false);
     const standalone_runtime_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, true, false);
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
+    if (b.option(bool, "test-ttl-handoff", "Enable the Debug-only distributed TTL handoff fixture") orelse false) {
+        if (optimize != .debug) @panic("-Dtest-ttl-handoff requires -Doptimize=Debug");
+        production_build_options.addOption(bool, "test_ttl_handoff", true);
+        build_options.addOption(bool, "test_ttl_handoff", true);
+    }
     const shared_lake_execution = b.option(bool, "shared-lake-execution", "Execute whole lake index attempts in the serverless owner") orelse false;
     const lake_source_options = b.addOptions();
     lake_source_options.addOption(bool, "shared_lake_execution", false);
@@ -264,6 +269,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .root_source_file = b.path("lib/quepaxa/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
     });
     const json_mod = b.addModule("antfly-json", .{
         .root_source_file = b.path("lib/json/src/mod.zig"),

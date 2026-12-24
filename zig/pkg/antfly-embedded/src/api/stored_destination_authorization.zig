@@ -276,6 +276,31 @@ pub fn sealReplicationSourcesJsonForPrincipalAlloc(
     principal: []const u8,
     authorizer: ?Authorizer,
 ) ![]u8 {
+    return sealBoundReplicationSourcesAlloc(alloc, json, source_table, principal, authorizer, null);
+}
+
+// Only catalog admission may supply physical bindings. The grant covers the
+// entire route configuration, while live policy checks use the public name.
+pub const RouteBindings = std.StringHashMapUnmanaged([]const u8);
+const storage_field = "_antfly_storage_table_v1";
+
+pub fn routeStorageTable(route: std.json.Value) ![]const u8 {
+    if (route != .object) return error.InvalidReplicationSourceConfig;
+    const logical = route.object.get("target_table") orelse return error.InvalidReplicationSourceConfig;
+    if (logical != .string or logical.string.len == 0) return error.InvalidReplicationSourceConfig;
+    const storage = route.object.get(storage_field) orelse return logical.string;
+    if (storage != .string or storage.string.len == 0) return error.InvalidReplicationSourceConfig;
+    return storage.string;
+}
+
+pub fn sealBoundReplicationSourcesAlloc(
+    alloc: std.mem.Allocator,
+    json: []const u8,
+    source_table: []const u8,
+    principal: []const u8,
+    authorizer: ?Authorizer,
+    bindings: ?*const RouteBindings,
+) ![]u8 {
     if (principal.len == 0) return error.InvalidStoredDestinationConfig;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
@@ -290,6 +315,17 @@ pub fn sealReplicationSourcesJsonForPrincipalAlloc(
         var destinations = std.ArrayListUnmanaged([]const u8).empty;
         defer destinations.deinit(alloc);
         try collectRouteDestinations(alloc, source, &destinations);
+        if (source.object.get("routes")) |routes| {
+            if (routes == .array) for (routes.array.items) |*route| {
+                // Never carry through an internal binding from client JSON.
+                _ = route.object.orderedRemove(storage_field);
+                if (bindings) |names| {
+                    const logical = route.object.get("target_table").?.string;
+                    const storage = names.get(logical) orelse return error.TableNotFound;
+                    try route.object.put(parsed.arena.allocator(), storage_field, .{ .string = storage });
+                }
+            };
+        }
         try appendSealedObject(alloc, &out, source.object, source_table, destinations.items, principal, authorizer);
     }
     try out.append(alloc, ']');

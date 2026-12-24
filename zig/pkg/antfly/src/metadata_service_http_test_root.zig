@@ -38,6 +38,7 @@ test {
     _ = @import("metadata/quepaxa_catalog.zig");
     _ = @import("metadata/quepaxa_catalog_host.zig");
     _ = @import("system_catalog/operations.zig");
+    _ = @import("metadata/resolver_authority.zig");
     _ = service;
     _ = @import("system_catalog/server_call.zig");
     _ = @import("metadata/relation_reconciliation_worker.zig");
@@ -75,6 +76,10 @@ test "catalog projection cancellation and publication discovery" {
 
 test "metadata changefeed state transport discovery" {
     _ = http_client;
+    _ = http_server;
+}
+
+test "SQL pgwire native metadata system catalog HTTP discovery" {
     _ = http_server;
 }
 

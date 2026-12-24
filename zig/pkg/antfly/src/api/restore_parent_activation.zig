@@ -32,6 +32,14 @@ pub const Request = struct {
     /// Delivery hint only. The receiver rejoins the current native image and
     /// the exact external parent reservation before accepting the decision.
     native_owner: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
+    /// Only routes to the assigned shard worker. The receiver independently
+    /// checks the durable metadata decision before issuing a mutation.
+    owner: ?@import("../replication/shard_work_routing.zig").Assignment = null,
+
+    pub fn jsonStringify(self: Request, writer: anytype) @TypeOf(writer.*).Error!void {
+        // Keep the existing request shape for Raft and native receivers.
+        try @import("../metadata/initial_placement.zig").writePlacementJson(self, writer, &.{"owner"});
+    }
 
     pub fn validate(self: Request, group_id: u64) !void {
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.fence.role != .truncate_parent or

@@ -24,6 +24,7 @@ const runtime = @import("quepaxa_catalog_runtime.zig");
 const catalog = @import("quepaxa_catalog.zig");
 const Profile = @import("quepaxa_catalog_host.zig").Profile;
 const replica = @import("quepaxa_replica_host.zig");
+const storage = @import("storage/mod.zig");
 const Host = runtime.Server(3).Host;
 const Log = qp.ReplicaLog(3, wal.WAL);
 const Genesis = @import("../quepaxa/genesis.zig").Genesis(Log);

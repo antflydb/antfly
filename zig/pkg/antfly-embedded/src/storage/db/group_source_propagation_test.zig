@@ -56,6 +56,119 @@ const Txn = struct {
         _ = self.values.remove(selected);
     }
 };
+test "grouped sources production recognizes delivery after a source replica changes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var txn = Txn{ .a = a };
+    const definition = index.Definition{ .table_incarnation = 5, .configuration = groups.digest("turns") };
+    const group = state.Group{ .definition = definition, .key = "thread" };
+    const owner = state.Owner{ .namespace = @splat(1), .incarnation = 8 };
+    const original: index.Invalidation = .{
+        .definition = definition,
+        .partition = .{ .group = group.key, .segment = "turn", .cell = 0 },
+        .document = "source",
+        .source_revision = 26,
+        .since_sequence = 5,
+        .through_sequence = 5,
+        .ordinal = 1,
+        .delivered = true,
+        .delivery_revision = 27,
+    };
+    try propagation.advance(a, &txn, owner, original, 0);
+    const enrolled = (try propagation.currentProgress(a, &txn, owner, original)).?;
+
+    var replay = original;
+    replay.since_sequence = 3;
+    replay.through_sequence = 3;
+    replay.delivered = false;
+    replay.delivery_revision = 0;
+    const observed = (try propagation.currentProgress(a, &txn, owner, replay)).?;
+    try std.testing.expectEqualDeep(enrolled, observed);
+    try propagation.advance(a, &txn, owner, replay, 0);
+    try std.testing.expectEqual(@as(u64, 1), (try state.currentHead(a, &txn, group)).revision);
+
+    replay.ordinal = 2;
+    try std.testing.expect((try propagation.currentProgress(a, &txn, owner, replay)) == null);
+    try std.testing.expectError(error.EnrichmentSourceChanged, propagation.advance(a, &txn, owner, replay, 0));
+
+    // A catalog written before logical receipts keeps its exact enrollment
+    // digest. It still recognizes the same authenticated source revision.
+    const receipt_id = groups.digest(try std.json.Stringify.valueAlloc(a, .{ owner, original.document, original.partition }, .{}));
+    try txn.delete(try state.metadataKey(a, group, 15, &receipt_id));
+    replay.ordinal = original.ordinal;
+    try std.testing.expectEqualDeep(enrolled, (try propagation.currentProgress(a, &txn, owner, replay)).?);
+    try propagation.advance(a, &txn, owner, replay, 0);
+    try std.testing.expectEqual(@as(u64, 1), (try state.currentHead(a, &txn, group)).revision);
+}
+
+test "grouped sources production acknowledges an event across distinct source replay cuts" {
+    const apply = @import("group_source_apply.zig");
+    const contract = @import("group_source_contract.zig");
+    const mutations = @import("group_source_mutations.zig");
+    const reads = @import("group_source_reads.zig");
+    const queue = @import("group_source_queue.zig");
+    const Bridge = struct {
+        fn get(ptr: *anyopaque, _: A, key: []const u8) ![]const u8 {
+            const txn: *Txn = @ptrCast(@alignCast(ptr));
+            return txn.get(key);
+        }
+        fn cursor(_: *anyopaque, _: A) !mutations.OwnedCursor {
+            return error.UnexpectedCursor;
+        }
+        fn overlay(a: A, txn: *Txn, revision: ?u64) mutations.Overlay {
+            return .{ .allocator = a, .reader = .{ .ptr = txn, .get_fn = get, .cursor_fn = cursor }, .source_revision = revision };
+        }
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sender = Txn{ .a = a };
+    var receiver = Txn{ .a = a };
+    const definition = index.Definition{ .table_incarnation = 5, .configuration = groups.digest("turns") };
+    const selected = index.Partition{ .group = "thread", .segment = "turn", .cell = 0 };
+    try index.dirty(a, &sender, definition, selected, "row", 26, 5, 1);
+    try index.dirty(a, &receiver, definition, selected, "row", 26, 11, 1);
+    const pointer = (try reads.directory(a, &sender, queue.source_prefix, "", 1, .{})).rows[0];
+    const key = try reads.decode(a, pointer.key_base64);
+    var command: contract.Command = .{
+        .action = .acknowledge,
+        .artifact = "turns",
+        .definition = definition,
+        .namespace = @splat(1),
+        .acknowledge = .{
+            .document = "row",
+            .key_base64 = pointer.key_base64,
+            .observed_base64 = pointer.value_base64,
+            .delivery = true,
+        },
+    };
+    var local = Bridge.overlay(a, &receiver, 30);
+    _ = try apply.stage(a, &local, command, 12, &.{});
+    try std.testing.expect(!(try index.readInvalidation(a, key, try local.get(key))).delivered);
+
+    command.action = .acknowledge_at_local_cut;
+    var unordered = Bridge.overlay(a, &receiver, null);
+    try std.testing.expectError(error.InvalidGroupedSourceCommand, apply.stage(a, &unordered, command, 12, &.{}));
+    _ = try apply.stage(a, &local, command, 12, &.{});
+    const delivered = try index.readInvalidation(a, key, try local.get(key));
+    try std.testing.expect(delivered.delivered);
+    try std.testing.expectEqual(@as(u64, 30), delivered.delivery_revision);
+    try std.testing.expectEqual(@as(u64, 11), delivered.through_sequence);
+
+    local.source_revision = 31;
+    command.acknowledge.?.delivery = null;
+    _ = try apply.stage(a, &local, command, 12, &.{});
+    try std.testing.expect((try index.readInvalidation(a, key, try local.get(key))).delivered);
+
+    var first = Bridge.overlay(a, &sender, 30);
+    try std.testing.expect(try index.setDelivery(a, &first, key, try sender.get(key), true));
+    command.acknowledge.?.observed_base64 = try reads.encode(a, try first.get(key));
+    _ = try apply.stage(a, &local, command, 12, &.{});
+    try std.testing.expectError(error.NotFound, local.get(key));
+}
+
 test "original group event pages an entire causal horizon without transitive cascade or future starvation" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

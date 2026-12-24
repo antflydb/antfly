@@ -1293,12 +1293,24 @@ class HybridProofPolicy(unittest.TestCase):
         table = (ROOT / "antfly/src/data/quepaxa_table.zig").read_text()
         # A QuePaxa process can also have a Raft host. Resolve placement
         # before consulting Raft or issuing a local standalone mutation.
-        proposal = function_flow(runtime, "contextProposeOwned")
+        proposal = function_flow(runtime, "submitContextCommand")
         self.assertLess(
             proposal.index("host.route(group_id)"), proposal.index("batchGroupLocal(")
         )
         self.assertIn("mounted.batchOwned(", proposal)
-        self.assertIn("options.remote!=command.isInbox()", proposal)
+        self.assertIn("authority!=.quepaxa", proposal)
+        self.assertIn("tryself.requireArtifactJournalStandbys(req)", proposal)
+        self.assertIn("mounted.acquireContextWork(", proposal)
+        self.assertIn(
+            "remote!=command.isInbox()", function_flow(runtime, "contextPropose")
+        )
+        self.assertIn(
+            "mounted.acquireContextWork(", function_flow(runtime, "contextWork")
+        )
+        self.assertIn("self.contextWork(", function_flow(runtime, "beginContextWork"))
+        self.assertIn(
+            "server.contextWork(", function_flow(runtime, "runContextMaintenanceJob")
+        )
         for callback in (
             "contextIsLeader",
             "contextArtifactInputsReady",
@@ -1309,7 +1321,7 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertLess(
                 flow.index("host.route(group_id)"), flow.index("self.data_raft==null")
             )
-        forwarded = function_flow(runtime, "localRaftBatchGroupForwarded")
+        forwarded = function_flow(runtime, "writeForwardedBatch")
         inbox = forwarded.split("if(req.context_dependency)|command|{", 1)[1].split(
             "return{};", 1
         )[0]
@@ -1524,7 +1536,16 @@ class HybridProofPolicy(unittest.TestCase):
         proof = function_flow(
             (root / "cmd/cli/internal.zig").read_text(), "storeRootProof"
         )
-        self.assertIn(".encodePqEnrollmentAlloc(", proof)
+        self.assertIn(
+            ".encodePqReplacementAlloc(allocator,identity,signing,pq,replaces)", proof
+        )
+        encoder = function_flow(
+            (root / "api/store_root_enrollment_http.zig").read_text(),
+            "encodePqReplacementAlloc",
+        )
+        self.assertIn(
+            "proof.signWithReplacement(identity,legacy,&pq,replaces)", encoder
+        )
         self.assertNotIn(".Request.sign(", proof)
         self.assertNotIn(".encodeAlloc(", proof)
         mutation = function_flow(
@@ -2065,7 +2086,13 @@ class HybridProofPolicy(unittest.TestCase):
         runtime = (root / "data/runtime.zig").read_text()
         collection = function_flow(runtime, "signedPublicationCollection")
         pin = collection.index("ownerReceiptSigner(")
-        write = collection.index("proposeRaftBatchGroupWithLeaderWait(")
+        write = collection.index("submitPublicationControl(")
+        submit = function_flow(runtime, "submitPublicationControl")
+        self.assertIn("proposeRaftBatchGroupWithLeaderWait(", submit)
+        self.assertIn("mounted.batchOwned(", submit)
+        self.assertIn(
+            "requireSamePublicationWork(initial,signer.work)", collection[write:]
+        )
         self.assertLess(pin, write)
         self.assertIn(
             ".permission=permission,.identity=identity", collection[pin:write]
@@ -2297,30 +2324,31 @@ class HybridProofPolicy(unittest.TestCase):
         assigned = [
             (name, int(number)) for name, number in extensions if int(number) >= 282
         ]
-        self.assertEqual(
-            assigned[:3],
-            [
-                ("tenant_writer_version", 282),
-                ("entry_catalog_revision_version", 283),
-                ("managed_table_file_version", 284),
-            ],
+        self.assertIn(
+            "pubconsttenant_writer_version:u16=relational_retirement_retry_version+1;",
+            protocol,
         )
+        self.assertIn(("relational_retirement_retry_version", 314), assigned)
+        self.assertNotIn(315, {number for _, number in assigned})
+        self.assertIn(("entry_catalog_revision_version", 316), assigned)
+        self.assertIn(("managed_table_file_version", 317), assigned)
+        self.assertIn(("pq_store_root_version", 335), assigned)
         self.assertEqual(len(assigned), len({number for _, number in assigned}))
         for key, bindings in (
             (
                 "Policy",
                 {
-                    "native_restore": ("native_restore_mldsa87_version", 306),
-                    "managed_file": ("managed_file_installation_pq_version", 340),
-                    "initial_fk_retirement": ("initial_fk_retirement_pq_version", 341),
-                    "sql_binding": ("sql_binding_pq_version", 342),
-                    "index_publication": ("index_ack_pq_version", 343),
-                    "fk_generation": ("fk_generation_pq_version", 345),
-                    "native_initial_child": ("native_initial_child_version", 348),
-                    "logical_collection": ("logical_collection_pq_version", 350),
-                    "logical_capture": ("logical_capture_pq_version", 351),
-                    "schema_validation": ("schema_validation_pq_version", 352),
-                    "native_reporter": ("native_reporter_pq_version", 356),
+                    "native_restore": ("native_restore_mldsa87_version", 339),
+                    "managed_file": ("managed_file_installation_pq_version", 368),
+                    "initial_fk_retirement": ("initial_fk_retirement_pq_version", 369),
+                    "sql_binding": ("sql_binding_pq_version", 370),
+                    "index_publication": ("index_ack_pq_version", 371),
+                    "fk_generation": ("fk_generation_pq_version", 373),
+                    "native_initial_child": ("native_initial_child_version", 376),
+                    "logical_collection": ("logical_collection_pq_version", 378),
+                    "logical_capture": ("logical_capture_pq_version", 379),
+                    "schema_validation": ("schema_validation_pq_version", 380),
+                    "native_reporter": ("native_reporter_pq_version", 384),
                 },
             ),
             (
@@ -2328,16 +2356,16 @@ class HybridProofPolicy(unittest.TestCase):
                 {
                     "replication_bootstrap": (
                         "replication_bootstrap_mldsa87_version",
-                        307,
+                        340,
                     ),
-                    "initial_child": ("initial_child_mldsa87_version", 322),
+                    "initial_child": ("initial_child_mldsa87_version", 355),
                     "signed_manifest": (
                         "native_restore_manifest_required_version",
-                        323,
+                        356,
                     ),
                     "replication_receipts": (
                         "replication_receipts_mldsa87_version",
-                        344,
+                        372,
                     ),
                 },
             ),
@@ -2896,12 +2924,10 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             replay.index("rebuilt.log.applyOne("),
             replay.index("publish(io,rebuilt.genesis.dir"),
         )
-        self.assertIn(
-            "openProjection(",
-            function_flow(
-                (src / "quepaxa_replica_host.zig").read_text(), "openOnRouter"
-            ),
-        )
+        host = (src / "quepaxa_replica_host.zig").read_text()
+        for entry in ("openOnRouter", "openRestoring"):
+            self.assertIn("openInternal(", function_flow(host, entry))
+        self.assertIn("openProjection(", function_flow(host, "openInternal"))
 
     def test_journal_enrollment_precedes_recovery_and_plaintext_selection(self):
         src = ROOT / "antfly/src"
@@ -3728,8 +3754,8 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                         "testPerShardSnapshotsAcrossGraphPhases",
                     ): 1,
                     ("table_writes.zig", "implementationTests"): 3,
-                    ("table_reads.zig", "consumerTests"): 28,
-                    ("table_reads.zig", "implementationTests"): 11,
+                    ("table_reads.zig", "consumerTests"): 30,
+                    ("table_reads.zig", "implementationTests"): 12,
                     ("table_reads/graph.zig", "consumerTests"): 2,
                 }
             ),

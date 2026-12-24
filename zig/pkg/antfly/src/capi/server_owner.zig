@@ -109,6 +109,7 @@ pub const kernel_wal_owner = antfly.kernel_wal_owner;
 
 pub const storageWalOpen = kernel_wal_owner.open;
 pub const storageWalClose = kernel_wal_owner.close;
+pub const storageWalAbandon = kernel_wal_owner.abandon;
 pub const storageWalAppend = kernel_wal_owner.append;
 pub const storageWalAdmitAppendBytes = kernel_wal_owner.admitAppendBytes;
 pub const storageWalAppendIdempotent = kernel_wal_owner.appendIdempotent;
@@ -930,7 +931,34 @@ pub const StorageOwnerRuntimeHooks = struct {
         .upsert = entityUpsert,
         .upsert_batch = entityUpsertBatch,
         .supports_curation = entitySupportsCuration,
+        .acquire_promotion_work = acquireEntityPromotionWork,
+        .upsert_owned_batch = entityUpsertOwnedBatch,
     };
+
+    fn acquireEntityPromotionWork(ptr: *anyopaque) !?db_mod.EntitySink.WorkToken {
+        const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
+        const callback = self.config.entity_sink.acquire_work_fn orelse return null;
+        var token: kernel_owner_abi.ArtifactWorkToken = undefined;
+        try kernel_error_identity.statusToError(callback(self.config.entity_sink.callback_ctx, self.group_id, &token));
+        if (std.mem.allEqual(u8, &token, 0)) return error.NotLeader;
+        return token;
+    }
+
+    fn entityUpsertOwnedBatch(ptr: *anyopaque, alloc: Allocator, entries: []const db_mod.EntityUpsert, source: db_mod.EntitySink.PromotionSource) !void {
+        const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
+        const callback = self.config.entity_sink.upsert_owned_batch_fn orelse return error.EntityPromotionAtomicCommitUnavailable;
+        const encoded = try encodeEntityUpserts(alloc, entries);
+        defer alloc.free(encoded);
+        try kernel_error_identity.statusToError(callback(
+            self.config.entity_sink.callback_ctx,
+            self.group_id,
+            .fromSlice(self.table_name),
+            .fromSlice(source.key),
+            &source.work,
+            if (encoded.len == 0) null else encoded.ptr,
+            @intCast(encoded.len),
+        ));
+    }
 
     fn entitySupportsCuration(ptr: *anyopaque) anyerror!bool {
         const self: *StorageOwnerRuntimeHooks = @ptrCast(@alignCast(ptr));
@@ -968,8 +996,17 @@ pub const StorageOwnerRuntimeHooks = struct {
             for (entries) |entry| try entityUpsert(ptr, alloc, entry.table, entry.key, entry.doc_json);
             return;
         };
-        const encoded = try alloc.alloc(kernel_owner_abi.EntityUpsert, entries.len);
+        const encoded = try encodeEntityUpserts(alloc, entries);
         defer alloc.free(encoded);
+        try kernel_error_identity.statusToError(callback(
+            self.config.entity_sink.callback_ctx,
+            if (encoded.len == 0) null else encoded.ptr,
+            @intCast(encoded.len),
+        ));
+    }
+
+    fn encodeEntityUpserts(alloc: Allocator, entries: []const db_mod.EntityUpsert) ![]kernel_owner_abi.EntityUpsert {
+        const encoded = try alloc.alloc(kernel_owner_abi.EntityUpsert, entries.len);
         for (entries, encoded) |source, *destination| destination.* = .{
             .table = .fromSlice(source.table),
             .storage_table = .fromSlice(source.storage_table orelse ""),
@@ -978,11 +1015,7 @@ pub const StorageOwnerRuntimeHooks = struct {
             .delete = @intFromBool(source.delete),
             .skip_if_missing = @intFromBool(source.skip_if_missing),
         };
-        try kernel_error_identity.statusToError(callback(
-            self.config.entity_sink.callback_ctx,
-            if (encoded.len == 0) null else encoded.ptr,
-            @intCast(encoded.len),
-        ));
+        return encoded;
     }
 
     pub fn promotionOwner(self: *StorageOwnerRuntimeHooks) ?db_mod.PromotionOwner {
@@ -3156,6 +3189,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.relationalIndexPrepareCutJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .relational_index_placement_decoder => |input| {
+                    const value = handle.store.relationalIndexPlacementDecoder(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .standalone_native_owner_binding => {
                     const value = handle.store.standaloneNativeOwnerBinding(group_id) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
@@ -3267,6 +3304,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.storeReportBasis(a, group_id, store_id) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .native_schema_migration_ready => |table_id| {
+                    const value = handle.store.nativeSchemaMigrationReady(group_id, table_id) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .native_return_cutover_digest => |group| {
                     const value = handle.store.nativeReturnCutoverDigest(group_id, group) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
@@ -3295,6 +3336,16 @@ pub fn metadataApplyStoreProjection(
                     const bytes = handle.store.pendingQuePaxaSuccessorJson(a, group_id, after) catch |err|
                         break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionBytes(alloc, out_json, bytes);
+                },
+                .quepaxa_placement_reserved => |shard| {
+                    const value = handle.store.quepaxaPlacementReserved(group_id, shard) catch |err|
+                        break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .quepaxa_table_has_pending_successor => |table_id| {
+                    const value = handle.store.tableHasPendingQuePaxaSuccessor(group_id, table_id) catch |err|
+                        break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
                 },
                 .quepaxa_has_pending_successor => |group| {
                     const value = handle.store.hasPendingQuePaxaSuccessor(group_id, group) catch |err|
@@ -6198,7 +6249,8 @@ fn storageOwnerOpenImpl(
         _ => return .invalid_argument,
     };
     if (request._reserved0 != 0 or !std.mem.allEqual(u8, &request._reserved1, 0) or
-        !std.mem.allEqual(u8, &request._restore_reserved, 0)) return .invalid_argument;
+        !std.mem.allEqual(u8, &request._restore_reserved, 0) or request.replicated_leann > 1 or
+        (request.replicated_leann != 0 and (request.online_source_authority != 1 or request.has_identity_namespace != 1))) return .invalid_argument;
     if (durable_catalog and !lifetime_recovery and (request.historical_raft_apply != 1 or request.has_identity_namespace != 1 or
         request.online_source_authority != 1 or request.dense_embedding_storage != .persisted or request.schema_json.len != 0 or request.indexes_json.len != 0 or
         request.restore_bootstrap_json.len != 0 or request.initial_child_bootstrap_json.len != 0 or
@@ -6285,12 +6337,12 @@ fn storageOwnerOpenImpl(
         (runtime_hooks_config.resolution_candidates.callback_ctx == null or
             runtime_hooks_config.resolution_candidates.get_fn == null))
         return .invalid_argument;
-    const entity_sink_configured = runtime_hooks_config.entity_sink.upsert_fn != null or
-        runtime_hooks_config.entity_sink.upsert_batch_fn != null or
-        runtime_hooks_config.entity_sink.supports_curation_fn != null;
-    if (entity_sink_configured and
-        (runtime_hooks_config.entity_sink.callback_ctx == null or
-            runtime_hooks_config.entity_sink.upsert_fn == null))
+    const entity_sink = runtime_hooks_config.entity_sink;
+    const entity_sink_configured = entity_sink.upsert_fn != null or entity_sink.upsert_batch_fn != null or
+        entity_sink.supports_curation_fn != null or entity_sink.upsert_owned_batch_fn != null;
+    if ((entity_sink.acquire_work_fn == null) != (entity_sink.upsert_owned_batch_fn == null))
+        return .invalid_argument;
+    if (entity_sink_configured and (entity_sink.callback_ctx == null or entity_sink.upsert_fn == null))
         return .invalid_argument;
     if ((runtime_hooks_config.native_authority_ctx == null) != (runtime_hooks_config.native_authority_fn == null))
         return .invalid_argument;
@@ -6352,7 +6404,10 @@ fn storageOwnerOpenImpl(
     var initial_child_bootstrap: ?std.json.Parsed(antfly.capi_dependencies.storage_db_relational_initial_child_publication.Bootstrap) = null;
     defer if (initial_child_bootstrap) |*parsed| parsed.deinit();
     if (request.initial_child_bootstrap_json.len != 0) {
-        initial_child_bootstrap = std.json.parseFromSlice(antfly.capi_dependencies.storage_db_relational_initial_child_publication.Bootstrap, alloc, request.initial_child_bootstrap_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| return storageOwnerStatusFromError(err);
+        initial_child_bootstrap = std.json.parseFromSlice(antfly.capi_dependencies.storage_db_relational_initial_child_publication.Bootstrap, alloc, request.initial_child_bootstrap_json.slice(), .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
+            error.OutOfMemory => return storageOwnerStatusFromError(err),
+            else => return .invalid_argument,
+        };
         initial_child_bootstrap.?.value.validate() catch |err| return storageOwnerStatusFromError(err);
         const namespace = identity_namespace orelse return .invalid_argument;
         if (!namespace.eql(initial_child_bootstrap.?.value.namespace)) return storageOwnerStatusFromError(error.InvalidInitialChildPublication);
@@ -6375,6 +6430,10 @@ fn storageOwnerOpenImpl(
         lifetime_context = std.json.parseFromSlice(persistence.Context, alloc, request.sql_persistence_context_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         lifetime_boot = std.json.parseFromSlice(persistence.Boot, alloc, request.persistence_boot_json.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
         if (lifetime_recovery != (lifetime_boot.?.value.adoption != null)) return .invalid_argument;
+        if (lifetime_boot.?.value.adoption) |adoption|
+            if (adoption.hidden_fk != null and initial_child_bootstrap == null) return .invalid_argument;
+        if (initial_child_bootstrap != null and lifetime_boot.?.value.initializing and lifetime_boot.?.value.uninitialized == null)
+            return storageOwnerStatusFromError(error.SqlRelationRecoveryIncomplete);
         const native = owner_context orelse return storageOwnerStatusFromError(error.SqlRelationOwnerChanged);
         if (std.mem.allEqual(u8, &native.execution_instance, 0) or
             !std.mem.eql(u8, &native.execution_instance, &lifetime_context.?.value.execution_instance) or
@@ -6420,7 +6479,10 @@ fn storageOwnerOpenImpl(
         // Reconcile the authoritative resolver catalog before autonomous
         // replay can hold its catalog fence or invoke distributed callbacks.
         .start_resolver_workers = false,
-        .index_backends = .{ .dense_native_migration_policy_source = if (runtime_hooks) |value| value.nativeMigrationPolicy() else null },
+        .index_backends = .{
+            .dense_native_migration_policy_source = if (runtime_hooks) |value| value.nativeMigrationPolicy() else null,
+            .leann_replication = request.replicated_leann != 0,
+        },
         .load_sql_preparation_from_secret_store = false,
         .secret_store = if (owner_context) |context| context.secret_store else null,
         .remote_content = if (owner_context) |context| context.remoteContent() else null,
@@ -6601,8 +6663,9 @@ fn storageOwnerOpenImpl(
                 return storageOwnerStatusFromError(error.InitialChildPublicationChanged);
             if (record.phase == .canceled or !expected.value.matches(record))
                 return storageOwnerStatusFromError(error.InitialChildPublicationChanged);
-        } else if (handle.db.local_execution.initial_child_hidden.load(.acquire))
+        } else if (handle.db.local_execution.initial_child_hidden.load(.acquire)) {
             return storageOwnerStatusFromError(error.InitialChildNotPublished);
+        }
         if (request.owner_catalog_deferred_out) |out| out.* = 1;
     } else if (restore_bootstrap) |bootstrap| {
         local_write.configureRestoreOwnerDb(alloc, &handle.db, bootstrap.value, request.restore_cancel_recovery != 0, request.restore_ha_replay != 0) catch |err| return storageOwnerStatusFromError(err);
@@ -9170,11 +9233,20 @@ pub fn storageOwnerNativeInitialChildControlJson(
     out_response.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asHandle(owner) orelse return .invalid_argument;
-    _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
+    _ = storageOwnerRawTableName(handle, request.table_name) orelse return .invalid_argument;
     if (request.operation_term != 1 or request.operation_index < 1 or request.operation_index > 3) return .invalid_argument;
+    if (handle.storage_owner_lifetime_recovery and
+        (handle.db.local_execution.initial_child_bootstrap == null or request.operation_index != 1))
+        return storageOwnerStatusFromError(error.SqlRelationRecoveryIncomplete);
     var owned = batch_api.parseInternalBatchRequest(handle.alloc, request.request_json.slice()) catch |err|
         return storageOwnerStatusFromError(err);
     defer owned.deinit(handle.alloc);
+    // Initializing owners may commit only the hidden provision operation.
+    // Release, cancellation and ordinary writes need their own authority.
+    if (handle.storage_owner_lifetime_recovery) {
+        const command = owned.req.relational_topology orelse return .invalid_argument;
+        if (command.action != .provision_initial_child) return .invalid_argument;
+    }
     @import("antfly_local_sources").sql_catalog.trigger_native_admission.requireOwnerGroup(owned.req, handle.storage_owner_group_id) catch |err|
         return storageOwnerStatusFromError(err);
     if (owned.req.sql_lock) |lock_command| if (lock_command.admission.binding.namespace.group != handle.storage_owner_group_id)
@@ -11586,6 +11658,20 @@ pub fn storageOwnerArtifactOperationJson(
                 .{},
             ) catch return .invalid_argument;
             defer parsed.deinit();
+            if (parsed.value.observe_extraction) |digest| {
+                const sequence = handle.db.observeExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, digest) catch |err| return storageOwnerStatusFromError(err);
+                return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = sequence != null, .accepted_sequence = sequence });
+            }
+            if (handle.db.submitExtractionReplay(handle.alloc, parsed.value.doc_key, parsed.value.artifact_name, parsed.value.only_incomplete, parsed.value.review_mask, parsed.value.digest_only) catch |err| switch (err) {
+                error.ArtifactReplayAlreadyComplete => return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = false }),
+                error.ArtifactReplayNotSubmitted => return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = false, .retry_admission = true }),
+                else => return storageOwnerStatusFromError(err),
+            }) |digest| {
+                return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .handled = false, .observe_extraction = digest });
+            }
+            // A selective replay must never fall back to unconditional work
+            // if the producer changed while the page was being dispatched.
+            if (parsed.value.review_mask != null or parsed.value.only_incomplete or parsed.value.digest_only) return .invalid_argument;
             const accepted = handle.db.reprocessDocumentArtifactAcceptance(
                 handle.alloc,
                 parsed.value.doc_key,
@@ -11601,12 +11687,20 @@ pub fn storageOwnerArtifactOperationJson(
                 .{},
             ) catch return .invalid_argument;
             defer parsed.deinit();
-            var result = handle.db.reprocessDocumentArtifactRange(
+            var deferred: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer {
+                for (deferred.items) |key| handle.alloc.free(key);
+                deferred.deinit(handle.alloc);
+            }
+            var result = handle.db.reprocessArtifactPage(
                 handle.alloc,
                 parsed.value.artifact_name,
                 parsed.value.request,
+                &deferred,
             ) catch |err| return storageOwnerStatusFromError(err);
             defer result.deinit(handle.alloc);
+            if (deferred.items.len != 0)
+                return storageOwnerArtifactJsonResponse(handle.alloc, out_response, .{ .extraction_keys = deferred.items, .page = result });
             return storageOwnerArtifactJsonResponse(handle.alloc, out_response, result);
         },
         .list_repair_issues => {
@@ -12265,6 +12359,19 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
 }
 
 pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *const kernel_owner_abi.HiddenRestoreRequest, out_result: *kernel_owner_abi.OwnedBytes) !void {
+    if (request.operation == .inspect_initial_child_retirement) {
+        const publication = antfly.capi_dependencies.storage_db_relational_initial_child_publication;
+        const Namespace = @FieldType(publication.Record, "namespace");
+        var parsed = try std.json.parseFromSlice(Namespace, alloc, request.snapshot_token.slice(), .{ .ignore_unknown_fields = false });
+        defer parsed.deinit();
+        if (request.table_id == 0 or request.table_id != parsed.value.table_id) return error.InitialChildPublicationChanged;
+        var txn = try db.core.store.beginReadTxn();
+        defer txn.abort();
+        const observed = try publication.inspectColdRetirement(&txn, parsed.value);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, observed, .{});
+        out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
+        return;
+    }
     if (request.operation == .cancel_initial_child_retirement) {
         const Record = @typeInfo(@typeInfo(@TypeOf(db.readInitialChildPublicationRecord())).error_union.payload).optional.child;
         var parsed = try std.json.parseFromSlice(struct { expected: Record, cancel_revision: u64 }, alloc, request.snapshot_token.slice(), .{ .ignore_unknown_fields = false });
@@ -12319,7 +12426,7 @@ pub fn hiddenRestoreJson(alloc: std.mem.Allocator, db: *db_mod.DB, request: *con
             try captureOwnerSeedSnapshot(alloc, db, request);
         },
         .capture_public_snapshot => unreachable,
-        .read_initial_child, .read_native_progress => unreachable,
+        .read_initial_child, .inspect_initial_child_retirement, .read_native_progress => unreachable,
         .inspect_native_root, .replace_native_empty => unreachable,
         .cancel_initial_child_retirement => unreachable,
     }
@@ -12413,22 +12520,24 @@ pub fn storageOwnerHiddenRestoreJson(owner_ptr: ?*anyopaque, request: *const ker
         return .ok;
     }
     if (asHandle(owner_ptr)) |handle| {
-        if (handle.storage_owner_lifetime_recovery) return .invalid_argument;
+        if (handle.storage_owner_lifetime_recovery or request.operation == .inspect_initial_child_retirement) return .invalid_argument;
         if (request.operation == .read_native_progress and
             (handle.storage_owner_native_primary_keys == null or storageOwnerTableName(handle, request.table_name) == null))
             return .invalid_argument;
         hiddenRestoreJson(handle.alloc, &handle.db, request, out_result) catch |err| return storageOwnerStatusFromError(err);
         return .ok;
     }
-    if ((request.operation != .read_bootstrap and request.operation != .read_initial_child and request.operation != .cancel_initial_child_retirement) or request.path.len == 0) return .invalid_argument;
+    if ((request.operation != .read_bootstrap and request.operation != .read_initial_child and request.operation != .cancel_initial_child_retirement and
+        request.operation != .inspect_initial_child_retirement) or request.path.len == 0) return .invalid_argument;
     const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
     const alloc = context.alloc;
     const runtime = context.backend_runtime.ptr();
     const io = runtime.filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
-    _ = std.Io.Dir.cwd().statFile(io, request.path.slice(), .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const stat = std.Io.Dir.cwd().statFile(io, request.path.slice(), .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .ok,
         else => return storageOwnerStatusFromError(err),
     };
+    if (request.operation == .inspect_initial_child_retirement and stat.kind != .directory) return storageOwnerStatusFromError(error.InitialChildPublicationChanged);
     var options: db_mod.OpenOptions = .{ .backend_runtime = runtime, .open_mode = if (request.operation == .cancel_initial_child_retirement) .writer else .query_readonly, .primary_only_readonly = request.operation != .cancel_initial_child_retirement, .start_index_workers = false, .start_optional_runtimes = false };
     var scope: TableDirectoryKeys.Scope = undefined;
     if (context.table_directory_keys) |keys|

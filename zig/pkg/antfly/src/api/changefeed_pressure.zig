@@ -87,3 +87,54 @@ pub fn probe(
     }
     return null;
 }
+
+/// Read pressure from the serving data voters. The grant operation requires
+/// a current leader read and checks the supplied catalog route fence.
+pub const PeerSource = struct {
+    const api = @import("../metadata/api.zig");
+    const grant = @import("history_grant_operations.zig");
+    const GrantObservation = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.GrantObservation;
+
+    snapshot: *const api.AdminSnapshot,
+    credentials: @import("internal_service_auth.zig").Config,
+    transport: @import("../common/http/mod.zig").RequestExecutor,
+
+    pub fn probeGroup(self: *const @This(), group_id: u64) bool {
+        for (self.snapshot.placement_intents) |placement| {
+            if (servingPlacement(placement, group_id)) return true;
+        }
+        return false;
+    }
+
+    fn servingPlacement(intent: @import("../raft/reconciler.zig").PlacementIntent, group: u64) bool {
+        if (intent.record.group_id != group or intent.serving_state != .serving) return false;
+        if (intent.record.bootstrap_mode == .quepaxa_genesis) return intent.record.metadata_version != 0;
+        return true;
+    }
+
+    pub fn read(raw: *anyopaque, a: std.mem.Allocator, fence: api.CatalogRouteFence, name: []const u8, input: grant.Request, request: operation.RequestContext) !GrantObservation {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        var client = @import("http_client.zig").ApiHttpClient.init(a, self.transport);
+        _ = client.withInternalServiceAuth(self.credentials.secret, self.credentials.issuer);
+        const group = fence.route.group_id;
+        for (self.snapshot.placement_intents) |placement| {
+            if (!servingPlacement(placement, group)) continue;
+            for (self.snapshot.stores) |store| {
+                if (store.store_id != placement.store_id or store.node_id != placement.record.local_node_id) continue;
+                if (!store.live or store.api_url.len == 0) break;
+                try request.ensureActive();
+                const attempt = try request.platformDeadline();
+                var bounded = attempt;
+                const now = @import("antfly_platform").time.monotonicNs();
+                // Leave room for the other voters and the fenced reset when
+                // one data server is busy appending or compacting history.
+                bounded.deadline_ns = @min(attempt.deadline_ns orelse std.math.maxInt(u64), now +| std.time.ns_per_s);
+                return client.fetchGroupHistoryGrant(store.api_url, group, name, input, fence, bounded) catch |err| switch (err) {
+                    error.ReadUnavailable, error.DeadlineExceeded => break,
+                    else => return err,
+                };
+            }
+        }
+        return error.NoPressureReadTarget;
+    }
+};

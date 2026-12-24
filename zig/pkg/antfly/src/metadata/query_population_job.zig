@@ -275,6 +275,38 @@ test "SQL scope retirement population controls bind exact job custody and keep o
         try std.testing.expect(call.requiresSettingAuthorityReadGrant());
         try std.testing.expectEqual(request != .observe, call.isMutation());
     }
+    const Service = struct {
+        reads: usize = 0,
+        dispatches: usize = 0,
+        unavailable: usize = 1,
+
+        pub fn ensureTableTopologyProtocolReadyWithContext(_: *@This(), _: operation.RequestContext, version: u16) !u16 {
+            return version;
+        }
+
+        pub fn ensureLinearizableReadWithContext(self: *@This(), _: operation.RequestContext) !void {
+            self.reads += 1;
+            if (self.reads <= self.unavailable) return error.MetadataSnapshotUnavailable;
+        }
+
+        fn execute(ptr: *anyopaque, _: A, _: operation.RequestContext, request: Request) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.dispatches += 1;
+            try std.testing.expect(request == .cancel);
+            return error.MetadataSnapshotUnavailable;
+        }
+    };
+    var service: Service = .{};
+    const port: Port = .{ .ptr = &service, .execute = Service.execute };
+    const invoke = @import("../system_catalog/operations.zig").callQueryPopulationJob;
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, invoke(&service, a, .{ .setting_admin = true }, .{ .cancel = ref }, port));
+    try std.testing.expectEqual(@as(usize, 2), service.reads);
+    try std.testing.expectEqual(@as(usize, 1), service.dispatches);
+    service = .{ .unavailable = 4 };
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, invoke(&service, a, .{ .setting_admin = true }, .{ .cancel = ref }, port));
+    try std.testing.expectEqual(@as(usize, 3), service.reads);
+    try std.testing.expectEqual(@as(usize, 0), service.dispatches);
+
     var changed = ref;
     changed.key = "capture-2";
     try std.testing.expectError(error.InvalidGenerationPublication, changed.validate(a));

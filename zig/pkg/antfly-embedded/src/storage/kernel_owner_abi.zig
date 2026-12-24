@@ -88,11 +88,13 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 146 carries pre-compute artifact work authority across the owner ABI.
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
+// Version 149 carries source shard work authority through entity promotion.
 // Version 150 combines the QuePaxa layouts with encrypted restore and per-generation wrapping keys.
 // Version 151 carries stored write versions in managed range row callbacks.
 // Version 152 binds standalone context-asset publication to the host standby journal.
 // Version 153 carries the recipient storage context for Raft restore and snapshot installation.
-pub const abi_version: u32 = 153;
+// Version 154 combines the source work authority and initial child retirement inspection with encrypted native progress.
+pub const abi_version: u32 = 154;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -143,15 +145,17 @@ pub const WalOpenResult = extern struct {
 
 /// Values 0 and 1 retain the original reposition flag encoding. Older
 /// owners reject unknown modes before appending.
-pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, synced_pair = 3, synced_triple = 4, _ };
+pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, synced_pair = 3, synced_triple = 4, synced_entries = 5, _ };
+pub const wal_append_max_entries = 64;
 
 pub const WalAppendRequest = extern struct {
     version: u32 = abi_version,
     mode: WalAppendMode = .ordinary,
     _reserved0: [3]u8 = @splat(0),
-    // For grouped appends, this is the first frame length in bytes.
-    // A synced_triple prefixes the concatenated frames with a little-endian
-    // u64 containing the second frame length.
+    // Pair and triple use the first frame length. Triple prefixes the
+    // concatenated frames with the second frame length as a little-endian u64.
+    // Synced entries use the frame count and prefix the bytes with one
+    // little-endian u64 length per frame.
     expected_next_lsn: u64 = 1,
     data: BorrowedBytes = .{},
 };
@@ -1360,6 +1364,8 @@ pub const EntitySinkConfig = extern struct {
     upsert_fn: ?EntityUpsertFn = null,
     upsert_batch_fn: ?EntityUpsertBatchFn = null,
     supports_curation_fn: ?EntitySupportsCurationFn = null,
+    acquire_work_fn: ?*const fn (?*anyopaque, u64, *ArtifactWorkToken) callconv(.c) Status = null,
+    upsert_owned_batch_fn: ?*const fn (?*anyopaque, u64, BorrowedBytes, BorrowedBytes, *const ArtifactWorkToken, ?[*]const EntityUpsert, u64) callconv(.c) Status = null,
 };
 
 pub const PromotionOwnerFn = *const fn (?*anyopaque, u64) callconv(.c) u8;
@@ -1455,8 +1461,8 @@ pub const ArtifactDispatchReceipt = extern struct {
     }
 };
 
-/// Opaque copy of the assignment observed by the server. An all-zero value
-/// signals a shard whose producer follows the existing Raft admission path.
+/// Opaque shard work authority captured by the host before production.
+/// An all-zero value signals that the host supplied no token.
 pub const ArtifactWorkToken = [104]u8;
 pub const ArtifactWorkHooks = extern struct {
     acquire: ?*const fn (?*anyopaque, u64, *ArtifactWorkToken) callconv(.c) Status = null,
@@ -1595,7 +1601,9 @@ pub const OpenRequest = extern struct {
     /// Set when a current descriptor names a graph that could not yet be installed.
     missing_graph_index_out: ?*u8 = null,
     catalog_mode: OwnerCatalogMode = .descriptor,
-    _restore_reserved: [3]u8 = @splat(0),
+    /// This shard derives LEANN graph changes from its ordered log.
+    replicated_leann: u8 = 0,
+    _restore_reserved: [2]u8 = @splat(0),
     target_observer: TargetObserver = .{},
     transaction_recovery: TransactionRecoveryConfig = .{},
     runtime_hooks: RuntimeHooksConfig = .{},
@@ -1980,9 +1988,10 @@ pub const HiddenRestoreRequest = extern struct {
         cancel_initial_child_retirement = 4,
         inspect_native_root = 5,
         replace_native_empty = 6,
+        inspect_initial_child_retirement = 7,
         /// Returns the exact stored restore cursor bytes for a live encrypted
         /// native primary, or an empty buffer before admission.
-        read_native_progress = 7,
+        read_native_progress = 8,
     },
     context: ?*anyopaque = null,
     path: BorrowedBytes = .{},
@@ -3545,6 +3554,7 @@ pub extern fn antfly_storage_wal_open(
 ) callconv(.c) Status;
 
 pub extern fn antfly_storage_wal_close(wal: ?*anyopaque) callconv(.c) void;
+pub extern fn antfly_storage_wal_abandon(wal: ?*anyopaque) callconv(.c) void;
 
 /// Static append admission; does not reserve space or advance the WAL.
 pub extern fn antfly_storage_wal_admit_append_bytes(

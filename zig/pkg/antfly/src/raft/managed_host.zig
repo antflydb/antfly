@@ -2198,7 +2198,7 @@ test "managed host default compiled projection preserves its delegate requiremen
     // No foreign owner is opened: an unmounted compiled projection must reject
     // before dereferencing its handle or invoking the ABI at all.
     var store: data_apply_client.RaftApplyStore = .{ .handle = null, .native_source_delegate = true };
-    const builder = (DataApplySnapshotBuilder{ .store = &store }).builder();
+    const builder = store.snapshotBuilderWithHistory(.prune);
     try std.testing.expect(builder.requiresApplyDelegate());
     var machine: state_machine.DataStateMachine = .{
         .alloc = std.testing.allocator,

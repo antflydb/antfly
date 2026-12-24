@@ -31,6 +31,66 @@ fn expectRejected(http: *transport.StdHttpExecutor, endpoint: []const u8, key: [
     try std.testing.expectEqual(status, reply.status);
 }
 
+test "QuePaxa HTTP peer startup unwinds each allocation failure" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var executor: transport.StdHttpExecutor = undefined;
+            try antfly.quepaxa.initPeerExecutor(&executor, alloc, 1 << 20);
+            defer executor.deinit();
+            try std.testing.expect(executor.cfg.resolve_before_connect);
+            try std.testing.expectEqual(1 << 20, executor.cfg.max_response_bytes);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{});
+}
+
+test "QuePaxa HTTP timed peer call reclaims its worker budget after timeout and cancellation" {
+    const Slow = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: transport.http_common.HttpRequest) !transport.http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered.set(std.testing.io);
+            try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+            return .{ .status = 204 };
+        }
+    };
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var executor: transport.StdHttpExecutor = undefined;
+    try antfly.quepaxa.initPeerExecutor(&executor, a, 1 << 20);
+    defer executor.deinit();
+    // One controller, one HTTPX request and its watchdog. A stranded
+    // task would prevent the next probe from using the same budget.
+    executor.io_impl.concurrent_limit = .limited(3);
+    const peer = &cluster.peers[0];
+    peer.transport = executor.executor();
+    try std.testing.expectEqual(0, try peer.probeVoter(members[1]));
+
+    var slow: Slow = .{};
+    var listener = transport.StdHttpListener.init(a, .{ .serve_in_connection_threads = true }, .{ .ptr = &slow, .vtable = &.{ .execute = Slow.execute } });
+    defer listener.deinit();
+    defer slow.release.set(std.testing.io);
+    try listener.start();
+    const uri = try listener.baseUri(a);
+    defer a.free(uri);
+    peer.config.endpoints[2] = uri;
+    peer.config.request_timeout_ms = 500;
+    try std.testing.expectError(error.Timeout, peer.probeVoter(members[2]));
+    try std.testing.expect(slow.entered.isSet());
+    try std.testing.expectEqual(0, try peer.probeVoter(members[1]));
+
+    slow.entered.reset();
+    peer.config.request_timeout_ms = 5000;
+    var pending = try std.testing.io.concurrent(Group.probeVoter, .{ peer, members[2] });
+    defer _ = pending.cancel(std.testing.io) catch {};
+    try slow.entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    try std.testing.expectError(error.Canceled, pending.cancel(std.testing.io));
+    try std.testing.expectEqual(0, try peer.probeVoter(members[1]));
+}
+
 test "QuePaxa HTTP decoder activation requires every protected voter" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
@@ -113,14 +173,121 @@ test "QuePaxa HTTP excludes voters preparing to drain from overlapping maintenan
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[2].beginMaintenanceDrain());
 }
 
-test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
+test "QuePaxa HTTP finishes a voter snapshot after the donor replaces its generation" {
+    const io = std.testing.io;
+    const http = transport.http_common;
     var cluster: Cluster = undefined;
     try cluster.initGroups(group_id, 31, true, members, null);
     defer cluster.deinit();
-    const chosen = Log.digest(100, "prunable command");
+    const donor = &cluster.peers[0];
+    const receiver = &cluster.peers[1];
+    const full = donor.log;
+    try full.catchUp(members[2], try full.slot(1), Log.digest(1, "first"), 1, "first");
+    try full.catchUp(members[2], try full.slot(2), Log.digest(2, "second"), 2, "second");
+
+    var old = std.testing.tmpDir(.{});
+    defer old.cleanup();
+    var newer = std.testing.tmpDir(.{});
+    defer newer.cleanup();
+    const Snapshot = struct {
+        const image_name = Group.compaction_snapshot_name;
+        fn stage(dir: std.Io.Dir, sub_path: []const u8, original: *Log, index: u64, image: []const u8, key: [32]u8, journal: *antfly.wal.WAL) !Log {
+            try dir.writeFile(std.testing.io, .{ .sub_path = image_name, .data = image });
+            const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal", .{sub_path}, 0);
+            defer a.free(path);
+            journal.* = try antfly.wal.WAL.open(path, .{ .backend = .lsm });
+            errdefer journal.close();
+            const anchor: @FieldType(Log.Compaction, "snapshot") = .{ .index = index, .hash = try original.prefixHash(index) };
+            const compaction: Log.Compaction = .{ .snapshot = anchor, .key = key };
+            const cut = try original.writeCompactedVoter(a, journal, compaction);
+            var log = try Log.recoverCompactedVoter(a, journal, original.config, cut, compaction);
+            errdefer log.deinit();
+            try log.confirmCompactedApplication(anchor);
+            return log;
+        }
+    };
+    const bytes: [512]u8 = @splat(91);
+    const replacement: [512]u8 = @splat(73);
+    const key = full.config.peerKey(donor.config.key);
+    var old_wal: antfly.wal.WAL = undefined;
+    var old_log = try Snapshot.stage(old.dir, &old.sub_path, full, 1, &bytes, key, &old_wal);
+    defer old_wal.close();
+    defer old_log.deinit();
+    var newer_wal: antfly.wal.WAL = undefined;
+    var newer_log = try Snapshot.stage(newer.dir, &newer.sub_path, full, 2, &replacement, key, &newer_wal);
+    defer newer_wal.close();
+    defer newer_log.deinit();
+
+    donor.mutex.lockUncancelable(io);
+    donor.log = &old_log;
+    donor.voter_snapshot_dir = old.dir;
+    donor.mutex.unlock(io);
+    defer {
+        donor.closeVoterSnapshotTransfers();
+        donor.mutex.lockUncancelable(io);
+        donor.log = full;
+        donor.voter_snapshot_dir = null;
+        donor.mutex.unlock(io);
+    }
+
+    const Rotate = struct {
+        transport: http.RequestExecutor,
+        donor: *Group,
+        old: std.Io.Dir,
+        replacement_dir: std.Io.Dir,
+        replacement_log: *Log,
+        rotated: bool = false,
+
+        fn request(ptr: *anyopaque, alloc: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var reply = try self.transport.execute(alloc, req);
+            errdefer reply.deinit(alloc);
+            if (!self.rotated and reply.status == 200) {
+                self.donor.mutex.lockUncancelable(std.testing.io);
+                self.donor.log = self.replacement_log;
+                self.donor.voter_snapshot_dir = self.replacement_dir;
+                self.donor.mutex.unlock(std.testing.io);
+                try self.old.deleteFile(std.testing.io, Snapshot.image_name);
+                self.rotated = true;
+            }
+            return reply;
+        }
+    };
+    var offer = (try receiver.voterSnapshotDonor(a, members[0], .{})) orelse return error.MissingApplicationSnapshot;
+    try std.testing.expectEqual(1, offer.snapshot.index);
+    var rotate: Rotate = .{
+        .transport = offer.history.transfer.transport,
+        .donor = donor,
+        .old = old.dir,
+        .replacement_dir = newer.dir,
+        .replacement_log = &newer_log,
+    };
+    offer.history.transfer.transport = .{ .ptr = &rotate, .vtable = &.{ .execute = Rotate.request } };
+    offer.history.transfer.max_bytes = Log.PeerProtocol.handoff_piece_overhead + 64;
+    const file = try old.dir.createFile(io, "received", .{ .read = true });
+    defer file.close(io);
+    try std.testing.expect(try offer.history.downloadSnapshot(a, io, file));
+    try std.testing.expect(rotate.rotated);
+    var received: [bytes.len]u8 = undefined;
+    try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, &received, 0));
+    try std.testing.expectEqualSlices(u8, &bytes, &received);
+    const other = try cluster.peers[2].voterHistoryClient(members[0], offer.snapshot.index, .{});
+    try std.testing.expect(!try other.downloadSnapshot(a, io, file));
+    const selected = (try receiver.voterSnapshotDonor(a, members[0], .{})) orelse return error.MissingApplicationSnapshot;
+    try std.testing.expectEqual(2, selected.snapshot.index);
+}
+
+test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
+    var phase: []const u8 = "fixture setup";
+    errdefer std.debug.print("voter history page test failed during {s}\n", .{phase});
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 31, true, members, null);
+    defer cluster.deinit();
+    const bound = Log.slotBoundRequest(1, 100);
+    const chosen = Log.slotBoundDigest(bound, "prunable command");
     const boundary = Log.digest(101, "snapshot boundary");
     const donor = &cluster.peers[1];
-    try donor.log.catchUp(members[2], try donor.log.slot(1), chosen, 100, "prunable command");
+    try donor.log.catchUp(members[2], try donor.log.slot(1), chosen, bound, "prunable command");
     try donor.log.catchUp(members[2], try donor.log.slot(2), boundary, 101, "snapshot boundary");
     const options: Log.Compaction = .{ .snapshot = .{ .index = 2, .hash = try donor.log.prefixHash(2) }, .key = @splat(29) };
     var compacted_dir = std.testing.tmpDir(.{});
@@ -133,6 +300,14 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     var compacted = try Log.recoverCompactedVoter(a, &compacted_wal, donor.log.config, cut, options);
     defer compacted.deinit();
     try compacted.confirmCompactedApplication(cut);
+    const tail_storage: [128]u8 = @splat('t');
+    const tail_body = tail_storage[0..];
+    const tail = Log.digest(102, tail_body);
+    try compacted.catchUp(members[2], try compacted.slot(3), tail, 102, tail_body);
+    for (4..34) |index| {
+        const id = 100 + index;
+        try compacted.catchUp(members[2], try compacted.slot(index), Log.digest(id, "after the snapshot"), id, "after the snapshot");
+    }
     const full_log = donor.log;
     donor.mutex.lockUncancelable(donor.io);
     donor.log = &compacted;
@@ -146,36 +321,111 @@ test "QuePaxa HTTP streams compacted history to a voter in the same epoch" {
     cluster.stop(0);
     const receiver = &cluster.peers[0];
     const client = try receiver.voterHistoryClient(members[1], cut.index, .{});
+    phase = "single-entry history";
     const archived = try client.compactedVoterHistoryEntry(a, 1);
     defer archived.deinit(a);
-    try std.testing.expect(archived.payload == .compacted);
+    try std.testing.expectEqual(.slot_bound, archived.payload.compacted);
     try std.testing.expectEqual(chosen, archived.value);
     try std.testing.expectError(error.WrongSlot, client.compactedVoterHistoryEntry(a, cut.index + 1));
     const wire = Log.PeerProtocol;
+    phase = "mixed history page";
+    var mixed = try receiver.voterHistoryClient(members[1], 3, .{});
+    {
+        var page = try mixed.transfer.voterHistoryRange(a, 1, 3);
+        defer page.deinit(a);
+        try std.testing.expectEqual(3, page.entries.count);
+        const first = try page.next(group_id, 1);
+        const second = try page.next(group_id, 2);
+        const third = try page.next(group_id, 3);
+        try std.testing.expectEqual(chosen, first.value);
+        try std.testing.expectEqual(boundary, second.value);
+        try std.testing.expectEqual(tail, third.value);
+        try std.testing.expectEqual(.slot_bound, first.payload.compacted);
+        try std.testing.expectEqualStrings("snapshot boundary", second.payload.command.bytes());
+        try std.testing.expectEqualStrings(tail_body, third.payload.command.bytes());
+    }
+    // This budget fits a single command but omits its range-entry framing.
+    phase = "byte-limited page and single-entry fallback";
+    mixed.transfer.max_bytes = wire.range_frame_overhead + 55 + tail_body.len;
+    try std.testing.expectError(error.HandoffHistoryEntryExceedsRange, mixed.transfer.voterHistoryRange(a, 3, 3));
+    {
+        var stream = mixed.stream();
+        defer stream.deinit(a);
+        try std.testing.expectEqual(chosen, (try stream.compactedVoterHistoryEntry(a, 1)).value);
+        try std.testing.expectEqual(boundary, (try stream.compactedVoterHistoryEntry(a, 2)).value);
+        const third = try stream.compactedVoterHistoryEntry(a, 3);
+        defer third.deinit(a);
+        try std.testing.expectEqual(tail, third.value);
+        try std.testing.expectEqualStrings(tail_body, third.payload.command.bytes());
+    }
+
     const key = donor.log.config.peerKey(donor.config.key);
+    const Trace = struct {
+        upstream: transport.http_common.RequestExecutor,
+        key: [32]u8,
+        legacy: bool,
+        pages: usize = 0,
+        singles: usize = 0,
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: transport.http_common.HttpRequest) !transport.http_common.HttpResponse {
+            const trace: *@This() = @ptrCast(@alignCast(ptr));
+            const frame = try wire.decode(&trace.key, 1 << 20, req.body);
+            switch (frame.message) {
+                .voter_history_range => {
+                    trace.pages += 1;
+                    if (trace.legacy) return .{ .status = 400 };
+                },
+                .voter_history_lookup => trace.singles += 1,
+                else => return error.UnexpectedPeerMessage,
+            }
+            return trace.upstream.execute(alloc, req);
+        }
+    };
+    phase = "paged request counts and older donor fallback";
+    for ([_]bool{ false, true }) |legacy| {
+        var traced = try receiver.voterHistoryClient(members[1], 33, .{});
+        var trace: Trace = .{ .upstream = traced.transfer.transport, .key = key, .legacy = legacy };
+        traced.transfer.transport = .{ .ptr = &trace, .vtable = &.{ .execute = Trace.execute } };
+        var stream = traced.stream();
+        defer stream.deinit(a);
+        for (1..34) |index| {
+            const entry = try stream.compactedVoterHistoryEntry(a, index);
+            defer entry.deinit(a);
+            try std.testing.expectEqual(@as(u64, index), entry.slot.index);
+            if (index >= 4) try std.testing.expectEqual(@as(u128, 100 + index), entry.request);
+        }
+        try std.testing.expectEqual(@as(usize, if (legacy) 1 else 3), trace.pages);
+        try std.testing.expectEqual(@as(usize, if (legacy) 33 else 0), trace.singles);
+    }
+
+    phase = "membership authorization";
     const request = try wire.encode(a, &key, 4096, .{
         .from = 999,
         .to = members[1],
         .slot = try donor.log.slot(1),
-        .message = .voter_history_lookup,
+        .message = .{ .voter_history_range = .{ .limit = 2, .max_bytes = 4096 } },
     });
     defer a.free(request);
     var rejected = try cluster.http.executor().execute(a, .{ .method = .POST, .uri = cluster.endpoints[1], .body = request });
     defer rejected.deinit(a);
     try std.testing.expectEqual(@as(u16, 403), rejected.status);
 
+    phase = "WAL recovery from a paged donor";
     var staged_dir = std.testing.tmpDir(.{});
     defer staged_dir.cleanup();
     const staged_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal", .{staged_dir.sub_path}, 0);
     defer a.free(staged_path);
     var staged = try antfly.wal.WAL.open(staged_path, .{ .backend = .lsm });
     defer staged.close();
-    try receiver.log.writeCaughtUpVoter(a, &staged, &client, options);
+    var stream = client.stream();
+    defer stream.deinit(a);
+    try receiver.log.writeCaughtUpVoter(a, &staged, &stream, options);
     var recovered = try Log.recoverCompactedVoter(a, &staged, receiver.log.config, cut, options);
     defer recovered.deinit();
     try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
     try recovered.confirmCompactedApplication(cut);
-    try std.testing.expectEqual(@as(?u64, 1), try recovered.receipt(100, chosen));
+    try std.testing.expectEqual(null, try recovered.committedRequest(bound));
+    try std.testing.expectEqual(chosen, (try recovered.executedCommand(1, "prunable command")).?.value);
     try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(101, boundary));
     try std.testing.expectEqual(cut.index, try recovered.readUpperBound());
 }
@@ -352,6 +602,107 @@ test "QuePaxa HTTP retransmits a conditional proposal after losing its vote repl
     try std.testing.expectEqual(Log.digest(5, "conditional update"), (try proposer.log.decision(try proposer.log.slot(1))).?);
 }
 
+test "QuePaxa HTTP slot-bound retries recover by position and distinguish identical commands" {
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 0, true, members, null);
+    defer cluster.deinit();
+    const first = &cluster.peers[0];
+    const second = &cluster.peers[1];
+    var rng = std.Random.DefaultPrng.init(27);
+    const random = rng.random();
+    const command = "identical update";
+    const losing_request = Log.slotBoundRequest(1, 12);
+    var stale = try second.log.proposeWithPayload(1, Log.slotBoundDigest(losing_request, command), losing_request, command);
+    cluster.stop(1);
+    try std.testing.expectEqual(1, try first.submitSlotBoundAfter(0, 11, command, random, 32));
+    try cluster.recover(1);
+    try std.testing.expect(try second.catchUp(0, 1));
+    cluster.stop(0);
+    try std.testing.expectEqual(1, try second.submitSlotBoundAfter(0, 11, command, random, 32));
+    try std.testing.expectError(error.PrefixChanged, second.submitSlotBoundAfter(0, 12, command, random, 32));
+    try std.testing.expectEqual(2, try second.submitSlotBoundAfter(1, 12, command, random, 32));
+    try std.testing.expectEqual(0, second.log.indexedRequestCount());
+    try std.testing.expectEqual(Log.slotBoundDigest(Log.slotBoundRequest(2, 12), command), (try second.log.committedPosition(2)).value);
+    cluster.stop(2);
+    const stable = second.log.store.last_lsn;
+    const first_choice = Log.slotBoundDigest(Log.slotBoundRequest(1, 11), command);
+    try std.testing.expectEqualDeep(Log.Action{ .decide = first_choice }, try second.round(&stale, random));
+    try std.testing.expectEqual(stable, second.log.store.last_lsn);
+}
+
+test "QuePaxa HTTP recovers scoped windowed writes and rejects expired retries" {
+    const base = Log.retry_window_slots - 1;
+    const incarnation: [32]u8 = @splat(21);
+    var cluster: Cluster = undefined;
+    try cluster.initImported(group_id, 31, incarnation, .{ .index = base, .hash = @splat(42) });
+    defer cluster.deinit();
+    const first = &cluster.peers[0];
+    const second = &cluster.peers[1];
+    var rng = std.Random.DefaultPrng.init(33);
+    const random = rng.random();
+    const expired: @import("quepaxa").WindowedKey = .{ .group = group_id, .incarnation = incarnation, .request = Log.windowedRequest(0, 23) };
+    const live: @import("quepaxa").WindowedKey = .{ .group = group_id, .incarnation = incarnation, .request = Log.windowedRequest(base, 24) };
+    const command = "conditional update";
+
+    var wrong = live;
+    wrong.incarnation[0] ^= 1;
+    const before = first.log.store.last_lsn;
+    try std.testing.expectError(error.WrongRequestScope, first.submitWindowedAfter(base, wrong, command, random, 32));
+    try std.testing.expectEqual(before, first.log.store.last_lsn);
+    try std.testing.expectEqual(base + 1, try first.submitWindowedAfter(base, expired, command, random, 32));
+    try std.testing.expectEqual(base + 2, try first.submitWindowedAfter(base + 1, live, command, random, 32));
+
+    cluster.stop(1);
+    try cluster.recover(1);
+    try std.testing.expect(try second.catchUp(0, base + 1));
+    try std.testing.expect(try second.catchUp(0, base + 2));
+    cluster.stop(0);
+    try std.testing.expectError(error.RequestExpired, second.committedWindowedRequest(a, expired));
+    try std.testing.expectError(error.RequestExpired, second.submitWindowedAfter(base + 2, expired, command, random, 32));
+    const original = (try second.committedWindowedRequest(a, live)).?;
+    try std.testing.expectEqual(base + 2, original.index);
+    try std.testing.expectEqual(Log.windowedDigest(live.request, command), original.value);
+    try std.testing.expectEqual(base + 2, try second.submitWindowedAfter(base + 2, live, command, random, 32));
+    try std.testing.expectError(error.RequestConflict, second.submitWindowedAfter(base + 2, live, "different update", random, 32));
+}
+
+test "QuePaxa HTTP refuses a conflicting predecessor before recording a vote and recovers the valid vote" {
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 0, true, members, null);
+    defer cluster.deinit();
+    const follower = &cluster.logs[1];
+    const first = Log.digest(11, "insert");
+    try follower.catchUp(members[0], try follower.slot(1), first, 11, "insert");
+    const key = follower.config.peerKey(cluster.peers[1].config.key);
+    const slot = try follower.slot(2);
+    const value = Log.digest(12, "update");
+    const prior_lsn = follower.store.last_lsn;
+    for ([_]u256{ first ^ 1, first }, [_]u16{ 409, 200 }) |hint, expected| {
+        const frame = try Log.PeerProtocol.encode(a, &key, 4096, .{
+            .from = members[0],
+            .to = members[1],
+            .slot = slot,
+            .message = .{ .record = .{
+                .req = .{ .slot = slot, .step = 4, .proposal = .{ .priority = 1, .value = value } },
+                .content = .{ .request = 12, .value = value, .bytes = "update" },
+                .predecessor = hint,
+            } },
+        });
+        defer a.free(frame);
+        var response = try cluster.http.executor().execute(a, .{ .method = .POST, .uri = cluster.endpoints[1], .body = frame });
+        defer response.deinit(a);
+        try std.testing.expectEqual(expected, response.status);
+        if (expected == 409) {
+            try std.testing.expectEqual(prior_lsn, follower.store.last_lsn);
+            try std.testing.expectEqual(null, try follower.recordedValue(slot));
+        }
+    }
+    cluster.stop(1);
+    try cluster.recover(1);
+    try std.testing.expectEqual(first, (try follower.decision(try follower.slot(1))).?);
+    try std.testing.expectEqual(value, (try follower.recordedValue(slot)).?);
+}
+
 test "QuePaxa HTTP sends a predecessor hint with the next vote and retries without it on frame limits" {
     const Wire = Log.PeerProtocol;
     const Http = @import("antfly").raft.transport.http_common;
@@ -523,6 +874,91 @@ test "QuePaxa HTTP transports quorum writes and recovers a shard through Antfly 
     }
 }
 
+test "QuePaxa HTTP batches waiting reads without reusing an in-flight or completed proof" {
+    const Http = transport.http_common;
+    const Gate = struct {
+        inner: Http.RequestExecutor,
+        offline: std.atomic.Value(bool) = .init(false),
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: Http.HttpRequest) !Http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.offline.load(.acquire)) return error.ConnectionRefused;
+            var response = try self.inner.execute(alloc, request);
+            errdefer response.deinit(alloc);
+            self.entered.set(std.testing.io);
+            try self.release.wait(std.testing.io);
+            return response;
+        }
+
+        fn run(peer: *Group, sink: *antfly.quepaxa.Apply) anyerror!u64 {
+            var rng = std.Random.DefaultPrng.init(81);
+            return peer.readBarrier(sink, rng.random(), 0, 0);
+        }
+    };
+    const io = std.testing.io;
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/queued-read", .{cluster.dir.sub_path});
+    defer a.free(root);
+    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+    var sink = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+    const peer = &cluster.peers[2];
+    peer.config.batch_read_probes = true;
+    var gate = Gate{ .inner = peer.transport };
+    peer.transport = .{ .ptr = &gate, .vtable = &.{ .execute = Gate.execute } };
+    defer peer.transport = gate.inner;
+    var first = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = first.cancel(io) catch {};
+    defer gate.release.set(io);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    var second = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = second.cancel(io) catch {};
+    var third = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = third.cancel(io) catch {};
+    const start = std.Io.Clock.now(.awake, io);
+    while (peer.read_probes.registered.load(.seq_cst) < 3) {
+        if (start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.ReadNotQueued;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    gate.release.set(io);
+    try std.testing.expectEqual(0, try first.await(io));
+    try std.testing.expectEqual(0, try second.await(io));
+    try std.testing.expectEqual(0, try third.await(io));
+    try std.testing.expectEqual(2, peer.read_probes.rounds);
+    gate.offline.store(true, .release);
+    try std.testing.expectError(error.QuorumUnavailable, Gate.run(peer, &sink));
+    try std.testing.expectEqual(3, peer.read_probes.rounds);
+    gate.offline.store(false, .release);
+    try std.testing.expectEqual(0, try Gate.run(peer, &sink));
+    try std.testing.expectEqual(4, peer.read_probes.rounds);
+
+    // A quorum already answered the in-flight read. Losing both remote
+    // voters before the next probe must fail the queued reader.
+    gate.entered.reset();
+    gate.release.reset();
+    var proven = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = proven.cancel(io) catch {};
+    defer gate.release.set(io);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    gate.offline.store(true, .release);
+    var queued = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = queued.cancel(io) catch {};
+    const queued_start = std.Io.Clock.now(.awake, io);
+    while (peer.read_probes.registered.load(.seq_cst) < 7) {
+        if (queued_start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.ReadNotQueued;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    gate.release.set(io);
+    try std.testing.expectEqual(0, try proven.await(io));
+    try std.testing.expectError(error.QuorumUnavailable, queued.await(io));
+    try std.testing.expectEqual(6, peer.read_probes.rounds);
+}
+
 test "QuePaxa HTTP read quorum recovers an unannounced write before serving a cold shard" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);
@@ -538,15 +974,20 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectEqual(@as(u64, 0), try reader.readBarrier(&sink, rng.random(), 0, 0));
     const retained = try reader.captureFrozenPrefix(&sink);
     _ = try reader.validateFrozenPrefix(&sink, retained);
+    // Leave the reader with no local hint of either write.
+    cluster.stop(2);
     for ([_][]const u8{ "put:r=one", "put:r=two" }, 1..) |bytes, index| {
         try std.testing.expectEqual(@as(u64, index), try cluster.peers[0].submit(index, bytes, rng.random(), 64));
     }
     cluster.stop(0);
-    cluster.stop(2);
     try cluster.recover(2);
     try std.testing.expectEqual(@as(u64, 0), cluster.logs[2].committed);
-    // Even if this reader cast no vote on the last slot, the other
-    // survivor intersects that write's quorum. Neither learned a decision.
+    // The other survivor intersects the write quorum. Its vote must
+    // invalidate the frozen proof without applying under a storage fence.
+    try std.testing.expectEqualDeep(retained, try reader.captureFrozenPrefix(&sink));
+    try std.testing.expectError(error.ReadUnavailable, reader.validateFrozenPrefix(&sink, retained));
+    try std.testing.expectEqual(@as(u64, 0), cluster.logs[2].committed);
+    try std.testing.expectEqual(@as(u64, 0), try sink.appliedIndex(group_id));
     try std.testing.expectError(error.ReadApplyBudgetExhausted, reader.readBarrier(&sink, rng.random(), 1, 64));
     try std.testing.expectEqual(@as(u64, 1), try sink.appliedIndex(group_id));
     try std.testing.expectEqual(@as(u64, 2), try reader.readBarrier(&sink, rng.random(), 1, 64));
@@ -567,7 +1008,10 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectError(error.SqlRelationOwnerChanged, reader.validateRetainedPrefix(&sink, wrong_prefix, rng.random(), 0, 0));
     // A later read always requires fresh evidence, including immediately
     // after a successful read with no local writes in between.
+    const current = try reader.captureFrozenPrefix(&sink);
+    _ = try reader.validateFrozenPrefix(&sink, current);
     cluster.stop(1);
+    try std.testing.expectError(error.QuorumUnavailable, reader.validateFrozenPrefix(&sink, current));
     try std.testing.expectError(error.QuorumUnavailable, reader.readBarrier(&sink, rng.random(), 0, 0));
     try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
 }
@@ -635,6 +1079,8 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
         inner: Http.RequestExecutor,
         key: [32]u8,
         range_error: ?u16 = null,
+        fail_allocation: bool = false,
+        limit_response: bool = false,
         online: bool = true,
         ranges: usize = 0,
         single: usize = 0,
@@ -646,6 +1092,10 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             switch (frame.message) {
                 .lookup_range, .candidate_range => {
                     self.ranges += 1;
+                    if (self.fail_allocation) {
+                        self.fail_allocation = false;
+                        return error.OutOfMemory;
+                    }
                     if (self.range_error) |status| {
                         self.range_error = null;
                         return .{ .status = status };
@@ -655,7 +1105,12 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
                 .read_probe => {},
                 else => return error.UnexpectedPeerMessage,
             }
-            return self.inner.execute(alloc, req);
+            // Exercise the HTTP client's own size check without changing
+            // the frame budget advertised to the donor.
+            var bounded = req;
+            if (self.limit_response and frame.message != .read_probe)
+                bounded.max_response_bytes = Wire.content_frame_overhead + "payload".len;
+            return self.inner.execute(alloc, bounded);
         }
     };
     const Sink = struct {
@@ -681,11 +1136,11 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
     for (1..6) |index| try std.testing.expectEqual(@as(u64, index), try donor.submit(index, "payload", rng.random(), 64));
 
     const cfg: FollowerLog.Config = .{ .node = members[2], .group = group_id, .epoch = 1, .members = members, .ordered_membership = true, .application = 48 };
-    const Mode = enum { full, limited, oversized, invalid };
+    const Mode = enum { full, limited, oversized, local_limit, invalid, allocation_pressure };
     const modes: []const Mode = if (operation == .follow)
-        &.{ .full, .limited, .oversized, .invalid }
+        &.{ .full, .limited, .oversized, .local_limit, .invalid, .allocation_pressure }
     else
-        &.{ .full, .limited, .oversized };
+        &.{ .full, .limited, .oversized, .local_limit };
     for (modes) |mode| {
         var wal = qp.testing.MemoryWal{ .allocator = a };
         defer wal.deinit();
@@ -694,6 +1149,8 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
         var trace: Trace = .{
             .inner = cluster.http.executor(),
             .key = cfg.peerKey(donor.config.key),
+            .fail_allocation = mode == .allocation_pressure,
+            .limit_response = mode == .local_limit,
             .range_error = switch (mode) {
                 .oversized => 413,
                 .invalid => 400,
@@ -716,12 +1173,13 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             },
         };
         var sink: Sink = .{};
-        if (mode == .invalid) {
+        if (mode == .invalid or mode == .allocation_pressure) {
             try std.testing.expectEqual(.unavailable, try follower.followOnce(0, &sink, 12));
             try std.testing.expectEqual(1, trace.ranges);
             try std.testing.expectEqual(0, trace.single);
             try std.testing.expectEqual(0, sink.index);
-            continue;
+            try std.testing.expectEqual(0, log.committed);
+            if (mode == .invalid) continue;
         }
         switch (operation) {
             .follow => try std.testing.expectEqual(.idle, try follower.followOnce(0, &sink, 12)),
@@ -737,12 +1195,16 @@ fn exerciseColdCatchUp(comptime operation: enum { follow, strong_read }) !void {
             .full => if (operation == .follow) 2 else 1,
             .limited => if (operation == .follow) 4 else 2,
             .oversized => if (operation == .follow) 3 else 2,
+            .local_limit => if (operation == .follow) 6 else 4,
+            .allocation_pressure => 3,
             .invalid => unreachable,
         };
         const singles: usize = switch (mode) {
             .full => 0,
             .limited => if (operation == .follow) 0 else 1,
             .oversized => 1,
+            .local_limit => 5,
+            .allocation_pressure => 0,
             .invalid => unreachable,
         };
         try std.testing.expectEqual(ranges, trace.ranges);
@@ -2036,6 +2498,11 @@ test "QuePaxa HTTP application checkpoint verifies the recovered history and fen
 }
 
 test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses damaged published receipts" {
+    try exerciseTypedOutcome(false);
+    try exerciseTypedOutcome(true);
+}
+
+fn exerciseTypedOutcome(compact: bool) !void {
     const raft = @import("raft_engine");
     const Cursor = antfly.quepaxa.CheckpointedApply;
     const Watch = struct {
@@ -2056,7 +2523,8 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         }
     };
     var watch: Watch = .{};
-    const observer: Cursor.Observer = .{ .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection };
+    const tags = Cursor.TagCodec.fromEnum(enum { conflict });
+    var observer: Cursor.Observer = .{ .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection, .compact_tags = if (compact) tags else null };
     var cluster: Cluster = undefined;
     try cluster.initWithApplication(group_id, 48);
     defer cluster.deinit();
@@ -2067,7 +2535,7 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
     const io = std.testing.io;
     const dir = cluster.dir.dir;
     const cp = "quepaxa-applied.v1";
-    const journal = "quepaxa-results.v1";
+    const journal = if (compact) "quepaxa-results.v2" else "quepaxa-results.v1";
     {
         var sink = try Cursor.openWithResults(io, dir, p.log, dst, .create, observer);
         defer sink.deinit();
@@ -2080,6 +2548,9 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         try dir.deleteDir(io, cp);
         try dir.rename("previous", dir, cp, io);
     }
+    // The replacement binary can write compact receipts on fresh roots and
+    // still reopen voters whose checkpoints select the original journal.
+    observer.compact_tags = tags;
     try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, dst, .recover));
     {
         var sink = try Cursor.openWithResults(io, dir, p.log, dst, .recover, observer);
@@ -2110,6 +2581,7 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
     const file = try dir.openFile(io, journal, .{ .mode = .read_write });
     defer file.close(io);
     const end = try file.length(io);
+    try std.testing.expectEqual(@as(u64, if (compact) 256 else 512), end);
     try file.writePositionalAll(io, "torn unpublished tail", end);
     try std.testing.expectError(error.AppliedIndexAheadOfLog, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
     try std.testing.expectEqual(@as(u64, 3), try p.submit(3, "later", rng.random(), 32));
@@ -2126,6 +2598,81 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
     }
     try file.setLength(io, end);
     try std.testing.expectError(error.InvalidApplicationResultsLength, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
+}
+
+test "QuePaxa HTTP retries receipt and checkpoint disk exhaustion without reapplying a command" {
+    const Cursor = antfly.quepaxa.CheckpointedApply;
+    const raft = @import("raft_engine");
+    const Watch = struct {
+        applied: usize = 0,
+
+        fn apply(ptr: *anyopaque, _: raft.runtime.storage_iface.StateMachine, _: u64, entry: raft.core.Entry) !Cursor.Observation {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.applied += 1;
+            return if (std.mem.eql(u8, entry.data, "rejected"))
+                .{ .rejection = "conflict", .primary_effect_absent = true }
+            else
+                .{};
+        }
+
+        fn rejection(tag: []const u8) anyerror {
+            return if (std.mem.eql(u8, tag, "conflict")) error.IntentConflict else error.UnsupportedApplicationResult;
+        }
+    };
+    for ([_]bool{ false, true }) |compact| {
+        const Failure = error{ NoSpaceLeft, DiskQuota };
+        for ([_]Failure{ error.NoSpaceLeft, error.DiskQuota }) |receipt_failure| {
+            const checkpoint_failure: Failure = if (receipt_failure == error.NoSpaceLeft) error.DiskQuota else error.NoSpaceLeft;
+            var cluster: Cluster = undefined;
+            try cluster.initWithApplication(group_id, 47);
+            defer cluster.deinit();
+            const peer = &cluster.peers[0];
+            var rng = std.Random.DefaultPrng.init(47);
+            var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+            const dir = cluster.dir.dir;
+            var watch: Watch = .{};
+            const observer: Cursor.Observer = .{
+                .ptr = &watch,
+                .apply = Watch.apply,
+                .rejection = Watch.rejection,
+                .compact_tags = if (compact) Cursor.TagCodec.fromEnum(enum { conflict }) else null,
+            };
+            {
+                var sink = try Cursor.openWithResults(std.testing.io, dir, peer.log, machine.stateMachine(), .create, observer);
+                defer sink.deinit();
+                sink.completion_failure = receipt_failure;
+                sink.completion_fault = .partial_receipt;
+                try std.testing.expectError(receipt_failure, peer.submitResult(1, "rejected", rng.random(), 32, &sink, 2));
+                try std.testing.expectEqual(1, watch.applied);
+                try std.testing.expectError(receipt_failure, peer.captureFrozenPrefix(&sink));
+                try std.testing.expectError(receipt_failure, peer.readBarrier(&sink, rng.random(), 2, 32));
+                try std.testing.expectEqual(.unavailable, try peer.followOnce(peer.log.local, &sink, 1));
+                try std.testing.expectEqual(1, watch.applied);
+
+                // The second fault occurs after replacing the checkpoint file.
+                // Retrying it must preserve the same receipt and application.
+                sink.completion_failure = checkpoint_failure;
+                sink.completion_fault = .checkpoint_directory_sync;
+                try std.testing.expectError(checkpoint_failure, peer.applyOne(&sink));
+                try std.testing.expectError(checkpoint_failure, sink.appliedIndex(group_id));
+                try std.testing.expectEqual(1, watch.applied);
+                sink.completion_fault = null;
+                const cut = try peer.readBarrier(&sink, rng.random(), 1, 32);
+                try std.testing.expectEqual(1, cut);
+                const result = try sink.commandResult(group_id, cut, Log.digest(1, "rejected"), try peer.log.prefixHash(cut));
+                try std.testing.expectError(error.IntentConflict, result.requireSuccess());
+                try std.testing.expect(result.primary_effect_absent);
+                try std.testing.expectEqual(1, watch.applied);
+            }
+            {
+                var sink = try Cursor.openWithResults(std.testing.io, dir, peer.log, machine.stateMachine(), .recover, observer);
+                defer sink.deinit();
+                try std.testing.expectError(error.IntentConflict, peer.submitResult(1, "rejected", rng.random(), 32, &sink, 1));
+                try std.testing.expectEqual(2, try peer.submitResult(2, "fresh", rng.random(), 32, &sink, 1));
+                try std.testing.expectEqual(2, watch.applied);
+            }
+        }
+    }
 }
 
 test "QuePaxa HTTP table snapshot restores one authenticated cut and original command outcomes" {
@@ -2400,6 +2947,7 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
         donor.voter_snapshot_dir = image_dir.dir;
         donor.mutex.unlock(io);
         defer {
+            donor.closeVoterSnapshotTransfers();
             donor.mutex.lockUncancelable(io);
             donor.log = full_log;
             donor.voter_snapshot_dir = null;
@@ -2651,6 +3199,9 @@ test "QuePaxa HTTP native snapshots resume installation against independently re
     inherited.donor = expected.node;
     inherited.receiver = members[1];
     inherited.key = expected.inheritedHistoryKey(key, inherited.receiver);
+    const inherited_cut = try inherited.handoffInfo(a);
+    try std.testing.expectEqual(terminal, inherited_cut.anchor.index);
+    try std.testing.expectEqual(compaction.snapshot.index, inherited_cut.compacted_through);
     const metadata = try inherited.compactedHistoryEntry(a, 1);
     defer metadata.deinit(a);
     try std.testing.expectEqual(fingerprint, metadata.payload.compacted.fingerprint);

@@ -44,8 +44,9 @@ fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
     var metadata_incarnation: ?[]const u8 = null;
     var node_id_raw: ?[]const u8 = null;
     var store_id_raw: ?[]const u8 = null;
+    var replaces_root_raw: ?[]const u8 = null;
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--replica-root-dir")) cli.takeUniqueValue(args, &root_dir, arg) else if (std.mem.eql(u8, arg, "--metadata-incarnation")) cli.takeUniqueValue(args, &metadata_incarnation, arg) else if (std.mem.eql(u8, arg, "--node-id")) cli.takeUniqueValue(args, &node_id_raw, arg) else if (std.mem.eql(u8, arg, "--store-id")) cli.takeUniqueValue(args, &store_id_raw, arg) else cli.argumentError("unknown store-root proof option: {s}", .{arg});
+        if (std.mem.eql(u8, arg, "--replica-root-dir")) cli.takeUniqueValue(args, &root_dir, arg) else if (std.mem.eql(u8, arg, "--metadata-incarnation")) cli.takeUniqueValue(args, &metadata_incarnation, arg) else if (std.mem.eql(u8, arg, "--node-id")) cli.takeUniqueValue(args, &node_id_raw, arg) else if (std.mem.eql(u8, arg, "--store-id")) cli.takeUniqueValue(args, &store_id_raw, arg) else if (std.mem.eql(u8, arg, "--replaces-root")) cli.takeUniqueValue(args, &replaces_root_raw, arg) else cli.argumentError("unknown store-root proof option: {s}", .{arg});
     }
     const incarnation = metadata_incarnation orelse cli.argumentError("--metadata-incarnation is required; use the target metadata cluster's canonical identity", .{});
     if (incarnation.len != 32) return error.InvalidMetadataIncarnation;
@@ -53,11 +54,20 @@ fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
     @memcpy(&incarnation_bytes, incarnation);
     const node_id = try std.fmt.parseInt(u64, node_id_raw orelse cli.argumentError("--node-id is required", .{}), 10);
     const store_id = try std.fmt.parseInt(u64, store_id_raw orelse cli.argumentError("--store-id is required", .{}), 10);
-    var signing = try @import("antfly_local_sources").storage_db_root_signing_identity.load(
-        allocator,
-        io,
-        root_dir orelse cli.argumentError("--replica-root-dir is required", .{}),
-    );
+    const dir = root_dir orelse cli.argumentError("--replica-root-dir is required", .{});
+    const replaces = if (replaces_root_raw) |raw| try std.fmt.parseInt(u128, raw, 10) else null;
+    const root_keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+    var signing = root_keys.load(allocator, io, dir) catch |err| blk: {
+        if (err != error.FileNotFound or replaces == null or replaces.? == 0) return err;
+        const directory = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true, .follow_symlinks = false }) catch |open_err| switch (open_err) {
+            error.FileNotFound => break :blk try root_keys.loadOrCreate(allocator, io, dir),
+            else => return open_err,
+        };
+        defer directory.close(io);
+        var entries = directory.iterate();
+        if (try entries.next(io) != null) return error.InvalidStoreRootEnrollment;
+        break :blk try root_keys.loadOrCreate(allocator, io, dir);
+    };
     defer std.crypto.secureZero(u8, &signing.seed);
     const enrollment = @import("../../metadata/store_root_enrollment.zig");
     const identity: enrollment.Identity = .{
@@ -71,7 +81,7 @@ fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
     const proof_http = @import("../../api/store_root_enrollment_http.zig");
     var pq = try @import("antfly_local_sources").storage_db_root_signing_identity.preparePqIdentity(allocator, io, root_dir.?);
     defer std.crypto.secureZero(u8, &pq.seed);
-    const encoded = try proof_http.encodePqEnrollmentAlloc(allocator, identity, signing, pq);
+    const encoded = try proof_http.encodePqReplacementAlloc(allocator, identity, signing, pq, replaces);
     defer allocator.free(encoded);
     try cli.output.writeJsonArtifact(allocator, io, encoded);
 }
@@ -101,6 +111,7 @@ fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
         },
         .signature = parsed.value.signature,
         .mldsa87 = .{ .public_key = binding.public_key, .signature = binding.signature },
+        .replaces_root = parsed.value.replaces_root,
     });
     defer response.deinit();
     cli.expectHttpSuccess(&response);

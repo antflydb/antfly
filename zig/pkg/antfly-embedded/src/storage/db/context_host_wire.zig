@@ -44,16 +44,20 @@ pub const Op = enum(u32) {
     /// Request: `{"table","envelope","after","limit"}`: the page after key
     /// `after` (exclusive; "" from the start). Response: page.
     scan = 10,
+    /// Response: the host's opaque owner authority for this plan.
+    begin_work = 11,
+    /// Request: an owner authority and the command planned under it.
+    propose_work = 12,
     /// Request: `{"table","key","names"}`. Response: CapturedArtifactInputs.
-    artifact_inputs = 11,
+    artifact_inputs = 13,
     /// Response: "1" when the publication owner has activated audience capture.
-    artifact_inputs_ready = 12,
+    artifact_inputs_ready = 14,
     /// Response: "1" when the publication owner can commit source-row evidence.
-    row_evidence_ready = 13,
+    row_evidence_ready = 15,
     /// Request: `{"table","key","names"}`. Returns values and optional exact inherited rows.
-    artifact_input_row_evidence = 14,
+    artifact_input_row_evidence = 16,
     /// Response: "1" when the publication owner can commit inherited rows.
-    inherited_rows_ready = 15,
+    inherited_rows_ready = 17,
 };
 
 /// A group-local context read (lookup mode `context_read`), routed by key

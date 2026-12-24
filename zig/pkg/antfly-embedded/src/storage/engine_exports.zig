@@ -1531,6 +1531,10 @@ fn rebuildGraphMetric(self: *DB, alloc: std.mem.Allocator, index_name: []const u
     return .{ .value = self.rebuildGraphMetric(alloc, index_name, metric_name) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn applyGraphMetricControl(self: *DB, alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8, control: types.GraphMetricControl) engine.Outcome(types.GraphMetricStatus) {
+    return .{ .value = self.applyGraphMetricControl(alloc, index_name, metric_name, control) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn pauseGraphMetricMaintenance(self: *DB, alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8) engine.Outcome(types.GraphMetricStatus) {
     return .{ .value = self.pauseGraphMetricMaintenance(alloc, index_name, metric_name) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }

@@ -141,7 +141,11 @@ pub const SQLCompletionOwner = struct {
 
 /// A public batch retry is bound to the selected shard and the authenticated
 /// credential. The HTTP adapter derives the opaque ID before dispatch.
-pub const ShardWriteIdentity = struct { group: u64, id: u128 };
+pub const ShardWriteIdentity = struct {
+    group: u64,
+    id: u128,
+    windowed_incarnation: ?[32]u8 = null,
+};
 
 pub const RequestContext = struct {
     pub fn checkCatalogIncarnation(self: RequestContext, epoch: ?@import("../system_catalog/relation_reconciliation.zig").Epoch) !void {
@@ -170,6 +174,9 @@ pub const RequestContext = struct {
     /// Borrowed native admission observer; never decoded from request JSON.
     /// Set only at the first possible durable submission (or existing job).
     sql_completion_submission: ?*bool = null,
+    /// Borrowed by the catalog owner. Only an observed, applied comparison
+    /// with no mutation may set this, never a failed proposal or receipt read.
+    catalog_compare_rejected: ?*bool = null,
     /// Optional capability from the same authoritative prepared snapshot.
     sql_scope_supersession_ready: ?*bool = null,
     /// Background artifact producers cannot turn a declarer's decrypt
@@ -234,6 +241,8 @@ pub const RequestContext = struct {
     /// Borrowed authority for a locally scheduled shard retirement step.
     /// Receivers never reconstruct this from an HTTP request.
     retirement_work_token: ?[]const u8 = null,
+    /// Local catalog coordinator authority. The HTTP transport never creates it.
+    metadata_work: ?GroupWorkToken = null,
     cancellation: CancellationToken = .none,
     /// Absolute monotonic deadline. This deliberately does not use a wall
     /// clock or a transport timeout duration.
@@ -295,6 +304,28 @@ pub const RequestContext = struct {
         if (self.cancellation.isCancelled()) return true;
         self.ensureDeadlineActive() catch return true;
         return false;
+    }
+
+    /// Borrow this context for a synchronous call that accepts only a
+    /// cancellation token. Preserve any caller-supplied checkpoint error.
+    pub fn deadlineCancellation(self: *const RequestContext) CancellationToken {
+        if (self.deadline_ns == null) return self.cancellation;
+        return .{
+            .ptr = self,
+            .is_cancelled_fn = struct {
+                fn probe(raw: *const anyopaque) bool {
+                    const context: *const RequestContext = @ptrCast(@alignCast(raw));
+                    return context.isCancellationRequested();
+                }
+            }.probe,
+            .check_fn = struct {
+                fn check(raw: *const anyopaque) !void {
+                    const context: *const RequestContext = @ptrCast(@alignCast(raw));
+                    try context.cancellation.check();
+                    try context.ensureDeadlineActive();
+                }
+            }.check,
+        };
     }
 
     /// Check time without calling a fallible cancellation callback.

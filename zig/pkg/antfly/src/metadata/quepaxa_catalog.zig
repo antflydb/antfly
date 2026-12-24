@@ -19,8 +19,9 @@ const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const storage = @import("storage/mod.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const replicated = @import("../common/replicated_write.zig");
-const sm = @import("../raft/state_machine/mod.zig");
+const application = @import("../replication/application.zig");
 const adapter = @import("../quepaxa/apply.zig");
+const metadata_snapshot = @import("quepaxa_snapshot.zig");
 const jobs = @import("job_state.zig");
 const ranked = @import("quepaxa_ranked_sql.zig");
 pub const RankedGate = ranked.Gate;
@@ -39,6 +40,75 @@ pub const table_topology_version = topology_protocol.lake_index_catalog_version;
 /// bindings raise the floor only when a restore needs them.
 pub const restore_topology_version = topology_protocol.source_restore_guard_version;
 pub const graph_topology_version = topology_protocol.graph_external_commit_version;
+pub const graph_receipt_topology_version = topology_protocol.graph_request_receipt_version;
+
+pub fn isRelationalIndexDelivery(command: storage.TransitionCommand) bool {
+    return switch (command) {
+        .accept_relational_index_delivery, .complete_relational_index_source => true,
+        else => false,
+    };
+}
+
+pub fn isGuardedDocumentViewTable(table: @import("table_manager.zig").TableRecord) bool {
+    const requirements = table.schema_reader_requirements orelse return false;
+    return requirements.semantic_version >= @import("antfly_local_sources").common_schema_readers.sql_view_index_semantic_version;
+}
+
+/// Catalog commands that require a dedicated, membership-scoped activation
+/// above the ordinary QuePaxa topology profile.
+pub fn preparedCatalogDecoder(command: storage.TransitionCommand) ?u16 {
+    const document_views = topology_protocol.sql_document_view_indexes_version;
+    return switch (command) {
+        .apply_transaction_sessions => topology_protocol.transaction_sessions_version,
+        .reserve_sql_catalog_restore => topology_protocol.sql_catalog_reservation_version,
+        .accept_sql_catalog_progress => topology_protocol.sql_catalog_progress_version,
+        .update_sql_selinux_authority => topology_protocol.sql_selinux_approval_version,
+        .apply_system_catalog => |bytes| blk: {
+            const wire = @import("schema_reader_wire.zig");
+            if (wire.requiresSqlViewIndexProofs(bytes) or wire.requiresSqlDocumentViewReaders(bytes)) break :blk document_views;
+            if (wire.requiresSqlCollationDdl(bytes)) break :blk topology_protocol.sql_collation_catalog_version;
+            const markers = wire.catalogMarkers(bytes) orelse break :blk null;
+            if (markers.contains(.sql_security_label) and markers.contains(.selinux_approval))
+                break :blk topology_protocol.sql_selinux_approval_version;
+            if (markers.contains(.sql_security_label) or markers.contains(.sql_security_labels))
+                break :blk topology_protocol.sql_security_labels_version;
+            break :blk @import("service.zig").sqlReplicationCatalogDecoder(markers);
+        },
+        .apply_sql_prepared_transaction => |bytes| blk: {
+            const wire = @import("schema_reader_wire.zig");
+            if (wire.requiresReplicatedSubscriptionDecoder(bytes)) break :blk topology_protocol.replicated_subscription_version;
+            if (wire.requiresGraphHistoryCompletion(bytes)) break :blk topology_protocol.graph_history_completion_version;
+            break :blk wire.sqlPreparedPublicationDecoder(bytes);
+        },
+        .apply_table_topology => |topology| switch (topology) {
+            .create => |create| if (isGuardedDocumentViewTable(create.table)) document_views else null,
+            else => null,
+        },
+        .upsert_table => |table| if (@import("schema_reader_wire.zig").requiresRetirementRetry(table.relational_retirement_json)) topology_protocol.relational_retirement_retry_version else null,
+        .compare_and_replace_table => |change| blk: {
+            const wire = @import("schema_reader_wire.zig");
+            if (wire.requiresRetirementRetry(change.expected.relational_retirement_json) or wire.requiresRetirementRetry(change.replacement.relational_retirement_json))
+                break :blk topology_protocol.relational_retirement_retry_version;
+            break :blk if (isGuardedDocumentViewTable(change.expected) or isGuardedDocumentViewTable(change.replacement)) document_views else null;
+        },
+        else => null,
+    };
+}
+
+pub fn topologyActivationDecoder(version: u16) ?u16 {
+    return if (version <= table_topology_version)
+        0
+    else if (version == topology_protocol.transaction_sessions_version)
+        version
+    else if (version <= restore_topology_version)
+        restore_activation_decoder_version
+    else switch (version) {
+        topology_protocol.relational_retirement_retry_version => version,
+        graph_topology_version => topology_protocol.quepaxa_graph_registry_version,
+        graph_receipt_topology_version, topology_protocol.graph_unadmitted_abort_version, topology_protocol.fenced_initial_create_version, topology_protocol.quepaxa_schema_prefix_version, topology_protocol.quepaxa_schema_replay_version, topology_protocol.quepaxa_index_receipt_version, topology_protocol.quepaxa_index_delivery_version, topology_protocol.fenced_fk_generation_version, topology_protocol.native_schema_migration_version, topology_protocol.native_fk_loss_version, topology_protocol.native_initial_fk_receipt_version, topology_protocol.native_initial_fk_cancel_version, topology_protocol.native_initial_fk_adoption_version, topology_protocol.native_initial_fk_provision_recovery_version, topology_protocol.native_initial_fk_forward_recovery_version, topology_protocol.native_initial_fk_image_replacement_version, topology_protocol.store_root_replacement_version, topology_protocol.quepaxa_logical_publication_version, topology_protocol.replicated_subscription_version, topology_protocol.subscription_credential_issuer_version, topology_protocol.graph_history_completion_version => version,
+        else => null,
+    };
+}
 pub const restore_activation_decoder_version: u16 = topology_protocol.quepaxa_successor_plan_version + 1;
 pub const restore_placement_decoder_version: u16 = restore_activation_decoder_version + 1;
 pub const restore_cancel_placement_decoder_version: u16 = restore_placement_decoder_version + 1;
@@ -60,6 +130,15 @@ pub fn restoreTopologyDecoderVersion(version: u16) ?u16 {
 pub fn isProofDecoder(version: u16) bool {
     return switch (version) {
         ProofPolicy.sql_binding.version(),
+        ProofPolicy.index_publication.version(),
+        ProofPolicy.schema_validation.version(),
+        topology_protocol.fenced_schema_validation_version,
+        ProofPolicy.logical_capture.version(),
+        ProofPolicy.logical_collection.version(),
+        ProofPolicy.fk_generation.version(),
+        topology_protocol.replication_receipts_mldsa87_version,
+        topology_protocol.replication_bootstrap_mldsa87_version,
+        topology_protocol.initial_child_mldsa87_version,
         ProofPolicy.native_initial_child.version(),
         topology_protocol.lost_initial_child_version,
         topology_protocol.remote_parent_loss_version,
@@ -72,6 +151,7 @@ pub fn isProofDecoder(version: u16) bool {
 
 pub fn catalogDecoderVersion(version: u16) ?u16 {
     if (isProofDecoder(version)) return version;
+    if (topologyActivationDecoder(version)) |decoder| return decoder;
     return restoreTopologyDecoderVersion(version);
 }
 
@@ -99,9 +179,12 @@ const owner_key = @import("quepaxa_owner.zig").catalog_key;
 const restore_placement_key = "quepaxa/catalog-restore-placement-v1";
 const restore_cancel_placement_key = "quepaxa/catalog-restore-cancel-placement-v1";
 const raft_restore_placement_key = "quepaxa/catalog-raft-restore-placement-v1";
+const hidden_fk_placement_key = "quepaxa/catalog-hidden-fk-placement-v1";
 const split_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v1";
 const split_successor_cutover_decoder_key = "quepaxa/catalog-split-cutover-decoder-v2";
+const unpublished_fk_cancel_decoder_key = "quepaxa/catalog-unpublished-fk-cancel-v1";
 const online_merge_work_decoder_key = "quepaxa/catalog-online-merge-work-decoder-v1";
+const job_state_decoder_key = "quepaxa/catalog-job-state-decoder-v1";
 
 const split_five_voter_decoder_key = "quepaxa/catalog-split-cutover-five-voters-v1";
 
@@ -116,7 +199,8 @@ fn reservedJobAuthorityKey(key: []const u8) bool {
         std.mem.eql(u8, key, split_cutover_decoder_key) or
         std.mem.eql(u8, key, split_successor_cutover_decoder_key) or
         std.mem.eql(u8, key, split_five_voter_decoder_key) or
-        std.mem.eql(u8, key, online_merge_work_decoder_key);
+        std.mem.eql(u8, key, online_merge_work_decoder_key) or std.mem.eql(u8, key, job_state_decoder_key) or
+        std.mem.eql(u8, key, unpublished_fk_cancel_decoder_key) or std.mem.eql(u8, key, hidden_fk_placement_key);
 }
 
 /// Selects a worker from the existing catalog membership. An unreachable
@@ -127,9 +211,16 @@ pub const WorkCoordinator = struct {
     suspected: ?struct { generation: u64, since_ns: u64 } = null,
 
     pub fn step(self: *WorkCoordinator, group: anytype, now_ns: u64) !?jobs.WorkToken {
-        const observed = group.readOwnership() catch |err| {
-            self.suspected = null;
-            return err;
+        // A publication can advance between the barrier and projection
+        // capture. Reacquire a quorum cut before suspending dispatch.
+        // Never carry a suspicion interval or a cached owner across a miss.
+        var attempt: usize = 0;
+        const observed = while (true) : (attempt += 1) {
+            break group.readOwnership() catch |err| {
+                self.suspected = null;
+                if (attempt < 2 and (err == error.PrefixChanged or err == error.CatalogPublicationProofPending)) continue;
+                return err;
+            };
         };
         const cfg = group.peer.log.config;
         const generation = if (observed.current()) |owner| generation: {
@@ -180,7 +271,7 @@ pub const CommittedReceipt = struct {
     group: u64,
     incarnation: incarnation.MetadataClusterIncarnation,
     index: u64,
-    request_id: u128,
+    request_id: ?u128,
     value: u256,
     prefix: [32]u8,
 };
@@ -194,13 +285,40 @@ pub fn verifiedAppliedIndex(log: anytype, store: *storage.ApplyStore, group: u64
     return checkpoint.commit_index;
 }
 
-pub fn applyVerifiedBatch(log: anytype, store: *storage.ApplyStore, batch: sm.ApplyBatch) !void {
+pub fn applyVerifiedBatch(log: anytype, store: *storage.ApplyStore, batch: application.ApplyBatch) !void {
     const prior = try log.prefixHash(batch.commit_index - 1);
     const next = try log.prefixHash(batch.commit_index);
     try store.applyQuePaxaEntry(batch.group_id, batch.commit_index, batch.entries_bytes, prior, next);
 }
 
+/// Local diagnostics for journaled HTTP proposals. These are independent
+/// counters, never a consistent cut or a source of retry authority.
+pub const JournalCounters = struct {
+    pub const Snapshot = struct {
+        superseded: u64,
+        admission_error: u64,
+        prefix_changed: u64,
+        proposal_error: u64,
+        committed: u64,
+    };
+    pub const Event = std.meta.FieldEnum(Snapshot);
+    const Counter = std.atomic.Value(u64);
+    counts: [@typeInfo(Snapshot).@"struct".field_names.len]Counter = @splat(.init(0)),
+
+    pub fn record(self: *JournalCounters, event: Event) void {
+        _ = self.counts[@backingInt(event)].fetchAdd(1, .monotonic);
+    }
+
+    pub fn snapshot(self: *const JournalCounters) Snapshot {
+        var out: Snapshot = undefined;
+        inline for (@typeInfo(Snapshot).@"struct".field_names, 0..) |field, i|
+            @field(out, field) = self.counts[i].load(.monotonic);
+        return out;
+    }
+};
+
 pub fn Group(comptime Peer: type) type {
+    const Log = @typeInfo(@FieldType(Peer, "log")).pointer.child;
     return struct {
         const Self = @This();
         peer: *Peer,
@@ -209,13 +327,21 @@ pub fn Group(comptime Peer: type) type {
         max_rounds: usize = 128,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
         allow_online_merge_admissions: bool = false,
+        managed_iceberg_sources: bool = false,
+        source_reseed_authorizer: ?@import("antfly_local_sources").api_stored_destination_authorization.Authorizer = null,
         allow_five_voter_shards: bool = false,
+        initial_placement_backend: ?placement.Backend = null,
         allow_reallocation: bool = false,
+        query_population_jobs: ?@import("query_population_job.zig").Port = null,
         ranked_sql: ?*ranked.Gate = null,
         tenant_profile: ?@import("antfly_local_sources").common_config.TenantProfile = null,
         catalog_mutation_mutex: std.Io.Mutex = .init,
+        system_catalog_proposals: JournalCounters = .{},
+        sequence_counter_proposals: JournalCounters = .{},
+        other_journaled_proposals: JournalCounters = .{},
         store_report_lanes: [64]std.Io.Mutex = @splat(.init),
         report_fragment_mutex: std.atomic.Mutex = .unlocked,
+        embedding_activity_cache: @import("service.zig").EmbeddingActivityCache = .{},
 
         /// Enrollment claims an empty projection. Recovery verifies the
         /// checkpoint already on disk against the local committed history.
@@ -356,6 +482,28 @@ pub fn Group(comptime Peer: type) type {
             };
         }
 
+        /// Match the session CAS in the same applied cut that authorizes its
+        /// successor slot. A competing writer invalidates that cut before
+        /// this command can be chosen.
+        pub fn captureSessionCompare(self: *Self, a: std.mem.Allocator, record: @import("transaction_session_record.zig").Record, matched: *bool) !ReadCut {
+            const sessions = @import("transaction_session_record.zig");
+            const Capture = struct {
+                store: *storage.ApplyStore,
+                alloc: std.mem.Allocator,
+                group: u64,
+                command: sessions.Record,
+                result: *bool,
+
+                pub fn open(capture: *@This(), _: u64) !void {
+                    var txn = try capture.store.openSessionRead(capture.alloc, capture.group);
+                    defer txn.abort();
+                    capture.result.* = try sessions.matches(&txn, capture.alloc, capture.group, capture.command);
+                }
+            };
+            var capture: Capture = .{ .store = self.store, .alloc = a, .group = self.peer.log.config.group, .command = record, .result = matched };
+            return self.captureReadCut(&capture);
+        }
+
         /// Retire one previous read layout after every current host reports
         /// the target schema. The publication is conditional on the same cut
         /// that observed placement, progress and the table transition fence.
@@ -382,11 +530,24 @@ pub fn Group(comptime Peer: type) type {
                     var readiness = try reconciler.SchemaMigrationReadiness.init(capture.a, current, tables);
                     defer readiness.deinit();
                     for (tables) |table| {
-                        if (!readiness.ready(table.table_id)) continue;
+                        if (table.read_schema_json.len == 0) continue;
+                        const ready = if (table.sql_persistence != null)
+                            try capture.store.nativeSchemaMigrationReady(capture.group, table.table_id)
+                        else
+                            readiness.ready(table.table_id);
+                        if (!ready) continue;
                         if ((try capture.store.getTableTransitionFence(capture.group, table.table_id)).active()) continue;
                         var final = try @import("table_manager.zig").cloneTable(capture.a, table);
                         try @import("schema_migration_finalization.zig").apply(capture.a, &final);
-                        capture.pending = .{ .compare_and_replace_table = .{ .expected = table, .replacement = final } };
+                        // A published retirement keeps its job until the read
+                        // layout is gone. Use the same migration cleanup as
+                        // reconciliation, conditional on this exact catalog cut.
+                        capture.pending = if (table.relational_retirement_json.len == 0)
+                            .{ .compare_and_replace_table = .{ .expected = table, .replacement = final } }
+                        else if (try @import("relational_retirement.zig").permitsMigrationCleanup(capture.a, table, final))
+                            .{ .upsert_table = final }
+                        else
+                            continue;
                         return;
                     }
                 }
@@ -396,13 +557,12 @@ pub fn Group(comptime Peer: type) type {
             var capture: Capture = .{ .a = arena.allocator(), .store = self.store, .group = self.peer.log.config.group };
             const cut = try self.captureReadCut(&capture);
             const command = capture.pending orelse return;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.publishWorkAfter(owner, cut, entropy.interface().int(u128) | 1, command);
-            _ = try self.waitForApplied(receipt);
+            try self.requireWorkAfter(owner, cut);
+            try self.applyObservedAfter(cut, command);
         }
 
         pub fn reconcileInitialPlacements(self: *Self, previous: ?u64, backend: @import("initial_placement.zig").Backend) !?u64 {
-            return @import("quepaxa_initial_placement.zig").run(self, previous, backend, self.tenant_profile);
+            return @import("quepaxa_initial_placement.zig").run(self, previous, backend, self.tenant_profile, applyObservedAfter);
         }
 
         // Check only newly admitted roots. A repair may retain a healthy
@@ -452,7 +612,13 @@ pub fn Group(comptime Peer: type) type {
         /// The planner's caller supplies its ownership-checked catalog cut.
         /// A changed drain, registration, or worker invalidates that cut.
         pub fn reserveRepairAt(self: *Self, cut: ReadCut, plan: successor.Plan) !void {
-            try self.commitSuccessorAt(cut, plan, try plan.digest());
+            self.commitSuccessorAt(cut, plan, try plan.digest()) catch |err| switch (err) {
+                // The projection can reject a stale candidate, or retain
+                // a concurrent explicit reservation. Restart the repair
+                // scan from a new work cut and pick up the durable plan.
+                error.SuccessorPlanNotApplied, error.ConflictingSuccessorPlan => return error.PrefixChanged,
+                else => return err,
+            };
         }
 
         pub fn requestReallocation(self: *Self, requested_at_ms: u64) !void {
@@ -491,10 +657,8 @@ pub fn Group(comptime Peer: type) type {
             return request;
         }
 
-        pub fn completeReallocationAt(self: *Self, cut: ReadCut, request_id: u128) !void {
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .remove_reallocation_request = .{ .expected_request_id = request_id } });
-            _ = try self.waitForApplied(receipt);
+        pub fn completeReallocationAt(self: *Self, work: jobs.WorkToken, cut: ReadCut, request_id: u128) !void {
+            try self.applyObservedWork(work, cut, .{ .remove_reallocation_request = .{ .expected_request_id = request_id } });
         }
 
         fn commitSuccessorAt(self: *Self, cut: ReadCut, plan: successor.Plan, digest: [32]u8) !void {
@@ -503,9 +667,7 @@ pub fn Group(comptime Peer: type) type {
             const a = self.peer.alloc;
             const bytes = try std.json.Stringify.valueAlloc(a, plan, .{});
             defer a.free(bytes);
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .reserve_quepaxa_successor = bytes });
-            _ = try self.waitForApplied(receipt);
+            try self.applyObservedAfter(cut, .{ .reserve_quepaxa_successor = bytes });
             const installed = (try self.reservedSuccessorDigest(plan.group, plan.predecessor_epoch)) orelse
                 return error.SuccessorPlanNotApplied;
             if (!std.meta.eql(digest, installed)) return error.ConflictingSuccessorPlan;
@@ -523,7 +685,6 @@ pub fn Group(comptime Peer: type) type {
         pub fn recordSuccessorReadinessWithWork(self: *Self, evidence: successor.Readiness, work: ?jobs.WorkToken) !successor.ReadyCut {
             const a = self.peer.alloc;
             const ready = evidence.ready;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             for (0..4) |_| {
                 const cut = if (work) |token| try self.readWorkCut(token) else try self.readCut();
                 const plan = (try self.store.getQuePaxaSuccessorPlan(a, cut.group, ready.group, ready.predecessor_epoch)) orelse
@@ -538,11 +699,11 @@ pub fn Group(comptime Peer: type) type {
                 }
                 const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
                 defer a.free(bytes);
-                const receipt = self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .record_quepaxa_successor_readiness = bytes }) catch |err| switch (err) {
+                const index = self.commitObservedAfter(cut, .{ .record_quepaxa_successor_readiness = bytes }) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
-                _ = try self.waitForApplied(receipt);
+                try self.applyCommitted(index);
                 const installed = (try self.store.quepaxaSuccessorReadyCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
                     return error.SuccessorReadinessNotApplied;
                 if (!std.meta.eql(ready, installed)) return error.ConflictingSuccessorReadiness;
@@ -562,7 +723,6 @@ pub fn Group(comptime Peer: type) type {
 
         pub fn activateSuccessorWithWork(self: *Self, ready: successor.ReadyCut, work: ?jobs.WorkToken) !successor.ReadyCut {
             const a = self.peer.alloc;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             for (0..4) |_| {
                 const cut = if (work) |token| try self.readWorkCut(token) else try self.readCut();
                 if (try self.store.quepaxaSuccessorActiveCut(cut.group, ready.group, ready.predecessor_epoch)) |current| {
@@ -574,11 +734,11 @@ pub fn Group(comptime Peer: type) type {
                 if (!std.meta.eql(ready, recorded)) return error.ConflictingSuccessorReadiness;
                 const bytes = try std.json.Stringify.valueAlloc(a, ready, .{});
                 defer a.free(bytes);
-                const receipt = self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .activate_quepaxa_successor = bytes }) catch |err| switch (err) {
+                const index = self.commitObservedAfter(cut, .{ .activate_quepaxa_successor = bytes }) catch |err| switch (err) {
                     error.PrefixChanged => continue,
                     else => return err,
                 };
-                _ = try self.waitForApplied(receipt);
+                try self.applyCommitted(index);
                 const installed = (try self.store.quepaxaSuccessorActiveCut(cut.group, ready.group, ready.predecessor_epoch)) orelse
                     return error.SuccessorPlacementChanged;
                 if (!std.meta.eql(ready, installed)) return error.ConflictingSuccessorReadiness;
@@ -606,9 +766,20 @@ pub fn Group(comptime Peer: type) type {
             };
         }
 
+        /// Bootstrap the consumer index and propagate namespace changes one
+        /// durable page at a time. The committed cursor is the retry receipt.
+        pub fn reconcileResolverNamespaces(self: *Self, owner: jobs.WorkToken) !bool {
+            const cut = try self.readWorkCut(owner);
+            var arena = std.heap.ArenaAllocator.init(self.peer.alloc);
+            defer arena.deinit();
+            const command = (try @import("service.zig").resolverNamespaceCommand(self.store, arena.allocator(), cut.group)) orelse return false;
+            try self.applyObservedWork(owner, cut, command);
+            return true;
+        }
+
         /// One bounded reconciliation round. Multiple voters may compute a
         /// plan, and only a proposal at the observed committed prefix can win.
-        pub fn reconcileRelations(self: *Self, prefer_gc: *bool, now_ns: u64) !enum { idle, working } {
+        pub fn reconcileRelations(self: *Self, prefer_gc: *bool, now_ns: u64) !enum { idle, scanning, advanced } {
             const worker = @import("relation_reconciliation_worker.zig");
             const Capture = struct {
                 store: *storage.ApplyStore,
@@ -630,46 +801,69 @@ pub fn Group(comptime Peer: type) type {
                 return error.TableTopologyProtocolUpgradeRequired;
             const required = self.topologyActivation(@max(topology_protocol.constraint_occupancy_version, if (current) |value| value.version else 0));
             const a = self.peer.alloc;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             if (current == null or !current.?.satisfies(required)) {
                 const bytes = try std.json.Stringify.valueAlloc(a, required, .{});
                 defer a.free(bytes);
-                const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .activate_topology_protocol = bytes });
-                _ = try self.waitForApplied(receipt);
-                return .working;
+                try self.applyObservedAfter(cut, .{ .activate_topology_protocol = bytes });
+                return .advanced;
             }
             const command = switch (try worker.plan(self.store, capture.work, group, required, prefer_gc.*, now_ns)) {
                 .idle => return .idle,
-                .scanning => return .working,
+                .scanning => return .scanning,
                 .command => |command| command,
             };
             const bytes = try command.encodeAlloc(a);
             defer a.free(bytes);
-            const receipt = try self.proposeAfter(cut, entropy.interface().int(u128) | 1, .{ .apply_relation_reconciliation = bytes });
-            _ = try self.waitForApplied(receipt);
+            try self.applyObservedAfter(cut, .{ .apply_relation_reconciliation = bytes });
             prefer_gc.* = command != .garbage;
-            return .working;
+            return .advanced;
         }
 
         /// Commit the exact command after the catalog service's admission
         /// checks. The receipt also covers commands that apply as no-ops.
         pub fn propose(self: *Self, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
-            return self.proposeUserAt(null, request_id, command);
+            return self.proposeUserAt(null, request_id, command, false, null);
         }
 
         /// Bind admission to the observed catalog cut. If another command
         /// advances the log, callers must observe and authorize work again.
         pub fn proposeAfter(self: *Self, cut: ReadCut, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            return self.proposeAfterObserved(null, cut, request_id, command, null);
+        }
+
+        pub fn proposeAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
+            if (owner) |token| try self.requireWorkAfter(token, cut);
+            try self.requireReadCut(cut, .historical);
+            if (command == .apply_transaction_sessions and owner == null) {
+                // Remote compares must match the exact observed projection.
+                // Plain proposals and maintenance work cannot use this path.
+                const sessions = @import("transaction_session_record.zig");
+                const change = try sessions.decode(self.peer.alloc, command.apply_transaction_sessions);
+                defer self.peer.alloc.free(change.changes);
+                var txn = try self.store.openSessionRead(self.peer.alloc, cut.group);
+                const matches = check: {
+                    defer txn.abort();
+                    break :check try sessions.matches(&txn, self.peer.alloc, cut.group, change);
+                };
+                if (!matches) return error.PrefixChanged;
+                return self.proposeObserved(cut.index, request_id, command, submitted, .{});
+            }
+            return self.proposeUserAt(cut.index, request_id, command, owner != null, submitted);
+        }
+
+        fn requireReadCut(self: *Self, cut: ReadCut, mode: enum { historical, current }) !void {
             const cfg = self.peer.log.config;
             if (cut.group != cfg.group or cut.index == 0 or
                 !std.mem.eql(u8, &cut.incarnation, &cfg.incarnation.?)) return error.WrongCatalogCut;
-            {
-                try self.peer.mutex.lock(self.peer.io);
-                defer self.peer.mutex.unlock(self.peer.io);
-                if (cut.index > self.peer.log.committed) return error.PrefixChanged;
-                if (!std.mem.eql(u8, &cut.prefix, &(try self.peer.log.prefixHash(cut.index)))) return error.WrongCatalogCut;
-            }
-            return self.proposeUserAt(cut.index, request_id, command);
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            // Fresh slot-bound proposals cannot win after a successor
+            // commits. Reject before reconstructing a historical prefix or
+            // encoding a command. Identified retries and apply waits still
+            // need the original cut even after the head advances.
+            if (cut.index > self.peer.log.committed or
+                (mode == .current and cut.index != self.peer.log.committed)) return error.PrefixChanged;
+            if (!std.mem.eql(u8, &cut.prefix, &(try self.peer.log.prefixHash(cut.index)))) return error.WrongCatalogCut;
         }
 
         const Ownership = struct {
@@ -717,13 +911,12 @@ pub fn Group(comptime Peer: type) type {
             const next: Owner = .{ .node = local, .generation = try std.math.add(u64, observed.index, 1), .previous = expected_generation };
             const bytes = next.encode();
             const prior_hash = if (observed.holder) |holder| jobs.digest(&holder.encode()) else undefined;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.proposeAt(observed.index, entropy.interface().int(u128) | 1, .{ .compare_and_set_job_state = .{
+            const index = try self.commitObservedAt(observed.index, .{ .compare_and_set_job_state = .{
                 .key = owner_key,
                 .expected_hash = if (observed.holder != null) &prior_hash else "",
                 .value = &bytes,
             } });
-            _ = try self.waitForApplied(receipt);
+            try self.applyCommitted(index);
             const installed = (try self.store.getJobState(self.peer.alloc, self.peer.log.config.group, owner_key)) orelse return error.CatalogOwnerChanged;
             defer self.peer.alloc.free(installed);
             if (!std.mem.eql(u8, installed, &bytes)) return error.CatalogOwnerChanged;
@@ -756,16 +949,16 @@ pub fn Group(comptime Peer: type) type {
                     if (!std.meta.eql(token, capture.donor.worker)) return error.RestoreStagingScopeChanged;
                     var job = (try self_group.store.loadRestoreStaging(capture.a, token.group, capture.input.plan_id)) orelse return error.RestoreStagingScopeChanged;
                     defer job.deinit();
-                    try capture.donor.requireJob(job.value, capture.input.plan_id);
+                    try capture.donor.requireJob(capture.a, job.value, capture.input.plan_id);
                     if (job.value.state == .importing) {
-                        const key = try @import("../api/restore_jobs.zig").storageKeyAlloc(capture.a, capture.donor.scope.fence.transition_id);
+                        const key = try @import("../api/restore_jobs.zig").storageKeyAlloc(capture.a, (try capture.donor.fence()).transition_id);
                         defer capture.a.free(key);
                         const checkpoint = (try self_group.store.getRestoreJobRecord(capture.a, token.group, key)) orelse return error.RestoreStagingScopeChanged;
                         defer capture.a.free(checkpoint);
                         try capture.donor.requireImportCheckpoint(capture.a, checkpoint, capture.input.plan_id);
                     }
 
-                    const fence = capture.donor.scope.fence;
+                    const fence = try capture.donor.fence();
                     const range = (try self_group.store.getRange(capture.a, token.group, fence.owner_group_id)) orelse return error.RestoreStagingScopeChanged;
                     const tables = @import("table_manager.zig");
                     defer tables.freeRange(capture.a, range);
@@ -805,14 +998,19 @@ pub fn Group(comptime Peer: type) type {
         /// An applied ownership check for local wakeups and cancellation.
         /// Starting work and publishing effects still require quorum checks.
         pub fn locallyHoldsWork(self: *Self, generation: u64) bool {
-            self.peer.mutex.lock(self.peer.io) catch return false;
+            return if (self.localWork()) |token| token.generation == generation else false;
+        }
+
+        /// Scheduling hint derived from local apply. Use a quorum cut before
+        /// reading durable work and again when publishing its effects.
+        pub fn localWork(self: *Self) ?jobs.WorkToken {
+            self.peer.mutex.lock(self.peer.io) catch return null;
             defer self.peer.mutex.unlock(self.peer.io);
-            if (self.peer.log.sealed != null or self.peer.log.raftReturnCut() != null) return false;
-            const index = self.appliedIndex(self.peer.log.config.group) catch return false;
+            if (self.peer.log.sealed != null or self.peer.log.raftReturnCut() != null) return null;
+            const index = self.appliedIndex(self.peer.log.config.group) catch return null;
             var observed: Ownership = .{ .group = self };
-            observed.open(index) catch return false;
-            const token = self.requireWork(observed) catch return false;
-            return token.generation == generation;
+            observed.open(index) catch return null;
+            return self.requireWork(observed) catch null;
         }
 
         /// Recheck the original token at the destination. A newer assignment
@@ -820,14 +1018,27 @@ pub fn Group(comptime Peer: type) type {
         pub fn publishWork(self: *Self, token: jobs.WorkToken, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
             const observed = try self.readOwnership();
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
-            return self.proposeUserAt(observed.index, request_id, command);
+            return self.proposeUserAt(observed.index, request_id, command, true, null);
         }
 
         pub fn publishWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            return self.proposeAfterObserved(token, cut, request_id, command, null);
+        }
+
+        /// This worker recovers by reading its durable state and taking a new
+        /// cut. A slot-bound proposal preserves that fence and requires no
+        /// permanent consensus receipt for an internal attempt identifier.
+        pub fn applyObservedWork(self: *Self, token: jobs.WorkToken, expected: ?ReadCut, command: storage.TransitionCommand) !void {
+            const cut = try self.readWorkCut(token);
+            if (expected) |observed| if (!std.meta.eql(cut, observed)) return error.PrefixChanged;
+            try self.validateUserProposal(cut.index, command, true);
+            try self.applyObservedAfter(cut, command);
+        }
+
+        fn requireWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut) !void {
             const observed = try self.readOwnership();
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
             if (cut.index != observed.index) return error.PrefixChanged;
-            return self.proposeAfter(cut, request_id, command);
         }
 
         /// Sessions serialize through the work owner. Bind the proposal to
@@ -848,13 +1059,40 @@ pub fn Group(comptime Peer: type) type {
             return self.proposeObserved(observed.index, request_id, command, submitted, context);
         }
 
-        fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+        fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool, submitted: ?*bool) !CommittedReceipt {
+            try self.validateUserProposal(prefix, command, owns_work);
+            return self.proposeAtObserved(prefix, request_id, command, submitted);
+        }
+
+        fn validateUserProposal(self: *Self, prefix: ?u64, command: storage.TransitionCommand, owns_work: bool) !void {
+            if (command == .remove_job_state_if_matches or
+                (command == .compare_and_set_job_state and jobs.isAgentStateKey(command.compare_and_set_job_state.key)))
+            {
+                if (!owns_work or prefix == null) return error.NotLeader;
+                if (!try self.decoderCapabilityReady(job_state_decoder_key, topology_protocol.job_state_delete_version))
+                    return error.ApplicationDecoderUnavailable;
+            }
             switch (command) {
                 .compare_and_set_job_state => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
                 .remove_job_state_if_matches => |mutation| if (reservedJobAuthorityKey(mutation.key)) return error.ReservedCatalogOwner,
+                .apply_schema_validation => |bytes| if (!owns_work and
+                    try @import("schema_validation/ledger.zig").requiresCoordinatorAuthority(self.peer.alloc, bytes)) return error.NotLeader,
+                .publish_native_replication_bootstrap,
+                .upsert_replication_source_status,
+                .claim_replication_source_cutover,
+                .seal_native_root_producer_cohort,
+                .complete_replication_source_retirement,
+                => if (!owns_work or prefix == null) return error.NotLeader,
                 else => {},
             }
-            return self.proposeAt(prefix, request_id, command);
+        }
+
+        /// A successful enrollment advances the prefix. The worker must
+        /// revalidate its original authority before observing the job row.
+        pub fn ensureJobStateReadyAt(self: *Self, cut: ReadCut) !bool {
+            const version = topology_protocol.job_state_delete_version;
+            if (try self.decoderCapabilityReady(job_state_decoder_key, version)) return false;
+            return self.enrollDecoderCapabilityAt(cut, job_state_decoder_key, version);
         }
 
         fn decoderCapability(self: *const Self, version: u16) [74]u8 {
@@ -889,6 +1127,22 @@ pub fn Group(comptime Peer: type) type {
             return self.enrollDecoderCapabilityAt(cut, raft_restore_placement_key, topology_protocol.quepaxa_raft_restore_placement_version);
         }
 
+        /// The hidden owner must be placeable after the admitting voter
+        /// stops. Persist the decoder cohort before reserving the child.
+        pub fn ensureHiddenFkPlacementReady(self: *Self) !void {
+            const backend = self.initial_placement_backend orelse return;
+            const version = hiddenFkPlacementVersion(backend);
+            if (try self.decoderCapabilityReady(hidden_fk_placement_key, version)) return;
+            _ = try self.enrollDecoderCapabilityAt(try self.readCut(), hidden_fk_placement_key, version);
+        }
+
+        fn hiddenFkPlacementVersion(backend: placement.Backend) u16 {
+            return switch (backend) {
+                .raft => topology_protocol.quepaxa_raft_fk_placement_version,
+                .quepaxa => hidden_placement_decoder_version,
+            };
+        }
+
         /// Enroll the voter set before starting irreversible source finalization.
         /// Publication can then proceed on the surviving decoder quorum.
         pub fn ensureSplitCutoverReady(self: *Self, source_epoch: ?u64, voters: usize) !void {
@@ -906,6 +1160,12 @@ pub fn Group(comptime Peer: type) type {
             _ = try self.enrollDecoderCapabilityAt(try self.readCut(), key, version);
         }
 
+        pub fn ensureUnpublishedFkCancelReady(self: *Self) !void {
+            const version = topology_protocol.quepaxa_unpublished_fk_cancel_version;
+            if (try self.decoderCapabilityReady(unpublished_fk_cancel_decoder_key, version)) return;
+            _ = try self.enrollDecoderCapabilityAt(try self.readCut(), unpublished_fk_cancel_decoder_key, version);
+        }
+
         fn enrollDecoderCapabilityAt(self: *Self, cut: ReadCut, key: []const u8, version: u16) !bool {
             const cfg = self.peer.log.config;
             const a = self.peer.alloc;
@@ -920,13 +1180,12 @@ pub fn Group(comptime Peer: type) type {
             }
             try self.peer.requireDecoderVersion(version);
             const previous_digest = if (previous) |bytes| jobs.digest(bytes) else undefined;
-            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            const receipt = try self.proposeAt(cut.index, entropy.interface().int(u128) | 1, .{ .compare_and_set_job_state = .{
+            const index = try self.commitObservedAfter(cut, .{ .compare_and_set_job_state = .{
                 .key = key,
                 .expected_hash = if (previous != null) &previous_digest else "",
                 .value = &expected,
             } });
-            _ = try self.waitForApplied(receipt);
+            try self.applyCommitted(index);
             if (!try self.decoderCapabilityReady(key, version)) return error.ApplicationDecoderUnavailable;
             return true;
         }
@@ -937,16 +1196,12 @@ pub fn Group(comptime Peer: type) type {
             try self.peer.requireDecoderQuorum(topology_protocol.consensus_proof_version);
         }
 
-        fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
-            if (command == .apply_transaction_sessions) return error.NotLeader;
-            return self.proposeObserved(prefix, request_id, command, null, .{});
-        }
-
-        fn proposeObserved(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool, context: @import("antfly_local_sources").api_operation.RequestContext) !CommittedReceipt {
-            if (request_id == activation_request or command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
+        fn encodeProposalAt(self: *Self, prefix: ?u64, command: storage.TransitionCommand) ![]u8 {
+            if (command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
             try storage.validateTransitionCommandDataGroupIds(command);
+            try storage.raft_apply_store.validateRetirementProposal(self.peer.alloc, command);
             const merge_work: ?jobs.WorkToken = switch (command) {
                 .admit_online_merge => |admission| admission.work orelse return error.NotLeader,
                 .compare_and_set_online_merge => |update| update.work orelse return error.NotLeader,
@@ -957,9 +1212,18 @@ pub fn Group(comptime Peer: type) type {
                 const observed = try self.readOwnership();
                 if (!std.meta.eql(work, try self.requireWork(observed))) return error.NotLeader;
                 if (prefix.? != observed.index) return error.PrefixChanged;
-                const version = topology_protocol.quepaxa_online_merge_work_version;
-                if (!try self.decoderCapabilityReady(online_merge_work_decoder_key, version)) return error.ApplicationDecoderUnavailable;
-                try self.peer.requireDecoderQuorum(version);
+                const work_version = topology_protocol.quepaxa_online_merge_work_version;
+                if (!try self.decoderCapabilityReady(online_merge_work_decoder_key, work_version)) return error.ApplicationDecoderUnavailable;
+                const dag_decoder = switch (command) {
+                    .admit_online_merge => |admission| admission.next.dagDecoderVersion(),
+                    .compare_and_set_online_merge => |update| update.next.dagDecoderVersion(),
+                    else => unreachable,
+                };
+                const version = dag_decoder orelse work_version;
+                if (command == .admit_online_merge and dag_decoder != null)
+                    try self.peer.requireDecoderVersion(version)
+                else
+                    try self.peer.requireDecoderQuorum(version);
             }
             if (command == .activate_topology_protocol) {
                 var parsed = try std.json.parseFromSlice(topology_protocol.Activation, self.peer.alloc, command.activate_topology_protocol, .{});
@@ -969,6 +1233,46 @@ pub fn Group(comptime Peer: type) type {
                     const decoder = catalogDecoderVersion(activation.version) orelse return error.ApplicationDecoderUnavailable;
                     if (prefix == null or !std.meta.eql(activation, self.topologyActivation(activation.version))) return error.WrongCatalogCut;
                     try self.peer.requireDecoderVersion(decoder);
+                }
+            }
+            if (preparedCatalogDecoder(command)) |decoder| {
+                if (prefix == null) return error.WrongCatalogCut;
+                const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(decoder))) return error.ApplicationDecoderUnavailable;
+            }
+            const index_wire = @import("schema_reader_wire.zig");
+            const index_decoder: u16 = switch (command) {
+                .complete_relational_index_source, .accept_relational_index_delivery => |bytes| index_wire.indexDeliveryDecoderVersion(bytes),
+                .ack_relational_index_publication => |bytes| if (index_wire.indexOwnerAckDecoderVersion(bytes) > table_topology_version) index_wire.indexOwnerAckDecoderVersion(bytes) else 0,
+                else => 0,
+            };
+            if (index_decoder != 0) {
+                if (prefix == null) return error.WrongCatalogCut;
+                const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
+                if (!active.satisfies(self.topologyActivation(index_decoder))) return error.ApplicationDecoderUnavailable;
+            }
+            if (command == .apply_sql_prepared_transaction) {
+                const wire = @import("schema_reader_wire.zig");
+                const version: u16 = if (wire.requiresGraphUnadmittedAbort(command.apply_sql_prepared_transaction))
+                    topology_protocol.graph_unadmitted_abort_version
+                else if (wire.requiresGraphRequestReceipt(command.apply_sql_prepared_transaction))
+                    graph_receipt_topology_version
+                else
+                    0;
+                if (version != 0) {
+                    if (prefix == null) return error.WrongCatalogCut;
+                    const active = (try self.store.topologyActivation(cfg.group)) orelse return error.ApplicationDecoderUnavailable;
+                    if (!active.satisfies(self.topologyActivation(version))) return error.ApplicationDecoderUnavailable;
+                }
+            }
+            if (command == .apply_fk_initial_create) {
+                const header = try std.json.parseFromSlice(struct { action: []const u8 }, self.peer.alloc, command.apply_fk_initial_create, .{ .ignore_unknown_fields = true });
+                defer header.deinit();
+                if (std.mem.eql(u8, header.value.action, "cancel_unpublished")) {
+                    if (prefix == null) return error.WrongCatalogCut;
+                    const version = topology_protocol.quepaxa_unpublished_fk_cancel_version;
+                    if (!try self.decoderCapabilityReady(unpublished_fk_cancel_decoder_key, version)) return error.ApplicationDecoderUnavailable;
+                    try self.peer.requireDecoderQuorum(version);
                 }
             }
             if (command == .apply_initial_placements) {
@@ -986,7 +1290,13 @@ pub fn Group(comptime Peer: type) type {
                 }
                 if (decoded.value.fk_reservation != null) {
                     if (prefix == null) return error.WrongCatalogCut;
-                    try self.peer.requireDecoderVersion(hidden_placement_decoder_version);
+                    const backend: placement.Backend = if (decoded.value.placements[0].record.bootstrap_mode == .empty) .raft else .quepaxa;
+                    const version = hiddenFkPlacementVersion(backend);
+                    if (try self.decoderCapabilityReady(hidden_fk_placement_key, version)) {
+                        try self.peer.requireDecoderQuorum(version);
+                    } else {
+                        try self.peer.requireDecoderVersion(version);
+                    }
                 }
                 if (decoded.value.restore_reservation != null) {
                     if (prefix == null) return error.WrongCatalogCut;
@@ -1048,7 +1358,7 @@ pub fn Group(comptime Peer: type) type {
                 // Before sealing, every catalog replica must understand the
                 // additional durable identity. Plain routed plans retain
                 // the existing quorum-only admission and wire encoding.
-                if (parsed.value.fk_reservation != null or parsed.value.restore_reservation != null)
+                if (parsed.value.fk_reservation != null or parsed.value.restore_origin != null or parsed.value.split_reservation != null)
                     try self.peer.requireDecoderVersion(topology_protocol.quepaxa_generation_successor_version)
                 else
                     try self.requireSuccessorDecoder();
@@ -1065,14 +1375,101 @@ pub fn Group(comptime Peer: type) type {
                 try self.requireSuccessorDecoder();
             }
             const encoded = try storage.encodeTransitionCommand(self.peer.alloc, command);
-            defer self.peer.alloc.free(encoded);
+            errdefer self.peer.alloc.free(encoded);
             if (command == .apply_table_topology and encoded.len > topology_protocol.max_transition_command_bytes) return error.MetadataTopologyCommandTooLarge;
+            return encoded;
+        }
+
+        /// Report retries recover their cursor or baseline progress from
+        /// the projection. Use the committed cut only to wait for local apply.
+        pub fn commitStoreReportAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !ReadCut {
+            switch (command) {
+                .apply_store_report_baseline, .apply_store_report_update, .upsert_store, .upsert_store_heartbeat => {},
+                else => return error.InvalidStoreReportCommand,
+            }
+            return self.cutAt(try self.commitObservedAfter(cut, command));
+        }
+
+        pub fn applyStoreReportThrough(self: *Self, cut: ReadCut) !void {
+            try self.requireReadCut(cut, .historical);
+            try self.applyCommitted(cut.index);
+        }
+
+        pub fn publishSecretAfter(self: *Self, cut: ReadCut, encoded: []const u8) !void {
+            const index = try self.commitObservedAfter(cut, .{ .publish_secret_collection = encoded });
+            self.applyCommitted(index) catch return error.OutcomeUnknown;
+        }
+
+        fn applyObservedAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !void {
+            try self.applyCommitted(try self.commitObservedAfter(cut, command));
+        }
+
+        /// Only for internal transitions whose caller recovers by inspecting
+        /// durable catalog state and taking a fresh cut. No request receipt
+        /// is issued for a slot-bound command.
+        fn commitObservedAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !u64 {
+            try self.requireReadCut(cut, .current);
+            return self.commitObservedAt(cut.index, command);
+        }
+
+        fn commitObservedAt(self: *Self, prefix: u64, command: storage.TransitionCommand) !u64 {
+            const encoded = try self.encodeProposalAt(prefix, command);
+            defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            if (submitted) |sent| {
-                try context.ensureActive();
-                sent.* = true;
-            }
+            return self.peer.submitSlotBoundAfter(prefix, random.int(u64), encoded, random, self.max_rounds);
+        }
+
+        /// A journaled proposal generates a new nonce on every invocation.
+        /// A locally committed successor therefore rules out this attempt.
+        /// A busy voter or a negative answer proves nothing. Submission must
+        /// still check the prefix under the mutation lock. Identified retries
+        /// must instead consult the original consensus receipt.
+        pub fn journaledCutSuperseded(self: *Self, cut: ReadCut) bool {
+            if (!self.peer.mutex.tryLock()) return false;
+            defer self.peer.mutex.unlock(self.peer.io);
+            const log = self.peer.log;
+            return cut.index != 0 and cut.index < log.committed and cut.group == log.config.group and
+                std.meta.eql(log.config.incarnation, @as(?[32]u8, cut.incarnation));
+        }
+
+        /// The state machine journals the public operation's identity and
+        /// outcome. The consensus receipt only identifies its executing slot.
+        pub fn proposeJournaledAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !CommittedReceipt {
+            return self.proposeJournaledAfterObserved(cut, command, null);
+        }
+
+        pub fn proposeJournaledAfterObserved(self: *Self, cut: ReadCut, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
+            try self.requireReadCut(cut, .current);
+            if (command == .apply_transaction_sessions) return error.NotLeader;
+            const encoded = try self.encodeProposalAt(cut.index, command);
+            defer self.peer.alloc.free(encoded);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            const nonce = random.int(u64);
+            if (submitted) |observed| observed.* = true;
+            const index = try self.peer.submitSlotBoundAfter(cut.index, nonce, encoded, random, self.max_rounds);
+            const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), encoded);
+            return self.captureReceipt(index, null, value);
+        }
+
+        fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            return self.proposeAtObserved(prefix, request_id, command, null);
+        }
+
+        fn proposeAtObserved(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
+            if (command == .apply_transaction_sessions) return error.NotLeader;
+            return self.proposeObserved(prefix, request_id, command, submitted, .{});
+        }
+
+        fn proposeObserved(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool, context: @import("antfly_local_sources").api_operation.RequestContext) !CommittedReceipt {
+            if (request_id == activation_request) return error.ReservedCatalogActivation;
+            const encoded = try self.encodeProposalAt(prefix, command);
+            defer self.peer.alloc.free(encoded);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            try context.ensureActive();
+            if (submitted) |observed| observed.* = true;
             const index = if (prefix) |cut|
                 self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds) catch |err| {
                     // PrefixChanged proves a different command won this slot.
@@ -1083,6 +1480,11 @@ pub fn Group(comptime Peer: type) type {
                 }
             else
                 try self.peer.submit(request_id, encoded, random, self.max_rounds);
+            return self.captureReceipt(index, request_id, Log.digest(request_id, encoded));
+        }
+
+        fn captureReceipt(self: *Self, index: u64, request_id: ?u128, value: u256) !CommittedReceipt {
+            const cfg = self.peer.log.config;
             try self.peer.mutex.lock(self.peer.io);
             defer self.peer.mutex.unlock(self.peer.io);
             return .{
@@ -1090,7 +1492,7 @@ pub fn Group(comptime Peer: type) type {
                 .incarnation = cfg.incarnation.?,
                 .index = index,
                 .request_id = request_id,
-                .value = @TypeOf(self.peer.log.*).digest(request_id, encoded),
+                .value = value,
                 .prefix = try self.peer.log.prefixHash(index),
             };
         }
@@ -1105,9 +1507,14 @@ pub fn Group(comptime Peer: type) type {
                 _ = try self.readBarrier();
                 if (!try self.hasReceipt(receipt)) return error.CatalogReceiptUnavailable;
             }
-            try self.peer.applyThrough(receipt.index, self, self.max_entries);
-            try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            try self.applyCommitted(receipt.index);
             return .{ .applied_index = receipt.index };
+        }
+
+        fn applyCommitted(self: *Self, index: u64) !void {
+            const cfg = self.peer.log.config;
+            try self.peer.applyThrough(index, self, self.max_entries);
+            try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
         }
 
         fn hasReceipt(self: *Self, receipt: CommittedReceipt) !bool {
@@ -1115,12 +1522,61 @@ pub fn Group(comptime Peer: type) type {
             defer self.peer.mutex.unlock(self.peer.io);
             const log = self.peer.log;
             if (receipt.index > log.committed) return false;
-            const index = log.receipt(receipt.request_id, receipt.value) catch |err| switch (err) {
-                error.RequestConflict => return error.WrongCatalogReceipt,
-                else => return err,
-            };
-            if (index != receipt.index or !std.mem.eql(u8, &receipt.prefix, &(try log.prefixHash(receipt.index)))) return error.WrongCatalogReceipt;
+            if (receipt.request_id) |request_id| {
+                const index = log.receipt(request_id, receipt.value) catch |err| switch (err) {
+                    error.RequestConflict => return error.WrongCatalogReceipt,
+                    else => return err,
+                };
+                if (index != receipt.index) return error.WrongCatalogReceipt;
+            } else if (!try log.matchesCommittedSlotBound(receipt.index, receipt.value)) return error.WrongCatalogReceipt;
+            if (!std.mem.eql(u8, &receipt.prefix, &(try log.prefixHash(receipt.index)))) return error.WrongCatalogReceipt;
             return true;
+        }
+
+        pub fn exportSnapshot(self: *Self, a: std.mem.Allocator) ![]u8 {
+            return metadata_snapshot.exportSnapshot(self, a);
+        }
+
+        pub const CompactedWal = struct {
+            cut: @FieldType(Log.Compaction, "snapshot"),
+            compaction: Log.Compaction,
+            source_lsn: u64,
+        };
+
+        /// Build a private WAL generation with receipts intact. The caller
+        /// must keep the source voter open during staging. Before publishing
+        /// the checkpoint and candidate together, stop voting and verify
+        /// that the source WAL still ends at the captured LSN.
+        pub fn stageCompactedWal(self: *Self, destination: anytype, encoded_snapshot: []const u8) !CompactedWal {
+            const cfg = self.peer.log.config;
+            const key = cfg.peerKey(self.peer.config.key);
+            const snapshot = try metadata_snapshot.Snapshot.open(encoded_snapshot, cfg.group, key);
+            const compaction: Log.Compaction = .{
+                .snapshot = .{ .index = snapshot.index, .hash = snapshot.prefix },
+                .key = key,
+            };
+            const pinned = pinned: {
+                try self.peer.mutex.lock(self.peer.io);
+                defer self.peer.mutex.unlock(self.peer.io);
+                if (try self.appliedIndex(cfg.group) < snapshot.index or
+                    !std.meta.eql(snapshot.prefix, try self.peer.log.prefixHash(snapshot.index))) return error.WrongApplicationHistory;
+                const prior: ?Log.Compaction = if (self.peer.log.compacted_snapshot) |anchor|
+                    .{ .snapshot = anchor, .key = key }
+                else
+                    null;
+                break :pinned try self.peer.log.pinVoterRewrite(prior);
+            };
+            var rewrite = try pinned.prepare(self.peer.alloc, destination, compaction);
+            defer rewrite.deinit();
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            try rewrite.finish(self.peer.log);
+            try destination.sync(true);
+            return .{ .cut = pinned.cut, .compaction = compaction, .source_lsn = self.peer.log.store.last_lsn };
+        }
+
+        pub fn installSnapshot(self: *Self, bytes: []const u8) !void {
+            try metadata_snapshot.installSnapshot(self, bytes);
         }
 
         pub fn appliedIndex(self: *Self, group: u64) !u64 {
@@ -1128,16 +1584,16 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn applyEntry(self: *Self, entry: anytype) !void {
-            const command = adapter.committedEntry(entry);
-            if (command.index == 1) {
+            const command = adapter.commandBytes(entry);
+            if (entry.slot.index == 1) {
                 if (entry.content.request != activation_request) return error.InvalidCatalogActivation;
                 const activation = try storage.encodeTransitionCommand(self.peer.alloc, .{ .initialize_metadata_incarnation = self.peer.log.config.incarnation.? });
                 defer self.peer.alloc.free(activation);
-                if (!std.mem.eql(u8, command.data, activation)) return error.InvalidCatalogActivation;
+                if (!std.mem.eql(u8, command, activation)) return error.InvalidCatalogActivation;
             }
-            const bytes = try sm.encodeCommittedEntries(self.peer.alloc, &.{command});
+            const bytes = try application.encodeSingleCommand(self.peer.alloc, entry.slot.configuration, entry.slot.index, command);
             defer self.peer.alloc.free(bytes);
-            try applyVerifiedBatch(self.peer.log, self.store, .{ .group_id = entry.slot.group, .commit_index = command.index, .entries_bytes = bytes });
+            try applyVerifiedBatch(self.peer.log, self.store, .{ .group_id = entry.slot.group, .commit_index = entry.slot.index, .entries_bytes = bytes });
         }
     };
 }
@@ -1164,9 +1620,14 @@ pub fn Voter(comptime Peer: type) type {
             if (!std.meta.eql(log.config, genesis.config)) return error.InvalidReplicaEnrollment;
             if (genesis.pending and log.store.last_lsn != 1) return error.ReplicaAlreadyParticipated;
             self.peer = .{ .io = genesis.io, .alloc = a, .log = log, .transport = executor, .config = config };
+            self.peer.config.batch_read_probes = true;
             self.peer.config.read_capabilities = sql_cast_and_routine_reads;
             self.catalog = try Group(Peer).open(&self.peer, store, if (genesis.pending) .enroll else .recover);
             try store.ensureDerivedCatalogIndexes(log.config.group);
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.catalog.embedding_activity_cache.deinit(self.peer.alloc);
         }
 
         pub fn mount(self: *Self, genesis: *Genesis, router: anytype) !@TypeOf(router.*).Registration {

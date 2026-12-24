@@ -27,6 +27,7 @@ const Context = @import("antfly_local_sources").api_operation.RequestContext;
 const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
 pub const Policy = struct {
     denied: bool = false,
+    topology_epoch: u64 = 1,
     pub fn authorizeRoot(self: *@This(), _: control.State, _: control.Namespace, request: Request) !void {
         try request.ensureActive();
         if (self.denied) return error.TestDenied;
@@ -35,6 +36,12 @@ pub const Policy = struct {
         try std.testing.expectEqualStrings("docs", table);
         try std.testing.expectEqual(@as(u64, 7), route.table_id);
         try std.testing.expectEqual(namespace, state.roots[0].namespace);
+    }
+    pub fn resolveRootFence(self: *@This(), state: control.State, namespace: control.Namespace, frozen: metadata.CatalogRouteFence, table: []const u8, request: Request) !metadata.CatalogRouteFence {
+        try self.validateRoot(state, namespace, frozen, table, request);
+        var route = frozen;
+        route.topology_epoch = self.topology_epoch;
+        return route;
     }
     pub fn newAttempt(_: *@This(), _: control.State, _: control.Namespace, _: Request) !control.Id {
         var actor: control.Id = undefined;
@@ -52,6 +59,7 @@ const Root = struct {
     svc: *fixture.Service,
     submits: usize = 0,
     recoveries: usize = 0,
+    topology_epoch: u64 = 1,
     cancel_after: ?*bool = null,
     fn port(self: *@This()) operations.Port {
         return .{ .ptr = self, .execute_fn = execute };
@@ -59,6 +67,7 @@ const Root = struct {
     fn execute(raw: *anyopaque, _: A, route: metadata.CatalogRouteFence, table: []const u8, input: operations.wire.Request, _: Context) !operations.wire.Response {
         const self: *@This() = @ptrCast(@alignCast(raw));
         try std.testing.expectEqual(@as(u64, 17), route.route.group_id);
+        try std.testing.expectEqual(self.topology_epoch, route.topology_epoch);
         try std.testing.expectEqualStrings("docs", table);
         if (input.operation == .submit) {
             self.submits += 1;
@@ -256,9 +265,14 @@ fn recoverProgress(a: A, kind: enum { renew, acknowledge }) !void {
     svc.lose_ack_at = null;
     var interrupted = try svc.load(a);
     defer interrupted.deinit();
-    const sequence = interrupted.value.roots[0].pending_control.?.sequence;
-    const result = try driver.resumeProgress(&svc, &policy, root.port(), a, svc.id, item.namespace, sequence, Request{});
+    const pending = interrupted.value.roots[0].pending_control.?;
+    // A split changes routing while an exact acknowledgment or renewal is
+    // still dispatching. Keep the durable identity and refresh only the fence.
+    policy.topology_epoch = 2;
+    root.topology_epoch = 2;
+    const result = try driver.resumeProgress(&svc, &policy, root.port(), a, svc.id, item.namespace, pending.sequence, Request{});
     try std.testing.expectEqual(.settled, result.status);
+    try std.testing.expectEqual(pending.digest, result.acceptance.?.request_digest);
     try std.testing.expectEqual(@as(usize, 2), root.submits);
     var renewed = try svc.load(a);
     defer renewed.deinit();

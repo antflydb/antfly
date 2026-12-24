@@ -106,13 +106,18 @@ pub const Source = struct {
     integrity: ?IntegrityBinding = null,
     artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
     provenance_required: bool = false,
+    dag_enrollment: ?@import("artifact_inventory.zig").DagMergeEnrollment = null,
+
+    pub fn nativeJsonSkipField(self: Source, comptime field: []const u8) bool {
+        return (comptime std.mem.eql(u8, field, "dag_enrollment")) and self.dag_enrollment == null;
+    }
 
     pub fn jsonStringify(self: @This(), stream: anytype) !void {
         try @import("relational/integrity/json.zig").write(self, stream);
     }
 
     pub fn eql(a: Source, b: Source) bool {
-        return a.namespace.eql(b.namespace) and a.applied_index == b.applied_index and std.mem.eql(u8, &a.pin_digest, &b.pin_digest) and std.meta.eql(a.retention, b.retention) and std.meta.eql(a.integrity, b.integrity) and std.meta.eql(a.artifact_catalog, b.artifact_catalog) and a.provenance_required == b.provenance_required;
+        return a.namespace.eql(b.namespace) and a.applied_index == b.applied_index and std.mem.eql(u8, &a.pin_digest, &b.pin_digest) and std.meta.eql(a.retention, b.retention) and std.meta.eql(a.integrity, b.integrity) and std.meta.eql(a.artifact_catalog, b.artifact_catalog) and a.provenance_required == b.provenance_required and std.meta.eql(a.dag_enrollment, b.dag_enrollment);
     }
     pub fn validate(self: Source) !void {
         if (self.namespace.table_id == 0 or self.namespace.shard_id == 0 or self.namespace.range_id == 0 or
@@ -121,6 +126,29 @@ pub const Source = struct {
         if (self.artifact_catalog) |binding| if (!binding.valid() or self.retention == null) return error.InvalidMergePage;
         if (self.integrity) |binding| if (self.retention == null or std.mem.allEqual(u8, &binding.catalog_digest, 0) or std.mem.allEqual(u8, &binding.generation_set, 0)) return error.InvalidMergePage;
         if (self.provenance_required and self.retention == null) return error.InvalidMergePage;
+        if (self.dag_enrollment) |enrollment| {
+            if (!enrollment.valid() or self.artifact_catalog == null or !self.artifact_catalog.?.supportsProducerWitnesses())
+                return error.InvalidMergePage;
+        }
+    }
+
+    pub fn requireDagReceiver(self: Source, alloc: std.mem.Allocator, txn: anytype, transition_id: u64, receiver: Namespace, check: @import("artifact_inventory.zig").DagMergeCatalogCheck) !void {
+        const expected = self.dag_enrollment orelse return;
+        const inventory = @import("artifact_inventory.zig");
+        const namespaces = @import("online_source_contract.zig");
+        const target = namespaces.namespaceBytes(receiver);
+        if (transition_id == 0 or self.namespace.eql(receiver) or !expected.matchesMerge(self.namespace, receiver))
+            return error.OnlineSourceScopeChanged;
+        const observed = inventory.dagMergeEnrollmentForTransition(alloc, txn, target, transition_id, namespaces.namespaceBytes(self.namespace), target, check) catch |err| switch (err) {
+            error.GraphConstraintBusy,
+            error.GraphConstraintNotReady,
+            error.GraphConstraintOwnerChanged,
+            error.GraphConstraintRevisionChanged,
+            error.InvalidArtifactCatalogCommand,
+            => return error.OnlineSourceScopeChanged,
+            else => return err,
+        };
+        if (!std.meta.eql(observed, self.dag_enrollment)) return error.OnlineSourceScopeChanged;
     }
 };
 
@@ -133,12 +161,20 @@ pub const Tail = union(enum) {
         /// SHA-256 of the complete immutable retained frame, not its fragment.
         frame_digest: Digest,
     },
-    finish: struct {
+    finish: Finish,
+
+    pub const Finish = struct {
         through_sequence: u64,
         applied_index: u64,
-        /// Authenticated source cut/barrier proof. This contract never issues it.
+        /// The final cut observed at the donor's ordered fence.
         cut_digest: Digest,
-    },
+        /// The receiver's proof that no imported witness remains unadopted.
+        adoption_end: ?Digest = null,
+
+        pub fn nativeJsonSkipField(self: Finish, comptime field: []const u8) bool {
+            return (comptime std.mem.eql(u8, field, "adoption_end")) and self.adoption_end == null;
+        }
+    };
 };
 
 pub const Command = struct {
@@ -211,6 +247,11 @@ pub const Progress = struct {
     /// Historic donor evidence is present but has no receiver-local
     /// certificate yet. It cannot be treated as completed producer work.
     provenance_pending: bool = false,
+    adoption_end: ?Digest = null,
+
+    pub fn nativeJsonSkipField(self: Progress, comptime field: []const u8) bool {
+        return (comptime std.mem.eql(u8, field, "adoption_end")) and self.adoption_end == null;
+    }
 
     pub fn jsonStringify(self: @This(), stream: anytype) !void {
         try @import("relational/integrity/json.zig").write(self, stream);
@@ -228,8 +269,12 @@ pub const Progress = struct {
         if (self.assembly) |assembly| if ((self.version != 3 and self.version != 4) or assembly.next_offset == 0 or assembly.next_offset % chunk_bytes != 0 or
             assembly.next_offset >= max_row_bytes or std.mem.allEqual(u8, &assembly.transfer_digest, 0) or (self.phase != .rows and self.phase != .tail and self.phase != .artifacts)) return error.InvalidMergePage;
         if (self.provenance_pending and (!self.source.provenance_required or self.phase == .complete)) return error.InvalidMergePage;
-        if (self.source.provenance_required and !self.provenance_pending) return error.InvalidMergePage;
+        if (self.source.provenance_required != (self.provenance_pending or self.adoption_end != null)) return error.InvalidMergePage;
+        if (self.adoption_end) |proof| if (self.phase != .complete or std.mem.allEqual(u8, &proof, 0)) return error.InvalidMergePage;
         try self.source.validate();
+        if (self.source.dag_enrollment) |enrollment| {
+            if (!enrollment.matchesMerge(self.source.namespace, self.receiver_namespace)) return error.InvalidMergePage;
+        }
         if (self.source.retention) |retention| {
             if (self.tail_sequence < retention.after_sequence or self.tail_offset > self.tail_total_effects or
                 self.tail_total_effects > 65536 or (self.tail_offset != 0 and std.mem.allEqual(u8, &self.tail_frame_digest, 0))) return error.InvalidMergePage;
@@ -289,6 +334,12 @@ pub fn commandDigest(request: anytype) Digest {
         hash.update(&binding.semantic_digest);
         hashCount(&hash, binding.effect_protocol);
     }
+    if (command.source.dag_enrollment) |enrollment| {
+        bytes(&hash, "dag-merge-enrollment-v1");
+        hash.update(&enrollment.authority_namespace);
+        hashCount(&hash, enrollment.domain_count);
+        hash.update(&enrollment.digest);
+    }
     if (command.source.retention) |retention| {
         bytes(&hash, "retained-tail-v1");
         hashCount(&hash, retention.epoch);
@@ -322,6 +373,10 @@ pub fn commandDigest(request: anytype) Digest {
             hashCount(&hash, finish.through_sequence);
             hashCount(&hash, finish.applied_index);
             hash.update(&finish.cut_digest);
+            if (finish.adoption_end) |proof| {
+                bytes(&hash, "adoption-end-v1");
+                hash.update(&proof);
+            }
         },
     };
     if (command.chunk) |chunk| {
@@ -572,7 +627,8 @@ pub fn validateRequest(request: anytype) !void {
                 std.mem.allEqual(u8, &fragment.frame_digest, 0)) return error.InvalidMergePage;
         },
         .finish => |finish| if (!command.exhausted or count != 0 or finish.applied_index < command.source.applied_index or
-            std.mem.allEqual(u8, &finish.cut_digest, 0)) return error.InvalidMergePage,
+            std.mem.allEqual(u8, &finish.cut_digest, 0) or
+            (if (finish.adoption_end) |proof| !command.source.provenance_required or std.mem.allEqual(u8, &proof, 0) else false)) return error.InvalidMergePage,
     };
     var size: usize = 0;
     var previous = command.after;
@@ -692,6 +748,30 @@ pub fn checkpointPlan(prior: anytype, next: anytype, checkpoint: anytype, progre
     return .unchanged;
 }
 
+/// Recheck the live receiver catalog under ordered apply on admission and
+/// before publishing any exact-attempt cutover receipt.
+pub fn requireDagCheckpoint(alloc: std.mem.Allocator, txn: anytype, checkpoint: anytype, progress: ?Progress, receiver: Namespace, check: @import("artifact_inventory.zig").DagMergeCatalogCheck) !void {
+    if (checkpoint.page_source) |source| {
+        try source.requireDagReceiver(alloc, txn, checkpoint.transition_id, receiver, check);
+    }
+    if (checkpoint.kind != .bootstrap_complete and checkpoint.kind != .finalize and checkpoint.kind != .qualify_cutover) return;
+    const current = progress orelse return;
+    if (!current.matches(.{
+        .transition_id = checkpoint.transition_id,
+        .donor_group_id = checkpoint.donor_group_id,
+        .receiver_group_id = checkpoint.receiver_group_id,
+        .identity_namespace = receiver,
+        .copy_attempt = checkpoint.copy_attempt,
+    })) return;
+    if (checkpoint.kind == .qualify_cutover) {
+        if (current.source.dag_enrollment) |enrollment| {
+            if (enrollment.authority().eql(current.source.namespace))
+                return @import("artifact_inventory.zig").requireDagReceiverPublication(txn, current.transition_id, enrollment);
+        }
+    }
+    try current.source.requireDagReceiver(alloc, txn, current.transition_id, receiver, check);
+}
+
 pub fn validateRange(alloc: std.mem.Allocator, state: anytype, request: anytype) !void {
     const merged = state.merged_range orelse return error.InvalidMergeState;
     if (request.merge_page.?.chunk) |chunk| {
@@ -801,7 +881,10 @@ pub fn plan(progress: Progress, request: anytype) !Plan {
                 }
             },
             .finish => |finish| {
-                if (next.provenance_pending) return error.OnlineMergeProvenanceAdoptionRequired;
+                if (next.provenance_pending and finish.adoption_end == null)
+                    return error.OnlineMergeProvenanceAdoptionRequired;
+                next.provenance_pending = false;
+                next.adoption_end = finish.adoption_end;
                 if (progress.tail_offset != 0 or finish.through_sequence != progress.tail_sequence) return error.MergePageSequenceGap;
                 next.final_applied_index = finish.applied_index;
                 next.final_cut_digest = finish.cut_digest;

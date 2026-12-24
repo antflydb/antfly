@@ -46,7 +46,7 @@ from conftest import (
 from helpers import wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
-from process_lifecycle import quepaxa_metadata_worker
+from process_lifecycle import metadata_quorum_leader_id, quepaxa_metadata_worker
 
 MULTI_SHARD_WRITE_ROUTE_TIMEOUT_S = 120.0
 DATA_NODE_REGISTRATION_TIMEOUT_S = 180.0
@@ -870,6 +870,7 @@ class MultiNodeScalingCluster:
         *,
         initial_data_node_count: int = 5,
         max_shard_size_bytes: int = 0,
+        manual_merges: bool = False,
         startup_deadline_at: float | None = None,
         tick_ms: int | None = 25,
         backend: str = "raft",
@@ -896,6 +897,7 @@ class MultiNodeScalingCluster:
             prefix="antfly-zig-scaling-e2e-", dir=root_parent
         )
         self.root = Path(self.tempdir.name)
+        self.manual_merges = manual_merges
         self.max_shard_size_bytes = max_shard_size_bytes
         self.tick_ms = tick_ms
         self.startup_deadline = (
@@ -1000,6 +1002,9 @@ class MultiNodeScalingCluster:
                 "local": {"base_dir": str(self.root / "config-storage")},
             },
         }
+        if self.manual_merges:
+            config["disable_shard_alloc"] = True
+            config["min_shard_merge_age_millis"] = 0
         self.config_path.write_text(json.dumps(config), encoding="utf-8")
 
     def _open_log(self, name: str) -> Any:
@@ -1090,6 +1095,16 @@ class MultiNodeScalingCluster:
             assert self.metadata_procs[index].poll() is not None
             self.metadata_procs[index] = self._start_metadata_node(index, recover=True)
         self._wait_for_metadata_nodes(indices)
+
+    def recover_data_nodes(self, node_ids: set[int]) -> None:
+        nodes = [node for node in self.data_nodes if int(node["id"]) in node_ids]
+        assert len(nodes) == len(node_ids)
+        for node in nodes:
+            assert self.data_proc_by_node_id[int(node["id"])].poll() is not None
+            self._start_data_node(node)
+        self._wait_for_data_nodes_http(
+            nodes, public_api=True, max_timeout_s=60.0, label="Recovered data node"
+        )
 
     def _start(self) -> None:
         metadata = range(len(self.metadata_nodes))
@@ -1511,7 +1526,12 @@ class MultiNodeScalingCluster:
             registered_on_all_metadata_nodes, timeout_s=timeout_s, interval_s=0.5
         )
 
-    def create_table(self, table_name: str, *, num_shards: int) -> None:
+    def create_table(
+        self, table_name: str, *, num_shards: int, schema: dict[str, Any] | None = None
+    ) -> None:
+        body: dict[str, Any] = {"num_shards": num_shards}
+        if schema is not None:
+            body["schema"] = schema
         last_error: str | None = None
 
         def table_created_in_metadata() -> bool:
@@ -1527,7 +1547,7 @@ class MultiNodeScalingCluster:
                 try:
                     response = requests.post(
                         f"{api_url}/tables/{table_name}",
-                        json={"num_shards": num_shards},
+                        json=body,
                         timeout=10,
                     )
                     if response.ok:
@@ -1914,7 +1934,12 @@ def compact_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingC
 
 
 def _replicated_scaling_cluster(
-    request: pytest.FixtureRequest, backend: str, initial_data_node_count: int
+    request: pytest.FixtureRequest,
+    backend: str,
+    initial_data_node_count: int,
+    *,
+    max_shard_size_bytes: int = 0,
+    manual_merges: bool = False,
 ) -> Iterator[MultiNodeScalingCluster]:
     if backend == "quepaxa" and os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
         pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
@@ -1925,6 +1950,8 @@ def _replicated_scaling_cluster(
         backend=backend,
         initial_data_node_count=initial_data_node_count,
         replication_factor=3,
+        max_shard_size_bytes=max_shard_size_bytes,
+        manual_merges=manual_merges,
         metadata_binary=resolve_binary_path(metadata) if metadata else None,
         data_binary=resolve_binary_path(data) if data else None,
     )
@@ -1939,21 +1966,52 @@ def _replicated_scaling_cluster(
 def drain_scaling_cluster(
     request: pytest.FixtureRequest,
 ) -> Iterator[MultiNodeScalingCluster]:
-    yield from _replicated_scaling_cluster(request, request.param, 5)
+    yield from _replicated_scaling_cluster(request, request.param, 3)
 
 
-@pytest.fixture(params=["raft", "quepaxa", "quepaxa-cold-metadata"])
+@pytest.fixture(
+    params=["raft", "quepaxa", "raft-cold-metadata", "quepaxa-cold-metadata"]
+)
 def scale_out_scaling_cluster(
     request: pytest.FixtureRequest,
 ) -> Iterator[tuple[MultiNodeScalingCluster, bool]]:
-    cold = request.param == "quepaxa-cold-metadata"
-    backend = "quepaxa" if cold else request.param
+    backend, suffix, _ = request.param.partition("-cold-metadata")
+    cold = bool(suffix)
     for cluster in _replicated_scaling_cluster(request, backend, 3):
         yield cluster, cold
 
 
-@pytest.fixture
-def split_scaling_cluster(request: pytest.FixtureRequest) -> MultiNodeScalingCluster:
+@pytest.fixture(params=["raft", "quepaxa"])
+def forced_scan_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    yield from _replicated_scaling_cluster(
+        request, request.param, 3, max_shard_size_bytes=64 * 1024 * 1024
+    )
+
+
+@pytest.fixture(params=["raft", "quepaxa"])
+def manual_merge_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    yield from _replicated_scaling_cluster(
+        request,
+        request.param,
+        3,
+        max_shard_size_bytes=64 * 1024 * 1024,
+        manual_merges=True,
+    )
+
+
+@pytest.fixture(params=["single", "raft", "quepaxa"])
+def split_scaling_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    if request.param != "single":
+        yield from _replicated_scaling_cluster(
+            request, request.param, 3, max_shard_size_bytes=512
+        )
+        return
     cluster = MultiNodeScalingCluster(
         _scaling_antfly_binary(),
         initial_data_node_count=5,
@@ -2031,7 +2089,12 @@ def _oversized_table_group_ids(
         for status in snapshot.get("merged_group_statuses", [])
         if isinstance(status, dict)
         and int(status.get("group_id", 0)) in table_group_ids
-        and status.get("leader_known") is True
+        and (
+            status.get("leader_known") is True
+            if cluster.backend == "raft"
+            else int(status.get("healthy_voter_reports", 0))
+            >= cluster.replication_factor
+        )
         and status.get("disk_bytes_known") is True
         and int(status.get("disk_bytes", 0)) > max_shard_size_bytes
     }
@@ -2238,7 +2301,7 @@ def _insert_docs(
         last_error = f"{response.status_code}: {response.text}"
         if response.status_code in {429, 500, 503}:
             return None
-        response.raise_for_status()
+        assert response.ok, f"{last_error}\n{cluster.debug_logs()}"
         return None
 
     inserted = wait_until(post_once, timeout_s=90.0, interval_s=0.5)
@@ -2711,62 +2774,110 @@ def test_autoscaling_adds_data_node_and_assigns_placements(
         paused = []
         owner_process = None
         try:
-            paths = [
-                cluster.root / f"metadata-{node['id']}.log"
-                for node in cluster.metadata_nodes
-            ]
-            crashed_owner = wait_until(
-                lambda: quepaxa_metadata_worker(paths, cluster.metadata_procs),
-                timeout_s=15,
-                ready_when=lambda owner: owner is not None,
-            )
-            assert crashed_owner is not None, cluster.debug_logs()
-            live_metadata = tuple(
-                index for index in range(len(paths)) if index != crashed_owner
-            )
+            metadata_indices = tuple(range(len(cluster.metadata_procs)))
             for process in cluster.data_procs:
                 process.send_signal(signal.SIGSTOP)
                 paused.append(process)
-            owner_process = cluster.metadata_procs[crashed_owner]
-            owner_process.send_signal(signal.SIGSTOP)
-            _metadata_mutation_once(
-                [cluster.metadata_urls[index] for index in live_metadata],
-                "POST",
-                "/internal/v1/reallocate",
-                operation="trigger reallocation with its worker paused",
-            )
 
-            def active_request(
-                indices: tuple[int, ...] | None = None,
-            ) -> dict[str, Any] | None:
+            if cluster.backend == "quepaxa":
+                paths = [
+                    cluster.root / f"metadata-{node['id']}.log"
+                    for node in cluster.metadata_nodes
+                ]
+                crashed_owner = wait_until(
+                    lambda: quepaxa_metadata_worker(paths, cluster.metadata_procs),
+                    timeout_s=15,
+                    ready_when=lambda owner: owner is not None,
+                )
+                assert crashed_owner is not None, cluster.debug_logs()
+                live_metadata = tuple(
+                    index for index in metadata_indices if index != crashed_owner
+                )
+                owner_process = cluster.metadata_procs[crashed_owner]
+                owner_process.send_signal(signal.SIGSTOP)
+                _metadata_mutation_once(
+                    [cluster.metadata_urls[index] for index in live_metadata],
+                    "POST",
+                    "/internal/v1/reallocate",
+                    operation="trigger reallocation with its worker paused",
+                )
+            else:
+                # Raft admission probes the configured members for protocol
+                # support before ordering the request.
+                cluster.trigger_reallocate()
+
+            def reallocation_state(indices: tuple[int, ...] | None):
                 snapshots = _all_metadata_snapshots(cluster, indices)
                 if not snapshots:
                     return None
                 requests = [
                     snapshot.get("reallocation_request") for snapshot in snapshots
                 ]
-                return (
-                    requests[0]
-                    if requests[0] and all(item == requests[0] for item in requests)
-                    else None
-                )
+                if requests[0] and all(item == requests[0] for item in requests):
+                    return "request", requests[0]
+                if cluster.backend == "raft" and not any(requests):
+                    # Raft can retire the request after publishing the new
+                    # placements, even while the data voters are paused.
+                    placements = [
+                        {
+                            int(intent["record"]["group_id"]): intent["record"]
+                            for intent in snapshot["placement_intents"]
+                            if int(intent["record"]["group_id"]) in initial_groups
+                            and int(intent["record"]["local_node_id"]) == new_node["id"]
+                        }
+                        for snapshot in snapshots
+                    ]
+                    if placements[0] and all(
+                        item == placements[0] for item in placements
+                    ):
+                        return "placements", placements[0]
+                return None
 
             admitted = wait_until(
-                lambda: active_request(live_metadata), timeout_s=30, interval_s=0.25
+                lambda: reallocation_state(live_metadata), timeout_s=30, interval_s=0.25
             )
             assert admitted is not None, cluster.debug_logs()
+            if cluster.backend == "raft":
+                leader_id = wait_until(
+                    lambda: metadata_quorum_leader_id(
+                        [entry.get("status") for entry in cluster.metadata_statuses()],
+                        cluster_size=len(metadata_indices),
+                    ),
+                    timeout_s=15,
+                )
+                assert leader_id is not None, cluster.debug_logs()
+                crashed_owner = next(
+                    index
+                    for index, node in enumerate(cluster.metadata_nodes)
+                    if int(node["id"]) == leader_id
+                )
+                live_metadata = tuple(
+                    index for index in metadata_indices if index != crashed_owner
+                )
+
             for process in cluster.metadata_procs:
                 process.kill()
             for process in cluster.metadata_procs:
                 process.wait(timeout=10)
             assert live_metadata is not None
             cluster.recover_metadata_nodes(live_metadata)
-            assert (
-                wait_until(
-                    lambda: active_request(live_metadata), timeout_s=30, interval_s=0.25
-                )
-                == admitted
-            ), cluster.debug_logs()
+
+            def recovered_reallocation():
+                recovered = reallocation_state(live_metadata)
+                if recovered == admitted:
+                    return recovered
+                if (
+                    cluster.backend == "raft"
+                    and admitted[0] == "request"
+                    and recovered is not None
+                    and recovered[0] == "placements"
+                ):
+                    return recovered
+                return None
+
+            assert wait_until(recovered_reallocation, timeout_s=30, interval_s=0.25), (
+                cluster.debug_logs()
+            )
         finally:
             if owner_process is not None and owner_process.poll() is None:
                 owner_process.send_signal(signal.SIGCONT)
@@ -2881,12 +2992,17 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"{cluster.debug_logs()}"
     )
 
-    node_to_stop = max(
-        set().union(*before.values()),
-        key=lambda node: (sum(node in voters for voters in before.values()), node),
-    )
-    cluster.request_node_shutdown(node_to_stop)
+    # Place the table before admitting a spare. Both backends start with
+    # all five shards on the same three stores and replace a voter in
+    # every shard with the newly admitted store.
+    original_nodes = {int(node["id"]) for node in cluster.data_nodes}
+    assert all(voters == original_nodes for voters in before.values()), before
+    replacement = int(cluster.add_data_node()["id"])
+    assert serving_rosters(cluster.metadata_snapshot()) == before
+    node_to_stop = max(original_nodes)
     phase_started = time.monotonic()
+    cluster.request_node_shutdown(node_to_stop)
+    timings.record("drain_observed_by_all_metadata_voters", phase_started)
     drained = _wait_node_drained_for_groups(cluster, node_to_stop, group_ids)
     assert drained is not None, (
         "drained node still owned table placements before stop\n"
@@ -2895,6 +3011,7 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"snapshot: {cluster.metadata_snapshot()}\n"
         f"{cluster.debug_logs()}"
     )
+    timings.record("retiring_voter_removed_from_routes", phase_started)
     complete, complete_status = _wait_node_shutdown_phase(
         cluster, node_to_stop, "complete"
     )
@@ -2909,7 +3026,7 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
     timings.record(
         "drain_requested_to_safe_to_terminate",
         phase_started,
-        affected_shards=sum(node_to_stop in voters for voters in before.values()),
+        affected_shards=len(group_ids),
     )
 
     cluster.stop_data_node(node_to_stop)
@@ -2926,23 +3043,324 @@ def test_autoscaling_drains_stops_and_finalizes_data_node_without_losing_reads(
         f"{cluster.debug_logs()}"
     )
 
-    def replicated_after_removal() -> bool:
-        snapshots = _all_metadata_snapshots(cluster)
+    remaining_nodes = (original_nodes - {node_to_stop}) | {replacement}
+
+    def replicated_after_removal(indices: tuple[int, ...] | None = None) -> bool:
+        snapshots = _all_metadata_snapshots(cluster, indices)
         if snapshots is None:
             return False
+        for snapshot in snapshots:
+            if any(
+                int(entry["node_id"]) == node_to_stop
+                for entry in (*snapshot["nodes"], *snapshot["stores"])
+            ):
+                return False
+            if any(
+                int(intent["record"]["local_node_id"]) == node_to_stop
+                for intent in snapshot["placement_intents"]
+            ):
+                return False
         rosters = [serving_rosters(snapshot) for snapshot in snapshots]
         return all(roster == rosters[0] for roster in rosters) and all(
-            len(nodes) == 3 and node_to_stop not in nodes
-            for nodes in rosters[0].values()
+            nodes == remaining_nodes for nodes in rosters[0].values()
         )
 
     assert wait_until(replicated_after_removal, timeout_s=60.0, interval_s=0.5), (
         cluster.debug_logs()
     )
     _assert_docs_readable(cluster, table_name, docs, consistency="read_index")
+
+    # Recover the finalized removal and acknowledged data from cold quorums.
+    # Keep one catalog voter and one shard voter offline during the checks.
+    catalog_survivors = (0, 1)
+    data_survivors = {min(original_nodes), replacement}
+    processes = [
+        *cluster.metadata_procs,
+        *(cluster.data_proc_by_node_id[node] for node in remaining_nodes),
+    ]
+    for process in processes:
+        process.kill()
+    for process in processes:
+        process.wait(timeout=10)
+    recovery_started = time.monotonic()
+    cluster.recover_metadata_nodes(catalog_survivors)
+    cluster.recover_data_nodes(data_survivors)
+
+    # Reconciliation can still rebalance the remaining nodes after restart.
+    assert wait_until(
+        lambda: replicated_after_removal(catalog_survivors),
+        timeout_s=60.0,
+        interval_s=0.5,
+    ), cluster.debug_logs()
+    _assert_docs_readable(cluster, table_name, docs, consistency="read_index")
+    timings.record("cold_quorums_to_strong_reads", recovery_started)
     fresh_docs = docs_in_every_range("after-drain")
     _insert_docs(cluster, table_name, fresh_docs, min_group_count=5)
     _assert_docs_readable(cluster, table_name, fresh_docs, consistency="read_index")
+    timings.record("cold_quorums_to_new_verified_writes", recovery_started)
+
+    cluster.recover_data_nodes(remaining_nodes - data_survivors)
+    cluster.recover_metadata_nodes((2,))
+    assert wait_until(replicated_after_removal, timeout_s=60.0, interval_s=0.5), (
+        cluster.debug_logs()
+    )
+    timings.finish(cluster)
+
+
+def test_requested_split_preserves_rows_on_both_ranges(
+    drain_scaling_cluster: MultiNodeScalingCluster,
+) -> None:
+    cluster = drain_scaling_cluster
+    table = f"requested_split_{time.time_ns()}"
+    cluster.create_table(table, num_shards=1)
+    original = {"doc:a": {"rank": 1}, "doc:z": {"rank": 2}}
+    _insert_docs(cluster, table, original)
+    cluster.request_split(table, "doc:m")
+
+    def final_ranges() -> set[int] | None:
+        groups = _table_group_ids(cluster, table)
+        return groups if groups and len(groups) == 2 else None
+
+    assert wait_until(final_ranges, timeout_s=90, interval_s=0.5), cluster.debug_logs()
+    updated = {"doc:b": {"rank": 3}, "doc:y": {"rank": 4}}
+    _insert_docs(cluster, table, updated, min_group_count=2)
+    _assert_docs_readable(cluster, table, original | updated, consistency="read_index")
+
+
+@pytest.fixture
+def quepaxa_split_cluster(
+    request: pytest.FixtureRequest,
+) -> Iterator[MultiNodeScalingCluster]:
+    yield from _replicated_scaling_cluster(request, "quepaxa", 3)
+
+
+def test_cancel_prepared_split_with_unavailable_destination(
+    quepaxa_split_cluster: MultiNodeScalingCluster,
+) -> None:
+    from test_backup_restore import (
+        _constraint_probe_outcome,
+        _wait_for_constraints_enforced,
+    )
+    from test_relational_integrity_recovery import _schema
+
+    cluster = quepaxa_split_cluster
+    table = f"cancel_split_{time.time_ns()}"
+    cluster.create_table(table, num_shards=1, schema=_schema())
+    with requests.Session() as session:
+        assert _wait_for_constraints_enforced(session, cluster.data_api_urls[0], table)
+    docs = {"doc:a": {"id": 1}, "doc:z": {"id": 2}}
+    _insert_docs(cluster, table, docs)
+    (source,) = _wait_for_group_count(cluster, table, min_count=1)
+
+    def snapshot():
+        return cluster.metadata_snapshot_from(0, annotate_names=False)
+
+    def transition(phase):
+        return next(
+            (
+                record
+                for record in snapshot()["split_transitions"]
+                if record["source_group_id"] == source and record["phase"] == phase
+            ),
+            None,
+        )
+
+    def assert_claim_retained():
+        # An attempted duplicate on the left probes an original claim whose
+        # row belongs to the right-hand range after the successful retry.
+        response = requests.post(
+            f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+            json={"inserts": {"doc:c": {"id": docs["doc:z"]["id"]}}},
+            timeout=20,
+        )
+        assert _constraint_probe_outcome(response, "UniqueConstraintViolation"), (
+            response.text
+        )
+
+    cluster.request_split(table, "doc:m")
+    prepared = wait_until(
+        lambda: transition("bootstrap_peer"), timeout_s=45, interval_s=0.1
+    )
+    assert prepared, cluster.metadata_snapshot_diagnostic()
+    destination = prepared["destination_group_id"]
+
+    # The source has frozen its unique claims. Stop every voter before the
+    # hidden destination can finish bootstrapping and inject a fresh report.
+    paused = []
+    try:
+        for process in cluster.data_procs:
+            process.send_signal(signal.SIGSTOP)
+            paused.append(process)
+        store = next(
+            store
+            for store in snapshot()["stores"]
+            if any(r["group_id"] == source for r in store["runtime_statuses"])
+        )
+        report = next(r for r in store["runtime_statuses"] if r["group_id"] == source)
+        report["doc_identity"]["rebuild_required"] = True
+        store["status_generation"] += 1
+        cluster.post_metadata(
+            f"/internal/v1/nodes/{store['node_id']}/status", json_body=store
+        )
+        rollback = wait_until(
+            lambda: transition("rolling_back"), timeout_s=40, interval_s=0.25
+        )
+        assert rollback, snapshot()["split_transitions"]
+        assert rollback["rollback_reason"] == "doc_identity_namespace_mismatch"
+        assert rollback["destination_group_id"] == destination
+        for process in paused:
+            process.kill()
+        for process in paused:
+            process.wait(timeout=10)
+    finally:
+        for process in paused:
+            if process.poll() is None:
+                process.send_signal(signal.SIGCONT)
+
+    # The old destination is no longer admitted, so recovery must unfreeze
+    # claims through the source alone. A second split needs a fresh group.
+    cluster.recover_data_nodes(set(cluster.data_proc_by_node_id))
+    assert wait_until(
+        lambda: transition("rolled_back"), timeout_s=90, interval_s=0.5
+    ), cluster.debug_logs()
+    assert _table_group_ids(cluster, table) == {source}
+    more = {"doc:b": {"id": 3}, "doc:y": {"id": 4}}
+    _insert_docs(cluster, table, more)
+    assert_claim_retained()
+    cluster.request_split(table, "doc:m")
+    final = wait_until(lambda: transition("finalized"), timeout_s=90, interval_s=0.5)
+    assert final, cluster.debug_logs()
+    assert final["attempt_epoch"] == prepared["attempt_epoch"] + 1
+    assert final["destination_group_id"] != destination
+    assert _table_group_ids(cluster, table) == {source, final["destination_group_id"]}
+    _assert_docs_readable(cluster, table, docs | more, consistency="read_index")
+    assert_claim_retained()
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["single", "queued-cold"])
+def test_reallocation_waits_for_each_voter_to_observe_request(
+    forced_scan_cluster: MultiNodeScalingCluster,
+    queued: bool,
+) -> None:
+    cluster = forced_scan_cluster
+    table = f"forced_scan_{time.time_ns()}"
+    cluster.create_table(table, num_shards=1)
+    docs = {"doc:a": {"rank": 1}, "doc:z": {"rank": 2}}
+    _insert_docs(cluster, table, docs)
+    (group,) = _wait_for_group_count(cluster, table, min_count=1)
+
+    # There is nowhere to relocate and no need to split. The last voter
+    # must still measure its shard after this request before it can retire.
+    paused = cluster.data_procs[-1]
+    paused.send_signal(signal.SIGSTOP)
+    try:
+        cluster.trigger_reallocate()
+
+        def two_reports(previous: str | None = None) -> str | None:
+            snapshots = _all_metadata_snapshots(cluster)
+            if not snapshots:
+                return None
+            generation = None
+            for snapshot in snapshots:
+                request = snapshot.get("reallocation_request")
+                if not request:
+                    return None
+                current = str(request["request_id"])
+                if current == previous or generation not in (None, current):
+                    return None
+                generation = current
+                reporters = {
+                    store["store_id"]
+                    for store in snapshot["stores"]
+                    for status in store.get("group_statuses", [])
+                    if int(status["group_id"]) == group
+                    and str(status.get("observed_reallocation_request_id"))
+                    == generation
+                }
+                if len(reporters) != 2:
+                    return None
+            return generation
+
+        generation = wait_until(two_reports, timeout_s=45, interval_s=0.5)
+        assert generation, cluster.metadata_snapshot_diagnostic()
+        if queued:
+            # The second request must remain private until every voter has
+            # reported for the first, even across loss of all catalog processes.
+            cluster.trigger_reallocate()
+            assert two_reports() == generation
+            for process in cluster.metadata_procs:
+                process.kill()
+            for process in cluster.metadata_procs:
+                process.wait(timeout=10)
+            cluster.recover_metadata_nodes(tuple(range(len(cluster.metadata_procs))))
+            recovered = wait_until(two_reports, timeout_s=45, interval_s=0.5)
+            assert recovered == generation, cluster.metadata_snapshot_diagnostic()
+
+            # Hold back a different voter. Its first report must count for the
+            # old request but cannot acknowledge the promoted generation.
+            other = cluster.data_procs[0]
+            other.send_signal(signal.SIGSTOP)
+            paused.send_signal(signal.SIGCONT)
+            paused = other
+            generation = wait_until(
+                lambda: two_reports(recovered), timeout_s=60, interval_s=0.5
+            )
+            assert generation, cluster.metadata_snapshot_diagnostic()
+        assert two_reports() == generation
+    finally:
+        paused.send_signal(signal.SIGCONT)
+
+    def completed() -> bool | None:
+        snapshot = cluster.metadata_snapshot()
+        if snapshot.get("reallocation_request") is not None:
+            return None
+        return (
+            True if _table_group_ids_from_snapshot(snapshot, table) == {group} else None
+        )
+
+    assert wait_until(completed, timeout_s=90, interval_s=0.5), (
+        cluster.metadata_snapshot_diagnostic()
+    )
+    _assert_docs_readable(cluster, table, docs, consistency="read_index")
+
+
+def test_requested_reallocation_merges_undersized_ranges(
+    manual_merge_cluster: MultiNodeScalingCluster,
+) -> None:
+    cluster = manual_merge_cluster
+    table = f"manual_merge_{time.time_ns()}"
+    cluster.create_table(table, num_shards=2)
+    groups = _wait_for_group_count(cluster, table, min_count=2)
+    receiver, donor = sorted(
+        (
+            r
+            for r in cluster.metadata_snapshot()["ranges"]
+            if int(r["group_id"]) in groups
+        ),
+        key=lambda r: r["start_key"],
+    )
+    donor_key = donor["start_key"] + "before"
+    original = {donor_key: {"rank": 1}}
+    _insert_docs(cluster, table, original, min_group_count=2)
+    _assert_docs_readable(cluster, table, original, consistency="read_index")
+    assert _table_group_ids(cluster, table) == groups
+    cluster.trigger_reallocate()
+
+    def completed() -> bool:
+        snapshot = cluster.metadata_snapshot()
+        return (
+            not snapshot.get("reallocation_request")
+            and not snapshot.get("merge_transitions")
+            and _table_group_ids_from_snapshot(snapshot, table)
+            == {int(receiver["group_id"])}
+        )
+
+    assert wait_until(completed, timeout_s=120, interval_s=0.5), (
+        cluster.metadata_snapshot_diagnostic()
+    )
+    fresh = {donor["start_key"] + "after": {"rank": 2}}
+    _insert_docs(cluster, table, fresh)
+    _assert_docs_readable(cluster, table, original | fresh, consistency="read_index")
 
 
 def test_autoscaling_finalizes_shard_split_from_size_threshold(

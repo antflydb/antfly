@@ -26,7 +26,7 @@ const reallocation_request = @import("reallocation_request.zig");
 const transition_controller = @import("transition_controller.zig");
 const transition_state = @import("transition_state.zig");
 
-const doc_identity_transition_rollback_reason = "doc_identity_namespace_mismatch";
+pub const doc_identity_transition_rollback_reason = "doc_identity_namespace_mismatch";
 const doc_identity_merge_rollback_reason = doc_identity_transition_rollback_reason;
 
 pub const SplitRuntimeObservation = struct {
@@ -120,18 +120,20 @@ pub const QuePaxaGuard = struct {
     can_merge: *const fn (*anyopaque, []const raft_reconciler.PlacementIntent) anyerror!bool,
     split_key: *const fn (*anyopaque, std.mem.Allocator, []const raft_reconciler.PlacementIntent, ?[]const u8) anyerror!?[]u8,
 
-    fn members(evidence: *const StoreEvidenceIndex, group: u64, buf: *[initial_placement.max_hosted_voters]raft_reconciler.PlacementIntent) ?[]const raft_reconciler.PlacementIntent {
+    const Roster = [initial_placement.max_hosted_voters]raft_reconciler.PlacementIntent;
+
+    fn members(evidence: *const StoreEvidenceIndex, group: u64, storage: *Roster) ?[]const raft_reconciler.PlacementIntent {
         const topology = evidence.placement_topology_by_group.get(group) orelse return null;
         if (!initial_placement.supportsHostedVoterCount(topology.member_count)) return null;
-        const intents = buf[0..topology.member_count];
-        for (topology.quepaxa_nodes[0..topology.member_count], intents) |node, *intent|
+        const intents = storage[0..topology.member_count];
+        for (topology.quepaxa_nodes[0..intents.len], intents) |node, *intent|
             intent.* = evidence.placementForMember(group, node) orelse return null;
         return intents;
     }
 
     fn canMerge(self: QuePaxaGuard, evidence: *const StoreEvidenceIndex, group: u64) !bool {
-        var buf: [initial_placement.max_hosted_voters]raft_reconciler.PlacementIntent = undefined;
-        const intents = members(evidence, group, &buf) orelse return false;
+        var storage: Roster = undefined;
+        const intents = members(evidence, group, &storage) orelse return false;
         return self.can_merge(self.ptr, intents);
     }
 };
@@ -331,6 +333,9 @@ pub const ReconciliationPlan = struct {
     repair_placement_groups: usize = 0,
     rebalance_placement_groups: usize = 0,
     forced_reallocation: bool = false,
+    /// Placement may be reconciled by a separate membership driver. It must
+    /// also finish this request's range scan before clearing the intent.
+    range_reallocation_complete: bool = false,
     clear_reallocation_request: ?u128 = null,
 
     pub fn empty() ReconciliationPlan {
@@ -403,7 +408,8 @@ pub const Reconciler = struct {
         min_shard_merge_age_millis: u64 = 5 * 60 * std.time.ms_per_s,
         median_key_lookup: ?MedianKeyLookup = null,
         tenant_isolation: ?@import("antfly_local_sources").common_config.TenantProfile = null,
-        automatic_split_backend: enum { raft, quepaxa } = .raft,
+        automatic_transition_backend: enum { raft, quepaxa } = .raft,
+        allow_automatic_merges: bool = true,
         clock: platform_clock.Clock = platform_clock.Clock.real(),
         /// Cooldowns use elapsed time independently of wall-clock corrections.
         /// Borrow the deployment clock when running on an injected runtime.
@@ -1024,6 +1030,9 @@ pub const Reconciler = struct {
         plan.repair_placement_groups = repair_placement_groups;
         plan.rebalance_placement_groups = rebalance_placement_groups;
         plan.forced_reallocation = current.reallocation_request != null;
+        plan.range_reallocation_complete = plan.forced_reallocation and
+            automatic_shard_planning_conclusive and desired_splits.len == 0 and desired_merges.len == 0 and
+            activeRangeTransitionCount(current, self.config.automatic_transition_backend == .quepaxa) == 0;
         // Reallocation is a level-triggered replicated intent. Do not consume
         // it unless this round completed both forced placement planning and
         // the forced shard scan with fully converged evidence. Splits, merges,
@@ -1109,7 +1118,7 @@ pub const Reconciler = struct {
         const per_table_limit = @max(self.config.auto_range_transition_per_table_limit, 1);
         const cluster_limit = @max(self.config.auto_range_transition_cluster_limit, 1);
         var remaining_cluster_budget = cluster_limit;
-        const retain_completed_splits = self.config.automatic_split_backend == .quepaxa;
+        const retain_completed_splits = self.config.automatic_transition_backend == .quepaxa;
         const active_cluster = activeRangeTransitionCount(current, retain_completed_splits);
         if (active_cluster >= remaining_cluster_budget) {
             remaining_cluster_budget = 0;
@@ -1169,14 +1178,13 @@ pub const Reconciler = struct {
             // headroom for the opposite direction.
             var merge_slots = visible -| min_shards_per_table -| active.pending_merges;
             var split_slots = max_shards_per_table -| visible -| active.pending_splits;
-            if ((self.config.automatic_split_backend == .raft or partitioned) and merge_slots != 0) {
+            if (self.config.allow_automatic_merges and merge_slots != 0) {
                 var i: usize = 0;
                 while (i + 1 < table_ranges.len and merge_slots != 0 and table_budget > 0 and remaining_cluster_budget > 0) : (i += 1) {
                     const left = table_ranges[i];
                     const right = table_ranges[i + 1];
                     if (!rangesAdjacent(left, right)) continue;
                     const demote = partitioned and tenant_plan.coalesce(right.start_key);
-                    if (self.config.automatic_split_backend == .quepaxa and !demote) continue;
                     // A merge may not erase either edge of a dedicated span.
                     if (partitioned and tenant_plan.cut(left.start_key, right.end_key orelse "") != null) continue;
                     if (planning_index.groupBusy(left.group_id) or planning_index.groupBusy(right.group_id)) {
@@ -1195,12 +1203,9 @@ pub const Reconciler = struct {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
                     };
-                    const healthy = switch (self.config.automatic_split_backend) {
-                        .raft => evidence.hasFullHealthyPlacement(left.group_id, left_status) and evidence.hasFullHealthyPlacement(right.group_id, right_status),
-                        .quepaxa => evidence.hasFreshQuePaxaPlacement(left.group_id, self.config, now_realtime_ms) and
-                            evidence.hasFreshQuePaxaPlacement(right.group_id, self.config, now_realtime_ms),
-                    };
-                    if (!healthy) {
+                    if (!self.hasAutomaticPlacement(evidence, left_status, now_realtime_ms) or
+                        !self.hasAutomaticPlacement(evidence, right_status, now_realtime_ms))
+                    {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
                     }
@@ -1215,11 +1220,7 @@ pub const Reconciler = struct {
                         planning_conclusive = false;
                         continue;
                     }
-                    const stable = switch (self.config.automatic_split_backend) {
-                        .raft => groupStatusReadyForAutomaticPlanning(left_status) and groupStatusReadyForAutomaticPlanning(right_status),
-                        .quepaxa => groupStatusStableForAutomaticPlanning(left_status) and groupStatusStableForAutomaticPlanning(right_status),
-                    };
-                    if (!stable) {
+                    if (!self.statusReadyForAutomaticPlanning(left_status) or !self.statusReadyForAutomaticPlanning(right_status)) {
                         if (require_conclusive_scan) planning_conclusive = false;
                         continue;
                     }
@@ -1287,11 +1288,7 @@ pub const Reconciler = struct {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 };
-                const placement_ready = switch (self.config.automatic_split_backend) {
-                    .raft => evidence.hasFullHealthyPlacement(range.group_id, status),
-                    .quepaxa => evidence.hasFreshQuePaxaPlacement(range.group_id, self.config, now_realtime_ms),
-                };
-                if (!placement_ready) {
+                if (!self.hasAutomaticPlacement(evidence, status, now_realtime_ms)) {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 }
@@ -1305,11 +1302,7 @@ pub const Reconciler = struct {
                     planning_conclusive = false;
                     continue;
                 }
-                const status_ready = switch (self.config.automatic_split_backend) {
-                    .raft => groupStatusReadyForAutomaticPlanning(status),
-                    .quepaxa => groupStatusStableForAutomaticPlanning(status),
-                };
-                if (!status_ready) {
+                if (!self.statusReadyForAutomaticPlanning(status)) {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 }
@@ -1338,8 +1331,8 @@ pub const Reconciler = struct {
                     guard = null;
                 }
                 var owned_split_key = if (current.quepaxa_guard) |q| key: {
-                    var buf: [initial_placement.max_hosted_voters]raft_reconciler.PlacementIntent = undefined;
-                    const intents = QuePaxaGuard.members(evidence, range.group_id, &buf) orelse continue;
+                    var roster: QuePaxaGuard.Roster = undefined;
+                    const intents = QuePaxaGuard.members(evidence, range.group_id, &roster) orelse continue;
                     break :key (try q.split_key(q.ptr, self.alloc, intents, boundary)) orelse continue;
                 } else if (boundary) |key| try self.alloc.dupe(u8, key) else median: {
                     const lookup = self.config.median_key_lookup orelse {
@@ -1386,6 +1379,7 @@ pub const Reconciler = struct {
                     &planning_index,
                     range.group_id,
                     owned_split_key,
+                    if (retain_completed_splits) range.split_attempt_epoch else 0,
                 );
                 if (destination_group_id == 0) {
                     if (require_conclusive_scan) planning_conclusive = false;
@@ -1416,6 +1410,20 @@ pub const Reconciler = struct {
         transitions.merges = try merge_intents.toOwnedSlice(self.alloc);
         transitions.planning_conclusive = planning_conclusive;
         return transitions;
+    }
+
+    fn hasAutomaticPlacement(self: *const Reconciler, evidence: *const StoreEvidenceIndex, status: MergedGroupStatus, now_ms: u64) bool {
+        return switch (self.config.automatic_transition_backend) {
+            .raft => evidence.hasFullHealthyPlacement(status.group_id, status),
+            .quepaxa => evidence.hasFreshQuePaxaPlacement(status.group_id, self.config, now_ms),
+        };
+    }
+
+    fn statusReadyForAutomaticPlanning(self: *const Reconciler, status: MergedGroupStatus) bool {
+        return switch (self.config.automatic_transition_backend) {
+            .raft => groupStatusReadyForAutomaticPlanning(status),
+            .quepaxa => groupStatusStableForAutomaticPlanning(status),
+        };
     }
 
     fn effectiveMinShardSizeBytes(self: *const Reconciler) u64 {
@@ -1458,7 +1466,7 @@ pub const Reconciler = struct {
         const cooldown_end_ms = now_ms + self.cooldownDurationMillis();
 
         for (current.split_transitions) |record| {
-            if (self.config.automatic_split_backend == .quepaxa) {
+            if (self.config.automatic_transition_backend == .quepaxa) {
                 if (!splitTerminal(record)) continue;
                 const entry = try self.completed_split_attempts.getOrPut(self.alloc, record.source_group_id);
                 if (!entry.found_existing) entry.value_ptr.* = 0;
@@ -1478,6 +1486,12 @@ pub const Reconciler = struct {
             }
         }
         for (current.merge_transitions) |record| {
+            if (self.config.automatic_transition_backend == .quepaxa) {
+                if (record.phase != .finalized and record.phase != .rolled_back) continue;
+                try self.shard_cooldowns.put(self.alloc, record.donor_group_id, cooldown_end_ms);
+                try self.shard_cooldowns.put(self.alloc, record.receiver_group_id, cooldown_end_ms);
+                continue;
+            }
             const observation = findMergeObservation(current.merge_observations, record.transition_id) orelse continue;
             switch (observation.receiver.phase) {
                 .finalized, .rolled_back => {
@@ -1487,6 +1501,14 @@ pub const Reconciler = struct {
                 else => {},
             }
         }
+    }
+
+    pub fn recordAutomaticMergeAttempt(self: *Reconciler, record: transition_state.MergeTransitionRecord) !void {
+        const now = if (self.config.monotonic_clock) |clock| clock.nowRealtimeMs() else monotonicMillis();
+        const until = now +| self.cooldownDurationMillis();
+        try self.shard_cooldowns.ensureUnusedCapacity(self.alloc, 2);
+        self.shard_cooldowns.putAssumeCapacity(record.donor_group_id, until);
+        self.shard_cooldowns.putAssumeCapacity(record.receiver_group_id, until);
     }
 
     fn cooldownDurationMillis(self: *const Reconciler) u64 {
@@ -1866,10 +1888,33 @@ fn relocationTargetDataReady(evidence: *const StoreEvidenceIndex, intent: raft_r
     if (status.relocation_generation != intent.relocation_generation) return false;
     if (status.transition_pending) return false;
     if (status.replay_required and !status.replay_caught_up) return false;
-    if (status.doc_count < intent.relocation_doc_count_watermark) return false;
     if (intent.relocation_target_sequence != 0 and status.raft_applied_index < intent.relocation_target_sequence)
         return false;
-    return true;
+    if (status.doc_count >= intent.relocation_doc_count_watermark) return true;
+
+    // Deletes can lower the visible count after the source watermark was
+    // sampled. Require an independent placement at the exact same applied
+    // prefix. Neither a newer timestamp nor log progress alone proves that
+    // the target installed the document generation.
+    if (intent.record.bootstrap_mode != .persisted or intent.relocation_source_node_id == 0 or
+        intent.relocation_target_sequence == 0 or !status.voter_set_known or status.joint_consensus or
+        evidence.isQuePaxaPlacement(intent.record.group_id)) return false;
+    var confirmed = false;
+    for (intent.peer_node_ids) |node_id| {
+        if (node_id == intent.record.local_node_id) continue;
+        const peer = evidence.placementForMember(intent.record.group_id, node_id) orelse continue;
+        if (peer.serving_state != .serving and peer.serving_state != .draining) continue;
+        const peer_store = evidence.storeForIntent(peer) orelse continue;
+        if (peer_store.store_id == store.store_id or !healthyStore(peer_store.*)) continue;
+        const report = evidence.statusForIntent(peer) orelse continue;
+        if (report.relocation_generation != peer.relocation_generation or !report.local_voter or
+            report.transition_pending or (report.replay_required and !report.replay_caught_up) or
+            report.raft_applied_index != status.raft_applied_index or report.joint_consensus or
+            !report.voter_set_known or !std.mem.eql(u8, &report.voter_set_fingerprint, &status.voter_set_fingerprint)) continue;
+        if (report.doc_count != status.doc_count or report.empty != status.empty) return false;
+        confirmed = true;
+    }
+    return confirmed;
 }
 
 fn relocationTargetCutoverReady(evidence: *const StoreEvidenceIndex, intent: raft_reconciler.PlacementIntent) bool {
@@ -1890,7 +1935,7 @@ fn relocationTargetHasDataReport(evidence: *const StoreEvidenceIndex, intent: ra
     return evidence.hasDataReport(intent.record.group_id, store.store_id);
 }
 
-const StoreEvidenceIndex = struct {
+pub const StoreEvidenceIndex = struct {
     const StoreGroupEvidence = struct {
         status: ?*const table_manager.GroupStatusReport = null,
         status_ambiguous: bool = false,
@@ -1899,6 +1944,7 @@ const StoreEvidenceIndex = struct {
 
     const PlacementTopology = struct {
         member_count: usize = 0,
+        quepaxa: bool = false,
         quepaxa_nodes: [initial_placement.max_hosted_voters]u64 = @splat(0),
         voter_count: usize = 0,
         voter_set_fingerprint: table_manager.VoterSetFingerprint = @as([table_manager.voter_set_fingerprint_len]u8, @splat(0)),
@@ -1918,7 +1964,7 @@ const StoreEvidenceIndex = struct {
     relocation_source_by_group: std.AutoHashMapUnmanaged(u64, *const raft_reconciler.PlacementIntent) = .empty,
     relocation_watermark_by_group: std.AutoHashMapUnmanaged(u64, RelocationWatermark) = .empty,
 
-    fn init(alloc: std.mem.Allocator, current: CurrentMetadataState) !StoreEvidenceIndex {
+    pub fn init(alloc: std.mem.Allocator, current: CurrentMetadataState) !StoreEvidenceIndex {
         var self = StoreEvidenceIndex{ .alloc = alloc };
         errdefer self.deinit();
         try self.merged_status_by_group.ensureTotalCapacity(
@@ -1968,6 +2014,7 @@ const StoreEvidenceIndex = struct {
             );
             if (!topology_entry.found_existing) topology_entry.value_ptr.* = .{};
             const topology = topology_entry.value_ptr;
+            if (intent.record.bootstrap_mode == .quepaxa_genesis) topology.quepaxa = true;
             if (topology.member_count < topology.quepaxa_nodes.len and
                 intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving and
                 intent.store_id != 0 and intent.record.metadata_version != 0 and intent.learner_node_ids.len == 0)
@@ -2101,7 +2148,12 @@ const StoreEvidenceIndex = struct {
             );
     }
 
-    fn hasFreshQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
+    pub fn isQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64) bool {
+        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        return topology.quepaxa;
+    }
+
+    pub fn hasFreshQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
         const topology = self.placement_topology_by_group.get(group_id) orelse return false;
         if (topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
             topology.voter_count != topology.member_count) return false;
@@ -3217,7 +3269,7 @@ fn docIdentityNamespacesCompatibleForAutomaticMerge(left: MergedGroupStatus, rig
     return runtimeDocIdentitySameNamespace(left.doc_identity, right.doc_identity);
 }
 
-fn docIdentityNamespaceReadyForAutomaticSplit(status: MergedGroupStatus) bool {
+pub fn docIdentityNamespaceReadyForAutomaticSplit(status: MergedGroupStatus) bool {
     if (status.doc_identity_reassignment_active) return false;
     if (status.doc_identity_namespace_conflict) return false;
     if (status.doc_identity.rebuild_required) return false;
@@ -3756,10 +3808,17 @@ fn deriveAutomaticSplitDestinationId(
     planning_index: *const AutomaticPlanningIndex,
     source_group_id: u64,
     split_key: []const u8,
+    prior_split_epoch: u64,
 ) u64 {
+    // A rolled-back QuePaxa destination stays reserved. Rotate the bounded
+    // candidate set only when the source has durably advanced its epoch.
+    const seed = if (prior_split_epoch == 0) @as(u64, 0x5a1d_2026_d35a) else std.hash.Wyhash.hash(
+        0x5a1d_2026_d35a,
+        &std.mem.toBytes(std.mem.nativeToLittle(u64, prior_split_epoch)),
+    );
     var attempt: u64 = 0;
     while (attempt < 8) : (attempt += 1) {
-        var hasher = std.hash.Wyhash.init(0x5a1d_2026_d35a +% attempt);
+        var hasher = std.hash.Wyhash.init(seed +% attempt);
         hasher.update(std.mem.asBytes(&source_group_id));
         hasher.update(split_key);
         const candidate = group_ids.dataGroupIdFromHash(hasher.final());
@@ -6540,6 +6599,54 @@ test "metadata reconciler requires matching relocation generation and raft apply
     try std.testing.expect(relocationTargetCutoverReady(&evidence, intent));
 }
 
+test "metadata reconciler relocation after deletes requires matching live voter evidence at the same cut" {
+    const members = [_]u64{ 101, 102, 104 };
+    const target: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 2243, .replica_id = 3, .local_node_id = 104, .bootstrap_mode = .persisted },
+        .store_id = 104,
+        .peer_node_ids = &members,
+        .serving_state = .replaying,
+        .relocation_generation = 17,
+        .relocation_source_node_id = 103,
+        .relocation_doc_count_watermark = 2,
+        .relocation_target_sequence = 91,
+    };
+    const peer: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 2243, .replica_id = 1, .local_node_id = 101 },
+        .store_id = 101,
+        .peer_node_ids = &members,
+    };
+    var reports: [2]table_manager.GroupStatusReport = @splat(.{
+        .group_id = 2243,
+        .raft_applied_index = 94,
+        .doc_count = 1,
+        .empty = false,
+        .local_voter = true,
+        .voter_count = 3,
+        .voter_set_known = true,
+        .voter_set_fingerprint = table_manager.voterSetFingerprint(&members, null),
+    });
+    reports[0].relocation_generation = 17;
+    var stores = [_]table_manager.StoreRecord{
+        .{ .store_id = 104, .node_id = 104, .role = "data", .health_class = "healthy", .live = true, .group_statuses = reports[0..1] },
+        .{ .store_id = 101, .node_id = 101, .role = "data", .health_class = "healthy", .live = true, .group_statuses = reports[1..2] },
+    };
+    var evidence = try StoreEvidenceIndex.init(std.testing.allocator, .{ .placement_intents = &.{ target, peer }, .stores = &stores });
+    defer evidence.deinit();
+    try std.testing.expect(relocationTargetCutoverReady(&evidence, target));
+    reports[1].raft_applied_index -= 1;
+    try std.testing.expect(!relocationTargetDataReady(&evidence, target));
+    reports[1].raft_applied_index += 1;
+    reports[1].doc_count = 2;
+    try std.testing.expect(!relocationTargetDataReady(&evidence, target));
+    reports[1].doc_count = 1;
+    reports[1].relocation_generation = 17;
+    try std.testing.expect(!relocationTargetDataReady(&evidence, target));
+    reports[1].relocation_generation = 0;
+    stores[1].live = false;
+    try std.testing.expect(!relocationTargetDataReady(&evidence, target));
+}
+
 test "metadata reconciler promotes a hydrated relocation learner before serving" {
     const intent: raft_reconciler.PlacementIntent = .{
         .record = .{ .group_id = 2244, .replica_id = 3, .local_node_id = 104 },
@@ -7408,7 +7515,7 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
         var reconciler = Reconciler.initWithConfig(a, .{
             .max_shard_size_bytes = 100,
             .median_key_lookup = lookup.iface(),
-            .automatic_split_backend = .quepaxa,
+            .automatic_transition_backend = .quepaxa,
         });
         defer reconciler.deinit();
         var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
@@ -7428,6 +7535,73 @@ fn checkQuePaxaSplitPlacementEvidence(comptime count: usize) !void {
         const expected = case == .original or case == .replacement;
         try std.testing.expectEqual(@as(usize, if (expected) 1 else 0), plan.split_admissions.len);
         if (expected) try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
+    }
+
+    // A forced scan must observe this exact request from every placed voter.
+    placements[0].record.metadata_version = 1;
+    for (&reports) |*report| report.observed_reallocation_request_id = 73;
+    const Scan = enum { stale, oversized, settled };
+    for ([_]Scan{ .stale, .oversized, .settled }) |scan| {
+        reports[count - 1].observed_reallocation_request_id = if (scan == .stale) 72 else 73;
+        var manager = table_manager.TableManager.init(a);
+        defer manager.deinit();
+        try manager.upsertTable(tables[0]);
+        try manager.upsertRange(ranges[0]);
+        var reconciler = Reconciler.initWithConfig(a, .{
+            .disable_shard_alloc = true,
+            .max_shard_size_bytes = if (scan == .settled) 300 else 100,
+            .median_key_lookup = lookup.iface(),
+            .automatic_transition_backend = .quepaxa,
+        });
+        defer reconciler.deinit();
+        var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
+            .tables = &tables,
+            .ranges = &ranges,
+            .placement_intents = &placements,
+            .stores = &voters,
+            .reallocation_request = .{ .request_id = 73, .requested_at_ms = 1 },
+        });
+        defer plan.deinit(a);
+        try std.testing.expectEqual(scan == .settled, plan.range_reallocation_complete);
+        try std.testing.expectEqual(@as(usize, if (scan == .oversized) 1 else 0), plan.split_admissions.len);
+    }
+
+    // Replan at the same median beyond the eight-candidate search bound.
+    var history: [12]transition_state.SplitTransitionRecord = undefined;
+    var current = ranges;
+    for (&history, 0..) |*terminal, epoch| {
+        current[0].split_attempt_epoch = epoch;
+        var manager = table_manager.TableManager.init(a);
+        defer manager.deinit();
+        try manager.upsertTable(tables[0]);
+        try manager.upsertRange(current[0]);
+        var reconciler = Reconciler.initWithConfig(a, .{
+            .max_shard_size_bytes = 100,
+            .median_key_lookup = lookup.iface(),
+            .automatic_transition_backend = .quepaxa,
+        });
+        defer reconciler.deinit();
+        // The cooldown for the last completed attempt has elapsed.
+        try reconciler.completed_split_attempts.put(a, 4001, epoch);
+        var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
+            .tables = &tables,
+            .ranges = &current,
+            .placement_intents = &placements,
+            .stores = &voters,
+            .split_transitions = history[0..epoch],
+        });
+        defer plan.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), plan.split_admissions.len);
+        const record = plan.split_admissions[0].record;
+        try std.testing.expectEqual(epoch + 1, record.attempt_epoch);
+        for (history[0..epoch]) |old| try std.testing.expect(old.destination_group_id != record.destination_group_id);
+        terminal.* = .{
+            .transition_id = record.transition_id,
+            .attempt_epoch = record.attempt_epoch,
+            .source_group_id = record.source_group_id,
+            .destination_group_id = record.destination_group_id,
+            .phase = .rolled_back,
+        };
     }
 }
 
@@ -7473,7 +7647,7 @@ test "metadata reconciler requires fresh matching QuePaxa voters and explicit te
         var planner = Reconciler.initWithConfig(a, .{
             .max_shard_size_bytes = 100,
             .min_shard_size_bytes = 10,
-            .automatic_split_backend = .quepaxa,
+            .automatic_transition_backend = .quepaxa,
             .tenant_isolation = .{
                 .tables = &.{.{ .table_id = 40, .tenant_keys = true, .policy_generation = 1, .catalog_epoch = 1 }},
                 .placement = .{ .overrides = &.{.{ .tenant_id = "a", .consensus_groups = switch (case) {
@@ -7519,7 +7693,7 @@ test "metadata reconciler requires fresh matching QuePaxa voters and explicit te
         try manager.replaceTopology(&tables, &ranges);
         var planner = Reconciler.initWithConfig(a, .{
             .max_shard_size_bytes = 100,
-            .automatic_split_backend = .quepaxa,
+            .automatic_transition_backend = .quepaxa,
             .tenant_isolation = .{
                 .tables = &.{.{ .table_id = 40, .tenant_keys = true, .policy_generation = 1, .catalog_epoch = 1 }},
                 .placement = .{ .overrides = &.{.{ .tenant_id = "a", .consensus_groups = .coalesce }} },

@@ -80,10 +80,10 @@ pub const Catalog = struct {
             .free_admin_snapshot = freeAdminSnapshot,
             .catalog_identity = catalogIdentity,
             .sql_relation_boot = nativeBoot,
-            .route_fence = nativeRouteFence,
             .routing_snapshot = routingSnapshot,
             .linearizable_routing_snapshot = routingSnapshot,
             .free_routing_snapshot = freeRoutingSnapshot,
+            .route_fence = routeFence,
             .restore_scope_for_group = restoreScopeForGroup,
             .restore_plan_for_group = restorePlanForGroup,
             .requires_linearizable_publication_fence = true,
@@ -159,27 +159,22 @@ pub const Catalog = struct {
     fn freeRoutingSnapshot(_: *anyopaque, snapshot: *metadata.CatalogRoutingSnapshot) void {
         snapshot.* = undefined;
     }
-    // A scoped restore transaction carries the Plan and scope in place of
-    // a public SQL fence. The hosted participant worker still needs to find
-    // the native owner by group, which has no data-Raft placement. Resolve
-    // the route from this private cut only. The receiver verifies the scope
-    // and current physical image before executing the transaction.
-    fn nativeRouteFence(ptr: *anyopaque, group_id: u64) !?metadata.CatalogRouteFence {
+
+    fn routeFence(ptr: *anyopaque, group_id: u64) !?metadata.CatalogRouteFence {
         const self = cast(ptr);
         try self.verify();
-        const table_id = for (self.owners) |owner| {
-            if (owner.group_id == group_id) break owner.scope.target_namespace.table_id;
+        const range = for (self.snapshot.ranges) |range| {
+            if (range.group_id == group_id) break range;
         } else return null;
-        for (self.snapshot.tables) |table| {
-            if (table.table_id != table_id) continue;
-            if (table.sql_persistence == null) return null;
-            const captured = try routing.routedGroupIdSnapshotUntil(self.alloc, self.source(), table.name, group_id, null);
-            const fence = captured.fence() orelse return error.RestoreStagingScopeChanged;
-            if (fence.table_id != table_id or fence.route.execution != .native_local) return error.RestoreStagingScopeChanged;
-            return fence;
-        }
-        return error.RestoreStagingScopeChanged;
+        const table = for (self.snapshot.tables) |table| {
+            if (table.table_id == range.table_id) break table;
+        } else return error.RestoreStagingScopeChanged;
+        // The hosted participant router needs the hidden generation's native
+        // delivery address. The wire request still carries the restore scope.
+        const selected = try routing.routedGroupIdSnapshotUntil(self.alloc, self.source(), table.name, group_id, null);
+        return selected.fence() orelse error.RestoreStagingScopeChanged;
     }
+
     fn restorePlanForGroup(ptr: *anyopaque, name: []const u8, group_id: u64) !?[16]u8 {
         _ = try restoreScopeForGroup(ptr, name, group_id);
         return cast(ptr).plan_id;

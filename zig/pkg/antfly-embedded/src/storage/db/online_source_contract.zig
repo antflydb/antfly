@@ -128,26 +128,105 @@ pub fn namespaceBytes(value: identity.Namespace) [24]u8 {
     return result;
 }
 
+pub const DagEnrollment = @import("artifact_inventory.zig").DagMergeEnrollment;
+
+pub const Admit = struct {
+    scope: Scope,
+    limit: u64 = 256 * 1024 * 1024,
+    artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
+    ttl_sources: bool = false,
+    context_audiences: bool = false,
+    dag_enrollment: ?DagEnrollment = null,
+
+    pub fn nativeJsonSkipField(self: Admit, comptime name: []const u8) bool {
+        if (std.mem.eql(u8, name, "context_audiences")) return !self.context_audiences;
+        return std.mem.eql(u8, name, "dag_enrollment") and self.dag_enrollment == null;
+    }
+};
+
+pub const SealDagHandoff = struct {
+    const Handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+
+    scope: Scope,
+    final_cut_digest: [32]u8,
+    cuts: []const Handoff.Cut,
+
+    fn validate(self: SealDagHandoff) !void {
+        if (self.scope.authority != .raft or self.scope.fence.role != .merge_source or
+            self.cuts.len == 0 or self.cuts.len > 64 or std.mem.allEqual(u8, &self.final_cut_digest, 0))
+            return error.InvalidOnlineSourceCommand;
+        const donor = self.scope.namespace();
+        const receiver = namespaceBytes(self.scope.receiver_namespace);
+        for (self.cuts, 0..) |cut, i| {
+            _ = try cut.digest();
+            if (cut.transition != self.scope.fence.transition_id or
+                !std.meta.eql(cut.donor, donor) or !std.meta.eql(cut.receiver, receiver) or
+                !std.meta.eql(cut.catalog_incarnation, self.cuts[0].catalog_incarnation) or
+                (i != 0 and std.mem.order(u8, &self.cuts[i - 1].domain, &cut.domain) != .lt))
+                return error.InvalidOnlineSourceCommand;
+        }
+    }
+
+    pub fn receipt(self: SealDagHandoff) ![32]u8 {
+        try self.scope.validate();
+        try self.validate();
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/online-merge-dag-seal/v1");
+        hash.update(&self.scope.pin());
+        hash.update(&self.final_cut_digest);
+        for (self.cuts) |cut| hash.update(&try cut.digest());
+        return hash.finalResult();
+    }
+};
+
+pub const DagHandoffManifestScan = struct {
+    const Handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+
+    pub const Progress = struct {
+        step: u64,
+        certificate: [33]u8,
+        hashed: Handoff.Progress,
+        next: ?Handoff.Cursor,
+
+        pub fn validate(self: Progress, cut: Handoff.Cut) !void {
+            const start = try Handoff.Progress.start(cut, self.certificate);
+            if (self.step == 0 or (self.hashed.rows == 0 and !std.meta.eql(start, self.hashed)))
+                return error.InvalidOnlineSourceCommand;
+            if (self.next) |cursor| {
+                if (cursor.after.len > 512 * 1024) return error.GraphConstraintCapacity;
+                try cursor.validate(cut);
+            }
+        }
+    };
+
+    scope: Scope,
+    seal_receipt: [32]u8,
+    domain_index: u8,
+    cut: Handoff.Cut,
+    progress: Progress,
+
+    fn validate(self: DagHandoffManifestScan) !void {
+        if (self.domain_index >= 64 or self.scope.authority != .raft or self.scope.fence.role != .merge_source or
+            std.mem.allEqual(u8, &self.seal_receipt, 0) or self.cut.transition != self.scope.fence.transition_id or
+            !std.meta.eql(self.cut.donor, self.scope.namespace()) or !std.meta.eql(self.cut.receiver, namespaceBytes(self.scope.receiver_namespace)))
+            return error.InvalidOnlineSourceCommand;
+        try self.progress.validate(self.cut);
+    }
+};
+
 pub const Command = union(enum) {
-    admit: Admission,
+    admit: Admit,
     acknowledge: struct { scope: Scope, previous: u64, next: u64 },
     release: Scope,
     final_fence: struct { scope: Scope, expected_sequence: u64 },
+    seal_merge_history: struct { scope: Scope, final_cut_digest: [32]u8 },
+    seal_dag_handoff: SealDagHandoff,
+    scan_dag_handoff_manifest: DagHandoffManifestScan,
     publish_certificate: struct { scope: Scope, certificate: @import("../source_snapshot.zig").Certificate },
     /// Explicit bounded maintenance; never reclaim an unacknowledged frame.
     reclaim: struct { scope: Scope, frame_limit: u8 = 16, byte_limit: u32 = 1024 * 1024 },
 
-    pub const Admission = struct {
-        scope: Scope,
-        limit: u64 = 256 * 1024 * 1024,
-        artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
-        ttl_sources: bool = false,
-        context_audiences: bool = false,
-
-        pub fn nativeJsonSkipField(self: Admission, name: []const u8) bool {
-            return std.mem.eql(u8, name, "context_audiences") and !self.context_audiences;
-        }
-    };
+    pub const Admission = Admit;
 
     pub fn capturesContextAudiences(self: Command) bool {
         return self == .admit and self.admit.context_audiences;
@@ -166,7 +245,19 @@ pub const Command = union(enum) {
                 if (value.limit < 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand;
                 if (value.context_audiences and value.scope.fence.role != .merge_source) return error.InvalidOnlineSourceCommand;
                 if (value.artifact_catalog) |binding| if (!binding.valid()) return error.InvalidOnlineSourceCommand;
+                if (value.dag_enrollment) |enrollment| {
+                    if (!enrollment.matchesMerge(value.scope.fence.namespace, value.scope.receiver_namespace) or
+                        value.scope.authority != .raft or value.scope.fence.role != .merge_source or
+                        value.artifact_catalog == null or !value.artifact_catalog.?.supportsProducerWitnesses())
+                        return error.InvalidOnlineSourceCommand;
+                }
             },
+            .seal_dag_handoff => |value| try value.validate(),
+            .seal_merge_history => |value| {
+                if (value.scope.authority != .raft or value.scope.fence.role != .merge_source or
+                    std.mem.allEqual(u8, &value.final_cut_digest, 0)) return error.InvalidOnlineSourceCommand;
+            },
+            .scan_dag_handoff_manifest => |value| try value.validate(),
             .acknowledge => |value| if (value.next < value.previous) return error.InvalidOnlineSourceCommand,
             .reclaim => |value| if (value.frame_limit == 0 or value.frame_limit > 128 or value.byte_limit == 0 or value.byte_limit > 16 * 1024 * 1024) return error.InvalidOnlineSourceCommand,
             .publish_certificate => |value| {

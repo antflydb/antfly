@@ -327,6 +327,8 @@ pub const Call = union(enum) {
     resolve_many: ResolveMany,
     sql_view_mutate: @import("views.zig").Request,
     sql_prepared_read: @import("prepared_transactions.zig").Read,
+    transaction_session_read: @import("../metadata/transaction_session_wire.zig").Read,
+    transaction_session_compare: @import("../metadata/transaction_session_wire.zig").Compare,
     sql_lock_read: @import("lock_authority.zig").Query,
     sql_lock_mutate: @import("lock_authority.zig").Request,
     sql_lock_outcome: @import("lock_authority.zig").Request,
@@ -486,6 +488,13 @@ pub const Call = union(enum) {
                 if (!std.meta.eql(try schemaValidationFence(bytes), value)) return error.InvalidCatalogMutation;
                 return result;
             },
+            .fk_generation_publication_begin => |*plan| {
+                if (plan.command_fence) |old| {
+                    if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
+                } else if (!bind) return error.InvalidCatalogMutation;
+                plan.command_fence = value;
+                return result;
+            },
             .fk_initial_create_begin => |*plan| {
                 const prepared = plan.command_fence orelse return error.InvalidCatalogMutation;
                 if (!std.meta.eql(prepared, value)) return error.InvalidCatalogMutation;
@@ -535,6 +544,7 @@ pub const Call = union(enum) {
             .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
             .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .managed_table_range_plan, .advance_managed_table_grants, .publish_managed_table => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .native_primary_restore_route, .observe_native_restore_publication, .restore_worker_apply => true,
+            .transaction_session_read, .transaction_session_compare => true,
             .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
             .sql_publication_advance, .sql_publication_collection_ack, .sql_publication_slot_control, .sql_publication_capture_work, .sql_graph_preparation_read, .sql_graph_preparation_admit, .sql_graph_preparation_outcome => true,
@@ -621,12 +631,14 @@ pub const Call = union(enum) {
             // A boot claim can request a countersignature before proposal.
             // boot_service marks submission at the actual catalog proposal.
             .sql_relation_boot_submit => true,
+            .transaction_session_compare, .sql_lock_mutate, .sql_prepared_mutate => true,
             .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_write, .sql_graph_preparation_admit => true,
             .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .advance_native_canceled_restore_range, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
             .managed_table_file => |command| !command.requiresAdmin(),
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,
-            .mutate, .sql_catalog_mutate, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .fk_initial_create_begin, .fk_generation_publication_begin, .schema_validation_submit, .table_retirement_submit, .scope_retirement_submit => true,
+            .lake_index_lifecycle_mutate, .native_memory_drop, .setting_mutate, .sql_restore_progress, .sql_restore_reserve => true,
+            .mutate, .native_memory_create, .resolver_authority_mutate, .sql_catalog_mutate, .sql_type_mutate, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .fk_initial_create_begin, .fk_generation_publication_begin, .schema_validation_submit, .table_retirement_submit, .scope_retirement_submit => true,
             else => false,
         };
     }
@@ -636,7 +648,10 @@ pub const Call = union(enum) {
     }
 
     pub fn isMutation(self: @This()) bool {
+        if (self == .transaction_session_read) return false;
+        if (self == .transaction_session_compare) return true;
         if (self == .native_memory_drop) return !self.native_memory_drop.prepare;
+        if (self == .resolver_authority_mutate) return true;
         if (self == .quepaxa_replica_admission or self == .quepaxa_replacement_candidate or self == .quepaxa_successor_plan or self == .quepaxa_successor_ready_cut) return false;
         if (self == .store_root_pq_pins or self == .managed_checkpoint_authority) return false;
         if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
@@ -1136,6 +1151,14 @@ test "SQL pgwire native completion mutations require administrative grant and mu
 test "SQL command fence catalog preparation cannot silently rebind a prepared native command" {
     const C = @import("catalog_mutations.zig");
     const fence: @import("command_fence.zig").Fence = .{ .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) }, .database = 1, .principal = @splat(5), .standalone = false };
+    var generation: @import("../metadata/fk_generation_publication.zig").Plan = undefined;
+    generation.command_fence = null;
+    const generation_call: Call = .{ .fk_generation_publication_begin = generation };
+    try std.testing.expectError(error.InvalidCatalogMutation, generation_call.requireCommandFence(&fence));
+    const bound_generation = try generation_call.withCommandFence(&fence);
+    try std.testing.expectEqual(fence, bound_generation.fk_generation_publication_begin.command_fence.?);
+    _ = try bound_generation.requireCommandFence(&fence);
+
     var initial: @import("../metadata/fk_generation_publication.zig").InitialCreatePlan = undefined;
     initial.command_fence = null;
     try std.testing.expectError(error.InvalidCatalogMutation, (Call{ .fk_initial_create_begin = initial }).requireCommandFence(&fence));
@@ -1144,6 +1167,7 @@ test "SQL command fence catalog preparation cannot silently rebind a prepared na
     var other = fence;
     other.command.sequence += 1;
     try std.testing.expectError(error.InvalidCatalogMutation, (Call{ .fk_initial_create_begin = initial }).requireCommandFence(&other));
+    try std.testing.expectError(error.InvalidCatalogMutation, bound_generation.requireCommandFence(&other));
     var command: @import("../metadata/storage/raft_apply_contract.zig").SystemCatalogCommand = .{ .expected_revision = 1, .mutation = .{ .kind = .namespace, .action = .create, .name = "scoped" }, .sql_catalog_admission = .{ .request = .{ .nonce = @splat(6), .head = 0 }, .incarnation = @splat(1) } };
     try std.testing.expectError(error.InvalidCatalogMutation, (Call{ .sql_catalog_mutate = command }).withCommandFence(&fence));
     command.sql_catalog_admission.?.request.command_fence = fence;

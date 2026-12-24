@@ -822,8 +822,8 @@ fn settleSplitProgress(client: *config.Client, a: A, source: source_api.Source, 
 
 pub fn stageVisibleSplits(client: *config.Client, a: A, source: source_api.Source, routes: *const source_api.Captured, parsed: *control.Parsed, cursor: control.Digest, request: Context) !void {
     if (routes.validateInstalledRoutes(parsed.value)) |_| return else |err| {
-        if (err != error.ChangefeedResynchronizationRequired or parsed.value.phase != .streaming or source.split_cut == null)
-            return err;
+        if ((err != error.ChangefeedResynchronizationRequired and err != error.TopologyChanged) or
+            parsed.value.phase != .streaming or source.split_cut == null) return err;
     }
     _ = try parsed.value.contextAt(cursor);
     const now = clock.realtimeNs() / std.time.ns_per_s;
@@ -1057,6 +1057,10 @@ fn RootPolicy(comptime Access: type) type {
             try self.source.validate(self.allocator, state, namespace, fence, table, request);
         }
 
+        pub fn resolveRootFence(self: *@This(), state: control.State, namespace: control.Namespace, frozen: metadata_api.CatalogRouteFence, table: []const u8, request: Context) !metadata_api.CatalogRouteFence {
+            return self.source.resolveRootFence(self.allocator, state, namespace, frozen, table, request);
+        }
+
         pub fn newAttempt(self: *@This(), _: control.State, _: control.Namespace, _: Context) !control.Id {
             var id: control.Id = undefined;
             self.io.random(&id);
@@ -1236,10 +1240,17 @@ fn createMetadataEventFeed(a: A, policy: *Policy, meta: config.Port, key: []cons
                 const owners = source.?.artifact_owners orelse return error.ChangefeedCapabilityUnsupported;
                 const bytes = try scratch.alloc(u8, routes.roots.len * @sizeOf(u64));
                 for (routes.roots, 0..) |route, index| {
-                    const owner = try owners.read(scratch, route.fence, route.table_name, .{
+                    const query: @import("history_owner_operations.zig").Request = .{
                         .version = 1,
                         .expected_table_binding = route.table_binding,
-                    }, request);
+                    };
+                    const owner = owners.read(scratch, route.fence, route.table_name, query, request) catch |err| switch (err) {
+                        error.ChangefeedCapabilityUnsupported => try (@import("history_policy_provisioning.zig").Provisioner{
+                            .controls = source.?.controls,
+                            .owners = owners,
+                        }).ensure(scratch, route.fence, route.table_name, query, request),
+                        else => return err,
+                    };
                     std.mem.writeInt(u64, bytes[index * @sizeOf(u64) ..][0..8], owner.owner.root_generation, .big);
                 }
                 const encoder = std.base64.url_safe_no_pad.Encoder;
@@ -2065,8 +2076,8 @@ pub fn retireOne(client: *config.Client, policy: anytype, a: A, state: control.S
             const grant = try observation.request(a, state, item.namespace);
             const frozen = try std.json.parseFromSlice(metadata_api.CatalogRouteFence, a, pending.payload.fence, .{});
             defer frozen.deinit();
-            try policy.validateRoot(state, item.namespace, frozen.value, pending.payload.table, request);
-            if (try source.grants.read(a, frozen.value, pending.payload.table, grant, request) == .retired) {
+            const route = try policy.resolveRootFence(state, item.namespace, frozen.value, pending.payload.table, request);
+            if (try source.grants.read(a, route, pending.payload.table, grant, request) == .retired) {
                 // Retaining the pending intent makes a lost collection reply
                 // or process exit discoverable. Collection itself is safe to
                 // repeat and stops at the minimum ACK of the remaining grants.
@@ -2076,7 +2087,7 @@ pub fn retireOne(client: *config.Client, policy: anytype, a: A, state: control.S
                     .operation = .submit,
                     .command = .{ .collect = .{ .namespace = item.storageNamespace(), .authority = state.authority, .max_frames = max_frames } },
                 };
-                const result = try source.controls.execute(a, frozen.value, pending.payload.table, command, request);
+                const result = try source.controls.execute(a, route, pending.payload.table, command, request);
                 try result.validate(command);
                 if (!result.confirmed()) return error.MetadataMutationOutcomeUnknown;
                 if (result.outcome.? == .rejected) return result.outcome.?.rejected.asError();

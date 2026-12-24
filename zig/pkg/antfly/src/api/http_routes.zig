@@ -215,7 +215,7 @@ pub fn isPublicRestorePath(path: []const u8) bool {
         const job = relative["/restore/jobs/".len..];
         return job.len != 0 and std.mem.indexOfScalar(u8, job, '/') == null;
     }
-    return Routes.matchTableRestore(relative) != null;
+    return tablePathWithSuffix(path, Routes.restore_suffix, false);
 }
 
 /// SQL rewrite submission and its receipt endpoint run on the restore worker.
@@ -223,9 +223,33 @@ pub fn isRestoreWorkerPath(path: []const u8) bool {
     return isPublicRestorePath(path) or std.mem.eql(u8, path, "/db/v1/sql") or std.mem.eql(u8, path, "/db/v1/sql/operations/status");
 }
 
+pub fn isPrivacyControlPath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/internal/v1/tables/") and privacyMutationBodyLimit(path) != null;
+}
+
+pub fn isSecretCatalogPath(path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, "/db/v1/")) return false;
+    const relative = path["/db/v1".len..];
+    return std.mem.eql(u8, relative, Routes.secrets) or Routes.matchSecretPath(relative) != null;
+}
+
+pub fn isAgentCatalogPath(path: []const u8) bool {
+    const jobs = "/db/v1/agents/research/jobs";
+    return std.mem.eql(u8, path, jobs) or std.mem.startsWith(u8, path, jobs ++ "/") or std.mem.eql(u8, path, Routes.mcp_v1);
+}
+
 /// Used by the restore worker's route manifest and request gate.
 pub fn isPublicTableSchemaPath(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "/db/v1/") and tablePathWithSuffix(path, "/schema", false);
+}
+
+test "restore worker routes table restores through both catalog addresses" {
+    try std.testing.expect(isRestoreWorkerPath("/db/v1/tables/:tableName/restore"));
+    try std.testing.expect(isRestoreWorkerPath("/db/v1/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/restore"));
+    try std.testing.expect(isRestoreWorkerPath("/db/v1/databases/sales/namespaces/public/tables/q%2F1/restore"));
+    try std.testing.expect(!isRestoreWorkerPath("/db/v1/databases/sales/namespaces//tables/q/restore"));
+    try std.testing.expect(!isRestoreWorkerPath("/db/v1/tables/q/extra/restore"));
+    try std.testing.expect(!isRestoreWorkerPath("/internal/v1/tables/q/restore"));
 }
 
 test "restore worker schema routing accepts both public table addresses" {
@@ -314,6 +338,9 @@ pub const Routes = struct {
     pub const batch_suffix = "/batch";
     pub const routed_batch_suffix = "/batch-routed-v1";
     pub const identified_batch_suffix = "/batch-identified-v1";
+    pub const windowed_batch_suffix = "/batch-windowed-v1";
+    pub const windowed_batch_key_suffix = "/batch-window-key-v1";
+    pub const graph_request_claim_suffix = "/graph-request-claim-v1";
     pub const source_plan_control_suffix = "/source-plan/control-v1";
     pub const source_plan_observe_suffix = "/source-plan/observe-v1";
     pub const source_scope_control_suffix = "/source-scope/control-v1";

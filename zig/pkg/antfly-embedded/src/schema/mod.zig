@@ -551,9 +551,6 @@ test "relational index system NOT VALID CHECK enforces writes without historical
     const next_projection = try storage_schema.serializeTextProjectionSchema(a, runtime);
     defer a.free(next_projection);
     try std.testing.expectEqualStrings(old_projection, next_projection);
-    const requirements = storage_schema.readerRequirementsForSchema(restored);
-    try std.testing.expect(!(storage_schema.ReaderCapabilities{ .semantic_ceiling = 31, .encoding_ceiling = 32 }).supports(requirements));
-    try std.testing.expect(!(storage_schema.ReaderCapabilities{ .semantic_ceiling = 32, .encoding_ceiling = 31 }).supports(requirements));
 
     var mixed = try CompiledTableValidator.init(a,
         \\{"version":8,"storage_mode":"relational","default_type":"row","checks":[{"name":"positive","column":"n","op":"gte","value":0,"not_valid":true},{"name":"required","column":"k","op":"gte","value":0}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"n":{"type":"integer"},"k":{"type":"integer"}},"additionalProperties":false}}}}

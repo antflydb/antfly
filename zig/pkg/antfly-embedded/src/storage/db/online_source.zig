@@ -56,13 +56,16 @@ pub const Progress = struct {
     local_seal_digest: [32]u8 = @splat(0),
     local_cleanup_complete: bool = false,
     artifact_catalog: ?@import("artifact_inventory.zig").Binding = null,
+    dag_enrollment: ?contract.DagEnrollment = null,
+    dag_handoff_seal: ?[32]u8 = null,
 
-    pub fn jsonStringify(value: Progress, stream: anytype) @TypeOf(stream.*).Error!void {
+    pub fn jsonStringify(self: Progress, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
-        inline for (comptime std.meta.fieldNames(Progress)) |name| {
-            if (!(comptime std.mem.eql(u8, name, "context_audiences")) or value.context_audiences) {
+        inline for (@typeInfo(Progress).@"struct".field_names) |name| {
+            const optional_proof = comptime std.mem.eql(u8, name, "dag_enrollment") or std.mem.eql(u8, name, "dag_handoff_seal");
+            if ((!optional_proof or @field(self, name) != null) and (!(comptime std.mem.eql(u8, name, "context_audiences")) or self.context_audiences)) {
                 try stream.objectField(name);
-                try stream.write(@field(value, name));
+                try stream.write(@field(self, name));
             }
         }
         try stream.endObject();
@@ -96,7 +99,8 @@ fn encode(value: Progress) [encoded_size]u8 {
     @memcpy(bytes[141..173], &value.snapshot_certificate);
     bytes[173] = @backingInt(value.snapshot_phase);
     @memcpy(bytes[174..206], &value.local_seal_digest);
-    bytes[206] = @intFromBool(value.local_cleanup_complete);
+    bytes[206] = @as(u8, @intFromBool(value.local_cleanup_complete)) | (@as(u8, @intFromBool(value.dag_enrollment != null)) << 1) |
+        (@as(u8, @intFromBool(value.dag_handoff_seal != null)) << 2);
     @memset(bytes[certificate_offset..checksum_offset], 0);
     if (value.published_certificate) |certificate| {
         const encoded = certificate.encode() catch unreachable; // Validated before atomic publication.
@@ -122,7 +126,7 @@ fn decode(bytes: []const u8) !Progress {
         @memcpy(upgraded[checksum_offset..], &digest(upgraded[0..checksum_offset]));
         return decode(&upgraded);
     }
-    if (bytes.len != encoded_size or !std.mem.eql(u8, bytes[0..4], "AOS6") or bytes[206] > 1 or
+    if (bytes.len != encoded_size or !std.mem.eql(u8, bytes[0..4], "AOS6") or bytes[206] > 7 or
         !std.mem.eql(u8, bytes[checksum_offset..encoded_size], &digest(bytes[0..checksum_offset]))) return error.OnlineSourceCorrupt;
     const result: Progress = .{
         .namespace = bytes[4..28].*,
@@ -140,7 +144,7 @@ fn decode(bytes: []const u8) !Progress {
         .artifact_catalog = if (std.mem.allEqual(u8, bytes[artifact_offset..checksum_offset], 0)) null else .{ .epoch = std.mem.readInt(u64, bytes[artifact_offset..][0..8], .little), .digest = bytes[artifact_offset + 8 .. artifact_offset + 40].*, .semantic_digest = bytes[artifact_offset + 40 .. artifact_offset + 72].*, .effect_protocol = std.mem.readInt(u16, bytes[artifact_offset + 72 .. checksum_offset], .little) },
         .snapshot_phase = std.enums.fromInt(SnapshotPhase, bytes[173]) orelse return error.OnlineSourceCorrupt,
         .local_seal_digest = bytes[174..206].*,
-        .local_cleanup_complete = bytes[206] == 1,
+        .local_cleanup_complete = (bytes[206] & 1) != 0,
     };
     if (result.artifact_catalog) |binding| if (!binding.valid()) return error.OnlineSourceCorrupt;
     if (result.consumer_epoch == 0 or result.admitted_applied_index == 0 or result.start > result.acknowledged or (result.local_cleanup_complete and result.phase != .released) or
@@ -155,12 +159,76 @@ fn decode(bytes: []const u8) !Progress {
     }
     return result;
 }
+const dag_prefix = prefix ++ "dag:";
+const dag_record_size = 32 + 24 + 1 + 32 + 32;
+const dag_seal_prefix = prefix ++ "dag-seal:";
+
+fn dagSealKey(slot: usize) [dag_seal_prefix.len + 1]u8 {
+    return dag_seal_prefix.* ++ @as([1]u8, .{@intCast(slot)});
+}
+
+fn dagKey(slot: usize) [dag_prefix.len + 1]u8 {
+    var result: [dag_prefix.len + 1]u8 = undefined;
+    @memcpy(result[0..dag_prefix.len], dag_prefix);
+    result[dag_prefix.len] = @intCast(slot);
+    return result;
+}
+
+fn encodeDagEnrollment(pin: [32]u8, enrollment: contract.DagEnrollment) [dag_record_size]u8 {
+    var bytes: [dag_record_size]u8 = undefined;
+    bytes[0..32].* = pin;
+    bytes[32..56].* = enrollment.authority_namespace;
+    bytes[56] = enrollment.domain_count;
+    bytes[57..89].* = enrollment.digest;
+    bytes[89..].* = digest(bytes[0..89]);
+    return bytes;
+}
+
+fn decodeDagEnrollment(raw: []const u8, pin: [32]u8) !contract.DagEnrollment {
+    if (raw.len != dag_record_size or !std.mem.eql(u8, raw[0..32], &pin) or
+        !std.mem.eql(u8, raw[89..], &digest(raw[0..89]))) return error.OnlineSourceCorrupt;
+    const value: contract.DagEnrollment = .{ .authority_namespace = raw[32..56].*, .domain_count = raw[56], .digest = raw[57..89].* };
+    if (!value.valid()) return error.OnlineSourceCorrupt;
+    return value;
+}
+
 fn load(txn: anytype, slot: usize) !?Progress {
     const bytes = txn.get(&key(slot)) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
-    return try decode(bytes);
+    var progress = try decode(bytes);
+    const flags = if (bytes.len == encoded_size) bytes[206] else 0;
+    if (flags & 2 != 0) {
+        const enrollment = txn.get(&dagKey(slot)) catch |err| if (err == error.NotFound) return error.OnlineSourceCorrupt else return err;
+        progress.dag_enrollment = try decodeDagEnrollment(enrollment, progress.pin);
+        if (progress.artifact_catalog == null or !progress.artifact_catalog.?.supportsProducerWitnesses())
+            return error.OnlineSourceCorrupt;
+    }
+    if (flags & 4 != 0) {
+        const seal = txn.get(&dagSealKey(slot)) catch |err| if (err == error.NotFound) return error.OnlineSourceCorrupt else return err;
+        if (seal.len != 96 or !std.mem.eql(u8, seal[0..32], &progress.pin) or
+            !std.mem.eql(u8, seal[64..96], &digest(seal[0..64])) or progress.phase == .retaining)
+            return error.OnlineSourceCorrupt;
+        progress.dag_handoff_seal = seal[32..64].*;
+    }
+    return progress;
+}
+
+/// Recheck the donor's ordered enrollment at the transaction's own cut.
+/// Shape/ownership drift is a definite command rejection, while local
+/// allocation or storage errors are propagated for retry.
+pub fn requireDagEnrollment(alloc: std.mem.Allocator, txn: anytype, scope: Scope, expected: contract.DagEnrollment, check: @import("artifact_inventory.zig").DagMergeCatalogCheck) !void {
+    const actual = @import("artifact_inventory.zig").dagMergeEnrollment(alloc, txn, scope.namespace(), scope, check) catch |err| switch (err) {
+        error.GraphConstraintBusy,
+        error.GraphConstraintNotReady,
+        error.GraphConstraintOwnerChanged,
+        error.GraphConstraintRevisionChanged,
+        error.InvalidArtifactCatalogCommand,
+        => return error.OnlineSourceScopeChanged,
+        else => return err,
+    };
+    if (!std.meta.eql(actual, @as(?contract.DagEnrollment, expected))) return error.OnlineSourceScopeChanged;
 }
 
 test "relational index system source publication retains full certificate and rejects inconsistent authority" {
@@ -301,6 +369,25 @@ pub fn status(txn: anytype, scope: Scope) !Progress {
     return error.OnlineSourceCorrupt;
 }
 
+/// Native online sources bind their retained graph language to an ordered
+/// catalog. The lower-level retention API can also exist without a source pin.
+pub fn retainedArtifactBinding(txn: anytype, journal: retained.State) !?@import("artifact_inventory.zig").Binding {
+    var binding: ?@import("artifact_inventory.zig").Binding = null;
+    for (0..retained.max_consumers) |slot| {
+        const progress = (try load(txn, slot)) orelse continue;
+        if (progress.phase == .released) continue;
+        if (!std.mem.eql(u8, &progress.namespace, &journal.namespace)) return error.OnlineSourceCorrupt;
+        const matched = for (journal.consumers) |consumer| {
+            if (consumer.epoch == progress.consumer_epoch and std.mem.eql(u8, &consumer.pin, &progress.pin)) break true;
+        } else false;
+        if (!matched) return error.OnlineSourceCorrupt;
+        const expected = progress.artifact_catalog orelse return error.ArtifactCatalogDrift;
+        if (binding) |prior| if (!std.meta.eql(prior, expected)) return error.ArtifactCatalogDrift;
+        binding = expected;
+    }
+    return binding;
+}
+
 /// Called only by the native immutable snapshot publication path, never from
 /// a user digest or a recaptured live owner. The full validated certificate
 /// must describe this admission's exact source cut; retries are exact CAS.
@@ -352,10 +439,11 @@ pub fn stagePinned(txn: anytype, scope: Scope, seal_digest: [32]u8) !void {
 /// drainage under that same apply fence before calling stage.
 fn admitRetention(txn: anytype, admission: Command.Admission) !u64 {
     const scope = admission.scope;
-    if (admission.artifact_catalog) |expected| if (expected.effect_protocol >= 16) {
+    if (admission.artifact_catalog) |expected| if (expected.supportsProducerWitnesses()) {
         var ordered = (try @import("artifact_inventory.zig").load(std.heap.page_allocator, txn)) orelse return error.ArtifactCatalogDrift;
         defer ordered.deinit();
         if (!std.meta.eql(ordered.value.command.binding, expected)) return error.ArtifactCatalogDrift;
+        if (expected.effect_protocol == 15 and !try ordered.value.command.catalogs.hasGraph()) return error.OnlineMergeArtifactTailsUnsupported;
         return retained.admitWithContextAudiences(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), admission.limit, true, true, true, admission.ttl_sources, admission.context_audiences);
     };
     if (admission.ttl_sources or admission.context_audiences) return retained.admitWithContextAudiences(txn, scope.namespace(), scope.consumer_epoch, scope.pin(), admission.limit, try directVectorMode(txn, admission.artifact_catalog), true, false, admission.ttl_sources, admission.context_audiences);
@@ -378,17 +466,215 @@ fn directVectorMode(txn: anytype, binding: ?@import("artifact_inventory.zig").Bi
     return @import("online_vector_artifacts.zig").isEnabled();
 }
 
+fn stageDagHandoffSeal(txn: anytype, command: contract.SealDagHandoff, slot: usize) !void {
+    const scope = command.scope;
+    var progress = try status(txn, scope);
+    if (progress.phase != .fenced or progress.snapshot_phase != .published or
+        progress.acknowledged != progress.through_sequence or !std.meta.eql(progress.cut_digest, command.final_cut_digest))
+        return error.SourceSnapshotCutMismatch;
+    const active = try topology.current(txn) orelse return error.IntegrityTopologyChanged;
+    if (!active.eql(scope.fence)) return error.IntegrityTopologyChanged;
+    const receipt = try command.receipt();
+    if (progress.dag_handoff_seal) |previous| {
+        if (!std.meta.eql(previous, receipt)) return error.GraphConstraintAttemptConflict;
+        return;
+    }
+
+    const inventory = @import("artifact_inventory.zig");
+    const binding = progress.artifact_catalog orelse return error.ArtifactCatalogDrift;
+    const alloc = std.heap.page_allocator;
+    const namespace = scope.namespace();
+    try inventory.requireReady(alloc, txn, namespace, binding);
+    const domains = try inventory.boundDagDomains(alloc, txn, namespace);
+    defer if (domains.len != 0) alloc.free(domains);
+    if (domains.len != command.cuts.len) return error.GraphConstraintOwnerChanged;
+    for (domains, command.cuts) |domain, cut| {
+        if (!std.meta.eql(domain.authority_namespace, namespace) or !std.meta.eql(domain.id, cut.domain))
+            return error.GraphConstraintOwnerChanged;
+    }
+    // A failed seal aborts the surrounding writer, including any earlier
+    // domain seals and the replicated apply receipt.
+    const handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+    for (command.cuts) |cut| try handoff.seal(txn, cut);
+    const raw = progress.pin ++ receipt;
+    try txn.put(&dagSealKey(slot), &(raw ++ digest(&raw)));
+    progress.dag_handoff_seal = receipt;
+    try txn.put(&key(slot), &encode(progress));
+}
+
+const Handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+const ScanProgress = contract.DagHandoffManifestScan.Progress;
+const dag_scan_prefix = prefix ++ "dag-scan:";
+
+fn dagScanKey(slot: usize, ordinal: usize) [dag_scan_prefix.len + 2]u8 {
+    return dag_scan_prefix.* ++ @as([2]u8, .{ @intCast(slot), @intCast(ordinal) });
+}
+
+fn readDagScan(alloc: std.mem.Allocator, txn: anytype, slot: usize, ordinal: usize, receipt: [32]u8, cut: Handoff.Cut) !?std.json.Parsed(ScanProgress) {
+    const raw = txn.get(&dagScanKey(slot, ordinal)) catch |err| if (err == error.NotFound) return null else return err;
+    if (raw.len < 96 or !std.mem.eql(u8, raw[0..32], &receipt) or
+        !std.mem.eql(u8, raw[32..64], &try cut.digest()) or
+        !std.mem.eql(u8, raw[64..96], &digest(raw[96..]))) return error.OnlineSourceCorrupt;
+    const decoded = try std.json.parseFromSlice(ScanProgress, alloc, raw[96..], .{ .allocate = .alloc_always });
+    errdefer decoded.deinit();
+    try decoded.value.validate(cut);
+    return decoded;
+}
+
+pub const DagHandoffPlan = struct {
+    seal: contract.SealDagHandoff,
+    sealed: bool,
+    catalog_semantics: [32]u8,
+    domains: []const Domain,
+
+    pub const Domain = struct { step: u64 = 0, manifest: ?Handoff.Manifest = null };
+};
+
+pub fn readDagHandoffPlan(alloc: std.mem.Allocator, txn: anytype, scope: Scope, incarnation: [32]u8, final_cut: [32]u8) !DagHandoffPlan {
+    const located = try locate(txn, scope);
+    const progress = try status(txn, scope);
+    if (progress.phase != .fenced or progress.snapshot_phase != .published or
+        progress.acknowledged != progress.through_sequence or !std.meta.eql(progress.cut_digest, final_cut))
+        return error.SourceSnapshotCutMismatch;
+    const inventory = @import("artifact_inventory.zig");
+    const binding = progress.artifact_catalog orelse return error.ArtifactCatalogDrift;
+    const namespace = scope.namespace();
+    try inventory.requireReady(alloc, txn, namespace, binding);
+    const roster = try inventory.boundDagDomains(alloc, txn, namespace);
+    defer if (roster.len != 0) alloc.free(roster);
+    if (roster.len == 0 or roster.len > 64) return error.GraphConstraintOwnerChanged;
+    const cuts = try alloc.alloc(Handoff.Cut, roster.len);
+    errdefer alloc.free(cuts);
+    const domains = try alloc.alloc(DagHandoffPlan.Domain, roster.len);
+    errdefer alloc.free(domains);
+    const dag = @import("../../graph/dag_authority.zig");
+    for (roster, cuts) |domain, *cut| {
+        if (!std.meta.eql(domain.authority_namespace, namespace)) return error.GraphConstraintOwnerChanged;
+        cut.* = if (progress.dag_handoff_seal != null)
+            try Handoff.sealedCut(txn, domain.id)
+        else active: {
+            const state = try dag.Storage.requireActive(txn, domain.id);
+            break :active .{
+                .domain = domain.id,
+                .transition = scope.fence.transition_id,
+                .catalog_incarnation = incarnation,
+                .donor = namespace,
+                .receiver = contract.namespaceBytes(scope.receiver_namespace),
+                .owner_epoch = state.owner_epoch,
+                .revision = state.revision,
+            };
+        };
+        if (!std.meta.eql(cut.catalog_incarnation, incarnation)) return error.GraphConstraintOwnerChanged;
+    }
+    const seal: contract.SealDagHandoff = .{ .scope = scope, .final_cut_digest = final_cut, .cuts = cuts };
+    const receipt = try seal.receipt();
+    if (progress.dag_handoff_seal) |saved| if (!std.meta.eql(saved, receipt)) return error.GraphConstraintAttemptConflict;
+    for (cuts, domains, 0..) |cut, *domain, index| {
+        domain.* = .{};
+        if (progress.dag_handoff_seal == null) continue;
+        if (try readDagScan(alloc, txn, located.slot, index, receipt, cut)) |scan| {
+            defer scan.deinit();
+            const value = scan.value;
+            domain.step = value.step;
+            if (value.next == null) domain.manifest = .{ .cut = cut, .activation_certificate = value.certificate, .final = value.hashed };
+        }
+    }
+    return .{ .seal = seal, .sealed = progress.dag_handoff_seal != null, .catalog_semantics = binding.semantic_digest, .domains = domains };
+}
+
+fn requireDagScan(txn: anytype, scope: Scope, receipt: [32]u8, cut: Handoff.Cut) !Located {
+    const found = try locate(txn, scope);
+    if (found.progress.phase != .fenced or !std.meta.eql(found.progress.dag_handoff_seal, @as(?[32]u8, receipt)))
+        return error.GraphConstraintAttemptConflict;
+    if (!std.meta.eql(cut, try Handoff.sealedCut(txn, cut.domain))) return error.GraphConstraintAttemptConflict;
+    return found;
+}
+
+/// Scan one read-indexed page on the work owner. Replicate the resulting
+/// continuation, not a second physical scan on each replica.
+pub fn prepareDagManifestScan(alloc: std.mem.Allocator, txn: anytype, seal: contract.SealDagHandoff, index: u8) !contract.DagHandoffManifestScan {
+    if (index >= seal.cuts.len) return error.InvalidOnlineSourceCommand;
+    const receipt = try seal.receipt();
+    const cut = seal.cuts[index];
+    const found = try requireDagScan(txn, seal.scope, receipt, cut);
+    const saved = try readDagScan(alloc, txn, found.slot, index, receipt, cut);
+    defer if (saved) |value| value.deinit();
+    const previous = if (saved) |value| value.value else null;
+    if (previous) |value| if (value.next == null) return error.GraphConstraintAttemptConflict;
+    var page = try Handoff.readPage(alloc, txn, cut, if (previous) |value| value.next else null, .{
+        .scanned = 128,
+        .bytes = 512 * 1024,
+        .report_oversized = true,
+    });
+    defer page.deinit();
+    const certificate = page.activation_certificate;
+    const current = if (previous) |value| value.hashed else try Handoff.Progress.start(cut, certificate);
+    const hashed = if (page.oversized) |row| try Handoff.advanceOversized(txn, cut, current, row) else try current.advance(page.rows);
+    const next = if (page.next) |cursor| Handoff.Cursor{ .digest = cursor.digest, .after = try alloc.dupe(u8, cursor.after) } else null;
+    return .{
+        .scope = seal.scope,
+        .seal_receipt = receipt,
+        .domain_index = index,
+        .cut = cut,
+        .progress = .{ .step = if (previous) |value| try std.math.add(u64, value.step, 1) else 1, .certificate = certificate, .hashed = hashed, .next = next },
+    };
+}
+
+fn stageDagManifestScan(txn: anytype, command: contract.DagHandoffManifestScan) !void {
+    const found = try requireDagScan(txn, command.scope, command.seal_receipt, command.cut);
+    const alloc = std.heap.page_allocator;
+    const namespace = command.scope.namespace();
+    const roster = try @import("artifact_inventory.zig").boundDagDomains(alloc, txn, namespace);
+    defer if (roster.len != 0) alloc.free(roster);
+    if (command.domain_index >= roster.len or !std.meta.eql(roster[command.domain_index].id, command.cut.domain) or
+        !std.meta.eql(roster[command.domain_index].authority_namespace, namespace)) return error.GraphConstraintOwnerChanged;
+    const saved = try readDagScan(alloc, txn, found.slot, command.domain_index, command.seal_receipt, command.cut);
+    defer if (saved) |value| value.deinit();
+    const next = command.progress;
+    if (!std.meta.eql(next.certificate, try Handoff.sealedCertificate(txn, command.cut)))
+        return error.GraphConstraintAttemptConflict;
+    if (saved) |value| {
+        const previous = value.value;
+        if (next.step < previous.step) return;
+        if (next.step == previous.step) {
+            const left = if (next.next) |cursor| cursor.digest else null;
+            const right = if (previous.next) |cursor| cursor.digest else null;
+            if (!std.meta.eql(next.hashed, previous.hashed) or !std.meta.eql(left, right) or !std.meta.eql(next.certificate, previous.certificate))
+                return error.GraphConstraintAttemptConflict;
+            return;
+        }
+        const cursor = previous.next orelse return error.GraphConstraintAttemptConflict;
+        if (next.step != previous.step +| 1 or next.hashed.rows < previous.hashed.rows or
+            (next.hashed.rows == previous.hashed.rows and !std.meta.eql(next.hashed, previous.hashed)) or
+            !std.meta.eql(next.certificate, previous.certificate)) return error.GraphConstraintAttemptConflict;
+        if (next.next) |position| if (std.mem.order(u8, cursor.after, position.after) != .lt)
+            return error.GraphConstraintAttemptConflict;
+    } else if (next.step != 1) return error.GraphConstraintAttemptConflict;
+    const encoded = try std.json.Stringify.valueAlloc(alloc, next, .{ .emit_strings_as_arrays = true });
+    defer alloc.free(encoded);
+    const raw = try std.mem.concat(alloc, u8, &.{ &command.seal_receipt, &try command.cut.digest(), &digest(encoded), encoded });
+    defer alloc.free(raw);
+    try txn.put(&dagScanKey(found.slot, command.domain_index), raw);
+}
+
 pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
+    return stageWithCatalogCheck(txn, command, applied_index, .materialized);
+}
+
+pub fn stageWithCatalogCheck(txn: anytype, command: Command, applied_index: u64, check: @import("artifact_inventory.zig").DagMergeCatalogCheck) !void {
     try command.validate();
     // Snapshot certificates bind the source's explicit authority clock: Raft
     // index or atomically allocated native sequence, never a caller's guess.
-    if ((command == .admit or command == .final_fence) and applied_index == 0) return error.InvalidOnlineSourceCommand;
+    if ((command == .admit or command == .final_fence or command == .seal_dag_handoff or command == .scan_dag_handoff_manifest) and applied_index == 0) return error.InvalidOnlineSourceCommand;
     const scope = command.scope();
     const existing = try find(txn, scope);
     if (command == .admit) {
+        if (command.admit.dag_enrollment) |enrollment|
+            try requireDagEnrollment(std.heap.page_allocator, txn, scope, enrollment, check);
         if (existing) |found| {
             if (found.progress.phase == .released) return error.OnlineSourceScopeChanged;
             if (!std.meta.eql(found.progress.artifact_catalog, command.admit.artifact_catalog)) return error.ArtifactCatalogDrift;
+            if (!std.meta.eql(found.progress.dag_enrollment, command.admit.dag_enrollment)) return error.OnlineSourceScopeChanged;
             _ = try admitRetention(txn, command.admit);
             return;
         }
@@ -401,12 +687,28 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
         if (!std.mem.eql(u8, &catalog_digest, &scope.fence.catalog_digest)) return error.IntegrityCatalogChanged;
         var cleanup_pending = false;
         for (0..retained.max_consumers) |slot| {
-            if (try load(txn, slot)) |old| if (!old.local_cleanup_complete) {
+            const prior = try load(txn, slot);
+            if (prior) |old| if (!old.local_cleanup_complete) {
                 cleanup_pending = cleanup_pending or old.phase == .released;
                 continue;
             };
             const start = try admitRetention(txn, command.admit);
-            try txn.put(&key(slot), &encode(.{ .namespace = scope.namespace(), .consumer_epoch = scope.consumer_epoch, .pin = scope.pin(), .start = start, .acknowledged = start, .admitted_applied_index = applied_index, .artifact_catalog = command.admit.artifact_catalog }));
+            if (command.admit.dag_enrollment) |enrollment| {
+                try txn.put(&dagKey(slot), &encodeDagEnrollment(scope.pin(), enrollment));
+            } else if (prior) |old| {
+                if (old.dag_enrollment != null) try txn.delete(&dagKey(slot));
+            }
+            if (prior) |old| if (old.dag_handoff_seal != null) try txn.delete(&dagSealKey(slot));
+            try txn.put(&key(slot), &encode(.{
+                .namespace = scope.namespace(),
+                .consumer_epoch = scope.consumer_epoch,
+                .pin = scope.pin(),
+                .start = start,
+                .acknowledged = start,
+                .admitted_applied_index = applied_index,
+                .artifact_catalog = command.admit.artifact_catalog,
+                .dag_enrollment = command.admit.dag_enrollment,
+            }));
             try txn.put(@import("../source_pin_state.zig").key, &(@import("../source_pin_state.zig").Prepared{ .namespace = scope.namespace(), .pin = scope.pin(), .applied_index = applied_index, .retained_start = start, .scope_bytes = try scope.encode() }).encode());
             return;
         }
@@ -418,6 +720,13 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
     if (progress.phase == .released and command != .release and command != .reclaim) return error.OnlineSourceScopeChanged;
     switch (command) {
         .admit => unreachable,
+        .seal_dag_handoff => |value| return stageDagHandoffSeal(txn, value, found.slot),
+        .scan_dag_handoff_manifest => |value| return stageDagManifestScan(txn, value),
+        .seal_merge_history => |value| {
+            if (progress.phase != .fenced or !std.mem.eql(u8, &progress.cut_digest, &value.final_cut_digest))
+                return error.OnlineSourceScopeChanged;
+            return;
+        },
         .publish_certificate => |value| return stageCertificate(txn, scope, value.certificate),
         .acknowledge => |value| {
             if (progress.phase == .fenced and value.next > progress.through_sequence) return error.RetainedEffectsCursorMismatch;
@@ -426,11 +735,21 @@ pub fn stage(txn: anytype, command: Command, applied_index: u64) !void {
         },
         .release => {
             if (progress.phase == .released) return;
+            if (progress.dag_handoff_seal != null) {
+                for (0..64) |ordinal| {
+                    txn.delete(&dagScanKey(found.slot, ordinal)) catch |err| if (err != error.NotFound) return err;
+                }
+            }
             try retained.release(txn, scope.namespace(), scope.consumer_epoch, scope.pin());
             progress.phase = .released;
             if (try @import("../source_pin_state.zig").load(txn)) |pending| if (std.mem.eql(u8, &pending.namespace, &progress.namespace) and std.mem.eql(u8, &pending.pin, &progress.pin)) try txn.delete(@import("../source_pin_state.zig").key);
         },
         .final_fence => |value| {
+            if (progress.dag_enrollment) |enrollment| {
+                try requireDagEnrollment(std.heap.page_allocator, txn, scope, enrollment, .materialized);
+                if (try @import("../transactions.zig").TxnManager.hasRelationLifetimeDebtInView(std.heap.page_allocator, txn))
+                    return error.TransactionTopologyBusy;
+            }
             // Publication can race the snapshot even after its certificate
             // was accepted. The final source cut is the last replicated point
             // at which that race can be fenced before a receiver finishes.
@@ -492,6 +811,8 @@ test "relational index system online source controls survive LSM reopen with ato
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope, .limit = retained.max_frame_bytes } } }, .{ .term = 1, .index = 1 });
         try std.testing.expectEqual(@as(u64, 0), (try db.onlineSourceStatus(scope)).start);
         try std.testing.expectEqual(@as(u64, 1), (try db.onlineSourceStatus(scope)).admitted_applied_index);
+        const seal: Command = .{ .seal_merge_history = .{ .scope = scope, .final_cut_digest = @splat(1) } };
+        try std.testing.expectError(error.OnlineSourceScopeChanged, @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = seal }, .{ .term = 1, .index = 2 }));
         {
             var txn = try db.core.store.beginWriteTxn();
             defer txn.abort();
@@ -549,8 +870,21 @@ test "relational index system online source controls survive LSM reopen with ato
         try std.testing.expectEqual(Phase.fenced, cut.phase);
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .final_fence = .{ .scope = scope, .expected_sequence = 1 } } }, .{ .term = 1, .index = 5 });
         try std.testing.expectEqualSlices(u8, &cut.cut_digest, &(try db.onlineSourceStatus(scope)).cut_digest);
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .release = scope } }, .{ .term = 1, .index = 6 });
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .reclaim = .{ .scope = scope, .frame_limit = 1, .byte_limit = 1 } } }, .{ .term = 1, .index = 7 });
+        const seal: Command = .{ .seal_merge_history = .{ .scope = scope, .final_cut_digest = cut.cut_digest } };
+        var stale = seal;
+        stale.seal_merge_history.final_cut_digest[0] ^= 1;
+        const apply = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered;
+        try std.testing.expectError(error.OnlineSourceScopeChanged, apply(&db, .{ .online_source = stale }, .{ .term = 1, .index = 6 }));
+        try apply(&db, .{ .online_source = seal }, .{ .term = 1, .index = 6 });
+        {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const history = @import("../committed_history.zig");
+            try std.testing.expect(try history.MergeCut.admissionFenced(&read));
+            try std.testing.expectEqual(null, try history.MergeCut.load(&read, scope.fence.transition_id));
+        }
+        try apply(&db, .{ .online_source = .{ .release = scope } }, .{ .term = 1, .index = 7 });
+        try apply(&db, .{ .online_source = .{ .reclaim = .{ .scope = scope, .frame_limit = 1, .byte_limit = 1 } } }, .{ .term = 1, .index = 8 });
         // An old admission receipt is still a no-op after release/reclaim;
         // replay must not resurrect the pin or require its removed files.
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 1 });
@@ -559,7 +893,7 @@ test "relational index system online source controls survive LSM reopen with ato
         const state = (try retained.load(&read)).?;
         try std.testing.expectEqual(@as(u64, 0), state.retained_bytes);
         try std.testing.expectEqual(@as(u64, 1), state.reclaimed);
-        try std.testing.expectError(error.OnlineSourceScopeChanged, @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 8 }));
+        try std.testing.expectError(error.OnlineSourceScopeChanged, apply(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 9 }));
     }
 }
 

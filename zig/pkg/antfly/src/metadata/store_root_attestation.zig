@@ -45,6 +45,7 @@ pub const RaftLocalScope = struct {
     root_generation: u64,
     leader_term: u64,
     completed_index: u64,
+    quepaxa_prefix: ?@import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof = null,
 };
 
 /// The shared physical ownership facts. Logical job identity and protocol-
@@ -58,6 +59,42 @@ pub const OwnerScope = struct {
         if (self.group_id == 0 or self.namespace.table_id == 0 or
             self.namespace.shard_id == 0 or self.namespace.range_id == 0)
             return error.InvalidGenerationPublication;
+    }
+};
+
+pub const QuePaxaPrefix = struct {
+    incarnation: [32]u8,
+    configuration: u64,
+    index: u64,
+    hash: [32]u8,
+
+    pub fn covers(self: QuePaxaPrefix, position: @import("antfly_local_sources").storage_db_receipt_position.Position) bool {
+        return position == .raft and position.raft.term <= self.configuration and position.raft.index <= self.index;
+    }
+
+    pub fn completed(self: QuePaxaPrefix) @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.FrozenProof {
+        return .{
+            .applied_index = self.index,
+            .quepaxa = .{ .incarnation = self.incarnation, .configuration = self.configuration, .prefix = self.hash },
+        };
+    }
+
+    pub const wire_size = 80;
+    pub fn encode(self: QuePaxaPrefix) [wire_size]u8 {
+        var bytes: [wire_size]u8 = undefined;
+        @memcpy(bytes[0..32], &self.incarnation);
+        std.mem.writeInt(u64, bytes[32..40], self.configuration, .little);
+        std.mem.writeInt(u64, bytes[40..48], self.index, .little);
+        @memcpy(bytes[48..80], &self.hash);
+        return bytes;
+    }
+    pub fn decode(bytes: *const [wire_size]u8) QuePaxaPrefix {
+        return .{
+            .incarnation = bytes[0..32].*,
+            .configuration = std.mem.readInt(u64, bytes[32..40], .little),
+            .index = std.mem.readInt(u64, bytes[40..48], .little),
+            .hash = bytes[48..80].*,
+        };
     }
 };
 
@@ -135,20 +172,27 @@ comptime {
 }
 
 pub fn ProofFor(comptime family: Family) type {
+    const ordered_prefix = switch (family) {
+        .index_owner, .logical_capture_abort_fence, .logical_capture_capacity, .logical_capture_observation, .logical_capture_outbox, .logical_capture_owner, .logical_capture_terminal, .logical_collection, .source_apply, .source_physical_ack => true,
+        else => false,
+    };
     const domains = comptime family.domains();
     return struct {
         const Proof = @This();
         pub const hybrid_policy = domains.policy;
         pub const group_floor = domains.group_floor;
+        pub const supports_quepaxa_prefix = ordered_prefix;
         identity: enrollment.Identity,
         reporter_incarnation: u64,
         authority: Authority,
         native_pin: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin = null,
         root_generation: u64,
         signature: [64]u8,
+        quepaxa_prefix: ?QuePaxaPrefix = null,
 
         pub fn nativeJsonSkipField(self: Proof, comptime name: []const u8) bool {
-            return std.mem.eql(u8, name, "native_pin") and self.native_pin == null;
+            return (std.mem.eql(u8, name, "native_pin") and self.native_pin == null) or
+                (std.mem.eql(u8, name, "quepaxa_prefix") and self.quepaxa_prefix == null);
         }
         pub fn jsonStringify(self: Proof, writer: anytype) !void {
             try writer.beginObject();
@@ -157,6 +201,11 @@ pub fn ProofFor(comptime family: Family) type {
                     if (self.native_pin) |pin| {
                         try writer.objectField(field);
                         try writer.write(pin);
+                    }
+                } else if (comptime std.mem.eql(u8, field, "quepaxa_prefix")) {
+                    if (self.quepaxa_prefix) |cut| {
+                        try writer.objectField(field);
+                        try writer.write(cut);
                     }
                 } else {
                     try writer.objectField(field);
@@ -197,6 +246,13 @@ pub fn ProofFor(comptime family: Family) type {
                 if (!std.mem.eql(u8, &actual, &self.authority.native)) return error.InvalidGenerationPublication;
                 hash.update("native-physical-pin/v1\x00");
                 hash.update(&try pin.encode());
+            }
+            if (self.quepaxa_prefix) |cut| {
+                if (!ordered_prefix or self.authority != .raft or cut.configuration == 0 or cut.index == 0 or
+                    !std.mem.eql(u8, &cut.incarnation, &self.identity.metadata_incarnation) or
+                    std.mem.allEqual(u8, &cut.hash, 0)) return error.InvalidGenerationPublication;
+                hash.update("quepaxa-completed-prefix/v1\x00");
+                hash.update(&cut.encode());
             }
             var digest: [32]u8 = undefined;
             hash.final(&digest);

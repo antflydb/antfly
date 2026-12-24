@@ -42,6 +42,14 @@ const generation_family: detached.Family = .fk_generation;
 // accepted commitment so the physical signer is bound without changing the
 // generation digest used to reconcile an earlier publication.
 pub fn countersignNative(receipt: anytype, pq: *const signing.PqIdentity) !void {
+    if (comptime @hasField(@TypeOf(receipt.*), "native_attestation")) {
+        if (receipt.native_attestation) |native| {
+            if (native.binding.identity.root_incarnation != pq.root_incarnation or receipt.fk_generation_mldsa87 != null)
+                return error.InvalidGenerationPublication;
+            receipt.fk_generation_mldsa87 = try generation_family.sign(pq, &receipt.digest());
+            return;
+        }
+    }
     const proof = receipt.native_proof orelse return error.InvalidGenerationPublication;
     if (proof.identity.root_incarnation != pq.root_incarnation or receipt.fk_generation_mldsa87 != null)
         return error.InvalidGenerationPublication;
@@ -50,6 +58,13 @@ pub fn countersignNative(receipt: anytype, pq: *const signing.PqIdentity) !void 
 }
 
 pub fn verifyNativePq(receipt: anytype, public: ?*const signing.PqPublicKey) !void {
+    if (comptime @hasField(@TypeOf(receipt), "native_attestation")) {
+        if (receipt.native_attestation != null) {
+            const evidence = generation_family.admit(public, &receipt.fk_generation_mldsa87) catch return error.InvalidGenerationPublication;
+            if (evidence) |signature| signature.verify(&receipt.digest()) catch return error.InvalidGenerationPublication;
+            return;
+        }
+    }
     const proof = receipt.native_proof orelse return error.InvalidGenerationPublication;
     const digest = receipt.digest();
     try proof.verify(digest);
@@ -168,7 +183,17 @@ pub const InitialChildRequest = struct {
     }
 };
 
+const native_binding = @import("../metadata/sql/relation_lifecycle/attestation.zig");
+const root_signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+
 pub const InitialChildReceipt = struct {
+    pub const NativeAttestation = struct {
+        binding: native_binding.SignedBinding,
+        sql_binding_mldsa87: ?detached.EncodedSignature = null,
+        signature: [64]u8 = @splat(0),
+    };
+
+    native_attestation: ?NativeAttestation = null,
     root_attestation: ?@import("../metadata/initial_child_root_attestation.zig").Attestation = null,
     plan_id: [16]u8,
     child_table_id: u64,
@@ -191,7 +216,8 @@ pub const InitialChildReceipt = struct {
     native_boot: ?NativeBoot = null,
 
     pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return (std.mem.eql(u8, field, "native_position") and self.native_position == null) or
+        return (std.mem.eql(u8, field, "native_attestation") and self.native_attestation == null) or
+            (std.mem.eql(u8, field, "native_position") and self.native_position == null) or
             (std.mem.eql(u8, field, "fk_generation_mldsa87") and self.fk_generation_mldsa87 == null) or
             (std.mem.eql(u8, field, "native_proof") and self.native_proof == null) or
             (std.mem.eql(u8, field, "native_descriptor_fingerprint") and self.native_descriptor_fingerprint == null) or
@@ -206,13 +232,64 @@ pub const InitialChildReceipt = struct {
         return receiptPosition(self);
     }
 
+    pub fn fromNativeBootstrap(group_id: u64, action: InitialChildAction, bootstrap: @import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, binding: native_binding.SignedBinding, root: root_signing.State) !InitialChildReceipt {
+        const receipt: InitialChildReceipt = .{
+            .plan_id = bootstrap.plan_id,
+            .child_table_id = bootstrap.namespace.table_id,
+            .child_group_id = group_id,
+            .action = action,
+            .namespace = bootstrap.namespace,
+            .plan_digest = bootstrap.plan_digest,
+            .schema_version = bootstrap.schema_version,
+            .schema_digest = bootstrap.schema_digest,
+            .public_schema_json_digest = bootstrap.public_schema_json_digest,
+            .catalog_digest = bootstrap.catalog_digest,
+            .row_count = 0,
+            .applied_term = 0,
+            .applied_index = 0,
+        };
+        return receipt.signNative(binding, root);
+    }
+
+    pub fn signNative(self: InitialChildReceipt, binding: native_binding.SignedBinding, root: root_signing.State) !InitialChildReceipt {
+        if (self.native_attestation != null or self.root_attestation != null or
+            binding.identity.root_incarnation != root.root_incarnation or
+            !std.mem.eql(u8, &binding.identity.public_key, &root.public_key))
+            return error.InvalidGenerationPublication;
+        var signed = self;
+        signed.native_attestation = .{ .binding = binding };
+        try signed.validateNativeBinding(binding);
+        signed.native_attestation.?.signature = try root.sign(&signed.digest());
+        return signed;
+    }
+
+    fn validateNativeBinding(self: InitialChildReceipt, binding: native_binding.SignedBinding) !void {
+        try binding.verify();
+        const scope = binding.creation_scope orelse return error.InvalidGenerationPublication;
+        const image = binding.binding;
+        if (self.root_attestation != null or self.applied_term != 0 or self.applied_index != 0 or
+            self.action == .cancel or (self.action == .provision and binding.kind != .initialized) or image.descriptor.kind != .unlogged or
+            image.has_user_data or image.has_transaction_state or image.schema_version != self.schema_version or
+            image.table_id != self.namespace.table_id or image.shard_id != self.namespace.shard_id or image.range_id != self.namespace.range_id or
+            !std.mem.eql(u8, &scope.plan_id, &self.plan_id) or !std.mem.eql(u8, &scope.plan_digest, &self.plan_digest))
+            return error.InvalidGenerationPublication;
+    }
+
     pub fn validate(self: InitialChildReceipt, request: InitialChildRequest) !void {
         try request.validate(self.child_group_id);
-        _ = try self.position();
-        try requireCapturedPosition(self, request.native_owner, self.namespace);
-        if (request.request_mldsa87 and (if (request.native_owner != null) self.fk_generation_mldsa87 == null else self.root_attestation == null or self.root_attestation.?.mldsa87 == null))
-            return error.InvalidGenerationPublication;
-        if (self.root_attestation) |proof| try proof.verify(self.digest());
+        if (self.native_attestation) |native| {
+            if (self.native_proof != null or self.native_position != null or self.native_descriptor_fingerprint != null or self.native_boot != null)
+                return error.InvalidGenerationPublication;
+            try self.validateNativeBinding(native.binding);
+            root_signing.verify(native.binding.identity.public_key, &self.digest(), native.signature) catch return error.InvalidGenerationPublication;
+            if (request.request_mldsa87 and self.fk_generation_mldsa87 == null) return error.InvalidGenerationPublication;
+        } else {
+            _ = try self.position();
+            try requireCapturedPosition(self, request.native_owner, self.namespace);
+            if (request.request_mldsa87 and (if (request.native_owner != null) self.fk_generation_mldsa87 == null else self.root_attestation == null or self.root_attestation.?.mldsa87 == null))
+                return error.InvalidGenerationPublication;
+            if (self.root_attestation) |proof| try proof.verify(self.digest());
+        }
         if (!std.mem.eql(u8, &self.plan_id, &request.plan_id) or
             self.child_table_id != request.child_table_id or
             self.child_group_id != request.child_group_id or
@@ -243,6 +320,13 @@ pub const InitialChildReceipt = struct {
         hash.update(&self.public_schema_json_digest);
         hash.update(&self.catalog_digest);
         hashNativeEvidence(&hash, self);
+        if (self.native_attestation) |native| {
+            hash.update("native FK child boot binding v1");
+            // The verified binding signature commits the entire boot and
+            // physical image. The outer signature additionally binds the
+            // requested phase and group, which the boot proof does not name.
+            hash.update(&native.binding.signature);
+        }
         var result: integrity.Digest = undefined;
         hash.final(&result);
         return result;

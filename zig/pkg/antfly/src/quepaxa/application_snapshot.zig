@@ -18,6 +18,7 @@
 const std = @import("std");
 const checkpoint_storage = @import("replication_checkpoint");
 const ReceiptPrefix = @import("results.zig").Results.SnapshotPrefix;
+const ReceiptEncoding = @import("results.zig").SnapshotEncoding;
 const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 const local = @import("antfly_local_sources");
 const encrypted = local.storage_encrypted_backup;
@@ -28,7 +29,8 @@ const witness_scope = @import("../data/storage/managed_apply_snapshot.zig").Auth
 pub const Snapshot = struct {
     const magic = "AFQASNP1";
     const native_magic = "AFQASNP2";
-    const protected_native_magic = "AFQASNP3";
+    const packed_native_magic = "AFQASNP3";
+    const protected_native_magic = "AFQASNP4";
     pub const header_len = 88;
     const tag_len = 32;
 
@@ -40,7 +42,7 @@ pub const Snapshot = struct {
         fn headerMagic(self: Format) *const [8]u8 {
             return switch (self) {
                 .split => magic,
-                .native => native_magic,
+                .native => packed_native_magic,
                 .protected_native => protected_native_magic,
             };
         }
@@ -84,6 +86,7 @@ pub const Snapshot = struct {
     cut: Cut,
     images: Images,
     results: []const u8,
+    results_encoding: ReceiptEncoding,
     tag: [32]u8,
 
     pub fn encodedSize(projection: usize, native: usize, results: usize) !usize {
@@ -108,14 +111,15 @@ pub const Snapshot = struct {
             return error.InvalidApplicationSnapshot;
         const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
         const format = formatForManifest(manifest);
-        const parts = try encode(a, format.headerMagic(), cut, manifest, size, results.len, limit);
+        const parts = try encode(a, format.headerMagic(), cut, manifest, size, results.packed_len, limit);
         errdefer a.free(parts.all);
         var writer = std.Io.Writer.fixed(parts.native);
         try image.writeTo(&writer);
         if (writer.buffered().len != size) return error.InvalidApplicationSnapshot;
         try validateNative(format, manifest, parts.native);
         var receipts = std.Io.Writer.fixed(parts.results);
-        try results.writeTo(&receipts);
+        try results.writePackedTo(&receipts);
+        if (receipts.buffered().len != results.packed_len) return error.InvalidApplicationSnapshot;
         return parts.finish(key, incarnation);
     }
 
@@ -126,17 +130,17 @@ pub const Snapshot = struct {
         if (manifest.len > checkpoint_storage.Artifact.max_application_manifest_bytes)
             return error.InvalidApplicationSnapshot;
         const size = std.math.cast(usize, image.len()) orelse return error.SnapshotTooLarge;
-        const total = try encodedSize(manifest.len, size, results.len);
+        const total = try encodedSize(manifest.len, size, results.packed_len);
         if (total > limit) return error.SnapshotTooLarge;
         const format = formatForManifest(manifest);
-        const header = try encodeHeader(format.headerMagic(), cut, manifest.len, size, results.len);
+        const header = try encodeHeader(format.headerMagic(), cut, manifest.len, size, results.packed_len);
         var buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(io, &.{});
         var hashing = std.Io.Writer.Hashed(Mac).initHasher(&writer.interface, snapshotMac(key, incarnation), &buffer);
         try hashing.writer.writeAll(&header);
         try hashing.writer.writeAll(manifest);
         try image.writeTo(&hashing.writer);
-        try results.writeTo(&hashing.writer);
+        try results.writePackedTo(&hashing.writer);
         try hashing.writer.flush();
         try writer.interface.flush();
 
@@ -192,13 +196,15 @@ pub const Snapshot = struct {
     const Layout = struct {
         cut: Cut,
         format: Format,
+        results_encoding: ReceiptEncoding,
         native_at: usize,
         results_at: usize,
         tag_at: usize,
     };
 
     fn decodeHeader(header: *const [header_len]u8, length: usize) !Layout {
-        const format: Format = if (std.mem.eql(u8, header[0..8], native_magic))
+        const packed_receipts = std.mem.eql(u8, header[0..8], packed_native_magic) or std.mem.eql(u8, header[0..8], protected_native_magic);
+        const format: Format = if (std.mem.eql(u8, header[0..8], native_magic) or std.mem.eql(u8, header[0..8], packed_native_magic))
             .native
         else if (std.mem.eql(u8, header[0..8], protected_native_magic))
             .protected_native
@@ -224,6 +230,7 @@ pub const Snapshot = struct {
                 .prefix = header[32..64].*,
             },
             .format = format,
+            .results_encoding = if (packed_receipts) .outcomes else .frames,
             .native_at = native_at,
             .results_at = native_at + native_len,
             .tag_at = total - tag_len,
@@ -250,6 +257,7 @@ pub const Snapshot = struct {
                 .protected_native = layout.format == .protected_native,
             },
             .results = bytes[layout.results_at..layout.tag_at],
+            .results_encoding = layout.results_encoding,
             .tag = tag,
         };
     }
@@ -262,6 +270,16 @@ pub const Snapshot = struct {
         protected_native: bool,
         results_offset: usize,
         results_len: usize,
+        results_encoding: ReceiptEncoding,
+
+        /// Compare a candidate copy with this verified package's stored tag.
+        /// Reads from the candidate remain untrusted.
+        pub fn matchesTrailer(self: NativeFile, io: std.Io, file: std.Io.File) !bool {
+            if (try file.length(io) != self.length) return false;
+            var tag: [tag_len]u8 = undefined;
+            return try file.readPositionalAll(io, &tag, self.length - tag.len) == tag.len and
+                std.crypto.timing_safe.eql([tag_len]u8, tag, self.tag);
+        }
     };
 
     /// Authenticate an immutable native package without loading its image.
@@ -296,6 +314,7 @@ pub const Snapshot = struct {
             .protected_native = layout.format == .protected_native,
             .results_offset = layout.results_at,
             .results_len = layout.tag_at - layout.results_at,
+            .results_encoding = layout.results_encoding,
         };
     }
 
@@ -366,15 +385,36 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
     const witness = try authority.sealWitness(a, io, cut.group, cut.index, sealed.materialization, witness_plaintext);
     defer a.free(witness);
 
-    const receipt_bytes = "receipt prefix fixture";
+    const receipt_bytes = "\x00";
     const receipts_file = try tmp.dir.createFile(io, "receipts", .{ .read = true });
     defer receipts_file.close(io);
-    try receipts_file.writePositionalAll(io, receipt_bytes, 0);
+    const journal: @import("results.zig").Results = .{
+        .io = io,
+        .file = receipts_file,
+        .group = cut.group,
+        .application = cut.application,
+        .base_index = cut.index - 1,
+        .observer = undefined,
+    };
+    const receipt = try journal.encodeAppend(cut.index, 1, cut.prefix, .{});
+    try receipts_file.writePositionalAll(io, receipt.bytes(), 0);
     var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(receipt_bytes, &digest, .{});
-    const receipts: ReceiptPrefix = .{ .io = io, .file = receipts_file, .len = receipt_bytes.len, .digest = digest };
+    std.crypto.hash.Blake3.hash(receipt.bytes(), &digest, .{});
+    const receipts: ReceiptPrefix = .{
+        .io = io,
+        .file = receipts_file,
+        .packed_len = receipt_bytes.len,
+        .proof = .{
+            .base = .{ .index = cut.index - 1, .hash = @splat(1) },
+            .end = .{ .index = cut.index, .hash = cut.prefix },
+            .current_epoch = 1,
+            .parent_index = 0,
+            .inherited_cuts = &.{},
+        },
+        .digest = digest,
+    };
     const limit = 1 << 20;
-    const Artifact = @import("../raft/storage/file_snapshot_artifact.zig").FileSnapshotArtifact;
+    const Artifact = @import("../replication/file_snapshot_artifact.zig").FileSnapshotArtifact;
     for ([_]Snapshot.Format{ .native, .protected_native }) |format| {
         const image: []const u8, const manifest: []const u8 = if (format == .native)
             .{ plaintext, "{}" }
@@ -420,7 +460,7 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
         try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.openNativeFile(io, file, key, incarnation, limit));
 
         bytes[Snapshot.header_len] ^= 1;
-        @memcpy(bytes[0..8], Snapshot.native_magic);
+        @memcpy(bytes[0..8], Snapshot.packed_native_magic);
         bytes[tag_offset..][0..Snapshot.tag_len].* = Snapshot.authenticate(key, incarnation, bytes[0..tag_offset]);
         try std.testing.expectError(error.InvalidApplicationSnapshot, Snapshot.open(bytes, key, incarnation, limit));
         try file.writePositionalAll(io, bytes, 0);

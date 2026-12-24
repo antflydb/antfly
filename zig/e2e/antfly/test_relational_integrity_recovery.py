@@ -15,21 +15,58 @@
 
 """Distributed UNIQUE and foreign-key recovery under owner-link faults."""
 
+import hashlib
 import json
 import os
+import re
 import secrets
+import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import requests
 import test_backup_restore as backups
 import test_online_merge_recovery as merge_faults
-from helpers import PhaseTimings, wait_until
+from conftest import internal_service_headers, setting_authority_header
+from helpers import (
+    PhaseTimings,
+    ddl_publication_pending,
+    execute_distributed_sql,
+    retryable_precommit_read,
+    wait_for_ddl_restore,
+    wait_until,
+)
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 owner_link_fault = merge_faults.owner_link_fault
+
+
+def test_precommit_read_retry_requires_idle_statement_without_receipt():
+    message = "A consistent SQL statement read is temporarily unavailable."
+    diagnostic = {
+        "code": "53300",
+        "message": message,
+        "transaction_status": "idle",
+        "retryable": True,
+    }
+    assert retryable_precommit_read(diagnostic)
+    for change in (
+        {"rows": []},
+        {"rows_affected": 1},
+        {"catalog_receipt": {}},
+        {"ddl_receipt": {}},
+        {"code": "57014"},
+        {"transaction_id": "recorded"},
+        {"transaction_status": "active"},
+        {"transaction_status": None},
+        {"message": message + " Inspect transaction outcome."},
+        {"retryable": False},
+        {"code": "40001"},
+    ):
+        assert not retryable_precommit_read(diagnostic | change)
 
 
 @pytest.fixture
@@ -592,6 +629,1487 @@ def _schema(parent=None):
     return result
 
 
+@backups._replication_backends(auth_enabled=True, automatic_split_bytes=32 * 1024)
+@pytest.mark.parametrize(
+    "with_references", [False, True], ids=["unique", "foreign-key"]
+)
+def test_unique_claims_follow_automatic_split_after_cold_majority(
+    three_by_three_backup_cluster, with_references
+):
+    cluster = three_by_three_backup_cluster
+    table = "unique_split"
+    schema = _schema()
+    schema["document_schemas"]["row"]["schema"]["properties"]["payload"] = {
+        "type": "string"
+    }
+    rows = {
+        f"row:{index:03d}": {
+            "id": index,
+            "payload": hashlib.shake_256(str(index).encode()).hexdigest(1024),
+        }
+        for index in range(64)
+    }
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "schema": schema}
+        )
+        initial = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert initial, cluster.debug_logs()
+        assert backups._wait_for_constraints_enforced(
+            session, cluster.data_api_urls[0], table
+        ), cluster.debug_logs()
+        child = "split_references"
+        if with_references:
+            if cluster.backend == "quepaxa":
+                cluster._enroll_store_roots()
+            child_schema = _schema(table)
+            child_schema["foreign_keys"][0]["not_valid"] = True
+            backups._create_cluster_table_when_admitted(
+                cluster, session, child, {"num_shards": 1, "schema": child_schema}
+            )
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(child, shard_count=1),
+                timeout_s=90,
+            ), cluster.debug_logs()
+            assert backups._wait_for_constraints_enforced(
+                session, cluster.data_api_urls[0], child
+            ), cluster.debug_logs()
+            backups._batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts={"row:000": {"id": 0}, "row:063": {"id": 63}},
+            )
+            backups._batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                child,
+                inserts={"left-child": {"id": 0}, "right-child": {"id": 63}},
+            )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=rows, timeout_s=90
+        )
+        split = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=180,
+        )
+        assert split, cluster.debug_logs()
+        assert split[0] == initial[0] and initial[1] < split[1]
+        catalog = cluster.metadata_snapshot(0, request_timeout_s=5)
+        right = next(
+            entry
+            for entry in catalog["ranges"]
+            if int(entry["group_id"]) in split[1] - initial[1]
+        )
+        moved = next(
+            key
+            for key in reversed(rows)
+            if key >= right["start_key"]
+            and (right["end_key"] is None or key < right["end_key"])
+        )
+        retained = next(key for key in rows if key < right["start_key"])
+
+        cluster.restart_cold_majority(metadata=False, voters=(0, 1))
+        for key, duplicate in ((moved, "a:duplicate"), (retained, "z:duplicate")):
+
+            def row_visible(key=key):
+                try:
+                    response = session.get(
+                        f"{cluster.data_api_urls[0]}/tables/{table}/documents/{key}",
+                        params={"consistency": "read_index"},
+                        timeout=5,
+                    )
+                except requests.RequestException:
+                    return False
+                return response.status_code == 200 and response.json() == rows[key]
+
+            assert wait_until(row_visible, timeout_s=45), cluster.debug_logs()
+            backups._assert_constraint_rejected(
+                cluster,
+                session,
+                table,
+                {duplicate: {"id": rows[key]["id"]}},
+                "UniqueConstraintViolation",
+                offline_data=(2,),
+            )
+
+        if with_references:
+            assert moved == "row:063"
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            deletes=(moved,),
+            offline_data=(2,),
+        )
+        if with_references:
+
+            def child_references_match():
+                try:
+                    left, right = (
+                        session.get(
+                            f"{cluster.data_api_urls[0]}/tables/{child}/documents/{key}",
+                            params={"consistency": "read_index"},
+                            timeout=5,
+                        )
+                        for key in ("left-child", "right-child")
+                    )
+                except requests.RequestException:
+                    return False
+                return left.status_code == 200 and right.status_code == 404
+
+            assert wait_until(child_references_match, timeout_s=45), (
+                cluster.debug_logs()
+            )
+
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={"a:reclaimed": {"id": rows[moved]["id"]}},
+            offline_data=(2,),
+        )
+
+
+@backups._replication_backends(auth_enabled=True, automatic_split_bytes=32 * 1024)
+def test_automatically_split_initial_fk_child_keeps_references(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "split_parent", "initial_fk_split_child"
+    child_schema = _schema(parent)
+    child_schema["foreign_keys"][0]["not_valid"] = True
+    child_schema["document_schemas"]["row"]["schema"]["properties"]["payload"] = {
+        "type": "string"
+    }
+    rows = {
+        f"child:{index:03d}": {
+            "id": 17,
+            "payload": hashlib.shake_256(str(index).encode()).hexdigest(1024),
+        }
+        for index in range(64)
+    }
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        for table, schema in ((parent, _schema()), (child, child_schema)):
+            backups._create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 1, "schema": schema}
+            )
+            assert wait_until(
+                lambda table=table: cluster.fully_replicated_topology(
+                    table, shard_count=1
+                ),
+                timeout_s=90,
+            ), cluster.debug_logs()
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, parent, inserts={"parent": {"id": 17}}
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, child, inserts=rows, timeout_s=90
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(child, shard_count=2),
+            timeout_s=180,
+        ), cluster.debug_logs()
+        cluster.restart_cold_majority(metadata=False, voters=(0, 1))
+
+        def child_rows_match(*, present: bool) -> bool:
+            for voter in (0, 1):
+                for key in ("child:000", "child:063"):
+                    try:
+                        response = session.get(
+                            f"{cluster.data_api_urls[voter]}/tables/{child}/documents/{key}",
+                            params={"consistency": "read_index"},
+                            timeout=5,
+                        )
+                    except requests.RequestException:
+                        return False
+                    if present:
+                        if response.status_code != 200 or response.json() != rows[key]:
+                            return False
+                    elif response.status_code != 404:
+                        return False
+            return True
+
+        assert wait_until(lambda: child_rows_match(present=True), timeout_s=45), (
+            cluster.debug_logs()
+        )
+        # This key addresses the new right range and must still enlist the
+        # correct parent owner before it can publish a child.
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            child,
+            {"z:orphan": {"id": 999}},
+            "ForeignKeyParentMissing",
+            offline_data=(2,),
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, parent, deletes=("parent",), offline_data=(2,)
+        )
+
+        assert wait_until(lambda: child_rows_match(present=False), timeout_s=45), (
+            cluster.debug_logs()
+        )
+
+
+@backups._replication_backends(auth_enabled=True)
+def test_coordinated_ttl_cascades_after_cold_quorum(three_by_three_backup_cluster):
+    _assert_coordinated_ttl(three_by_three_backup_cluster)
+
+
+@pytest.fixture
+def ttl_handoff_gate(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTFLY_TEST_TTL_HANDOFF", str(tmp_path))
+    return tmp_path
+
+
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_TTL_HANDOFF") != "1" or not hasattr(signal, "SIGSTOP"),
+    reason="requires a POSIX Debug server built with -Dtest-ttl-handoff=true",
+)
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize("return_to_owner", [False, True], ids=["transfer", "return"])
+def test_coordinated_ttl_rejects_resumed_owner(
+    ttl_handoff_gate, three_by_three_backup_cluster, return_to_owner
+):
+    _assert_coordinated_ttl(
+        three_by_three_backup_cluster,
+        gate=ttl_handoff_gate,
+        return_to_owner=return_to_owner,
+    )
+
+
+def _handoff_ttl(
+    cluster,
+    session,
+    gate,
+    parent,
+    child,
+    group,
+    snapshot,
+    former,
+    status,
+    return_to_owner,
+):
+    def log(voter):
+        return cluster.data_log_paths[voter].read_text(errors="replace")
+
+    def paused(voter):
+        matches = re.findall(
+            rf"ttl handoff paused group={group} generation=(\d+)", log(voter)
+        )
+        return int(matches[-1]) if matches else None
+
+    captured = wait_until(lambda: paused(former), timeout_s=100)
+    assert captured, cluster.debug_logs()
+    assert (
+        cluster.wait_for_group_work_owner(session, parent, group, snapshot=snapshot)
+        == former
+    )
+    if return_to_owner:
+        identity, initial = cluster.group_work_assignment(
+            session, parent, group, snapshot, former
+        )
+        assert initial == captured
+    process = cluster.data_procs[former]
+    process.send_signal(signal.SIGSTOP)
+    try:
+        successor = cluster.wait_for_group_work_owner(
+            session, parent, group, snapshot=snapshot, excluded=former
+        )
+        assert successor != former
+    finally:
+        process.send_signal(signal.SIGCONT)
+
+    # The new worker must also have acquired authority. Hold it so that
+    # deletion by the old worker cannot be hidden by a second expiration.
+    current = wait_until(lambda: paused(successor), timeout_s=80)
+    assert current and current > captured, cluster.debug_logs()
+    assert wait_until(lambda: status(former, parent, "due-parent") == 200, timeout_s=20)
+    if return_to_owner:
+        successor = cluster.return_group_work_to(
+            session, parent, group, snapshot, former, successor
+        )
+        renewed_identity, renewed = cluster.group_work_assignment(
+            session, parent, group, snapshot, former, previous=current
+        )
+        assert renewed_identity == identity
+        assert renewed > current
+        current = renewed
+    (gate / f"{group}-{captured}").touch()
+    error = (
+        "ShardWorkChanged"
+        if cluster.data_backend == "quepaxa"
+        else "GroupLeaderUnavailable"
+    )
+    failure = (
+        f"ttl handoff prepare failed group={group} generation={captured} err={error}"
+    )
+    assert wait_until(lambda: failure in log(former), timeout_s=20), (
+        cluster.debug_logs()
+    )
+    assert process.poll() is None
+    if return_to_owner:
+        # A second loss during prepare would only prove ordinary failover.
+        assert cluster.group_work_assignment(
+            session, parent, group, snapshot, former, previous=current - 1
+        ) == (identity, current)
+    for table, key in ((parent, "due-parent"), (child, "due-child")):
+        assert status(successor, table, key) == 200, cluster.debug_logs()
+    (gate / f"{group}-{current}").touch()
+
+
+def _assert_coordinated_ttl(cluster, *, gate=None, return_to_owner=False):
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "ttl_parent", "ttl_child"
+    parent_schema = _schema()
+    parent_schema["ttl"] = {"field": "expires", "duration": "30s"}
+    parent_schema["document_schemas"]["row"]["schema"]["properties"]["expires"] = {
+        "type": "datetime"
+    }
+    child_schema = _schema(parent)
+    child_schema["foreign_keys"][0]["not_valid"] = True
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        groups = {}
+        for table, schema in ((parent, parent_schema), (child, child_schema)):
+            backups._create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 1, "schema": schema}
+            )
+            topology = wait_until(
+                lambda table=table: cluster.fully_replicated_topology(
+                    table, shard_count=1
+                ),
+                timeout_s=90,
+            )
+            assert topology, cluster.debug_logs()
+            groups[table] = next(iter(topology[1]))
+        assert groups[parent] != groups[child]
+
+        start = time.monotonic()
+        now = datetime.now(UTC)
+        later = now + timedelta(days=1)
+        backups._seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            parent,
+            {
+                "due-parent": {"id": 17, "expires": now.isoformat()},
+                "live-parent": {"id": 18, "expires": later.isoformat()},
+            },
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"due-child": {"id": 17}, "live-child": {"id": 18}}
+        )
+
+        def status(voter, table, key):
+            try:
+                response = session.get(
+                    f"{cluster.data_api_urls[voter]}/tables/{table}/documents/{key}",
+                    timeout=5,
+                )
+                return response.status_code
+            except requests.RequestException:
+                return None
+
+        # The child has no TTL. Its disappearance requires an applied cascade.
+        assert status(0, child, "due-child") == 200, cluster.debug_logs()
+        group = groups[parent]
+        catalog = cluster.wait_for_metadata_work_owner()
+        snapshot = cluster.metadata_snapshot(catalog, request_timeout_s=10)
+        former = cluster.wait_for_group_work_owner(
+            session, parent, group, snapshot=snapshot
+        )
+        if cluster.data_backend == "quepaxa":
+            initial = cluster.quepaxa_work_token(
+                session, parent, snapshot, group, former
+            )
+            assert initial is not None
+        voters = tuple(i for i in range(len(cluster.data_procs)) if i != former)
+        assert time.monotonic() - start < 30, "parent TTL elapsed before the crash"
+        if gate is None:
+            cluster.restart_cold_majority(metadata=False, voters=voters)
+        else:
+            _handoff_ttl(
+                cluster,
+                session,
+                gate,
+                parent,
+                child,
+                group,
+                snapshot,
+                former,
+                status,
+                return_to_owner,
+            )
+            voters = tuple(range(len(cluster.data_procs)))
+        assert wait_until(
+            lambda: all(
+                status(voter, parent, "due-parent") == 404
+                and status(voter, child, "due-child") == 404
+                and status(voter, child, "live-child") == 200
+                and status(voter, parent, "live-parent") == 200
+                for voter in voters
+            ),
+            timeout_s=100,
+        ), cluster.debug_logs()
+
+        if gate is not None:
+            return
+        # Discovery can claim work. Wait for the actual cascade first so that
+        # the test cannot take over the shard on the scheduler's behalf.
+        successor = cluster.wait_for_group_work_owner(
+            session, parent, group, snapshot=snapshot, excluded=former, catalog=catalog
+        )
+        assert successor in voters
+        if cluster.data_backend == "quepaxa":
+            current = cluster.quepaxa_work_token(
+                session, parent, snapshot, group, successor
+            )
+            assert current is not None
+            # Same group, application, incarnation and configuration.
+            assert current[:56] == initial[:56]
+            assert current[56:64] != initial[56:64]
+            assert int.from_bytes(current[64:72], "big") > int.from_bytes(
+                initial[64:72], "big"
+            )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft", "auth_enabled": True}, id="raft"),
+        backups._quepaxa_backend(auth_enabled=True),
+        backups._quepaxa_backend(
+            test_id="quepaxa-five", auth_enabled=True, data_voters=5
+        ),
+    ],
+    indirect=True,
+)
+def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "initial_fk_parent", "initial_fk_child"
+    child_schema = _schema(parent)
+    child_schema["foreign_keys"][0]["not_valid"] = True
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        for name, schema in ((parent, _schema()), (child, child_schema)):
+            backups._create_full_roster_table(
+                cluster,
+                session,
+                name,
+                {"num_shards": 3, "schema": schema},
+                timeout_s=90,
+            )
+            assert wait_until(
+                lambda name=name: cluster.fully_replicated_topology(name), timeout_s=90
+            ), cluster.debug_logs()
+
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, parent, {"0:parent": {"id": 17}}
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"z:child": {"id": 17}}
+        )
+
+        voter_count = len(cluster.data_node_ids)
+        restart_count = voter_count if voter_count == 3 else voter_count // 2 + 1
+        offline_data = tuple(range(restart_count, voter_count))
+        cluster.restart_cold_majority(
+            metadata=False, voters=tuple(range(restart_count))
+        )
+
+        def child_schema_visible():
+            response = session.get(
+                f"{cluster.data_api_urls[0]}/tables/{child}", timeout=5
+            )
+            if response.status_code in (404, 503, 504):
+                return False
+            schema = backups._check_response(response)["schema"]
+            assert schema["foreign_keys"][0]["not_valid"] is True
+            return True
+
+        assert wait_until(child_schema_visible, timeout_s=60), cluster.debug_logs()
+
+        def original_rows_recovered():
+            for table, key in ((parent, "0:parent"), (child, "z:child")):
+                try:
+                    observed = session.get(
+                        f"{cluster.data_api_urls[0]}/tables/{table}/documents/{key}",
+                        params={"consistency": "read_index"},
+                        timeout=5,
+                    )
+                except requests.Timeout:
+                    return False
+                if observed.status_code in (404, 503, 504):
+                    return False
+                assert backups._check_response(observed) == {"id": 17}
+            return True
+
+        assert wait_until(original_rows_recovered, timeout_s=60), cluster.debug_logs()
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            child,
+            {"8:orphan": {"id": 999}},
+            "ForeignKeyParentMissing",
+            offline_data=offline_data,
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            child,
+            inserts={"8:new-child": {"id": 17}},
+            offline_data=offline_data,
+        )
+        validation = _submit_ddl_when_admitted(
+            session,
+            cluster.data_api_urls[1],
+            f"ALTER TABLE {child} VALIDATE CONSTRAINT parent_fk",
+        )
+        assert validation is not None, cluster.debug_logs()
+        assert validation.status_code in (200, 202), (
+            validation.text,
+            cluster.debug_logs(),
+        )
+
+        def validated():
+            response = session.get(
+                f"{cluster.data_api_urls[0]}/tables/{child}", timeout=5
+            )
+            if response.status_code in (503, 504):
+                return False
+            keys = backups._check_response(response)["schema"]["foreign_keys"]
+            assert len(keys) == 1 and keys[0]["name"] == "parent_fk"
+            return not keys[0].get("not_valid", False)
+
+        assert wait_until(validated, timeout_s=90), cluster.debug_logs()
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, parent, deletes=("0:parent",), offline_data=offline_data
+        )
+
+        def children_absent():
+            for key in ("z:child", "8:new-child"):
+                response = session.get(
+                    f"{cluster.data_api_urls[0]}/tables/{child}/documents/{key}",
+                    params={"consistency": "read_index"},
+                    timeout=5,
+                )
+                assert response.status_code in (200, 404, 503, 504), response.text
+                if response.status_code != 404:
+                    return False
+            return True
+
+        assert wait_until(children_absent, timeout_s=60), cluster.debug_logs()
+
+
+@backups._replication_backends(auth_enabled=True)
+def test_initial_partial_fk_builds_parent_support_before_publishing(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "initial_partial_fk_parent", "initial_partial_fk_child"
+    parent_schema = _schema()
+    parent_columns = parent_schema["document_schemas"]["row"]["schema"]
+    parent_columns["properties"]["zone"] = {"type": "integer"}
+    parent_columns["required"].append("zone")
+    parent_schema["unique_constraints"] = [
+        {"name": "parent_pk", "columns": ["id", "zone"]}
+    ]
+    child_schema = _schema(parent)
+    child_schema["document_schemas"]["row"]["schema"]["properties"]["zone"] = {
+        "type": "integer",
+        "nullable": True,
+    }
+    child_schema["foreign_keys"][0].update(
+        child_columns=["id", "zone"],
+        parent_columns=["id", "zone"],
+        match="partial",
+    )
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        backups._create_cluster_table_when_admitted(
+            cluster, session, parent, {"num_shards": 3, "schema": parent_schema}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(parent), timeout_s=90
+        ), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, parent, {"8:parent": {"id": 17, "zone": 4}}
+        )
+
+        backups._create_cluster_table_when_admitted(
+            cluster, session, child, {"num_shards": 3, "schema": child_schema}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(child), timeout_s=90
+        ), cluster.debug_logs()
+        child_path = f"{cluster.data_api_urls[0]}/tables/{child}"
+
+        def child_published():
+            response = session.get(child_path, timeout=5)
+            if response.status_code in (404, 503, 504):
+                return False
+            schema = backups._check_response(response)["schema"]
+            return any(
+                fk.get("match") == "partial" for fk in schema.get("foreign_keys", [])
+            )
+
+        assert wait_until(child_published, timeout_s=90), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"z:partial-child": {"id": 17}}
+        )
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            child,
+            {"0:orphan": {"id": 999}},
+            "ForeignKeyParentMissing",
+        )
+
+
+@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
+@pytest.mark.parametrize("creation", ["identity", "definition_copy"])
+def test_initial_fk_publishes_sql_identity_counter(
+    three_by_three_backup_cluster, creation
+):
+    cluster = three_by_three_backup_cluster
+    base = cluster.data_api_urls[0]
+    parent, child = "fk_identity_parent", "fk_identity_child"
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(statement):
+            return execute_distributed_sql(
+                cluster,
+                session,
+                base,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+                retry_precommit_read=statement.startswith("INSERT INTO "),
+                timeout_s=60,
+            )
+
+        sql(f"CREATE TABLE {parent} (id bigint PRIMARY KEY)")
+        assert backups._wait_for_constraints_enforced(session, base, parent), (
+            cluster.debug_logs()
+        )
+        if creation == "definition_copy":
+            template = "fk_identity_template"
+            sql(
+                f"CREATE TABLE {template} "
+                "(generated_id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
+                "parent_id bigint DEFAULT 7)"
+            )
+            assert backups._wait_for_constraints_enforced(session, base, template), (
+                cluster.debug_logs()
+            )
+            sql(
+                f"CREATE TABLE {child} "
+                f"(LIKE {template} INCLUDING ALL, FOREIGN KEY (parent_id) REFERENCES {parent} (id))"
+            )
+        else:
+            sql(
+                f"CREATE TABLE {child} "
+                "(generated_id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
+                f"parent_id bigint DEFAULT 7 REFERENCES {parent} (id))"
+            )
+
+        def child_published():
+            response = session.get(f"{base}/tables/{child}", timeout=5)
+            return response.status_code == 200
+
+        assert wait_until(child_published, timeout_s=90), cluster.debug_logs()
+        sql(f"INSERT INTO {parent} (id) VALUES (7)")
+        insert = f"INSERT INTO {child} DEFAULT VALUES RETURNING generated_id, parent_id"
+        assert sql(insert)["rows"] == [["1", "7"]]
+        assert sql(insert)["rows"] == [["2", "7"]]
+
+        if creation == "identity":
+            index = "fk_identity_child_combined_idx"
+            ddl = sql(
+                f"CREATE UNIQUE INDEX {index} ON {child} (parent_id, generated_id)"
+            )
+
+            assert backups._wait_for_relational_index_publication(
+                session,
+                base,
+                child,
+                index,
+                ("parent_id", "generated_id"),
+                ddl["ddl_receipt"],
+            ), cluster.debug_logs()
+
+            # The same token must identify the published index through the
+            # default route after the original gateway and a metadata voter go offline.
+            cluster.restart_cold_majority(metadata=True)
+            cluster.restart_cold_majority(metadata=False)
+            base = cluster.data_api_urls[1]
+            assert backups._wait_for_relational_index_publication(
+                session,
+                base,
+                child,
+                index,
+                ("parent_id", "generated_id"),
+                ddl["ddl_receipt"],
+                qualified=False,
+            ), cluster.debug_logs()
+            rows = sql(
+                f"SELECT generated_id, parent_id FROM {child} ORDER BY generated_id"
+            )["rows"]
+            assert rows == [["1", "7"], ["2", "7"]]
+            generated, reference = sql(insert)["rows"][0]
+            assert int(generated) > 2 and reference == "7"
+            assert sql(
+                f"SELECT generated_id, parent_id FROM {child} ORDER BY generated_id"
+            )["rows"] == [*rows, [generated, reference]]
+
+
+def test_ddl_retry_requires_explicit_nonadmission_without_receipt():
+    diagnostic = {
+        "code": "53300",
+        "retryable": True,
+        "transaction_status": "idle",
+        "message": (
+            "The relation catalog publication is not ready to authorize this DDL. "
+            "No schema change was admitted. Wait for catalog publication, "
+            "then retry the complete DDL."
+        ),
+    }
+    assert ddl_publication_pending(diagnostic)
+    for change in (
+        {"transaction_status": "active"},
+        {"transaction_id": "recorded"},
+        {"ddl_receipt": {}},
+        {"code": "57014"},
+        {"message": "DDL outcome unknown."},
+        {"retryable": False},
+    ):
+        assert not ddl_publication_pending(diagnostic | change)
+
+
+def _submit_ddl_when_admitted(session, base, statement):
+    def submit():
+        response = session.post(
+            f"{base}/sql", json={"statement": statement}, timeout=30
+        )
+        if response.status_code == 503:
+            diagnostic = response.json()
+            if ddl_publication_pending(diagnostic) or retryable_precommit_read(
+                diagnostic
+            ):
+                return None
+        return response
+
+    return wait_until(
+        submit, timeout_s=45, ready_when=lambda response: response is not None
+    )
+
+
+@backups._replication_backends(
+    auth_enabled=True, repair_placements=True, default_shards_per_table=1
+)
+@pytest.mark.usefixtures("policy_credentials")
+def test_drain_relocates_published_foreign_key_shard(three_by_three_backup_cluster):
+    from test_scaling import (
+        _metadata_mutation_once,
+        _retry_metadata_mutation_until_admitted,
+    )
+
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    base = cluster.data_api_urls[0]
+    parent, child = "relocation_parent", "relocation_child"
+    original_nodes = set(cluster.data_node_ids)
+    draining = max(original_nodes)
+    replacement = cluster.data_node_ids.stop
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def query(url, statement, *, timeout=30):
+            return session.post(
+                f"{url}/sql", json={"statement": statement}, timeout=timeout
+            )
+
+        def create(table, statement):
+            response = _submit_ddl_when_admitted(session, base, statement)
+            assert response is not None and response.status_code in (200, 202), (
+                statement,
+                getattr(response, "text", None),
+                cluster.debug_logs(),
+            )
+
+            def published():
+                observed = session.get(f"{base}/tables/{table}", timeout=5)
+                if observed.ok:
+                    return int(observed.json()["table_id"])
+                return None
+
+            table_id = wait_until(published, timeout_s=90)
+            assert table_id is not None, cluster.debug_logs()
+            cluster.table_ids[table] = table_id
+
+        create(parent, f"CREATE TABLE {parent} (id bigint PRIMARY KEY)")
+        assert backups._wait_for_constraints_enforced(session, base, parent), (
+            cluster.debug_logs()
+        )
+        create(
+            child,
+            f"CREATE TABLE {child} (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
+            f"parent_id bigint DEFAULT 7 REFERENCES {parent} (id) ON DELETE CASCADE)",
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(child, shard_count=1),
+            timeout_s=60,
+        )
+        assert topology is not None, cluster.debug_logs()
+        _, groups = topology
+        parent_insert = query(base, f"INSERT INTO {parent} VALUES (7)")
+        assert parent_insert.ok, (parent_insert.text, cluster.debug_logs())
+        insert = f"INSERT INTO {child} DEFAULT VALUES RETURNING id, parent_id"
+        original = query(base, insert)
+        assert original.ok and original.json()["rows"] == [["1", "7"]], original.text
+
+        # Exercise the same cascade while every decoder is available. Raft
+        # requires all applying peers to advertise support before its first
+        # protocol barrier. The cold majority must retain that activation.
+        for statement in (
+            f"INSERT INTO {parent} VALUES (8)",
+            f"INSERT INTO {child} (id, parent_id) VALUES (100, 8)",
+            f"DELETE FROM {parent} WHERE id = 8",
+        ):
+            response = query(base, statement)
+            assert response.ok, (statement, response.text, cluster.debug_logs())
+        visible = query(base, f"SELECT id, parent_id FROM {child} ORDER BY id")
+        assert visible.ok and visible.json()["rows"] == [["1", "7"]], visible.text
+
+        def voters(peer=0):
+            snapshot = cluster.metadata_snapshot(peer, request_timeout_s=5)
+            return {
+                int(p["record"]["local_node_id"])
+                for p in snapshot["placement_intents"]
+                if int(p["record"]["group_id"]) in groups
+                and p["serving_state"] == "serving"
+            }
+
+        assert voters() == original_nodes
+        with cluster.additional_data_frontend() as (new_base, new_log, new_process):
+            assert wait_until(
+                lambda: any(
+                    int(store["node_id"]) == replacement
+                    for store in cluster.metadata_snapshot(0, request_timeout_s=5)[
+                        "stores"
+                    ]
+                ),
+                timeout_s=30,
+            ), cluster.debug_logs()
+            cluster._enroll_store_roots((replacement,))
+            shutdown = f"/internal/v1/nodes/{draining}/shutdown"
+            _retry_metadata_mutation_until_admitted(
+                lambda: _metadata_mutation_once(
+                    cluster.metadata_admin_urls,
+                    "PUT",
+                    shutdown,
+                    operation="drain a foreign-key voter",
+                    json_body={"type": "remove", "reason": "e2e"},
+                )
+            )
+            survivors = original_nodes - {draining} | {replacement}
+
+            def drained():
+                assert new_process.poll() is None, backups._read_log_tail(new_log)
+                for peer, admin in enumerate(cluster.metadata_admin_urls):
+                    try:
+                        response = requests.get(
+                            admin + shutdown,
+                            headers=internal_service_headers(),
+                            timeout=2,
+                        )
+                        if response.ok and response.json()["safe_to_terminate"]:
+                            return voters(peer) == survivors
+                    except (requests.ConnectionError, requests.Timeout):
+                        continue
+                return False
+
+            def diagnostics():
+                snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+                placements = [
+                    intent
+                    for intent in snapshot["placement_intents"]
+                    if int(intent["record"]["local_node_id"]) == replacement
+                ]
+                relocating = {int(p["record"]["group_id"]) for p in placements}
+                reports = [
+                    (store["node_id"], report)
+                    for store in snapshot["stores"]
+                    for report in store.get("group_statuses", [])
+                    if int(report["group_id"]) in relocating
+                ]
+                return (
+                    f"replacement placements: {placements}\nreports: {reports}\n"
+                    + cluster.debug_logs()
+                    + "\n"
+                    + backups._read_log_tail(new_log)
+                )
+
+            assert wait_until(drained, timeout_s=90), diagnostics()
+            cluster.restart_cold_majority(metadata=False, voters=(1,))
+
+            def read_rows():
+                try:
+                    response = query(
+                        new_base,
+                        f"SELECT id, parent_id FROM {child} ORDER BY id",
+                        timeout=5,
+                    )
+                except (requests.Timeout, requests.ConnectionError):
+                    return None
+                return response.json()["rows"] if response.ok else None
+
+            assert wait_until(lambda: read_rows() == [["1", "7"]], timeout_s=45), (
+                diagnostics()
+            )
+            # The child can serve reads before the parent can authorize
+            # the FK lookup. A failed insert may already have consumed an
+            # identity value, so establish both read paths before issuing it.
+            parent_rows = execute_distributed_sql(
+                cluster,
+                session,
+                new_base,
+                f"SELECT id FROM {parent} WHERE id = 7",
+                restart_read_snapshot=True,
+                timeout_s=45,
+            )
+            assert parent_rows["rows"] == [["7"]], parent_rows
+            new_row = query(new_base, insert)
+            assert new_row.ok and new_row.json()["rows"] == [["2", "7"]], new_row.text
+            orphan = execute_distributed_sql(
+                cluster,
+                session,
+                new_base,
+                f"INSERT INTO {child} (id, parent_id) VALUES (101, 99)",
+                retry_precommit_read=True,
+                allowed_error_code="23503",
+            )
+            assert orphan.get("code") == "23503", orphan
+
+            def cascade_applied():
+                if read_rows() != []:
+                    return False
+                try:
+                    observed = query(
+                        new_base, f"SELECT id FROM {parent} WHERE id = 7", timeout=5
+                    )
+                except (requests.Timeout, requests.ConnectionError):
+                    return False
+                return observed.ok and observed.json()["rows"] == []
+
+            try:
+                deleted = query(
+                    new_base, f"DELETE FROM {parent} WHERE id = 7", timeout=45
+                )
+            except requests.Timeout as unknown:
+                if not wait_until(cascade_applied, timeout_s=30):
+                    unknown.add_note(diagnostics())
+                    raise
+            else:
+                assert deleted.ok, (deleted.text, diagnostics())
+                assert wait_until(cascade_applied, timeout_s=30), diagnostics()
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+def test_initial_fk_is_enforced_through_a_new_partition(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    target, parent, child = (
+        "partition_fk_target",
+        "partition_fk_parent",
+        "partition_fk_child",
+    )
+    base = cluster.data_api_urls[0]
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(statement):
+            return session.post(
+                f"{base}/sql", json={"statement": statement}, timeout=30
+            )
+
+        def create(statement, name):
+            response = _submit_ddl_when_admitted(session, base, statement)
+            assert response is not None and response.status_code in (200, 202), (
+                statement,
+                response.text if response is not None else None,
+                cluster.debug_logs(),
+            )
+            last = None
+
+            def visible():
+                nonlocal last
+                observed = session.get(f"{base}/tables/{name}", timeout=5)
+                last = (observed.status_code, observed.text[:256])
+                return observed.status_code == 200
+
+            assert wait_until(visible, timeout_s=90), (
+                name,
+                response.text[:512],
+                last,
+                cluster.debug_logs(),
+            )
+
+        create(f"CREATE TABLE {target} (id bigint PRIMARY KEY)", target)
+        assert backups._wait_for_constraints_enforced(session, base, target), (
+            cluster.debug_logs()
+        )
+        create(
+            f"CREATE TABLE {parent} (id bigint REFERENCES {target} (id), "
+            "created_at timestamptz, PRIMARY KEY (id, created_at)) PARTITION BY RANGE (created_at)",
+            parent,
+        )
+        create(
+            f"CREATE TABLE {child} PARTITION OF {parent} "
+            "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+            child,
+        )
+        assert backups._wait_for_constraints_enforced(session, base, child), (
+            cluster.debug_logs()
+        )
+        for statement in (
+            f"INSERT INTO {target} VALUES (17)",
+            f"INSERT INTO {target} VALUES (18)",
+            f"INSERT INTO {child} VALUES (17, '2026-06-01')",
+        ):
+            response = sql(statement)
+            assert response.status_code == 200, (
+                statement,
+                response.text,
+                cluster.debug_logs(),
+            )
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[1]
+        # Resolve the recovered constraint through its qualified catalog
+        # address before exercising the same table via unqualified SQL.
+        qualified = f"{base}/databases/default/namespaces/public"
+        assert backups._wait_for_constraints_enforced(session, qualified, child), (
+            cluster.debug_logs()
+        )
+
+        def sql_after_reopen(statement):
+            def execute():
+                response = sql(statement)
+                if response.status_code == 503 and retryable_precommit_read(
+                    response.json()
+                ):
+                    return None
+                return response
+
+            result = wait_until(
+                execute, timeout_s=30, ready_when=lambda response: response is not None
+            )
+            assert result is not None, (statement, cluster.debug_logs())
+            return result
+
+        response = sql_after_reopen(f"INSERT INTO {child} VALUES (99, '2026-06-01')")
+        assert response.status_code >= 400 and response.json()["code"] == "23503", (
+            response.text,
+            cluster.debug_logs(),
+        )
+        response = sql_after_reopen(f"INSERT INTO {child} VALUES (18, '2026-06-01')")
+        assert response.status_code == 200, (response.text, cluster.debug_logs())
+        response = sql_after_reopen(f"SELECT id FROM {parent} ORDER BY id")
+        assert response.status_code == 200, (response.text, cluster.debug_logs())
+        assert response.json()["rows"] == [["17"], ["18"]]
+
+
+@backups._replication_backends(auth_enabled=True)
+def test_partition_create_reports_unsupported_key(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    base = cluster.data_api_urls[0]
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        response = _submit_ddl_when_admitted(
+            session,
+            base,
+            "CREATE TABLE invalid_partition_key (id bigint PRIMARY KEY) PARTITION BY RANGE (id)",
+        )
+        assert response is not None, cluster.debug_logs()
+        assert response.status_code >= 400 and response.json()["code"] == "0A000", (
+            response.text,
+            cluster.debug_logs(),
+        )
+        assert (
+            session.get(f"{base}/tables/invalid_partition_key", timeout=5).status_code
+            == 404
+        )
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.parametrize("ingress", ["rest", "sql"])
+def test_publish_not_valid_fk_with_existing_rows(
+    three_by_three_backup_cluster, ingress
+):
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    parent, child = "publication_fk_parent", "publication_fk_child"
+    base = cluster.data_api_urls[0]
+    child_url = f"{base}/tables/{child}"
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        for name in (parent, child):
+            schema = _schema()
+            schema["unique_constraints"][0]["name"] = f"{name}_pk"
+            backups._create_cluster_table_when_admitted(
+                cluster, session, name, {"num_shards": 3, "schema": schema}
+            )
+            assert wait_until(
+                lambda name=name: cluster.fully_replicated_topology(name), timeout_s=90
+            ), cluster.debug_logs()
+
+        historical_orphan = {"id": 99}
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, parent, {"0:parent": {"id": 17}, "8:spare": {"id": 18}}
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            child,
+            {"z:existing-child": {"id": 17}, "0:historical-orphan": historical_orphan},
+        )
+
+        if ingress == "rest":
+            foreign_keys = _schema(parent)["foreign_keys"]
+            foreign_keys[0]["not_valid"] = True
+            response = session.patch(
+                f"{child_url}/schema", json={"foreign_keys": foreign_keys}, timeout=30
+            )
+            assert response.status_code == 202, (
+                f"{response.text}\n{cluster.debug_logs()}"
+            )
+            accepted = response.json()
+            assert accepted["code"] == "fk_generation_publication"
+        else:
+            response = session.post(
+                f"{base}/sql",
+                json={
+                    "statement": f"ALTER TABLE {child} ADD CONSTRAINT parent_fk "
+                    f"FOREIGN KEY (id) REFERENCES {parent} (id) ON DELETE CASCADE NOT VALID"
+                },
+                timeout=30,
+            )
+            assert response.status_code in (200, 202), (
+                response.text,
+                cluster.debug_logs(),
+            )
+            accepted = response.json()["ddl_receipt"]
+            assert accepted["fk_generation_publication_id"]
+
+        def published():
+            observed = session.get(child_url, timeout=5)
+            if observed.status_code in (503, 504):
+                return False
+            schema = backups._check_response(observed)["schema"]
+            if schema.get("version", 0) != accepted["schema_version"]:
+                return False
+            assert schema["foreign_keys"][0]["not_valid"] is True
+            return True
+
+        status_call = json.dumps(
+            {"fk_generation_publication_status": int(accepted["table_id"])},
+            separators=(",", ":"),
+        ).encode()
+        last_publication = {}
+
+        def complete():
+            nonlocal last_publication
+            headers = {
+                **internal_service_headers(),
+                **setting_authority_header(status_call, "read"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            }
+            for url in cluster.metadata_admin_urls:
+                observed = session.post(
+                    f"{url}/internal/v1/system-catalog",
+                    data=status_call,
+                    headers=headers,
+                    timeout=6,
+                )
+                if observed.status_code in (503, 504):
+                    continue
+                state = backups._check_response(observed)
+                last_publication = {
+                    "phase": state["phase"],
+                    "revision": state["revision"],
+                    "installed": [
+                        receipt["group_id"] for receipt in state["child_installed"]
+                    ],
+                    "child_groups": [
+                        owner["group_id"] for owner in state["plan"]["child_ranges"]
+                    ],
+                    "parent_coverage_acks": len(state["parent_coverage_acknowledged"]),
+                }
+                assert state["phase"] != "canceled", last_publication
+                return state["phase"] == "published"
+            return False
+
+        if not wait_until(complete, timeout_s=90):
+            diagnostics = []
+            for name in (parent, child):
+                try:
+                    status = session.get(
+                        f"{base}/tables/{name}/constraints/status", timeout=5
+                    )
+                    diagnostics.append(
+                        f"{name}: {status.status_code} {status.text[:2000]}"
+                    )
+                except requests.RequestException as exc:
+                    diagnostics.append(f"{name}: {exc}")
+            pytest.fail(
+                "\n".join([str(last_publication), *diagnostics, cluster.debug_logs()])
+            )
+        assert wait_until(published, timeout_s=30), cluster.debug_logs()
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            child,
+            {"8:new-orphan": {"id": 98}},
+            "ForeignKeyParentMissing",
+        )
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, child, {"8:new-child": {"id": 18}}
+        )
+        backups._batch_cluster_docs_when_writable(
+            cluster, session, parent, deletes=("0:parent", "8:spare")
+        )
+
+        def cascaded():
+            for key in ("z:existing-child", "8:new-child"):
+                observed = session.get(
+                    f"{child_url}/documents/{key}",
+                    params={"consistency": "read_index"},
+                    timeout=5,
+                )
+                assert observed.status_code in (200, 404, 503, 504), observed.text
+                if observed.status_code != 404:
+                    return False
+            return True
+
+        assert wait_until(cascaded, timeout_s=60), cluster.debug_logs()
+        observed = session.get(
+            f"{child_url}/documents/0:historical-orphan",
+            params={"consistency": "read_index"},
+            timeout=5,
+        )
+        assert backups._check_response(observed) == historical_orphan
+
+
+@pytest.mark.parametrize(
+    "owner_link_fault,offline_mode",
+    [
+        pytest.param("initial_fk_parent_receipt", "active_decoder", id="provisioned"),
+        pytest.param("initial_fk_child_provision", "lagging", id="unprovisioned"),
+        pytest.param(
+            "initial_fk_child_provision", "missing_root", id="missing-local-root"
+        ),
+        pytest.param(
+            "initial_fk_child_provision", "missing_decoder", id="decoder-offline"
+        ),
+        pytest.param(
+            "initial_fk_child_receipt", "hidden_child", id="hidden-child-receipt"
+        ),
+    ],
+    indirect=["owner_link_fault"],
+)
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [backups._quepaxa_backend(auth_enabled=True)],
+    indirect=True,
+)
+def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
+    owner_link_fault, three_by_three_backup_cluster, offline_mode
+):
+    cluster = three_by_three_backup_cluster
+    cluster._enroll_store_roots()
+    writer = cluster.data_api_urls[0]
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        backups._create_cluster_table_when_admitted(
+            cluster, session, "cancel_parent", {"num_shards": 1, "schema": _schema()}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology("cancel_parent", shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        response = session.post(
+            writer + "/tables/cancel_child",
+            json={"schema": _schema("cancel_parent")},
+            timeout=20,
+        )
+        assert response.status_code == 202, response.text
+        child = int(response.json()["table_id"])
+        assert wait_until(owner_link_fault.observed, timeout_s=60), cluster.debug_logs()
+
+        def catalog_call(command, *, admin=False):
+            body = json.dumps(command, separators=(",", ":")).encode()
+            headers = {
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin" if admin else "read"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            }
+            return session.post(
+                cluster.metadata_admin_urls[0] + "/internal/v1/system-catalog",
+                data=body,
+                headers=headers,
+                timeout=6,
+            )
+
+        def publication_at(phase):
+            try:
+                observed = catalog_call({"fk_initial_create_status": child})
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if observed.status_code in (503, 504):
+                return None
+            publication = backups._check_response(observed)
+            return publication if publication["phase"] == phase else None
+
+        phase = (
+            "staging_parents"
+            if owner_link_fault.window == "initial_fk_parent_receipt"
+            else "provisioning_child"
+        )
+        staged = wait_until(lambda: publication_at(phase), timeout_s=30)
+        assert staged, cluster.debug_logs()
+        (child_range,) = staged["plan"]["child_ranges"]
+        group = int(child_range["group_id"])
+        roots = [
+            cluster.root / f"data-{node}-replicas" for node in cluster.data_node_ids
+        ]
+        group_dirs = [root / f"group-{group}" for root in roots]
+        assert wait_until(
+            lambda: all(
+                (path / "table-db").is_dir()
+                and any(path.glob(".antfly-quepaxa-initial-fk-v1-*"))
+                for path in group_dirs
+            ),
+            timeout_s=20,
+        ), cluster.debug_logs()
+
+        offline = len(roots) - 1
+        if offline_mode in ("lagging", "missing_root"):
+            # Initial decoder activation needs every voter. Keep this voter
+            # available for the probe while isolating its application history.
+            owner_link_fault.hold_initial_fk_voter(
+                group, cluster.data_node_ids[offline]
+            )
+        else:
+            cluster.data_procs[offline].kill()
+            cluster.data_procs[offline].wait(timeout=10)
+        offline_metadata = len(cluster.metadata_procs) - 1
+        if offline_mode == "missing_decoder":
+            # Enrollment preceded child admission. A surviving catalog quorum
+            # can now certify the cancellation while the parent voter is down.
+            cluster.metadata_procs[offline_metadata].kill()
+            cluster.metadata_procs[offline_metadata].wait(timeout=10)
+        canceled = catalog_call(
+            {
+                "fk_initial_create_mutate": {
+                    "catalog_coverage": staged["plan"]["catalog_coverage"],
+                    "plan_id": staged["plan"]["id"],
+                    "child_table_id": child,
+                    "expected_revision": staged["revision"],
+                    "action": "cancel",
+                }
+            },
+            admin=True,
+        )
+        backups._check_response(canceled)
+        terminal = wait_until(lambda: publication_at("canceled"), timeout_s=60)
+        assert terminal, cluster.debug_logs()
+        assert terminal.get("unpublished_cancellation", False) == (
+            phase == "provisioning_child"
+        )
+        if phase == "provisioning_child":
+            assert terminal["parent_canceled"] == terminal["child_canceled"] == []
+        # The catalog may become terminal while physical cleanup still owes
+        # exact acknowledgements from individual store roots.
+        if offline_mode in ("missing_decoder", "hidden_child"):
+            assert cluster.data_procs[offline].poll() is not None
+            assert not any(
+                (roots[offline] / ".antfly-initial-fk-retired").glob(
+                    f"group-{group}-*.done"
+                )
+            )
+        if offline_mode in ("lagging", "missing_root"):
+            cluster.data_procs[offline].kill()
+            cluster.data_procs[offline].wait(timeout=10)
+        assert group_dirs[offline].is_dir()
+        if offline_mode == "missing_root":
+            # Preserve the exact cold image outside the registered store.
+            # This exercises absent local storage after terminal cancellation
+            # without fabricating a decoder response for an unopened voter.
+            isolated_path = cluster.root / "isolated-child-image"
+            group_dirs[offline].rename(isolated_path)
+        if offline_mode == "missing_decoder":
+            cluster.restart_crashed_node(metadata=True, index=offline_metadata)
+        cluster.restart_crashed_node(metadata=False, index=offline)
+        owner_link_fault.resume_initial_fk_retirement()
+
+        def retirement_acknowledged():
+            cluster.assert_processes_alive()
+            return all(
+                not directory.exists()
+                and any(
+                    (root / ".antfly-initial-fk-retired").glob(f"group-{group}-*.done")
+                )
+                for directory, root in zip(group_dirs, roots, strict=True)
+            )
+
+        assert wait_until(retirement_acknowledged, timeout_s=75), cluster.debug_logs()
+        if offline_mode == "missing_root":
+            assert isolated_path.is_dir()
+        assert (
+            session.get(writer + "/tables/cancel_child", timeout=5).status_code == 404
+        )
+        assert session.get(writer + "/tables/cancel_parent", timeout=5).ok
+
+
 @pytest.mark.parametrize(
     "owner_link_fault,crash,three_by_three_backup_cluster",
     [
@@ -876,7 +2394,11 @@ def test_fk_cascade_recovers_claims_references_and_rows(
 @backups.both_replication_backends
 @pytest.mark.parametrize(
     "owner_link_fault,crash",
-    [("publication", "coordinator"), ("publication", "reply_loss")],
+    [
+        ("publication", "coordinator"),
+        ("publication", "reply_loss"),
+        ("publication", "follower_delivery"),
+    ],
     indirect=["owner_link_fault"],
 )
 def test_schema_rewrite_recovers_dependency_cohort(
@@ -1004,8 +2526,12 @@ def test_schema_rewrite_recovers_dependency_cohort(
 
         timings.mark("rewrite.verify_old_generation")
         if crash == "reply_loss":
+            # Keep the proxy armed across coordinator retries. The job's
+            # publication deadline also bounds the wait for an accepted reply.
             fault.heal_with_lost_reply()
-            assert fault.reply_dropped.wait(30), "no accepted publication reply dropped"
+        elif crash == "follower_delivery":
+            fault.interrupt_restore_follower = True
+            fault.heal()
         else:
             coordinator = wait_until(
                 coordinator_index,
@@ -1076,10 +2602,23 @@ def test_schema_rewrite_recovers_dependency_cohort(
             return None
 
         completed = wait_until(terminal, timeout_s=180)
+        with fault.lock:
+            progress = list(fault.merge_progress)
         assert completed and completed["phase"] == "succeeded", (
             f"job={completed}, observations={observations}, "
+            f"reply_dropped={fault.reply_dropped.is_set()}, progress={progress}, "
             f"owner_failures={fault.failed_responses()}\n{cluster.debug_logs()}"
         )
+        if crash == "reply_loss":
+            assert fault.reply_dropped.is_set(), (
+                f"no accepted publication reply dropped for job={completed}, "
+                f"owner_failures={fault.failed_responses()}\n{cluster.debug_logs()}"
+            )
+        if crash == "follower_delivery":
+            assert fault.redelivered_follower.is_set(), (
+                f"expected exact follower redelivery, interrupted={fault.interrupted_follower}, "
+                f"decisions={fault.restore_decisions}, failures={fault.failed_responses()}"
+            )
         assert completed["result"]["committed_table_count"] == 2, completed
         timings.mark("rewrite.wait_cohort_published")
 
@@ -1143,3 +2682,66 @@ def test_schema_rewrite_recovers_dependency_cohort(
 
         assert wait_until(cascade_visible, timeout_s=60), cluster.debug_logs()
         timings.mark("verify.cascade_all_frontends")
+
+
+@backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
+@pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.parametrize(
+    "owner_link_fault", ["truncate_parent_activation"], indirect=True
+)
+def test_truncate_child_retires_external_parent_references(
+    owner_link_fault,
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    base = cluster.data_api_urls[0]
+    parent, child = "truncate_parent", "truncate_child"
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def sql(statement, *, allowed=None):
+            return execute_distributed_sql(
+                cluster,
+                session,
+                base,
+                statement,
+                restart_read_snapshot=statement.startswith("SELECT "),
+                allowed_error_code=allowed,
+                timeout_s=60,
+            )
+
+        sql(f"CREATE TABLE {parent} (id bigint PRIMARY KEY)")
+        assert backups._wait_for_constraints_enforced(session, base, parent), (
+            cluster.debug_logs()
+        )
+        sql(
+            f"CREATE TABLE {child} (id bigint PRIMARY KEY, "
+            f"parent_id bigint REFERENCES {parent} (id))"
+        )
+        assert backups._wait_for_constraints_enforced(session, base, child), (
+            cluster.debug_logs()
+        )
+        sql(f"INSERT INTO {parent} VALUES (7)")
+        sql(f"INSERT INTO {child} VALUES (1, 7)")
+        delete = f"DELETE FROM {parent} WHERE id = 7"
+        assert sql(delete, allowed="23503")["code"] == "23503"
+        # Lose the activation receipt after the parent applies the tombstones.
+        # The coordinator must recover that outcome before releasing the fence.
+        owner_link_fault.heal_with_lost_reply()
+        statement = f"TRUNCATE TABLE {child}"
+        wait_for_ddl_restore(cluster, session, statement, sql(statement)["ddl_receipt"])
+        assert owner_link_fault.reply_dropped.is_set(), cluster.debug_logs()
+        assert sql(f"SELECT id FROM {child}")["rows"] == []
+        assert sql(f"SELECT id FROM {parent}")["rows"] == [["7"]]
+        sql(delete)
+        sql(f"INSERT INTO {parent} VALUES (7)")
+        sql(f"INSERT INTO {child} VALUES (2, 7)")
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[1]
+        assert sql(f"SELECT id FROM {child}")["rows"] == [["2"]]
+        # The child and parent can recover their routes independently.
+        # Check both before the single-shot delete. An ambiguous mutation
+        # result cannot be retried as evidence of referential integrity.
+        assert sql(f"SELECT id FROM {parent}")["rows"] == [["7"]]
+        assert sql(delete, allowed="23503")["code"] == "23503"

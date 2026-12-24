@@ -87,12 +87,28 @@ pub const Pin = struct {
 
     pub const VTable = struct {
         materialize: *const fn (ptr: *anyopaque, alloc: std.mem.Allocator) anyerror!Materialization,
+        /// Qualify the exact encoded length before writing. Return that length
+        /// without flushing; the caller may be composing an authenticated file.
+        write_to: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, writer: *std.Io.Writer, limit: u64) anyerror!u64 = null,
         cancel: ?*const fn (ptr: *anyopaque) void = null,
         deinit: *const fn (ptr: *anyopaque) void,
     };
 
     pub fn materialize(self: Pin, alloc: std.mem.Allocator) !Materialization {
         return try self.vtable.materialize(self.ptr, alloc);
+    }
+
+    pub fn writeTo(self: Pin, alloc: std.mem.Allocator, writer: *std.Io.Writer, limit: u64) !u64 {
+        if (self.vtable.write_to) |write| return try write(self.ptr, alloc, writer, limit);
+        var payload = try self.materialize(alloc);
+        defer payload.deinit(alloc);
+        const len = payload.len();
+        if (len > limit) return error.SnapshotTooLarge;
+        switch (payload) {
+            .bytes => |bytes| try writer.writeAll(bytes),
+            .artifact => |artifact| try artifact.writeTo(writer),
+        }
+        return len;
     }
 
     pub fn cancel(self: Pin) void {

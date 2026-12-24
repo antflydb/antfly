@@ -111,6 +111,7 @@ pub const SplitTransition = struct {
     new_shard_id: u64,
     split_key: []u8,
     allow_unprepared: bool = false,
+    initial_range: ?AppliedDataRange = null,
 };
 
 pub const MergeSourceTransition = struct {
@@ -123,11 +124,29 @@ pub const MergeSourceTransition = struct {
 pub const MergeReceiverCheckpoint = struct {
     checkpoint: db_types.MergeReplicationCheckpoint,
 
+    pub fn init(alloc: std.mem.Allocator, checkpoint: db_types.MergeReplicationCheckpoint) !MergeReceiverCheckpoint {
+        var owned = checkpoint;
+        owned.receiver_base_start = try alloc.dupe(u8, checkpoint.receiver_base_start);
+        errdefer alloc.free(owned.receiver_base_start);
+        owned.receiver_base_end = try alloc.dupe(u8, checkpoint.receiver_base_end);
+        errdefer alloc.free(owned.receiver_base_end);
+        owned.merged_start = try alloc.dupe(u8, checkpoint.merged_start);
+        errdefer alloc.free(owned.merged_start);
+        owned.merged_end = try alloc.dupe(u8, checkpoint.merged_end);
+        errdefer alloc.free(owned.merged_end);
+        owned.page_source_catalogs = if (checkpoint.page_source_catalogs) |catalogs| try catalogs.clone(alloc) else null;
+        return .{ .checkpoint = owned };
+    }
+
     pub fn deinit(self: MergeReceiverCheckpoint, alloc: std.mem.Allocator) void {
-        alloc.free(@constCast(self.checkpoint.receiver_base_start));
-        alloc.free(@constCast(self.checkpoint.receiver_base_end));
-        alloc.free(@constCast(self.checkpoint.merged_start));
-        alloc.free(@constCast(self.checkpoint.merged_end));
+        alloc.free(self.checkpoint.receiver_base_start);
+        alloc.free(self.checkpoint.receiver_base_end);
+        alloc.free(self.checkpoint.merged_start);
+        alloc.free(self.checkpoint.merged_end);
+        if (self.checkpoint.page_source_catalogs) |catalogs| {
+            var owned = catalogs;
+            owned.deinit(alloc);
+        }
     }
 };
 
@@ -217,7 +236,7 @@ pub fn currentRange(store: *docstore.DocStore, alloc: std.mem.Allocator, group_i
     return try currentRangeTxn(&txn, alloc, group_id);
 }
 
-fn hasCurrentRange(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !bool {
+pub fn hasCurrentRange(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !bool {
     const key = try groupRangeKeyAlloc(alloc, group_id);
     defer alloc.free(key);
     const raw = store.get(alloc, key) catch |err| switch (err) {
@@ -264,7 +283,7 @@ pub fn snapshotRequiresNativePrimary(txn: *docstore.DocStore.Txn, alloc: std.mem
     return try snapshotProtocolVersion(txn, alloc, group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
 }
 
-fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !AppliedDataRange {
+pub fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !AppliedDataRange {
     const start = try alloc.dupe(u8, byte_range.start);
     errdefer if (start.len > 0) alloc.free(start);
     const end = try alloc.dupe(u8, byte_range.end);
@@ -2930,8 +2949,10 @@ fn appendRaftBatchProtocolEffect(
     if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
         return error.InvalidRaftBatchProtocolVersion;
     const current = try currentRaftBatchProtocolVersion(store, alloc, group_id);
-    if (version < current) return error.RaftBatchProtocolVersionRegression;
-    if (version == current) return;
+    // A barrier activates a minimum decoder version. A leader can inherit
+    // a stronger unapplied barrier before its own probe observes the marker.
+    // Both entries are committed, so replay must keep the stronger floor.
+    if (version <= current) return;
     const key = try groupRaftBatchProtocolKeyAlloc(alloc, group_id);
     errdefer alloc.free(key);
     removeOwnedWriteByKey(alloc, writes, key);
@@ -3193,8 +3214,10 @@ pub fn appendOperationEffects(
                 if (merge_copy_allowed) if (replication) |context| if (page_progress) |progress| if (progress.value.matches(context)) return error.MergePageRequired;
             },
             .set_raft_batch_protocol => |version| {
-                if (version < raft_batch_protocol_version)
-                    return error.RaftBatchProtocolVersionRegression;
+                if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+                    return error.InvalidRaftBatchProtocolVersion;
+                // Include stronger barriers staged earlier in this apply batch.
+                if (version <= raft_batch_protocol_version) continue;
                 try appendRaftBatchProtocolEffect(
                     store,
                     alloc,
@@ -3294,6 +3317,19 @@ pub fn appendOperationEffects(
                     if (already_prepared) continue;
                     if (state.phase == .prepare or state.phase == .splitting or state.phase == .finalizing)
                         return error.ConflictingSplitTransition;
+                }
+                // The native owner can predate the projection's first range
+                // record. Bootstrap once from its ordered descriptor, after
+                // rejecting stale attempts and before capturing the old end.
+                if (!range_initialized and split_state == null and split_terminal == null and
+                    byte_range.start.len == 0 and byte_range.end.len == 0)
+                {
+                    if (prepare.initial_range) |bounds| {
+                        const initial = try dupeRangeAlloc(alloc, bounds);
+                        range_state.freeRange(alloc, byte_range);
+                        byte_range = initial;
+                        try appendGroupRangeWrite(alloc, group_id, byte_range, writes, deletes);
+                    }
                 }
                 const shard_split_state: ?shard_mod.SplitState = if (split_state) |state| .{
                     .phase = state.phase,
@@ -4399,6 +4435,18 @@ test "data raft history control protocol guard follows ordered activation withou
         for ([_]u16{ 0, 2, data_raft_protocol.batch_protocol_version + 1 }) |minimum| try std.testing.expectError(error.UnsupportedBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .require_batch_protocol = minimum }}, &writes, &deletes));
         try std.testing.expectEqual(@as(usize, 0), writes.items.len);
         try std.testing.expectEqual(@as(usize, 0), deletes.items.len);
+        for ([_]u16{ 0, data_raft_protocol.batch_protocol_version + 1 }) |invalid| {
+            try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .set_raft_batch_protocol = invalid }}, &writes, &deletes));
+            try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{ .{ .set_raft_batch_protocol = invalid }, .{ .require_batch_protocol = 1 } }, &writes, &deletes));
+        }
+        try appendOperationEffects(&store, a, 601, &.{
+            .{ .set_raft_batch_protocol = 3 },
+            .{ .set_raft_batch_protocol = 2 },
+            .{ .require_batch_protocol = 3 },
+        }, &writes, &deletes);
+        try std.testing.expectEqual(@as(usize, 1), writes.items.len);
+        try putOwnedBatch(&store, a, writes.items, deletes.items);
+        try std.testing.expectEqual(@as(u16, 3), try currentRaftBatchProtocolVersion(&store, a, 601));
     }
 }
 
@@ -4452,6 +4500,47 @@ test "shard state store persists ranges and document state" {
     const snapshot = try buildSnapshot(&store, std.testing.allocator, 17);
     defer std.testing.allocator.free(snapshot);
     try std.testing.expect(snapshot.len > 0);
+}
+
+test "shard state store split prepare initializes only undeclared source bounds" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/split-bounds", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try docstore.DocStore.open(a, path.ptr, .{});
+    defer store.close();
+
+    const Apply = struct {
+        fn run(db: *docstore.DocStore, group: u64, operation: DataOperation) !void {
+            var writes = std.ArrayListUnmanaged(docstore.OwnedKVPair).empty;
+            defer freeOwnedWrites(a, &writes);
+            var deletes = std.ArrayListUnmanaged([]u8).empty;
+            defer {
+                for (deletes.items) |key| a.free(key);
+                deletes.deinit(a);
+            }
+            try appendOperationEffects(db, a, group, &.{operation}, &writes, &deletes);
+            try putOwnedBatch(db, a, writes.items, deletes.items);
+        }
+    };
+    try Apply.run(&store, 24, .{ .set_range = .{ .start = @constCast(""), .end = @constCast("") } });
+    for ([_]u64{ 23, 24 }) |group| {
+        try Apply.run(&store, group, .{ .prepare_split = .{
+            .transition_id = 41,
+            .attempt_epoch = 1,
+            .new_shard_id = 42,
+            .split_key = @constCast("doc:m"),
+            .initial_range = .{ .start = "doc:a", .end = "doc:z" },
+        } });
+        const bounds = try currentRange(&store, a, group);
+        defer range_state.freeRange(a, bounds);
+        const state = (try currentSplitState(&store, a, group)).?;
+        defer freeSplitState(a, state);
+        try std.testing.expectEqualStrings(if (group == 23) "doc:a" else "", bounds.start);
+        try std.testing.expectEqualStrings(if (group == 23) "doc:z" else "", bounds.end);
+        try std.testing.expectEqualStrings(bounds.end, state.original_range_end);
+    }
 }
 
 test "shard state store persists split lifecycle and ownership" {

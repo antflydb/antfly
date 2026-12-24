@@ -46,6 +46,7 @@ pub const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 
 test {
     _ = @import("api/resolvers.zig");
+    _ = @import("api/fk_initial_create_plan_builder.zig");
     _ = @import("api/managed_sources.zig");
     _ = @import("api/protected_future.zig");
     _ = @import("api/sql/testing/graph_overlay_test.zig");
@@ -54,6 +55,7 @@ test {
     _ = @import("api/retained_read_client.zig").consumer_tests;
     _ = @import("api/sql/session/connection_record.zig");
     _ = @import("api/sql/session/connections.zig");
+    _ = @import("metadata/remote_transaction_sessions.zig");
     _ = @import("api/sql/testing/command_producer_test.zig");
     _ = @import("api/native_sql_lock_read.zig");
     _ = @import("api/sql/session/data_locks.zig");

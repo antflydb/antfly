@@ -108,6 +108,26 @@ pub fn bindingDigest(binding: job.Binding) !Digest {
     return hashValue("antfly/schema-validation-owner-binding/v1", binding);
 }
 
+const FrozenProof = local.storage_read_consistency.ReadSafetyBarrier.FrozenProof;
+const Position = local.storage_db_receipt_position.Position;
+
+/// The physical owner stores ordered replay coordinates for both replicated
+/// engines. The signed completion retains the engine's own prefix identity.
+fn requireCompletedPosition(completed: FrozenProof, position: ?Position) !void {
+    if (completed.native != null or completed.applied_index == 0) return error.InvalidControlReceiptPosition;
+    const epoch = if (completed.quepaxa) |cut| epoch: {
+        if (completed.incarnation != 0 or completed.term != 0 or cut.configuration == 0 or
+            std.mem.allEqual(u8, &cut.incarnation, 0) or std.mem.allEqual(u8, &cut.prefix, 0))
+            return error.InvalidControlReceiptPosition;
+        break :epoch cut.configuration;
+    } else epoch: {
+        if (completed.incarnation == 0 or completed.term == 0) return error.InvalidControlReceiptPosition;
+        break :epoch completed.term;
+    };
+    if (position) |applied| if (applied != .raft or applied.raft.term > epoch or applied.raft.index > completed.applied_index)
+        return error.InvalidControlReceiptPosition;
+}
+
 pub const PreparationProof = roots.ProofFor(.schema_preparation);
 
 /// Bootstrap evidence has its own signature domain. It cannot be replayed as
@@ -130,8 +150,8 @@ pub const SignedPreparation = struct {
         try self.value.validate();
         if (self.value.replication_pending) return error.ReplicationPublisherUnavailable;
         if (self.completed) |completed| {
-            if (self.value.binding.authority != .raft or completed.incarnation == 0 or completed.term == 0 or completed.applied_index == 0) return error.InvalidControlReceiptPosition;
-            if (self.value.position) |position| if (position != .raft or position.raft.term > completed.term or position.raft.index > completed.applied_index) return error.InvalidControlReceiptPosition;
+            if (self.value.binding.authority != .raft) return error.InvalidControlReceiptPosition;
+            try requireCompletedPosition(completed, self.value.position);
         }
         var intent = self.value;
         intent.binding.plan_digest = @splat(0);
@@ -268,9 +288,7 @@ pub const RootedRaftObservation = struct {
     pub fn validateCompletion(self: @This()) !void {
         const completed = self.completed orelse return;
         const applied = self.observation.applied orelse return error.InvalidControlReceiptPosition;
-        if (completed.incarnation == 0 or completed.term == 0 or completed.applied_index == 0 or
-            applied.index > completed.applied_index or applied.term > completed.term)
-            return error.InvalidControlReceiptPosition;
+        try requireCompletedPosition(completed, .{ .raft = applied });
     }
 };
 
@@ -313,6 +331,9 @@ pub const RaftScope = struct {
             return error.SchemaValidationRuntimeRecoveryRequired;
         const applied = observed.observation.applied orelse return error.InvalidControlReceiptPosition;
         try observed.validateCompletion();
+        if (observed.completed) |completed| {
+            if (completed.quepaxa != null) return error.InvalidControlReceiptPosition;
+        }
         const completed_index = if (observed.completed) |completed| completed.applied_index else applied.index;
         const completed_term = if (observed.completed) |completed| completed.term else applied.term;
         if (completed_index < self.reported_applied_index or completed_term > self.reported_term)
@@ -353,13 +374,23 @@ pub const SignedRaftObservation = struct {
     }
     pub fn sign(observed: RootedRaftObservation, expected: RaftScope, root: local.storage_db_root_signing_identity.State) !@This() {
         try expected.require(observed);
-        try requireSignable(observed);
+        return signEvidence(observed, expected.identity, expected.reporter_incarnation, expected.replica_id, root);
+    }
+
+    pub fn signQuePaxa(observed: RootedRaftObservation, identity: @import("../store_root_enrollment.zig").Identity, reporter_incarnation: u64, replica_id: u64, root: local.storage_db_root_signing_identity.State) !@This() {
+        const completed = observed.completed orelse return error.InvalidControlReceiptPosition;
+        const cut = completed.quepaxa orelse return error.InvalidControlReceiptPosition;
+        if (!std.mem.eql(u8, &cut.incarnation, &identity.metadata_incarnation)) return error.IndexOwnerReceiptChanged;
+        return signEvidence(observed, identity, reporter_incarnation, replica_id, root);
+    }
+
+    fn signEvidence(observed: RootedRaftObservation, identity: @import("../store_root_enrollment.zig").Identity, reporter_incarnation: u64, replica_id: u64, root: local.storage_db_root_signing_identity.State) !@This() {
         var result: @This() = .{
             .rooted = observed,
             .proof = .{
-                .identity = expected.identity,
-                .reporter_incarnation = expected.reporter_incarnation,
-                .authority = .{ .raft = expected.replica_id },
+                .identity = identity,
+                .reporter_incarnation = reporter_incarnation,
+                .authority = .{ .raft = replica_id },
                 .root_generation = observed.root_generation,
                 .signature = undefined,
             },
@@ -697,6 +728,26 @@ test "schema validation attestation Raft evidence binds actual cuts and rejects 
     try std.testing.expectEqualSlices(u8, &try signed.logicalDigest(), &try completed_signed.logicalDigest());
     try std.testing.expect(!std.mem.eql(u8, &try signed.commitment(), &try completed_signed.commitment()));
     try std.testing.expectError(error.InvalidControlReceiptPosition, signed.verify(completion_scope));
+    var quepaxa = observed;
+    quepaxa.completed = .{ .applied_index = 14, .quepaxa = .{
+        .incarnation = expected.metadata_incarnation,
+        .configuration = 2,
+        .prefix = @splat(7),
+    } };
+    const root = try Fixture.root();
+    const quepaxa_signed = try SignedRaftObservation.signQuePaxa(quepaxa, expected.identity, expected.reporter_incarnation, expected.replica_id, root);
+    try quepaxa_signed.proof.verify(try quepaxa_signed.evidenceDigest());
+    try std.testing.expectEqualSlices(u8, &try signed.logicalDigest(), &try quepaxa_signed.logicalDigest());
+    try std.testing.expectError(error.InvalidControlReceiptPosition, quepaxa_signed.verify(expected));
+    var invalid_quepaxa = quepaxa;
+    invalid_quepaxa.completed.?.quepaxa.?.incarnation[0] ^= 1;
+    try std.testing.expectError(error.IndexOwnerReceiptChanged, SignedRaftObservation.signQuePaxa(invalid_quepaxa, expected.identity, expected.reporter_incarnation, expected.replica_id, root));
+    invalid_quepaxa = quepaxa;
+    invalid_quepaxa.completed.?.applied_index = 11;
+    try std.testing.expectError(error.InvalidControlReceiptPosition, SignedRaftObservation.signQuePaxa(invalid_quepaxa, expected.identity, expected.reporter_incarnation, expected.replica_id, root));
+    var changed_quepaxa = quepaxa_signed;
+    changed_quepaxa.rooted.completed.?.quepaxa.?.prefix[0] ^= 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, changed_quepaxa.proof.verify(try changed_quepaxa.evidenceDigest()));
     var changed_completion = completed_signed;
     // All completion fields, including the runtime incarnation, are signed.
     inline for (.{ "incarnation", "term", "applied_index" }) |field| {

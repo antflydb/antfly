@@ -428,163 +428,199 @@ pub const quepaxa_split_cutover_version: u16 = 279;
 pub const quepaxa_split_successor_cutover_version: u16 = 280;
 /// Online merge catalog mutations may carry a committed QuePaxa worker token.
 pub const quepaxa_online_merge_work_version: u16 = 281;
+/// Decode initial restore placement and enrollment for a five-voter QuePaxa shard.
+pub const quepaxa_five_voter_restore_version: u16 = 282;
+/// Five-voter split placement and cutover certificates.
+pub const quepaxa_five_voter_split_version: u16 = 283;
+/// A catalog worker can drive five-voter replacement and recover its reservation.
+pub const quepaxa_five_voter_successor_version: u16 = 284;
+/// QuePaxa metadata can place a reserved restore shard on Raft voters.
+pub const quepaxa_raft_restore_placement_version: u16 = 285;
+pub const quepaxa_graph_registry_version: u16 = 286;
+pub const quepaxa_unpublished_fk_cancel_version: u16 = 287;
+/// Binds public graph request identities and retains outcomes after handoff.
+pub const graph_request_receipt_version: u16 = 288;
+/// A retired DAG can reject a shard-reserved request before catalog admission.
+pub const graph_unadmitted_abort_version: u16 = 289;
+/// QuePaxa metadata can place hidden initial foreign-key owners on Raft.
+pub const quepaxa_raft_fk_placement_version: u16 = 290;
+/// Schema-owner receipts can bind a signed QuePaxa configuration and prefix.
+pub const quepaxa_schema_prefix_version: u16 = 291;
+pub const quepaxa_schema_replay_version: u16 = 292;
+/// Index publication receipts retain a root-signed QuePaxa completed prefix.
+pub const quepaxa_index_receipt_version: u16 = 293;
+/// Authenticate the completed QuePaxa prefix on source, target and consumption proofs.
+pub const quepaxa_index_delivery_version: u16 = 294;
+pub const fenced_fk_generation_version: u16 = 295;
+pub const native_schema_migration_version: u16 = 296;
+pub const native_fk_loss_version: u16 = 297;
+pub const native_initial_fk_receipt_version: u16 = 298;
+pub const native_initial_fk_cancel_version: u16 = 299;
+pub const native_initial_fk_adoption_version: u16 = 300;
+pub const native_initial_fk_provision_recovery_version: u16 = 301;
+pub const native_initial_fk_forward_recovery_version: u16 = 302;
+pub const native_initial_fk_image_replacement_version: u16 = 303;
+pub const store_root_replacement_version: u16 = 304;
+/// Online merge state carries a durable active DAG authority enrollment.
+pub const dag_merge_enrollment_version: u16 = 305;
+pub const dag_merge_external_authority_version: u16 = 306;
+pub const dag_merge_handoff_cutover_version: u16 = 307;
+pub const dag_merge_producer_progress_version: u16 = 308;
+pub const dag_donor_merge_admission_version: u16 = 309;
+pub const quepaxa_logical_publication_version: u16 = 310;
+pub const replicated_subscription_version: u16 = 311;
+pub const subscription_credential_issuer_version: u16 = 312;
+pub const graph_history_completion_version: u16 = 313;
+/// Retrying a relational retirement changes its catalog compare generation.
+pub const relational_retirement_retry_version: u16 = 314;
 /// Durable tenant writer barriers in row-policy definitions.
-pub const tenant_writer_version: u16 = 282;
+pub const tenant_writer_version: u16 = relational_retirement_retry_version + 1;
 /// Catalog changes take the index of the Raft entry that produced them.
 /// All metadata voters must agree before a later command can use that fence.
-pub const entry_catalog_revision_version: u16 = 283;
+pub const entry_catalog_revision_version: u16 = 316;
 /// Per-replica file reservations and root-attested installed receipts.
-pub const managed_table_file_version: u16 = 284;
-pub const managed_table_birth_version: u16 = 285;
+pub const managed_table_file_version: u16 = 317;
+pub const managed_table_birth_version: u16 = 318;
 /// Hidden managed table ranges pin an authoritative storage placement policy.
-pub const managed_table_placement_version: u16 = 286;
+pub const managed_table_placement_version: u16 = 319;
 /// Managed table birth owns every provisional range before placement.
-pub const managed_table_range_reservation_version: u16 = 287;
+pub const managed_table_range_reservation_version: u16 = 320;
 /// Store-root-signed initial encrypted replica selections.
-pub const managed_replica_cohort_version: u16 = 288;
+pub const managed_replica_cohort_version: u16 = 321;
 /// File receipts can authorize the committed pending replica cohort.
-pub const managed_cohort_file_version: u16 = 289;
+pub const managed_cohort_file_version: u16 = 322;
 /// Enrolled stores can resume an exact file reservation under a fresh reporter.
-pub const managed_file_provision_ticket_version: u16 = 290;
+pub const managed_file_provision_ticket_version: u16 = 323;
 /// Stores can discover their retained file reservations by bounded signed page.
-pub const managed_file_work_page_version: u16 = 291;
+pub const managed_file_work_page_version: u16 = 324;
 /// Multi-range managed cohorts sign the shard count used to derive row bounds.
-pub const managed_cohort_row_bounds_version: u16 = 292;
+pub const managed_cohort_row_bounds_version: u16 = 325;
 /// Commit the verified initial file enrollments as one managed catalog decision.
-pub const managed_table_seal_version: u16 = 293;
+pub const managed_table_seal_version: u16 = 326;
 /// Allow an installed managed table to advance its row-grant revision.
-pub const managed_table_grant_revision_version: u16 = 294;
-pub const managed_table_publish_version: u16 = 295;
-pub const managed_sql_reservation_version: u16 = 296;
-pub const managed_document_paths_version: u16 = 297;
-pub const managed_relational_columns_version: u16 = 298;
-pub const managed_field_roles_version: u16 = 299;
+pub const managed_table_grant_revision_version: u16 = 327;
+pub const managed_table_publish_version: u16 = 328;
+pub const managed_sql_reservation_version: u16 = 329;
+pub const managed_document_paths_version: u16 = 330;
+pub const managed_relational_columns_version: u16 = 331;
+pub const managed_field_roles_version: u16 = 332;
 /// Cluster restore plans can bind artifact sources across a verified cut.
-pub const restore_audience_bindings_version: u16 = 300;
+pub const restore_audience_bindings_version: u16 = 333;
 /// Generated DAG cohorts persist the journal choice for recovery.
-pub const graph_publication_journal_version: u16 = 301;
+pub const graph_publication_journal_version: u16 = 334;
 /// Store-root enrollment can retain a verifier for post-quantum proofs.
-pub const pq_store_root_version: u16 = 302;
+pub const pq_store_root_version: u16 = 335;
 /// Retained checkpoint proof floors and voter approvals.
-pub const managed_checkpoint_pq_version: u16 = 303;
+pub const managed_checkpoint_pq_version: u16 = 336;
 /// The managed table enrollment can pin the Lite file cipher in its policy.
-pub const managed_table_file_cipher_version: u16 = 304;
+pub const managed_table_file_cipher_version: u16 = 337;
 /// An authenticated cohort restore can bind the one selected table.
-pub const restore_single_audience_binding_version: u16 = 305;
+pub const restore_single_audience_binding_version: u16 = 338;
 /// Native empty-target acceptance can carry an enrolled ML-DSA-87 proof.
-pub const native_restore_mldsa87_version: u16 = 306;
+pub const native_restore_mldsa87_version: u16 = 339;
 /// Logical subscription bootstrap and page proofs can require ML-DSA-87.
-pub const replication_bootstrap_mldsa87_version: u16 = 307;
+pub const replication_bootstrap_mldsa87_version: u16 = 340;
 /// Raft can durably admit the signed readiness of an encrypted native primary.
-pub const native_primary_readiness_version: u16 = 308;
+pub const native_primary_readiness_version: u16 = 341;
 /// Private native encrypted table and range reservations.
-pub const native_primary_birth_version: u16 = 309;
+pub const native_primary_birth_version: u16 = 342;
 /// Metadata Raft persists verified mounted-range evidence for publication.
-pub const native_primary_mount_version: u16 = 310;
+pub const native_primary_mount_version: u16 = 343;
 /// Metadata Raft can publish the native encrypted serving routes together.
-pub const native_primary_publication_version: u16 = 311;
+pub const native_primary_publication_version: u16 = 344;
 /// Public catalog mutations and native encrypted reservations share the default namespace.
-pub const native_primary_public_create_version: u16 = 312;
+pub const native_primary_public_create_version: u16 = 345;
 /// Durable retirement intents withdraw published native primary routes.
-pub const native_primary_retirement_version: u16 = 313;
+pub const native_primary_retirement_version: u16 = 346;
 /// Metadata Raft records a range fence only after all voters attest apply.
-pub const native_primary_fenced_range_version: u16 = 314;
+pub const native_primary_fenced_range_version: u16 = 347;
 /// Every metadata responder suppresses these native owners after fencing.
-pub const native_primary_drain_version: u16 = 315;
+pub const native_primary_drain_version: u16 = 348;
 /// Metadata Raft stores verified acknowledgements for closed native owners.
-pub const native_primary_drain_receipt_version: u16 = 316;
+pub const native_primary_drain_receipt_version: u16 = 349;
 /// Completed encrypted retirements release names and reserve a fresh identity.
-pub const native_primary_name_release_version: u16 = 317;
+pub const native_primary_name_release_version: u16 = 350;
 /// Private native encrypted table reservations can bind a backup manifest.
-pub const native_primary_restore_reservation_version: u16 = 318;
-pub const native_primary_restore_verification_version: u16 = 319;
+pub const native_primary_restore_reservation_version: u16 = 351;
+pub const native_primary_restore_verification_version: u16 = 352;
 /// Canceled restores retain hidden owner cleanup identity in metadata Raft.
-pub const native_primary_restore_cleanup_version: u16 = 320;
+pub const native_primary_restore_cleanup_version: u16 = 353;
 /// Signed restore jobs persist the verifier identities alongside the archive.
-pub const signed_native_backup_restore_version: u16 = 321;
+pub const signed_native_backup_restore_version: u16 = 354;
 /// Hosted initial FK child receipts can require an enrolled ML-DSA-87 verifier.
-pub const initial_child_mldsa87_version: u16 = 322;
+pub const initial_child_mldsa87_version: u16 = 355;
 /// Once a signed native restore is admitted, fresh native restores require signatures.
-pub const native_restore_manifest_required_version: u16 = 323;
+pub const native_restore_manifest_required_version: u16 = 356;
 /// A managed table enrollment can pin both initial wrapping key IDs.
-pub const managed_initial_wrapping_keys_version: u16 = 324;
+pub const managed_initial_wrapping_keys_version: u16 = 357;
 /// A managed replica can reserve a successor wrapping-key rotation.
-pub const managed_file_rotation_version: u16 = 325;
-/// Version 326 is reserved. Managed cutover decisions require an
+pub const managed_file_rotation_version: u16 = 358;
+/// Version 359 is reserved. Managed cutover decisions require an
 /// enrolled ML-DSA-87 countersignature.
-pub const managed_file_rotation_cutover_pq_version: u16 = 327;
+pub const managed_file_rotation_cutover_pq_version: u16 = 360;
 /// A fenced rotation can submit its decision after restarting the same root.
-pub const managed_file_rotation_resumable_version: u16 = 328;
+pub const managed_file_rotation_resumable_version: u16 = 361;
 /// A managed replica can attest that its successor is durably selected.
-pub const managed_file_rotation_selection_version: u16 = 329;
+pub const managed_file_rotation_selection_version: u16 = 362;
 /// A selected managed replica rotation can authorize another rotation.
-pub const managed_file_successive_rotation_version: u16 = 330;
+pub const managed_file_successive_rotation_version: u16 = 363;
 /// Mounted storage owners discover and service authorized rotation work.
-pub const managed_file_live_rotation_version: u16 = 331;
+pub const managed_file_live_rotation_version: u16 = 364;
 /// A recipient can resolve explicit successor wrapping IDs from an authorized checkpoint reservation.
-pub const managed_file_received_rotation_version: u16 = 332;
+pub const managed_file_received_rotation_version: u16 = 365;
 /// The operator can reserve a checkpoint durably captured on the target.
-pub const managed_file_local_rotation_version: u16 = 333;
+pub const managed_file_local_rotation_version: u16 = 366;
 /// A cancelled rotation can release its slot after authenticated recovery.
-pub const managed_file_rotation_cancel_recovery_version: u16 = 334;
-/// Decode initial restore placement and enrollment for a five-voter QuePaxa shard.
-pub const quepaxa_five_voter_restore_version: u16 = 335;
-/// Five-voter split placement and cutover certificates.
-pub const quepaxa_five_voter_split_version: u16 = 336;
-/// A catalog worker can drive five-voter replacement and recover its reservation.
-pub const quepaxa_five_voter_successor_version: u16 = 337;
-/// QuePaxa metadata can place a reserved restore shard on Raft voters.
-pub const quepaxa_raft_restore_placement_version: u16 = 338;
-pub const quepaxa_graph_registry_version: u16 = 339;
+pub const managed_file_rotation_cancel_recovery_version: u16 = 367;
 /// Store installation acknowledgments can carry the enrolled ML-DSA-87 countersignature.
-pub const managed_file_installation_pq_version: u16 = 340;
+pub const managed_file_installation_pq_version: u16 = 368;
 /// Enrolled retirement workers must countersign fresh physical unlink ACKs.
-pub const initial_fk_retirement_pq_version: u16 = 341;
+pub const initial_fk_retirement_pq_version: u16 = 369;
 /// SQL relation boot requests can carry an ML-DSA-87 binding countersignature.
-pub const sql_binding_pq_version: u16 = 342;
+pub const sql_binding_pq_version: u16 = 370;
 /// Enrolled native and Raft index owners countersign fresh publication ACKs,
 /// standalone physical audits, source batches, target claims, source closures
 /// and consumption receipts.
-pub const index_ack_pq_version: u16 = 343;
+pub const index_ack_pq_version: u16 = 371;
 /// Source stage and physical acknowledgment countersignatures. Older bootstrap
 /// enrollments alone do not require upgraded participant receipts.
-pub const replication_receipts_mldsa87_version: u16 = 344;
+pub const replication_receipts_mldsa87_version: u16 = 372;
 /// Native parent and source receipts for FK generation and retirement.
-pub const fk_generation_pq_version: u16 = 345;
+pub const fk_generation_pq_version: u16 = 373;
 // Terminal native FK receipts can retire the transient read layout.
-pub const native_fk_finalization_version: u16 = 346;
+pub const native_fk_finalization_version: u16 = 374;
 // Registry-owned relational activation pages may include native participants.
-pub const relational_activation_commit_version: u16 = 347;
+pub const relational_activation_commit_version: u16 = 375;
 /// Boot-bound SQL images for hidden unlogged FK creation.
-pub const native_initial_child_version: u16 = 348;
+pub const native_initial_child_version: u16 = 376;
 // Atomic cancellation of a private unlogged FK plan after a signed owner loss.
-pub const lost_initial_child_version: u16 = 349;
+pub const lost_initial_child_version: u16 = 377;
 /// Enrolled Raft owners countersign logical publication collection receipts.
-pub const logical_collection_pq_version: u16 = 350;
+pub const logical_collection_pq_version: u16 = 378;
 /// Publication installation and transaction capture share one owner roster.
-pub const logical_capture_pq_version: u16 = 351;
+pub const logical_capture_pq_version: u16 = 379;
 /// Enrolled schema owners countersign validation and bootstrap evidence.
-pub const schema_validation_pq_version: u16 = 352;
+pub const schema_validation_pq_version: u16 = 380;
 /// Schema admission checks the originating SQL statement before staging work.
-pub const fenced_schema_validation_version: u16 = 353;
+pub const fenced_schema_validation_version: u16 = 381;
 /// Managed SQL routes bind signed grants to the same catalog cut as role closure.
-pub const managed_sql_grant_cut_version: u16 = 354;
-pub const managed_document_confirmation_version: u16 = 355;
+pub const managed_sql_grant_cut_version: u16 = 382;
+pub const managed_document_confirmation_version: u16 = 383;
 /// Native reporter admission requires the enrolled ML-DSA verifier.
-pub const native_reporter_pq_version: u16 = 356;
+pub const native_reporter_pq_version: u16 = 384;
 /// Surviving FK parents must attest retirement before a lost private child is removed.
-pub const remote_parent_loss_version: u16 = 357;
+pub const remote_parent_loss_version: u16 = 385;
 /// A registered unclean parent boot can fence its own unlogged FK work.
-pub const parent_boot_loss_version: u16 = 358;
+pub const parent_boot_loss_version: u16 = 386;
 /// Split publication, successor readiness and native Raft return require
 /// an enrolled ML-DSA-87 proof alongside the classical root signature.
-pub const consensus_proof_version: u16 = 359;
+pub const consensus_proof_version: u16 = 387;
 /// SELinux authority updates and approvals carry mandatory ML-DSA-87
 /// verifiers and signatures, including reenrollment after withdrawal.
-pub const sql_selinux_approval_version: u16 = 360;
+pub const sql_selinux_approval_version: u16 = 388;
 /// QuePaxa successor plans retain the authenticated initial placement
 /// proof of a published relation after its private reservation is released.
-pub const quepaxa_generation_successor_version: u16 = 361;
+pub const quepaxa_generation_successor_version: u16 = 389;
 pub const current_version: u16 = quepaxa_generation_successor_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";

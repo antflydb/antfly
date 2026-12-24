@@ -2827,6 +2827,18 @@ pub fn enrichmentTerminalFailureGenerationForWrite(
     deletes: *std.ArrayListUnmanaged([]const u8),
     owned_delete_keys: *std.ArrayListUnmanaged([]const u8),
 ) !EnrichmentTerminalFailureGenerationSelection {
+    return generationForBatch(alloc, store, repair_issue_key, previous_sequence, deletes, owned_delete_keys, 0);
+}
+
+fn generationForBatch(
+    alloc: Allocator,
+    store: *docstore_mod.DocStore,
+    repair_issue_key: []const u8,
+    previous_sequence: ?u64,
+    deletes: *std.ArrayListUnmanaged([]const u8),
+    owned_delete_keys: *std.ArrayListUnmanaged([]const u8),
+    batch_counter: u64,
+) !EnrichmentTerminalFailureGenerationSelection {
     const current_generation = loadEnrichmentTerminalFailureGeneration(alloc, store, repair_issue_key) catch |err| switch (err) {
         // A new counter token safely supersedes an unreadable live token, and
         // the final atomic write repairs this sidecar. Preserve ordinary
@@ -2836,7 +2848,7 @@ pub fn enrichmentTerminalFailureGenerationForWrite(
         else => return err,
     };
     const persisted_counter = try loadEnrichmentTerminalFailureGenerationCounter(alloc, store);
-    const high_water = @max(current_generation, persisted_counter);
+    const high_water = @max(current_generation, persisted_counter, batch_counter);
     if (previous_sequence) |previous| {
         if (try enrichmentTerminalFailureMarkerPairExists(
             alloc,
@@ -2881,14 +2893,29 @@ pub const EnrichmentTerminalFailureMarkerWrite = struct {
         deletes: *std.ArrayListUnmanaged([]const u8),
         owned_delete_keys: *std.ArrayListUnmanaged([]const u8),
     ) !@This() {
-        const generation = try enrichmentTerminalFailureGenerationForWrite(
+        return initForBatch(alloc, store, repair_issue_key, previous_sequence, sequence, deletes, owned_delete_keys, null);
+    }
+
+    pub fn initForBatch(
+        alloc: Allocator,
+        store: *docstore_mod.DocStore,
+        repair_issue_key: []const u8,
+        previous_sequence: ?u64,
+        sequence: u64,
+        deletes: *std.ArrayListUnmanaged([]const u8),
+        owned_delete_keys: *std.ArrayListUnmanaged([]const u8),
+        batch_counter: ?*u64,
+    ) !@This() {
+        const generation = try generationForBatch(
             alloc,
             store,
             repair_issue_key,
             previous_sequence,
             deletes,
             owned_delete_keys,
+            if (batch_counter) |counter| counter.* else 0,
         );
+        if (batch_counter) |counter| counter.* = generation.counter;
         var marker = try EnrichmentTerminalFailureMarkerPair.init(alloc, repair_issue_key, sequence);
         errdefer marker.deinit(alloc);
         const generation_key = try internal_keys.enrichmentTerminalFailureGenerationKeyAlloc(alloc, repair_issue_key);

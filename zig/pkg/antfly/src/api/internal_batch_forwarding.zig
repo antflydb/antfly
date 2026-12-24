@@ -40,12 +40,21 @@ pub const remaining_ms_header = "X-Antfly-Raft-Batch-Remaining-Ms";
 pub const forwards_remaining_header = "X-Antfly-Raft-Batch-Forwards-Remaining";
 pub const campaign_allowed_header = "X-Antfly-Raft-Batch-Campaign-Allowed";
 pub const request_id_header = "X-Antfly-Raft-Request-Id";
+pub const request_scope_header = "X-Antfly-Request-Scope";
+pub const WindowedScope = @import("windowed_request_scope.zig").WindowedScope;
+
+pub const RequestIdentity = struct {
+    id: u128,
+    windowed_scope: ?WindowedScope = null,
+};
+
 pub const outcome_header = "X-Antfly-Raft-Batch-Outcome";
 pub const outcome_not_proposed_v1 = "not-proposed-v1";
 /// Exact internal rejection: the destination was reachable, but validation,
 /// catalog, topology, or storage could not admit this write before proposal.
 /// This is not evidence that its Raft leader route is unreachable.
 pub const admission_unavailable_body = "routed raft batch admission unavailable";
+pub const invalid_batch_body = "invalid batch request";
 pub const outcome_unknown_v1 = "unknown-v1";
 pub const outcome_committed_visibility_pending_v1 = "committed-visibility-pending-v1";
 pub const outcome_committed_repair_required_v1 = "committed-repair-required-v1";
@@ -217,7 +226,7 @@ pub fn externalTransactionProtocol(req: @import("antfly_local_sources").storage_
         };
         if (external_completion) return data_raft_protocol.batch_external_completion_protocol_version;
     }
-    if (req.replicationSourcePermit() != null) return data_raft_protocol.batch_replication_source_prepare_protocol_version;
+    if (data_raft_protocol.replicationSourceProtocol(req)) |required| return required;
     if (req.logical_publication_gc != null) return data_raft_protocol.batch_publication_collection_protocol_version;
     if (req.logical_publication_control != null) return data_raft_protocol.batch_publication_capture_protocol_version;
     if (req.transaction) |transaction| if (transaction == .prepare and transaction.prepare.publication_capture != null) return data_raft_protocol.batch_publication_capture_protocol_version;

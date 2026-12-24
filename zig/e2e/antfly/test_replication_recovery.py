@@ -13,22 +13,127 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run the standby document recovery workload against both distributed engines."""
+"""Run document and catalog recovery workloads against both distributed engines."""
+
+import hashlib
+import os
+import time
+from pathlib import Path
 
 import pytest
 import requests
 import test_backup_restore as backups
-from helpers import wait_until
+from helpers import execute_distributed_sql, wait_until
 from replication_recovery_workload import (
     DELETED_KEYS,
     INITIAL_ROWS,
+    RECOVERY_SCHEMA,
     UPDATED_ROWS,
+    assert_recovered_workload,
     assert_recovery_index,
+    assert_recovery_sql_rows,
+    assert_strong_document_reads_unavailable,
     assert_workload_state,
     create_recovery_index,
+    read_recovery_sql,
+    withhold_batch_reply,
+    establish_recovery_prefix,
+    withhold_recovery_batch_reply,
 )
+from test_system_catalog import _committed_sql_catalog_receipt
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
+
+
+@backups._replication_backends(auth_enabled=True)
+def test_catalog_agent_job_survives_cold_worker_handoff(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    jobs = "/db/v1/agents/research/jobs"
+    missing = f"{jobs}/rsj_0123456789abcdef0123456789abcdef"
+
+    def current_owner():
+        if cluster.backend == "quepaxa":
+            return cluster.quepaxa_metadata_work_owner_once()
+        leader = cluster.metadata_leader_id_once(request_timeout_s=2)
+        return None if leader is None else leader - 1
+
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def ready_owner(path, status):
+            def ready():
+                voter = current_owner()
+                if voter is None:
+                    return None
+                try:
+                    response = session.get(
+                        cluster.metadata_admin_urls[voter] + path, timeout=4
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    return None
+                if response.status_code in (503, 504):
+                    return None
+                assert response.status_code == status, response.text
+                return voter
+
+            voter = wait_until(
+                ready, timeout_s=40, ready_when=lambda owner: owner is not None
+            )
+            assert voter is not None, cluster.debug_logs()
+            return voter
+
+        first = ready_owner(missing, 404)
+        accepted = session.post(
+            cluster.metadata_admin_urls[first] + jobs,
+            json={
+                "request": {
+                    "query": "recover the admitted agent job",
+                    "queries": [{"table": "docs"}],
+                    "generator": {
+                        "provider": "ollama",
+                        "model": "qualification",
+                        "url": "http://127.0.0.1:1",
+                    },
+                },
+                "advance": 0,
+            },
+            timeout=15,
+        )
+        assert accepted.status_code == 202, accepted.text
+        original = accepted.json()
+        location = accepted.headers["Location"]
+        assert location == f"{jobs}/{original['job_id']}"
+
+        survivors = tuple(voter for voter in range(3) if voter != first)
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        second = ready_owner(location, 200)
+        assert second in survivors
+        origin = cluster.metadata_admin_urls[second]
+        recovered = session.get(origin + location, timeout=10)
+        assert recovered.status_code == 200, recovered.text
+        recovered_row = recovered.json()
+        for field in ("job_id", "created_at_ms", "query"):
+            assert recovered_row[field] == original[field]
+
+        cancelled = session.post(origin + location + "/cancel", timeout=15)
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["cancel_requested"] is True
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        third = ready_owner(location, 200)
+        persisted = session.get(
+            cluster.metadata_admin_urls[third] + location, timeout=10
+        )
+        assert persisted.status_code == 200, persisted.text
+        assert persisted.json()["cancel_requested"] is True
+        advanced = session.post(
+            cluster.metadata_admin_urls[third] + location + "/advance",
+            json={"max_phases": 1},
+            timeout=15,
+        )
+        assert advanced.status_code == 200, advanced.text
+        assert advanced.json()["job_id"] == original["job_id"]
+        assert advanced.json()["state"] == "cancelled", advanced.text
+        assert advanced.json()["cancel_requested"] is True
 
 
 def _withhold_identified_reply(session, cluster, table, table_id):
@@ -43,28 +148,13 @@ def _withhold_identified_reply(session, cluster, table, table_id):
         "sync_level": "write",
         "inserts": {"doc:first": {"title": "first intermediate"}},
     }
-    original_receipt = None
-
-    class ReplyLost(requests.ConnectionError):
-        pass
-
-    def withhold_committed_reply(response, **_kwargs):
-        nonlocal original_receipt
-        assert response.status_code == 201, (response.text, cluster.debug_logs())
-        original_receipt = response.json()
-        assert original_receipt["status"] == "committed", original_receipt
-        response.close()
-        raise ReplyLost("committed document batch reply withheld from caller")
-
-    with pytest.raises(ReplyLost):
-        session.post(
-            f"{cluster.data_api_urls[0]}/tables/{table}/batch",
-            headers=headers,
-            json=identified_batch,
-            hooks={"response": withhold_committed_reply},
-            timeout=30,
-        )
-    return headers, identified_batch, original_receipt
+    response = withhold_batch_reply(
+        session, cluster.data_api_urls[0], table, identified_batch, headers=headers
+    )
+    assert response.status_code == 201, (response.text, cluster.debug_logs())
+    receipt = response.json()
+    assert receipt["status"] == "committed", receipt
+    return headers, identified_batch, receipt
 
 
 def _assert_identified_replay(session, cluster, voter, table, identified_reply):
@@ -87,6 +177,177 @@ def _assert_identified_replay(session, cluster, voter, table, identified_reply):
     assert conflict.text == "Idempotency-Key was already used for a different batch"
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [backups._quepaxa_backend(data_voters=4)],
+    indirect=True,
+)
+def test_windowed_batch_replays_through_nonvoter_after_cold_quorums(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "windowed_batch_recovery"
+    cluster._enroll_store_roots()
+    with requests.Session() as session:
+        definition = backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        table_id = int(definition["table_id"])
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+        (group,) = (
+            int(shard["group_id"])
+            for shard in snapshot["ranges"]
+            if int(shard["table_id"]) == table_id
+        )
+        placed_nodes = {
+            int(record["local_node_id"])
+            for intent in snapshot["placement_intents"]
+            if int((record := intent["record"])["group_id"]) == group
+        }
+        assert len(placed_nodes) == 3, placed_nodes
+        (gateway_node,) = set(cluster.data_node_ids) - placed_nodes
+        gateway = cluster.data_node_ids.index(gateway_node)
+        members = sorted(cluster.data_node_ids.index(node) for node in placed_nodes)
+        gateway_url = cluster.data_api_urls[gateway]
+        batch_url = f"{gateway_url}/tables/{table}/batch"
+        receipt = backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=INITIAL_ROWS
+        )
+        assert receipt is not None and receipt["status"] == "committed", receipt
+
+        old_batch = {
+            "sync_level": "write",
+            "inserts": {"doc:first": {"title": "first windowed intermediate"}},
+        }
+        issued = session.post(
+            batch_url,
+            json=old_batch,
+            headers={"Idempotency-Key": f"issue:{group}"},
+            timeout=30,
+        )
+        assert issued.status_code == 200, (issued.text, cluster.debug_logs())
+        key = issued.json()["idempotency_key"]
+        assert key.startswith("windowed-v1."), issued.json()
+        assert_workload_state(session, gateway_url, table, table_id, rows=INITIAL_ROWS)
+        tampered = key[:-1] + ("0" if key[-1] != "0" else "1")
+        rejected = session.post(
+            batch_url, json=old_batch, headers={"Idempotency-Key": tampered}, timeout=30
+        )
+        assert rejected.status_code == 400, rejected.text
+        headers = {"Idempotency-Key": key}
+        first = withhold_batch_reply(
+            session, gateway_url, table, old_batch, headers=headers
+        )
+        assert first.status_code == 201, (first.text, cluster.debug_logs())
+        assert first.json()["status"] == "committed", first.text
+        newer = withhold_recovery_batch_reply(session, gateway_url, table)
+        assert newer.status_code == 201, (newer.text, cluster.debug_logs())
+        assert newer.json()["status"] == "committed", newer.text
+
+        # Lose one original voter and cold-start the remaining majority and
+        # the gateway on their original disks. The gateway still has no shard.
+        survivors = members[1:]
+        cluster.restart_cold_majority(metadata=True, voters=(1, 2))
+        cluster.restart_cold_majority(metadata=False, voters=(*survivors, gateway))
+        assert_workload_state(
+            session,
+            gateway_url,
+            table,
+            table_id,
+            rows=UPDATED_ROWS,
+            deleted_keys=DELETED_KEYS,
+        )
+        for node in (gateway, *survivors):
+            _assert_identified_replay(
+                session, cluster, node, table, (headers, old_batch, first.json())
+            )
+        assert_workload_state(
+            session,
+            gateway_url,
+            table,
+            table_id,
+            rows=UPDATED_ROWS,
+            deleted_keys=DELETED_KEYS,
+        )
+
+
+@backups.both_replication_backends
+def test_large_batch_repairs_a_lagging_cold_voter(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "large_batch_recovery"
+    cluster._enroll_store_roots()
+    with requests.Session() as session:
+        definition = backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1}
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        seed = {"before": {"payload": "ready"}}
+        backups._batch_cluster_docs_when_writable(cluster, session, table, inserts=seed)
+        lagging = 2
+        if cluster.backend == "raft":
+            leader = cluster.wait_for_group_leader(next(iter(topology[1])))
+            if cluster.data_node_ids[lagging] == int(leader["leader_store_id"]):
+                lagging = 1
+        donor = 3 - lagging
+        cluster.data_procs[lagging].kill()
+        cluster.data_procs[lagging].wait(timeout=10)
+        # One proposal exceeds the generic HTTP client's 4 MiB response
+        # budget. Keep individual document lookups well below that limit.
+        rows = {
+            f"row-{i}": {"payload": hashlib.shake_256(bytes([i])).hexdigest(448 * 1024)}
+            for i in range(5)
+        }
+        receipt = backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=rows, offline_data=(lagging,), timeout_s=60
+        )
+        assert receipt is not None and receipt["status"] == "committed", receipt
+        rows.update(seed)
+        # Commit a marker on the first surviving pair. The lagging voter
+        # must supply that marker when its donor is subsequently offline.
+        for survivor in (donor, 0):
+            cluster.restart_cold_majority(metadata=False, voters=(survivor, lagging))
+            try:
+                assert_workload_state(
+                    session,
+                    cluster.data_api_urls[lagging],
+                    table,
+                    int(definition["table_id"]),
+                    rows=rows,
+                    timeout_s=60,
+                )
+            except AssertionError as exc:
+                # Preserve the first response. A second read could hide a
+                # barrier failure as the cold voter finishes applying.
+                exc.add_note(
+                    f"{cluster.backend} survivor={survivor} lagging={lagging} "
+                    f"marker_committed={'after' in rows}"
+                )
+                exc.add_note(cluster.debug_logs())
+                raise
+            if survivor == donor:
+                marker = {"after": {"payload": "repaired"}}
+                receipt = backups._batch_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    inserts=marker,
+                    offline_data=(0,),
+                    timeout_s=60,
+                )
+                assert receipt is not None and receipt["status"] == "committed", receipt
+                rows.update(marker)
+
+
 @backups.both_replication_backends
 def test_document_mutations_survive_cold_catalog_and_data_quorums(
     three_by_three_backup_cluster,
@@ -97,7 +358,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
     cluster._enroll_store_roots()
     with requests.Session() as session:
         definition = backups._create_cluster_table_when_admitted(
-            cluster, session, table, {"num_shards": 1}
+            cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
         )
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table, shard_count=1),
@@ -111,6 +372,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         assert_workload_state(
             session, cluster.data_api_urls[0], table, table_id, rows=INITIAL_ROWS
         )
+        assert_recovery_sql_rows(session, cluster.data_api_urls[0], table, INITIAL_ROWS)
         # The ordinary Raft fixture has no identified document write capability.
         identified_reply = None
         if cluster.backend == "quepaxa":
@@ -126,10 +388,57 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
         )
 
-        receipt = backups._batch_cluster_docs_when_writable(
-            cluster, session, table, inserts=UPDATED_ROWS, deletes=DELETED_KEYS
+        # Prepared resources belong to a specific API node. Restart that
+        # owner, then execute the old binding against the recovered rows.
+        owner = survivors[0]
+        prepared_url = cluster.data_api_urls[owner] + "/sql/prepared"
+        prepare = session.post(
+            prepared_url,
+            json={"statement": f'SELECT "title" FROM "{table}" WHERE _id = $1'},
+            timeout=10,
         )
-        assert receipt is not None and receipt["status"] == "committed", receipt
+        assert prepare.status_code == 200, prepare.text
+        resource = prepare.json()
+        assert int(resource["owner_node_id"]) == cluster.data_node_ids[owner], resource
+        prepared_url += "/" + resource["prepared_id"]
+
+        def execute(key):
+            return session.post(
+                prepared_url + "/execute", json={"parameters": [key]}, timeout=10
+            )
+
+        initial = execute("doc:first")
+        assert initial.status_code == 200, initial.text
+        before = (
+            INITIAL_ROWS if identified_reply is None else identified_reply[1]["inserts"]
+        )
+        assert initial.json()["rows"] == [[before["doc:first"]["title"]]], initial.text
+
+        def confirm_commit(response):
+            assert response.status_code == 201, (response.text, cluster.debug_logs())
+            assert response.json()["status"] == "committed", response.text
+
+        establish_recovery_prefix(
+            session, cluster.data_api_urls[0], table, table_id, confirm_commit
+        )
+
+        # Keep the metadata quorum running while removing the data quorum.
+        # A reachable data voter must reject strong reads on the retained rows.
+        for process in cluster.data_procs[:2]:
+            process.kill()
+        for process in cluster.data_procs[:2]:
+            process.wait(timeout=10)
+        assert_strong_document_reads_unavailable(
+            session, cluster.data_api_urls[2], table, "doc:first"
+        )
+
+        sql_unavailable = read_recovery_sql(session, cluster.data_api_urls[2], table)
+        error = sql_unavailable.json()
+        # A caller deadline may expire while admission waits for quorum.
+        assert sql_unavailable.status_code in (503, 504) or (
+            sql_unavailable.status_code == 400 and error.get("code") == "57014"
+        ), sql_unavailable.text
+        assert "rows" not in error, sql_unavailable.text
 
         cluster.restart_cold_majority(metadata=True, voters=survivors)
         cluster.restart_cold_majority(metadata=False, voters=survivors)
@@ -138,17 +447,313 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
                 _assert_identified_replay(
                     session, cluster, voter, table, identified_reply
                 )
+            assert_recovered_workload(
+                session, cluster.data_api_urls[voter], table, table_id
+            )
+            assert_recovery_sql_rows(
+                session, cluster.data_api_urls[voter], table, UPDATED_ROWS
+            )
+
+        for key, rows in (
+            ("doc:first", [["first updated"]]),
+            ("doc:second", [["second"]]),
+            ("doc:deleted", []),
+        ):
+            current = execute(key)
+            assert current.status_code == 200, current.text
+            assert current.json()["rows"] == rows, current.text
+        closed = session.delete(prepared_url, timeout=10)
+        assert closed.status_code == 200, closed.text
+        expired = execute("doc:first")
+        assert expired.status_code == 400 and expired.json()["code"] == "26000", (
+            expired.text
+        )
+
+
+@backups._replication_backends(enroll_store_roots=True)
+def test_rolling_restarts_preserve_live_writes_and_catalog_receipts(
+    three_by_three_backup_cluster, record_property
+):
+    _rolling_restarts(three_by_three_backup_cluster, record_property, backlog=0)
+
+
+@backups._replication_backends(enroll_store_roots=True)
+def test_rolling_restarts_replay_index_backlog(
+    three_by_three_backup_cluster, record_property
+):
+    _rolling_restarts(three_by_three_backup_cluster, record_property, backlog=8)
+
+
+def _rolling_restarts(cluster, record_property, *, backlog):
+    table = "rolling_recovery"
+    rows = dict(INITIAL_ROWS)
+    deleted = DELETED_KEYS
+    catalog_receipts = {}
+
+    with requests.Session() as session:
+        definition = backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1, "schema": RECOVERY_SCHEMA}
+        )
+        table_id = int(definition["table_id"])
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        receipt = backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=rows
+        )
+        assert receipt is not None and receipt["status"] == "committed", receipt
+        create_recovery_index(session, cluster.data_api_urls[0], table)
+        assert_recovery_index(
+            session,
+            cluster.data_api_urls[0],
+            table,
+            expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
+        )
+        identified_reply = (
+            _withhold_identified_reply(session, cluster, table, table_id)
+            if cluster.backend == "quepaxa"
+            else None
+        )
+
+        if cluster.backend == "quepaxa":
+            first_metadata = wait_until(
+                cluster.quepaxa_metadata_work_owner_once,
+                timeout_s=30,
+                ready_when=lambda owner: owner is not None,
+            )
+        else:
+            leader = cluster.metadata_leader_id(timeout_s=30)
+            first_metadata = None if leader is None else leader - 1
+        assert first_metadata is not None, cluster.debug_logs()
+
+        # The existing processes keep running the source executable. Each
+        # restarted voter opens its original disk using the target executable.
+        if configured := os.environ.get("ANTFLY_E2E_ROLLING_TARGET_BIN"):
+            target = Path(configured).resolve(strict=True)
+            assert target.name == "antfly" and target.is_file(), target
+
+            def digest(path):
+                with Path(path).open("rb") as stream:
+                    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+            target_hash = digest(target)
+            record_property("rolling_target_sha256", target_hash)
+            for role in ("metadata", "data"):
+                prefix = getattr(cluster, f"{role}_command_prefix")
+                source_hash = digest(prefix[0])
+                assert source_hash != target_hash, (
+                    "rolling upgrade requires distinct builds"
+                )
+                record_property(f"rolling_{role}_source_sha256", source_hash)
+                setattr(cluster, f"{role}_command_prefix", (str(target), role))
+
+        stage = 0
+        for metadata, processes, first in (
+            (True, cluster.metadata_procs, first_metadata),
+            (False, cluster.data_procs, 0),
+        ):
+            for offset in range(len(processes)):
+                index = (first + offset) % len(processes)
+                stopped_at = time.monotonic()
+                processes[index].kill()
+                processes[index].wait(timeout=10)
+                offline_data = () if metadata else (index,)
+                offline_metadata = index if metadata else None
+                writer, reader = [
+                    voter
+                    for voter in range(len(cluster.data_procs))
+                    if voter not in offline_data
+                ][:2]
+                origin = cluster.data_api_urls[writer]
+
+                inserted = {
+                    "doc:first": {"title": f"checkpoint stage {stage}"},
+                    f"doc:roll-{stage}": {"title": f"checkpoint write {stage}"},
+                }
+                receipt = backups._batch_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    inserts=inserted,
+                    deletes=deleted if stage == 0 else (),
+                    offline_data=offline_data,
+                    offline_metadata=offline_metadata,
+                )
+                assert receipt is not None and receipt["status"] == "committed", receipt
+                role = "metadata" if metadata else "data"
+                record_property(
+                    f"{role}_{index + 1}_first_write_ack_ms",
+                    round((time.monotonic() - stopped_at) * 1000, 1),
+                )
+                # Each missed record has a unique key and an overwrite. A
+                # coalesced replay must keep all the unique keys and only
+                # the last version of the shared key.
+                if not metadata:
+                    for step in range(backlog):
+                        term = "current" if step + 1 == backlog else "superseded"
+                        batch = {
+                            "doc:first": {"title": f"checkpoint {term} {stage} {step}"},
+                            f"doc:lag-{stage}-{step}": {
+                                "title": f"checkpoint backlog {stage} {step}"
+                            },
+                        }
+                        committed = backups._batch_cluster_docs_when_writable(
+                            cluster,
+                            session,
+                            table,
+                            inserts=batch,
+                            offline_data=offline_data,
+                        )
+                        assert committed and committed["status"] == "committed", (
+                            committed
+                        )
+                        inserted.update(batch)
+                ddl = execute_distributed_sql(
+                    cluster,
+                    session,
+                    origin,
+                    f"CREATE TYPE rolling_catalog_{stage} AS ENUM ('ready')",
+                )
+                token = ddl["catalog_receipt"]["recovery_token"]
+                catalog_receipts[token] = _committed_sql_catalog_receipt(
+                    cluster, session, origin, token
+                )
+                rows.pop(deleted[0], None)
+                rows.update(inserted)
+                assert_workload_state(
+                    session,
+                    cluster.data_api_urls[reader],
+                    table,
+                    table_id,
+                    rows=inserted,
+                    deleted_keys=deleted,
+                )
+
+                cluster.restart_crashed_node(metadata=metadata, index=index)
+                assert wait_until(
+                    lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                    timeout_s=90,
+                ), cluster.debug_logs()
+                if not metadata:
+                    assert_workload_state(
+                        session,
+                        cluster.data_api_urls[index],
+                        table,
+                        table_id,
+                        rows=rows,
+                        deleted_keys=deleted,
+                    )
+                stage += 1
+
+        # Recover without the initial metadata owner or the last data ingress.
+        metadata_survivors = tuple(
+            voter
+            for voter in range(len(cluster.metadata_procs))
+            if voter != first_metadata
+        )
+        data_survivors = tuple(
+            voter for voter in range(len(cluster.data_procs)) if voter != writer
+        )
+        cluster.restart_cold_majority(metadata=True, voters=metadata_survivors)
+        cluster.restart_cold_majority(metadata=False, voters=data_survivors)
+        if configured:
+            assert digest(target) == target_hash, (
+                "rolling target changed during restart"
+            )
+        assert len(catalog_receipts) == stage
+        enum_casts = ", ".join(
+            f"'ready'::rolling_catalog_{number}" for number in range(stage)
+        )
+        for voter in data_survivors:
+            origin = cluster.data_api_urls[voter]
+            if identified_reply is not None:
+                _assert_identified_replay(
+                    session, cluster, voter, table, identified_reply
+                )
+            for token, expected in catalog_receipts.items():
+                assert (
+                    _committed_sql_catalog_receipt(cluster, session, origin, token)
+                    == expected
+                )
+            types = execute_distributed_sql(
+                cluster, session, origin, f"SELECT {enum_casts}"
+            )
+            assert types["rows"] == [["ready"] * stage], types
             assert_workload_state(
-                session,
-                cluster.data_api_urls[voter],
-                table,
-                table_id,
-                rows=UPDATED_ROWS,
-                deleted_keys=DELETED_KEYS,
+                session, origin, table, table_id, rows=rows, deleted_keys=deleted
             )
-            assert_recovery_index(
-                session,
-                cluster.data_api_urls[voter],
-                table,
-                expected={"updated": ["doc:first"], "delete": [], "intermediate": []},
+            assert_recovery_sql_rows(session, origin, table, rows)
+            expected_hits = {"checkpoint": list(rows), "delete": []}
+            if backlog:
+                expected_hits.update(current=["doc:first"], superseded=[])
+            try:
+                assert_recovery_index(
+                    session,
+                    origin,
+                    table,
+                    expected=expected_hits,
+                )
+            except AssertionError as exc:
+                raise AssertionError((voter, origin, cluster.debug_logs())) from exc
+
+
+@backups._replication_backends(auth_enabled=True)
+def test_sql_notification_cursor_survives_cold_quorums(three_by_three_backup_cluster):
+    """A lost page reply must survive owner restart without resubmitting SQL."""
+    cluster = three_by_three_backup_cluster
+    listener, sender = cluster.data_api_urls[1:]
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        def connect(url):
+            response = session.post(url + "/sql/connections", json={}, timeout=10)
+            assert response.status_code == 200, response.text
+            return response.json()["connection_id"]
+
+        def execute(url, connection, statement):
+            response = session.post(
+                url + "/sql",
+                json={"connection_id": connection, "statement": statement},
+                timeout=20,
             )
+            assert response.status_code == 200, (statement, response.text)
+
+        reader = connect(listener)
+        writer = connect(sender)
+        url = f"{listener}/sql/connections/{reader}/notifications"
+
+        def page(**args):
+            response = session.post(url, json={"limit": 1, **args}, timeout=10)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        execute(listener, reader, "LISTEN usage_events")
+        for statement in (
+            "BEGIN",
+            "NOTIFY usage_events, 'first'",
+            "SAVEPOINT child",
+            "NOTIFY usage_events, 'removed'",
+            "ROLLBACK TO child",
+            "NOTIFY usage_events, 'first'",
+            "NOTIFY usage_events, 'second'",
+            "RELEASE child",
+            "COMMIT",
+        ):
+            execute(sender, writer, statement)
+        first = page()
+        (event,) = first["notifications"]
+        assert event["channel"] == "usage_events" and event["payload"] == "first"
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        assert page() == first
+        second = page(acknowledge=first["cursor"])
+        (event,) = second["notifications"]
+        assert event["channel"] == "usage_events" and event["payload"] == "second"
+        assert second["cursor"] != first["cursor"]
+        assert page(acknowledge=second["cursor"])["notifications"] == []
+        for origin, connection in ((listener, reader), (sender, writer)):
+            closed = session.delete(
+                f"{origin}/sql/connections/{connection}", timeout=10
+            )
+            assert closed.status_code == 200, closed.text

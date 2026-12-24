@@ -154,11 +154,26 @@ fn transactionOptions(alloc: std.mem.Allocator, input: []const u8) !?@import("ba
             if (options.mode != null) return error.InvalidSqlSyntax;
             const mode = try p.word();
             options.mode = if (std.ascii.eqlIgnoreCase(mode, "only")) .read_only else if (std.ascii.eqlIgnoreCase(mode, "write")) .read_write else return error.InvalidSqlSyntax;
+        } else if (std.ascii.eqlIgnoreCase(word, "not")) {
+            if (options.deferrable != null or !std.ascii.eqlIgnoreCase(try p.word(), "deferrable")) return error.InvalidSqlSyntax;
+            options.deferrable = false;
         } else return error.UnsupportedSqlShape;
-        if (!try p.take(',')) break;
+        // Commas are optional between modes. A consumed comma still
+        // requires another mode, including before a semicolon.
+        if (try p.take(',')) continue;
+        if (p.pos == input.len or input[p.pos] == ';') break;
     }
     try p.finish();
     return options;
+}
+
+/// HTTP compiles SET TRANSACTION through the native SQL parser, which
+/// also handles DEFERRABLE and transaction snapshot imports.
+pub fn httpSettingCommand(alloc: std.mem.Allocator, input: []const u8) !?Setting {
+    var parser: Parser = .{ .alloc = alloc, .input = input };
+    if (std.ascii.eqlIgnoreCase(parser.word() catch return null, "set") and
+        std.ascii.eqlIgnoreCase(parser.word() catch return null, "transaction")) return null;
+    return settingCommand(alloc, input);
 }
 
 /// The protocol uses one classifier for Describe, Execute, and both streaming
@@ -1173,7 +1188,15 @@ test "pgwire transaction snapshot setting accepts one quoted name and rejects tr
     try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION SNAPSHOT 'abcd-1'; SELECT 1"));
     try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION SNAPSHOT abcd"));
     try std.testing.expectError(error.InvalidParameter, settingCommand(a, "SET TRANSACTION SNAPSHOT ''"));
-    const options = (try settingCommand(a, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")).?.transaction_options;
+    const adjacent = (try settingCommand(a, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE /* access */ READ ONLY;")).?.transaction_options;
+    try std.testing.expect(adjacent.isolation == .serializable and adjacent.mode == .read_only);
+    try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION READ ONLY,;"));
+    try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION READ ONLY READ WRITE"));
+    try std.testing.expect(try httpSettingCommand(a, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY, NOT DEFERRABLE") == null);
+    const options = (try settingCommand(a, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY NOT DEFERRABLE;")).?.transaction_options;
+    try std.testing.expect(options.deferrable == false);
+    try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION NOT DEFERRABLE, NOT DEFERRABLE"));
+    try std.testing.expectError(error.UnsupportedSqlShape, settingCommand(a, "SET TRANSACTION DEFERRABLE"));
     try std.testing.expect(options.isolation == .repeatable_read);
     try std.testing.expect(options.mode == .read_only);
     try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SELECT 1"));

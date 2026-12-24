@@ -26914,6 +26914,11 @@ components:
         mldsa87:
           $ref: '#/components/schemas/StoreRootMldsa87Binding'
           description: ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint.
+        replaces_root:
+          type: string
+          pattern: ^[1-9][0-9]{0,38}$
+          description: Decimal u128 incarnation of the former root to fence. The replacement proof binds
+            this incarnation to the new root.
     SQLRequest:
       type: object
       additionalProperties: false

@@ -82,7 +82,16 @@ pub const WorkKind = enum {
     stream_step,
 };
 
+const WorkContext = @import("antfly_local_sources").api_operation.RequestContext;
+
+fn workContext(permit: ?WorkPermit, deadline: ?u64) WorkContext {
+    return .{ .deadline_ns = deadline, .metadata_work = if (permit) |work| work.catalog_work else null };
+}
+
 pub const WorkPermit = struct {
+    /// Raft catalog workers retain their scheduling assignment across all
+    /// callbacks. Other engines can bind the assignment in the sink itself.
+    catalog_work: ?@import("antfly_local_sources").api_operation.GroupWorkToken = null,
     ptr: *anyopaque,
     checkpoint_fn: *const fn (ptr: *anyopaque, kind: WorkKind) anyerror!void,
     deadline_fn: *const fn (ptr: *anyopaque) anyerror!u64,
@@ -196,6 +205,7 @@ pub const SnapshotBackfillRunner = struct {
     write_source: table_writes_api.TableWriteSource,
     external_destination: ?ExternalStreamDestination = null,
     protected_native_bootstrap: bool = false,
+    native_bootstrap_admission: NativeBootstrapAdmission = .explicit_cutover,
     secret_store: ?*secrets.FileStore = null,
     batch_size: usize = 256,
     prepared_snapshot_timeout_ns: u64 = default_prepared_snapshot_timeout_ns,
@@ -205,15 +215,19 @@ pub const SnapshotBackfillRunner = struct {
     destination_authorizer: ?stored_destination_authorization.Authorizer = null,
 
     fn publishNativeSnapshotStatus(self: *SnapshotBackfillRunner, sink: anytype, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, completed_page: ?[32]u8, captured_rows: []const u8) !void {
-        if (!self.protected_native_bootstrap) return callUpsertStatus(sink, record);
+        if (!self.protected_native_bootstrap) return callUpsertStatus(self.work_permit, sink, record);
         const Sink = switch (@typeInfo(@TypeOf(sink))) {
             .pointer => |pointer| pointer.child,
             else => @TypeOf(sink),
         };
         if (comptime @hasDecl(Sink, "publishNativeReplicationBootstrapDurable")) {
-            return sink.publishNativeReplicationBootstrapDurable(table, record, completed_page, captured_rows, try self.workDeadlineNs());
+            return sink.publishNativeReplicationBootstrapDurable(table, record, completed_page, captured_rows, try self.snapshotContext());
         }
         return error.UnsupportedDurableReplicationStatusSink;
+    }
+
+    fn snapshotContext(self: *SnapshotBackfillRunner) !WorkContext {
+        return workContext(self.work_permit, try self.workDeadlineNs());
     }
 
     fn checkpointWork(self: *SnapshotBackfillRunner) !void {
@@ -341,7 +355,7 @@ pub const SnapshotBackfillRunner = struct {
             var parsed = parseReplicationSourceConfig(self.alloc, table.name, table.replication_sources_json, source_ordinal, self.destination_authorizer) catch return err;
             defer parsed.deinit(self.alloc);
 
-            callUpsertStatus(status_sink, .{
+            callUpsertStatus(self.work_permit, status_sink, .{
                 .table_id = table.table_id,
                 .source_ordinal = source_ordinal,
                 .source_kind = parsed.type_name,
@@ -457,7 +471,7 @@ pub const SnapshotBackfillRunner = struct {
             status.consecutive_failures = 0;
             status.last_success_at_ms = ioNowMillis(self.io);
             status.updated_at_ms = status.last_success_at_ms;
-            try callUpsertStatus(status_sink, status);
+            try callUpsertStatus(self.work_permit, status_sink, status);
             return .{ .final_offset = @intCast(status.snapshot_offset), .snapshot_complete = true };
         } else null;
 
@@ -701,6 +715,7 @@ pub const SnapshotBackfillRunner = struct {
                 } else {
                     try requireLegacyOwnership(ctx.status_sink, ctx.alloc, ctx.table, ctx.record.source_ordinal);
                     try callClaimCutoverStatusDurable(
+                        ctx.runner.work_permit,
                         ctx.status_sink,
                         ctx.expected_replication_sources_json,
                         ctx.expected_authority_id,
@@ -766,6 +781,7 @@ pub const SnapshotBackfillRunner = struct {
                 record.retired_slot_name = "";
                 record.retired_publication_name = "";
                 try callCompleteCutoverRetirementDurable(
+                    ctx.runner.work_permit,
                     ctx.status_sink,
                     expected,
                 );
@@ -1005,11 +1021,11 @@ pub const SnapshotBackfillRunner = struct {
             sink: @TypeOf(status_sink),
             table: metadata_table_manager.TableRecord,
             record: metadata_table_manager.ReplicationSourceStatusRecord,
-            deadline_ns: ?u64,
+            context: WorkContext,
 
             fn commit(raw: *anyopaque, a: Allocator, id: db_mod.types.TxnId, begin_ns: u64, requests: []const transaction_contract.TableCommitRequest, sync: db_mod.types.SyncLevel) !void {
                 const page: *@This() = @ptrCast(@alignCast(raw));
-                try page.sink.commitNativeReplicationSnapshotPage(a, page.table, page.record, id, begin_ns, requests, sync, page.deadline_ns);
+                try page.sink.commitNativeReplicationSnapshotPage(a, page.table, page.record, id, begin_ns, requests, sync, page.context);
             }
         };
         var hosted_page: PageSink = undefined;
@@ -1134,11 +1150,11 @@ pub const SnapshotBackfillRunner = struct {
                         encoded_rows,
                     ),
                     .final = final_page,
-                    .managed_dispatch = @hasDecl(Sink, "commitNativeReplicationSnapshotPage"),
+                    .managed_dispatch = @hasDecl(Sink, "captureNativeReplicationSnapshotPage") or @hasDecl(Sink, "commitNativeReplicationSnapshotPage"),
                     .checkpoint = cursor,
                 };
                 if (comptime @hasDecl(Sink, "captureNativeReplicationSnapshotPage")) {
-                    try status_sink.captureNativeReplicationSnapshotPage(table, applying, encoded_rows, try self.workDeadlineNs());
+                    try status_sink.captureNativeReplicationSnapshotPage(table, applying, encoded_rows, try self.snapshotContext());
                     summary.final_offset = end_offset;
                     if (final_page) return summary;
                     if (next_snapshot_checkpoint) |checkpoint| {
@@ -1157,7 +1173,7 @@ pub const SnapshotBackfillRunner = struct {
                         .sink = status_sink,
                         .table = table,
                         .record = applying,
-                        .deadline_ns = try self.workDeadlineNs(),
+                        .context = try self.snapshotContext(),
                     };
                     transaction.hosted = .{ .ptr = &hosted_page, .commit = PageSink.commit };
                 }
@@ -1413,7 +1429,7 @@ pub const SnapshotBackfillRunner = struct {
             try self.checkpointWork();
             try requireLegacyOwnership(status_sink, self.alloc, table, source_ordinal);
             try callCheckCutoverAuthority(status_sink, table.replication_sources_json, pending);
-            try callUpsertStatus(status_sink, pending);
+            try callUpsertStatus(self.work_permit, status_sink, pending);
             progress_offset.* = summary.final_offset;
             lake_publish_pending.* = true;
             request.snapshot_chunks = null;
@@ -1730,19 +1746,35 @@ fn runSelectedSnapshot(
     };
     if (comptime @hasDecl(Service, "admitFreshNativeReplicationBootstrap")) {
         if (existing == null and !runner.protected_native_bootstrap) {
-            var parsed = try parseReplicationSourceConfig(runner.alloc, table.name, table.replication_sources_json, ordinal, runner.destination_authorizer);
-            defer parsed.deinit(runner.alloc);
-            if (parsed.require_exact_cutover) {
-                var external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(runner.alloc, table.schema_json);
-                defer if (external) |*binding| binding.deinit(runner.alloc);
-                if (external == null) {
-                    try service.admitFreshNativeReplicationBootstrap(try runner.workDeadlineNs());
-                    runner.protected_native_bootstrap = true;
-                }
+            if (try supportsProtectedNativeBootstrap(runner.alloc, table, ordinal, runner.destination_authorizer, runner.native_bootstrap_admission)) {
+                try service.admitFreshNativeReplicationBootstrap(try runner.workDeadlineNs());
+                runner.protected_native_bootstrap = true;
             }
         }
     }
     return runner.runTableSourceFromStatus(service, table, ordinal, start_offset, existing);
+}
+
+pub const NativeBootstrapAdmission = enum { explicit_cutover, default_cutover, all_native_sources };
+
+pub fn supportsProtectedNativeBootstrap(
+    a: Allocator,
+    table: metadata_table_manager.TableRecord,
+    ordinal: u32,
+    authorizer: ?stored_destination_authorization.Authorizer,
+    admission: NativeBootstrapAdmission,
+) !bool {
+    var parsed = try parseReplicationSourceConfig(a, table.name, table.replication_sources_json, ordinal, authorizer);
+    defer parsed.deinit(a);
+    const selected = switch (admission) {
+        .explicit_cutover => parsed.require_exact_cutover,
+        .default_cutover => parsed.require_exact_cutover or !parsed.exact_cutover_configured,
+        .all_native_sources => true,
+    };
+    if (!selected) return false;
+    var external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(a, table.schema_json);
+    defer if (external) |*binding| binding.deinit(a);
+    return external == null;
 }
 
 pub const SnapshotBackfillCoordinator = struct {
@@ -1762,8 +1794,18 @@ pub const SnapshotBackfillCoordinator = struct {
             platform_time.monotonicNs() +| self.runtime_quantum_ns;
         self.runner.quantum_deadline_ns = quantum_deadline_ns;
         defer self.runner.quantum_deadline_ns = null;
-        var readiness_snapshot = try metadata_api.captureSnapshot(self.alloc, service);
-        defer metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
+        var readiness_snapshot = if (comptime @hasDecl(Service, "captureReplicationSnapshot"))
+            try service.captureReplicationSnapshot()
+        else
+            try metadata_api.captureSnapshot(self.alloc, service);
+        defer if (comptime @hasDecl(Service, "captureReplicationSnapshot")) {
+            service.freeReplicationSnapshot(&readiness_snapshot);
+        } else {
+            metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
+        };
+        var placements = try replicationPlacementEvidence(self.alloc, &readiness_snapshot);
+        defer if (placements) |*evidence| evidence.deinit();
+        const placement_evidence = if (placements) |*evidence| evidence else null;
 
         const tables = try service.listProjectedTables(self.alloc);
         defer service.freeProjectedTables(self.alloc, tables);
@@ -1806,7 +1848,7 @@ pub const SnapshotBackfillCoordinator = struct {
                 return summary;
             }
             const table_ready = (table.storage.engine == .object and self.runner.external_destination != null) or
-                tableReadyForReplication(&readiness_snapshot, table.table_id);
+                tableReadyForReplication(&readiness_snapshot, placement_evidence, table.table_id);
             const has_existing_status = tableHasReplicationSourceStatus(statuses, table.table_id);
             if (!table_ready and !has_existing_status) {
                 if (!is_wrap) std.log.info("metadata cdc snapshot skip table not ready table={s}", .{table.name});
@@ -1823,11 +1865,14 @@ pub const SnapshotBackfillCoordinator = struct {
                 try self.runner.checkpointWork();
                 summary.sources_considered += 1;
                 const existing = findReplicationSourceStatus(statuses, table.table_id, @intCast(ordinal));
+                if (comptime @hasDecl(Service, "supportsSnapshotSource")) {
+                    if (!try service.supportsSnapshotSource(table, @intCast(ordinal), existing)) continue;
+                }
                 const control = @import("source_control.zig");
                 if (comptime @hasDecl(Service, "releaseNativeReplicationSnapshotPage")) {
                     if (existing) |record| {
                         if (record.snapshot_cleanup_job.len != 0) {
-                            service.releaseNativeReplicationSnapshotPage(self.alloc, table, record, try self.runner.workDeadlineNs()) catch |err| {
+                            service.releaseNativeReplicationSnapshotPage(self.alloc, table, record, try self.runner.snapshotContext()) catch |err| {
                                 if (replicationErrorEndsRound(err)) return err;
                                 summary.sources_failed += 1;
                                 std.log.warn("metadata cdc snapshot cleanup pending table={s} source={d} err={s}", .{ table.name, ordinal, @errorName(err) });
@@ -1842,7 +1887,7 @@ pub const SnapshotBackfillCoordinator = struct {
                             std.mem.eql(u8, record.phase, control.native_bootstrap_applying_phase) or
                             std.mem.eql(u8, record.phase, control.native_bootstrap_retry_phase))
                         {
-                            const replayed = service.replayNativeReplicationSnapshotCapture(self.alloc, table, record, try self.runner.workDeadlineNs()) catch |err| {
+                            const replayed = service.replayNativeReplicationSnapshotCapture(self.alloc, table, record, try self.runner.snapshotContext()) catch |err| {
                                 if (replicationErrorEndsRound(err)) return err;
                                 summary.sources_failed += 1;
                                 std.log.warn("metadata cdc snapshot capture replay pending table={s} source={d} err={s}", .{ table.name, ordinal, @errorName(err) });
@@ -1855,7 +1900,7 @@ pub const SnapshotBackfillCoordinator = struct {
                 if (comptime @hasDecl(Service, "recoverNativeReplicationSnapshotPage")) {
                     if (existing) |record| {
                         if (std.mem.eql(u8, record.phase, control.native_bootstrap_applying_phase) and record.pending_snapshot_page != null and !control.nativeBootstrapCanReplaceStatus(record)) {
-                            service.recoverNativeReplicationSnapshotPage(self.alloc, table, record, try self.runner.workDeadlineNs()) catch |err| {
+                            service.recoverNativeReplicationSnapshotPage(self.alloc, table, record, try self.runner.snapshotContext()) catch |err| {
                                 if (replicationErrorEndsRound(err)) return err;
                                 summary.sources_failed += 1;
                                 std.log.warn("metadata cdc snapshot page recovery pending table={s} source={d} err={s}", .{ table.name, ordinal, @errorName(err) });
@@ -1867,7 +1912,7 @@ pub const SnapshotBackfillCoordinator = struct {
                 if (comptime @hasDecl(Service, "installNativeReplicationSnapshotActor")) {
                     if (existing) |record| {
                         if (std.mem.eql(u8, record.phase, control.native_bootstrap_prepared_phase)) {
-                            service.installNativeReplicationSnapshotActor(self.alloc, table, record, try self.runner.workDeadlineNs()) catch |err| {
+                            service.installNativeReplicationSnapshotActor(self.alloc, table, record, try self.runner.snapshotContext()) catch |err| {
                                 if (replicationErrorEndsRound(err)) return err;
                                 summary.sources_failed += 1;
                                 std.log.warn("metadata cdc snapshot actor installation pending table={s} source={d} err={s}", .{ table.name, ordinal, @errorName(err) });
@@ -2097,7 +2142,7 @@ pub const StreamingReplicationRunner = struct {
             else
                 parsed.publication_name;
 
-            callUpsertStatus(status_sink, .{
+            callUpsertStatus(self.work_permit, status_sink, .{
                 .table_id = table.table_id,
                 .source_ordinal = source_ordinal,
                 .source_kind = parsed.type_name,
@@ -2387,7 +2432,7 @@ pub const StreamingReplicationRunner = struct {
                 progress_checkpoint.clearRetainingCapacity();
                 try progress_checkpoint.appendSlice(self.alloc, result.checkpoint);
             }
-            try callUpsertStatus(status_sink, .{
+            try callUpsertStatus(self.work_permit, status_sink, .{
                 .table_id = table.table_id,
                 .source_ordinal = source_ordinal,
                 .source_kind = parsed.type_name,
@@ -2501,7 +2546,7 @@ pub const StreamingReplicationRunner = struct {
             summary.writes_applied += apply_summary.writes_applied;
             summary.deletes_applied += apply_summary.deletes_applied;
 
-            try callUpsertStatus(status_sink, .{
+            try callUpsertStatus(self.work_permit, status_sink, .{
                 .table_id = table.table_id,
                 .source_ordinal = source_ordinal,
                 .source_kind = parsed.type_name,
@@ -2577,8 +2622,18 @@ pub const StreamingReplicationCoordinator = struct {
         try self.runner.checkpointWork();
         const quantum_deadline_ns =
             platform_time.monotonicNs() +| self.runtime_quantum_ns;
-        var readiness_snapshot = try metadata_api.captureSnapshot(self.alloc, service);
-        defer metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
+        var readiness_snapshot = if (comptime @hasDecl(Service, "captureReplicationSnapshot"))
+            try service.captureReplicationSnapshot()
+        else
+            try metadata_api.captureSnapshot(self.alloc, service);
+        defer if (comptime @hasDecl(Service, "captureReplicationSnapshot")) {
+            service.freeReplicationSnapshot(&readiness_snapshot);
+        } else {
+            metadata_api.freeSnapshot(self.alloc, service, &readiness_snapshot);
+        };
+        var placements = try replicationPlacementEvidence(self.alloc, &readiness_snapshot);
+        defer if (placements) |*evidence| evidence.deinit();
+        const placement_evidence = if (placements) |*evidence| evidence else null;
 
         const tables = try service.listProjectedTables(self.alloc);
         defer service.freeProjectedTables(self.alloc, tables);
@@ -2616,7 +2671,7 @@ pub const StreamingReplicationCoordinator = struct {
                 return summary;
             }
             const table_ready = (table.storage.engine == .object and self.runner.external_destination != null) or
-                tableReadyForReplication(&readiness_snapshot, table.table_id);
+                tableReadyForReplication(&readiness_snapshot, placement_evidence, table.table_id);
             const status_allows_streaming = tableHasStreamingEligibleStatus(statuses, table.table_id);
             if (!table_ready and !status_allows_streaming) {
                 if (!is_wrap) std.log.info("metadata cdc stream skip table not ready table={s}", .{table.name});
@@ -2632,6 +2687,10 @@ pub const StreamingReplicationCoordinator = struct {
                 }
                 try self.runner.checkpointWork();
                 summary.sources_considered += 1;
+                if (comptime @hasDecl(Service, "supportsStreamingSource")) {
+                    const status = findReplicationSourceStatus(statuses, table.table_id, @intCast(ordinal));
+                    if (!service.supportsStreamingSource(table, status)) continue;
+                }
                 switch (try legacyIntake(service, self.alloc, table, @intCast(ordinal))) {
                     .allowed => {},
                     .destination_actor => {
@@ -2671,7 +2730,7 @@ pub const StreamingReplicationCoordinator = struct {
 
                 if (comptime @hasDecl(Service, "beginLegacyReplicationHandover")) {
                     const deadline = (try self.runner.workDeadlineNs()) orelse quantum_deadline_ns;
-                    if (service.beginLegacyReplicationHandover(self.alloc, tables, producer_arena.allocator(), &producer_counts, table, existing, @min(deadline, quantum_deadline_ns)) catch |err| switch (err) {
+                    if (service.beginLegacyReplicationHandover(self.alloc, tables, producer_arena.allocator(), &producer_counts, table, existing, workContext(self.runner.work_permit, @min(deadline, quantum_deadline_ns))) catch |err| switch (err) {
                         error.TableTopologyProtocolUpgradeRequired => false,
                         else => blk: {
                             if (replicationErrorEndsRound(err)) return err;
@@ -2776,6 +2835,7 @@ const ParsedReplicationSourceConfig = struct {
     slot_name: []u8,
     publication_name: []u8,
     require_exact_cutover: bool = false,
+    exact_cutover_configured: bool = false,
     on_update_json: ?[]u8 = null,
     on_delete_json: ?[]u8 = null,
     publication_filter_json: ?[]u8 = null,
@@ -2823,6 +2883,23 @@ const ParsedReplicationRouteConfig = struct {
         self.* = undefined;
     }
 };
+
+pub fn requireLakeDestinationAuthority(a: Allocator, store: anytype, group: u64, request: ExternalStreamDestination.Request) !void {
+    const control = @import("source_control.zig");
+    const table = (try store.getTable(a, group, request.table.table_id)) orelse return error.CatalogGenerationChanged;
+    defer metadata_table_manager.freeTable(a, table);
+    if (table.object_storage_generation != request.table.object_storage_generation or
+        !std.mem.eql(u8, table.schema_json, request.table.schema_json) or
+        !std.mem.eql(u8, table.replication_sources_json, request.table.replication_sources_json)) return error.CatalogGenerationChanged;
+    const current = (try store.getReplicationSourceStatus(a, group, table.table_id, request.cutover.source_ordinal)) orelse return error.ReplicationCutoverAuthorityLost;
+    defer metadata_table_manager.freeReplicationSourceStatus(a, current);
+    if (!control.cutoverAuthorityMatches(current, request.cutover) or
+        (request.cutover.retired_cutover_authority_id != 0 and !control.cutoverRetirementMatches(current, request.cutover)))
+        return error.ReplicationCutoverAuthorityLost;
+    const definition = try control.definitionDigest(a, table.replication_sources_json, request.cutover.source_ordinal);
+    if (!try store.legacyReplicationSourceIntakeAllowed(a, group, table.table_id, request.cutover.source_ordinal, definition))
+        return error.SourcePendingWork;
+}
 
 /// Writable Iceberg owns one PostgreSQL cut and checkpoint per table.
 pub fn validateLakeSourceDefinition(a: Allocator, table_name: []const u8, encoded: []const u8, count: usize, authorizer: stored_destination_authorization.Authorizer) !void {
@@ -2879,7 +2956,8 @@ fn parseReplicationSourceConfig(
         break :blk try parseStringValueAlloc(alloc, value);
     } else try derivePublicationNameAlloc(alloc, table_name, postgres_table);
     errdefer alloc.free(publication_name);
-    const require_exact_cutover = if (source.object.get("require_exact_cutover")) |value| blk: {
+    const exact_cutover = source.object.get("require_exact_cutover");
+    const require_exact_cutover = if (exact_cutover) |value| blk: {
         switch (value) {
             .null => break :blk false,
             .bool => |enabled| break :blk enabled,
@@ -2899,6 +2977,7 @@ fn parseReplicationSourceConfig(
         .slot_name = slot_name,
         .publication_name = publication_name,
         .require_exact_cutover = require_exact_cutover,
+        .exact_cutover_configured = if (exact_cutover) |value| value != .null else false,
         .on_update_json = if (source.object.get("on_update")) |value|
             if (value == .null) null else try std.json.Stringify.valueAlloc(alloc, value, .{})
         else
@@ -2935,7 +3014,7 @@ fn parseReplicationRoutesAlloc(alloc: Allocator, value: std.json.Value) ![]Parse
     for (value.array.items, 0..) |item, i| {
         if (item != .object) return error.InvalidReplicationSourceConfig;
         routes[i] = .{
-            .target_table = try parseRequiredStringFieldAlloc(alloc, item, "target_table"),
+            .target_table = try alloc.dupe(u8, try stored_destination_authorization.routeStorageTable(item)),
             .where_json = if (item.object.get("where")) |where_value|
                 if (where_value == .null) null else try std.json.Stringify.valueAlloc(alloc, where_value, .{})
             else
@@ -3085,7 +3164,7 @@ pub fn replayNativeSnapshotRows(
     record: metadata_table_manager.ReplicationSourceStatusRecord,
     encoded_rows: []const u8,
     authorizer: ?stored_destination_authorization.Authorizer,
-    deadline_ns: ?u64,
+    context: WorkContext,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -3093,7 +3172,7 @@ pub fn replayNativeSnapshotRows(
     if (requests.len == 0) return;
     const transaction = try SnapshotPageTransaction.init(record, @intCast(record.snapshot_offset), record.updated_at_ms);
     for (requests) |*request| request.source_producer = .legacy_cdc;
-    return service.commitNativeReplicationSnapshotPage(a, table, record, transaction.id, transaction.begin_ns, requests, cdc_snapshot_window_sync_level, deadline_ns);
+    return service.commitNativeReplicationSnapshotPage(a, table, record, transaction.id, transaction.begin_ns, requests, cdc_snapshot_window_sync_level, context);
 }
 
 const SnapshotPageTransaction = struct {
@@ -3717,26 +3796,39 @@ fn keyTemplateContainsField(key_template: []const u8, field: []const u8) bool {
     return false;
 }
 
-fn tableReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, table_id: u64) bool {
+fn replicationPlacementEvidence(a: Allocator, snapshot: *const metadata_api.AdminSnapshot) !?metadata_reconciler.StoreEvidenceIndex {
+    for (snapshot.placement_intents) |intent| {
+        if (intent.record.bootstrap_mode == .quepaxa_genesis) return try metadata_reconciler.StoreEvidenceIndex.init(a, .{
+            .placement_intents = snapshot.placement_intents,
+            .stores = snapshot.stores,
+            .merged_group_statuses = snapshot.merged_group_statuses,
+        });
+    }
+    return null;
+}
+
+fn tableReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, placements: ?*const metadata_reconciler.StoreEvidenceIndex, table_id: u64) bool {
     if (snapshot.ranges.len == 0 and snapshot.merged_group_statuses.len == 0) return true;
     var range_count: usize = 0;
     for (snapshot.ranges) |range| {
         if (range.table_id != table_id) continue;
         range_count += 1;
-        if (!groupReadyForReplication(snapshot, range.group_id)) return false;
+        if (!groupReadyForReplication(snapshot, placements, range.group_id)) return false;
     }
     return range_count > 0;
 }
 
-fn groupReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, group_id: u64) bool {
-    const status = findMergedGroupStatus(snapshot, group_id) orelse return groupReadyForReplicationWithoutHealthStatus(snapshot, group_id);
+fn groupReadyForReplication(snapshot: *const metadata_api.AdminSnapshot, placements: ?*const metadata_reconciler.StoreEvidenceIndex, group_id: u64) bool {
+    const quepaxa = if (placements) |index| index.isQuePaxaPlacement(group_id) else false;
+    const status = findMergedGroupStatus(snapshot, group_id) orelse
+        return !quepaxa and groupReadyForReplicationWithoutHealthStatus(snapshot, group_id);
     if (status.updated_at_millis == 0) return false;
-    if (!status.leader_known) return false;
     if (status.joint_consensus) return false;
     if (status.transition_pending) return false;
     if (status.replay_required and !status.replay_caught_up) return false;
     if (status.restore_pending) return false;
-    return groupHasExpectedHealthyPlacement(snapshot, group_id, status);
+    if (quepaxa) return placements.?.hasFreshQuePaxaPlacement(group_id, .{}, platform_time.realtimeNs() / std.time.ns_per_ms);
+    return status.leader_known and groupHasExpectedHealthyPlacement(snapshot, group_id, status);
 }
 
 fn findMergedGroupStatus(
@@ -3942,11 +4034,21 @@ fn freeBatchWritesOwned(alloc: Allocator, writes: []const db_mod.types.BatchWrit
     if (writes.len > 0) alloc.free(writes);
 }
 
-fn callUpsertStatus(status_sink: anytype, record: metadata_table_manager.ReplicationSourceStatusRecord) !void {
+fn callUpsertStatus(permit: ?WorkPermit, status_sink: anytype, record: metadata_table_manager.ReplicationSourceStatusRecord) !void {
+    if (permit) |work| if (work.catalog_work) |owner| {
+        const Sink = switch (@typeInfo(@TypeOf(status_sink))) {
+            .pointer => |pointer| pointer.child,
+            else => @TypeOf(status_sink),
+        };
+        if (comptime @hasDecl(Sink, "upsertReplicationSourceStatusOwned"))
+            return status_sink.upsertReplicationSourceStatusOwned(owner, record);
+        return error.UnsupportedDurableReplicationStatusSink;
+    };
     try status_sink.upsertReplicationSourceStatus(record);
 }
 
 fn callClaimCutoverStatusDurable(
+    permit: ?WorkPermit,
     status_sink: anytype,
     expected_replication_sources_json: []const u8,
     expected_authority_id: u64,
@@ -3955,6 +4057,11 @@ fn callClaimCutoverStatusDurable(
     const Sink = switch (@typeInfo(@TypeOf(status_sink))) {
         .pointer => |pointer| pointer.child,
         else => @TypeOf(status_sink),
+    };
+    if (permit) |work| if (work.catalog_work) |owner| {
+        if (comptime @hasDecl(Sink, "claimReplicationSourceCutoverDurableOwned"))
+            return status_sink.claimReplicationSourceCutoverDurableOwned(owner, expected_replication_sources_json, expected_authority_id, record);
+        return error.UnsupportedDurableReplicationStatusSink;
     };
     if (comptime @hasDecl(Sink, "claimReplicationSourceCutoverDurable")) {
         try status_sink.claimReplicationSourceCutoverDurable(
@@ -3988,12 +4095,18 @@ fn callCheckCutoverAuthority(
 }
 
 fn callCompleteCutoverRetirementDurable(
+    permit: ?WorkPermit,
     status_sink: anytype,
     record: metadata_table_manager.ReplicationSourceStatusRecord,
 ) !void {
     const Sink = switch (@typeInfo(@TypeOf(status_sink))) {
         .pointer => |pointer| pointer.child,
         else => @TypeOf(status_sink),
+    };
+    if (permit) |work| if (work.catalog_work) |owner| {
+        if (comptime @hasDecl(Sink, "completeReplicationSourceCutoverRetirementDurableOwned"))
+            return status_sink.completeReplicationSourceCutoverRetirementDurableOwned(owner, record);
+        return error.UnsupportedDurableReplicationStatusSink;
     };
     if (comptime @hasDecl(
         Sink,
@@ -4286,6 +4399,7 @@ test "metadata exact cutover durability contract fails closed" {
     try std.testing.expectError(
         error.UnsupportedDurableReplicationStatusSink,
         callClaimCutoverStatusDurable(
+            null,
             &sink,
             "[]",
             0,
@@ -4525,7 +4639,7 @@ fn checkpointSlice(offset: usize) []const u8 {
     return std.fmt.bufPrint(&checkpoint_buf, "snapshot_offset:{d}", .{offset}) catch "snapshot_offset:0";
 }
 
-fn phaseAllowsStreaming(phase: []const u8) bool {
+pub fn phaseAllowsStreaming(phase: []const u8) bool {
     return std.mem.eql(u8, phase, "snapshot_complete") or
         std.mem.eql(u8, phase, "cutover_prepared") or
         std.mem.eql(u8, phase, "streaming") or
@@ -5232,7 +5346,7 @@ test "metadata replication backfill prefers prepared exact cutover snapshot when
             record: metadata_table_manager.ReplicationSourceStatusRecord,
             _: ?[32]u8,
             _: []const u8,
-            _: ?u64,
+            _: WorkContext,
         ) !void {
             try std.testing.expect(@import("source_control.zig").isNativeBootstrapPhase(record.phase));
             if (std.mem.eql(u8, record.phase, @import("source_control.zig").native_bootstrap_preparing_phase)) {
@@ -8982,7 +9096,7 @@ test "metadata replication stream coordinator waits for snapshot completion and 
         upserts: usize = 0,
         recoveries: usize = 0,
         handover_attempts: usize = 0,
-        pub fn beginLegacyReplicationHandover(self: *@This(), _: Allocator, _: []const metadata_table_manager.TableRecord, _: Allocator, _: *?@import("source_control.zig").ProducerCounts, _: metadata_table_manager.TableRecord, _: metadata_table_manager.ReplicationSourceStatusRecord, _: ?u64) anyerror!bool {
+        pub fn beginLegacyReplicationHandover(self: *@This(), _: Allocator, _: []const metadata_table_manager.TableRecord, _: Allocator, _: *?@import("source_control.zig").ProducerCounts, _: metadata_table_manager.TableRecord, _: metadata_table_manager.ReplicationSourceStatusRecord, _: WorkContext) anyerror!bool {
             self.handover_attempts += 1;
             return error.ReadUnavailable;
         }
@@ -10624,7 +10738,7 @@ test "metadata replication stream replays captured snapshot rows with the origin
     const Sink = struct {
         calls: usize = 0,
 
-        pub fn commitNativeReplicationSnapshotPage(self: *@This(), _: Allocator, _: metadata_table_manager.TableRecord, saved: metadata_table_manager.ReplicationSourceStatusRecord, id: db_mod.types.TxnId, begin: u64, requests: []const transaction_contract.TableCommitRequest, _: db_mod.types.SyncLevel, _: ?u64) !void {
+        pub fn commitNativeReplicationSnapshotPage(self: *@This(), _: Allocator, _: metadata_table_manager.TableRecord, saved: metadata_table_manager.ReplicationSourceStatusRecord, id: db_mod.types.TxnId, begin: u64, requests: []const transaction_contract.TableCommitRequest, _: db_mod.types.SyncLevel, _: WorkContext) !void {
             try std.testing.expectEqual(try control.nativeSnapshotPageId(saved, 0), id);
             try std.testing.expectEqual(@as(u64, 15 * std.time.ns_per_ms), begin);
             try std.testing.expectEqual(@as(usize, 1), requests.len);
@@ -10633,8 +10747,8 @@ test "metadata replication stream replays captured snapshot rows with the origin
         }
     };
     var sink: Sink = .{};
-    try std.testing.expectError(error.SourcePayloadConflict, replayNativeSnapshotRows(&sink, a, table, record, "[{}]", null, null));
-    try replayNativeSnapshotRows(&sink, a, table, record, rows, null, null);
+    try std.testing.expectError(error.SourcePayloadConflict, replayNativeSnapshotRows(&sink, a, table, record, "[{}]", null, .{}));
+    try replayNativeSnapshotRows(&sink, a, table, record, rows, null, .{});
     try std.testing.expectEqual(@as(usize, 1), sink.calls);
 }
 

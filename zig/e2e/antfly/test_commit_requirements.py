@@ -23,6 +23,9 @@ import time
 import requests
 import test_backup_restore as backups
 from helpers import PhaseTimings, wait_until
+
+three_by_three_backup_cluster = backups.three_by_three_backup_cluster
+
 from test_artifacts import DOCUMENT_UNITS_ARTIFACT, _provision_artifact_full_text
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
@@ -200,9 +203,25 @@ def _exercise_direct_enrichment_gate(
         ), artifacts
 
     assert wait_until(configured, timeout_s=30, interval_s=0.1)
-    first = _commit_direct_when_ready(
-        client, url, table, {"doc": source("alpha%20beta"), "victim": source("retire")}
-    )
+    # Catalog publication precedes validation of the producer on the owner.
+    # The owner can reject admission while producer validation catches up.
+    deadline = time.monotonic() + 30
+    while True:
+        reply = client.post(
+            f"{url}/tables/{table}/batch",
+            json={
+                "commit_requires": "direct_enrichments",
+                "sync_level": "write",
+                "inserts": {"doc": source("alpha%20beta"), "victim": source("retire")},
+            },
+            timeout=15,
+        )
+        retry = reply.status_code == 503 and reply.text.strip() == "write unavailable"
+        if not retry or time.monotonic() >= deadline:
+            assert reply.ok, f"first prepared write: {reply.status_code} {reply.text}"
+            break
+        time.sleep(0.1)
+    first = reply.json()
     assert first["status"].startswith("committed"), first
     assert_extracted("doc")
     if timings:

@@ -1378,7 +1378,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             alloc: Allocator,
             req: types.BatchRequest,
             extracted: []const mapper.ExtractedWrite,
-            precompute_mode: GeneratedPrecomputeMode,
+            requested_mode: GeneratedPrecomputeMode,
             opts: *const execution_resources.BatchExecutionOptions,
             preplanned: ?*const GeneratedBatchWritePlan,
             generated_memo: ?*GeneratedEmbeddingMemo,
@@ -1386,6 +1386,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const force_generated_artifact_names = opts.force_generated_artifact_names;
             const selection = opts.extraction_selection;
             const capture_packet = opts.seed_preparation != null or opts.preparation_capture != null;
+            // A synchronous wait does not authorize a voter to run providers
+            // inline. Local output would lack the ordered acceptance proof and
+            // selected generation head needed by replay after a cold restart.
+            // Keep explicit direct preparation and supplied seeds intact.
+            const precompute_mode: GeneratedPrecomputeMode = if (requested_mode == .all and
+                S.ownerField(self, "local_execution").*.artifact_publication_dispatcher != null)
+                .none
+            else
+                requested_mode;
             if (generated_memo) |memo| if (memo.context) |context| try context.check();
             if (precompute_mode == .direct) _ = try @import("commit_requirements.zig").sourceBudget(req.writes, req.deletes);
             if (precompute_mode != .direct and preplanned == null and !S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets()) {

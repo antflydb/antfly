@@ -60,6 +60,9 @@ pub const WalReplicaStateConfig = struct {
     // checkpoints. Only fold them into a new full image at a replay limit.
     checkpoint_replay_records_threshold: usize = 2048,
     checkpoint_replay_max_bytes: usize = 8 << 20,
+    // A routine fold is one WAL mutation, including every retained entry.
+    // Leave room for checkpoint metadata within the default 64 MiB task.
+    checkpoint_fold_entry_budget: usize = 63 << 20,
     checkpoint_replay_target_ns: u64 = 25 * std.time.ns_per_ms,
     checkpoint_replay_bytes_threshold: usize = 256 * 1024,
     applied_watermark_persist_interval: u64 = 64,
@@ -159,6 +162,7 @@ pub const WalReplicaState = struct {
     delta_records_since_checkpoint: usize = 0,
     delta_bytes_since_checkpoint: usize = 0,
     checkpoint_encoded_bytes: usize = 0,
+    oversized_fold_base: ?u64 = null,
     timed_record_limit: usize = 0,
     reclaim_through: u64 = 0,
     return_guard: ?ReturnGuard = null,
@@ -850,7 +854,7 @@ pub const WalReplicaState = struct {
     pub fn flushForShutdown(self: *WalReplicaState) !void {
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         if (self.asynchronous_failure) |err| return err;
-        if (self.delta_records_since_checkpoint > 0 or self.delta_bytes_since_checkpoint > 0) {
+        if ((self.delta_records_since_checkpoint > 0 or self.delta_bytes_since_checkpoint > 0) and self.routineFoldFits()) {
             try self.persistCheckpoint();
             self.delta_records_since_checkpoint = 0;
             self.delta_bytes_since_checkpoint = 0;
@@ -1682,7 +1686,33 @@ pub const WalReplicaState = struct {
         self.delta_bytes_since_checkpoint +|= encoded_len;
     }
 
-    fn checkpointTrigger(self: *const WalReplicaState) ?Trigger {
+    // Until snapshot compaction is safe for every voter, the retained
+    // log can exceed the LSM single-commit budget. Keep the existing base
+    // and durable deltas intact in that case. A later compaction can shrink
+    // the suffix. Mandatory snapshot publication still has its own gate.
+    fn routineFoldFits(self: *WalReplicaState) bool {
+        const base = self.store.compactedIndex();
+        if (self.oversized_fold_base == base) return false;
+        var remaining = self.cfg.checkpoint_fold_entry_budget;
+        for (self.store.entries_state.items) |entry| {
+            if (remaining < min_encoded_entry_len or entry.data.len > remaining - min_encoded_entry_len) {
+                // An applied prefix cannot shrink until the compaction base
+                // moves. Avoid a full scan on every subsequent write. Never
+                // cache a decision based on a replaceable uncommitted suffix.
+                if (entry.index <= self.completed_applied_index) self.oversized_fold_base = base;
+                return false;
+            }
+            remaining -= min_encoded_entry_len + entry.data.len;
+        }
+        return true;
+    }
+
+    fn checkpointTrigger(self: *WalReplicaState) ?Trigger {
+        const cause = self.replayTrigger() orelse return null;
+        return if (self.routineFoldFits()) cause else null;
+    }
+
+    fn replayTrigger(self: *const WalReplicaState) ?Trigger {
         const cfg = self.cfg;
         if (cfg.checkpoint_replay_records_threshold != 0 and self.delta_records_since_checkpoint >= cfg.checkpoint_replay_records_threshold) return .records;
         if (self.timed_record_limit != 0 and self.delta_records_since_checkpoint >= self.timed_record_limit) return .time;
@@ -3800,6 +3830,51 @@ test "wal replica state stats report replay debt without checkpoint" {
         try std.testing.expectEqual(@as(u64, 2), stats.replay_debt_records);
         try std.testing.expect(stats.replay_debt_bytes > 0);
     }
+}
+
+test "wal replica state keeps oversized retained entries as durable deltas through shutdown" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/wal-bounded-fold", .{tmp.sub_path});
+    defer a.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(a, root, 194, 10);
+    defer layout.deinit(a);
+    const cfg = WalReplicaStateConfig{
+        .checkpoint_replay_records_threshold = 1,
+        .checkpoint_fold_entry_budget = min_encoded_entry_len + 3,
+    };
+    {
+        var state = try WalReplicaState.init(a, layout, cfg);
+        defer state.deinit();
+        for ([_][]const u8{ "one", "two", "three" }, 1..) |body, index| {
+            try state.groupStorage().persistReady(194, .{
+                .hard_state = .{ .current_term = 5, .voted_for = 1, .commit_index = index },
+                .entries = &.{.{ .term = 5, .index = index, .data = @constCast(body) }},
+            });
+            try state.setAppliedIndex(index);
+            try std.testing.expectEqual(1, state.statsSnapshot().checkpoint_persist_calls);
+        }
+        try state.flushForShutdown();
+        try std.testing.expectEqual(2, state.statsSnapshot().replay_debt_records);
+        try std.testing.expectEqual(1, state.statsSnapshot().checkpoint_persist_calls);
+    }
+    var recovered = try WalReplicaState.init(a, layout, cfg);
+    defer recovered.deinit();
+    try std.testing.expectEqual(3, recovered.appliedIndex());
+    try std.testing.expectEqual(3, try recovered.storage().lastIndex());
+    try std.testing.expectEqual(2, recovered.statsSnapshot().replayed_delta_records);
+    const entries = try recovered.storage().entries(a, 1, 4, 0);
+    defer raft_engine.core.types.freeEntries(a, entries);
+    try std.testing.expectEqual(3, entries.len);
+    for (entries, [_][]const u8{ "one", "two", "three" }) |entry, body| try std.testing.expectEqualStrings(body, entry.data);
+    try std.testing.expect(!recovered.routineFoldFits());
+    try std.testing.expectEqual(@as(?u64, 0), recovered.oversized_fold_base);
+    try recovered.groupStorage().compactSnapshot(194, .{
+        .metadata = .{ .index = 3, .term = 5, .conf_state = .{ .voters = @constCast(&[_]u64{1}) } },
+        .data = @constCast("checkpoint"),
+    }, 3);
+    try std.testing.expect(recovered.routineFoldFits());
 }
 
 test "wal replica state flush for shutdown checkpoints outstanding replay debt" {

@@ -54,6 +54,34 @@ pub const StorageUserStore = struct {
     alloc: Allocator,
     store: backend_erased.NamespaceStore,
     policy_store: backend_erased.NamespaceStore,
+    provisioning_admin: ?[16]u8 = null,
+
+    /// Called before listeners start. A shared ID names one cluster principal,
+    /// independently of its password. Never rebind an existing local user.
+    pub fn ensureClusterAdmin(self: *StorageUserStore, manager: *user_manager.UserManager, password: ?[]const u8, configured: ?[]const u8) !void {
+        const hex = configured orelse return user_manager.ensureDefaultAdminUser(manager, password);
+        if (hex.len != 32) return error.InvalidUserIdentity;
+        var id: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&id, hex) catch return error.InvalidUserIdentity;
+        if (manager.store.ptr != self.iface().ptr or manager.store.vtable != &iface_vtable) return error.InvalidUserIdentity;
+        if (std.mem.allEqual(u8, &id, 0)) return error.InvalidUserIdentity;
+        if (manager.currentUserInstance("admin")) |current| {
+            if (!std.mem.eql(u8, &current, &id)) return error.BootstrapAdminInstanceMismatch;
+            return user_manager.ensureDefaultAdminUser(manager, password);
+        } else |err| if (err != error.UserNotFound) return err;
+        // The server holds the exclusive auth store before starting listeners.
+        // The kernel adapter supports scans only on read transactions.
+        {
+            var read = try self.store.beginRead();
+            defer read.abort();
+            var cursor = try read.openCursor(users_namespace);
+            defer cursor.close();
+            if (try cursor.first() != null) return error.BootstrapAdminAlreadyProvisioned;
+        }
+        self.provisioning_admin = id;
+        defer self.provisioning_admin = null;
+        return user_manager.ensureDefaultAdminUserWithInstance(manager, password, id);
+    }
 
     const iface_vtable: user_manager.UserStore.VTable = .{
         .load_users = loadUsers,
@@ -141,6 +169,19 @@ pub const StorageUserStore = struct {
         const instance_key = try std.fmt.allocPrint(self.alloc, "userinstance:{s}", .{user.username});
         defer self.alloc.free(instance_key);
         if (std.mem.allEqual(u8, &user.instance_id, 0)) return error.InvalidUserIdentity;
+        if (self.provisioning_admin) |id| {
+            if (!std.mem.eql(u8, user.username, "admin") or !std.mem.eql(u8, &id, &user.instance_id)) return error.InvalidUserIdentity;
+            // Atomically consume the bootstrap identity with the user. The
+            // marker survives deletion, so restart cannot revive old grants.
+            for ([_][]const u8{ "bootstrap:admin-instance", key, instance_key }) |guard| {
+                _ = txn.get(users_namespace, guard) catch |err| switch (err) {
+                    error.NotFound => continue,
+                    else => return err,
+                };
+                return error.BootstrapAdminAlreadyProvisioned;
+            }
+            try txn.put(users_namespace, "bootstrap:admin-instance", &id);
+        }
         try txn.put(users_namespace, instance_key, &user.instance_id);
         try txn.put(users_namespace, key, user.password_hash);
         try txn.put(users_namespace, metadata_key, if (user.metadata_json.len > 0) user.metadata_json else "{}");
@@ -592,6 +633,38 @@ fn decodeBase64Owned(alloc: Allocator, raw: []const u8) ![]u8 {
     errdefer alloc.free(out);
     try std.base64.standard.Decoder.decode(out, raw);
     return out;
+}
+
+test "usermgr.cluster bootstrap shares a fresh principal and rejects rebinding or resurrection" {
+    const a = std.testing.allocator;
+    const password = "bootstrap-test-password";
+    const instance = "123456789abcdef0123456789abcdef0";
+    var expected: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, instance);
+    for (0..2) |_| {
+        var backend = lsm_backend.Backend.init(a, .{ .flush_threshold = 1 });
+        defer backend.close();
+        var runtime = try backend.runtimeNamespaceStore(a);
+        defer runtime.deinit();
+        var users = StorageUserStore.init(a, runtime);
+        var policies = StorageCasbinAdapter.init(a, runtime);
+        for (0..3) |boot| {
+            var manager = try user_manager.UserManager.init(a, users.iface(), try user_manager.initDefaultEnforcer(a, policies.iface()));
+            defer manager.deinit();
+            if (boot == 2) {
+                try std.testing.expectError(error.BootstrapAdminAlreadyProvisioned, users.ensureClusterAdmin(&manager, password, instance));
+                try std.testing.expectError(error.UserNotFound, manager.currentUserInstance("admin"));
+                continue;
+            }
+            for ([_][]const u8{ "bad", "00000000000000000000000000000000", "z23456789abcdef0123456789abcdef0" }) |invalid| {
+                try std.testing.expectError(error.InvalidUserIdentity, users.ensureClusterAdmin(&manager, password, invalid));
+            }
+            try users.ensureClusterAdmin(&manager, if (boot == 0) password else null, instance);
+            try std.testing.expectError(error.BootstrapAdminInstanceMismatch, users.ensureClusterAdmin(&manager, password, "223456789abcdef0123456789abcdef0"));
+            try std.testing.expectEqual(expected, try manager.currentUserInstance("admin"));
+            if (boot == 1) try manager.deleteUser("admin");
+        }
+    }
 }
 
 test "storage-backed user store and casbin adapter persist usermgr state" {

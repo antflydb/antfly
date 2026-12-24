@@ -2168,8 +2168,8 @@ pub const Store = struct {
     }
 
     pub const DispatchRecovery = enum {
-        /// The queued predecessor is still durable because begin did not
-        /// commit. The current worker retains scheduling ownership and retries
+        /// A queued predecessor or an unconsumed continuation is still
+        /// runnable. The current worker retains scheduling ownership and retries
         /// after backoff instead of allocating another durable job.
         retry_queued,
         /// The exact running attempt was durably returned to the shared FIFO.
@@ -2204,6 +2204,14 @@ pub const Store = struct {
             if (attempt_id != 0 and parsed.value.attempt_id +| 1 != attempt_id)
                 return .stale;
             return .retry_queued;
+        }
+        // Authority capture can fail after dequeue but before beginAttempt
+        // exposes the token. A cooperative yield leaves the durable record
+        // running. Retry only while the matching local permit still exists.
+        // A zero token can never rewrite or take over a running attempt.
+        if (attempt_id == 0 and parsed.value.phase == .running) {
+            const continuation = self.continuations.get(job_id) orelse return .stale;
+            return if (continuation.attempt_id == parsed.value.attempt_id) .retry_queued else .stale;
         }
         if (attempt_id == 0 or
             parsed.value.phase != .running or
@@ -3415,7 +3423,17 @@ test "restore staging incarnation survives retries and cancellation waits for ow
         const rewrite_checkpoint = try store.recordRewriteProgress(alloc, job_id, worker.value.attempt_id, .{ .phase = .catchup, .round = 2, .owner = 1, .pending = true });
         defer alloc.free(rewrite_checkpoint);
         try std.testing.expectError(error.RestoreJobCheckpointOrder, store.recordRewriteProgress(alloc, job_id, worker.value.attempt_id, .{ .phase = .snapshot }));
-        const retried = try store.retryRunning(alloc, staged.value, "RestoreValidationPending", 0);
+        // A transient catalog proof failure can escape the driver after
+        // staging starts. Terminalization cannot make progress on its own.
+        try std.testing.expectError(error.RestoreStagingResolutionPending, store.failRunningAttempt(alloc, job_id, worker.value.attempt_id, "CatalogPublicationProofPending"));
+        try std.testing.expectEqual(Store.DispatchRecovery.requeued, try store.recoverDispatchedAttempt(alloc, job_id, worker.value.attempt_id, "CatalogPublicationProofPending"));
+        const recovered = (try store.begin(alloc, job_id)).?;
+        defer alloc.free(recovered);
+        var resumed_worker = try std.json.parseFromSlice(JobState, alloc, recovered, .{});
+        defer resumed_worker.deinit();
+        try std.testing.expectEqual(staged.value.staging_attempt_id, resumed_worker.value.staging_attempt_id);
+        try std.testing.expect(!try store.failRunningAttempt(alloc, job_id, worker.value.attempt_id, "obsolete"));
+        const retried = try store.retryRunning(alloc, resumed_worker.value, "RestoreValidationPending", 0);
         defer alloc.free(retried);
         const canceling = (try store.cancel(alloc, job_id)).?;
         defer alloc.free(canceling);
@@ -4632,6 +4650,9 @@ test "delayed replicated restore refresh cannot regress a running job" {
     var store = Store.initWithIo(std.testing.allocator, std.testing.io);
     defer store.deinit();
     var incompatible = persistence.persistence();
+    try std.testing.expect(try incompatible.workAuthority() == null);
+    incompatible.version = ReplicatedPersistence.work_authority_version;
+    try std.testing.expectError(error.UnsupportedVersion, incompatible.workAuthority());
     incompatible.version = ReplicatedPersistence.work_authority_version + 1;
     try std.testing.expectError(
         error.UnsupportedVersion,
@@ -4860,11 +4881,16 @@ test "restore cooperative continuations preserve checkpoints without replicated 
         const requeued = try store.takePendingIds(alloc, 1);
         defer alloc.free(requeued);
         try std.testing.expectEqualSlices(u64, &.{job_id}, requeued);
+        // The metadata quorum probe failed after dequeue. The dispatcher
+        // must retain the same permit and checkpoint through its backoff.
+        try std.testing.expectEqual(Store.DispatchRecovery.retry_queued, try store.recoverDispatchedAttempt(alloc, job_id, 0, "PrefixChanged"));
+        try std.testing.expectEqual(Store.DispatchRecovery.stale, try store.recoverDispatchedAttempt(alloc, job_id, worker.value.attempt_id + 1, "PrefixChanged"));
         var attempt: u64 = 0;
         const resumed = (try store.beginAttempt(alloc, job_id, &attempt)).?;
         defer alloc.free(resumed.encoded);
         try std.testing.expectEqual(worker.value.attempt_id, attempt);
         try std.testing.expectEqualStrings(checkpoint, resumed.encoded);
+        try std.testing.expectEqual(Store.DispatchRecovery.stale, try store.recoverDispatchedAttempt(alloc, job_id, 0, "PrefixChanged"));
         // An executing attempt cannot be acquired again without yielding.
         try std.testing.expect((try store.beginAttempt(alloc, job_id, &attempt)) == null);
     }

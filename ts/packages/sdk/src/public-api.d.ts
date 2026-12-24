@@ -8259,6 +8259,8 @@ export interface components {
             signature: string;
             /** @description ML-DSA-87 proof bound to the required identity.pq_key_id fingerprint. */
             mldsa87: components["schemas"]["StoreRootMldsa87Binding"];
+            /** @description Decimal u128 incarnation of the former root to fence. The replacement proof binds this incarnation to the new root. */
+            replaces_root?: string;
         };
         /**
          * @description Execute one SQL statement. Parameters are positional (`$1`, `$2`, ...),

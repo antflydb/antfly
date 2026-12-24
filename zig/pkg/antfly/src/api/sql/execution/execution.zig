@@ -77,8 +77,19 @@ pub fn statementReadAdmissionError(context: operation.RequestContext, err: anyer
 /// pre-admission failure: live requests retain their exact original error.
 fn statementFailure(context: operation.RequestContext, err: anyerror) anyerror {
     const operational = read_errors.normalizeDistributedQueryOperationalError(err);
-    if (operational == error.ReadUnavailable or operational == error.DistributedQueryUnavailable or operational == error.SqlStatementReadUnavailable)
-        context.ensureActive() catch |expired| return expired;
+    switch (operational) {
+        error.ReadUnavailable,
+        error.DistributedQueryUnavailable,
+        error.SqlStatementReadUnavailable,
+        // Lock observations authorize against metadata before reading the
+        // participant. Either barrier can consume the statement deadline.
+        error.CatalogRoutingSnapshotTimeout,
+        error.MetadataLinearizableReadTimeout,
+        error.CatalogRoutingUnavailable,
+        error.StorageOwnerAdmissionPending,
+        => context.ensureActive() catch |expired| return expired,
+        else => {},
+    }
     return err;
 }
 
@@ -102,7 +113,12 @@ test "SQL statement read admission distinguishes availability from corruption an
     const expired: operation.RequestContext = .{ .deadline_ns = 0 };
     var canceled = std.atomic.Value(bool).init(true);
     const stopped: operation.RequestContext = .{ .cancellation = operation.CancellationToken.fromAtomic(&canceled) };
-    for ([_]anyerror{ error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader, error.UnknownGroup, error.TopologyChanged, error.ReadIndexTimeout, error.ReadUnavailable, error.ConnectionRefused, error.StorageReadTemporarilyUnavailable, error.SqlStatementReadUnavailable }) |err| {
+    for ([_]anyerror{ error.CatalogRoutingSnapshotTimeout, error.MetadataLinearizableReadTimeout, error.CatalogRoutingUnavailable, error.StorageOwnerAdmissionPending }) |err| {
+        try std.testing.expectEqual(err, statementFailure(live, err));
+        try std.testing.expectEqual(error.DeadlineExceeded, statementFailure(expired, err));
+        try std.testing.expectEqual(error.Canceled, statementFailure(stopped, err));
+    }
+    for ([_]anyerror{ error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader, error.UnknownGroup, error.TopologyChanged, error.ReadIndexTimeout, error.ReadUnavailable, error.ConnectionRefused, error.AddressUnavailable, error.StorageReadTemporarilyUnavailable, error.SqlStatementReadUnavailable }) |err| {
         try std.testing.expectEqual(err, statementFailure(live, err));
         try std.testing.expectEqual(error.DeadlineExceeded, statementFailure(expired, err));
         try std.testing.expectEqual(error.Canceled, statementFailure(stopped, err));
@@ -427,11 +443,7 @@ const ImplicitTransaction = struct {
         // fence; the accepting writer still rejects lost/expired authority.
         const previous = self.coordinator.context;
         defer self.coordinator.context = previous;
-        self.coordinator.context.cancellation = .none;
-        self.coordinator.context.deadline_io = null;
-        // An abort may have to refresh the route cut, persist the terminal
-        // decision, and release and acknowledge multiple Raft participants.
-        self.coordinator.context.deadline_ns = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
+        self.coordinator.context = @import("../session/session.zig").cleanupContext(previous);
         const previous_root_context = self.root.context;
         defer self.root.context = previous_root_context;
         self.root.context = self.coordinator.context;
@@ -1023,8 +1035,13 @@ pub const Adapter = struct {
                 return zig017_err;
             });
         }
+        const ephemeral = @import("../session/ephemeral_command.zig");
+        var ephemeral_scope: ephemeral.Scope = .{};
+        defer ephemeral_scope.deinit();
+        var ephemeral_binding: ?ephemeral.Scope.Binding = null;
+        defer if (ephemeral_binding) |binding| binding.restore(self);
         var coordinator = session_api.Coordinator{ .tenant_commit = self.tenant_commit, .server = self.server, .identity = self.identity, .context = self.context, .sync_level = if (self.setting_overlay_source == .connection) try setting_catalog.mutationSyncLevel(self.setting_overlay) else null };
-        var owner = session_api.Adapter{ .admitted = self.admitted_mutation, .command_fence = self.context.sql_command_fence, .begin_prepared_completion_only = self.durable_http_session and self.server.txn_sessions.durable != null, .alloc = self.server.alloc, .registry = &self.server.txn_sessions, .node_id = self.server.localSessionNodeId(), .commit_context = &coordinator, .commit_fn = session_api.Coordinator.commit, .rollback_fn = session_api.Coordinator.rollback, .savepoint_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.savepoint else null, .failed_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.failed else null, .supports_range_guards = supportsRangeGuards(self.server), .connection_id = self.connection_id, .connection_revision = self.connection_revision, .connection_overlay = if (self.setting_overlay_source == .durable_session) self.setting_overlay else &.{}, .connection_search_path = if (self.connection_id != null and self.ddl_search_path != null) self.ddl_search_path.?.* else null };
+        var owner = session_api.Adapter{ .admitted = self.admitted_mutation, .command_fence = self.context.sql_command_fence, .begin_prepared_completion_only = self.durable_http_session and self.server.txn_sessions.durable != null, .alloc = self.server.alloc, .registry = &self.server.txn_sessions, .node_id = self.server.localSessionNodeId(), .commit_context = &coordinator, .commit_fn = session_api.Coordinator.commit, .rollback_fn = session_api.Coordinator.rollback, .savepoint_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.savepoint else null, .failed_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.failedAdmitted else null, .supports_range_guards = supportsRangeGuards(self.server), .connection_id = self.connection_id, .connection_revision = self.connection_revision, .connection_overlay = if (self.setting_overlay_source == .durable_session) self.setting_overlay else &.{}, .connection_search_path = if (self.connection_id != null and self.ddl_search_path != null) self.ddl_search_path.?.* else null };
         var session = sessions.Session{ .owner = owner.owner(), .scope = .{ .principal = http_server.transactionPrincipal(self.identity.*) orelse "", .database = self.database, .namespace = self.session_namespace orelse self.namespace } };
         if (inherited) |state| {
             if (!std.mem.eql(u8, state.metadata.database, session.scope.database) or !std.mem.eql(u8, state.metadata.namespace, session.scope.namespace)) return error.SqlTransactionNotActive;
@@ -1192,7 +1209,8 @@ pub const Adapter = struct {
         // whether this command needs the existing transaction-owned read set.
         // Resolve through the same authenticated/prepared-name backend used
         // by describe; no candidate/default/VM effect occurs before admission.
-        const mutation_coordination = admission: {
+        const discover_command_scope = ephemeral.eligible(self) and self.server.txn_sessions.durable != null;
+        const mutation_admission = admission: {
             var probe = std.heap.ArenaAllocator.init(alloc);
             defer probe.deinit();
             const previous_target = self.target;
@@ -1218,13 +1236,13 @@ pub const Adapter = struct {
                 self.sql_authority = previous_authority;
                 self.collect_prepared_bindings = previous_collector;
             }
-            break :admission @import("antfly_local_sources").sql_describe.mutationCoordination(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement) catch |err| {
+            break :admission @import("antfly_local_sources").sql_describe.mutationAdmission(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement, discover_command_scope) catch |err| {
                 zig017_return_error = err;
                 return err;
             };
         };
-        const protected_mutation = mutation_coordination.required;
-        const managed_point_mutation = mutation_coordination.managed_relational and self.managed_point_write != null and session.transaction_id == null;
+        const protected_mutation = mutation_admission.guarded;
+        const managed_point_mutation = mutation_admission.managed_relational and self.managed_point_write != null and session.transaction_id == null;
         const captured_conflict = compiled.statement == .insert and compiled.statement.insert.conflict != null and compiled.statement.insert.conflict.?.capture_count != 0;
         const deferred_conflict = compiled.statement == .insert and compiled.statement.insert.conflict != null and compiled.statement.insert.conflict.?.deferred_count != 0;
         const versioned_returning = ast.returningWriteVersion(compiled.statement);
@@ -1236,13 +1254,24 @@ pub const Adapter = struct {
         // A native participant cannot be the durable decision owner for
         // multi-table integrity work. Borrow the metadata coordinator before
         // BEGIN, retaining direct owner writes for simple native statements.
-        if (mutation_coordination.native and (implicit_guarded or mutation_coordination.outgoing_fk) and
+        if (mutation_admission.native and (implicit_guarded or mutation_admission.outgoing_fk) and
             @import("../session/ephemeral_command.zig").eligible(self)) return null;
         if (implicit_guarded) {
             if (!supportsRangeGuards(self.server)) return zig017_failure: {
                 zig017_return_error = error.SqlRangeTrackingRequired;
                 break :zig017_failure error.SqlRangeTrackingRequired;
             };
+            if (mutation_admission.command_scope) {
+                try ephemeral_scope.start(self, alloc, compiled.statement, parameters);
+                ephemeral_binding = ephemeral_scope.attach(self);
+                coordinator.context = self.context;
+                owner.command_fence = self.context.sql_command_fence;
+                owner.connection_id = self.connection_id;
+                owner.connection_revision = self.connection_revision;
+                owner.connection_search_path = if (self.ddl_search_path) |path| path.* else null;
+                owner.failed_fn = session_api.Coordinator.failedAdmitted;
+                owner.savepoint_fn = session_api.Coordinator.savepoint;
+            }
             // This is a SQL implicit transaction, so use the SQL frontend's
             // default characteristics. The lower-level Session default is
             // serializable and would pin/activate every database table,
@@ -1262,7 +1291,7 @@ pub const Adapter = struct {
                 .mutation = true,
             };
             self.admitted_mutation = owner.admitted orelse try self.server.txn_sessions.mutation(self.server.alloc, session.transaction_id.?, self.server.localSessionNodeId());
-            return self.executeTransaction(alloc, compiled, parameters, limits, guarded_backend, .{
+            var result = self.executeTransaction(alloc, compiled, parameters, limits, guarded_backend, .{
                 .session = &session,
                 .implicit = if (implicit_guarded) &implicit_scope else null,
                 .statement_source = statement_source,
@@ -1278,12 +1307,16 @@ pub const Adapter = struct {
                 var failure = err;
                 if (implicit_guarded) {
                     failure = implicit_scope.failure(err);
+                    if (ephemeral_binding != null) ephemeral_scope.failed(self.identity.*, failure);
                 } else if (err != error.SqlWriteCapacityUnavailable) {
                     failure = transactionStatementFailure(&session, err);
                 }
                 zig017_return_error = failure;
                 return failure;
             };
+            errdefer result.deinit();
+            if (ephemeral_binding != null) ephemeral_scope.finish() catch return error.SqlMutationOutcomeUnknown;
+            return result;
         }
         // Allocate no transaction until a transaction-scoped effect actually
         // executes. Parser flags cannot see effects hidden inside bound routines
@@ -1311,7 +1344,15 @@ pub const Adapter = struct {
 
     fn transactionStatementFailure(session: *@import("antfly_local_sources").sql_session.Session, err: anyerror) anyerror {
         if (err == error.SqlWriteCapacityUnavailable) return err;
-        session.statementFailed() catch return error.SqlTransactionOutcomeUnknown;
+        session.statementFailed() catch |cleanup_err| {
+            if (comptime @import("builtin").mode == .debug)
+                std.debug.print("SQL transaction failure unconfirmed statement={s} cleanup={s}\n", .{ @errorName(err), @errorName(cleanup_err) });
+            return error.SqlTransactionOutcomeUnknown;
+        };
+        if (comptime @import("builtin").mode == .debug) {
+            if (statementNeedsReconciliation(err))
+                std.debug.print("SQL transaction statement requires reconciliation err={s}\n", .{@errorName(err)});
+        }
         return err;
     }
 
@@ -1442,8 +1483,14 @@ pub const Adapter = struct {
             var active_backend = guarded_backend orelse self.backend();
             // Guarded backends can predate the execution lease. Chain
             // their bound-authority checks with this statement's cut.
-            var bound_guard: BoundExecutionGuard = .{ .root = self, .prior = active_backend.execution_binding_validator };
-            if (self.pending_transaction_cut != null)
+            var bound_guard: BoundExecutionGuard = .{
+                .root = self,
+                .prior = active_backend.execution_binding_validator,
+                // READ COMMITTED takes a fresh cut per statement, but the first
+                // admitted query still fixes the transaction's isolation.
+                .lock_characteristics = if (!implicit_guarded and transaction.isolation == .read_committed and !leased_settings.metadata.characteristics_locked) guard else null,
+            };
+            if (self.pending_transaction_cut != null or bound_guard.lock_characteristics != null)
                 active_backend.execution_binding_validator = .{ .ptr = &bound_guard, .validate = BoundExecutionGuard.validate };
             active_backend.statement_mutations = if (self.range_reads != null) .{ .ptr = self, .begin = beginCommand } else null;
             active_backend.write_version = transaction.write_version;
@@ -2232,10 +2279,22 @@ pub const Adapter = struct {
                 try @import("../../distributed_txn.zig").parseTxnIdHex(encoded)
             else
                 null;
-            if (transaction_id) |id| try self.server.txn_sessions.markSqlTemporaryAccess(self.server.alloc, id);
+            if (transaction_id) |id| {
+                const guard = self.admitted_mutation orelse blk: {
+                    // Describe can bind before execution admission. Authenticate
+                    // the connection and preserve its existing tenure here too.
+                    var admission = try self.server.txn_sessions.admitSql(self.server.alloc, id, http_server.transactionPrincipal(self.identity.*), self.server.localSessionNodeId(), self.connection_id, self.connection_mutation);
+                    defer admission.state.deinit(self.server.alloc);
+                    self.admitted_mutation = admission.guard;
+                    break :blk admission.guard;
+                };
+                if (!std.mem.eql(u8, &guard.id, &id)) return error.SessionLeaseLost;
+                try self.server.txn_sessions.markSqlTemporaryAccess(self.server.alloc, guard);
+            }
         };
         binding.sql_access = table.sql_access;
         binding.trigger_functions_active = table.sql_trigger_functions_active;
+        binding.publication_capture = table.sql_publication_capture;
         binding.incoming_foreign_keys = table.sql_incoming_foreign_keys;
         if (binding.incoming_foreign_keys) |proof| {
             if (!binding.trigger_functions_active) return error.InvalidSqlBackendResponse;
@@ -3245,6 +3304,7 @@ pub const Adapter = struct {
 
     const BoundExecutionGuard = struct {
         root: *Adapter,
+        lock_characteristics: ?@import("../../transactions.zig").Mutation,
         prior: @FieldType(catalog.Backend, "execution_binding_validator"),
         fn validate(raw: *anyopaque, alloc: std.mem.Allocator, binding: @import("antfly_local_sources").sql_describe.BoundStatement) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3252,11 +3312,14 @@ pub const Adapter = struct {
                 const own: @FieldType(catalog.Backend, "execution_binding_validator") = .{ .ptr = self.root, .validate = validatePreparedExecution };
                 // The ordinary backend already carries this callback. A guard
                 // captured before session attachment may carry another one.
-                if (prior.ptr == own.?.ptr and prior.validate == own.?.validate)
-                    return validatePreparedExecution(self.root, alloc, binding);
-                try prior.validate(prior.ptr, alloc, binding);
+                if (prior.ptr != own.?.ptr or prior.validate != own.?.validate)
+                    try prior.validate(prior.ptr, alloc, binding);
             }
-            return validatePreparedExecution(self.root, alloc, binding);
+            try validatePreparedExecution(self.root, alloc, binding);
+            if (self.lock_characteristics) |guard| {
+                try self.root.server.txn_sessions.lockSqlCharacteristics(self.root.server.alloc, guard);
+                self.lock_characteristics = null;
+            }
         }
     };
 
@@ -3606,7 +3669,14 @@ pub const Adapter = struct {
         return reads.openRelationalStatementSnapshot(a, table.physical_name, table.schema_version, .read_index, context.cancellation, context.deadline_ns);
     }
 
+    fn snapshotGuard(self: *Adapter, id: db_types.TxnId) !@import("../../transactions.zig").Mutation {
+        const guard = self.admitted_mutation orelse return error.SqlTransactionNotActive;
+        if (!std.mem.eql(u8, &guard.id, &id)) return error.SessionLeaseLost;
+        return guard;
+    }
+
     fn importSnapshot(self: *Adapter, id: db_types.TxnId, name: []const u8) !void {
+        const guard = try self.snapshotGuard(id);
         const token = try @import("snapshot_exports.zig").parse(name);
         const registry = &self.server.txn_sessions;
         var private = self.context;
@@ -3618,19 +3688,20 @@ pub const Adapter = struct {
         const cut = try registry.snapshot_exports.acquire(token, scope.realm);
         defer cut.release();
         try cut.renew((try self.context.platformDeadline()).deadline_ns);
-        try registry.installImportedSqlCut(a, id, cut);
+        try registry.installImportedSqlCut(a, guard, cut);
     }
 
     /// Called under the session execution lease before its first query is
     /// acknowledged. Even a scalar query fixes the cut for later table reads.
     pub fn pinTransactionSnapshot(self: *Adapter, id: db_types.TxnId) !*@import("retained_snapshot.zig").Shared {
         const registry = &self.server.txn_sessions;
+        const guard = try self.snapshotGuard(id);
         const state = try registry.nativeSqlCut(self.server.alloc, id);
         if (state.cut) |cut| return cut;
         if (state.locked) return error.RetainedReadRestartRequired;
         const shared = try self.captureDatabaseSnapshot(false);
         errdefer shared.release();
-        try registry.installNativeSqlCut(self.server.alloc, id, shared);
+        try registry.installNativeSqlCut(self.server.alloc, guard, shared);
         return shared;
     }
 
@@ -5110,7 +5181,13 @@ fn committedMutationOutcome(body: []const u8) !catalog.MutationOutcome {
 fn classifyMutationFailure(status: u16, body: []const u8) MutationFailure {
     var storage: [2048]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&storage);
-    const Receipt = struct { code: ?[]const u8 = null, @"error": ?[]const u8 = null, status: ?[]const u8 = null, transaction_id: ?[]const u8 = null };
+    const Receipt = struct {
+        code: ?[]const u8 = null,
+        @"error": ?[]const u8 = null,
+        status: ?[]const u8 = null,
+        transaction_id: ?[]const u8 = null,
+        retryable: ?bool = null,
+    };
     var parsed = std.json.parseFromSlice(Receipt, fixed.allocator(), body, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch {
         // Legacy plain text has only a deliberately small exact whitelist.
         // A malformed/oversized JSON receipt must not lose an unknown-outcome
@@ -5132,15 +5209,19 @@ fn classifyMutationFailure(status: u16, body: []const u8) MutationFailure {
             return .{ .err = error.SqlStatementReadUnavailable };
     }
     if (status == 503) if (parsed.value.code) |code| {
-        if ((std.mem.eql(u8, code, "transaction_precommit_read_unavailable") or
-            std.mem.eql(u8, code, "transaction_precommit_aborted")) and parsed.value.transaction_id == null and parsed.value.status == null)
-            return .{ .err = error.SqlStatementReadUnavailable };
-        if (std.mem.eql(u8, code, "constraint_activation_pending")) return .{ .err = error.SqlWriteCapacityUnavailable, .transaction_id = id };
-        // This marker is emitted only after a durable coordinator abort. An
-        // accompanying decision/transaction envelope still wins above or fails
-        // closed here; generic 503 bodies never authorize replay.
-        if (std.mem.eql(u8, code, "transaction_precommit_aborted") and parsed.value.transaction_id == null and parsed.value.status == null)
-            return .{ .err = error.SqlWriteCapacityUnavailable };
+        if (parsed.value.transaction_id == null and (parsed.value.retryable orelse true)) {
+            if (parsed.value.status == null and std.mem.eql(u8, code, "constraint_activation_pending"))
+                return .{ .err = error.SqlWriteCapacityUnavailable };
+            if (parsed.value.status == null and std.mem.eql(u8, code, "transaction_precommit_read_unavailable"))
+                return .{ .err = error.SqlStatementReadUnavailable };
+            if (std.mem.eql(u8, code, "transaction_precommit_aborted")) {
+                const aborted = if (parsed.value.status) |state|
+                    (parsed.value.retryable orelse false) and std.mem.eql(u8, state, "aborted")
+                else
+                    true;
+                if (aborted) return .{ .err = error.SqlStatementReadUnavailable };
+            }
+        }
     };
     return .{ .err = definiteMutationFailure(status, parsed.value.@"error" orelse "") orelse error.SqlMutationOutcomeUnknown, .transaction_id = id };
 }
@@ -7292,7 +7373,7 @@ test "SQL no-op mutations authorize read and write before consulting catalog" {
     }
 }
 
-test "SQL unknown mutation keeps native reconciliation receipt without allocation" {
+test "SQL statement read admission preserves an unknown mutation receipt without allocation" {
     const committed_id = mutationTransactionId("{\"status\":\"committed_pending\",\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}");
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", &committed_id.?);
     try std.testing.expectEqual(null, mutationTransactionId("{\"transaction_id\":\"invalid\"}"));
@@ -7305,16 +7386,28 @@ test "SQL unknown mutation keeps native reconciliation receipt without allocatio
     try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(409, "{\"code\":\"integrity_topology_busy\",\"status\":\"unknown\"}").err);
     try std.testing.expectEqual(error.SqlStatementReadUnavailable, classifyMutationFailure(503, "{\"code\":\"transaction_precommit_read_unavailable\"}").err);
     try std.testing.expectEqual(error.SqlStatementReadUnavailable, classifyMutationFailure(503, "{\"code\":\"transaction_precommit_aborted\"}").err);
+    try std.testing.expectEqual(error.SqlStatementReadUnavailable, classifyMutationFailure(503, "{\"status\":\"aborted\",\"error\":\"transaction_precommit_aborted\",\"code\":\"transaction_precommit_aborted\",\"retryable\":true}").err);
     inline for (.{
         "{\"code\":\"transaction_precommit_read_unavailable\",\"status\":\"committed_pending\"}",
         "{\"code\":\"transaction_precommit_read_unavailable\",\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}",
         "{\"code\":\"transaction_precommit_read_unavailable\",\"transaction_id\":\"invalid\"}",
     }) |body| try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(503, body).err);
     try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(500, "{\"code\":\"transaction_precommit_read_unavailable\"}").err);
+    inline for (.{
+        "{\"code\":\"constraint_activation_pending\",\"transaction_id\":\"invalid\"}",
+        "{\"code\":\"constraint_activation_pending\",\"retryable\":false}",
+        "{\"code\":\"constraint_activation_pending\",\"status\":\"pending\"}",
+    }) |body| try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(503, body).err);
+    const contradictory = classifyMutationFailure(503, "{\"code\":\"constraint_activation_pending\",\"retryable\":true,\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}");
+    try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, contradictory.err);
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", &contradictory.transaction_id.?);
     try std.testing.expectEqual(error.SqlWriteCapacityUnavailable, classifyMutationFailure(503, "{\"code\":\"constraint_activation_pending\"}").err);
     inline for (.{
         "{\"code\":\"transaction_precommit_aborted\",\"status\":\"committed_pending\"}",
         "{\"code\":\"transaction_precommit_aborted\",\"status\":\"unknown\"}",
+        "{\"code\":\"transaction_precommit_aborted\",\"status\":\"aborted\",\"retryable\":false}",
+        "{\"code\":\"transaction_precommit_aborted\",\"status\":\"aborted\"}",
+        "{\"code\":\"transaction_precommit_aborted\",\"status\":\"aborted\",\"retryable\":true,\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}",
         "{\"code\":\"transaction_precommit_aborted\",\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}",
         "{\"code\":\"transaction_precommit_aborted\",\"transaction_id\":\"invalid\"}",
     }) |body| try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(503, body).err);

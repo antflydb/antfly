@@ -119,6 +119,7 @@ pub const Control = union(enum) {
     plan_checkpoint_policy: @import("managed_checkpoint_rollout.zig").Start,
     preflight_checkpoint_policy: @import("managed_checkpoint_rollout.zig").Command,
     checkpoint_policy_status: @import("managed_checkpoint_rollout.zig").Command,
+    replacement_status: @import("store_root_enrollment.zig").Request,
     authorized_page: SignedPageRequest,
     preflight_ack: AckRequest,
     ack_status: AckRequest,

@@ -67,13 +67,37 @@ pub const Reconciler = struct {
         const table = record.table_contract.table_id;
         if (source.genesis.table_id != table or !placement.supportsHostedVoterCount(source.genesis.members.len)) return;
 
+        // A source can start rebuilding its document namespace after admission.
+        // Once finalizing is committed the source may already have cut over.
+        if (record.phase != .finalizing and record.phase != .rolling_back and record.rollback_reason == null) {
+            const range = (try group.store.getRange(a, cut.group, record.source_group_id)) orelse return;
+            const readiness = try group.store.ownerReadiness(a, cut.group, .{
+                .table_id = table,
+                .split_attempt_epoch = record.attempt_epoch,
+                .owners = &.{.{
+                    .group_id = record.source_group_id,
+                    .shard_id = stores.rangeDocIdentityShardId(range),
+                    .range_id = stores.rangeDocIdentityRangeId(range),
+                }},
+            }, .{});
+            switch (readiness.status) {
+                .ready => {},
+                .topology_changed => return,
+                .identity_unavailable => {
+                    var rollback = record;
+                    rollback.phase = .rolling_back;
+                    rollback.rollback_reason = planning.doc_identity_transition_rollback_reason;
+                    try group.applyObservedWork(work, cut, .{ .upsert_split_transition = rollback });
+                    return;
+                },
+            }
+        }
+
         const source_voters = try activeVoters(a, group.store, cut.group, source.genesis);
         if (countVoters(source_voters) < majority(source_voters.len)) return;
         const observation = (try observeSource(client, source_voters, record)) orelse return;
         const status = observation.value.status;
         const decision = controller.planSplit(record, observation.value);
-        const cfg_random: std.Random.IoSource = .{ .io = group.peer.io };
-        const random = cfg_random.interface();
 
         const needs_destination = decision.action == .bootstrap_split_destination or
             decision.action == .catch_up_split_destination or decision.next_phase == .finalizing or
@@ -100,8 +124,7 @@ pub const Reconciler = struct {
             const activation = try group.store.topologyActivation(cut.group);
             if (activation == null or activation.?.version < floor) {
                 const bytes = try std.json.Stringify.valueAlloc(a, group.topologyActivation(floor), .{});
-                const receipt = try group.publishWork(work, random.int(u128) | 1, .{ .activate_topology_protocol = bytes });
-                _ = try group.waitForApplied(receipt);
+                try group.applyObservedWork(work, null, .{ .activate_topology_protocol = bytes });
                 return;
             }
         }
@@ -113,8 +136,7 @@ pub const Reconciler = struct {
             {
                 var next = record;
                 next.phase = decision.next_phase;
-                const receipt = try group.publishWork(work, random.int(u128) | 1, .{ .upsert_split_transition = next });
-                _ = try group.waitForApplied(receipt);
+                try group.applyObservedWork(work, if (decision.next_phase == .finalizing) cut else null, .{ .upsert_split_transition = next });
                 // Data owners admit each action against the committed phase.
                 return;
             }
@@ -145,16 +167,29 @@ pub const Reconciler = struct {
             .source = source_quorum,
             .destination = destination_quorum,
         }, .{});
-        const receipt = try group.publishWork(work, random.int(u128) | 1, .{ .publish_quepaxa_split = bytes });
-        _ = try group.waitForApplied(receipt);
+        try group.applyObservedWork(work, null, .{ .publish_quepaxa_split = bytes });
     }
 };
 
 pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, planner: *planning.Reconciler) !void {
     if (planner.config.disable_shard_alloc or !planner.config.hasRangeWork()) return;
+    _ = try planRanges(group, work, client, planner, null);
+}
+
+pub const ForcedScan = struct { cut: ReadCut, request_id: u128 };
+
+/// The membership driver calls this at the end of a balanced placement
+/// scan. A new range admission or missing voter evidence keeps the operator
+/// request live. Only a conclusive scan at that same cut allows removal.
+pub fn planRanges(group: anytype, work: jobs.WorkToken, client: *ApiHttpClient, planner: *planning.Reconciler, forced: ?ForcedScan) !bool {
     var cut: ?ReadCut = null;
     var snapshot = try catalog_http.captureAdminSnapshot(group, .{}, &cut);
     defer catalog_http.catalogSource(group).freeAdminSnapshot(&snapshot);
+    if (forced) |scan| {
+        if (!std.meta.eql(scan.cut, cut.?)) return error.PrefixChanged;
+        const request = snapshot.reallocation_request orelse return error.PrefixChanged;
+        if (request.request_id != scan.request_id) return error.PrefixChanged;
+    }
 
     var manager = stores.TableManager.init(planner.alloc);
     defer manager.deinit();
@@ -173,33 +208,46 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
         .restore_progresses = snapshot.restore_progresses,
         .split_transitions = snapshot.split_transitions,
         .merge_transitions = snapshot.merge_transitions,
+        .reallocation_request = if (forced != null) snapshot.reallocation_request else null,
     });
     defer plan.deinit(planner.alloc);
-    if (plan.split_admissions.len == 0) {
+    for (plan.split_admissions) |admission| {
+        if (try group.store.tableHasPendingQuePaxaSuccessor(cut.?.group, admission.record.table_contract.table_id)) continue;
+        var arena = std.heap.ArenaAllocator.init(planner.alloc);
+        defer arena.deinit();
+        const source = (try admittedAssignment(arena.allocator(), group.store, cut.?.group, admission.record.source_group_id, null, snapshot.placement_intents)) orelse continue;
+        try group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len);
+        try group.applyObservedWork(work, cut.?, .{ .admit_split_transition = .{
+            .expected_source_epoch = admission.expected_source_epoch,
+            .record = admission.record,
+        } });
+        return false;
+    }
+    try admitAutomaticMerge(group, work, cut.?, plan.merge_upserts, planner);
+    return plan.range_reallocation_complete and plan.split_admissions.len == 0 and plan.merge_upserts.len == 0;
+}
+
+fn admitAutomaticMerge(
+    group: anytype,
+    work: jobs.WorkToken,
+    cut: ReadCut,
+    candidates: []const transitions.MergeTransitionRecord,
+    planner: *planning.Reconciler,
+) !void {
+    for (candidates) |record| {
         if (!group.allow_online_merge_admissions) return;
-        // Only admit a new demotion at this observed catalog cut. The
-        // online merge controller owns retries and all later phases.
-        for (plan.merge_upserts) |record| {
-            if (record.phase != .prepare or record.online != null) continue;
-            try group.ensureOnlineMergeReady();
-            const random: std.Random.IoSource = .{ .io = group.peer.io };
-            const committed = try group.publishWorkAfter(work, cut.?, random.interface().int(u128) | 1, .{ .upsert_merge_transition = record });
-            _ = try group.waitForApplied(committed);
-            return;
-        }
+        if (record.phase != .prepare or record.online != null) continue;
+        try group.ensureOnlineMergeReady();
+        const table = record.table_contract.table_id;
+        if ((try group.store.getTableTransitionFence(cut.group, table)).active() or
+            try group.store.tableHasPendingQuePaxaSuccessor(cut.group, table)) continue;
+
+        // A driver can roll back an ineligible donor and release its
+        // queued record before the next planner scan.
+        try group.applyObservedWork(work, cut, .{ .upsert_merge_transition = record });
+        try planner.recordAutomaticMergeAttempt(record);
         return;
     }
-    const admission = plan.split_admissions[0];
-    var arena = std.heap.ArenaAllocator.init(planner.alloc);
-    defer arena.deinit();
-    const source = (try admittedAssignment(arena.allocator(), group.store, cut.?.group, admission.record.source_group_id, null, snapshot.placement_intents)) orelse return;
-    try group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len);
-    const entropy: std.Random.IoSource = .{ .io = group.peer.io };
-    const receipt = try group.publishWorkAfter(work, cut.?, entropy.interface().int(u128) | 1, .{ .admit_split_transition = .{
-        .expected_source_epoch = admission.expected_source_epoch,
-        .record = admission.record,
-    } });
-    _ = try group.waitForApplied(receipt);
 }
 
 fn AdmissionLookup(comptime Group: type) type {
@@ -260,17 +308,25 @@ fn AdmissionLookup(comptime Group: type) type {
     };
 }
 
-fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shard: u64, reservation: ?placement.SplitReservation, intents: []const PlacementIntent) !?Assignment {
+pub fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shard: u64, reservation: ?placement.SplitReservation, intents: []const PlacementIntent) !?Assignment {
     for (intents) |intent| {
         const record = intent.record;
         if (record.group_id != shard or record.metadata_version == 0 or record.bootstrap_mode != .quepaxa_genesis) continue;
-        const raw = try store.quepaxaReplicaAdmissionJson(a, group, .{
+        var request: placement.AdmissionRequest = .{
             .group_id = shard,
             .node_id = record.local_node_id,
             .store_id = intent.store_id,
             .split = reservation,
-        });
+        };
+        var raw = try store.quepaxaReplicaAdmissionJson(a, group, request);
+        // A published restore retains its original bootstrap identity. Only
+        // retry a negative source lookup, never a private split destination.
+        if (reservation == null and std.mem.eql(u8, raw, "null")) {
+            request.restore = true;
+            raw = try store.quepaxaReplicaAdmissionJson(a, group, request);
+        }
         if (try std.json.parseFromSliceLeaky(?placement.Admission, a, raw, .{})) |admission| {
+            if (request.restore and !(admission.restore_owner orelse continue).published) continue;
             if (admission.successor) |successor| {
                 if (reservation != null or !admission.genesis.matchesSuccessorPlacement(intent)) continue;
                 return .{ .genesis = admission.genesis, .source_epoch = successor.ready.predecessor_epoch + 1 };

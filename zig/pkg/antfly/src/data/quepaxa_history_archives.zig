@@ -62,7 +62,14 @@ const TransferAudit = struct {
 
 const directory = "quepaxa-history-archives";
 const manifest_name = "archive.v1.json";
+const staging_prefix = ".pending-";
+pub const reclaimed_prefix = ".reclaimed-";
 const wal_name = voter_wal.wal_name;
+
+pub const SnapshotSource = union(enum) {
+    mounted,
+    pinned: ?*const Checkpoint.NativeSnapshotPin,
+};
 
 pub fn retiredWalName(buf: []u8, cut: qp.membership.Anchor) ![]const u8 {
     const digest = std.fmt.bytesToHex(cut.hash, .lower);
@@ -107,8 +114,49 @@ pub fn catalogPath(a: std.mem.Allocator, root: []const u8, catalog: CatalogIdent
     return std.fs.path.join(a, &.{ root, directory, &incarnation });
 }
 
-fn nameFor(buf: []u8, group: u64, epoch: u64) ![]const u8 {
+pub fn nameFor(buf: []u8, group: u64, epoch: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "{d}-{d}", .{ group, epoch });
+}
+
+fn isPrivateArchiveName(name: []const u8) bool {
+    const suffix = if (std.mem.startsWith(u8, name, staging_prefix))
+        name[staging_prefix.len..]
+    else if (std.mem.startsWith(u8, name, reclaimed_prefix))
+        name[reclaimed_prefix.len..]
+    else
+        return false;
+    const separator = std.mem.indexOfScalar(u8, suffix, '-') orelse return false;
+    const group = std.fmt.parseInt(u64, suffix[0..separator], 10) catch return false;
+    const epoch = std.fmt.parseInt(u64, suffix[separator + 1 ..], 10) catch return false;
+    var canonical: [48]u8 = undefined;
+    return std.mem.eql(u8, suffix, nameFor(&canonical, group, epoch) catch unreachable);
+}
+
+/// Settle published renames and reclaim interrupted publications and removals.
+/// Staging directories never own the only copy. Reclaimed directories were
+/// renamed only after a later catalog activation displaced their successor.
+pub fn settlePublications(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+    const lock = try replica_root.lockReplica(io, dir);
+    defer lock.close(io);
+    try fs.syncDirectoryHandlePortable(io, dir);
+
+    var pending: std.ArrayList([]u8) = .empty;
+    defer {
+        for (pending.items) |name| a.free(name);
+        pending.deinit(a);
+    }
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .directory or !isPrivateArchiveName(entry.name)) continue;
+        try pending.ensureUnusedCapacity(a, 1);
+        pending.appendAssumeCapacity(try a.dupe(u8, entry.name));
+    }
+    for (pending.items) |name| {
+        dir.deleteTree(io, name) catch |err| {
+            std.log.warn("QuePaxa abandoned history archive reclamation failed name={s} err={s}", .{ name, @errorName(err) });
+        };
+    }
+    if (pending.items.len != 0) try fs.syncDirectoryHandlePortable(io, dir);
 }
 
 /// The archive manifest retains the original roster as an ordered JSON array.
@@ -186,9 +234,10 @@ pub fn Archive(comptime Replica: type) type {
         peer: Peer,
         registration: ?replicas.Router.Registration = null,
 
-        /// Drop only the retired consensus journal. The source enrollment,
-        /// application checkpoint and result journal still belong to this root.
-        pub fn reclaimOriginalWal(self: *Self, a: std.mem.Allocator, path: []const u8) !void {
+        /// Drop the retired consensus journal and redundant transfer images.
+        /// The source enrollment, application checkpoint and result journal
+        /// still belong to this root.
+        pub fn reclaimOriginalRecoveryFiles(self: *Self, a: std.mem.Allocator, path: []const u8) !void {
             const io = self.peer.io;
             try self.peer.mutex.lock(io);
             defer self.peer.mutex.unlock(io);
@@ -209,6 +258,7 @@ pub fn Archive(comptime Replica: type) type {
             };
             defer genesis.deinit();
             if (genesis.pending) return error.InvalidReplicaEnrollment;
+            Replica.reclaimLearnerSource(io, genesis.dir, config.group);
             const source = try SourceWal.open(io, genesis.dir);
             defer source.deinit(io);
             const dir = source.dir;
@@ -217,11 +267,14 @@ pub fn Archive(comptime Replica: type) type {
             const retired = try retiredWalName(&retired_buf, cut);
             const has_original = try directoryExists(io, dir, wal_name);
             const has_retired = try directoryExists(io, dir, retired);
-            if (!has_original and !has_retired) return;
-            if (self.log.compacted_snapshot) |snapshot| {
+            const has_compaction_image = try isRegularFile(io, dir, Peer.compaction_snapshot_name);
+            const has_handoff_image = try isRegularFile(io, dir, Peer.archive_name);
+            if (!has_original and !has_retired and !has_compaction_image and !has_handoff_image) return;
+            const image = if (self.log.compacted_snapshot) |snapshot| verified: {
                 const verified = try verifySnapshot(io, self.dir, &self.log, self.peer.config.key, cut, null);
-                if (!std.meta.eql(verified, snapshot)) return error.WrongApplicationHistory;
-            }
+                if (!std.meta.eql(snapshotAnchor(verified), snapshot)) return error.WrongApplicationHistory;
+                break :verified verified;
+            } else null;
             if (has_original) {
                 if (has_retired) return error.ConflictingRetiredWal;
                 const journal_path = try source.path(a, path);
@@ -238,8 +291,41 @@ pub fn Archive(comptime Replica: type) type {
             // Settle the move before unlinking any segment. A restart can finish
             // deleting a partially reclaimed directory without reopening its WAL.
             try fs.syncDirectoryHandlePortable(io, dir);
-            try dir.deleteTree(io, retired);
+            if (has_compaction_image or has_handoff_image) {
+                // A full-history archive may omit its optional image. Keep the
+                // source package if we cannot verify custody of that image.
+                const verified: ?Snapshot.NativeFile = if (image) |compacted| compacted else verifySnapshot(io, self.dir, &self.log, self.peer.config.key, cut, null) catch |err| switch (err) {
+                    error.FileNotFound => null,
+                    error.Canceled => return err,
+                    else => failed: {
+                        std.log.warn("QuePaxa optional retired snapshot verification failed group_id={d} err={s}", .{ config.group, @errorName(err) });
+                        break :failed null;
+                    },
+                };
+                if (verified) |snapshot| {
+                    if (has_compaction_image) try removeSnapshotCopy(io, dir, Peer.compaction_snapshot_name, snapshot);
+                    if (has_handoff_image) try removeSnapshotCopy(io, dir, Peer.archive_name, snapshot);
+                }
+            }
+            if (has_original or has_retired) try dir.deleteTree(io, retired);
             try fs.syncDirectoryHandlePortable(io, dir);
+        }
+
+        fn isRegularFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !bool {
+            const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return false,
+                else => return err,
+            };
+            return stat.kind == .file;
+        }
+
+        fn removeSnapshotCopy(io: std.Io, dir: std.Io.Dir, name: []const u8, image: Snapshot.NativeFile) !void {
+            const matches = matches: {
+                const candidate = try dir.openFile(io, name, .{ .follow_symlinks = false });
+                defer candidate.close(io);
+                break :matches try image.matchesTrailer(io, candidate);
+            };
+            if (matches) try dir.deleteFile(io, name);
         }
 
         pub fn deinit(self: *Self, a: std.mem.Allocator) void {
@@ -250,7 +336,7 @@ pub fn Archive(comptime Replica: type) type {
             a.destroy(self);
         }
 
-        pub fn open(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8, node: u64, catalog: CatalogIdentity, peer: Peer.Config, executor: @import("../raft/transport/mod.zig").RequestExecutor) !?*Self {
+        pub fn open(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8, node: u64, catalog: CatalogIdentity, peer: Peer.Config, executor: @import("../common/http/mod.zig").RequestExecutor) !?*Self {
             const base = try catalogPath(a, root, catalog);
             defer a.free(base);
             const path = try std.fs.path.join(a, &.{ base, name });
@@ -297,7 +383,7 @@ pub fn Archive(comptime Replica: type) type {
             const package = manifest.snapshot orelse if (transfer != null) manifest.handoff else null;
             if (package) |snapshot| {
                 const verified = try verifySnapshot(io, dir, &log, key, manifest.cut, transfer);
-                if (!std.meta.eql(verified, snapshot)) return error.WrongApplicationHistory;
+                if (!std.meta.eql(snapshotAnchor(verified), snapshot)) return error.WrongApplicationHistory;
             }
             const plan = try log.successorPlanDigest(a) orelse return error.WrongSuccessor;
             if (expected_plan) |expected| if (!std.mem.eql(u8, &expected, &plan)) return error.WrongSuccessor;
@@ -372,7 +458,7 @@ pub fn Archive(comptime Replica: type) type {
 
         /// Recover a sealed predecessor whose server stopped before retiring its
         /// live mount. The active catalog supplies both the cut and the plan digest.
-        pub fn publishRetired(a: std.mem.Allocator, io: std.Io, root: []const u8, source: []const u8, catalog: CatalogIdentity, config: Log.Config, cut: qp.membership.Anchor, plan_digest: [32]u8, peer_config: Peer.Config, transport: @import("../raft/transport/mod.zig").RequestExecutor, name_buf: []u8) !?[]const u8 {
+        pub fn publishRetired(a: std.mem.Allocator, io: std.Io, root: []const u8, source: []const u8, catalog: CatalogIdentity, config: Log.Config, cut: qp.membership.Anchor, plan_digest: [32]u8, peer_config: Peer.Config, transport: @import("../common/http/mod.zig").RequestExecutor, name_buf: []u8) !?[]const u8 {
             const parent = std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(source) orelse ".", .{}) catch |err| switch (err) {
                 error.FileNotFound => return null,
                 else => return err,
@@ -404,7 +490,7 @@ pub fn Archive(comptime Replica: type) type {
             if (!std.meta.eql(cut, (try original.handoffInfo(a)).anchor) or
                 !std.meta.eql(@as(?[32]u8, plan_digest), try original.successorPlanDigest(a))) return error.WrongPredecessorHistory;
             var peer: Peer = .{ .alloc = a, .io = io, .log = &original, .config = peer_config, .transport = transport };
-            return publishWithSnapshotSource(a, io, root, &peer, catalog, name_buf, journal_source.dir);
+            return publishWithSnapshotSource(a, io, root, &peer, catalog, name_buf, journal_source.dir, .{ .pinned = null });
         }
 
         fn recoverSource(a: std.mem.Allocator, journal: *Wal, config: Log.Config, cut: qp.membership.Anchor, key: [32]u8, generation: ?voter_wal.Generation) !Log {
@@ -423,28 +509,32 @@ pub fn Archive(comptime Replica: type) type {
             return true;
         }
 
-        fn verifySnapshot(io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor, transfer: ?*TransferAudit) !qp.membership.Anchor {
+        fn verifySnapshot(io: std.Io, dir: std.Io.Dir, log: *const Log, key: [32]u8, seal: qp.membership.Anchor, transfer: ?*TransferAudit) !Snapshot.NativeFile {
             const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
             const file = try dir.openFile(io, Peer.archive_name, .{ .follow_symlinks = false });
             defer file.close(io);
             const initial = if (transfer != null) try file.stat(io) else undefined;
             const image = try Snapshot.openNativeFile(io, file, key, log.config.incarnation, limit);
             try Checkpoint.verifySnapshotCut(log, image.cut, seal.index);
-            try Results.verifySnapshotFile(log, image.cut.index, io, file, image.results_offset, image.results_len, rejection);
+            try Results.verifySnapshotFile(log, image.cut.index, io, file, image.results_offset, image.results_len, image.results_encoding, rejection);
             if (transfer) |audit_context| {
                 try audit_context.verify(io, file, image, log.config.epoch);
                 if (!sameFile(initial, try dir.statFile(io, Peer.archive_name, .{ .follow_symlinks = false }))) return error.SourceFileChanged;
             }
+            return image;
+        }
+
+        fn snapshotAnchor(image: Snapshot.NativeFile) qp.membership.Anchor {
             return .{ .index = image.cut.index, .hash = image.cut.prefix };
         }
 
-        pub fn publish(a: std.mem.Allocator, io: std.Io, root: []const u8, replica: *Replica, catalog: CatalogIdentity, name_buf: []u8) !?[]const u8 {
+        pub fn publish(a: std.mem.Allocator, io: std.Io, root: []const u8, replica: *Replica, catalog: CatalogIdentity, name_buf: []u8, capture: SnapshotSource) !?[]const u8 {
             const source = try SourceWal.open(io, replica.genesis.dir);
             defer source.deinit(io);
-            return publishWithSnapshotSource(a, io, root, &replica.peer, catalog, name_buf, source.dir);
+            return publishWithSnapshotSource(a, io, root, &replica.peer, catalog, name_buf, source.dir, capture);
         }
 
-        fn publishWithSnapshotSource(a: std.mem.Allocator, io: std.Io, root: []const u8, peer: *Peer, catalog: CatalogIdentity, name_buf: []u8, source: ?std.Io.Dir) !?[]const u8 {
+        fn publishWithSnapshotSource(a: std.mem.Allocator, io: std.Io, root: []const u8, peer: *Peer, catalog: CatalogIdentity, name_buf: []u8, source: ?std.Io.Dir, capture: SnapshotSource) !?[]const u8 {
             try peer.mutex.lock(io);
             defer peer.mutex.unlock(io);
             if (peer.log.sealed == null or try peer.log.successorPlanDigest(a) == null) return null;
@@ -468,7 +558,7 @@ pub fn Archive(comptime Replica: type) type {
                 return name;
             } else |err| if (err != error.FileNotFound) return err;
 
-            const staging = try std.fmt.allocPrint(a, ".pending-{s}", .{name});
+            const staging = try std.fmt.allocPrint(a, staging_prefix ++ "{s}", .{name});
             defer a.free(staging);
             // This name is reserved for this publisher while it holds the lock.
             // A crash can leave an unpublished archive under it.
@@ -484,8 +574,8 @@ pub fn Archive(comptime Replica: type) type {
                     try linkSnapshot(io, original, Peer.compaction_snapshot_name, dir)
                 else
                     false;
-                if (!copied) try preserveSnapshot(a, io, peer, source, dir);
-                manifest.snapshot = try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut, null);
+                if (!copied) try preserveSnapshot(a, io, peer, source, dir, capture);
+                manifest.snapshot = snapshotAnchor(try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut, null));
             }
             {
                 const journal_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}/{s}", .{ base, staging, wal_name }, 0);
@@ -498,11 +588,11 @@ pub fn Archive(comptime Replica: type) type {
                     try peer.log.writeSealedArchive(a, &journal);
                 }
             }
-            if (manifest.snapshot == null) preserveSnapshot(a, io, peer, source, dir) catch |err| {
+            if (manifest.snapshot == null) preserveSnapshot(a, io, peer, source, dir, capture) catch |err| {
                 std.log.warn("QuePaxa retired snapshot publication failed group_id={d} err={s}", .{ manifest.config.group, @errorName(err) });
             };
             if (manifest.snapshot == null and try hasPackage(io, dir)) {
-                manifest.handoff = try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut, null);
+                manifest.handoff = snapshotAnchor(try verifySnapshot(io, dir, peer.log, peer.config.key, manifest.cut, null));
             }
             const encoded = try std.json.Stringify.valueAlloc(a, manifest, .{ .emit_null_optional_fields = false });
             defer a.free(encoded);
@@ -525,11 +615,15 @@ pub fn Archive(comptime Replica: type) type {
         }
 
         /// Hand off custody of the immutable package along with the consensus history.
-        fn preserveSnapshot(a: std.mem.Allocator, io: std.Io, peer: *Peer, source: ?std.Io.Dir, destination: std.Io.Dir) !void {
+        fn preserveSnapshot(a: std.mem.Allocator, io: std.Io, peer: *Peer, source: ?std.Io.Dir, destination: std.Io.Dir, capture: SnapshotSource) !void {
             if (source) |dir| if (try linkSnapshot(io, dir, Peer.archive_name, destination)) return;
             const limit = Log.PeerProtocol.max_handoff_snapshot_bytes;
-            const pin = (try peer.pinSealedApplication(a, limit)) orelse return;
-            defer pin.deinit();
+            const owned = if (capture == .mounted) try peer.pinSealedApplication(a, limit) else null;
+            defer if (owned) |pin| pin.deinit();
+            const pin = switch (capture) {
+                .mounted => if (owned) |*pin| pin else return,
+                .pinned => |pin| pin orelse return,
+            };
             const scratch_name = Peer.archive_name ++ ".partial";
             const file = try destination.createFile(io, scratch_name, .{ .read = true, .exclusive = true });
             defer file.close(io);
