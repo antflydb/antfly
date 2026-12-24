@@ -3851,6 +3851,119 @@ has them. Which boundaries of a layer can go without changing a bit:
 The two foldable boundaries are about 0.26 ms, 2% of a token and level
 with llama.cpp, not the 3% ahead asked for.
 
+### A4B's long request and E2B's image request by stage, 2026-12-24
+
+The same host and method, the tree at b3f80ba22a (ReleaseFast builds for
+the tables, a Debug build for device traces; device times are the same
+in both).
+
+**A4B, 3,486 prompt tokens.** llama.cpp's fast state came back: of four
+servers, two started before one of ours and two after it, three ran
+3,362 to 3,397 ms a request at the median and one 3,487, and four more
+the next hour 3,385 to 3,395. Stages in that state against ours (ms,
+load average 3 to 15):
+
+| | Prompt or prefill | Decode | Total |
+|---|---|---|---|
+| Ours | 2,905 to 2,915 | 656 to 700 (59 steps) | 3,561 to 3,614 |
+| llama.cpp | 2,731 to 2,756 | 609 to 637 (61 tokens) | 3,341 to 3,400 |
+
+Three quarters of the difference is prefill and the rest is the decode
+step at this length (11.1 ms against 10.2 to 10.6).
+
+The served prefill is four frames, and the device is busy for all of it
+(701, 737, 751 and 702 ms on the device against 2,905 to 2,915 of wall).
+One frame by kernel, an encoder each
+(`ANTFLY_METAL_DISABLE_PLANNED_ENCODER_COALESCING=1`), 745 ms:
+
+| Kernel | ms | Calls | Rate |
+|---|---|---|---|
+| `antfly_q4_0_linear_mm_sg_aligned` (q, output, dense gate, up, down) | 225 | 154 | 9.8 TFLOPS |
+| `q4_0_f32_routed_projection_32x64` and `_16x64`, short pair and projection | 185 | 180 | 9.5 |
+| `q4_0_f32_ordered_pair_4x32` (K and V) | 98 | 24 | 5.0 |
+| `q4_0_f32_grouped_projection_32x64` and `_16x64` | 84 | 60 | 9.5 |
+| `antfly_prefill_attention_dsplit_hd256` | 55 | 25 | |
+| `antfly_prefill_attention_dsplit_hd512` (25 to 50 by frame) | 25 | 5 | |
+| `antfly_apply_rms_norm_rows` | 31 | 239 | |
+| everything else (elementwise, scatter, routing) | 42 | | |
+
+The matrix kernels run at the rate llama.cpp's do. The K/V pair is the
+one projection at half of it, because it keeps F32 activations and the
+one-row kernel's order of sums.
+
+`q4_0_f32_dense_pair_f32_tile_32x64` (`lib/tile`,
+`grouped_q4_0_projection.zig`) is the matrix pair with both operands
+staged as F32: the activations are not rounded, and a weight is its
+4-bit value times the block's F16 scale, which F32 holds exactly. Only
+the order of the F32 sums differs from the ordered pair. The four frames
+take 653, 692, 707 and 664 ms (172 ms less, the same as the F16 tile),
+the request 3,441 to 3,444 ms against 3,606 to 3,613, and the image
+request 972 to 973 against 980 to 983. It still moves greedy tokens that
+two candidates nearly tie for: the ids are the same as before on the
+short, long and image requests (13 prompts each) and on five raw prompts
+through the CLI, and differ on a 1,074-token served prompt and on the
+raw 2,990-token prompt at its tenth token (there it gives the F16
+tile's ids, which Prefill kernels records as the eager mode's and
+llama.cpp's). So it is off
+unless `ANTFLY_INFERENCE_METAL_Q4_PAIR_F32_TILE=1`, for chunks of 128
+rows and more, and the ordered pair stays the default. With it the long
+request would still be 1.5% behind (3,441 to 3,444 against 3,385 to
+3,395). It holds no memory of its own (24 KiB of threadgroup scratch).
+Test: "metal_compute: Q4_0 F32-tile pair sums unrounded activations".
+
+The decode step at this length is 10.9 to 11.0 ms on the device against
+9.3 to 9.6 after a short prompt, and the difference is attention: 2.06
+ms a token in 30 stage and reduce pairs against 0.55. A token reads 353
+MB of F16 keys and values (25 layers of 1,024 keys, five of 3,486), 235
+GB/s over what the short step costs. The split portfolio has nothing
+better. Sixty tokens decode in 689 to 699 ms as shipped; with
+`ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT` at s8, s16, s24 and s32
+in 755 to 762, 713 to 714, 699 to 700 and 690 to 696, and with
+`..._SWA_VARIANT` in 729 to 730, 697 to 704, 693 to 697 and 692 to 693,
+the same ids every time.
+
+**E2B, image.** In a quiet hour llama.cpp took 405 to 407 ms (prompt
+evaluation with the tower 192.5, 32 tokens in 210) and ours 412 (image
+stage 157, prefill 47, 31 steps in 205 to 207); in the table below 417
+and 424. The device runs the tower for 141 ms (16 frames of 8.82, the
+first no slower than the rest in a ReleaseFast build) and the prefill
+for 44.7; the other 18.6 ms of the first 204 it is idle
+(`ANTFLY_METAL_TRACE_COMMAND_BUFFERS=1`, ReleaseFast):
+
+| Where | ms | What runs |
+|---|---|---|
+| before the first command buffer | 5.3 | PNG decode, resize and patch rows on the host |
+| ten synchronous command buffers | 5.4 | pixel uploads, patch projection (1.5 on the device), two position gathers and adds, each waited for |
+| the first tower frame's scheduling | 2.8 | the kernel wiring the frame's scratch (the later frames' 3.2 ms each overlap the frame ahead) |
+| tower end to prefill start | 4.0 | the wait returning, the projector's release, three synchronous token-embedding buffers, encoding the prefill frame |
+| prefill end to the first decode frame | 1.1 | |
+
+Nothing here was changed. The projector's release is not the 3 to 5 ms
+the Debug ticks suggested (everything between the tower and the first
+embedding buffer is 2 ms). Leading needs the setup buffers encoded into
+the first tower frame and the prefill frame encoded behind the tower's
+last one, which crosses the media stage and the prefill stage; the host
+part alone (threaded resize) is 1 to 2 ms.
+
+HTTP round trips (ms, median of ten after three warm-ups, one server at
+a time in the order before, after, llama.cpp, llama.cpp, after, before,
+then the F32 tile; load average 2.3 to 4.2). "Before" is the build the
+memory rows were timed on, which predates the idle-prefill defaults, so
+its E4B rows are not this tree's; "after" is this tree with its
+defaults, which run the same kernels as before.
+
+| Request | Before | After | F32 tile | llama.cpp |
+|---------|--------|-------|----------|-----------|
+| A4B, 25 tokens | 676.0, 683.5 | 678.5, 682.0 | 681.0, 682.0 | 683.0, 682.0, 683.0, 683.0 |
+| A4B, 3,487 tokens | 3,606, 3,613 | 3,610, 3,613 | 3,444, 3,441 | 3,394.5, 3,385, 3,389, 3,391.5 |
+| A4B, image | 980.5, 983.0 | 982.0, 982.0 | 973.0, 972.0 | 1,058, 1,058, 1,058, 1,059.5 |
+| E2B, image | 424.0, 424.0 | 424.0, 424.0 | 424.5 | 417.0, 417.0 |
+| E4B, image | 694.0, 693.0 | 693.0, 694.0 | 695.0 | 677.0, 678.0 |
+
+A4B's footprint after the long phase and its peak (MB): 2,878 to 2,913 /
+3,205 to 3,248 before, 2,920 to 3,153 / 3,247 to 3,306 after, 2,920 to
+2,923 / 3,247 to 3,250 with the F32 tile; llama.cpp 10 GB.
+
 ## Not done
 
 - **Memory on Metal against the references** (see Process memory
@@ -3978,7 +4091,12 @@ with llama.cpp, not the 3% ahead asked for.
   about 2 ms of waiting between them; see Where an E4B decode step
   spends its device time), E2B's image
   request 1%, all on a device-bound decode step or host work around the
-  vision tower.
+  vision tower. A4B's long request is 6% behind llama.cpp's fast state
+  and 1.5% with the opt-in F32-tile K/V pair, which changes greedy ids
+  on some prompts; the rest is prefill attention and norms and the
+  decode step's attention at 3,486 keys. E2B's image request has 18.6 ms
+  of idle device around the tower, itemized in A4B's long request and
+  E2B's image request by stage.
 - **Resident models.** Qwen4's single-token decode runs through a plan
   (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
   request registers its step with `CudaCompute` and the plan calls its 42
