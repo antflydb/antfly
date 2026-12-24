@@ -3405,7 +3405,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .replay = if (replay_append) |entry| .{ .sequence = entry.sequence, .payload = entry.payload } else null,
                         .expected_intent_revision = resolution.expected_intent_revision,
                         .known_intent_keys = resolution.intent_keys,
-                        .skip_all_intent_application = relationalColumns(self) != null,
+                        // Retire the prepared lock atomically with the receipt.
+                        // A seed-only participant owns no primary-row change.
+                        .skip_all_intent_application = repair_packet or relationalColumns(self) != null,
                         .completion_writes = if (ordered_apply_receipt_write) |write| &.{write} else &.{},
                         .resolved_participant = resolution.resolved_participant,
                     },

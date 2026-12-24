@@ -690,7 +690,76 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert server.stats()["png_requests"] == reads
     assert wait_until(searchable, timeout_s=30)
     assert after.json() == source.json()
+    rerun = stateful_api._request("GET", source_path)
+    # A full reprocess can assign a fresh source version. Each reviewer
+    # must bind the version actually observed after that operation.
+    version = rerun.headers["X-Antfly-Version"]
+    assert rerun.json() == source.json()
+    assert published()["source_fingerprint"] == guard["source_fingerprint"]
     rejected()
+
+    # Two independent reviewers, with different journal keys, can race on
+    # the same generation. The source version alone cannot arbitrate them.
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import deepcopy
+    from threading import Barrier
+
+    guard["generation"] = generation + 2
+    edit["text_sha256"] = sha256(edit["text"].encode()).hexdigest()
+    del transform["expected_version"]
+    ready = Barrier(2)
+
+    def submit(letter):
+        op = deepcopy(transform)
+        candidate = op["operations"][0]["value"]["value"]["units"][0]["transcript"]
+        candidate.update(
+            event=letter * 64, text="second" + letter + "\n" + edit["text"]
+        )
+        body = {
+            "tables": {
+                table: {"transforms": [op]},
+                journal: {"inserts": {letter: {"id": candidate["event"]}}},
+            },
+            "sync_level": "write",
+            "read_set": [
+                {"table": table, "key": "pdf", "version": version},
+                {"table": journal, "key": letter, "version": "0"},
+            ],
+        }
+        # The fixture's shared session serializes requests.
+        ready.wait(timeout=10)
+        reply = requests.post(
+            stateful_api.url + "/transactions/commit",
+            headers=dict(stateful_api.s.headers),
+            json=body,
+            timeout=30,
+        )
+        return letter, candidate, reply
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, ("c", "d")))
+    winners = [
+        (key, proposal)
+        for key, proposal, response in results
+        if response.ok and response.json().get("status") == "committed"
+    ]
+    assert len(winners) == 1, [response.text[:300] for _, _, response in results]
+    winner, accepted = winners[0]
+    for key, _, response in results:
+        decision = stateful_api._request("GET", f"/tables/{journal}/documents/{key}")
+        if key == winner:
+            assert decision.json()["id"] == accepted["event"]
+        else:
+            assert decision.status_code == 404
+            assert response.status_code < 500, response.text[:300]
+    assert wait_until(
+        lambda: published().get("generation") == generation + 3, timeout_s=60
+    ), stateful_api.debug_logs()[-4000:]
+    assert page()["text"] == accepted["text"]
+    assert (
+        stateful_api._request("GET", source_path).headers["X-Antfly-Version"] == version
+    )
+    assert server.stats()["png_requests"] == reads
 
 
 def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
