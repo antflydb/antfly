@@ -92,12 +92,14 @@ with pytest.MonkeyPatch.context() as patch:
         Shard as QuePaxaShard,
         reconcile_activation,
         reconcile_activation_chain,
+        reconcile_pending,
     )
     from recovery.replica_roster import (
         LiveReplicaOwners,
         VoterReportsPending,
         PLACEMENT_FORMAT,
         placement_digest,
+        raft_bootstrap_placement,
         stable_catalog_placements,
         stable_voter_reports,
     )
@@ -7451,6 +7453,81 @@ def _run_vector_replacement(
     record_volume_evidence(request)
 
 
+def _restart_pending_handoff(
+    cluster, group, epoch, spare, url, offline, current, leaving, roots, application
+):
+    """Keep the incoming voter offline while the catalog recovers its reservation."""
+    query = {"group": group, "predecessor_epoch": epoch}
+
+    def raft_pending():
+        reports = {}
+        for index in range(len(cluster.metadata_admin_urls)):
+            response = cluster.metadata_snapshot_response(index, request_timeout_s=5)
+            if response.status_code == 503:
+                return None
+            snapshot = _check_response(response)
+            placements = [
+                i
+                for i in snapshot["placement_intents"]
+                if int(i["record"]["group_id"]) == group
+            ]
+            if not any(int(i["record"]["local_node_id"]) == spare for i in placements):
+                return None
+            assert not _raft_roster_applied(
+                snapshot, {group: current - {leaving} | {spare}}
+            )
+            reports[str(index + 1)] = snapshot
+        return raft_bootstrap_placement(
+            reports,
+            [1, 2, 3],
+            group=group,
+            predecessor=current,
+            successor=current - {leaving} | {spare},
+        )
+
+    def quepaxa_pending():
+        records = {}
+        for node, voter in enumerate(cluster.metadata_admin_urls, 1):
+            record = records[str(node)] = {}
+            for name, operation, fields in (
+                ("plan", "quepaxa_successor_plan", query),
+                ("ready", "quepaxa_successor_ready_cut", query),
+                ("active", "quepaxa_successor_ready_cut", dict(query, active=True)),
+            ):
+                response = cluster._admin_catalog(voter, {operation: fields})
+                if response.status_code == 503:
+                    return None
+                response.raise_for_status()
+                record[name] = response.json()
+                if name == "plan" and record[name] is None:
+                    return None
+        digest = reconcile_pending(
+            records,
+            [1, 2, 3],
+            incarnation=cluster.catalog_incarnation,
+            shard=QuePaxaShard(group, application, epoch),
+            predecessor={n: roots[n] for n in current},
+            successor={n: roots[n] for n in current - {leaving} | {spare}},
+        )
+        status = requests.get(url, headers=internal_service_headers(), timeout=5)
+        if status.status_code == 503:
+            return None
+        assert _check_response(status)["safe_to_terminate"] is False
+        return digest
+
+    pending = quepaxa_pending if cluster.backend == "quepaxa" else raft_pending
+    admitted = wait_until(pending, timeout_s=45)
+    assert admitted, cluster.debug_logs()
+    for proc in cluster.metadata_procs:
+        proc.kill()
+    for proc in cluster.metadata_procs:
+        proc.wait(timeout=10)
+    cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+    assert wait_until(pending, timeout_s=45) == admitted, cluster.debug_logs()
+    cluster.restart_crashed_nodes(metadata=False, indices=[n - 4 for n in offline])
+    return admitted
+
+
 def _replace_vector_voter(
     cluster, session, provider, chunked, outage, disks, *, chained
 ):
@@ -7561,6 +7638,10 @@ def _replace_vector_voter(
         return pending
 
     if chained:
+        (catalog_id,) = {
+            s["status"]["metadata_incarnation"] for s in cluster.last_metadata_snapshots
+        }
+        assert catalog_id
         quepaxa = cluster.backend == "quepaxa"
         roots = cluster._replacement_roots(cluster.data_node_ids)
         current = original
@@ -7575,6 +7656,19 @@ def _replace_vector_voter(
             )
             assert coordinator, cluster.debug_logs()
             url = f"{cluster.metadata_admin_urls[coordinator - 1]}/internal/v1/nodes/{leaving}/shutdown"
+            interrupt = epoch == 2
+            if interrupt:
+                (spare,) = remaining
+                offline = {spare}
+                if quepaxa:
+                    # Leave two predecessor voters online, but only one
+                    # successor. A single missing successor still permits
+                    # a quorum of readiness receipts.
+                    offline.add(min(current - {leaving}))
+                for node in offline:
+                    process = cluster.data_procs[node - 4]
+                    process.kill()
+                    process.wait(timeout=10)
             response = requests.put(
                 url,
                 headers=internal_service_headers(),
@@ -7582,6 +7676,20 @@ def _replace_vector_voter(
                 timeout=10,
             )
             assert response.status_code == 202, response.text
+
+            if interrupt:
+                reserved = _restart_pending_handoff(
+                    cluster,
+                    group,
+                    epoch,
+                    spare,
+                    url,
+                    offline,
+                    current,
+                    leaving,
+                    roots,
+                    retained[0]["shard"].application if quepaxa else None,
+                )
 
             def activated():
                 snapshots = cluster.metadata_snapshots()
@@ -7630,6 +7738,8 @@ def _replace_vector_voter(
                     retained, [1, 2, 3], incarnation=cluster.catalog_incarnation
                 )
                 ready = cuts[-1]
+                if interrupt:
+                    assert bytes(ready["plan_digest"]) == reserved
                 pins = wait_until(
                     partial(_pin_quepaxa_archives, cluster, current, ready),
                     timeout_s=15,
@@ -7682,12 +7792,31 @@ def _replace_vector_voter(
 
         def recovered():
             snapshots = cluster.metadata_snapshots()
-            return snapshots and all(
+            if len(snapshots) != 3 or not all(
                 s
                 and roster(s) == current
                 and stable_voter_reports(s, {group: current}, backend=cluster.backend)
                 for s in snapshots
-            )
+            ):
+                return False
+            catalog = {str(group): {"voters": sorted(map(str, current)), "quorum": 2}}
+            try:
+                assert all(
+                    s["status"]["metadata_incarnation"] == catalog_id for s in snapshots
+                )
+                live = stable_catalog_placements(
+                    catalog_id,
+                    catalog,
+                    snapshots,
+                    backend=cluster.backend,
+                )
+            except VoterReportsPending:
+                return False
+            if not quepaxa:
+                assert live["generations"][str(group)] == {
+                    str(n): reserved[n] for n in current
+                }
+            return True
 
         assert wait_until(recovered, timeout_s=60), cluster.debug_logs()
         if quepaxa:

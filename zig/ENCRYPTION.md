@@ -13039,8 +13039,26 @@ all three metadata processes before recovering the metadata voters and
 the final three data voters. QuePaxa also replayed the retained journals
 from both predecessor epochs in one fleet audit and rechecked both
 activation decisions from all three recovered catalog replicas.
-These were planned removals. The test does not interrupt a joint
-configuration or simulate two simultaneous disk failures.
+The second removal also exercises a catalog crash before the incoming
+voter can finish installation. Raft holds that voter offline and checks
+the [bootstrap placement](../scripts/recovery/replica_roster.py) on all
+three metadata replicas. The outgoing voter is draining, the incoming
+voter is bootstrapping and the two other voters are serving. All four
+store IDs, peer assignments and relocation generations must agree before
+and after catalog restart. After final recovery the test checks the
+original catalog incarnation, all three serving placement generations
+and each voter's applied membership. This phase does not establish a
+committed joint configuration.
+
+QuePaxa keeps the incoming voter and one continuing voter offline.
+Two predecessor voters remain available, but only one successor can
+issue readiness evidence. Each catalog replica must expose the approved
+plan with neither a ready nor an active cut. The recovered reservation
+must have the same digest. The test restarts the missing voters and
+checks the activated plan against that digest. Use the [pending plan
+check](../docs/reference/backup-preflight.md#verify-a-quepaxa-handoff)
+before using the active cut for sealed history replay. The drill retains
+the stopped disks and does not simulate their permanent loss.
 
 The Raft test `test_raft_encrypted_frozen_generation` commits a pgwire
 `COPY FREEZE` after `TRUNCATE`, updates the live rows and stops all voters.

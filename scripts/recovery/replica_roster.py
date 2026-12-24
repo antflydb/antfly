@@ -37,6 +37,77 @@ class VoterReportsPending(ValueError):
     """A complete placement snapshot is missing at least one voter report."""
 
 
+def raft_bootstrap_placement(records, voters, *, group, predecessor, successor):
+    """Pin a one-for-one bootstrap across catalog replicas. Never authorizes removal."""
+
+    def valid_id(value):
+        return type(value) is int and 0 < value < 2**64
+
+    def roster(values):
+        if (
+            not isinstance(values, (list, tuple, set))
+            or not values
+            or not all(map(valid_id, values))
+            or len(set(values)) != len(values)
+        ):
+            raise ValueError("invalid Raft handoff voter list")
+        return set(values)
+
+    old, new = roster(predecessor), roster(successor)
+    if (
+        not valid_id(group)
+        or len(old - new) != 1
+        or len(new - old) != 1
+        or not isinstance(records, dict)
+        or set(records) != {str(v) for v in roster(voters)}
+    ):
+        raise ValueError("expected one Raft replacement and all catalog voters")
+    (incoming,) = new - old
+    (outgoing,) = old - new
+    required = {n: "serving" for n in old & new}
+    required.update({incoming: "bootstrapping", outgoing: "draining"})
+    first = None
+    for snapshot in records.values():
+        if not isinstance(snapshot, dict) or not isinstance(
+            snapshot.get("placement_intents"), list
+        ):
+            raise ValueError("missing Raft placements")
+        generations = {}
+        for intent in snapshot["placement_intents"]:
+            if not isinstance(intent, dict) or not isinstance(
+                intent.get("record"), dict
+            ):
+                raise ValueError("invalid Raft placement")
+            record = intent["record"]
+            if not valid_id(record.get("group_id")):
+                raise ValueError("invalid Raft placement group")
+            if record["group_id"] != group:
+                continue
+            node = record.get("local_node_id")
+            generation = intent.get("relocation_generation")
+            if (
+                not valid_id(node)
+                or node not in required
+                or node in generations
+                or not valid_id(intent.get("store_id"))
+                or intent["store_id"] != node
+                or intent.get("serving_state") != required[node]
+                or type(generation) is not int
+                or not 0 <= generation < 2**64
+                or (node == incoming and not generation)
+                or intent.get("learner_node_ids") != []
+                or roster(intent.get("peer_node_ids")) != old | new
+            ):
+                raise ValueError("unexpected Raft bootstrap assignment")
+            generations[node] = generation
+        if generations.keys() != required.keys() or (
+            first is not None and first != generations
+        ):
+            raise ValueError("missing or inconsistent Raft bootstrap generations")
+        first = generations
+    return first
+
+
 def stable_voter_reports(snapshot, expected, *, backend):
     return _stable_voter_reports(snapshot, expected, backend=backend) is True
 

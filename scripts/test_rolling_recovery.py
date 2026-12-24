@@ -1436,3 +1436,87 @@ def test_placement_schedule_checks_future_generations_before_restart(backend, fa
     else:
         with pytest.raises(ValueError):
             validate()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_catalog",
+        "conflicting_generation",
+        "missing_member",
+        "duplicate_member",
+        "unknown_peer",
+        "duplicate_peer",
+        "serving_replacement",
+        "undrained",
+        "wrong_store",
+        "learner",
+        "missing_generation",
+        "invalid_group",
+        "wrong_direction",
+        "boolean_node",
+    ],
+)
+def test_raft_pending_bootstrap_agrees_before_catalog_restart(fault):
+    from recovery.replica_roster import raft_bootstrap_placement
+
+    snapshot = dict(
+        placement_intents=[
+            dict(
+                record=dict(local_node_id=n, group_id=91),
+                store_id=n,
+                serving_state={6: "draining", 7: "bootstrapping"}.get(n, "serving"),
+                peer_node_ids=[4, 5, 6, 7],
+                learner_node_ids=[],
+                relocation_generation=n - 4,
+            )
+            for n in (4, 5, 6, 7)
+        ]
+    )
+    records = {str(v): deepcopy(snapshot) for v in (1, 2, 3)}
+    rows = records["2"]["placement_intents"]
+    incoming = rows[-1]
+    outgoing = rows[-2]
+    old, new = [4, 5, 6], [4, 5, 7]
+    if fault == "missing_catalog":
+        del records["3"]
+    elif fault == "conflicting_generation":
+        incoming["relocation_generation"] += 1
+    elif fault == "missing_member":
+        rows.pop()
+    elif fault == "duplicate_member":
+        rows.append(incoming)
+    elif fault == "unknown_peer":
+        incoming["peer_node_ids"][-1] = 8
+    elif fault == "duplicate_peer":
+        incoming["peer_node_ids"].append(7)
+    elif fault == "serving_replacement":
+        incoming["serving_state"] = "serving"
+    elif fault == "undrained":
+        outgoing["serving_state"] = "serving"
+    elif fault == "wrong_store":
+        incoming["store_id"] = 6
+    elif fault == "learner":
+        outgoing["learner_node_ids"] = [7]
+    elif fault == "missing_generation":
+        del incoming["relocation_generation"]
+    elif fault == "invalid_group":
+        incoming["record"]["group_id"] = True
+    elif fault == "wrong_direction":
+        old, new = new, old
+    elif fault == "boolean_node":
+        incoming["record"]["local_node_id"] = True
+    rows.reverse()
+    incoming["peer_node_ids"].reverse()
+
+    def observe():
+        return raft_bootstrap_placement(
+            records, [1, 2, 3], group=91, predecessor=old, successor=new
+        )
+
+    if fault:
+        with pytest.raises(ValueError):
+            observe()
+    else:
+        assert observe() == {4: 0, 5: 1, 6: 2, 7: 3}
