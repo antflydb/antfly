@@ -4389,6 +4389,123 @@ fn chainedLayerFits(cfg: Config, patches: usize, batch: usize) !bool {
     return scratch <= chained_layer_scratch_limit;
 }
 
+fn deferTowerFrameWait(cb: *const ComputeBackend) bool {
+    if (comptime !@import("build_options").enable_metal) return false;
+    return @import("../ops/metal_compute.zig").MetalCompute.deferSubmittedFrameWait(cb);
+}
+
+/// Whether a tower runs as chained one-layer frames, as far as the request
+/// decides it: the runtime's frame state is the caller's to check.
+fn chainedTowerSelected(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config, patches: usize, batch: usize) !bool {
+    if (cb.kind() != .metal or store.gguf == null or store.metalDiffusionSource()) return false;
+    // A tower that groups its own frames is not chained.
+    if (cfg.embedding_gemma2_f32_attention and platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null) return false;
+    return try chainedLayerFits(cfg, patches, batch) and
+        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
+        platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD", true) and
+        !platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE");
+}
+
+/// The first frame of a chained tower, opened before the patch projection
+/// and the position rows so that they are encoded into it. Each of them was
+/// a command buffer the host waited for (ten for one image), with the device
+/// idle between them. `ANTFLY_METAL_GEMMA4_VISION_LEAD_FRAME=0` leaves them
+/// outside the frame.
+const TowerLead = struct {
+    frame: Submission,
+
+    fn begin(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config, geometry: Geometry, batch: usize) !TowerLead {
+        var lead = TowerLead{ .frame = .{ .backend = cb } };
+        if (!try chainedTowerSelected(cb, store, cfg, geometry.grid_x * geometry.grid_y, batch) or
+            !platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_LEAD_FRAME", true) or
+            cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame() or
+            !cb.decoderRuntimeSetPipelinedFrames(true)) return lead;
+        errdefer _ = cb.decoderRuntimeSetPipelinedFrames(false);
+        lead.frame = try Submission.beginPipelined(cb);
+        if (!lead.frame.owns) _ = cb.decoderRuntimeSetPipelinedFrames(false);
+        return lead;
+    }
+
+    /// The tower takes the open frame as its first layer's.
+    fn take(self: *TowerLead) Submission {
+        const frame = self.frame;
+        self.frame = .{ .backend = frame.backend };
+        return frame;
+    }
+
+    /// Cancel a frame the tower never took.
+    fn deinit(self: *TowerLead) void {
+        if (!self.frame.owns) return;
+        const cb = self.frame.backend;
+        self.frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
+        _ = cb.decoderRuntimeSetPipelinedFrames(false);
+    }
+};
+
+test "a tower lead frame is cancelled once unless the tower takes it" {
+    const Probe = struct {
+        active: bool = false,
+        pipelined: bool = false,
+        starts: usize = 0,
+        cancels: usize = 0,
+        fn begin(ptr: *anyopaque) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.starts += 1;
+            self.active = true;
+            return true;
+        }
+        fn activeFrame(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.active;
+        }
+        fn submittedFrame(_: *anyopaque) bool {
+            return false;
+        }
+        fn submit(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.active = false;
+        }
+        fn wait(_: *anyopaque) !void {}
+        fn cancel(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.cancels += 1;
+            self.active = false;
+        }
+        fn setPipelined(ptr: *anyopaque, enabled: bool) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.pipelined = enabled;
+            return true;
+        }
+    };
+    var probe = Probe{};
+    var table: ComputeBackend.VTable = undefined;
+    table.regions = .{ .commands = .{ .beginFrame = Probe.begin, .hasActiveFrame = Probe.activeFrame, .submitAndWaitFrame = Probe.submit, .submitFrame = Probe.submit, .waitSubmittedFrame = Probe.wait, .hasSubmittedFrame = Probe.submittedFrame, .cancelFrame = Probe.cancel, .setPipelinedFrames = Probe.setPipelined } };
+    const backend = ComputeBackend{ .ptr = &probe, .vtable = &table };
+
+    // A setup failure before the tower: the frame is cancelled and frames
+    // stop being pipelined.
+    probe.pipelined = true;
+    var abandoned = TowerLead{ .frame = try Submission.beginPipelined(&backend) };
+    try std.testing.expect(abandoned.frame.owns and probe.active);
+    abandoned.deinit();
+    abandoned.deinit();
+    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
+    try std.testing.expect(!probe.active and !probe.pipelined);
+
+    // The tower takes the frame: the lead has nothing left to cancel, and
+    // the pipelined setting is the tower's to clear.
+    probe.pipelined = true;
+    var taken = TowerLead{ .frame = try Submission.beginPipelined(&backend) };
+    var frame = taken.take();
+    try std.testing.expect(frame.owns and !taken.frame.owns);
+    taken.deinit();
+    try std.testing.expectEqual(@as(usize, 1), probe.cancels);
+    try std.testing.expect(probe.active and probe.pipelined);
+    try frame.finish();
+    try std.testing.expect(!probe.active);
+    try std.testing.expectEqual(@as(usize, 2), probe.starts);
+}
+
 test "a queued vision layer is bounded by its scratch estimate" {
     // The 768-wide, 12-head generation tower at its largest image.
     var cfg = embeddingGemma2ImageConfig();
@@ -4814,8 +4931,10 @@ fn encodePreparedImageBatchResident(cb: *const ComputeBackend, allocator: std.me
         if (!std.meta.eql(geometry, item.geometry) or item.pixels.len != pixel_count) return error.IncompatibleImageBatch;
         @memcpy(pixel_values[b * pixel_count ..][0..pixel_count], item.pixels);
     }
+    var lead = try TowerLead.begin(cb, store, cfg, geometry, batch);
+    defer lead.deinit();
     const hidden = try patchEmbedBatchTensor(cb, allocator, store, cfg, pixel_values, geometry, batch);
-    return encodeVisionHiddenResident(cb, allocator, store, cfg, hidden, geometry, batch);
+    return encodeVisionHiddenResidentLed(cb, allocator, store, cfg, hidden, geometry, batch, &lead);
 }
 
 /// One bounded patch matrix. CUDA writes final row spans; Metal imports a
@@ -4925,6 +5044,10 @@ fn diffusionVisionTestStage(cb: *const ComputeBackend, a: std.mem.Allocator, sto
 }
 
 fn encodeVisionHiddenResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize) !ResidentImage {
+    return encodeVisionHiddenResidentLed(cb, allocator, store, cfg, input, geometry, batch, null);
+}
+
+fn encodeVisionHiddenResidentLed(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize, lead: ?*TowerLead) !ResidentImage {
     var hidden = input;
     var hidden_live = true;
     errdefer if (hidden_live) cb.free(hidden);
@@ -4937,16 +5060,20 @@ fn encodeVisionHiddenResident(cb: *const ComputeBackend, allocator: std.mem.Allo
 
     try diffusionVisionTestStage(cb, allocator, store, "positioned", hidden);
     hidden_live = false;
-    return encodePositionedBatchResident(cb, allocator, store, cfg, hidden, geometry, batch);
+    return encodePositionedBatchResidentLed(cb, allocator, store, cfg, hidden, geometry, batch, null, lead);
 }
 
 fn encodePositionedBatchResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     return encodePositionedBatchResidentInto(cb, allocator, store, cfg, positioned, geometry, batch, null);
 }
 
+fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT) !ResidentImage {
+    return encodePositionedBatchResidentLed(cb, allocator, store, cfg, positioned, geometry, batch, output, null);
+}
+
 const AxialRotaryTables = @import("diffusion_gemma_vision.zig").AxialRotaryTables;
 
-fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT) !ResidentImage {
+fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize, output: ?CT, lead: ?*TowerLead) !ResidentImage {
     var hidden = positioned;
     var hidden_live = true;
     errdefer if (hidden_live) cb.free(hidden);
@@ -4984,7 +5111,10 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
 
     // Group only our own frames. External frame owners keep their lifetime
     // boundary; stage diagnostics keep their synchronized per-layer behavior.
-    const can_group = cb.kind() == .metal and !store.metalDiffusionSource() and cfg.embedding_gemma2_f32_attention and
+    // A lead frame is this tower's own: it opened as the chained tower's
+    // first frame before the patch projection.
+    const led = if (lead) |open| open.frame.owns else false;
+    const can_group = !led and cb.kind() == .metal and !store.metalDiffusionSource() and cfg.embedding_gemma2_f32_attention and
         !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
         platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null and
         !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame();
@@ -5005,15 +5135,18 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     // `chained_layer_scratch_limit` keeps the wait.
     // ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD=0 restores the wait; the
     // profile needs it, because it flushes at every phase.
-    const chained = !can_group and cb.kind() == .metal and store.gguf != null and !store.metalDiffusionSource() and
-        try chainedLayerFits(cfg, geometry.grid_x * geometry.grid_y, batch) and
-        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD", true) and
-        !platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE") and
+    const chained = led or (!can_group and try chainedTowerSelected(cb, store, cfg, geometry.grid_x * geometry.grid_y, batch) and
         !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame() and
-        cb.decoderRuntimeSetPipelinedFrames(true);
+        cb.decoderRuntimeSetPipelinedFrames(true));
+    // Rows that stay on the device need no wait before this returns. The
+    // last layer's frame then stays open for the pooling and projection, so
+    // one frame is left in flight; the caller's host work runs under it, and
+    // the next frame's submit (or the next command buffer that reads the
+    // rows) waits for it. ANTFLY_METAL_GEMMA4_VISION_DEFER_WAIT=0 keeps the
+    // last layer and the projection as two frames and waits for both.
+    const defer_tail = chained and output == null and platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_DEFER_WAIT", true);
     const started = platform.time.monotonicNs();
-    var frame: Submission = .{ .backend = cb };
+    var frame: Submission = if (led) lead.?.take() else .{ .backend = cb };
     var pending: PendingSubmission = .{ .backend = cb };
     defer {
         frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
@@ -5049,8 +5182,11 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
             if (frame.owns and ((layer + 1) % group == 0 or layer + 1 == cfg.block_count)) {
                 if (chained) cb.decoderRuntimeStreamFrameAhead();
                 // A chained tower's last layer stays in flight under the
-                // pooling and projection that follow it.
-                if (chained or (pipeline and layer + 1 < cfg.block_count)) {
+                // pooling and projection that follow it: streamed and still
+                // open when they share its frame, submitted otherwise.
+                if (defer_tail and layer + 1 == cfg.block_count) {
+                    // Streamed above; the projection is encoded behind it.
+                } else if (chained or (pipeline and layer + 1 < cfg.block_count)) {
                     try frame.submitWithActivationViews(&pending);
                 } else {
                     try pending.wait();
@@ -5070,7 +5206,11 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         }
     }
     if (can_group and !pipeline) policy.layerCompleted(@intCast(geometry.width), @intCast(geometry.height), batch, group, cfg.block_count, platform.time.monotonicNs() - started);
-    var projector_frame = if (chained) try Submission.beginPipelined(cb) else try beginVisionBoundary(cb, store, cfg);
+    var projector_frame = if (defer_tail and frame.owns) tail: {
+        const open = frame;
+        frame = .{ .backend = cb };
+        break :tail open;
+    } else if (chained) try Submission.beginPipelined(cb) else try beginVisionBoundary(cb, store, cfg);
     defer projector_frame.deinit();
     // Preserve the source GEMM's physical reduction extent until pooling.
     const source_bf16 = store.diffusionSource() or (sourcePixelStorage(cb.kind(), cfg) == .bf16 and sourceSpatialPoolSelected(cb.kind(), cfg, try cb.sourceScalarStorage(.linear)));
@@ -5114,8 +5254,13 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     try diffusionVisionTestStage(cb, allocator, store, "embeddings", projected);
     if (chained) {
         cb.decoderRuntimeStreamFrameAhead();
-        try pending.wait();
-        try projector_frame.finish();
+        if (defer_tail and projector_frame.owns) {
+            try projector_frame.submitWithActivationViews(&pending);
+            if (deferTowerFrameWait(cb)) pending.active = false else try pending.wait();
+        } else {
+            try pending.wait();
+            try projector_frame.finish();
+        }
     } else try projector_frame.finishWithActivationViews();
     if (store.gguf == null) try embeddingGemma2StageTensor(cb, allocator, "image_projected", projected);
 
