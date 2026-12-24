@@ -22,7 +22,7 @@ import re
 
 from recovery.authority import pin_file, read_bytes
 from recovery.evidence import unique_fields
-from recovery.quepaxa import Shard, reconcile_activation
+from recovery.quepaxa import Shard, reconcile_activation_chain
 
 
 def roster(entries):
@@ -59,6 +59,14 @@ def main(argv=None):
             nargs=2,
             metavar=("NODE", "ROOT_ID"),
         )
+    parser.add_argument(
+        "--via",
+        action="append",
+        nargs="+",
+        default=[],
+        metavar="NODE_OR_ROOT",
+        help="One intermediate roster as NODE ROOT pairs. Repeat in epoch order.",
+    )
     args = parser.parse_args(argv)
     try:
         raw = read_bytes(pin_file(args.observations), limit=2 * 1024 * 1024)
@@ -66,17 +74,34 @@ def main(argv=None):
             raise ValueError("catalog observations differ from approved digest")
         if not re.fullmatch("[0-9a-f]{32}", args.incarnation):
             raise ValueError("invalid catalog incarnation")
-        cut = reconcile_activation(
-            json.loads(raw, object_pairs_hook=unique_fields),
+        expected = [roster(args.predecessor)]
+        for members in args.via:
+            if len(members) % 2:
+                raise ValueError("expected paired intermediate voter and root IDs")
+            expected.append(roster(zip(members[::2], members[1::2], strict=True)))
+        expected.append(roster(args.successor))
+        records = json.loads(raw, object_pairs_hook=unique_fields)
+        if not args.via:
+            records = [records]
+        if not isinstance(records, list) or len(records) != len(expected) - 1:
+            raise ValueError("expected one catalog capture for each handoff")
+        group, application, first_epoch = args.shard
+        cuts = reconcile_activation_chain(
+            [
+                dict(
+                    records=item,
+                    shard=Shard(group, application, first_epoch + offset),
+                    predecessor=expected[offset],
+                    successor=expected[offset + 1],
+                )
+                for offset, item in enumerate(records)
+            ],
             args.metadata_voters,
             incarnation=args.incarnation,
-            shard=Shard(*args.shard),
-            predecessor=roster(args.predecessor),
-            successor=roster(args.successor),
         )
     except (ValueError, OSError, RecursionError) as exc:
         parser.error(str(exc))
-    print(json.dumps(cut, sort_keys=True))
+    print(json.dumps(cuts if args.via else cuts[0], sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -179,6 +179,15 @@ def require_ready_cut(ready):
             raise ValueError("invalid QuePaxa history digest")
 
 
+def _root_identity(identities, member, public):
+    root = member["root_incarnation"]
+    identity = (member["node_id"], member["store_id"], root, public)
+    for key in (root, public):
+        if identities.setdefault(key, identity) != identity:
+            raise ValueError("inconsistent QuePaxa physical identity")
+    return identity
+
+
 def successor_digest(plan):
     """Reproduce Plan.digest from metadata/quepaxa_successor_plan.zig for catalog reads."""
     digest = hashlib.sha256(b"antfly-quepaxa-data-successor-plan-v1")
@@ -246,11 +255,7 @@ def successor_digest(plan):
             if store in stores:
                 raise ValueError("duplicate QuePaxa store")
             stores.add(store)
-            physical = member["root_incarnation"]
-            identity = (member["node_id"], store, physical, public)
-            for key in (physical, public):
-                if identities.setdefault(key, identity) != identity:
-                    raise ValueError("inconsistent QuePaxa physical identity")
+            _root_identity(identities, member, public)
     proposal = plan.get("fk_reservation")
     restore = plan.get("restore_reservation")
     if (restore is None) != (plan.get("restore_scope_digest") is None):
@@ -319,6 +324,11 @@ def require_activation(
             members = plan[role]
             if (
                 not isinstance(members, list)
+                or not isinstance(expected, dict)
+                or any(
+                    not _positive(node, 64) or not _positive(root, 128)
+                    for node, root in expected.items()
+                )
                 or len(members) != len(expected)
                 or len(set(expected.values())) != len(expected)
                 or {m["node_id"]: m["root_incarnation"] for m in members} != expected
@@ -348,3 +358,79 @@ def reconcile_activation(records, voters, **placement):
             raise ValueError("metadata voters disagree on QuePaxa activation")
         agreed = cut
     return agreed
+
+
+def _activation_assignment(plan, role, identities):
+    """Compare the ordered serving assignment after successor_digest validated it."""
+
+    def raw(value):
+        # A Zig fixed-size byte array can appear as UTF-8 or JSON octets.
+        return value.encode() if isinstance(value, str) else bytes(value)
+
+    fk = plan.get("fk_reservation")
+    restore = plan.get("restore_reservation")
+    return (
+        plan["table_id"],
+        plan["group"],
+        plan["application"],
+        None
+        if fk is None
+        else (
+            raw(fk["plan_id"]),
+            raw(fk["plan_digest"]),
+            fk["child_table_id"],
+            fk["range_id"],
+        ),
+        None
+        if restore is None
+        else (
+            raw(restore["plan_id"]),
+            raw(restore["plan_digest"]),
+            raw(plan["restore_scope_digest"]),
+        ),
+        tuple(
+            _root_identity(identities, m, raw(m["root_public_key"])) for m in plan[role]
+        ),
+    )
+
+
+def reconcile_activation_chain(handoffs, voters, *, incarnation):
+    """Reconcile a contiguous window of approved handoffs in observation order."""
+    if not isinstance(handoffs, list) or not handoffs:
+        raise ValueError("expected a nonempty QuePaxa activation chain")
+    cuts = []
+    serving = None
+    # A removed root can appear again after several plans. Retain the
+    # root-to-key and key-to-root bindings for the entire approved window.
+    identities = {}
+    for step in handoffs:
+        if (
+            not isinstance(step, dict)
+            or step.keys() != {"records", "shard", "predecessor", "successor"}
+            or not isinstance(step["shard"], Shard)
+        ):
+            raise ValueError("invalid QuePaxa activation step")
+        records = step["records"]
+        cut = reconcile_activation(
+            records,
+            voters,
+            incarnation=incarnation,
+            shard=step["shard"],
+            predecessor=step["predecessor"],
+            successor=step["successor"],
+        )
+        # All catalog voters agreed on the same ready and active cut, and each
+        # response bound its complete plan to the digest in that cut.
+        plan = next(iter(records.values()))["plan"]
+        prior_assignment = _activation_assignment(plan, "predecessor", identities)
+        if cuts:
+            prior = cuts[-1]
+            if cut["predecessor_epoch"] != prior["predecessor_epoch"] + 1:
+                raise ValueError("noncontiguous QuePaxa activation epochs")
+            if cut["cut"]["index"] <= prior["cut"]["index"]:
+                raise ValueError("QuePaxa activation seal did not advance")
+            if prior_assignment != serving:
+                raise ValueError("QuePaxa predecessor differs from serving assignment")
+        serving = _activation_assignment(plan, "successor", identities)
+        cuts.append(cut)
+    return cuts

@@ -326,3 +326,243 @@ def test_local_inventory_reconciles_sealed_voters(pin, fault):
         history["ready"]["cut"]["hash"] = [7] * 32
     with pytest.raises(ValueError, match="conflicting QuePaxa predecessor cuts"):
         validate_collection(copies)
+
+
+def _handoff(epoch, index, prior, next_nodes, *, reservation=None, change=None):
+    from copy import deepcopy
+    from recovery.quepaxa import CATALOG_GROUP, Shard, successor_digest
+
+    def member(node):
+        return dict(
+            node_id=node,
+            store_id=node + 20,
+            root_incarnation=2**100 + node,
+            root_public_key=[node] * 32,
+        )
+
+    plan = dict(
+        metadata_incarnation="a" * 32,
+        metadata_group=CATALOG_GROUP,
+        group=42,
+        application=91,
+        table_id=9,
+        predecessor_epoch=epoch,
+        predecessor=[member(n) for n in prior],
+        successor=[member(n) for n in next_nodes],
+    )
+    proof = dict(plan_id=[1] * 16, plan_digest=[2] * 32)
+    if reservation == "fk":
+        plan["fk_reservation"] = dict(proof, child_table_id=9, range_id=8)
+    if reservation == "restore":
+        plan.update(restore_reservation=proof, restore_scope_digest=[3] * 32)
+    if change:
+        change(plan)
+    ready = dict(
+        group=plan["group"],
+        predecessor_epoch=epoch,
+        plan_digest=list(successor_digest(plan)),
+        cut=dict(index=index, hash=[index] * 32),
+    )
+    item = dict(plan=plan, ready=ready, active=deepcopy(ready))
+    return dict(
+        records={str(v): deepcopy(item) for v in (1, 2, 3)},
+        shard=Shard(plan["group"], plan["application"], epoch),
+        **{
+            role: {m["node_id"]: m["root_incarnation"] for m in plan[role]}
+            for role in ("predecessor", "successor")
+        },
+    )
+
+
+@pytest.mark.parametrize("reservation", [None, "fk", "restore"])
+def test_activation_chain_preserves_physical_assignment(reservation):
+    from recovery.quepaxa import reconcile_activation_chain
+
+    steps = [
+        _handoff(7, 27, [4, 5, 6], [4, 5, 7], reservation=reservation),
+        _handoff(8, 28, [4, 5, 7], [5, 7, 8], reservation=reservation),
+        _handoff(9, 49, [5, 7, 8], [5, 7, 6], reservation=reservation),
+    ]
+    for item in steps[1]["records"].values():
+        # The byte representation can change without changing the plan.
+        plan = item["plan"]
+        plan["predecessor"][0]["root_public_key"] = chr(4) * 32
+        if reservation:
+            plan[reservation + "_reservation"]["plan_id"] = chr(1) * 16
+        item["active"]["cut"]["hash"] = chr(28) * 32
+    assert reconcile_activation_chain(steps, [1, 2, 3], incarnation="a" * 32) == [
+        step["records"]["1"]["ready"] for step in steps
+    ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(epoch=7),
+        dict(epoch=9),
+        dict(index=27),
+        dict(index=26),
+        dict(change=lambda p: p.update(application=92)),
+        dict(change=lambda p: p.update(group=43)),
+        dict(change=lambda p: p.update(table_id=10)),
+        dict(change=lambda p: p["predecessor"].reverse()),
+        dict(change=lambda p: p["predecessor"][0].update(node_id=11)),
+        dict(change=lambda p: p["predecessor"][0].update(store_id=60)),
+        dict(change=lambda p: p["predecessor"][0].update(root_incarnation=12)),
+        dict(change=lambda p: p["predecessor"][0].update(root_public_key=[12] * 32)),
+        dict(reservation=None),
+        dict(change=lambda p: p.update(restore_scope_digest=[12] * 32)),
+        dict(change=lambda p: p["restore_reservation"].update(plan_digest=[12] * 32)),
+    ],
+)
+def test_individually_valid_activations_cannot_splice_unrelated_epochs(change):
+    from recovery.quepaxa import reconcile_activation_chain
+
+    first = _handoff(7, 27, [4, 5, 6], [4, 5, 7], reservation="restore")
+    options = dict(epoch=8, index=28, reservation="restore") | change
+    second = _handoff(prior=[4, 5, 7], next_nodes=[5, 7, 8], **options)
+    assert reconcile_activation_chain([second], [1, 2, 3], incarnation="a" * 32)
+    with pytest.raises(
+        ValueError, match="epochs|seal|serving assignment|physical identity"
+    ):
+        reconcile_activation_chain([first, second], [1, 2, 3], incarnation="a" * 32)
+
+
+def test_activation_chain_requires_complete_votes_at_every_step():
+    from recovery.quepaxa import reconcile_activation_chain
+
+    first = _handoff(1, 4, [4, 5, 6], [4, 5, 7], reservation="fk")
+    second = _handoff(2, 5, [4, 5, 7], [5, 7, 8], reservation="fk")
+
+    def check(steps):
+        return reconcile_activation_chain(steps, [1, 2, 3], incarnation="a" * 32)
+
+    for invalid in (
+        [],
+        [None],
+        [first, dict(second, shard=None)],
+        [first, dict(second, extra=0)],
+    ):
+        with pytest.raises(ValueError):
+            check(invalid)
+    with pytest.raises(ValueError, match="serving assignment"):
+        check(
+            [
+                first,
+                _handoff(
+                    2,
+                    5,
+                    [4, 5, 7],
+                    [5, 7, 8],
+                    reservation="fk",
+                    change=lambda p: p["fk_reservation"].update(range_id=9),
+                ),
+            ]
+        )
+    del second["records"]["3"]
+    with pytest.raises(ValueError, match="metadata voters"):
+        check([first, second])
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [None, "short", "swapped", "wrong_root", "missing_node", "partial", "wrong_hash"],
+)
+def test_chain_cli_requires_approved_intermediate_rosters(tmp_path, capsys, fault):
+    from verify_quepaxa_activation import main
+
+    def voter(n):
+        return [str(n), (2**100 + n).to_bytes(16, "little").hex()]
+
+    steps = [
+        _handoff(7, 27, [4, 5, 6], [4, 5, 7]),
+        _handoff(8, 28, [4, 5, 7], [5, 7, 8]),
+        _handoff(9, 49, [5, 7, 8], [5, 7, 6]),
+    ]
+    capture = [step["records"] for step in steps]
+    if fault == "short":
+        capture.pop()
+    if fault == "swapped":
+        capture.reverse()
+    path = tmp_path / "chain.json"
+    raw = json.dumps(capture).encode()
+    path.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    args = [
+        str(path),
+        "--sha256",
+        "0" * 64 if fault == "wrong_hash" else digest,
+        "--incarnation",
+        "a" * 32,
+        "--metadata-voters",
+        "1",
+        "2",
+        "3",
+        "--shard",
+        "42",
+        "91",
+        "7",
+    ]
+    for n in (4, 5, 6):
+        args.extend(["--predecessor", *voter(n)])
+    for n in (5, 7, 6):
+        args.extend(["--successor", *voter(n)])
+    middle = [*voter(4), *voter(5), *voter(7)]
+    if fault == "wrong_root":
+        middle[-1] = voter(8)[1]
+    if fault == "missing_node":
+        del middle[-2:]
+    if fault == "partial":
+        middle.pop()
+    args.extend(["--via", *middle, "--via", *voter(5), *voter(7), *voter(8)])
+    if fault:
+        with pytest.raises(SystemExit):
+            main(args)
+        assert not capsys.readouterr().out
+    else:
+        main(args)
+        assert json.loads(capsys.readouterr().out) == [
+            item["1"]["ready"] for item in capture
+        ]
+
+
+@pytest.mark.parametrize("role", ["predecessor", "successor"])
+def test_activation_rejects_boolean_physical_root(role):
+    from recovery.quepaxa import reconcile_activation_chain
+
+    def physical_one(plan):
+        for roster in ("predecessor", "successor"):
+            plan[roster][0]["root_incarnation"] = 1
+
+    step = _handoff(1, 3, [4, 5, 6], [4, 5, 7], change=physical_one)
+    step[role][4] = True
+    with pytest.raises(ValueError, match="physical roster"):
+        reconcile_activation_chain([step], [1, 2, 3], incarnation="a" * 32)
+
+
+@pytest.mark.parametrize(
+    "rebound",
+    [
+        {"root_public_key": [19] * 32},
+        {"root_incarnation": 2**100 + 19},
+        {"store_id": 39},
+        {"node_id": 19},
+    ],
+)
+def test_removed_root_cannot_change_identity_on_reentry(rebound):
+    from recovery.quepaxa import reconcile_activation_chain
+
+    first = _handoff(7, 27, [4, 5, 6], [4, 5, 7])
+    second = _handoff(8, 28, [4, 5, 7], [5, 7, 8])
+    third = _handoff(
+        9,
+        49,
+        [5, 7, 8],
+        [5, 7, 6],
+        change=lambda plan: plan["successor"][-1].update(rebound),
+    )
+    assert reconcile_activation_chain([second, third], [1, 2, 3], incarnation="a" * 32)
+    with pytest.raises(ValueError, match="physical identity"):
+        reconcile_activation_chain(
+            [first, second, third], [1, 2, 3], incarnation="a" * 32
+        )

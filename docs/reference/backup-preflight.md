@@ -445,6 +445,31 @@ authenticated capture and its independent digest. It cannot establish
 who collected the responses. Keep the original receipt with the
 retention record and compare it again after cold recovery.
 
+For consecutive replacements, store the captures in a JSON array in
+handoff order. Approve the digest of the entire array. Pass one `--via`
+argument per intermediate roster, with alternating voter IDs and root
+IDs. The epoch in `--shard` identifies the first predecessor. For example,
+the following two handoffs remove voter 6 and then voter 4.
+
+```sh
+python3 scripts/verify_quepaxa_activation.py chain.json \
+  --sha256 "$chain_sha256" --incarnation "$incarnation" \
+  --metadata-voters 1 2 3 --shard 42 91 7 \
+  --predecessor 4 "$root4" --predecessor 5 "$root5" --predecessor 6 "$root6" \
+  --via 4 "$root4" 5 "$root5" 7 "$root7" \
+  --successor 5 "$root5" --successor 7 "$root7" --successor 8 "$root8" \
+  > ready-cuts.json
+```
+
+The verifier emits the ordered array of cuts only after checking every
+step. The previous successor and next predecessor must agree on the
+ordered node, store, root and public key assignments, application, table,
+group and reservation scope. Epochs must be consecutive and seal indexes
+must increase. When a root reappears after a gap, its public key, node
+and store must still match. A replacement identity requires a new root
+and key. Match each retained archive to the cut for its own group
+and predecessor epoch. The single-handoff command keeps its object output.
+
 For a closed, immutable QuePaxa predecessor archive, verify the sealed
 history before and after changing the WAL wrapping key. Supply the SHA-256
 of the exact `archive.v1.json` bytes from a trusted retention record and the
