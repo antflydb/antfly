@@ -4377,6 +4377,13 @@ fn imageLayerScratchBytes(cfg: Config, patches: usize) !usize {
     return std.math.mul(usize, std.math.add(usize, attention, activations_count) catch return error.InvalidImageBatch, 4) catch return error.InvalidImageBatch;
 }
 
+/// Scratch a tower layer may hold while the layer ahead of it is still in
+/// flight (see `encodePositionedBatchResidentInto`). On an M4 Max a 2,520-patch
+/// image through a 768-wide, 12-head tower (estimate 490 MB) gained 16 ms of
+/// 180 for 64 to 110 MB of peak footprint; through a 1,152-wide, 16-head
+/// tower (estimate 676 MB) it gained nothing measurable for 390 MB.
+const chained_layer_scratch_limit: usize = 512 * 1024 * 1024;
+
 fn visionLayerGroup(cfg: Config, patches: usize) !usize {
     // Preserve large-image support: grouping must not turn a fitting single
     // layer into a mandatory >512-MiB per-image reservation.
@@ -4975,9 +4982,13 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     // while the device runs the one before it, and its commands queue behind
     // that one's: waiting for a layer before encoding the next left the
     // device idle between every two layers, and an idle device clocks down.
+    // The queued layer holds its own scratch while the one ahead still
+    // holds its, so a layer whose scratch estimate is above
+    // `chained_layer_scratch_limit` keeps the wait.
     // ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD=0 restores the wait; the
     // profile needs it, because it flushes at every phase.
     const chained = !can_group and cb.kind() == .metal and store.gguf != null and !store.metalDiffusionSource() and
+        batch * try imageLayerScratchBytes(cfg, geometry.grid_x * geometry.grid_y) <= chained_layer_scratch_limit and
         !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
         platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD", true) and
         !platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE") and
@@ -5019,7 +5030,9 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
             hidden = next;
             if (frame.owns and ((layer + 1) % group == 0 or layer + 1 == cfg.block_count)) {
                 if (chained) cb.decoderRuntimeStreamFrameAhead();
-                if ((pipeline or chained) and layer + 1 < cfg.block_count) {
+                // A chained tower's last layer stays in flight under the
+                // pooling and projection that follow it.
+                if (chained or (pipeline and layer + 1 < cfg.block_count)) {
                     try frame.submitWithActivationViews(&pending);
                 } else {
                     try pending.wait();
@@ -5039,7 +5052,7 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         }
     }
     if (can_group and !pipeline) policy.layerCompleted(@intCast(geometry.width), @intCast(geometry.height), batch, group, cfg.block_count, platform.time.monotonicNs() - started);
-    var projector_frame = try beginVisionBoundary(cb, store, cfg);
+    var projector_frame = if (chained) try Submission.beginPipelined(cb) else try beginVisionBoundary(cb, store, cfg);
     defer projector_frame.deinit();
     // Preserve the source GEMM's physical reduction extent until pooling.
     const source_bf16 = store.diffusionSource() or (sourcePixelStorage(cb.kind(), cfg) == .bf16 and sourceSpatialPoolSelected(cb.kind(), cfg, try cb.sourceScalarStorage(.linear)));
@@ -5081,7 +5094,11 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     } else try projectSpatialTensor(cb, allocator, normed_pooled, projection_w, output, batch * geometry.tokenCount(), cfg.vision_hidden, cfg.text_hidden, source_bf16);
     errdefer if (output == null) cb.free(projected);
     try diffusionVisionTestStage(cb, allocator, store, "embeddings", projected);
-    try projector_frame.finishWithActivationViews();
+    if (chained) {
+        cb.decoderRuntimeStreamFrameAhead();
+        try pending.wait();
+        try projector_frame.finish();
+    } else try projector_frame.finishWithActivationViews();
     if (store.gguf == null) try embeddingGemma2StageTensor(cb, allocator, "image_projected", projected);
 
     return .{
