@@ -14,14 +14,71 @@
 // limitations under the License.
 
 import { randomUUID } from "node:crypto";
+import type { AuthContext } from "@better-auth/core";
 import {
   defineRequestState,
   getCurrentAdapter,
   hasRequestState,
   queueAfterTransactionHook,
+  runWithTransaction,
 } from "@better-auth/core/context";
 import type { BetterAuthPlugin, DBAdapter, DBTransactionAdapter } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
+
+function otherSessionLogout({ adapter, internalAdapter, secondaryStorage, options }: AuthContext) {
+  // The database-backed listSessions can stop at the adapter's
+  // first 100 rows. In preserved mode the cache is authoritative
+  // and Better Auth enumerates the entire active session list.
+  async function listSessions(userId: string) {
+    if (secondaryStorage && options.session?.preserveSessionInDatabase) {
+      return internalAdapter.listSessions(userId);
+    }
+    const current = await getCurrentAdapter(adapter);
+    const now = new Date();
+    type Session = { id: string; token: string; expiresAt: Date };
+    const sessions: Session[] = [];
+    let after: string | undefined;
+    for (;;) {
+      const page: Session[] = await current.findMany<Session>({
+        model: "session",
+        where: [
+          { field: "userId", value: userId },
+          { field: "expiresAt", operator: "gt", value: now },
+          ...(after ? [{ field: "id", operator: "gt" as const, value: after }] : []),
+        ],
+        select: ["id", "token", "expiresAt"],
+        limit: 256,
+        sortBy: { field: "id", direction: "asc" },
+      });
+      sessions.push(...page);
+      if (page.length < 256) return sessions;
+      after = page[page.length - 1]?.id;
+    }
+  }
+
+  // Better Auth dispatches the selected tokens via Promise.all. Coalesce
+  // only concurrent deletes from this request. Keep the endpoint's session
+  // exclusion and Better Auth's own hooks and secondary storage handling.
+  let wave: { tokens: string[]; done: Promise<void> } | undefined;
+  function deleteSession(token: string) {
+    if (!wave) {
+      const tokens: string[] = [];
+      const done = Promise.resolve().then(async () => {
+        wave = undefined;
+        await runWithTransaction(adapter, async () => {
+          // Bound the parameter list and Better Auth's hook prefetch.
+          for (let i = 0; i < tokens.length; i += 100) {
+            await internalAdapter.deleteSessions(tokens.slice(i, i + 100));
+          }
+        });
+      });
+      wave = { tokens, done };
+    }
+    wave.tokens.push(token);
+    return wave.done;
+  }
+  return { listSessions, deleteSession };
+}
 
 type Source = "scim" | "sso" | "revoke";
 type Roles = Readonly<Record<string, readonly string[]>>;
@@ -527,28 +584,51 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   // affected owners in the same transaction as the mutation. Better Auth's
   // delete.after runs once per selected row, including preserved sessions.
   const underlying = new WeakMap<Database, Database>();
-  function withSessionLifecycle(adapter: DBAdapter, preserve: boolean): DBAdapter {
-    type Bulk = Parameters<DBAdapter["deleteMany"]>[0];
-    type Delivery = { users: Set<string>; queued: boolean };
-    type Run = <T>(
-      work: (tx: DBTransactionAdapter, delivery: Delivery) => Promise<T>
-    ) => Promise<T>;
+  // The public bulk routes finish Better Auth's own lifecycle (including
+  // secondary-storage eviction) before doing remote work. Only committed
+  // owners are collected. An interrupted request leaves a durable intent.
+  const logout = defineRequestState(() => ({ owners: undefined as Set<string> | undefined }));
 
-    async function deliverCommitted(users: Set<string>) {
+  async function deliverCommitted(users: Set<string>, reportPending: () => void) {
+    if (!users.size) return;
+    // A failed automatic delivery must never cancel Better Auth's remaining
+    // after-commit hooks. Explicit revoke(), flush() and grant issuance still
+    // propagate failures. Independent batches can make progress in an outage.
+    await queueAfterTransactionHook(async () => {
       const accounts = [...users];
       for (let i = 0; i < accounts.length; i += 100) {
-        await flushAccounts(accounts.slice(i, i + 100));
+        try {
+          await flushAccounts(accounts.slice(i, i + 100));
+        } catch {
+          reportPending();
+        }
       }
-    }
-    // Scope the set to one attempt. Retried/rolled-back transactions cannot
-    // publish their owners. Direct calls deliver after the adapter commits.
+    });
+  }
+
+  function withSessionLifecycle(
+    adapter: DBAdapter,
+    preserve: boolean,
+    reportPending: () => void
+  ): DBAdapter {
+    type Bulk = Parameters<DBAdapter["deleteMany"]>[0];
+    type Run = <T>(
+      work: (tx: DBTransactionAdapter, users: Set<string>) => Promise<T>
+    ) => Promise<T>;
+
+    // The adapter may retry the callback. Publish only the successful
+    // attempt, and only once the outer database transaction has committed.
     const transaction: Run = async (work) => {
-      const { result, delivery } = await adapter.transaction(async (tx) => {
-        const delivery: Delivery = { users: new Set(), queued: false };
-        const result = await work(tx, delivery);
-        return { result, delivery };
+      const { result, users } = await adapter.transaction(async (tx) => {
+        const users = new Set<string>();
+        return { result: await work(tx, users), users };
       });
-      if (!delivery.queued && delivery.users.size) await deliverCommitted(delivery.users);
+      if (users.size) {
+        const owners = (await hasRequestState()) && (await logout.get()).owners;
+        if (owners) {
+          for (const owner of users) owners.add(owner);
+        } else await deliverCommitted(users, reportPending);
+      }
       return result;
     };
 
@@ -565,7 +645,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       }
 
       function mutateMany(input: Bulk, expiresAt?: Date) {
-        return run(async (tx, { users }) => {
+        return run(async (tx, users) => {
           const apply = (where: Bulk["where"]) =>
             expiresAt
               ? tx.updateMany({ model: "session", where, update: { expiresAt } })
@@ -626,7 +706,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         ...base,
         async delete(input) {
           if (input.model !== "user" && input.model !== "session") return base.delete(input);
-          await run(async (tx, { users }) => {
+          await run(async (tx, users) => {
             const deleted = await tx.consumeOne<{ id: string; userId: string }>(input);
             if (!deleted) return;
             const user = input.model === "user";
@@ -657,25 +737,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     }
     const wrapped: DBAdapter = {
       ...wrap(adapter, transaction),
-      transaction: (fn) =>
-        transaction(async (tx, delivery) => {
-          // Better Auth queues its own after-commit work in runWithTransaction.
-          // Queue our delivery there too, once per transaction, so the caller's
-          // hook error handler sees delivery failures after a successful commit.
-          const scoped: DBTransactionAdapter = wrap(tx, async (work) => {
-            const result = await work(tx, delivery);
-            if (
-              delivery.users.size &&
-              (await getCurrentAdapter(adapter)) === scoped &&
-              !delivery.queued
-            ) {
-              delivery.queued = true;
-              await queueAfterTransactionHook(() => deliverCommitted(delivery.users));
-            }
-            return result;
-          });
-          return fn(scoped);
-        }),
+      transaction: (fn) => transaction((tx, users) => fn(wrap(tx, (work) => work(tx, users)))),
     };
     underlying.set(wrapped, adapter);
     return wrapped;
@@ -711,12 +773,38 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       db = ctx.adapter;
       return {
         context: {
-          adapter: withSessionLifecycle(db, !!ctx.options.session?.preserveSessionInDatabase),
+          adapter: withSessionLifecycle(db, !!ctx.options.session?.preserveSessionInDatabase, () =>
+            ctx.logger.error("Antfly session delivery pending, retry via maintain()")
+          ),
         },
       };
     },
     hooks: {
+      before: [
+        {
+          matcher: (ctx) =>
+            ctx.path === "/revoke-sessions" || ctx.path === "/revoke-other-sessions",
+          handler: createAuthMiddleware(async (ctx) => {
+            (await logout.get()).owners = new Set();
+            if (ctx.path !== "/revoke-other-sessions") return;
+            return { context: { context: { internalAdapter: otherSessionLogout(ctx.context) } } };
+          }),
+        },
+      ],
       after: [
+        {
+          matcher: (ctx) =>
+            ctx.path === "/revoke-sessions" || ctx.path === "/revoke-other-sessions",
+          handler: createAuthMiddleware(async (ctx) => {
+            const state = await logout.get();
+            const owners = state.owners;
+            state.owners = undefined;
+            if (owners)
+              await deliverCommitted(owners, () =>
+                ctx.context.logger.error("Antfly session delivery pending, retry via maintain()")
+              );
+          }),
+        },
         {
           matcher: (ctx) =>
             ctx.path?.startsWith("/scim/") === true &&
