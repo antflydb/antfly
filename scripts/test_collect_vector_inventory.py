@@ -620,7 +620,8 @@ def test_inherited_journal_requires_physical_and_authenticated_agreement(
 
 
 @pytest.mark.parametrize("backend", ["raft", "quepaxa"])
-def test_replica_vector_collection(tmp_path, monkeypatch, backend):
+@pytest.mark.parametrize("nested", [False, True])
+def test_replica_vector_collection(tmp_path, monkeypatch, backend, nested):
     import collect_raft_snapshot_inventory as raft
     import collect_quepaxa_data_inventory as quepaxa
     from test_collect_raft_snapshot_inventory import enrolled_voter
@@ -642,6 +643,10 @@ def test_replica_vector_collection(tmp_path, monkeypatch, backend):
         def run(**kwargs):
             return quepaxa.collect(SCOPE, [4], SHARDS, [live], [old], **kwargs)
 
+    if nested:
+        from test_frozen_inventory import history
+
+        primaries += [history(path.parent)[2] for path in primaries]
     for primary in primaries:
         store = primary / "source-vectors"
         store.mkdir()
@@ -656,6 +661,7 @@ def test_replica_vector_collection(tmp_path, monkeypatch, backend):
 
     def probe(cli, directory, owner, keys, index, command, path, kind, *args):
         assert keys == ring and command == "index-control"
+        assert path.parent.parent == directory
         return dict(
             kind=kind,
             sha256=collector.file_sha256(path).hex(),
@@ -671,7 +677,8 @@ def test_replica_vector_collection(tmp_path, monkeypatch, backend):
     rows = run(antfly=binary, keyring_profiles=profiles)["copies"]
     refs = {row["ref"]: row for row in rows}
     blocks = [row for row in rows if row["format"] == "directory_index_artifact"]
-    assert len(blocks) == 2 and len(refs) == len(rows)
+    assert len(blocks) == len(primaries) and len(refs) == len(rows)
+    assert {Path(r["path"]).parent.parent for r in blocks} == set(primaries)
     for row in blocks:
         control = refs[row["control_ref"]]
         assert Path(control["path"]).parent == Path(row["path"]).parent
@@ -687,6 +694,110 @@ def test_replica_vector_collection(tmp_path, monkeypatch, backend):
     monkeypatch.setattr(collector, "_collect_vectors", change_after_probe)
     with pytest.raises(ValueError, match="inputs changed"):
         run(antfly=binary, keyring_profiles=profiles)
+
+
+def test_native_frozen_vectors_stay_with_their_own_keyring(tmp_path, capsys):
+    if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
+        pytest.skip("requires packaged CLI and embedded library")
+    import antfly_embedded as af
+
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    frozen = primary / ("frozen-archive-" + "ab" * 32)
+    profiles = {}
+    primaries = {}
+    for name, store in (("current", primary), ("retained", frozen)):
+        ring = root / name
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                dict(active=name, keys=[dict(id=name, key=secrets.token_hex(32))])
+            )
+        )
+        profiles[name] = dict(keyring=str(ring))
+        with af.open(
+            store,
+            storage=af.Storage.DIRECTORY,
+            directory_owner=name,
+            directory_keyring=ring,
+        ) as db:
+            db.add_index(
+                dict(
+                    name="profiles",
+                    kind="dense_vector",
+                    config_json=json.dumps(
+                        dict(field="embedding", dims=3, external=True)
+                    ),
+                )
+            )
+            db.batch(
+                [
+                    af.WriteIntent(
+                        key=name, value=b'{"_embeddings":{"profiles":[1,0,0]}}'
+                    )
+                ],
+                timestamp=1,
+            )
+            db.run_until_idle()
+        envelope = store / "directory.key"
+        primaries[store] = dict(
+            ref=name,
+            format="directory_key",
+            path=str(envelope),
+            sha256=collector.file_sha256(envelope).hex(),
+            owner=name,
+            recovery_profile=name,
+            inherited_journal_marker_sha256=collector.file_sha256(
+                store / "change_journal/wal.protection"
+            ).hex(),
+        )
+
+    config = root / "profiles.json"
+    config.write_text(json.dumps(profiles))
+    indexes = collector.ReplicaIndexes(binary, config)
+    copies = list(primaries.values())
+    generations = retention.directory_envelope_members(primary)[2]
+    with pytest.raises(ValueError, match="missing frozen vector primary"):
+        indexes.extend(copies, generations, {primary: primaries[primary]})
+    indexes.extend(copies, generations, primaries)
+    indexes.finish()
+    assert len({row["path"] for row in copies}) == len(copies)
+    for kind in ("exact_vector_block", "hbc_posting_segment"):
+        assert {row["owner"] for row in copies if row.get("kind") == kind} == set(
+            profiles
+        )
+    for item in copies[2:]:
+        owner = frozen if Path(item["path"]).is_relative_to(frozen) else primary
+        parent = primaries[owner]
+        assert item["envelope"] == parent["path"]
+        assert item["owner"] == parent["owner"]
+        assert item["recovery_profile"] == parent["recovery_profile"]
+
+    source = root / "inventory.json"
+    source.write_text(json.dumps(dict(version=1, copies=copies)))
+    capsys.readouterr()
+    code = retention.main(
+        [
+            str(source),
+            "--antfly",
+            str(binary),
+            "--keyring-profiles",
+            str(config),
+            "--directory-envelope-root",
+            str(primary),
+            "--retiring-key",
+            "retained",
+            "--require-key-descriptors",
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert code == 1, report["directory_envelope_coverage"]
+    required = {
+        row["ref"] for row in report["copies"] if row["status"] == "requires_key"
+    }
+    assert required == {row["ref"] for row in copies if row["owner"] == "retained"}
+    fleet.match_local_inventory(source.read_bytes(), report, inventory_dir=root)
 
 
 def test_misplaced_block_cannot_escape_replica_or_retirement_scan(tmp_path):
@@ -1771,3 +1882,106 @@ def test_repair_checkpoint_only_primary(tmp_path, sealed):
     (table / "index_repair.checkpoint.tmp-index-repair").touch()
     with pytest.raises(ValueError, match="unfinished"):
         collect()
+
+
+@pytest.mark.parametrize("lane", ["source-vectors", "vector-blocks"])
+@pytest.mark.parametrize("staged", [False, True])
+def test_shadow_vectors_require_their_physical_key_and_detached_membership(
+    tmp_path, lane, staged
+):
+    from recovery.index_controls import native_member, secondary_commitment
+
+    root = tmp_path.resolve()
+    primary = root / ("table-db.restore-stage-a-2" if staged else "table-db")
+    shadow = primary / ".repair-shadow-1-2"
+    path = shadow / lane / "block-1-0.afvb"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"retained")
+    key = primary / "directory.key"
+    envelopes, required, *_ = retention.directory_envelope_members(root)
+    assert key in required - envelopes
+    key.write_bytes(b"key")
+    parent = dict(
+        ref="owner",
+        format="directory_key",
+        path=str(key),
+        owner="table",
+        sha256=collector.file_sha256(key).hex(),
+    )
+    item = dict(
+        ref="shadow",
+        path=str(path),
+        owner="table",
+        envelope=str(key),
+        sha256=collector.file_sha256(path).hex(),
+        envelope_sha256=parent["sha256"],
+        **native_member(path),
+    )
+    results = {"shadow": dict(status="verified_other_key")}
+    digest = secondary_commitment(root, root, [parent, item], results)
+    assert digest != secondary_commitment(root, root, [parent], {})
+    moved = dict(item, envelope=str(root / "other/directory.key"))
+    with pytest.raises(ValueError, match="differs from audited primary"):
+        secondary_commitment(root, root, [parent, moved], results)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "wrong_key", "other_scope", "empty_wal"]
+)
+def test_overlapping_mount_cannot_complete_vector_inventory(tmp_path, fault):
+    from recovery.index_controls import native_member
+
+    root = tmp_path.resolve()
+    primary = root / "table-db"
+    store = primary / ".repair-shadow-1-2/source-vectors"
+    store.mkdir(parents=True)
+    key = primary / "directory.key"
+    key.write_bytes(b"owner")
+    block = store / "block-3-4.afvb"
+    block.write_bytes(b"payload")
+    if fault == "empty_wal":
+        (store / "wal-1.afvw").touch()
+
+    parent = dict(
+        ref="primary",
+        path=str(key),
+        owner="table",
+        format="directory_key",
+        sha256=collector.file_sha256(key).hex(),
+        secondary_index_version=6,
+    )
+    item = dict(
+        ref="block",
+        path=str(block),
+        owner="table",
+        envelope=str(key),
+        envelope_sha256=parent["sha256"],
+        sha256=collector.file_sha256(block).hex(),
+        **native_member(block),
+    )
+    combined = SnapshotPaths()
+    for scope in ("first", "other"):
+        pins = SnapshotPaths()
+        pins.register(root, parent, {})
+        member = item
+        if scope == "first":
+            if fault == "missing":
+                combined.include(pins)
+                continue
+            if fault == "wrong_key":
+                member = dict(item, envelope=str(root / "wrong/directory.key"))
+            if fault == "other_scope":
+                member = dict(item, recovery_profile="other")
+        pins.register(root, member, {})
+        combined.include(pins)
+
+    def check():
+        return verify_mounted_files(
+            {root: "restored"}, {"restored"}, combined.envelopes, inventory=combined
+        )
+
+    if fault in (None, "empty_wal"):
+        assert check()["verified_payloads"] == 1
+    else:
+        with pytest.raises(ValueError, match="physical primary scope|audited primary"):
+            check()

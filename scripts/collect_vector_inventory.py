@@ -30,6 +30,7 @@ from recovery.encrypted_indexes import (
     _verify_index_file,
     file_sha256,
     native_vector_files,
+    partition_vector_files,
 )
 from recovery.index_controls import (
     REPAIR,
@@ -37,7 +38,6 @@ from recovery.index_controls import (
     check_detached_indexes,
     checkpoint_members,
     has_checkpoint_probe,
-    native_member,
     journal_envelopes,
     secondary_members,
 )
@@ -197,19 +197,16 @@ class ReplicaIndexes:
         envelopes=None,
         authenticated_controls=None,
     ):
-        selected = set()
-        for path, generation in generations.items():
-            member = native_member(path)
-            if member is None:
+        # A frozen archive below a live table owns an independent key.
+        # Rewalking the parent per key would also probe its nested children
+        # under the live owner and duplicate the same physical members.
+        grouped = partition_vector_files(generations, primaries)
+        for primary, files in sorted(grouped.items()):
+            if all(
+                item["format"] == "directory_index_wal" and not generations[path][2]
+                for path, item in files.items()
+            ):
                 continue
-            primary = next(
-                (parent for parent in path.parents if parent in primaries), None
-            )
-            if primary is None:
-                raise ValueError(f"vector outside declared table primary: {path}")
-            if member["format"] != "directory_index_wal" or generation[2]:
-                selected.add(primary)
-        for primary in sorted(selected):
             row = primaries[primary]
             profile = row["recovery_profile"]
             if profile not in self.profiles:
@@ -228,6 +225,7 @@ class ReplicaIndexes:
                 row["owner"],
                 ring,
                 sealed=envelope_root != primary,
+                files=files,
                 retained=self.retained,
                 profile=profile,
                 ref_prefix=row["ref"] + "/",
@@ -442,6 +440,7 @@ def _collect_vectors(
     ref_prefix="",
     retained=None,
     sealed=False,
+    files=None,
     standalone=None,
     journal_owner=None,
     journal_profile=None,
@@ -468,7 +467,8 @@ def _collect_vectors(
         if marker.stat().st_size != 64:
             raise ValueError("invalid inherited journal marker")
         copies[0]["inherited_journal_marker_sha256"] = file_sha256(marker).hex()
-    files = native_vector_files(primary)
+    if files is None:
+        files = native_vector_files(primary)
     linked = {}
     empty_active = set()
     active = set()

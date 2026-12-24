@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from functools import partial, wraps
 from pathlib import Path
 
+from .evidence import frozen_checkpoint
 from .generations import current_generations, recovery_generation, root_generation
 from .index_controls import (
     SecondaryWal,
@@ -254,21 +255,34 @@ def _require_fields(report, path, **expected):
             raise ValueError(f"index member differs from native {field}: {path}")
 
 
-def native_vector_files(primary):
-    # Publication can move a generation outside indexes/<name>. Inventory
-    # the whole stopped primary, including repair shadows with no CURRENT.
-    files = {}
-    for path in primary.rglob("*"):
+def partition_vector_files(paths, primaries):
+    """Assign each physical member to its nearest declared primary exactly once."""
+    grouped = {}
+    for path in paths:
         if posting_authority(path) and not path.with_name("CURRENT").is_file():
             raise ValueError("posting authority without current checkpoint")
         identity = native_member(path)
-        if identity is not None:
-            if not path.is_file():
-                raise ValueError("expected a regular index member")
-            if identity.get("kind", "").startswith("hbc_posting"):
-                identity["index_name"] = posting_index_name(path.relative_to(primary))
-            files[path] = identity
-    return files
+        if identity is None:
+            continue
+        if not path.is_file():
+            raise ValueError("expected a regular index member")
+        for primary in path.parents:
+            if primary in primaries:
+                break
+            if frozen_checkpoint(primary):
+                raise ValueError("missing frozen vector primary")
+        else:
+            raise ValueError(f"vector outside declared table primary: {path}")
+        if identity.get("kind", "").startswith("hbc_posting"):
+            identity["index_name"] = posting_index_name(path.relative_to(primary))
+        grouped.setdefault(primary, {})[path] = identity
+    return grouped
+
+
+def native_vector_files(primary):
+    # Publication can move a generation outside indexes/<name>. Inventory
+    # the whole stopped primary, including repair shadows with no CURRENT.
+    return partition_vector_files(primary.rglob("*"), {primary}).get(primary, {})
 
 
 @_stable_index_scan

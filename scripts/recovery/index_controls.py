@@ -95,6 +95,14 @@ def secondary_envelopes(path):
     """A retained payload still needs its physical table even without a WAL."""
     if repair_candidate(path.name) and table_primary(path.parent):
         return (path.parent / "directory.key",)
+    # Source stores and shared vector blocks can be siblings of indexes/,
+    # including inside a repair shadow on a retained generation.
+    if path.parent.name in ("source-vectors", "vector-blocks"):
+        table = path.parent.parent
+        if table.name.startswith(".repair-shadow-"):
+            table = table.parent
+        if table_primary(table):
+            return (table / "directory.key",)
     if "indexes" not in path.parts:
         return ()
     for parent in path.parents:
@@ -897,6 +905,9 @@ def secondary_commitment(root, base, copies, results):
             not journal
             and not unlogged_marker
             and "indexes" not in relative
+            # A repair shadow can retain vectors outside its indexes/
+            # directory. Commit the same files the physical scan verified.
+            and path.parent.name not in INDEX_DIRECTORIES
             and item.get("kind") != "index_repair"
             and not (len(relative) == 1 and repair_candidate(path.name))
             and relative[:1]
@@ -1215,7 +1226,7 @@ class SecondaryInventory:
     def __init__(self):
         self.primaries = {}
         self.declared = {}
-        self.postings = []
+        self.vectors = {}
         self.journal_keys = []
 
     def register(self, base, item, result):
@@ -1236,11 +1247,10 @@ class SecondaryInventory:
             self.primaries[owner_root] = dict(item, path=path)
         elif item["format"] == "directory_key" and path.parent.name == "change_journal":
             self.journal_keys.append(dict(item, path=path))
-        elif (
-            item["format"] == "directory_index_control"
-            and item.get("kind") == "hbc_posting"
-        ):
-            self.postings.append((base, path, item, result))
+        elif path.parent.name in INDEX_DIRECTORIES and native_member(path):
+            if path in self.vectors:
+                raise ValueError("duplicate physical vector member")
+            self.vectors[path] = base, item, result
         elif (
             secondary_candidate(path.name)
             or item["format"] == "directory_index_checkpoint"
@@ -1270,10 +1280,21 @@ class SecondaryInventory:
         # Only registered physical artifacts can satisfy a pointer. An empty
         # shadow or the same generation name on another table cannot do so.
         published = PublishedRoots()
-        for base, path, item, result in self.postings:
+        # VectorInventory authenticates the combined mounted view. A second
+        # overlapping scope must not supply a member missing from this cut.
+        for path in generations:
+            if path.parent.name not in INDEX_DIRECTORIES:
+                continue
             primary = next((p for p in path.parents if p in primaries), None)
-            if primary is not None and path in generations and path.name == "CURRENT":
-                _verify_index_parent(base, primaries[primary], item)
+            if primary is None or (identity := native_member(path)) is None:
+                continue
+            if identity["format"] == "directory_index_wal" and not generations[path][2]:
+                continue
+            if path not in self.vectors:
+                raise ValueError("missing vector member in physical primary scope")
+            base, item, result = self.vectors[path]
+            _verify_index_parent(base, primaries[primary], item)
+            if path.name == "CURRENT" and identity["kind"] == "hbc_posting":
                 published.record(primary, path, item, result)
         independent = journal_envelopes(Path(), self.journal_keys, primaries)
         for primary, path, identity in secondary_members(

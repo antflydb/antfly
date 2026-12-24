@@ -527,8 +527,6 @@ class SnapshotPaths:
 
     def register(self, base, item, audit):
         path = base / item["path"]
-        self.paths.add(path)
-        self.secondary.register(base, item, audit)
         if identity := native_member(path):
             self.vectors.register(path, identity, item, audit)
             if "authority_sha256" in item:
@@ -537,6 +535,10 @@ class SnapshotPaths:
                 if self.payloads.setdefault(marker, pin) != pin:
                     raise ValueError("conflicting mounted posting authority")
                 self.paths.add(marker)
+        # Reject a mismatched vector identity before reserving its physical
+        # path in this scope's secondary inventory.
+        self.secondary.register(base, item, audit)
+        self.paths.add(path)
         if item["format"] in DIRECTORY_REPORTS and "envelope" in item:
             self.paths.add(base / item["envelope"])
         if item["format"] in {
