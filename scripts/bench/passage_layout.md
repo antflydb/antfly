@@ -942,3 +942,21 @@ uses 1 MiB per instrumented 64-bit owner. Inspect
 `antfly_probe_unclassified_bytes` for collisions beyond eight slots.
 No addresses or document keys are exported. Disable the probe for
 timing and measure first-pass latency separately from repeated searches.
+
+### Exact-vector capture allocation experiment
+
+Run `--cases collect capture pool capture_pool --filtered --cycles 3` in
+both orders. The capture cases enable `ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE=1`.
+They copy groups of eight or more exact vectors and their metadata into
+shared blocks of up to 64 KiB while assembling the WAL. Each mutation
+holds a reference until it is replaced or released by the publisher.
+A single surviving mutation can keep its block alive. Small batches
+and oversized rows retain individual allocations. The format on disk
+is unchanged. The fixture checks that at least one group was packed
+and that no active block bytes remain after close.
+
+On a Linux 49,152-row synthetic update fixture the first idle sample
+was 275–278 MiB with packing and 319–329 MiB without it. By cycle three
+the ranges overlapped at 679–757 and 680–807 MiB respectively. Both
+orders returned to zero tracked bytes on close. Use these as a reason
+to check reclamation across cycles before considering a default change.
