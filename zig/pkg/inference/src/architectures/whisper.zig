@@ -452,11 +452,15 @@ pub fn prepareModelEncoderSlots(cb: *const ComputeBackend, allocator: std.mem.Al
             .{ .suffix = "fc1", .in_dim = width, .out_dim = ffn },
             .{ .suffix = "fc2", .in_dim = ffn, .out_dim = width },
         };
-        for (projections) |projection| {
+        var published: [projections.len]usize = undefined;
+        for (projections, &published) |projection, *slot| {
             const linear = try fetcher.linear(layer, projection.suffix, &name);
-            if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = projection.in_dim, .out_dim = projection.out_dim, .model_slot = .publish })) == null) return count;
+            slot.* = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = projection.in_dim, .out_dim = projection.out_dim, .model_slot = .publish })) orelse return count;
             count += 1;
         }
+        // The encoder projects Q, K and V from one pack. Made now, the pack
+        // is the three weights' only device copy before the first window.
+        _ = MetalCompute.packModelQkvSlots(cb, published[0..3].*, width, width, width);
     }
     return count;
 }

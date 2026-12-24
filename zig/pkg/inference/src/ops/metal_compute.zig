@@ -8077,6 +8077,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return slot;
     }
 
+    /// Pack three published model slots that project one input, before the
+    /// first frame that uses them. A frame that finds no pack makes it while
+    /// the members' own buffers are still held by that frame, so the first
+    /// request carries both copies; made here, the members become views of
+    /// the pack and their buffers are gone before any request. False when the
+    /// pack was not made; the first frame then makes it as before.
+    pub fn packModelQkvSlots(cb: *const ops.ComputeBackend, slots: [3]usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) bool {
+        if (comptime !build_options.enable_metal) return false;
+        if (!acceptsEmbeddingStage(cb)) return false;
+        if (getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED") or getenvBool("ANTFLY_METAL_DISABLE_LOAD_TIME_QKV_PACKS")) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        // Only the cold model owner installs model-lifetime storage.
+        if (self.shared_provider_lease_io == null) return false;
+        const provider = self.provider_impl;
+        const raw = provider.raw_decode_runtime orelse return false;
+        if (!provider.linear_slot_index_mutex.tryLock()) return false;
+        defer provider.linear_slot_index_mutex.unlock();
+        return metal_runtime.antfly_metal_decode_runtime_prepare_dense_qkv_pack(raw, slots[0], slots[1], slots[2], in_dim, q_out_dim, kv_out_dim) == 0;
+    }
+
     /// Request aliases keep no payload ownership. The provider's model cache
     /// owns the charge and declaration until eviction or close.
     fn ensureModelDenseLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize, publish: bool, many_rows: bool) !?usize {

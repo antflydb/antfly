@@ -22198,6 +22198,7 @@ pub extern fn antfly_metal_dense_f32_slot_allocated_bytes(runtime: *RawMetalDeco
 pub extern fn antfly_metal_linear_slot_mark_model_lifetime(runtime: *RawMetalDecodeRuntime, slot: usize) c_int;
 /// Whether a pack of these slots made outside a frame can be their only copy;
 /// its weight root is then allocated host-visible.
+pub extern fn antfly_metal_decode_runtime_prepare_dense_qkv_pack(runtime: *RawMetalDecodeRuntime, q_slot: usize, k_slot: usize, v_slot: usize, in_dim: usize, q_out_dim: usize, kv_out_dim: usize) c_int;
 pub extern fn antfly_metal_pack_member_views_available(runtime: *RawMetalDecodeRuntime, count: usize, slots: [*]const usize, width: usize, widths: [*]const usize, element_bytes: usize) c_int;
 /// Whether the slot's weight is a no-copy view into a pack it was packed in.
 pub extern fn antfly_metal_linear_slot_weight_views_pack(runtime: *RawMetalDecodeRuntime, slot: usize) c_int;
@@ -49184,6 +49185,115 @@ test "metal packed QKV becomes the only device copy of model-lifetime member wei
     try std.testing.expectEqualSlices(f32, try tensorHostSlice(&model_qkv.first), try tensorHostSlice(&again.first));
     try std.testing.expectEqualSlices(f32, try tensorHostSlice(&model_qkv.second), try tensorHostSlice(&again.second));
     try std.testing.expectEqualSlices(f32, try tensorHostSlice(&model_qkv.third), try tensorHostSlice(&again.third));
+}
+
+test "metal QKV pack made before the first frame leaves no second copy of model-lifetime weights" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    if (getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED")) return error.SkipZigTest;
+    if (getenvBool("ANTFLY_METAL_DISABLE_PACK_MEMBER_VIEWS")) return error.SkipZigTest;
+    if ((getenvUsize("ANTFLY_METAL_DENSE_QKV_PACK_CACHE_MAX_MB") orelse 256) == 0) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const rows: usize = 4;
+    // 128 * 128 * 2 bytes of F16 is a whole number of pages.
+    const hidden: usize = 128;
+    const scales = [_]f32{ 1, 0.5, -0.25 };
+
+    const zero_bias_values = try allocator.alloc(f32, hidden);
+    defer allocator.free(zero_bias_values);
+    @memset(zero_bias_values, 0);
+    var zero_bias = try MetalTensor.ownedCloneFrom(zero_bias_values, &[_]i32{@intCast(hidden)});
+    defer zero_bias.deinit();
+    const diagonal = try allocator.alloc(f32, hidden * hidden);
+    defer allocator.free(diagonal);
+    const shape = [_]i64{ hidden, hidden };
+    var prep_stats: ops.NativeQuantTimingStats = .{};
+    for (scales, 0..) |scale, slot| {
+        @memset(diagonal, 0);
+        for (0..hidden) |index| diagonal[index * hidden + index] = scale;
+        const q4 = try quant_codec.quantizeQ4_0FromF32(allocator, diagonal);
+        defer allocator.free(q4);
+        const storage = QuantizedStorage{ .tensor_type = .{ .known = .Q4_0 }, .raw_bytes = q4, .shape = &shape, .raw_owned = false, .allocator = allocator };
+        var dummy_value = [_]f32{0};
+        const dummy = MetalTensor.borrowed(&dummy_value, 1, &[_]i32{0});
+        try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
+            .slot = slot,
+            .weight = dummy,
+            .bias = zero_bias,
+            .quantized_storage = @as(?*const QuantizedStorage, &storage),
+            .in_dim = hidden,
+            .out_dim = hidden,
+            .retain_dense_fallback = true,
+            .dense_fallback_max_bytes = @as(?usize, 1024 * 1024),
+            .allow_direct_quant_fallback = true,
+            .prefer_f16_mps_fallback = true,
+        }, &prep_stats));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_linear_slot_mark_model_lifetime(runtime, slot));
+    }
+
+    const input_values = try allocator.alloc(f32, rows * hidden);
+    defer allocator.free(input_values);
+    for (input_values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(index % 23)) - 11)) * 0.0625;
+    var input = try testDeviceTensorFromSlice(runtime, input_values, &[_]i32{ @intCast(rows), @intCast(hidden) });
+    defer input.deinit();
+    var references: [3][]f32 = undefined;
+    var reference_count: usize = 0;
+    defer for (references[0..reference_count]) |reference| allocator.free(reference);
+    for (0..3) |slot| {
+        var single = (try tryApplyDenseRuntimeLinear(&provider, slot, input, rows, hidden, hidden)) orelse return error.UnexpectedNull;
+        defer single.deinit();
+        references[slot] = try allocator.dupe(f32, try tensorHostSlice(&single));
+        reference_count += 1;
+    }
+
+    // Mismatched geometry and a repeated slot are refused and pack nothing.
+    const before = runtimeMemorySnapshot(runtime);
+    try std.testing.expect(antfly_metal_decode_runtime_prepare_dense_qkv_pack(runtime, 0, 1, 2, hidden, hidden, hidden / 2) != 0);
+    try std.testing.expect(antfly_metal_decode_runtime_prepare_dense_qkv_pack(runtime, 0, 1, 1, hidden, hidden, hidden) != 0);
+    try std.testing.expectEqual(before.dense_qkv_packed_bytes, runtimeMemorySnapshot(runtime).dense_qkv_packed_bytes);
+
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_dense_qkv_pack(runtime, 0, 1, 2, hidden, hidden, hidden));
+    const packed_state = runtimeMemorySnapshot(runtime);
+    const weight_bytes: u64 = hidden * hidden * @sizeOf(u16);
+    const pack_bytes = packed_state.dense_qkv_packed_bytes - before.dense_qkv_packed_bytes;
+    try std.testing.expectEqual(3 * weight_bytes + 3 * hidden * @sizeOf(f32), pack_bytes);
+    // With no frame open, the members read the pack and hold nothing else.
+    for (0..3) |slot| try std.testing.expectEqual(@as(c_int, 1), antfly_metal_linear_slot_weight_views_pack(runtime, slot));
+    try std.testing.expectEqual(before.dense_linear_bytes + pack_bytes - 3 * weight_bytes, packed_state.dense_linear_bytes);
+    try std.testing.expectEqual(@as(u64, 0), packed_state.frame_retained_bytes);
+    // Asked again, the installed pack is kept.
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_dense_qkv_pack(runtime, 0, 1, 2, hidden, hidden, hidden));
+    try std.testing.expectEqual(packed_state.dense_qkv_packed_bytes, runtimeMemorySnapshot(runtime).dense_qkv_packed_bytes);
+
+    // The first frame projects through that pack and allocates no other.
+    try beginFrame(runtime);
+    errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
+    var qkv = (try tryApplyDenseRuntimeLinearQkv(&provider, 0, 1, 2, input, rows, hidden, hidden, hidden)) orelse return error.UnexpectedNull;
+    defer qkv.first.deinit();
+    defer qkv.second.deinit();
+    defer qkv.third.deinit();
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    const after = runtimeMemorySnapshot(runtime);
+    try std.testing.expectEqual(packed_state.dense_qkv_packed_bytes, after.dense_qkv_packed_bytes);
+    try std.testing.expectEqual(packed_state.dense_linear_bytes, after.dense_linear_bytes);
+    try std.testing.expectEqual(before.dense_qkv_packed_calls + 1, after.dense_qkv_packed_calls);
+    const outputs = [_]*MetalTensor{ &qkv.first, &qkv.second, &qkv.third };
+    for (outputs, references, 0..) |output, reference, slot| {
+        var single = (try tryApplyDenseRuntimeLinear(&provider, slot, input, rows, hidden, hidden)) orelse return error.UnexpectedNull;
+        defer single.deinit();
+        try std.testing.expectEqualSlices(f32, reference, try tensorHostSlice(&single));
+        const packed_values = try tensorHostSlice(output);
+        try std.testing.expectEqual(reference.len, packed_values.len);
+        for (reference, packed_values) |want, got| try std.testing.expectApproxEqAbs(want, got, 3e-3);
+    }
 }
 
 test "metal prefill scratch reserved for the widest attention is kept by narrower layers" {

@@ -30146,7 +30146,7 @@ static int antfly_metal_decode_runtime_ensure_dense_qkv_packed_weight(
     size_t q_out_dim,
     size_t kv_out_dim
 ) {
-    if (runtime == NULL || command_buffer == nil ||
+    if (runtime == NULL ||
         q_slot >= ANTFLY_METAL_DENSE_QKV_PACK_CACHE_CAPACITY ||
         k_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY ||
         v_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -1;
@@ -30203,15 +30203,53 @@ static int antfly_metal_decode_runtime_ensure_dense_qkv_packed_weight(
         projected_cache_bytes > antfly_metal_dense_qkv_pack_cache_max_bytes(runtime)) return -4;
     const size_t slots[] = { q_slot, k_slot, v_slot };
     const size_t widths[] = { q_out_dim, kv_out_dim, kv_out_dim };
-    const bool member_views = antfly_metal_pack_member_views_possible(runtime, command_buffer, 3, slots, in_dim, widths, weight_element_bytes);
+    // Outside a frame the pack is copied by its own command buffer and is
+    // complete before it is published, so the members give up their buffers
+    // here and no request ever holds both copies.
+    const bool own_command = command_buffer == nil;
+    if (own_command) {
+        if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) return -5;
+        command_buffer = antfly_metal_new_command_buffer(runtime->queue, "dense_qkv_pack");
+        if (command_buffer == nil) return -2;
+    }
+    const bool member_views = antfly_metal_pack_member_views_possible(runtime, own_command ? nil : command_buffer, 3, slots, in_dim, widths, weight_element_bytes);
     id<MTLBuffer> packed = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bytes options:member_views ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
     id<MTLBuffer> packed_bias = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bias_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
     if (packed == nil || packed_bias == nil) return -2;
     if (antfly_metal_encode_projection_pack(runtime, command_buffer, 3, slots, in_dim, widths, weight_element_bytes, packed, packed_bias) != 0) return -3;
+    if (own_command) {
+        antfly_metal_commit(command_buffer);
+        antfly_metal_wait(command_buffer);
+        if (command_buffer.status != MTLCommandBufferStatusCompleted) return -3;
+    }
 
     antfly_metal_publish_projection_pack(runtime, 3, slots, in_dim, widths, packed, packed_bias);
     if (member_views) antfly_metal_view_pack_members(runtime, 3, slots, in_dim, widths, weight_element_bytes, packed);
     return 0;
+}
+
+// Pack three prepared dense slots that share an input ahead of the first
+// frame that projects through them. 0 when the pack is installed.
+int antfly_metal_decode_runtime_prepare_dense_qkv_pack(
+    antfly_metal_decode_runtime *runtime,
+    size_t q_slot,
+    size_t k_slot,
+    size_t v_slot,
+    size_t in_dim,
+    size_t q_out_dim,
+    size_t kv_out_dim
+) {
+    if (runtime == NULL) return -1;
+    if (q_slot == k_slot || q_slot == v_slot || k_slot == v_slot) return -1;
+    const size_t slots[] = { q_slot, k_slot, v_slot };
+    const size_t widths[] = { q_out_dim, kv_out_dim, kv_out_dim };
+    for (size_t i = 0; i < 3; ++i) {
+        if (slots[i] >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || !antfly_metal_linear_slot_prepared(runtime, slots[i]) ||
+            runtime->linear_in_dims[slots[i]] != in_dim || runtime->linear_out_dims[slots[i]] != widths[i]) return -1;
+    }
+    @autoreleasepool {
+        return antfly_metal_decode_runtime_ensure_dense_qkv_packed_weight(runtime, nil, q_slot, k_slot, v_slot, in_dim, q_out_dim, kv_out_dim);
+    }
 }
 
 static MPSMatrixMultiplication *antfly_metal_decode_runtime_cached_dense_pair_mps_mm(
