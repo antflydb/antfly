@@ -2714,7 +2714,7 @@ const TranscriptionHostTiming = struct {
 fn logTranscriptionTiming(comptime task: []const u8, model: []const u8, transcript: *const long_transcription.Result) void {
     if (!serverGenerateTimingEnabled()) return;
     const timing = transcript.timing;
-    std.log.info(task ++ " timing model={s} audio_ms={d} mel_ms={d} encoder_ms={d} setup_ms={d} prefill_ms={d} decode_ms={d} decode_steps={d} kv_cached={}", .{
+    std.log.info(task ++ " timing model={s} audio_ms={d} mel_ms={d} encoder_ms={d} setup_ms={d} prefill_ms={d} decode_ms={d} decode_steps={d} kv_cached={} stages_us={d}", .{
         model,
         transcript.duration_ms,
         timing.mel_ns / std.time.ns_per_ms,
@@ -2724,6 +2724,9 @@ fn logTranscriptionTiming(comptime task: []const u8, model: []const u8, transcri
         timing.decode_ns / std.time.ns_per_ms,
         timing.decode_steps,
         timing.kv_cached,
+        // Each stage above is truncated to a millisecond; this is their
+        // sum, to set against the pipeline's `windows_us`.
+        (timing.mel_ns + timing.encoder_ns + timing.setup_ns + timing.prefill_ns + timing.decode_ns) / std.time.ns_per_us,
     });
 }
 
