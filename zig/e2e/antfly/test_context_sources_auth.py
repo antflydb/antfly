@@ -35,7 +35,7 @@ from urllib.parse import quote
 import pytest
 import requests
 from conftest import DEFAULT_ANTFLY_BIN, internal_service_headers, resolve_binary_path
-from encrypted_volumes import encrypted_image
+from encrypted_volumes import encrypted_image, record_volume_evidence
 from index_alias_qualification import swap
 from test_auth import (  # noqa: F401 - pytest fixtures
     AUTH_BOOTSTRAP_PASSWORD,
@@ -108,6 +108,11 @@ def _verify_raft_table_keys(server, rings, markers):
     _assert_markers_absent(root, markers)
 
 
+def _record_mounted_root(request, volume, root):
+    assert volume.is_mount() and root.stat().st_dev == volume.stat().st_dev
+    record_volume_evidence(request)
+
+
 @pytest.fixture(params=("directory", "encrypted-raft", "encrypted-volume"))
 def derived_artifact_auth_api(request, monkeypatch, tmp_path):
     if request.param == "directory":
@@ -139,6 +144,9 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
             api = _EncryptedArtifactApi(server)
             yield api
             _verify_raft_table_keys(server, rings, api.markers)
+            request.node.user_properties.append(
+                ("raft_derived_storage", "authenticated-and-scanned")
+            )
         finally:
             server.stop()
         return
@@ -147,7 +155,7 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
         env.setenv("TMPDIR", str(volume))
         server = SplitAuthServer(binary, "127.0.0.1", 0, root_parent=volume)
         try:
-            assert server._server.root.stat().st_dev == volume.stat().st_dev
+            _record_mounted_root(request, volume, server._server.root)
             yield AuthApi(server.api_url, server)
         finally:
             server.stop()
@@ -1686,7 +1694,7 @@ def hierarchy_auth_api(request, monkeypatch):
         env.setenv("TMPDIR", str(volume))
         server = StandaloneAuthServer(binary, "127.0.0.1", 0, root_parent=volume)
         try:
-            assert server.root.stat().st_dev == volume.stat().st_dev
+            _record_mounted_root(request, volume, server.root)
             yield AuthApi(server.api_url, server)
         finally:
             server.stop()

@@ -12729,9 +12729,55 @@ envelope changes the audit verdict to `unverified`. Successful recovery
 of the table elsewhere does not establish destruction of that volume or
 clear its key dependencies.
 
+#### Derived access on encrypted volumes and Raft
+
+Run the 20 mounted-volume and 31 encrypted Raft cases with the packaged CLI.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-derived-grants --binary zig/zig-out/bin/antfly
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-raft-derived-grants --binary zig/zig-out/bin/antfly
+```
+
+Stripped Debug CLI `6abe72794353` passed all 20 APFS cases and all 31
+encrypted Raft cases on macOS arm64. The APFS run used explicit selectors.
+Its report matches the complete volume fixture inventory. The Raft run
+selected the entire variant. A prior APFS run on `52d48993609d` returned
+an unknown write outcome during three-shard producer setup. The suite
+failed that run and used a new fixture for the subsequent run.
+
+Each run selects the full fixture variant and checks its exact inventory.
+New cases require an inventory update. The volume run requires mounted
+filesystem evidence from every case. The tests check point
+projections, row filters, hierarchy membership, graph targets, ranked and
+vector results, producer filters and retrieval across model calls, retries
+and regrant. The graph and vector cases include both one and three shards.
+The fixture puts the server root and temporary directory on the mounted
+volume. The encrypted Raft variants verify independent store keys and
+scan the stopped replica for source values before reporting evidence.
+They also cover backfill, revocation during lineage waits and additional
+ranked snapshot projections.
+
+#### Offline enrollment recovery
+
+Both local server suites require six packaged checkpoint verifier cases.
+Run them separately from the repository root with the following command.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus checkpoint-verifier-archive --binary zig/zig-out/bin/antfly
+```
+
+Stripped Debug CLIs `52d48993609d` and `6abe72794353` passed all six cases on macOS.
+The cases reconstruct synthetic enrollment checkpoints, verify the original
+digest, reject invalid pairs and preserve activation boundaries and physical
+root generations across promotion. They do not qualify a released backup
+or supply evidence of an encrypted volume.
+
 #### Local encrypted replica recovery
 
-Run the 38-case recovery check from the repository root with the E2E
+Run the 39-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -13058,9 +13104,43 @@ frozen import beside the primary. Each directory authenticated separately,
 and the historical image rejected the live owner. The incoming voter and
 one retained voter recovered the update without another client write.
 The cold-start check retries transient read failures for up to 45 seconds.
-It never retries a commit with an unknown outcome.
-This run covers log replay. Forcing a compacted checkpoint through the
-same live membership change remains a separate qualification.
+It never retries a commit with an unknown outcome. It can wait up to 30
+seconds for a durable committed receipt matching that transaction ID.
+A missing, aborted or repair-required receipt fails the check. If an
+acknowledgement loses its exact catalog prefix, the recovery worker can
+reobserve the same sealed decision within the existing deadline.
+
+Stripped Debug CLI `52d48993609d` passed both recovery paths on encrypted
+APFS alongside QuePaxa session recovery and the Raft frozen generation test.
+Only a previously unadmitted spare outside the predecessor roster can
+prime an empty primary for sealed replay. Each restore successor must
+verify the published receipt after reaching the cut, including on resume.
+Existing voters must recover their original primary. Before the first
+restore proposal, a missing decoder advertisement can be retried within
+the consensus and caller deadlines. All voters must advertise support.
+
+With stripped Debug CLI `6abe72794353`, both replacement variants, metadata
+session recovery and Raft frozen history passed together. Four additional
+fresh replay fixtures recovered the live row with two voters. Metadata
+can still report three healthy voters after a crash. QuePaxa routing
+uses the shared endpoint backoff to prefer another readable voter after a
+connection failure. This only changes the order of admitted candidates.
+It cannot promote an unadmitted store or replace the quorum read barrier.
+
+The checkpoint variant forces compaction before the membership change.
+It restarts each original voter in turn and checks the selected WAL
+generation and its snapshot file before draining a voter. It requires
+the incoming replica to install the historical archive inside its primary.
+Replaying the import into a sibling directory cannot satisfy this case.
+
+Every voter flushes the sealed frozen import when applying its final
+population page. Replay of an already committed final page repeats that
+step at the same log position. This lets a voter export the archived
+rows through a read-only open even if another voter handled the original
+capture. Read-only export still rejects unflushed mutations. A protected
+compaction checks the durable protocol floor before pinning its checkpoint.
+If the floor is below 119, it requires every predecessor to advertise
+support and commits the barrier before proceeding.
 
 The first test opens two serializable transactions before the import.
 Both read the original frozen values after publication. The read-only
@@ -13694,7 +13774,11 @@ Keep external approval and retention records for each reclaimed envelope.
 Recovery checks the active file, generation presence and signed envelope
 again after authenticating the predecessor. Retirement repeats those checks
 after fleet approval and confirms the same generation is missing after
-reclaim. Keep the directory offline throughout these separate checks.
+reclaim. Inventory also rereads the active file and field envelope
+descriptors after collecting the retained generations. A rewrap can
+change either descriptor without changing the file ID. A difference
+during verification, approval or reclaim invalidates that observation.
+Keep the directory offline throughout these separate checks.
 Local reclaim never deletes provider keys.
 
 ```sh

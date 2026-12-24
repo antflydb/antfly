@@ -63,6 +63,13 @@ def results(path, names, *, volume=False):
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        if name in local.expected_cases(local.FOCUSED[local.RAFT_DERIVED_FOCUS]):
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="raft_derived_storage",
+                value="authenticated-and-scanned",
+            )
         if volume:
             marker = "encrypted_checkpoint_volume"
             if name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS]):
@@ -122,11 +129,24 @@ def results(path, names, *, volume=False):
     return suite
 
 
+@pytest.mark.parametrize(
+    "missing", sorted(local.expected_cases(local.VERIFIER_ARCHIVE))
+)
+def test_require_historical_verifier_evidence(tmp_path, missing):
+    path = tmp_path / "report.xml"
+    for matrix in (local.VERIFIER_ARCHIVE, local.SERVER, local.SIGNED_SERVER):
+        names = local.expected_cases(matrix)
+        assert missing in names
+        results(path, names - {missing})
+        with pytest.raises(ValueError, match="missing"):
+            local.verify_results(path, matrix)
+
+
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 31),
-        (local.SIGNED_SERVER, 33),
+        (local.SERVER, 37),
+        (local.SIGNED_SERVER, 39),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
@@ -263,7 +283,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
     report = local.qualify(*tools)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
-    assert len(report["passed"]) == 32
+    assert len(report["passed"]) == 38
     assert "signed_recovery" not in report
     assert report["sha256"]["released"] == tools[3]
 
@@ -318,7 +338,7 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
         return
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
-    assert len(report["passed"]) == 34
+    assert len(report["passed"]) == 40
     assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
         assert (
@@ -364,7 +384,10 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-replica-recovery", 38, {"antfly"}),
+        ("encrypted-raft-derived-grants", 31, {"antfly"}),
+        ("encrypted-derived-grants", 20, {"antfly"}),
+        ("checkpoint-verifier-archive", 6, {"antfly"}),
+        ("encrypted-replica-recovery", 39, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),
@@ -411,24 +434,31 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert ("ANTFLY_PQ_OPENSSL" in env) == ("openssl" in expected_tools)
         assert command[command.index("-p") + 1] == "no:cacheprovider"
         selectors = {arg for arg in command if ".py::" in arg}
-        assert selectors == {
-            name.split("[")[0]
-            if "column_replacement" in name
-            or "multi_roster_retirement" in name
-            or focus
-            in (
-                local.REPLICA_FOCUS,
-                local.PEER_FOCUS,
-                local.TENANT_FOCUS,
-                local.GO_TLS_FOCUS,
+        if focus in (local.DERIVED_FOCUS, local.RAFT_DERIVED_FOCUS):
+            backend = (
+                "encrypted-volume" if focus == local.DERIVED_FOCUS else "encrypted-raft"
             )
-            else name
-            for name in expected
-        }
+            assert command[-3:] == ["test_context_sources_auth.py", "-k", backend]
+        else:
+            assert selectors == {
+                name.split("[")[0]
+                if "column_replacement" in name
+                or "multi_roster_retirement" in name
+                or focus
+                in (
+                    local.REPLICA_FOCUS,
+                    local.PEER_FOCUS,
+                    local.TENANT_FOCUS,
+                    local.GO_TLS_FOCUS,
+                )
+                else name
+                for name in expected
+            }
         path = next(
             arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
         )
         mounted = focus in (
+            local.DERIVED_FOCUS,
             local.ROTATION_FOCUS,
             local.STANDBY_FOCUS,
             "managed-encrypted-checkpoints",
@@ -573,6 +603,7 @@ def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
     "focus",
     [
         "managed-encrypted-checkpoints",
+        local.DERIVED_FOCUS,
         local.REPLICA_FOCUS,
         local.NATIVE_FOCUS,
         local.ROTATION_FOCUS,
@@ -799,4 +830,22 @@ def test_session_continuity_requires_both_intervals(tmp_path, backend, field, va
     node.set("value", value)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="session expiry"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "wrong"])
+def test_raft_derived_storage_evidence(tmp_path, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.RAFT_DERIVED_FOCUS]
+    suite = results(path, local.expected_cases(matrix))
+    properties = suite[0].find("properties")
+    marker = properties.find("property")
+    if change == "missing":
+        properties.remove(marker)
+    elif change == "duplicate":
+        properties.append(marker)
+    else:
+        marker.set("value", "unverified")
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="Raft storage evidence"):
         local.verify_results(path, matrix)

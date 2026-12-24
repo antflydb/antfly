@@ -77,7 +77,10 @@ PEER_FOCUS = "consensus-peer-tls"
 TENANT_FOCUS = "encrypted-tenant-sdk"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
+DERIVED_FOCUS = "encrypted-derived-grants"
+RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
 VOLUME_FOCUSES = (
+    DERIVED_FOCUS,
     STANDBY_FOCUS,
     ROTATION_FOCUS,
     "managed-encrypted-checkpoints",
@@ -124,7 +127,77 @@ OWNER_CASES = {
         ),
     )
 }
+
+VERIFIER_FOCUS = "checkpoint-verifier-archive"
+VERIFIER_ARCHIVE = {
+    "test_checkpoint_verifier_archive": {
+        "test_checkpoint_verifier_archive_roundtrip": (None,),
+        "test_checkpoint_verifier_archive_requires_original_digest": (None,),
+        "test_checkpoint_verifier_archive_preserves_activation_boundary": (None,),
+        "test_checkpoint_verifier_archive_rejects_invalid_pairs": (None,),
+        "test_checkpoint_verifier_archive_retains_both_root_generations": (None,),
+        "test_checkpoint_verifier_archive_pins_one_root_across_promotion": (None,),
+    },
+}
+
+
+def derived_matrix(backend):
+    variants = {
+        "context_asset_point_projection_requires_source_access": (backend,),
+        "context_sources_honor_auth_and_row_policies": (backend,),
+        "retrieval_rechecks_grant_before_retry_and_fallback": (backend,),
+        "retrieval_rechecks_grant_after_model_call": (
+            f"revoked-{backend}",
+            f"regranted-{backend}",
+        ),
+        "artifact_row_filter_checks_bound_source_image": tuple(
+            f"{backend}-{source}"
+            for source in ("document", "graph", "query", "ordered", "truncated")
+        ),
+    }
+    for name in (
+        "artifact_vector_search_requires_source_access",
+        "statement_producer_uses_current_owner_and_api_key_filters",
+        "generated_graph_and_ranked_index_recheck_source_grants",
+        "graph_target_rechecks_its_own_artifact_sources",
+    ):
+        variants[name] = (f"{backend}-1", f"{backend}-3")
+    ranked = ["none"]
+    if backend == "encrypted-volume":
+        variants["hierarchy_unit_scope_preserves_independent_source_grants"] = (
+            backend,
+        )
+    else:
+        variants["encrypted_write_during_producer_backfill"] = (backend,)
+        variants["lineage_wait_loses_admission_across_regrant"] = (backend,)
+        ranked.extend(
+            (
+                "term",
+                "boolean",
+                "unproven",
+                "multiple",
+                "partial",
+                "document",
+                "live",
+                "generated_hit",
+                "generated_document",
+                "graph",
+            )
+        )
+    variants["ranked_snapshot_descendant_requires_unfiltered_source_access"] = tuple(
+        f"{backend}-{source}" for source in ranked
+    )
+    return {
+        "test_context_sources_auth": {
+            f"test_{name}": values for name, values in variants.items()
+        }
+    }
+
+
 FOCUSED = {
+    DERIVED_FOCUS: derived_matrix("encrypted-volume"),
+    RAFT_DERIVED_FOCUS: derived_matrix("encrypted-raft"),
+    VERIFIER_FOCUS: VERIFIER_ARCHIVE,
     STANDBY_FOCUS: {
         "test_standby": {
             "test_standby_promotion_preserves_context_vectors": (None,),
@@ -177,7 +250,7 @@ FOCUSED = {
         "test_backup_restore": {
             "test_encrypted_quepaxa_metadata_sessions": (None,),
             **SESSION_CASES,
-            "test_quepaxa_encrypted_frozen_replacement": (None,),
+            "test_quepaxa_encrypted_frozen_replacement": ("replay", "checkpoint"),
             "test_raft_encrypted_frozen_generation": (None,),
             "test_raft_encrypted_frozen_checkpoint_catches_up_offline_voter": (None,),
             "test_raft_encrypted_frozen_checkpoint_installs_on_replacement": (None,),
@@ -235,6 +308,7 @@ TLS_TOOLS = (("haproxy", "ANTFLY_HAPROXY"), ("openssl", "ANTFLY_PQ_OPENSSL"))
 
 # Otherwise select whole functions so changes to their parametrization are visible.
 SERVER = {
+    **VERIFIER_ARCHIVE,
     **MANAGED_CHECKPOINTS,
     "test_post_quantum_ingress": {
         **GO_TLS_CASES,
@@ -554,6 +628,7 @@ def verify_results(path, matrix, *, require_volume=False):
     elif matrix == FOCUSED[STANDBY_FOCUS]:
         marker = standby_marker
     elif require_volume or matrix in (
+        FOCUSED[DERIVED_FOCUS],
         FOCUSED[ROTATION_FOCUS],
         FOCUSED[REPLICA_FOCUS],
         FOCUSED[SESSION_FOCUS],
@@ -570,6 +645,14 @@ def verify_results(path, matrix, *, require_volume=False):
             raise ValueError(f"unexpected or repeated test: {name}")
         if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
             raise ValueError(f"required test did not pass: {name}")
+        if matrix == FOCUSED[RAFT_DERIVED_FOCUS]:
+            checks = [
+                prop.get("value")
+                for prop in case.findall("./properties/property")
+                if prop.get("name") == "raft_derived_storage"
+            ]
+            if checks != ["authenticated-and-scanned"]:
+                raise ValueError(f"missing or invalid Raft storage evidence: {name}")
         if marker:
             markers = [
                 (prop.get("name"), prop.get("value"))
@@ -601,6 +684,12 @@ def run_suite(directory, matrix, env):
     selectors = [
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
+    # Collect the entire fixture variant, including future operators.
+    # An unaccounted case must fail the exact evidence inventory.
+    if matrix == FOCUSED[DERIVED_FOCUS]:
+        selectors = ["test_context_sources_auth.py", "-k", "encrypted-volume"]
+    elif matrix == FOCUSED[RAFT_DERIVED_FOCUS]:
+        selectors = ["test_context_sources_auth.py", "-k", "encrypted-raft"]
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.xml"
         subprocess.run(
