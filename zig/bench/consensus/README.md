@@ -772,6 +772,36 @@ bracket the measured workload before cold verification. They include
 setup state at the start and can include outstanding background work at
 the end. Check voter counts before interpreting any drop during failover.
 
+#### Shared replication contracts under host load, December 23
+
+The stripped ReleaseFast server from `c30cc73879` had SHA-256
+`74bed7b7bdbd5666e6a0956d2fc08e1728ce9260f7087fb67176d55f68c665c3`.
+The command above ran both engine orders with 16 clients and 25 pairs per
+client. All 20 trials passed cold verification. Other builds were active
+on this macOS host. Sampled host CPU utilization ranged from 83.3% to
+100%. Repeat on an isolated host before making a release decision.
+
+Each cell gives Raft / QuePaxa medians across two trials. The last row
+counts acknowledged writes per second. The other rows count mixed data
+operations per second. CPU and peak RSS cover the voter processes.
+
+| Workload | Rate/s | Write p99 ms | Read p99 ms | CPU s | Peak RSS MiB | Allocated MiB after shutdown |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Independent | 427 / 404 | 120 / 238 | 110 / 216 | 8.91 / 8.02 | 1061 / 1542 | 8.7 / 4.2 |
+| Shared key | 422 / 402 | 109 / 151 | 114 / 119 | 9.66 / 8.60 | 730 / 1932 | 8.7 / 3.8 |
+| Concurrent catalog | 369 / 305 | 233 / 225 | 111 / 120 | 9.89 / 10.32 | 737 / 1278 | 8.5 / 4.8 |
+| Metadata voter loss | 116 / 366 | 2127 / 164 | 4506 / 96 | 9.75 / 7.09 | 657 / 1201 | 8.4 / 3.9 |
+| Data voter loss | 62 / 205 | 506 / 253 | 4596 / 62 | 14.03 / 6.43 | 792 / 1058 | 6.7 / 3.8 |
+
+Concurrent sequence creation reached 84 / 39 creates per second with
+557 / 639 ms p99. After metadata voter loss, the first newly dispatched
+update was acknowledged after 4514 / 132 ms and the first new catalog
+commit took 4499 / 68 ms. After data voter loss, the first newly dispatched
+write was acknowledged after 4075 / 40 ms. The cold majorities recovered
+all 792 / 783 acknowledged writes across the two data fault trials.
+Of the 8 / 17 writes without acknowledgement, 1 / 0 were present at
+verification. The harness never counted those writes as successful.
+
 #### Dedicated metadata peer listener, December 23
 
 The QuePaxa catalog peer listener in `b4bf08002a` executes an admitted
