@@ -145,14 +145,21 @@ physical groups from the audited Raft or QuePaxa directories.
 A single-shard handoff may name an already audited, readable replica as
 `nonvoting` while it awaits admission or after it leaves. This keeps its
 store keys in scope without counting it toward a majority.
-A four-voter fixture covers
-checkpoint resume and final reconciliation. Live membership changes
+The [four-voter handoff fixture](../scripts/test_verify_key_retirement_evidence.py)
+combines a frozen copy, retained backups, a standby pair and either a
+Raft transfer or a QuePaxa snapshot selected by the WAL generation.
+It checks each restart boundary, removes each required transfer key
+before the first restart and withholds mounted files before final
+clearance. It uses simulated provider evidence. Live membership changes
 during rotation still require operational qualification.
-The checkpoint and the final rolling dependency manifest share the same
-`voter_key_index`. The verifier reconstructs this index from the audits
-even when final verification runs without a prior checkpoint. It maps
-wrapping keys to audited stores
-and restart positions, including voters still awaiting recovery. Rows with
+
+The verifier builds `voter_key_index` from the physical audits before
+the first restart decision. Every indexed key contributes to that
+voter's required keys, regardless of role. The verifier uses the same
+index for checkpoint resume and the final rolling dependency manifest,
+including when final verification runs without a prior checkpoint.
+It maps wrapping keys to audited stores and restart positions, including
+voters still awaiting recovery. Rows with
 `retained: true` identify historical copies under a live group on that
 voter's disk. Use both the scope ID and reference to identify each copy.
 The verifier includes those keys in `required_keys` and checks the audit

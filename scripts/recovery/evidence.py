@@ -503,11 +503,22 @@ def _quepaxa_snapshot_uses(copy):
 def voter_key_index(pins, planned, audited, *, history=None, raft_packages=None):
     """Link live and retained on-disk wrapping keys to each restart.
 
-    Only call after reconciling all voter stores with audited envelopes and
-    validating the restart order. The index stays fixed across progress cuts.
+    Call after reconciling all voter stores with audited envelopes. Check the
+    roster before assigning positions. The index stays fixed across progress cuts.
     A restart_index inside the cluster's completed prefix points to the same
     position in receipt_sha256. Later positions still require recovery.
     """
+    clusters = {}
+    for cluster, voter in planned:
+        clusters.setdefault(cluster, set()).add(voter)
+    if not isinstance(pins, dict) or pins.keys() != clusters.keys():
+        raise ValueError("incomplete rolling recovery coverage")
+    if history and not history.keys() <= planned.keys():
+        raise ValueError("historical keys lack a live voter")
+    for cluster, voters in clusters.items():
+        pin = pins[cluster]
+        if not isinstance(pin, dict) or string_set(pin.get("order")) != voters:
+            raise ValueError("invalid rolling cluster plan")
     uses = {}
     for cluster in sorted(pins):
         for position, voter in enumerate(pins[cluster]["order"]):

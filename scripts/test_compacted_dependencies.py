@@ -35,14 +35,10 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-@pytest.fixture
-def compacted(tmp_path):
-    base = tmp_path.resolve()
-    voter = base / "group-42/node-1-quepaxa-epoch-7"
+def write_selected_generation(voter, group):
     selected = voter / ("quepaxa-wal-" + "31" * 16)
     wal = selected / "wal/directory.key"
     wal.parent.mkdir(parents=True)
-    wal.write_bytes(b"wal envelope")
     image = selected / SNAPSHOT_NAME
     image.write_bytes(b"snapshot")
     body = (
@@ -63,8 +59,17 @@ def compacted(tmp_path):
         "cut_index": 33,
         "cut_hash": "32" * 32,
         "transfer_scope": "ab" * 16,
-        "group": 42,
+        "group": group,
     }
+    return wal, selector, image, pin
+
+
+@pytest.fixture
+def compacted(tmp_path):
+    base = tmp_path.resolve()
+    voter = base / "group-42/node-1-quepaxa-epoch-7"
+    wal, selector, image, pin = write_selected_generation(voter, 42)
+    wal.write_bytes(b"wal envelope")
     item = {
         "ref": "selected",
         "format": "directory_key",

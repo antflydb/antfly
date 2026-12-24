@@ -7131,6 +7131,7 @@ def test_global_majority_cannot_hide_lost_shard_quorum(rolling_plan):
             {"local": (None, reports["local"])},
             {"old"},
             evidence.timestamp(document["final"][cluster]["verified_at"]),
+            key_index={},
             audited_stores={(cluster, v): {"primary": "new"} for v in voters},
         )
 
@@ -8283,6 +8284,7 @@ def test_rotation_progress_tracks_each_cluster_independently(rolling_plan):
         {"local": (None, reports["local"])},
         set(plan["fleet_retiring_keys"]),
         evidence.timestamp(document["final"]["cluster-1"]["verified_at"]),
+        key_index={},
         audited_stores={key: row["stores"] for key, row in planned.items()},
         progress=True,
     )
@@ -11724,7 +11726,9 @@ def test_standby_version_nine_reconciles_encrypted_artifacts(
 
 
 @pytest.mark.parametrize("voter_plan", [4], indirect=True)
-def test_retirement_across_mounted_raft_handoff(
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_retirement_across_mounted_handoff(
+    backend,
     mounted_artifact_standby,
     artifact_plan,
     backup_plan,
@@ -11741,7 +11745,7 @@ def test_retirement_across_mounted_raft_handoff(
     local_rolling_summary(backup_plan[3], 2)
     rolling = make_rolling_plan(voter_plan)
     _, reports, document, reconcile = rolling
-    pin, first = _configure_handoff(voter_plan, rolling, "raft", True, False)
+    pin, first = _configure_handoff(voter_plan, rolling, backend, True, False)
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     inventory = tmp_path / scope["inventory"]
     items = json.loads(inventory.read_bytes())
@@ -11749,22 +11753,48 @@ def test_retirement_across_mounted_raft_handoff(
     node = "replica/4/group-17/node-4"
     wal = next(item for item in items["copies"] if item["ref"] == "live-4")
     old = tmp_path / wal["path"]
-    wal["path"] = f"{node}/raft-log/state-wal/directory.key"
-    destination = tmp_path / wal["path"]
-    destination.parent.mkdir(parents=True)
-    old.rename(destination)
-    snapshot = tmp_path / node / "snapshots/state-27-2.snap"
-    snapshot.parent.mkdir()
-    snapshot.write_bytes(b"x" * 777)
-    transfer = _add_transfer(
-        items,
-        reports["local"],
-        node,
-        snapshot.name,
-        wal["owner"],
-        hashlib.sha256(snapshot.read_bytes()).hexdigest(),
-    )
-    scope["raft_snapshot_transfer_scopes"] = [transfer["transfer_scope"]]
+    if backend == "raft":
+        wal["path"] = f"{node}/raft-log/state-wal/directory.key"
+        destination = tmp_path / wal["path"]
+        destination.parent.mkdir(parents=True)
+        old.rename(destination)
+        snapshot = tmp_path / node / "snapshots/state-27-2.snap"
+        snapshot.parent.mkdir()
+        snapshot.write_bytes(b"x" * 777)
+        transfer = _add_transfer(
+            items,
+            reports["local"],
+            node,
+            snapshot.name,
+            wal["owner"],
+            hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+        )
+        scope["raft_snapshot_transfer_scopes"] = [transfer["transfer_scope"]]
+        keys = ["new", "snapshot", "payload", "native", "witness", "historical"]
+        native = "native"
+        sidecars = [snapshot]
+    else:
+        from test_compacted_dependencies import write_selected_generation
+        from test_verify_retained_backup_keys import history_transfer
+
+        # Application zero is an opaque log without snapshot materialization.
+        for item in items["copies"]:
+            if item["ref"].startswith("live-"):
+                item["owner"] = item["owner"].replace("/0/17/", "/2/17/")
+        destination, selector, snapshot, generation = write_selected_generation(
+            tmp_path / node, 17
+        )
+        old.rename(destination)
+        selected = dict(
+            quepaxa_generation=generation,
+            quepaxa_package_sha256=hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+        )
+        wal.update(path=str(destination.relative_to(tmp_path)), **selected)
+        audit = next(r for r in reports["local"]["copies"] if r["ref"] == wal["ref"])
+        audit.update(**deepcopy(selected), quepaxa_transfer=history_transfer(group=17))
+        keys = ["new", "primary", "frozen", "payload", "witness", "historical"]
+        native = "primary"
+        sidecars = [selector, snapshot]
     # An older frozen table image remains on the same disk after WAL rotation.
     frozen = (
         tmp_path
@@ -11784,7 +11814,7 @@ def test_retirement_across_mounted_raft_handoff(
             ref="frozen",
             format="directory_key",
             path=str(frozen.relative_to(tmp_path)),
-            owner=table_owners("raft", root, 17, frozen=True)[0],
+            owner=table_owners(backend, root, 17, frozen=True)[0],
             sha256=digest,
         )
     )
@@ -11820,7 +11850,6 @@ def test_retirement_across_mounted_raft_handoff(
     voters, final = document["voters"], document["final"]
     document.update(voters=[], final={})
     options = dict(antfly=binary, rotation_progress=True)
-    keys = ["new", "snapshot", "payload", "native", "witness", "historical"]
     pin["keyrings"]["4"] = keys
     voters[-1]["restart"]["available_keys"] = keys
     for proof in [first, voters[2]["restart"]["transition"], final["cluster-1"]]:
@@ -11836,17 +11865,37 @@ def test_retirement_across_mounted_raft_handoff(
         pin["keyrings"]["4"] = [k for k in keys if k != missing]
         assert "voter_recovery" in blocked()
     pin["keyrings"]["4"] = keys
-    scope["raft_snapshot_transfer_scopes"] = ["cd" * 16]
-    assert "local" in blocked()
-    scope["raft_snapshot_transfer_scopes"] = [transfer["transfer_scope"]]
+    if backend == "raft":
+        scope["raft_snapshot_transfer_scopes"] = ["cd" * 16]
+        assert "local" in blocked()
+        scope["raft_snapshot_transfer_scopes"] = [transfer["transfer_scope"]]
+    else:
+        from blake3 import blake3
+
+        # A valid selector for a different cut cannot replace the audited one,
+        # even if the WAL generation and selected snapshot are unchanged.
+        original = selector.read_bytes()
+        body = original[:-32].replace(bytes.fromhex(generation["cut_hash"]), b"4" * 32)
+        selector.write_bytes(body + blake3(body).digest())
+        assert blocked()
+        selector.write_bytes(original)
     checkpoint = tmp_path / "progress-0.json"
     initial = reconcile(**options, checkpoint_out=checkpoint)
     assert initial["status"] == evidence.PROGRESS, initial
     assert initial["clusters"]["cluster-1"]["voter"] == "1"
-    assert {row["transfer_role"] for row in initial["voter_key_index"]["native"]} == {
-        "primary",
-        "frozen",
-    }
+    index = initial["voter_key_index"]
+    if backend == "raft":
+        assert {row["transfer_role"] for row in index["native"]} == {
+            "primary",
+            "frozen",
+        }
+    else:
+        for role in ("primary", "frozen", "payload", "witness"):
+            (use,) = index[role]
+            assert use["backend"] == backend and use["voter"] == "4"
+            assert use["transfer_role"] == role
+            assert use["selector_sha256"] == generation["selector_sha256"]
+            assert use["package_sha256"] == selected["quepaxa_package_sha256"]
     (retained,) = initial["voter_key_index"]["historical"]
     assert retained["retained"] and retained["voter"] == "4"
     options["resume_from"] = checkpoint
@@ -11874,7 +11923,7 @@ def test_retirement_across_mounted_raft_handoff(
     options.update(rotation_progress=False, dependency_manifest=True)
     # A checkpoint with the same key names but a different cut is insufficient.
     altered = deepcopy(progress)
-    altered["voter_key_index"]["native"][0]["transfer_scope"] = "cd" * 16
+    altered["voter_key_index"][native][0]["transfer_scope"] = "cd" * 16
     changed = tmp_path / "altered.json"
     changed.write_text(json.dumps(altered))
     with pytest.raises(ValueError, match="matching completed checkpoint"):
@@ -11883,7 +11932,7 @@ def test_retirement_across_mounted_raft_handoff(
     pair = standby_files[0]["copies"][0]
     for path in (
         destination,
-        snapshot,
+        *sidecars,
         frozen,
         tmp_path / "daily.afe",
         tmp_path / "offline.afe",

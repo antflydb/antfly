@@ -92,7 +92,6 @@ from recovery.evidence import (
     unique_fields,
     raft_snapshot_uses,
     voter_key_index,
-    voter_snapshot_keys,
 )
 from recovery.generations import (
     current_generations,
@@ -2139,7 +2138,6 @@ def match_voter_recovery(
     store_ids = set()
     audited_stores = {}
     consensus_nodes = {}
-    transfer_keys = {}
     raft_packages = {}
     retiring = RetirementTargets(targets)
     for identity, member in planned.items():
@@ -2177,24 +2175,13 @@ def match_voter_recovery(
                 or key != copy["wrapping_key_id"]
             ):
                 raise ValueError("missing, reused or mismatched voter store")
-            if rolling:
-                snapshot_keys = voter_snapshot_keys(copy)
-                if snapshot_keys:
-                    transfer_keys.setdefault(identity, set()).update(
-                        snapshot_keys.values()
+            if rolling and (packages := scan.raft_packages.by_wal.get(ref)):
+                # An outer-only audit cannot plan a restart.
+                if not entry.get("raft_snapshot_transfer_scopes"):
+                    raise ValueError(
+                        "rolling Raft snapshots require pinned transfer scopes"
                     )
-                if packages := scan.raft_packages.by_wal.get(ref):
-                    # match_inventory checks exact scope coverage against the
-                    # operator pin. An outer-only audit cannot plan a restart.
-                    if not entry.get("raft_snapshot_transfer_scopes"):
-                        raise ValueError(
-                            "rolling Raft snapshots require pinned transfer scopes"
-                        )
-                    uses = list(raft_snapshot_uses(packages))
-                    raft_packages[scope, ref] = uses
-                    transfer_keys.setdefault(identity, set()).update(
-                        key for key, _ in uses
-                    )
+                raft_packages[scope, ref] = list(raft_snapshot_uses(packages))
             stores[ref] = {
                 "store_id": copy["object_id"],
                 "envelope_sha256": copy["expected_sha256"],
@@ -2244,6 +2231,13 @@ def match_voter_recovery(
                         "retained voter generation lacks directory coverage"
                     )
                 history.setdefault(identity, {})[source, ref] = copy
+        key_index = voter_key_index(
+            recovery["rolling"],
+            planned,
+            indexes,
+            history=history,
+            raft_packages=raft_packages,
+        )
         result["rolling"] = check_rolling_recovery(
             recovery["rolling"],
             document["final"],
@@ -2253,8 +2247,7 @@ def match_voter_recovery(
             targets,
             now,
             audited_stores=audited_stores,
-            history=history,
-            transfer_keys=transfer_keys,
+            key_index=key_index,
             pending_transitions=document.get("pending_transitions"),
             progress=progress,
             record_steps=record_steps,
@@ -2265,13 +2258,7 @@ def match_voter_recovery(
             or record_steps
             or any(scan.receipts is not None for _, _, scan in reports.values())
         ):
-            result["rolling"]["voter_key_index"] = voter_key_index(
-                recovery["rolling"],
-                planned,
-                indexes,
-                history=history,
-                raft_packages=raft_packages,
-            )
+            result["rolling"]["voter_key_index"] = key_index
     # Attach only after the complete roster and any rolling quorum checks
     # have passed. Historical directories are never live restart evidence.
     if not progress:

@@ -4168,14 +4168,14 @@ def test_native_primary_archive_checks_inner_keys(
         ]
 
 
-def history_transfer():
+def history_transfer(*, group=42):
     cipher = "aes256-gcm"
     store = dict(
         envelope_cipher=cipher, manifest_cipher=cipher, runs=1, aes256_gcm_runs=1
     )
     scope = "ab" * 16
     materialization = "cd" * 16
-    cut = f"{scope}/group-42/index-28"
+    cut = f"{scope}/group-{group}/index-28"
 
     def descriptor(role, domain, member):
         return dict(

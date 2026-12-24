@@ -62,6 +62,7 @@ def checkpoint(count, final=False):
         voter_rows(RECOVERY["roster"], observed=False, rolling=True),
         receipts,
         reads,
+        required_keys={("primary", voter): {"successor"} for voter in ORDER},
         processes={
             voter: ("new-" if i < count else "old-") + voter
             for i, voter in enumerate(ORDER)
@@ -80,8 +81,10 @@ def checkpoint(count, final=False):
     }
 
 
-@pytest.mark.parametrize("source", [dict(retained=True), dict(transfer_role="witness")])
-def test_resume_reconstructs_retained_keys_from_current_inventory(source):
+@pytest.mark.parametrize(
+    "source", [{}, dict(retained=True), dict(transfer_role="witness")]
+)
+def test_resume_reconstructs_all_keys_from_current_inventory(source):
     recovery = deepcopy(RECOVERY)
     recovery["rolling"]["primary"]["keyrings"]["a"].append("historical")
     previous, current = checkpoint(0), checkpoint(1)
@@ -250,6 +253,7 @@ def test_joint_membership_requires_both_majorities_before_advancing():
             {v: ({}, dict(completed_at="2026-01-01T00:00:00Z")) for v in voters},
             ["old"],
             timestamp("2026-01-01T00:03:00Z"),
+            key_index={},
             audited_stores={key: row["stores"] for key, row in planned.items()},
             progress=True,
         )
@@ -363,7 +367,7 @@ def handoff():
     )
     recovery = dict(rolling={"primary": pin}, roster=list(planned.values()))
 
-    def check(count=4, pending=None, transfer_keys=None):
+    def check(count=4, pending=None, key_index=None):
         return check_rolling_recovery(
             recovery["rolling"],
             {"primary": final} if count == 4 else {},
@@ -375,18 +379,26 @@ def handoff():
             audited_stores=audited,
             progress=count != 4,
             pending_transitions=pending,
-            transfer_keys=transfer_keys,
+            key_index=key_index or {},
             record_steps=True,
         )["steps"]["primary"]
 
     return recovery, observed, final, check, reports
 
 
-def test_rotation_checks_last_voter_snapshot_before_first_restart(handoff):
+@pytest.mark.parametrize("role", [{}, dict(transfer_role="primary")])
+def test_rotation_checks_last_voter_keys_before_first_restart(handoff, role):
     recovery, _, _, check, _ = handoff
     voter = recovery["rolling"]["primary"]["order"][-1]
     with pytest.raises(ValueError, match="invalid successor keyring for voter"):
-        check(count=0, transfer_keys={("primary", voter): {"snapshot"}})
+        check(
+            count=0,
+            key_index={
+                "snapshot": [
+                    dict(cluster="primary", voter=voter, scope_id=voter, **role)
+                ]
+            },
+        )
 
 
 @pytest.mark.parametrize("boundary", ["before", "after"])
@@ -959,7 +971,14 @@ def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending,
     identity = ("primary" if pending == "same_cluster" else "secondary", "c")
     history = {}
     if fault.startswith("history_"):
-        history[identity] = {("separate", "cut"): dict(wrapping_key_id="historical")}
+        history["historical"] = [
+            dict(
+                cluster=identity[0],
+                voter=identity[1],
+                scope_id="separate",
+                retained=True,
+            )
+        ]
         reports["separate"] = ({}, dict(completed_at="2026-01-01T00:01:00Z"))
         pin["keyrings"]["c"].append("historical")
 
@@ -973,7 +992,7 @@ def test_fixed_membership_requires_complete_fleet_audit_before_rotation(pending,
             ["old"],
             timestamp("2026-01-01T00:03:00Z"),
             audited_stores=audited,
-            history=history,
+            key_index=history,
             progress=True,
         )["steps"]
 
