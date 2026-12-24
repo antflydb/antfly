@@ -25254,6 +25254,7 @@ pub const IndexManager = struct {
     fn encodeIndexRootPointer(self: *const IndexManager, name: []const u8, magic: []const u8, relative: []const u8) ![]u8 {
         if (!validRelativeRepairIndexRoot(name, relative) or relative.len > max_pointer_bytes - magic.len - 1)
             return error.InvalidIndexRootPointer;
+        if (self.generationContext().parent) |owner| try owner.requireIndexMetadata();
         const raw = try std.fmt.allocPrint(self.alloc, "{s}{s}\n", .{ magic, relative });
         const parent = self.generationContext().parent orelse return raw;
         defer self.alloc.free(raw);
@@ -25277,6 +25278,7 @@ pub const IndexManager = struct {
         };
         defer self.alloc.free(encoded);
         const raw = if (parent) |owner| plain: {
+            try owner.requireIndexMetadata();
             var scope = owner.deriveIndex(name, pointer_domain);
             defer scope.deinit();
             break :plain pointer_frame.open(self.alloc, &scope, encoded) catch |err| switch (err) {

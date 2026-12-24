@@ -5230,7 +5230,10 @@ The directory mount tests exercise both authenticated roles with a
 different owner's context in the supplied options. Primary-only stores
 can use algebraic indexes in the primary. Admission and physical open
 reject separate text, sparse, dense and graph stores without an indexed
-owner. Separate tests cover native catalog sinks, encrypted scratch,
+owner. The mount keeps the primary-only role when binding generation
+manifests, active root pointers and rebuild cursors. Their physical storage
+checks that role before publishing metadata. A missing index grant cannot
+select the plaintext format. Separate tests cover native catalog sinks, encrypted scratch,
 split keys, source vector replacement and native checkpoint recovery.
 These scope checks do not establish byte
 coverage for every artifact. The macOS arm64 CLI `bad287d1ee05` passed

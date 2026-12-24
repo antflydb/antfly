@@ -108582,6 +108582,9 @@ test "db directory encryption binds index protection to the mounted primary acro
             try protection.openIndex(.algebraic, "scalar");
             try std.testing.expect(protection.vectors() == mounted);
             if (format == .primary) {
+                try std.testing.expect(db.core.index_manager.generationContext().parent == mounted);
+                const denied = protection.bindRebuild(.init(dir.path()), "derived", .full_text);
+                try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, denied.updateWithIo(io, "blocked"));
                 inline for (.{ .full_text, .dense_vector, .sparse_vector, .graph }) |kind| {
                     try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, protection.openIndex(kind, "derived"));
                 }

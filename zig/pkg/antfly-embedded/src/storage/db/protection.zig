@@ -93,6 +93,12 @@ pub const IndexProtection = union(enum) {
     /// Pass through even a primary-only owner. Both vector stores must
     /// reject that role before opening files. Null selects unscoped storage.
     pub fn vectors(self: IndexProtection) ?*const lsm_backend_mod.WalProtection {
+        return self.directoryParent();
+    }
+
+    // Preserve the primary-only role through physical admission. Null
+    // means unscoped storage and must never represent a denied owner.
+    fn directoryParent(self: IndexProtection) ?*const lsm_backend_mod.WalProtection {
         return switch (self) {
             .directory => |parent| parent,
             .plaintext, .scratch_only => null,
@@ -101,11 +107,11 @@ pub const IndexProtection = union(enum) {
 
     /// Generation manifests derive a separate key per publication path.
     pub fn bindGeneration(self: IndexProtection, files: ?lsm_backend_mod.Storage) @import("derived/index_generation_manifest.zig").Context {
-        return .{ .files = files, .parent = self.owner() };
+        return .{ .files = files, .parent = self.directoryParent() };
     }
 
     pub fn bindRebuild(self: IndexProtection, state: Rebuild, name: []const u8, kind: Kind) Rebuild {
-        return state.withProtection(self.owner(), name, @tagName(kind));
+        return state.withProtection(self.directoryParent(), name, @tagName(kind));
     }
 
     pub fn scratchDirectory(self: IndexProtection, base: []const u8, fallback: []const u8, storage: ?lsm_backend_mod.Storage) ?[]const u8 {

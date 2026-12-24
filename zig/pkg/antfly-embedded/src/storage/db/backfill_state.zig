@@ -310,6 +310,7 @@ pub const RebuildState = struct {
     }
 
     pub fn pathAlloc(self: RebuildState, alloc: Allocator) ![]u8 {
+        if (self.protection) |binding| try binding.parent.requireIndexMetadata();
         if (self.owner_generation) |owner| {
             return try std.fmt.allocPrint(
                 alloc,
@@ -357,14 +358,14 @@ pub const RebuildState = struct {
 
     fn publishEncodedWithIo(self: RebuildState, alloc: Allocator, io: std.Io, plain: []u8) !void {
         defer if (self.protection != null) std.crypto.secureZero(u8, plain);
+        const path = try self.pathAlloc(alloc);
+        defer alloc.free(path);
         const encoded = if (self.protection) |binding| sealed: {
             var scope = binding.parent.deriveIndex(&binding.identity, "antfly/directory/index-rebuild-cursor/v1");
             defer scope.deinit();
             break :sealed try frame.seal(alloc, &scope, plain);
         } else plain;
         defer if (self.protection != null) alloc.free(encoded);
-        const path = try self.pathAlloc(alloc);
-        defer alloc.free(path);
         if (self.storage) |storage| {
             var sink = try storage.beginAtomicWrite(alloc, path);
             var sink_active = true;
@@ -618,6 +619,11 @@ test "protected rebuild state binds index kind name generation and mounted owner
     defer foreign.deinit();
     const raw = RebuildState.initOwned("__test/managed", storage, 41);
     const state = raw.withProtection(&parent, "people", "full_text");
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, state.updateWithIo(io, "blocked"));
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, state.clearWithIo(io));
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, state.checkWithIo(a, io));
+    parent.index_format = .graph;
+    foreign.index_format = .graph;
     const path = try state.pathAlloc(a);
     defer a.free(path);
     const marker = "private-rebuild-resume-key";

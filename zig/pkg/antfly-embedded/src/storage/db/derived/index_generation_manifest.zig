@@ -43,6 +43,7 @@ pub const Context = struct {
 
     fn derive(self: Context, path: []const u8) !?Protection {
         const parent = self.parent orelse return null;
+        try parent.requireIndexMetadata();
         const target = self.publication_path orelse path;
         const indexes = std.fs.path.dirname(target) orelse return error.InvalidIndexGenerationManifest;
         const shadow = std.fs.path.dirname(indexes) orelse return error.InvalidIndexGenerationManifest;
@@ -497,6 +498,10 @@ test "index generation manifest inherits directory protection through staging an
     const path = "/db/.repair-shadow-42/indexes/" ++ name;
     const canonical = "/db/indexes/" ++ name;
     const target = path ++ "/" ++ file_name;
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, writeReadyForPhysicalFormatWithStorage(context, a, path, 42, name, 44, 123, .dense_native_v2));
+    try std.testing.expectError(error.FileNotFound, storage.readFileAlloc(a, target, max_manifest_bytes));
+    parent.index_format = .graph;
+    other.index_format = .graph;
     for ([_]@import("../../lsm_backend/wal_cipher.zig").Suite{.aes256_gcm}) |suite| {
         parent.setWriteSuite(suite);
         var staging = context;

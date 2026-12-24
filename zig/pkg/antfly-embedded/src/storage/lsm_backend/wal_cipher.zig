@@ -130,6 +130,10 @@ pub const Protection = struct {
         return .aes_256_gcm;
     }
 
+    pub fn requireIndexMetadata(self: *const Protection) !void {
+        if (!self.index_format.includes(.graph)) return error.LsmDirectoryIndexProtectionRequired;
+    }
+
     pub fn deriveIndex(self: *const Protection, name: []const u8, comptime purpose: []const u8) Protection {
         var key = self.controlTag(purpose, name);
         defer std.crypto.secureZero(u8, &key);
