@@ -29,8 +29,7 @@ from recovery.evidence import (
     unique_fields,
 )
 from recovery.index_controls import (
-    REPAIR,
-    REPAIR_STAGING,
+    repair_candidate,
     SECONDARY_INDEX_VERSION,
     WAL_RECEIPTS,
     wal_store,
@@ -602,7 +601,7 @@ def directory_envelope_members(root, *, track_payloads=False):
                     snapshot_entry
                     or track_payloads
                     or directory.name in INDEX_DIRECTORIES
-                    or item.name in (REPAIR, REPAIR_STAGING)
+                    or repair_candidate(item.name)
                     or item.name.endswith(VECTOR_SUFFIXES)
                     or "indexes" in directory.parts
                     or "change_journal" in directory.parts

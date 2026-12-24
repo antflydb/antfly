@@ -4821,8 +4821,7 @@ def _restart_index_voters(
             assert repair.is_file(), repair
         if repair.exists():
             verify_index_repair(cluster.cli_binary, primary, owner, ring)
-        staged_repair = repair.with_name(repair.name + ".tmp-index-repair")
-        if staged_repair.exists():
+        for staged_repair in primary.glob(repair.name + ".tmp-*"):
             # A killed writer may have written only part of the staging header.
             with staged_repair.open("rb") as stream:
                 assert b"AFDMCK04".startswith(stream.read(8)), staged_repair

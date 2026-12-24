@@ -186,12 +186,13 @@ def test_retained_repair_checkpoint_survives_rewrap(tmp_path, capsys):
 
     # A crash can leave a second copy before the atomic rename. Neither
     # collection nor an existing retirement plan can ignore that file.
-    staging = checkpoint.with_name(checkpoint.name + ".tmp-index-repair")
-    staging.write_bytes(wire[:32])
-    with pytest.raises(ValueError, match="unfinished or invalid index repair"):
-        collector.collect(binary, primary, owner, new)
-    assert retire(manifest, new, 2)["status"] == "unverified"
-    staging.unlink()
+    for suffix in (".tmp-42", ".tmp-index-repair", ".tmp-unknown"):
+        staging = checkpoint.with_name(checkpoint.name + suffix)
+        staging.write_bytes(wire[:32])
+        with pytest.raises(ValueError, match="unfinished or invalid index repair"):
+            collector.collect(binary, primary, owner, new)
+        assert retire(manifest, new, 2)["status"] == "unverified"
+        staging.unlink()
 
     # Refresh the supplied file digest so only authenticated decoding can
     # distinguish modified bytes or another root's valid checkpoint.

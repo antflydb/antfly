@@ -57,7 +57,6 @@ WAL_RECEIPTS["wal_protection"] = ("wal.protection", 64)
 
 SECONDARY_INDEX_VERSION = 6
 REPAIR = "index_repair.checkpoint"
-REPAIR_STAGING = REPAIR + ".tmp-index-repair"
 ROOT_POINTER = ".antfly-active-index-root"
 GENERATION = ".antfly-index-generation"
 LEANN_FILES = {"leann.store": 0, "leann.replica": 1}
@@ -70,11 +69,18 @@ LSM_SUBDIRECTORIES = {
 }
 
 
+def repair_candidate(name):
+    # The direct writer uses .tmp-index-repair and NativeStorage uses
+    # .tmp-<nonce>. Unknown staging names also block clearance.
+    return name == REPAIR or name.startswith(REPAIR + ".tmp-")
+
+
 def secondary_candidate(name):
     return (
         name in LEANN_FILES
         or name in WAL_CONTROLS
-        or name in (ROOT_POINTER, GENERATION, REPAIR, REPAIR_STAGING)
+        or name in (ROOT_POINTER, GENERATION)
+        or repair_candidate(name)
         or name in ("manifest.bin", "wal.protection")
         or name.startswith("manifest-")
         or name.endswith(SECONDARY_SUFFIXES)
@@ -85,7 +91,7 @@ def secondary_candidate(name):
 
 def secondary_envelopes(path):
     """A retained payload still needs its physical table even without a WAL."""
-    if path.name in (REPAIR, REPAIR_STAGING) and table_primary(path.parent):
+    if repair_candidate(path.name) and table_primary(path.parent):
         return (path.parent / "directory.key",)
     if "indexes" not in path.parts:
         return ()
@@ -332,8 +338,8 @@ def secondary_members(generations, primaries, independent=()):
         return _lsm_identity(store, parts, generations)
 
     for path in generations:
-        if path.parent in primaries and path.name in (REPAIR, REPAIR_STAGING):
-            if path.name == REPAIR_STAGING or path.is_dir():
+        if path.parent in primaries and repair_candidate(path.name):
+            if path.name != REPAIR or path.is_dir():
                 raise ValueError("unfinished or invalid index repair checkpoint")
             yield (
                 path.parent,
@@ -652,7 +658,7 @@ class PublishedRoots:
             "requires_key",
             "uses_retiring_archive_cipher",
         )
-        if kind == "index_repair" or parts in ((REPAIR,), (REPAIR_STAGING,)):
+        if kind == "index_repair" or (len(parts) == 1 and repair_candidate(path.name)):
             if (
                 parts != (REPAIR,)
                 or kind != "index_repair"
@@ -844,7 +850,7 @@ def secondary_commitment(root, base, copies, results):
             not journal
             and "indexes" not in relative
             and item.get("kind") != "index_repair"
-            and relative not in ((REPAIR,), (REPAIR_STAGING,))
+            and not (len(relative) == 1 and repair_candidate(path.name))
             and relative[:1]
             not in (
                 ("source-vectors",),
