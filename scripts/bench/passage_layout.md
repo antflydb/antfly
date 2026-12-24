@@ -1032,3 +1032,32 @@ Repeat in reverse order. Check fixed-index ordered results, exhaustive
 recall, wall time, peak and final anonymous RSS, and zero backing bytes at
 close. This fixture measures retention across updates at constant row count.
 Check search and ingestion after a real linked build before changing defaults.
+
+Use the Linux server to check allocator ownership across the linked storage
+boundary. This exercises real HTTP batches and container shutdown. Use an
+idle Docker context with the target architecture and a local busybox:1.36
+image. For example, run the two arms on the same binary.
+
+```sh
+for arm in --owner-slabs ''; do
+  python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
+    --context colima --rows 16384 --polls 128 --require-attribution \
+    --verify-restart $arm
+done
+```
+
+The text and dense arms each check indexed counts before and after restart.
+The dense arm also requires eight queries to return the same ten ordered
+IDs after restart. Different builds can construct different trees. The
+diagnostic records anonymous RSS for the server process alongside requested
+bytes from the storage owner. Sampling these counters is asynchronous.
+Here are the idle readings from one Linux arm64 smoke comparison using
+the v0.3.x build at `77c4e4dc79`, four CPUs and a 3 GiB container limit.
+
+| Workload | Default anonymous MiB | Slabs anonymous MiB | Default live MiB | Slabs live MiB |
+|---|---:|---:|---:|---:|
+| Text | 94.71 | 64.48 | 42.89 | 42.88 |
+| Text and dense | 235.18 | 84.32 | 42.88 | 42.80 |
+
+These single diagnostic samples justify testing uninstrumented latency
+and throughput separately. They do not establish a production budget.

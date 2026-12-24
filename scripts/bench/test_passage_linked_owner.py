@@ -15,7 +15,7 @@
 
 import unittest
 
-from passage_linked_owner import SCOPES, sample
+from passage_linked_owner import SCOPES, ordered_ids, sample
 
 
 def metrics():
@@ -44,6 +44,18 @@ def metrics():
 
 
 class LinkedOwnerTest(unittest.TestCase):
+    def test_recovery_orders(self):
+        def hits(ids):
+            return {"hits": {"hits": [{"_id": str(i)} for i in ids]}}
+
+        order = list(reversed(range(10)))
+        self.assertEqual(
+            ordered_ids({"responses": [hits(order)]}, 10), list(map(str, order))
+        )
+        for ids in (order[:9], [0] * 10, range(1, 11), range(-1, 9)):
+            with self.assertRaises(ValueError):
+                ordered_ids(hits(ids), 10)
+
     def test_scope_and_unknowns(self):
         r = sample(metrics())
         self.assertEqual(r["by_scope"]["dense_replay"], 612)
