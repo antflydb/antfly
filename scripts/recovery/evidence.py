@@ -27,6 +27,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 
 from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS, TENANT_SNAPSHOT
+from .replica_directories import table_owners as table_owners
 
 
 class VerificationError(Exception):
@@ -80,25 +81,6 @@ def validate_data_root(root, generations, cache, root_id, *_profiles):
         or zlib.crc32(raw[:28]) != int.from_bytes(raw[28:], "little")
     ):
         raise ValueError("data root checkpoint disagrees with enrollment")
-
-
-def table_owners(backend, root, group, *, frozen=False):
-    """Mirror replica_protection.zig's backend and little-endian group binding."""
-    if backend not in ("raft", "quepaxa"):
-        raise ValueError("invalid consensus backend")
-    primary = hashlib.sha256(
-        b"antfly/embedded/directory-table-owner/v1\0"
-        + f"antfly/{backend}/table-root/v1/{root}".encode()
-        + group.to_bytes(8, "little")
-    ).hexdigest()
-    if frozen:
-        primary = hashlib.sha256(
-            f"antfly/{backend}/frozen-primary/v1\0".encode() + primary.encode()
-        ).hexdigest()
-    journal = hashlib.sha256(
-        f"antfly/{backend}/change-journal/v1\0".encode() + primary.encode()
-    ).hexdigest()
-    return primary, journal
 
 
 def inherited_journal_marker(envelope):

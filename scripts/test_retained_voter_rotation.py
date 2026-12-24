@@ -24,7 +24,7 @@ import sys
 import pytest
 import rewrap_stopped_voter as rotate
 from recovery import voter_rotation
-from recovery.evidence import table_owners
+from recovery.replica_directories import table_owners
 import test_rewrap_stopped_voter
 
 voter = test_rewrap_stopped_voter.voter
@@ -283,3 +283,19 @@ def test_cross_scope_rotation_claims(fault):
     (key,) = verdict["keys"]
     assert key["status"] == (evidence.UNVERIFIED if fault else evidence.DEPENDENCY)
     assert {row["scope_id"] for row in key["dependencies"]} == reports.keys()
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("group", [True, 0, -1, 2**64, "17"])
+def test_invalid_group_cannot_derive_live_or_retained_stores(backend, group):
+    root = "ab" * 16
+    with pytest.raises(ValueError, match="invalid apply group"):
+        voter_rotation.store_owners(backend, root, [group])
+    with pytest.raises(ValueError, match="invalid apply group"):
+        table_owners(backend, root, group, frozen=True)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_repeated_group_cannot_collapse_rotation_roster(backend):
+    with pytest.raises(ValueError, match="duplicate active voter group"):
+        voter_rotation.store_owners(backend, "ab" * 16, [17, 17])

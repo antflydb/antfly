@@ -25,13 +25,16 @@ import subprocess
 from collect_vector_inventory import ReplicaIndexes
 from recovery.evidence import (
     pin_inventory_file as _pin,
-    table_owners,
     validate_data_root,
     enrollment_envelopes,
 )
 from recovery.generations import recovery_generation, current_generations
 from recovery.key_dependency import valid_transfer_scope, validate_wal_owner
-from recovery.replica_directories import group_projection, root_directories
+from recovery.replica_directories import (
+    group_projection,
+    root_directories,
+    table_directories,
+)
 from recovery.replica_roster import ReplicaRoster
 from recovery.retained_inventory import (
     directory_envelope_members,
@@ -54,11 +57,14 @@ def _table(root, owner, profile, position, cache, tables, inputs, indexes, copie
         inputs.append(recovery_generation(path))
     parts = validate_wal_owner(owner)
     validate_data_root(disk, dict(inputs[-2:]), cache, parts[1])
-    owners = table_owners("raft", parts[1], int(parts[2]))
-    expected = enrollment_envelopes(marker)
+    targets = {
+        disk / item.path / "directory.key": item.owner
+        for item in table_directories("raft", parts[1], int(parts[2]))
+    }
+    if targets.keys() != set(enrollment_envelopes(marker)):
+        raise ValueError("Raft enrollment differs from WAL group")
     snapshot = directory_envelope_members(group, track_payloads=True, table_group=True)
     envelopes, required, generations, snapshots = snapshot
-    targets = dict(zip(expected, owners, strict=True))
     targets.update(retained_table_envelopes("raft", parts[1], {group}, generations))
     if envelopes != set(targets) or not required <= envelopes or snapshots:
         raise ValueError("expected Raft primary, change journal and enrolled history")

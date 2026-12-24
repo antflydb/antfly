@@ -15,6 +15,7 @@
 
 """Physical store identities shared by Raft and QuePaxa voters."""
 
+import hashlib
 import re
 from typing import NamedTuple
 
@@ -68,12 +69,47 @@ def root_directories(root):
     return [root_projection(root), transaction_sessions(root)]
 
 
-def group_projection(root, group):
-    _validate_root(root)
+def _validate_group(group):
     if type(group) is not int or not 0 < group < 2**64:
         raise ValueError("invalid apply group")
+
+
+def group_projection(root, group):
+    _validate_root(root)
+    _validate_group(group)
     return Directory(
         "data",
         f"data-apply-groups/group-{group}",
         f"antfly/data-raft/apply/v1/{root}/group-{group}",
+    )
+
+
+def table_owners(backend, root, group, *, frozen=False):
+    """Mirror replica_protection.zig's backend and little-endian group binding."""
+    _validate_root(root)
+    _validate_group(group)
+    if backend not in ("raft", "quepaxa"):
+        raise ValueError("invalid consensus backend")
+    primary = hashlib.sha256(
+        b"antfly/embedded/directory-table-owner/v1\0"
+        + f"antfly/{backend}/table-root/v1/{root}".encode()
+        + group.to_bytes(8, "little")
+    ).hexdigest()
+    if frozen:
+        primary = hashlib.sha256(
+            f"antfly/{backend}/frozen-primary/v1\0".encode() + primary.encode()
+        ).hexdigest()
+    journal = hashlib.sha256(
+        f"antfly/{backend}/change-journal/v1\0".encode() + primary.encode()
+    ).hexdigest()
+    return primary, journal
+
+
+def table_directories(backend, root, group):
+    """Return both independently enrolled live stores in physical path order."""
+    primary, journal = table_owners(backend, root, group)
+    path = f"group-{group}/table-db"
+    return (
+        Directory("primary", path, primary),
+        Directory("primary", path + "/change_journal", journal),
     )

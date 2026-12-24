@@ -21,6 +21,7 @@ import re
 import stat
 from pathlib import Path
 
+from recovery.replica_directories import table_owners
 from recovery.archives import managed_table_inventory
 from recovery.evidence import (
     canonical_json_sha256,
@@ -30,7 +31,6 @@ from recovery.evidence import (
     table_primary,
     mutable_table_primary,
     frozen_checkpoint,
-    table_owners,
     file_generation,
     unique_fields,
 )

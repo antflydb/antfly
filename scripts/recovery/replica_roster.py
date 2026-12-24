@@ -20,9 +20,9 @@ import re
 import struct
 from pathlib import Path
 
-from .evidence import canonical_json_sha256, enrollment_envelopes, table_owners
+from .evidence import canonical_json_sha256, enrollment_envelopes
 from .key_dependency import validate_wal_owner
-from .replica_directories import replica_table_path
+from .replica_directories import replica_table_path, table_owners
 from .quepaxa import CATALOG_APP, CATALOG_GROUP, Shard
 
 

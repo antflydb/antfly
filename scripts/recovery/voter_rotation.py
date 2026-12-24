@@ -25,11 +25,15 @@ from .evidence import (
     frozen_checkpoint,
     mutable_table_primary,
     string_set,
-    table_owners,
     unique_fields,
 )
 from .key_dependency import EnvelopeDependency, valid_name
-from .replica_directories import replica_table_path, transaction_sessions
+from .replica_directories import (
+    replica_table_path,
+    transaction_sessions,
+    table_directories,
+    table_owners,
+)
 from .replica_roster import planned_node
 
 DIGEST = re.compile("[0-9a-f]{64}")
@@ -134,10 +138,10 @@ def store_owners(backend, identity, groups):
     sessions = transaction_sessions(identity)
     owners = {sessions.path: sessions.owner}
     for group in groups:
-        table = f"group-{group}/table-db"
-        owners[table], owners[table + "/change_journal"] = table_owners(
-            backend, identity, group
-        )
+        for target in table_directories(backend, identity, group):
+            if target.path in owners:
+                raise ValueError("duplicate active voter group")
+            owners[target.path] = target.owner
     return owners
 
 

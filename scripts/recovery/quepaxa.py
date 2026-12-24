@@ -19,8 +19,12 @@
 from dataclasses import dataclass
 import re
 
-from .evidence import table_owners
-from .replica_directories import Directory, group_projection, root_directories
+from .replica_directories import (
+    Directory,
+    group_projection,
+    root_directories,
+    table_directories,
+)
 
 
 def _positive(value, bits):
@@ -102,16 +106,13 @@ def data_directories(node, incarnation_hex, root, shards):
         if group in groups:
             raise ValueError("duplicate active QuePaxa group")
         groups.add(group)
-        prefix = f"group-{group}"
         wal = Shard.wal_path(group, node, shard.epoch)
         owner = shard.wal_owner(node, incarnation_hex)
-        primary, journal = table_owners("quepaxa", root, group)
         targets.extend(
             [
                 Directory("wal", wal, owner),
                 group_projection(root, group),
-                Directory("primary", f"{prefix}/table-db", primary),
-                Directory("primary", f"{prefix}/table-db/change_journal", journal),
+                *table_directories("quepaxa", root, group),
             ]
         )
     if not groups or len(targets) != data_store_count(len(groups)):

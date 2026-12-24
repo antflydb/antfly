@@ -387,3 +387,18 @@ def test_live_raft_disks_have_independent_roots_and_common_transfer_scope(tmp_pa
     assert len(collector.collect([first, second], members=[4, 5])["copies"]) == 6
     with pytest.raises(ValueError, match="transfer scopes"):
         collector.collect([first, (root, second[1], "ef" * 16)], members=[4, 5])
+
+
+def test_raft_enrollment_must_match_directory_contract(tmp_path, monkeypatch):
+    live = enrolled_voter(tmp_path)
+    original = collector.enrollment_envelopes
+
+    def wrong_group(marker):
+        return tuple(
+            marker.parent.with_name("group-18") / path.relative_to(marker.parent)
+            for path in original(marker)
+        )
+
+    monkeypatch.setattr(collector, "enrollment_envelopes", wrong_group)
+    with pytest.raises(ValueError, match="Raft enrollment differs from WAL group"):
+        collector.collect([live], tables=[(live[0], "current")])
