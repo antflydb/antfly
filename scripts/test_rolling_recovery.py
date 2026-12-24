@@ -513,6 +513,123 @@ def test_single_shard_handoff_preserves_full_inventory_and_both_majorities(
         check()
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "missing_joint",
+        "missing_stable",
+        "reversed",
+        "equal_time",
+        "stale",
+        "late",
+        "wrong_link",
+        "wrong_process",
+        "missing_read",
+        "wrong_ring",
+        "wrong_store",
+        "extra",
+        "wrong_restart",
+        "changed_export",
+    ],
+)
+def test_joint_and_stable_handoff_between_restarts(handoff, fault):
+    _, observed, _, check, _ = handoff
+    pin = single_shard_handoff(handoff)
+    joint, stable = pin["membership_transitions"]
+    stable["after_restarts"] = 1
+    restart = observed["primary", "b"]["restart"]
+    first = restart["transition"]
+    last = observed["primary", "c"]["restart"].pop("transition")
+    first["verified_at"] = "2026-01-01T00:00:11.1Z"
+    last["verified_at"] = "2026-01-01T00:00:11.100001Z"
+    last["processes"] = first["processes"].copy()
+    restart["membership_sha256"] = stable["membership_sha256"]
+    chain = restart["transition"] = [first, last]
+    if fault == "none":
+        step = check(1)
+        assert step["from_membership_sha256"] == pin["membership_sha256"]
+        assert step["joint_membership_sha256"] == joint["membership_sha256"]
+        assert step["membership_sha256"] == stable["membership_sha256"]
+        approved = check(1, {"primary": chain})
+        assert approved["next_check"] == "before_restart"
+        assert approved["nonvoting"] == ["a"]
+        assert (
+            approved["transition_sha256"]
+            == check()["transition_sha256"]
+            == {"b": digest(chain)}
+        )
+        return
+    if fault == "missing_joint":
+        del chain[0]
+    elif fault == "missing_stable":
+        chain.pop()
+    elif fault == "reversed":
+        chain.reverse()
+    elif fault == "equal_time":
+        first["verified_at"] = last["verified_at"]
+    elif fault == "stale":
+        first["verified_at"] = "2026-01-01T00:00:05Z"
+    elif fault == "late":
+        last["verified_at"] = restart["started_at"]
+    elif fault == "wrong_link":
+        last["from_membership_sha256"] = pin["membership_sha256"]
+    elif fault == "wrong_process":
+        last["processes"]["b"] = "new-b"
+    elif fault == "missing_read":
+        first["local_reads"] = list("bcd")
+    elif fault == "wrong_ring":
+        last["live_inputs"]["a"]["available_keys"].append("old")
+    elif fault == "wrong_store":
+        first["live_inputs"]["d"]["stores"].clear()
+    elif fault == "extra":
+        chain.append(last)
+    elif fault == "wrong_restart":
+        restart["membership_sha256"] = joint["membership_sha256"]
+    elif fault == "changed_export":
+        joint["groups"]["17"]["voters"].reverse()
+        stable["groups"]["17"]["voters"] = list(joint["groups"]["17"]["voters"])
+    if fault not in ("late", "wrong_restart"):
+        with pytest.raises(ValueError):
+            check(1, {"primary": chain})
+    with pytest.raises(ValueError):
+        check()
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "2026-01-01T00:00:11.1000000Z",
+        "2026-01-01T00:00:11.Z",
+        "2026-01-01T00:00:11.1+00:00",
+        "2026-01-01T00:00:11x1Z",
+        "2026-01-01T00:00:11.100000Z",
+        "2026-01-01T00:00:11.099999Z",
+    ],
+)
+def test_subsecond_handoff_requires_unambiguous_order(stamp):
+    from recovery.rolling import check_transition, handoff_time, timestamp
+
+    proof = dict(
+        from_membership_sha256="old",
+        membership_sha256="new",
+        processes={},
+        local_reads=[],
+        ready=[],
+        live_inputs={},
+        verified_at=stamp,
+    )
+    with pytest.raises(ValueError):
+        check_transition(
+            proof,
+            "old",
+            "new",
+            {},
+            handoff_time("2026-01-01T00:00:11.1Z"),
+            timestamp("2026-01-01T00:00:12Z"),
+        )
+
+
 def test_membership_schedule_rejects_permanent_observer(handoff):
     from recovery.rolling import membership_schedule
 
@@ -679,7 +796,12 @@ def test_future_membership_invalid_before_first_restart(handoff, fault):
     elif fault == "wrong_incoming":
         stable["groups"]["data"]["voters"] = list("acd")
     elif fault == "duplicate":
-        stable["after_restarts"] = 1
+        pin["membership_transitions"].append(
+            dict(joint, after_restarts=2, membership_sha256=digest("extra"))
+        )
+        pin["membership_transitions"].append(
+            dict(stable, after_restarts=3, membership_sha256=digest("extra-exit"))
+        )
     elif fault == "early":
         joint["after_restarts"] = 0
     elif fault == "late":

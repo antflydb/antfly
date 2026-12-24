@@ -152,7 +152,7 @@ def group_quorums(stage, voters):
 
 def membership_schedule(pin, voters):
     """Validate future stages before advising even the first restart."""
-    stages = {0: (pin, group_quorums(pin, voters))}
+    stages = {0: [(pin, group_quorums(pin, voters))]}
     if "membership_transitions" not in pin:
         if "nonvoting" in pin:
             raise ValueError("nonvoting replicas require an audited handoff")
@@ -175,7 +175,10 @@ def membership_schedule(pin, voters):
             or change.keys() - {"nonvoting"}
             != {"membership_sha256", "groups", "after_restarts"}
             or type(change["after_restarts"]) is not int
-            or not next(reversed(stages)) < change["after_restarts"] < len(voters)
+            or not next(reversed(stages)) <= change["after_restarts"] < len(voters)
+            # Only a matching exit from joint consensus may share the
+            # preceding boundary. Never coalesce independent replacements.
+            or (change["after_restarts"] in stages and joint is None)
             or not isinstance(change["membership_sha256"], str)
             or not re.fullmatch("[0-9a-f]{64}", change["membership_sha256"])
             or change["membership_sha256"] in fingerprints
@@ -203,18 +206,23 @@ def membership_schedule(pin, voters):
             }:
                 raise ValueError("expected stable incoming membership")
             joint = None
-        stages[change["after_restarts"]] = change, quorums
+        stages.setdefault(change["after_restarts"], []).append((change, quorums))
         fingerprints.add(change["membership_sha256"])
         prior = groups
     if joint is not None:
         raise ValueError("unfinished joint membership")
-    if any("nonvoting" in stage for stage, _ in stages.values()):
+    if any("nonvoting" in stage for stage in (pin, *changes)):
         if pin.get("membership_format") != "catalog-groups-v1":
             raise ValueError("nonvoting replicas require catalog membership")
         # The physical inventory must cover the union of the actual
         # memberships. A permanent observer cannot stand in for a voter.
         assigned = set().union(
-            *(members for _, groups in stages.values() for members, _ in groups)
+            *(
+                members
+                for batch in stages.values()
+                for _, groups in batch
+                for members, _ in groups
+            )
         )
         if assigned != voters:
             raise ValueError("unassigned replica in membership schedule")
@@ -235,6 +243,16 @@ def check_live_inputs(observed, expected, rings):
             raise ValueError("live voter stores or keyring changed")
 
 
+def handoff_time(value):
+    """Joint and stable observations can occur in the same UTC second."""
+    if isinstance(value, str) and (
+        match := re.fullmatch(r"(.{19})\.([0-9]{1,6})Z", value)
+    ):
+        whole, fraction = match.groups()
+        return timestamp(whole + "Z").replace(microsecond=int(fraction.ljust(6, "0")))
+    return timestamp(value)
+
+
 def check_transition(proof, prior, target, processes, previous, now, *, started=None):
     if (
         not isinstance(proof, dict)
@@ -253,10 +271,37 @@ def check_transition(proof, prior, target, processes, previous, now, *, started=
         or proof["processes"] != processes
         or string_set(proof["ready"]) != processes.keys()
         or string_set(proof["local_reads"]) != processes.keys()
-        or not previous < timestamp(proof["verified_at"]) <= now
-        or (started is not None and timestamp(proof["verified_at"]) >= started)
     ):
         raise ValueError("incomplete or stale membership handoff")
+    verified = handoff_time(proof["verified_at"])
+    if not previous < verified <= now or (started is not None and verified >= started):
+        raise ValueError("incomplete or stale membership handoff")
+    return verified
+
+
+def verify_handoff(
+    proof, prior, stages, processes, previous, now, live, rings, *, started=None
+):
+    """Reconcile every committed stage before admitting the next restart."""
+    if len(stages) == 1:
+        proofs = [proof]
+    elif isinstance(proof, list) and len(proof) == len(stages):
+        proofs = proof
+    else:
+        raise ValueError("missing joint or stable membership handoff")
+    for observation, (target, _) in zip(proofs, stages, strict=True):
+        previous = check_transition(
+            observation,
+            prior,
+            target["membership_sha256"],
+            processes,
+            previous,
+            now,
+            started=started,
+        )
+        check_live_inputs(observation["live_inputs"], live, rings)
+        prior = target["membership_sha256"]
+    return digest(proof)
 
 
 def rotation_step(
@@ -266,11 +311,13 @@ def rotation_step(
     order = pin["order"]
     count = len(receipts)
     stage = pin
-    previous = None
+    handoff = []
     for change in pin.get("membership_transitions", []):
         if change["after_restarts"] > count:
             break
-        previous, stage = stage, change
+        if change["after_restarts"] == count:
+            handoff.append(stage["membership_sha256"])
+        stage = change
     step = {
         "rollout": planned[cluster, order[0]]["rollout"],
         "membership_sha256": stage["membership_sha256"],
@@ -297,14 +344,12 @@ def rotation_step(
                 name: group["quorum"] for name, group in stage["groups"].items()
             },
         )
-        if (
-            previous
-            and stage["after_restarts"] == count
-            and voter not in (transitions or {})
-        ):
+        if handoff and voter not in (transitions or {}):
+            if len(handoff) == 2:
+                step["joint_membership_sha256"] = handoff[1]
             step.update(
                 next_check="membership_transition",
-                from_membership_sha256=previous["membership_sha256"],
+                from_membership_sha256=handoff[0],
                 required_local_reads=sorted(order),
             )
         if "nonvoting" in stage:
@@ -573,11 +618,11 @@ def check_rolling_recovery(
             # An external operator may pin opaque membership exports. The
             # native drill records the catalog incarnation and exact group
             # map, so verify even future joint stages before the first step.
-            for stage, _ in stages.values():
+            for stage in (pin, *pin.get("membership_transitions", ())):
                 if stage["membership_sha256"] != digest([cluster, stage["groups"]]):
                     raise ValueError("membership export differs from rolling plan")
         live = {v: audited_stores[cluster, v] for v in voters}
-        stage, groups = stages[0]
+        stage, groups = stages[0][0]
         group_count += len(pin["groups"])
 
         previous = None
@@ -588,10 +633,10 @@ def check_rolling_recovery(
                 if not progress:
                     raise ValueError("missing voter recovery")
                 break
-            handoff = completed_count > 0 and completed_count in stages
+            handoff = stages.get(completed_count) if completed_count else None
             if handoff:
                 prior = stage["membership_sha256"]
-                stage, groups = stages[completed_count]
+                stage, groups = handoff[-1]
             completed_count += 1
             row = observed[cluster, voter]
             restart = row["restart"]
@@ -616,17 +661,17 @@ def check_rolling_recovery(
                 raise ValueError("missing restart evidence or changed membership")
             started = timestamp(restart["started_at"])
             if handoff:
-                check_transition(
+                transitions[voter] = verify_handoff(
                     restart["transition"],
                     prior,
-                    stage["membership_sha256"],
+                    handoff,
                     processes,
                     previous,
                     now,
+                    live,
+                    rings,
                     started=started,
                 )
-                check_live_inputs(restart["transition"]["live_inputs"], live, rings)
-                transitions[voter] = digest(restart["transition"])
             successor = restart["after_process"]
             if (
                 restart["before_process"] != initial[voter]
@@ -684,18 +729,16 @@ def check_rolling_recovery(
             if cluster in pending_transitions:
                 if not completed_count or completed_count not in stages:
                     raise ValueError("unexpected membership preflight")
-                target, _ = stages[completed_count]
-                proof = pending_transitions[cluster]
-                check_transition(
-                    proof,
+                transitions[order[completed_count]] = verify_handoff(
+                    pending_transitions[cluster],
                     stage["membership_sha256"],
-                    target["membership_sha256"],
+                    stages[completed_count],
                     processes,
                     previous,
                     now,
+                    live,
+                    rings,
                 )
-                check_live_inputs(proof["live_inputs"], live, rings)
-                transitions[order[completed_count]] = digest(proof)
             steps[cluster] = rotation_step(
                 cluster,
                 pin,

@@ -131,6 +131,9 @@ requires all-voter reads and process continuity at each change, and keeps
 departing shard voters in the key inventory. Submit `pending_transitions`
 at each handoff before stopping the next voter. Resuming from the
 resulting checkpoint binds the restart to the verified handoff digest.
+If both membership changes commit between restarts, pin both at the
+same restart count and submit two ordered observations. This requires
+evidence from the joint stage even when it ends within the same second.
 The final dependency manifest carries the same digest on the restarted
 voter's live stores. For native catalog exports,
 the union of incoming and outgoing voters across all stages must match the

@@ -876,9 +876,12 @@ Start with stable groups. Each entry in `membership_transitions` contains
 `after_restarts`, a distinct `membership_sha256` and the entire new
 `groups` map. Pin the joint configuration above after the first restart
 and the incoming configuration without `outgoing` after the second.
-Use strictly increasing counts between 1 and the voter count minus one.
-Change only one group at a time. Finish its transition before starting
-another. The verifier checks the full sequence before the first restart.
+Use counts between 1 and the voter count minus one. Increase the count
+for each change, with one exception. When joint consensus begins and
+ends between two restarts, use the same count for the matching joint and
+stable entries. Change only one group at a time. Finish its transition
+before starting another. The verifier checks the full sequence before
+the first restart.
 
 At a `membership_transition` checkpoint, confirm the prior and target
 exports against the plan and wait for the target configuration to commit.
@@ -906,15 +909,25 @@ result using `--checkpoint-out`.
 }
 ```
 
+If the checkpoint includes `joint_membership_sha256`, submit an ordered
+array of two such objects for that cluster. The first must describe the
+original to joint change. The second must link the same joint digest to
+the stable incoming configuration. Each requires its own reads, readiness,
+process map and live inventory. Handoff times may use one to six fractional
+UTC digits, for example `2026-12-14T13:12:00.100001Z`, and must strictly
+increase. If the joint stage was missed, a stable observation alone cannot
+establish this handoff. Stop and audit the new roster under a fresh plan.
+
 Proceed only when the new checkpoint returns `before_restart` for the
 expected voter. Check the live roster again just before stopping it.
-Move the exact approved object into that voter's `restart.transition`
+Move the exact approved object or array into that voter's `restart.transition`
 receipt. Remove the cluster from `pending_transitions` and omit the map
 when empty. Resume from the approved checkpoint. Resuming across a
 handoff without its preflight or replacing the approved object fails.
 Each cluster's `transition_sha256` map links the voter ID to the canonical
 digest of its handoff. The same digest appears on that voter's live stores
-in the final dependency manifest. Repeat for the return to stable membership.
+in the final dependency manifest. A paired handoff uses one digest for the
+ordered array. For separate handoffs, repeat for the return to stable membership.
 
 The handoff time must fall strictly between the preceding recovery and
 the next restart. The processes must match all verified successors and

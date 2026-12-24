@@ -12941,8 +12941,9 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
 
 @pytest.mark.parametrize("voter_plan", [4], indirect=True)
 @pytest.mark.parametrize("backend", [None, "raft", "quepaxa"])
+@pytest.mark.parametrize("between_restarts", [False, True])
 def test_membership_handoff_keeps_departing_replica_in_manifest(
-    voter_plan, rolling_plan, tmp_path, backend
+    voter_plan, rolling_plan, tmp_path, backend, between_restarts
 ):
     plan, _, document, reconcile = rolling_plan
     pin = bind_rolling_processes(plan, document)
@@ -13010,6 +13011,19 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
         )
         previous = target
     voters[-1]["restart"]["membership_sha256"] = previous
+    first = voters[1]["restart"]["transition"]
+    if between_restarts:
+        stages[1]["after_restarts"] = 1
+        last = voters[2]["restart"].pop("transition")
+        last.update(
+            verified_at=first["verified_at"], processes=first["processes"].copy()
+        )
+        first["verified_at"] = (
+            evidence.timestamp(last["verified_at"]) - timedelta(seconds=1)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        voters[1]["restart"].update(
+            membership_sha256=previous, transition=[first, last]
+        )
     final = document["final"]
     final["cluster-1"].update(
         live_inputs=live_inputs(),
@@ -13022,12 +13036,9 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
     checkpoint = tmp_path / "progress.json"
     cut = reconcile(rotation_progress=True)
     assert cut["clusters"]["cluster-1"]["next_check"] == "membership_transition"
-    assert (
-        cut["clusters"]["cluster-1"]["expected_processes"]
-        == (voters[1]["restart"]["transition"]["processes"])
-    )
+    assert cut["clusters"]["cluster-1"]["expected_processes"] == first["processes"]
     checkpoint.write_text(json.dumps(cut))
-    for i in (1, 2):
+    for i in (1,) if between_restarts else (1, 2):
         proof = voters[i]["restart"]["transition"]
         document["pending_transitions"] = {"cluster-1": deepcopy(proof)}
         approved = reconcile(rotation_progress=True, resume_from=checkpoint)
@@ -13038,10 +13049,11 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
         del document["pending_transitions"]
         document.update(voters=voters[: i + 1])
         # An otherwise valid handoff cannot replace the one checked before stopping.
-        proof["ready"] = list(reversed(order))
+        observation = proof[0] if between_restarts else proof
+        observation["ready"] = list(reversed(order))
         with pytest.raises(ValueError, match="history"):
             reconcile(rotation_progress=True, resume_from=checkpoint)
-        proof["ready"] = order
+        observation["ready"] = order
         cut = reconcile(rotation_progress=True, resume_from=checkpoint)
         checkpoint.write_text(json.dumps(cut))
     document.update(voters=voters, final=final)
@@ -13061,21 +13073,26 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
     }
     assert set(proofs) == set(order)
     assert proofs["1"]["restart_membership_sha256"] == pin["membership_sha256"]
-    assert proofs["2"]["restart_membership_sha256"] == stages[0]["membership_sha256"]
+    if between_restarts:
+        assert "restart_membership_sha256" not in proofs["2"]
+    else:
+        assert (
+            proofs["2"]["restart_membership_sha256"] == stages[0]["membership_sha256"]
+        )
     assert {
         voter: row["transition_sha256"]
         for voter, row in proofs.items()
         if "transition_sha256" in row
     } == completed["clusters"]["cluster-1"]["transition_sha256"]
     assert all(p["membership_sha256"] == previous for p in proofs.values())
-    pending = voters[1]["restart"]["transition"]["live_inputs"]["4"]["stores"]["live-4"]
+    pending = first["live_inputs"]["4"]["stores"]["live-4"]
     original = pending["envelope_sha256"]
     pending["envelope_sha256"] = "ff" * 32
     document.update(voters=voters[:2], final={})
     assert reconcile(rotation_progress=True)["status"] == evidence.UNVERIFIED
     pending["envelope_sha256"] = original
     document.update(voters=voters, final=final)
-    voters[1]["restart"]["transition"]["local_reads"] = order[1:]
+    first["local_reads"] = order[1:]
     assert reconcile()["status"] == evidence.UNVERIFIED
 
 
