@@ -4689,6 +4689,13 @@ binding both keys to the exact metadata cluster, node, store and physical
 root. Private signing checkpoints stay on the data owner and must be
 recoverable alongside the metadata enrollment.
 
+The [historical CLI fixture](e2e/antfly/test_cli.py) uses a public
+store-root proof signed by the released v0.3.10 binary. CLI
+`8e15385819ce` verified that proof for a status lookup. It rejected
+fresh enrollment and changes to the signature, store ID or PQ key ID
+before contacting the loopback metadata service. This check covers
+the historical store-root proof only.
+
 After upgrading the metadata voters and data owners, resubmit the same
 enrollment to request the native restore receipt decoder on hosted Raft.
 Metadata advances the decoder only when its protected membership supports
@@ -9562,6 +9569,13 @@ HTTP 403 without either result. Both directory and encrypted Raft passed
 with one and three shards. The three-shard directory case required a
 retry after a setup read timed out.
 
+Encrypted Raft on CLI `8e15385819ce` also passed credential revocation
+during reranking on one and three shards. With the owner's grants
+unchanged, revoking the bearer key blocked the vector parent buckets,
+highlighted hits, generated MATCH results and two chained traversals.
+Reusing the key returned HTTP 401 before another model request. A new
+request authenticated as the owner still succeeded.
+
 From metadata protocol 354, relational routes add the current SQL
 catalog revision to the table's persisted grant counter. Both point and
 range coordinators and the data voter use the same rule. A role change
@@ -12839,7 +12853,8 @@ ranked snapshot projections.
 
 #### Offline enrollment recovery
 
-Both local server suites require six packaged checkpoint verifier cases.
+Both local server suites require six packaged checkpoint verifier cases
+and the released v0.3.10 store-root status case.
 Run them separately from the repository root with the following command.
 
 ```sh
@@ -12847,7 +12862,8 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus checkpoint-verifier-archive --binary zig/zig-out/bin/antfly
 ```
 
-Stripped Debug CLIs `52d48993609d` and `6abe72794353` passed all six cases on macOS.
+Stripped Debug CLI `8e15385819ce` passed all seven cases on macOS.
+Earlier CLIs `52d48993609d` and `6abe72794353` passed the six checkpoint cases.
 The cases reconstruct synthetic enrollment checkpoints, verify the original
 digest, reject invalid pairs and preserve activation boundaries and physical
 root generations across promotion. They do not qualify a released backup
@@ -13019,9 +13035,21 @@ original voter and the voter that accepted the next transaction by their
 pgwire ports. Times are nanoseconds since the original BEGIN request.
 The report requires quota denial before and after the restart, a different
 admitting voter, and at least 60 seconds before admission. Admission must
-occur within 150 seconds of polling for Raft and 90 seconds for QuePaxa.
-The QuePaxa case also records a later successful BEGIN on a fresh client.
+occur within 150 seconds of polling for either backend. Both QuePaxa
+cases and the Raft continuity case also require a quota denial after
+rollback and another successful BEGIN at least 60 seconds after the
+first admission, within 90 seconds of starting the second poll.
 These are observed admission times, including polling and network latency.
+
+After QuePaxa adopted replicated command ownership, stripped Debug CLI
+`8e15385819ce` passed the encrypted APFS expiry case from voter 1 to
+voter 2. The persistent probe entered at 122.48 seconds after 45 denials.
+A fresh client entered at 188.10 seconds after 12 more denials.
+The strict reconnect drill failed once on retryable pgwire startup
+contention after the first rollback. On a fresh volume, reconnects
+succeeded at 125.16 and 195.66 seconds after 26 and 10 denials
+respectively. The intermittent startup failure remains unresolved.
+The earlier CLI results below predate shared command ownership.
 
 Stripped Debug CLI `13a4b2df0c62` passed both encrypted APFS cases.
 Raft probed with fresh connections and moved from voter 2 to voter 3,
@@ -13067,9 +13095,9 @@ failure did not identify its cause.
 A pgwire connection with native command ownership pins its active transaction.
 Creation and renewal use the shorter of the configured transaction TTL and
 the one-hour connection limit. An existing lease keeps its recorded deadline
-until renewal. Raft can retain an abort decision for another transaction
-TTL after detachment. Capacity planning must include that interval and the
-cleanup cadence. Unresolved commits still require recovery before removal.
+until renewal. Both backends can retain an abort decision for another
+transaction TTL after detachment. Capacity planning must include that
+interval and the cleanup cadence. Unresolved commits still require recovery before removal.
 
 The cluster case `test_encrypted_quepaxa_metadata_sessions` rolls back one
 insert, commits another and reads a third private insert through pgwire.
@@ -13083,6 +13111,11 @@ projection clears the remaining dependency. All other retained files must
 match their original hashes. At each stage the fleet verifier must agree
 with the local decision, bind the plan, inventory and audit digests and
 index each of the eight envelopes separately under its observed key.
+The voter preflight accepts both complete copies and rejects combining
+a retained projection with a live WAL. During promotion the test can
+retry pgwire startup for up to ten seconds only on an explicit retryable
+non-application response before sending SQL. The separate session
+continuity drill treats every startup failure as a failure.
 
 The first cold quorum uses successor keys and excludes the original
 issuer. It must return only the committed row and accept a replacement
@@ -18520,9 +18553,11 @@ physical WAL locations across local scopes. It requires a unique latest
 WAL for each inventoried live group and backend on that disk. A newer
 QuePaxa candidate blocks clearance of a roster that names an older epoch,
 even when every restart receipt agrees with that roster.
-Separate retired disks and older epochs can
-remain in the retained inventory. Frozen and staged copies cannot stand
-in for an active voter.
+A native QuePaxa catalog receipt must pair the WAL and metadata
+projection under one physical root, even if a retained copy has
+identical store IDs and owners. Separate retired disks and older
+epochs can remain in the retained inventory. Frozen and staged copies
+cannot stand in for an active voter.
 
 The local and fleet verifiers share directory identity checks. A single
 local audit now compares sealed QuePaxa history across voters and

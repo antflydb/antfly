@@ -42,7 +42,15 @@ def expiry_metrics(backend):
         admitted_ns=60_000_000_000,
         quota_denials=2,
         probe="fresh" if backend == "raft" else "persistent",
-        **({"fresh_admitted_ns": 60_000_000_001} if backend == "quepaxa" else {}),
+        **(
+            dict(
+                fresh_admitted_ns=120_000_000_000,
+                second_poll_start_ns=61_000_000_000,
+                second_quota_denials=5,
+            )
+            if backend == "quepaxa"
+            else {}
+        ),
     )
 
 
@@ -148,8 +156,8 @@ def test_require_historical_verifier_evidence(tmp_path, missing):
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
-        (local.SERVER, 37),
-        (local.SIGNED_SERVER, 39),
+        (local.SERVER, 38),
+        (local.SIGNED_SERVER, 40),
         (local.ARCHIVE, 1),
         (local.SDK_RECOVERY, 18),
     ):
@@ -286,7 +294,7 @@ def test_isolated_projects_and_local_identities(tools, monkeypatch):
     report = local.qualify(*tools)
     assert calls == [local.E2E, local.EMBEDDED]
     assert report["scope"] == "local-loopback"
-    assert len(report["passed"]) == 38
+    assert len(report["passed"]) == 39
     assert "signed_recovery" not in report
     assert report["sha256"]["released"] == tools[3]
 
@@ -341,7 +349,7 @@ def test_signed_matrix_requires_both_coordinators_and_stable_libcrypto(
         return
     report = local.qualify(*tools, openssl_library=library)
     assert report["sha256"]["libcrypto"] == hashlib.sha256(b"local library").hexdigest()
-    assert len(report["passed"]) == 40
+    assert len(report["passed"]) == 41
     assert report["signed_recovery"] == TIMINGS
     for coordinator in ("data", "metadata"):
         assert (
@@ -389,7 +397,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
         ("encrypted-raft-derived-grants", 33, {"antfly"}),
         ("encrypted-derived-grants", 22, {"antfly"}),
-        ("checkpoint-verifier-archive", 6, {"antfly"}),
+        ("checkpoint-verifier-archive", 7, {"antfly"}),
         ("encrypted-replica-recovery", 39, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
@@ -774,7 +782,12 @@ def test_sdk_focus_requires_explicit_probe(tools, monkeypatch, focus, setting):
         ("raft", "probe", "persistent"),
         ("raft", "original_voter", "01"),
         ("raft", "original_voter", "duplicate"),
-        ("quepaxa", "admitted_ns", "90000000041"),
+        ("quepaxa", "admitted_ns", "150000000041"),
+        ("quepaxa", "second_poll_start_ns", "60000000000"),
+        ("quepaxa", "second_quota_denials", "0"),
+        ("quepaxa", "second_quota_denials", None),
+        ("quepaxa", "fresh_admitted_ns", "119999999999"),
+        ("quepaxa", "fresh_admitted_ns", "151000000001"),
         ("quepaxa", "fresh_admitted_ns", "60000000000"),
         ("quepaxa", "fresh_admitted_ns", None),
         ("quepaxa", "probe", "fresh"),
@@ -797,6 +810,30 @@ def test_session_quota_evidence(tmp_path, backend, field, value):
         node.set("value", value)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="session expiry"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("focus", [local.SESSION_FOCUS, local.CONTINUITY_FOCUS])
+@pytest.mark.parametrize("overrun_ns", [0, 1])
+def test_quepaxa_detached_abort_and_rollback_deadlines(tmp_path, focus, overrun_ns):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[focus]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    case = next(c for c in suite if "quepaxa" in c.get("name"))
+    # Shift both admissions together so a late initial admission cannot
+    # fail merely because the subsequent rollback interval became shorter.
+    for prop in case.findall("./properties/property"):
+        if prop.get("name") in {
+            "session_expiry_admitted_ns",
+            "session_expiry_second_poll_start_ns",
+            "session_expiry_fresh_admitted_ns",
+        }:
+            prop.set("value", str(int(prop.get("value")) + 90_000_000_040 + overrun_ns))
+    ET.ElementTree(suite).write(path)
+    if overrun_ns:
+        with pytest.raises(ValueError, match="session expiry measurements"):
+            local.verify_results(path, matrix)
+    else:
         local.verify_results(path, matrix)
 
 

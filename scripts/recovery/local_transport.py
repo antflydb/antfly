@@ -134,6 +134,7 @@ OWNER_CASES = {
 
 VERIFIER_FOCUS = "checkpoint-verifier-archive"
 VERIFIER_ARCHIVE = {
+    "test_cli": {"test_released_store_root_proof_status_only": (None,)},
     "test_checkpoint_verifier_archive": {
         "test_checkpoint_verifier_archive_roundtrip": (None,),
         "test_checkpoint_verifier_archive_requires_original_digest": (None,),
@@ -499,12 +500,12 @@ def session_measurements(case, name):
         "quota_denials",
         "probe",
     }
-    if backend == "quepaxa":
-        fields.add("fresh_admitted_ns")
-    elif continuity:
-        fields.update(
-            ("second_poll_start_ns", "persistent_admitted_ns", "second_quota_denials")
+    second_field = None
+    if backend == "quepaxa" or continuity:
+        second_field = (
+            "fresh_admitted_ns" if backend == "quepaxa" else "persistent_admitted_ns"
         )
+        fields.update(("second_poll_start_ns", second_field, "second_quota_denials"))
     observed = {}
     for prop in case.findall("./properties/property"):
         key = prop.get("name", "")
@@ -529,7 +530,7 @@ def session_measurements(case, name):
     voters = {observed["original_voter"], observed["admitting_voter"]}
     admitted = observed["admitted_ns"]
     start = observed["poll_start_ns"]
-    deadline = (150 if backend == "raft" else 90) * 1_000_000_000
+    deadline = 150_000_000_000
     if (
         len(voters) != 2
         or not voters <= {1, 2, 3}
@@ -540,20 +541,19 @@ def session_measurements(case, name):
         < admitted
         or admitted < 60_000_000_000
         or admitted - start > deadline
-        or (backend == "quepaxa" and observed["fresh_admitted_ns"] <= admitted)
     ):
         raise ValueError(f"inconsistent session expiry measurements for {backend}")
+    if second_field:
+        second = observed[second_field]
+        second_start = observed["second_poll_start_ns"]
+        if (
+            not admitted < second_start < second
+            or second - admitted < 60_000_000_000
+            or second - second_start > 90_000_000_000
+        ):
+            raise ValueError("inconsistent session expiry rollback interval")
     if continuity:
-        if backend == "raft":
-            second = observed["persistent_admitted_ns"]
-            second_start = observed["second_poll_start_ns"]
-            if (
-                not admitted < second_start < second
-                or second - admitted < 60_000_000_000
-                or second - second_start > 90_000_000_000
-            ):
-                raise ValueError("inconsistent session expiry rollback interval")
-        elif observed["quota_denials"] <= 2:
+        if backend == "quepaxa" and observed["quota_denials"] <= 2:
             raise ValueError("missing session expiry reconnect attempts")
         return {f"{backend}_session_continuity": observed}
     return {f"{backend}_session_expiry": observed}

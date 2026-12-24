@@ -1911,6 +1911,7 @@ def test_metadata_quorum_leader_discovery_requires_self_confirmation() -> None:
 
 class ThreeByThreeBackupCluster:
     auth_enabled = False
+    enroll_quepaxa_roots = False
 
     @property
     def data_status_requires_auth(self) -> bool:
@@ -2392,7 +2393,9 @@ class ThreeByThreeBackupCluster:
                 "data nodes did not register on every metadata node\n"
                 f"{self.debug_logs()}"
             )
-        if self.backend == "quepaxa" and self.automatic_split_bytes is not None:
+        if self.backend == "quepaxa" and (
+            self.enroll_quepaxa_roots or self.automatic_split_bytes is not None
+        ):
             self._enroll_store_roots()
         if self.backend == "raft":
             self._enroll_store_roots(nodes=self.snapshot_enrollment_nodes)
@@ -3163,6 +3166,7 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
     """Transactional relation generations are owned by metadata sessions."""
 
     auth_enabled = True
+    enroll_quepaxa_roots = True
     session_limits = None
 
     def _write_config(self):
@@ -3209,6 +3213,54 @@ class MetadataPgwireRecoveryCluster(ThreeByThreeBackupCluster):
             autocommit=True,
             connect_timeout=8,
         )
+
+    def connect_after_recovery(self):
+        """Retry explicit startup contention only, before issuing any SQL."""
+        psycopg = pytest.importorskip("psycopg")
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                return self.connect()
+            except psycopg.OperationalError as exc:
+                # libpq reports startup failures as text without diagnostic fields.
+                message = str(exc)
+                if (
+                    "The database was busy with competing work; the statement was not applied."
+                    not in message
+                    or 'DETAIL:  {"retryable":true}' not in message
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.5)
+
+
+@pytest.mark.parametrize("fault", ["busy", "uncertain", "nonretryable", "timeout"])
+def test_recovery_startup_retries_only_definite_contention(monkeypatch, fault):
+    from unittest.mock import Mock
+
+    psycopg = pytest.importorskip("psycopg")
+    message = (
+        "The database was busy with competing work; the statement was not applied."
+        if fault != "uncertain"
+        else "The transaction outcome is unknown."
+    )
+    detail = "false" if fault == "nonretryable" else "true"
+    error = psycopg.OperationalError(f'{message}\nDETAIL:  {{"retryable":{detail}}}')
+    connection = object()
+    cluster = Mock()
+    cluster.connect.side_effect = [error, connection]
+    monkeypatch.setattr(time, "sleep", Mock())
+    if fault == "timeout":
+        monkeypatch.setattr(time, "monotonic", Mock(side_effect=[0, 10]))
+    if fault == "busy":
+        assert (
+            MetadataPgwireRecoveryCluster.connect_after_recovery(cluster) is connection
+        )
+        assert cluster.connect.call_count == 2
+    else:
+        with pytest.raises(psycopg.OperationalError):
+            MetadataPgwireRecoveryCluster.connect_after_recovery(cluster)
+        assert cluster.connect.call_count == 1
 
 
 def _assert_archive_device(mount, *paths):
@@ -9496,6 +9548,39 @@ def _rotate_stopped_catalog(binary, cluster, rings, issuer, markers):
     assert payload_hashes() == original
     for role, ring in next_rings.items():
         cluster.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
+    # Preflight the exact directories that will be promoted. Both copies
+    # share the same catalog owner and physical store IDs after rewrap.
+    rows = json.loads(manifest.read_bytes())["copies"]
+    paths = {row["ref"]: Path(row["path"]) for row in rows}
+    owners = {row["ref"]: row["owner"] for row in rows}
+
+    def preflight(wal_root, projection_root):
+        roster = LiveReplicaOwners()
+        roster.index_scope("catalog", paths, work, owners)
+        stores = {
+            row["ref"]: row["recovery_profile"]
+            for row in rows
+            if paths[row["ref"]]
+            in {
+                wal_root / "wal/directory.key",
+                projection_root / "metadata/metadata-apply-store/directory.key",
+            }
+        }
+        assert len(stores) == 2
+        member = dict(
+            cluster=cluster.catalog_incarnation,
+            voter=str(issuer),
+            scope_id="catalog",
+            stores=stores,
+        )
+        assert roster.bind_member(member, paths, owners, work) == dict.fromkeys(
+            stores, issuer
+        )
+
+    preflight(roots[issuer], roots[issuer])
+    preflight(retained, retained)
+    with pytest.raises(ValueError, match="mixed QuePaxa catalog roots"):
+        preflight(roots[issuer], retained)
     # The original issuer stays offline through the first cold quorum.
     # Only its retained copy will participate in the next cold quorum.
     roots[issuer].rename(work / "parked-catalog")
@@ -9596,11 +9681,11 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
             assert replacement is not None and replacement != owner
             polling = time.monotonic_ns() - started
             if backend == "raft" or continuity:
-                # Raft can retain the abort decision for another TTL. In
-                # the QuePaxa reconnect drill each poll authenticates anew.
+                # Shared command owners retain a detached abort decision
+                # for a second TTL. Each poll here authenticates anew.
                 assert wait_until(
                     begin_on_new_connection,
-                    timeout_s=150 if backend == "raft" else 90,
+                    timeout_s=150,
                     interval_s=2,
                 ), cluster.debug_logs()
             else:
@@ -9608,7 +9693,7 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                 # independently of repeated authentication and discovery.
                 with cluster.connect() as probe:
                     assert wait_until(
-                        lambda: begin_if_available(probe), timeout_s=90, interval_s=2
+                        lambda: begin_if_available(probe), timeout_s=150, interval_s=2
                     ), cluster.debug_logs()
             released, issuer = admissions[0]
             initial_denials = len(denials)
@@ -9619,9 +9704,10 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                     assert initial_denials > 2, (
                         "no repeated reconnects before admission"
                     )
-                assert begin_on_new_connection(), (
-                    "released slot unavailable to a new client"
-                )
+                second_start = time.monotonic_ns() - started
+                assert wait_until(
+                    begin_on_new_connection, timeout_s=90, interval_s=2
+                ), "released slot unavailable to a new client"
             elif continuity:
                 # Keep one new socket through the successful probe's rollback
                 # retention. Only SQLSTATE 53300 is pollable. Never replay a
@@ -9631,10 +9717,11 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
                     assert wait_until(
                         lambda: begin_if_available(second), timeout_s=90, interval_s=2
                     ), cluster.debug_logs()
-                    assert len(denials) > initial_denials, (
-                        "rollback retention was not exercised"
-                    )
-                    assert admissions[1][0] - released >= 60_000_000_000
+            if backend == "quepaxa" or continuity:
+                assert len(denials) > initial_denials, (
+                    "rollback retention was not exercised"
+                )
+                assert admissions[1][0] - released >= 60_000_000_000
         finally:
             cluster.stop()
     observations = {
@@ -9647,12 +9734,13 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
         "quota_denials": initial_denials,
         "probe": "fresh" if backend == "raft" or continuity else "persistent",
     }
-    if backend == "quepaxa":
-        observations["fresh_admitted_ns"] = admissions[1][0]
-    elif continuity:
+    if backend == "quepaxa" or continuity:
         observations["second_quota_denials"] = len(denials) - initial_denials
         observations["second_poll_start_ns"] = second_start
-        observations["persistent_admitted_ns"] = admissions[1][0]
+        field = (
+            "fresh_admitted_ns" if backend == "quepaxa" else "persistent_admitted_ns"
+        )
+        observations[field] = admissions[1][0]
     for key, value in observations.items():
         request.node.user_properties.append(("session_expiry_" + key, value))
     record_volume_evidence(request)
@@ -9738,7 +9826,7 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
                 )
             finally:
                 interrupted.close()
-            with cluster.connect() as db:
+            with cluster.connect_after_recovery() as db:
                 assert cluster.quepaxa_metadata_work_owner_once() != owner
                 db.execute("BEGIN")
                 assert db.execute("SELECT note FROM session_seed").fetchall() == [
@@ -9750,7 +9838,7 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
                 db.execute("BEGIN")
                 db.execute(f"INSERT INTO session_seed VALUES (3, '{replacement}')")
                 db.execute("COMMIT")
-            with cluster.connect() as db:
+            with cluster.connect_after_recovery() as db:
                 assert db.execute(
                     "SELECT note FROM session_seed WHERE id = 3"
                 ).fetchall() == [(replacement,)]
@@ -9760,7 +9848,7 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
             successor = cluster.quepaxa_metadata_work_owner_once()
             assert successor is not None and successor != owner
             cluster.restart_cold_majority(metadata=True, voters=(owner, successor))
-            with cluster.connect() as db:
+            with cluster.connect_after_recovery() as db:
                 db.execute("BEGIN")
                 assert sorted(
                     db.execute("SELECT note FROM session_seed").fetchall()
@@ -9794,7 +9882,6 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
         )
         try:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
-            cluster._enroll_store_roots()
             historical, live = secrets.token_hex(32), secrets.token_hex(32)
             query = "SELECT amount, note FROM frozen_transfer ORDER BY id"
 
