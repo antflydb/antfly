@@ -688,6 +688,8 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         try std.testing.expectEqual(0, manager.ordinal_maps.total.load(.monotonic));
         try std.testing.expectEqual(0, manager.lifetimes.current.load(.monotonic));
         const lifetime = manager.lifetimes.snapshot();
+        if (dense and text and manager.lifetimes.enabled[2] and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED") and lifetime.acquired[2] == 0)
+            return error.QueryScratchNotExercised;
         try std.testing.expectEqual([3]u64{ 0, 0, 0 }, lifetime.current);
         const remaining = manager.serving_wal.snapshot();
         try std.testing.expectEqual(0, remaining.retained());
