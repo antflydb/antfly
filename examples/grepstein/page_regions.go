@@ -17,11 +17,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -51,6 +54,113 @@ func (regions *pageRegionsList) UnmarshalJSON(raw []byte) error {
 		*regions = append(*regions, region)
 	}
 	return nil
+}
+
+// Only the selected page crosses the admin boundary. The stored evidence
+// includes descriptions and raw detector metadata. Neither is a proposed edit.
+type reviewDetail struct {
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	DPI          int    `json:"dpi"`
+	Rotation     int    `json:"rotation_ccw"`
+	Code         string `json:"code128,omitempty"`
+	Corroborated bool   `json:"corroborated"`
+}
+type reviewCandidate struct {
+	Detail *reviewDetail `json:"detail,omitempty"`
+	Box    []int         `json:"box"`
+	Text   string        `json:"text"`
+}
+type reviewCandidates struct {
+	Width  int               `json:"width"`
+	Height int               `json:"height"`
+	Reader string            `json:"recovery_reader"`
+	Items  []reviewCandidate `json:"candidates"`
+}
+
+func (g reviewGeometry) reviewCandidates() *reviewCandidates {
+	receipt := g.Recovery
+	plain := receipt.Route == "quality_retry" && receipt.Calls <= 2
+	if (!plain && receipt.Route != "detected") || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
+		return nil
+	}
+	var page struct {
+		Version int `json:"version"`
+		reviewCandidates
+	}
+	if json.Unmarshal([]byte(g.Grounding), &page) != nil || page.Version != 1 || page.Width <= 0 || page.Height <= 0 || page.Width != g.Width || page.Height != g.Height || len(page.Items) == 0 || len(page.Items) > receipt.Calls || len(page.Reader) == 0 || len(page.Reader) > 1024 {
+		return nil
+	}
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(page.Reader))) != receipt.ModelHash {
+		return nil
+	}
+	// A contextual retry follows one rejected detail. Only the original
+	// full-page frame can supply a suggestion on that second call.
+	if plain && (len(page.Items) != 1 || receipt.Calls == 2 && page.Items[0].Detail != nil) {
+		return nil
+	}
+	for _, item := range page.Items {
+		b := item.Box
+		if d := item.Detail; d != nil && (d.Width <= 0 || d.Height <= 0 || d.Width > 8192 || d.Height > 8192 || d.DPI <= 0 || d.DPI > 600 || d.Rotation < 0 || d.Rotation > 270 || d.Rotation%90 != 0 || len(d.Code) > 96 || d.Corroborated && (d.Code == "" || !strings.Contains(item.Text, d.Code))) {
+			return nil
+		}
+		if plain && item.Detail == nil && (len(b) != 4 || b[0] != 0 || b[1] != 0 || b[2] != page.Width || b[3] != page.Height) {
+			return nil
+		}
+		if len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] <= b[0] || b[3] <= b[1] || b[2] > page.Width || b[3] > page.Height || len(item.Text) > 8192 || strings.TrimSpace(item.Text) == "" {
+			return nil
+		}
+	}
+	return &page.reviewCandidates
+}
+
+// Only show the competing literal reading. The raw quality receipt can
+// contain model output, diagnostic metadata and arbitrary extra fields.
+type retainedReading struct {
+	Artifact   string `json:"artifact"`
+	Generation uint64 `json:"generation,string"`
+	Candidate  string `json:"candidate_text"`
+	Disputed   bool   `json:"literal_disagreement"`
+}
+
+func (g reviewGeometry) retainedReading() *retainedReading {
+	if g.Method != "ocr_retained" || len(g.Quality) > 2<<20 {
+		return nil
+	}
+	var q struct {
+		Value struct {
+			Artifact   string `json:"artifact"`
+			Generation uint64 `json:"generation"`
+			Candidate  string `json:"candidate_text"`
+			Disputed   bool   `json:"literal_disagreement"`
+		} `json:"retained_literal"`
+	}
+	if json.Unmarshal([]byte(g.Quality), &q) != nil {
+		return nil
+	}
+	v := q.Value
+	if v.Generation == 0 || !strings.HasPrefix(v.Artifact, "document_units_") || len(v.Candidate) > 65536 || !utf8.ValidString(v.Candidate) {
+		return nil
+	}
+	p, err := selectPipeline(strings.TrimPrefix(v.Artifact, "document_units_"))
+	if err != nil || p.visual() || p.units != v.Artifact {
+		return nil
+	}
+	return &retainedReading{v.Artifact, v.Generation, v.Candidate, v.Disputed}
+}
+
+type reviewGeometry struct {
+	Quality   string `json:"ocr_output_quality"`
+	Width     int    `json:"ocr_rendered_width"`
+	Height    int    `json:"ocr_rendered_height"`
+	Grounding string `json:"grounded_page_json"`
+	Recovery  struct {
+		Calls     int
+		Route     string
+		Outcome   string
+		ModelHash string `json:"configured_model_sha256"`
+	} `json:"ocr_recovery"`
+	Method string `json:"method"`
 }
 
 type pageGeometry struct {

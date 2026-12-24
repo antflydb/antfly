@@ -25,18 +25,25 @@ import (
 	"github.com/antflydb/antfly/go/pkg/sdk/evidence"
 )
 
-// A worker retains at most one source window. Neither a generated
+const (
+	correctedUnits = "document_units_v3_preserved"
+
+	secondaryUnits = "document_units_v2"
+)
+
+// A worker retains at most one source window per frozen producer. Neither a generated
 // description nor a stamp establishes that the literal page survived.
 type literalBaseline struct {
-	snapshot ocrSnapshot
-	endpoint string
-	pages    []string
-	failures int
+	snapshot     ocrSnapshot
+	manifestHash string
+	endpoint     string
+	pages        []string
+	failures     int
 }
 
-func loadLiteralBaseline(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte) (*literalBaseline, error) {
+func loadLiteralBaseline(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte) (*literalBaseline, error) {
 	ref := &literalBaseline{endpoint: tableURL + "/documents/" + url.PathEscape(record.ID) + "/artifacts/" + name + "?detail=raw"}
-	raw, err := corpusRequestWithContext(ctx, client, "GET", ref.endpoint, nil)
+	raw, err := corpusRequestWithContext(manifestCtx, client, "GET", ref.endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -61,6 +68,13 @@ func loadLiteralBaseline(ctx context.Context, client *http.Client, tableURL stri
 	if err != nil {
 		return nil, err
 	}
+	// compareOCR already proved identical, generation-pinned source URLs
+	// and checked the fresh digest against the content-addressed object.
+	// This is a local reference check only. Never upgrade the old receipt.
+	if diff.BaselineDigestFromLocator && (name == corpusUnits || name == secondaryUnits) {
+		old.PDFDigest = ref.snapshot.pinnedPDFDigest()
+	}
+	ref.manifestHash = reviewHash([]byte(ref.snapshot.Raw))
 	ref.failures = len(old.Pages)
 	remaining := 8 << 20
 	_, err = walkLiteralPages(ctx, client, tableURL, record.ID, ref.snapshot.URL, ref.snapshot.Count, profile, name, *old.Attempted, true, old.Pages, &old, nil, func(n int, text string) error {
@@ -104,4 +118,69 @@ func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) err
 		return fmt.Errorf("%s: baseline changed during qualification", ref.snapshot.ID)
 	}
 	return nil
+}
+
+// The staged migration compares against both generations, even when the
+// alias points at only one. A proof includes BOTH manifest and page hashes.
+// No text or model output from a sibling is ever copied into the candidate.
+type comparisonSet struct {
+	primary, secondary *literalBaseline
+	previewPage        int
+}
+
+func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte) (comparisonSet, error) {
+	var set comparisonSet
+	var err error
+	if record.unitsArtifact == correctedUnits {
+		if name != "" && name != corpusUnits && name != secondaryUnits {
+			return set, fmt.Errorf("expected v1 or v2 before v3_preserved")
+		}
+		name = corpusUnits
+		set.secondary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, secondaryUnits, candidate)
+		if err != nil {
+			return set, err
+		}
+	}
+	if name != "" {
+		set.primary, err = loadLiteralBaseline(ctx, manifestCtx, client, tableURL, record, profile, name, candidate)
+	}
+	return set, err
+}
+
+func (s comparisonSet) verify(ctx context.Context, client *http.Client) error {
+	for _, r := range []*literalBaseline{s.primary, s.secondary} {
+		if r != nil {
+			if err := r.verify(ctx, client); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s comparisonSet) assess(n int, text string) (reason, proof string, err error) {
+	if s.primary == nil {
+		return "", "", nil
+	}
+	if s.secondary == nil {
+		return "", "", s.primary.compare(n, text)
+	}
+	var hashes [4]string
+	for i, ref := range []*literalBaseline{s.primary, s.secondary} {
+		if n < 1 || n > len(ref.pages) {
+			return "", "", fmt.Errorf("unbound baseline page %d", n)
+		}
+		hashes[2*i], hashes[2*i+1] = ref.manifestHash, reviewHash([]byte(ref.pages[n-1]))
+		if err := ref.compare(n, text); err != nil {
+			if i == 0 {
+				reason = "literal_regression"
+			} else if reason != "" {
+				reason = "both_literal_regression"
+			} else {
+				reason = "secondary_literal_regression"
+			}
+		}
+	}
+	raw, _ := json.Marshal(hashes)
+	return reason, reviewHash(raw), nil
 }

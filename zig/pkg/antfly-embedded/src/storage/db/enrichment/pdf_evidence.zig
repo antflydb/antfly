@@ -126,6 +126,42 @@ pub fn hasFigure(text: []const u8) bool {
     return nextMarker(text) != null;
 }
 
+/// Only an entire synthetic attachment line from legacy plain OCR can
+/// be excluded during migration. Never discard a description, inline link,
+/// arbitrary file name or literal from the native PDF layer.
+fn attachmentLine(line: []const u8) bool {
+    const prefix = "![image](image_";
+    const suffix = ".png)";
+    if (line.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, line, prefix) or !std.mem.endsWith(u8, line, suffix)) return false;
+    for (line[prefix.len .. line.len - suffix.len]) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+/// Preserve every other byte, including line breaks at the join. Only
+/// allocate if we encounter a placeholder. Callers use the page arena.
+pub fn legacyLiteral(a: Allocator, text: []u8) ![]u8 {
+    if (std.mem.indexOf(u8, text, "![image](image_") == null) return text;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var out: std.ArrayList(u8) = .empty;
+    var start: usize = 0;
+    while (lines.next()) |line| {
+        if (!attachmentLine(std.mem.trim(u8, line, " \t\r"))) continue;
+        const offset = @intFromPtr(line.ptr) - @intFromPtr(text.ptr);
+        try out.appendSlice(a, text[start..offset]);
+        start = offset + line.len;
+    }
+    if (start == 0) return text;
+    try out.appendSlice(a, text[start..]);
+    return out.items;
+}
+
+/// A frozen witness must be safe to publish as literal text. Unlike
+/// ordinary parsing, unknown image syntax makes the whole witness ineligible.
+pub fn hasImageMarkup(text: []const u8) bool {
+    return hasFigure(text) or std.mem.indexOf(u8, text, "![") != null or
+        std.ascii.findIgnoreCase(text, "<img") != null or std.ascii.findIgnoreCase(text, "</img") != null;
+}
+
 /// Only structured PDF OCR is projected. Native PDF text and explicit image
 /// grounding remain verbatim. Never concatenate tokens across removed blocks.
 pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {

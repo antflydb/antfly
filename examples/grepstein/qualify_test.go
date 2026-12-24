@@ -368,3 +368,69 @@ func TestServingCoverageRequiresBothPublishedIndexes(t *testing.T) {
 		})
 	}
 }
+
+func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
+	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
+	state := t.TempDir()
+	// Invalid windows must remain visible even when both workers fail.
+	writeAppendState(t, state, []corpusRecord{
+		{ID: "left", Document: map[string]any{"url": "private"}},
+		{ID: "right", Document: map[string]any{"url": "private"}},
+	}, corpusConfig{Profile: "pdf"})
+	queue := filepath.Join(state, "review.jsonl")
+	args := []string{"--state", state, "--table", "pdf_table", "--pipeline", "v3_preserved", "--compare-to", "v1", "--review-queue", queue}
+	if err := qualifyCmd(append(args, "--output", filepath.Join(state, "receipt.json"))); err == nil || !strings.Contains(err.Error(), "--output") {
+		t.Fatalf("receipt permitted %v", err)
+	}
+	if err := qualifyCmd(args); err == nil || !strings.Contains(err.Error(), "2 unresolved issues") {
+		t.Fatalf("missing unresolved result %v", err)
+	}
+	info, err := os.Stat(queue)
+	if err != nil || info.Mode().Perm()&0077 != 0 {
+		t.Fatal("queue is not private", err)
+	}
+	data, err := os.ReadFile(queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 3 || strings.Contains(string(data), "private") {
+		t.Fatal("unexpected diagnostic output", lines)
+	}
+	seen := map[string]bool{}
+	for _, line := range lines[:2] {
+		var issue literalIssue
+		if json.Unmarshal([]byte(line), &issue) != nil || issue.Reason != "unverified_record" || issue.Page != 0 {
+			t.Fatal(line)
+		}
+		seen[issue.ID] = true
+	}
+	var end struct {
+		End                 bool
+		Issues              int
+		Baseline, Candidate string
+	}
+	if !seen["left"] || !seen["right"] || json.Unmarshal([]byte(lines[2]), &end) != nil || !end.End || end.Issues != 2 || end.Baseline != corpusUnits || end.Candidate != "document_units_v3_preserved" {
+		t.Fatal(lines)
+	}
+	if err := qualifyCmd(args); !os.IsExist(err) {
+		t.Fatalf("overwrote existing work list %v", err)
+	}
+}
+
+func TestLegacyOCRPlaceholderIsNotLiteralEvidence(t *testing.T) {
+	original := "Label 3312\n ![image](image_1.png)\r\nABCD00000012"
+	projected := legacyLiteral(original)
+	if projected != "Label 3312\n\nABCD00000012" || candidateEvidence("id", 1, original) == nil {
+		t.Fatal("placeholder must be removed only for the baseline")
+	}
+	reference := literalBaseline{pages: []string{projected}}
+	if reference.compare(1, "Label 3312\nABCD00000012") != nil || reference.compare(1, "ABCD00000012") == nil {
+		t.Fatal("surrounding labels remain mandatory")
+	}
+	for _, s := range []string{"label ![image](image_2.png)", "![image](image_x.png)", "![words](path)", "<img src=\"caption\">"} {
+		if legacyLiteral(s) != s || candidateEvidence("id", 1, s) == nil {
+			t.Fatal("ambiguous image markup", s)
+		}
+	}
+}

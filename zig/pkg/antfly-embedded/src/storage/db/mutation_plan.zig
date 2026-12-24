@@ -222,6 +222,8 @@ pub noinline fn prepare(alloc: Allocator, writes: []const types.BatchWrite, dele
         }).empty;
         defer graph_operations.deinit(alloc);
         for (transform.operations) |operation| {
+            // Page seeds are derived writes. Never project them into the source.
+            if (try @import("artifact_seed_chunks.zig").path(operation.path) != null) continue;
             const graph_path = try transform_mod.graphProjectionPath(operation.path);
             if (graph_path) |path| {
                 switch (operation.op) {

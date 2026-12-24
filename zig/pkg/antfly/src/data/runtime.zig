@@ -12885,6 +12885,8 @@ pub const DataServer = struct {
     }
 
     pub fn requiredRaftBatchProtocolVersion(req: antfly.db.types.BatchRequest) u16 {
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.retained_literal_protocol))
+            return @import("../common/data_raft_protocol.zig").batch_retained_literal_protocol_version;
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.content_aware_ocr_protocol))
             return @import("../common/data_raft_protocol.zig").batch_content_aware_ocr_protocol_version;
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.caption_selection_protocol))

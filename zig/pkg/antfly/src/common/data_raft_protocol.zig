@@ -48,7 +48,8 @@ pub const batch_ocr_recovery_protocol_version: u16 = 32;
 pub const batch_visual_description_protocol_version: u16 = 33;
 pub const batch_caption_selection_protocol_version: u16 = batch_visual_description_protocol_version + 1;
 pub const batch_content_aware_ocr_protocol_version: u16 = batch_caption_selection_protocol_version + 1;
-pub const batch_protocol_version: u16 = batch_content_aware_ocr_protocol_version;
+pub const batch_retained_literal_protocol_version: u16 = batch_content_aware_ocr_protocol_version + 1;
+pub const batch_protocol_version: u16 = batch_retained_literal_protocol_version;
 /// Version 30 applies immutable direct producer effects atomically with their
 /// source. Older members must reject the envelope before admitting the source.
 pub const batch_prepared_enrichments_protocol_version: u16 = 30;

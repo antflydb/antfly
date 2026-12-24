@@ -27340,6 +27340,8 @@ pub const DB = struct {
         row_policy_lease: ?*const row_policy_gate_mod.Gate.Lease,
     ) !void {
         var req = incoming_req;
+        const records = @import("artifact_seed_chunks.zig");
+        const repair = try records.request(req);
         var packet = if (req.prepared_enrichments_json) |json|
             try std.json.parseFromSlice(execution_resources.PreparedEnrichments, preparation_alloc, json, .{ .allocate = .alloc_always })
         else
@@ -27716,6 +27718,17 @@ pub const DB = struct {
             }
         }
         try self.validateTransformReadSnapshot(transform_snapshot);
+        // Freeze all three native records before the participant votes.
+        // Resolution and crash recovery must never repeat seed admission.
+        if (repair) |op| {
+            const effects = try records.prepare(graph_alloc, self.core, op, effective_ops.writes);
+            req.prepared_enrichments_json = try std.json.Stringify.valueAlloc(graph_alloc, try records.buildPacket(graph_alloc, self.core, &effects, op, effective_ops.writes[0].key), .{});
+            if (intents.items.len != 1) return error.InvalidBatchRequest;
+            for (effects) |effect| {
+                intents.items[0].retained_artifact_bytes += 16 + effect.key.len + effect.value.len;
+                intents.items[0].retained_artifact_keys += 1;
+            }
+        }
         try self.failIfIdentityOrdinalExhaustedForNewUpserts(identity_upsert_keys.items);
         const index_spans = try self.collectIndexSpanReservations(preparation_alloc, intents.items, prepared_schema_view);
         defer if (index_spans.len != 0) preparation_alloc.free(index_spans);
@@ -100191,13 +100204,35 @@ test "db leased enrichment worker generates dense embeddings" {
 test "db leased enrichment worker renews text replay tenure across provider waits" {
     const alloc = std.testing.allocator;
     const Slow = struct {
+        const ttl_ms = 400;
+        clock: platform_clock.ManualClock = .{},
+        runtime: *enrichment_runtime_mod.EnrichmentRuntime = undefined,
         calls: usize = 0,
+
+        fn waitForRenewal(self: *@This()) !void {
+            // Only advance lease time after the real background task has
+            // extended this epoch. Wall time bounds a missing heartbeat but
+            // cannot expire a valid lease on a busy test host.
+            self.clock.advanceMs(ttl_ms / 2);
+            const target = self.clock.clock().nowRealtimeMs() + ttl_ms;
+            const deadline = platform_time.monotonicNs() + 10 * std.time.ns_per_s;
+            const io = self.runtime.io_impl.?.borrowed;
+            while (true) {
+                self.runtime.mutex.lockUncancelable(io);
+                const expires = self.runtime.ownership.lease_expires_at_ms;
+                self.runtime.mutex.unlock(io);
+                if (expires >= target) return;
+                if (platform_time.monotonicNs() >= deadline) return error.TestMissingReplayHeartbeat;
+                sleepNs(5 * std.time.ns_per_ms);
+            }
+        }
+
         fn embed(ptr: *anyopaque, a: Allocator, name: []const u8, text: []const u8, dims: u32) ![]f32 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
             // Plain text uses no document-transform heartbeat guard. The
             // replay tenure must survive several renewal intervals itself.
-            sleepNs(2500 * std.time.ns_per_ms);
+            for (0..5) |_| try self.waitForRenewal();
             var deterministic = embedder_mod.DeterministicDenseEmbedder{};
             return deterministic.interface().embedDense(a, name, text, dims);
         }
@@ -100205,11 +100240,13 @@ test "db leased enrichment worker renews text replay tenure across provider wait
     var path_tmp = try TestDirectory.init("db");
     defer path_tmp.cleanup();
     var slow = Slow{};
+    slow.clock.setRealtimeNs(platform_time.realtimeNs());
     var db = try DB.open(alloc, path_tmp.path(), .{
         .start_optional_runtime_workers = false,
         .enrichment = .{
             .owner_id = "text-replay-owner",
-            .lease_ttl_ms = 1000,
+            .lease_ttl_ms = Slow.ttl_ms,
+            .clock = slow.clock.clock(),
             .dense_embedder = .{ .ptr = &slow, .dense_embed_fn = Slow.embed },
         },
     });
@@ -100219,6 +100256,7 @@ test "db leased enrichment worker renews text replay tenure across provider wait
         .kind = .dense_vector,
         .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense\"}}",
     });
+    slow.runtime = db.enrichment_runtime.?;
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"slow text provider\"}" }}, .sync_level = .write });
     try db.runUntilIdle();
     const stats = db.enrichment_runtime.?.stats();
@@ -100226,7 +100264,7 @@ test "db leased enrichment worker renews text replay tenure across provider wait
     try std.testing.expectEqual(@as(u64, 0), stats.lost_leases);
     try std.testing.expectEqual(db.core.nextEnrichmentSequence(), stats.applied_sequence);
     try std.testing.expect(stats.has_lease);
-    try std.testing.expect(db.enrichment_runtime.?.ownership.renewal_count > 0);
+    try std.testing.expect(db.enrichment_runtime.?.ownership.renewal_count >= 5);
 }
 
 test "db leased enrichment worker backs off while a stale owner holds the lease" {
@@ -153381,6 +153419,13 @@ test "source vector checkpoint serves filtered dense reads and retries snapshot 
     try store.vtable.prepare(store.ptr, &.{.{ .reference = try PayloadReference.forArtifact("before-refresh", value), .artifact = value }});
     source.requestConsolidation();
     const before = source.currentGeneration();
+    // The stage probe just ran a foreground query. End the quiet windows
+    // explicitly so the maintenance turn reaches the activation fence even
+    // on a fast machine. Active sessions would still defer consolidation.
+    const manager = db.owned_resource_manager.?;
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    manager.foreground_write_quiet_until_ns.store(0, .release);
+    try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
     db.async_context.portable_runtime_activation_pending.store(true, .release);
     defer db.async_context.portable_runtime_activation_pending.store(false, .release);
     try std.testing.expectError(error.PortableRuntimeActivationPending, db.runSourceVectorConsolidation());

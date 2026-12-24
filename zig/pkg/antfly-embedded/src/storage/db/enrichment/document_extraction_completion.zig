@@ -176,7 +176,7 @@ pub const ManifestHeader = struct {
         return if (self.coverage().failed) .failed else .complete;
     }
 
-    fn mergeState(self: *const @This()) PublicationState {
+    pub fn mergeState(self: *const @This()) PublicationState {
         const route = self.route_type orelse return .pending;
         if (route.len == 0) return .pending;
         if (std.mem.eql(u8, route, "error") or self.last_error != null) return .failed;
@@ -633,4 +633,59 @@ test "content aware OCR digest repair requires sealed matching page evidence" {
     try std.testing.expect(!try canRepairPageDigests(a, manifest, "d", "wrong", "u", "f", digest));
     try std.testing.expect(!(try snapshot(a, base ++ "}")).canRepairDigests());
     try std.testing.expect(!(try snapshot(a, base ++ ",\"ocr_failed_count\":1}")).canRepairDigests());
+}
+
+// Only the number of retained keys and descriptors is needed for eligibility.
+const ArrayLength = struct {
+    len: usize = 0,
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        if (try source.next() != .array_begin) return error.UnexpectedToken;
+        var count: usize = 0;
+        while (try source.peekNextTokenType() != .array_end) {
+            try source.skipValue();
+            count += 1;
+        }
+        _ = try source.next();
+        return .{ .len = count };
+    }
+};
+
+/// Retained replay needs one authenticated descriptor per published page.
+pub fn repairStateMatches(a: std.mem.Allocator, state: ?[]const u8, fingerprint: []const u8, pages: u32) !bool {
+    const Header = struct {
+        fingerprint: []const u8 = "",
+        children_pending: bool = false,
+        unit_keys: ArrayLength = .{},
+        unit_descriptors: []const struct { fingerprint: []const u8 = "" } = &.{},
+    };
+    const header = try std.json.parseFromSlice(Header, a, state orelse return false, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    const h = header.value;
+    if (h.children_pending or pages == 0 or h.unit_keys.len != pages or h.unit_descriptors.len != pages or
+        !std.mem.eql(u8, h.fingerprint, fingerprint)) return false;
+    for (h.unit_descriptors) |unit| if (@import("document_unit_fingerprint.zig").persistedVersion(unit.fingerprint) == null) return false;
+    return true;
+}
+
+pub fn repairPageCount(a: std.mem.Allocator, manifest: ?[]const u8, url: []const u8, fingerprint: []const u8) !?u32 {
+    const Header = struct {
+        unit_count: u32 = 0,
+        source_url: []const u8 = "",
+        source_fingerprint: []const u8 = "",
+        route_type: ?[]const u8 = null,
+        merge_plan: ?ManifestHeader.Merge = null,
+        merge: ?ManifestHeader.Merge = null,
+        merge_status: ?[]const u8 = null,
+        last_error: ?std.json.Value = null,
+    };
+    const header = try std.json.parseFromSlice(Header, a, manifest orelse return null, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    const h = header.value;
+    const merged = if (h.merge_plan orelse h.merge) |plan| plan.status else h.merge_status;
+    if (h.merge_status) |status| if (!std.mem.eql(u8, status, "converged")) return null;
+    if (!std.mem.eql(u8, h.route_type orelse "", "pdf") or
+        !std.mem.eql(u8, merged orelse "", "converged") or h.last_error != null or
+        !std.mem.eql(u8, h.source_url, url) or !std.mem.eql(u8, h.source_fingerprint, fingerprint)) return null;
+    return h.unit_count;
 }

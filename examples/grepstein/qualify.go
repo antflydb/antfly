@@ -156,8 +156,18 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 	return result, nil
 }
 
+// A private work list is advisory. It is never a qualification receipt.
+type literalIssue struct {
+	ID         string `json:"id"`
+	Page       int    `json:"original_page,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
+	Reason     string `json:"reason"`
+}
+
 type extractionQualification struct {
+	ReviewIssues       int                `json:"review_issues,omitempty"`
 	Baseline           string             `json:"baseline_units,omitempty"`
+	SecondaryCompared  int                `json:"v2_compared_pages,omitempty"`
 	Compared           int                `json:"compared_pages,omitempty"`
 	VerifiedPages      int                `json:"verified_literal_pages,omitempty"`
 	BaselineFailures   int                `json:"baseline_failed_pages,omitempty"`
@@ -196,6 +206,8 @@ func qualifyCmd(args []string) error {
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
 	table := f.String("table", "", "Required with --pipeline. Corpus table")
 	suffix := f.String("pipeline", "", "Candidate suffix, e.g. v2 (empty selects the original pipeline)")
+	compare := f.String("compare-to", "", "Compare candidate PDF text and cells against a frozen pipeline suffix, e.g. v1")
+	queue := f.String("review-queue", "", "Write private diagnostic JSONL and continue over blocked pages. Requires --compare-to")
 	output := f.String("output", "", "Save the extraction qualification receipt, including failures")
 	concurrency := f.Int("concurrency", 4, "Maximum concurrent document verification requests (1-32)")
 	if err := f.Parse(args); err != nil {
@@ -215,7 +227,46 @@ func qualifyCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	q, err := qualifyPipeline(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency, pipeline, true)
+	var baseline corpusPipeline
+	if *compare != "" {
+		baseline, err = selectPipeline(*compare)
+		if err != nil || pipeline == originalPipeline || baseline == pipeline || pipeline.visual() || baseline.visual() {
+			return fmt.Errorf("--compare-to requires two distinct literal PDF pipelines")
+		}
+	}
+	var issues *json.Encoder
+	var queueFile *os.File
+	if *queue != "" {
+		if *compare == "" || *output != "" {
+			return fmt.Errorf("--review-queue requires --compare-to and cannot issue an --output receipt")
+		}
+		file, e := os.OpenFile(*queue, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if e != nil {
+			return e
+		}
+		queueFile = file
+		issues = json.NewEncoder(file)
+	}
+	q, err := scanPublication(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency, pipeline, issues == nil, false, baseline.units, issues)
+	if issues != nil {
+		if err == nil {
+			end := map[string]any{"end": true, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": q.Baseline}
+			if pipeline.units == correctedUnits {
+				end["secondary_baseline"] = secondaryUnits
+			}
+			err = issues.Encode(end)
+		}
+		if closeErr := queueFile.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+		if q.ReviewIssues != 0 {
+			return fmt.Errorf("%d unresolved issues, see %s", q.ReviewIssues, *queue)
+		}
+		return nil
+	}
 	if *output != "" {
 		if writeErr := atomicCorpusJSON(*output, q); writeErr != nil {
 			return writeErr
@@ -238,7 +289,17 @@ func qualifyPipeline(ctx context.Context, client *http.Client, tableURL, state s
 	return inspectPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, false, "")
 }
 func inspectPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool, available bool, baseline string) (q extractionQualification, resultErr error) {
+	return scanPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, available, baseline, nil)
+}
+
+func scanPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes bool, available bool, baseline string, queue *json.Encoder) (q extractionQualification, resultErr error) {
 	started := time.Now()
+	if pipeline.units == correctedUnits {
+		if baseline != "" && baseline != corpusUnits && baseline != secondaryUnits {
+			return q, fmt.Errorf("v3_preserved compares v1 and v2")
+		}
+		baseline = corpusUnits
+	}
 	q = extractionQualification{Baseline: baseline, UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
 	defer func() { q.Seconds = time.Since(started).Seconds() }()
 	if concurrency < 1 || concurrency > 32 {
@@ -320,9 +381,30 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 			if err := workerCtx.Err(); err != nil {
 				return err
 			}
-			result, err := inspectRecord(workerCtx, client, tableURL, record, profile, pipeline.units, available, baseline)
+			var window []literalIssue
+			var issues *[]literalIssue
+			if queue != nil {
+				issues = &window
+			}
+			result, err := scanRecord(workerCtx, client, tableURL, record, profile, pipeline.units, available, baseline, issues)
 			counts.Lock()
+			if queue != nil {
+				if err != nil {
+					// A changed window invalidates every observation made in it.
+					// Never include provider errors or unbound transcript text.
+					window = []literalIssue{{ID: record.ID, Reason: "unverified_record"}}
+					err = nil
+				}
+				for _, issue := range window {
+					if e := queue.Encode(issue); e != nil {
+						counts.Unlock()
+						return e
+					}
+					q.ReviewIssues++
+				}
+			}
 			q.Compared += result.Compared
+			q.SecondaryCompared += result.SecondaryCompared
 			q.VerifiedPages += result.VerifiedPages
 			q.BaselineFailures += result.BaselineFailures
 			q.RetainedFailures += result.RetainedFailures
@@ -366,10 +448,10 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 	if fmt.Sprintf("%x", seal.Sum(nil)) != publication.SHA256 {
 		return q, fmt.Errorf("publication changed during qualification")
 	}
-	if q.Records == 0 {
+	if q.Records == 0 && q.ReviewIssues == 0 {
 		return q, fmt.Errorf("empty extraction inventory")
 	}
-	q.Complete = q.IncompleteUnits == 0
+	q.Complete = queue == nil && q.IncompleteUnits == 0
 	return q, nil
 }
 
@@ -378,6 +460,10 @@ func qualifyCorpusRecord(ctx context.Context, client *http.Client, tableURL stri
 	return inspectRecord(ctx, client, tableURL, record, profile, unitsArtifact, false, "")
 }
 func inspectRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, available bool, baseline string) (q extractionQualification, resultErr error) {
+	return scanRecord(ctx, client, tableURL, record, profile, unitsArtifact, available, baseline, nil)
+}
+
+func scanRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, available bool, baseline string, issues *[]literalIssue) (q extractionQualification, resultErr error) {
 	source, _ := record.Document["url"].(string)
 	version, _ := record.Document["version"].(string)
 	uri, parseErr := url.Parse(source)
@@ -404,7 +490,20 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 	if profile.Evidence == pdfPageEvidence && (!okFirst || !okLast || first < 1 || last < first || first != float64(int(first)) || last != float64(int(last))) {
 		return q, fmt.Errorf("%s: invalid PDF page inventory", record.ID)
 	}
-	current, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
+	sourceURL := tableURL + "/documents/" + url.PathEscape(record.ID) + "?fields=url,version"
+	validWindow := func(doc map[string]any) bool {
+		if unitsArtifact != correctedUnits {
+			return true
+		}
+		m, _ := doc["metadata"].(map[string]any)
+		a, _ := corpusMetadataNumber(m["page_start"])
+		b, _ := corpusMetadataNumber(m["page_end"])
+		return a == first && b == last
+	}
+	if unitsArtifact == correctedUnits {
+		sourceURL += ",metadata.page_start,metadata.page_end"
+	}
+	current, err := corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
 		return q, fmt.Errorf("%s: %w", record.ID, err)
 	}
@@ -415,7 +514,7 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 	if nested, ok := doc["_source"].(map[string]any); ok {
 		doc = nested
 	}
-	if doc["url"] != source || doc["version"] != version {
+	if !validWindow(doc) || doc["url"] != source || doc["version"] != version {
 		return q, fmt.Errorf("%s: current source differs from the sealed publication", record.ID)
 	}
 	raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
@@ -515,32 +614,58 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 		return q, fmt.Errorf("%s: image requires exactly one completed native reader unit", record.ID)
 	}
 	var visit func(int, string) error
-	var reference *literalBaseline
-	if baseline != "" {
-		reference, err = loadLiteralBaseline(ctx, client, tableURL, record, profile, baseline, raw)
+	var comparisons comparisonSet
+	if baseline != "" || unitsArtifact == correctedUnits {
+		comparisons, err = loadComparisons(ctx, ctx, client, tableURL, record, profile, baseline, raw)
 		if err != nil {
 			return q, err
 		}
-		visit = reference.compare
+		reference := comparisons.primary
+		if comparisons.secondary == nil {
+			visit = reference.compare
+			if issues != nil {
+				visit = func(n int, text string) error {
+					if err := reference.compare(n, text); err != nil {
+						*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, "literal_regression"})
+					}
+					return nil
+				}
+			}
+		}
 		q.BaselineFailures = reference.failures
 		q.RetainedFailures = len(failedPages)
 	}
 	var receipts verificationChecks
 	var review literalReview
-	if profile.Evidence == pdfPageEvidence && (unitsArtifact == "document_units_v2" || unitsArtifact == "document_units_v3") {
-		review = func(n int, text, reason string) error {
-			return receipts.check(ctx, client, tableURL, record.ID, version, raw, int(first), int(last), n, text, reason)
+	if profile.Evidence == pdfPageEvidence && reviewPipeline(strings.TrimPrefix(unitsArtifact, "document_units_")) && strings.HasPrefix(unitsArtifact, "document_units_") {
+		review = func(n int, text, reason string, proof reviewProof) error {
+			return receipts.check(ctx, client, tableURL, record.ID, version, raw, int(first), int(last), n, text, reason, proof)
 		}
 	}
-	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, q.OCRAttempted, true, failedPages, nil, review, visit)
+	if issues != nil {
+		check := review
+		review = func(n int, text, reason string, proof reviewProof) error {
+			if check == nil || check(n, text, reason, proof) != nil {
+				if proof.Change != "" && reason != proof.Change {
+					*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, proof.Change})
+				}
+				*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, reason})
+			}
+			return nil
+		}
+	}
+	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, q.OCRAttempted, true, failedPages, nil, review, visit, comparisons)
 	if err != nil {
 		return q, err
 	}
-	if reference != nil {
-		if err := reference.verify(ctx, client); err != nil {
+	if comparisons.primary != nil {
+		if err := comparisons.verify(ctx, client); err != nil {
 			return q, err
 		}
 		q.Compared = *artifact.Units
+		if comparisons.secondary != nil {
+			q.SecondaryCompared = q.Compared
+		}
 	}
 	// The unit cursor is retained, but it must also describe the current
 	// artifact generation rather than an accepted predecessor.
@@ -566,7 +691,7 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 	if after.Units == nil || *after.Units != *artifact.Units || after.Manifest != artifact.Manifest || after.Generation != artifact.Generation || after.Source != source || after.Merge != "converged" || after.LastError != "" {
 		return q, fmt.Errorf("%s: native extraction changed during qualification", record.ID)
 	}
-	current, err = corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"?fields=url,version", nil)
+	current, err = corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
 		return q, err
 	}
@@ -577,7 +702,7 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 	if nested, ok := finalDoc["_source"].(map[string]any); ok {
 		finalDoc = nested
 	}
-	if finalDoc["url"] != source || finalDoc["version"] != version {
+	if !validWindow(finalDoc) || finalDoc["url"] != source || finalDoc["version"] != version {
 		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
 	}
 	if profile.Evidence == pdfPageEvidence {

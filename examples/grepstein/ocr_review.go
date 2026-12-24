@@ -72,12 +72,15 @@ func (fragment *reviewFragment) UnmarshalJSON(raw []byte) error {
 }
 
 type reviewCommand struct {
-	Verification *pageVerification `json:"verification,omitempty"`
-	Action       string            `json:"action"`
-	Version      string            `json:"version"`
-	Row          string            `json:"row_version"`
-	Previous     string            `json:"previous"`
-	Fragments    []reviewFragment  `json:"fragments"`
+	AcknowledgeDisplaced bool              `json:"acknowledge_displaced,omitempty"`
+	Transcript           string            `json:"transcript,omitempty"`
+	Acknowledge          bool              `json:"acknowledge_difference,omitempty"`
+	Verification         *pageVerification `json:"verification,omitempty"`
+	Action               string            `json:"action"`
+	Version              string            `json:"version"`
+	Row                  string            `json:"row_version"`
+	Previous             string            `json:"previous"`
+	Fragments            []reviewFragment  `json:"fragments"`
 }
 type reviewEvent struct {
 	reviewCommand
@@ -263,7 +266,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		artifact := ""
 		if q.Has("pipeline") {
 			pipeline := q.Get("pipeline")
-			if pipeline != "v2" && pipeline != "v3" {
+			if !reviewPipeline(pipeline) {
 				http.Error(w, "Invalid review pipeline", 400)
 				return
 			}
@@ -287,11 +290,13 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			json.NewEncoder(w).Encode(map[string]any{"version": doc.Version, "row_version": version, "decision": historical})
 			return
 		}
+		var comparison reviewComparison
+		fragments := head
 		var candidate *pageVerification
 		var transcript, fragmentKey, fragmentVersion string
 		if artifact != "" {
 			fragmentKey, fragmentVersion = headKey, headVersion
-			candidate, transcript, err = inspectTranscript(readCtx, client, tableURL, id, artifact, doc, page, head)
+			candidate, transcript, err = inspectTranscript(readCtx, client, tableURL, id, artifact, doc, page, head, &comparison)
 			if err != nil {
 				var upstream *corpusHTTPError
 				if errors.As(err, &upstream) && upstream.StatusCode != http.StatusNotFound {
@@ -309,11 +314,44 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				return
 			}
 		}
+		pending, displaced := head.correctionState(candidate)
+		// A matching head alone cannot attest to a missing journal event.
+		// Read each referenced decision once and guard it in the same commit.
+		evidenceVersions := make(map[string]string, 2)
+		if candidate != nil {
+			for _, digest := range []string{head.Event, candidate.Correction} {
+				if digest == "" {
+					continue
+				}
+				eventKey := scope + "event:" + digest
+				if _, seen := evidenceVersions[eventKey]; seen {
+					continue
+				}
+				var decision reviewEvent
+				v, err := lookup(ledger, eventKey, &decision)
+				if err != nil {
+					fail()
+					return
+				}
+				if v == "0" || !valid(decision) || decision.Event != digest ||
+					(digest == head.Event && decision.At != head.At) ||
+					(digest == candidate.Correction && !decision.explains(comparison.correction, candidate, transcript)) {
+					conflict()
+					return
+				}
+				evidenceVersions[eventKey] = v
+			}
+		}
 		if r.Method == "GET" {
 			response := map[string]any{"version": doc.Version, "row_version": version, "decision": head}
 			if candidate != nil {
 				response["verification"], response["text"] = candidate, transcript
-				response["verified"] = head.matches(candidate)
+				response["verified"] = head.matches(candidate) && !pending && !comparison.MissingFragment
+				if artifact == correctedUnits {
+					response["comparison"] = comparison
+					response["publication_pending"] = pending
+					response["correction_displaced"] = displaced
+				}
 			}
 			json.NewEncoder(w).Encode(response)
 			return
@@ -326,11 +364,13 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			http.Error(w, "Invalid review or source version", 400)
 			return
 		}
-		if (candidate != nil) != (cmd.Action == "verify" || cmd.Action == "revoke") || candidate != nil && len(cmd.Fragments) != 0 {
+		if (candidate != nil) != (cmd.Action == "verify" || cmd.Action == "revoke" || cmd.Action == "correct") ||
+			candidate != nil && len(cmd.Fragments) != 0 || (cmd.Action == "correct") != (cmd.Transcript != "") ||
+			cmd.Acknowledge != (cmd.Action == "verify" && candidate != nil && candidate.Change != "") {
 			http.Error(w, "Invalid verification command", 400)
 			return
 		}
-		if cmd.Version != doc.Version || !reflect.DeepEqual(cmd.Verification, candidate) {
+		if pending || (comparison.MissingFragment && cmd.Action != "correct") || cmd.Version != doc.Version || !reflect.DeepEqual(cmd.Verification, candidate) {
 			conflict()
 			return
 		}
@@ -341,7 +381,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 			json.NewEncoder(w).Encode(head)
 			return
 		}
-		if cmd.Row != version || cmd.Previous != head.Event {
+		if cmd.AcknowledgeDisplaced != (displaced && cmd.Action == "verify") || cmd.Row != version || cmd.Previous != head.Event {
 			conflict()
 			return
 		}
@@ -349,6 +389,14 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		writes := map[string]any{"inserts": map[string]any{headKey: event, eventKey: event}}
 		tables := map[string]any{journal: writes}
 		switch cmd.Action {
+		case "correct":
+			correction, err := event.replacement(transcript, fragments)
+			if err != nil || head.matches(candidate) {
+				http.Error(w, "Revoke verification first and include the full literal page, published fragments and original stamp.", 400)
+				return
+			}
+			op := map[string]any{"op": "$set", "path": "_artifacts." + candidate.Artifact, "value": correction}
+			tables[table] = map[string]any{"transforms": []any{map[string]any{"key": id, "upsert": false, "operations": []any{op}}}}
 		case "verify", "revoke":
 			if head.matches(candidate) != (cmd.Action == "revoke") {
 				conflict()
@@ -387,6 +435,9 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		reads := []any{guard(table, id, version), guard(journal, headKey, headVersion), guard(journal, eventKey, "0")}
 		if candidate != nil {
 			reads = append(reads, guard(journal, fragmentKey, fragmentVersion))
+			for k, v := range evidenceVersions {
+				reads = append(reads, guard(journal, k, v))
+			}
 		}
 		raw, err := corpusRequestWithContext(r.Context(), client, "POST", endpoint+"/transactions/commit", map[string]any{"sync_level": "write", "tables": tables, "read_set": reads})
 		var result struct {
