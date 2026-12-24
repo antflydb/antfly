@@ -26,9 +26,10 @@ from urllib.error import URLError
 from urllib.parse import quote
 
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
+from recovery.evidence import data_root_id
 from recovery.kind import main, rotation_scripts
 from recovery.kind_receipts import checked_groups, data_targets
-from recovery.quepaxa import data_store_count
+from recovery.quepaxa import applied_checkpoint, data_store_count
 
 DATA = (4, 5, 6)
 ROLES = ("wal", "primary", "data")
@@ -37,6 +38,11 @@ ROLES = ("wal", "primary", "data")
 class DataDrill(Drill):
     diagnostic_nodes = (*NODES, *DATA)
     shards = 1
+
+    def __init__(self, kubeconfig, cluster, image):
+        super().__init__(kubeconfig, cluster, image)
+        self.data_roots = {}
+        self.applied_indexes = {}
 
     @property
     def prefixes(self):
@@ -203,7 +209,7 @@ class DataDrill(Drill):
             time.sleep(0.5)
         raise TimeoutError("waiting for live data store reports")
 
-    def call(self, node, suffix, body=None, *, write_deadline=None):
+    def call(self, node, suffix, body=None, *, request_deadline=None):
         password = self.api.credentials["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"]
         auth = base64.b64encode(f"admin:{password}".encode()).decode()
         return request(
@@ -214,7 +220,7 @@ class DataDrill(Drill):
             body,
             signed=False,
             headers={"Authorization": "Basic " + auth},
-            write_deadline=write_deadline,
+            request_deadline=request_deadline,
         )
 
     def placement(self):
@@ -278,9 +284,13 @@ class DataDrill(Drill):
                             f"/internal/v1/groups/{group}/tables/"
                             f"{quote(self.physical, safe='')}/documents/{key}?read_consistency=stale"
                         )
-                        status, raw = request(self.api, node, "GET", path)
+                        status, raw = request(
+                            self.api, node, "GET", path, request_deadline=deadline
+                        )
                     else:
-                        status, raw = self.call(node, "/documents/" + key)
+                        status, raw = self.call(
+                            node, "/documents/" + key, request_deadline=deadline
+                        )
                 except URLError as exc:
                     if (
                         getattr(exc.reason, "errno", None) != errno.EADDRNOTAVAIL
@@ -311,7 +321,7 @@ class DataDrill(Drill):
                 {"inserts": inserts, "sync_level": "write"},
                 # A multi-shard commit can outlast the default read timeout.
                 # A lost response is ambiguous and must propagate to the caller.
-                write_deadline=deadline,
+                request_deadline=deadline,
             )
             if status in (200, 201):
                 break
@@ -335,32 +345,30 @@ class DataDrill(Drill):
             )
             return base64.b64decode(out)
 
-        identity = read("root_identity.checkpoint")
-        if (
-            len(identity) != 32
-            or identity[:8] != b"AFROOTI1"
-            or not any(identity[12:28])
+        identity = data_root_id(read("root_identity.checkpoint")).hex()
+        if self.data_roots.get(node, identity) != identity or any(
+            other != node and root_id == identity
+            for other, root_id in self.data_roots.items()
         ):
-            raise RuntimeError("invalid voter identity")
+            raise RuntimeError("changed or duplicate voter root")
         applications = {}
+        indexes = {}
         for group in self.groups:
             cursor = read(f"group-{group}/node-{node}/quepaxa-applied.v1")
-            if (
-                len(cursor) != 92
-                or cursor[:4] != b"QPC2"
-                or int.from_bytes(cursor[4:12], "little") != group
-            ):
-                raise RuntimeError("invalid voter group")
-            app = int.from_bytes(cursor[12:20], "little")
-            if not app:
-                raise RuntimeError("invalid WAL application")
+            app, index = applied_checkpoint(cursor, group)
+            if index < self.applied_indexes.get((node, group), 0):
+                raise RuntimeError("voter checkpoint regressed")
             applications[group] = app
+            indexes[node, group] = index
         if applications != getattr(self, "applications", applications):
             raise RuntimeError("inconsistent WAL application")
-        self.applications = applications
-        return data_targets(
-            node, self.incarnation.encode().hex(), applications, identity[12:28].hex()
+        targets = data_targets(
+            node, self.incarnation.encode().hex(), applications, identity
         )
+        self.applications = applications
+        self.data_roots[node] = identity
+        self.applied_indexes.update(indexes)
+        return targets
 
     def rotation(self, node):
         if node in NODES:

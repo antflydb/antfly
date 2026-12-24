@@ -71,11 +71,16 @@ def results(path, names, *, volume=False):
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
-        if name in local.expected_cases(local.FOCUSED[local.RAFT_DERIVED_FOCUS]):
+        for focus, backend in (
+            (local.RAFT_DERIVED_FOCUS, "raft"),
+            (local.QUEPAXA_DERIVED_FOCUS, "quepaxa"),
+        ):
+            if name not in local.expected_cases(local.FOCUSED[focus]):
+                continue
             ET.SubElement(
                 ET.SubElement(case, "properties"),
                 "property",
-                name="raft_derived_storage",
+                name=f"{backend}_derived_storage",
                 value="authenticated-and-scanned",
             )
         if volume:
@@ -395,8 +400,9 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-raft-derived-grants", 33, {"antfly"}),
-        ("encrypted-derived-grants", 22, {"antfly"}),
+        ("encrypted-quepaxa-derived-grants", 15, {"antfly"}),
+        ("encrypted-raft-derived-grants", 35, {"antfly"}),
+        ("encrypted-derived-grants", 24, {"antfly"}),
         ("checkpoint-verifier-archive", 10, {"antfly"}),
         ("encrypted-replica-recovery", 41, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
@@ -445,10 +451,8 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert ("ANTFLY_PQ_OPENSSL" in env) == ("openssl" in expected_tools)
         assert command[command.index("-p") + 1] == "no:cacheprovider"
         selectors = {arg for arg in command if ".py::" in arg}
-        if focus in (local.DERIVED_FOCUS, local.RAFT_DERIVED_FOCUS):
-            backend = (
-                "encrypted-volume" if focus == local.DERIVED_FOCUS else "encrypted-raft"
-            )
+        if focus in local.DERIVED_BACKENDS:
+            backend = local.DERIVED_BACKENDS[focus]
             assert command[-3:] == ["test_context_sources_auth.py", "-k", backend]
         else:
             assert selectors == {
@@ -490,6 +494,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.NATIVE_FOCUS,
                 local.PEER_FOCUS,
                 local.OWNER_FOCUS,
+                local.QUEPAXA_DERIVED_FOCUS,
             )
             else None
         )
@@ -878,10 +883,14 @@ def test_session_continuity_requires_both_intervals(tmp_path, backend, field, va
         local.verify_results(path, matrix)
 
 
-@pytest.mark.parametrize("change", ["missing", "duplicate", "wrong"])
-def test_raft_derived_storage_evidence(tmp_path, change):
+@pytest.mark.parametrize(
+    "focus, consensus",
+    [(local.RAFT_DERIVED_FOCUS, "Raft"), (local.QUEPAXA_DERIVED_FOCUS, "QuePaxa")],
+)
+@pytest.mark.parametrize("change", ["missing", "duplicate", "wrong", "foreign"])
+def test_derived_storage_evidence(tmp_path, change, focus, consensus):
     path = tmp_path / "report.xml"
-    matrix = local.FOCUSED[local.RAFT_DERIVED_FOCUS]
+    matrix = local.FOCUSED[focus]
     suite = results(path, local.expected_cases(matrix))
     properties = suite[0].find("properties")
     marker = properties.find("property")
@@ -889,10 +898,17 @@ def test_raft_derived_storage_evidence(tmp_path, change):
         properties.remove(marker)
     elif change == "duplicate":
         properties.append(marker)
+    elif change == "foreign":
+        marker.set(
+            "name",
+            "raft_derived_storage"
+            if consensus == "QuePaxa"
+            else "quepaxa_derived_storage",
+        )
     else:
         marker.set("value", "unverified")
     ET.ElementTree(suite).write(path)
-    with pytest.raises(ValueError, match="Raft storage evidence"):
+    with pytest.raises(ValueError, match=f"{consensus} storage evidence"):
         local.verify_results(path, matrix)
 
 

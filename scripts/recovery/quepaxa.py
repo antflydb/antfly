@@ -69,6 +69,24 @@ class Shard:
         )
 
 
+def applied_checkpoint(raw, group):
+    """Read placement and progress from a running voter's settled checkpoint.
+
+    The engine authenticates the log prefix and validates the BLAKE3 checksum
+    on reopen. This observation doesn't replace a cold, local read.
+    """
+    restored = raw[:4] == b"QPC3" and len(raw) == 132
+    if not restored and not (raw[:4] == b"QPC2" and len(raw) == 92):
+        raise ValueError("expected a settled QuePaxa checkpoint")
+    if int.from_bytes(raw[4:12], "little") != group:
+        raise ValueError("wrong QuePaxa checkpoint group")
+    shard = Shard(group, int.from_bytes(raw[12:20], "little"))
+    index = int.from_bytes(raw[20:28], "little")
+    if restored and not 0 < int.from_bytes(raw[60:68], "big") <= index:
+        raise ValueError("invalid QuePaxa snapshot boundary")
+    return shard.application, index
+
+
 class DataLineage:
     """Register serving placements first, then compare stopped and sealed copies."""
 

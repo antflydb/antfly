@@ -12910,15 +12910,18 @@ envelope changes the audit verdict to `unverified`. Successful recovery
 of the table elsewhere does not establish destruction of that volume or
 clear its key dependencies.
 
-#### Derived access on encrypted volumes and Raft
+#### Derived access on encrypted volumes, Raft and QuePaxa
 
-Run the 22 mounted-volume and 33 encrypted Raft cases with the packaged CLI.
+Run the 24 mounted-volume, 35 encrypted Raft and 15 encrypted QuePaxa
+cases with the packaged CLI.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-derived-grants --binary zig/zig-out/bin/antfly
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-raft-derived-grants --binary zig/zig-out/bin/antfly
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-quepaxa-derived-grants --binary zig/zig-out/bin/antfly
 ```
 
 Stripped Debug CLI `6abe72794353` passed all 20 APFS cases and all 31
@@ -12944,6 +12947,9 @@ and regrant. The graph and vector cases include both one and three shards.
 The fixture puts the server root and temporary directory on the mounted
 volume. The encrypted Raft variants verify independent store keys and
 scan the stopped replica for source values before reporting evidence.
+The QuePaxa run enables the cluster fixtures, stops the data voters and
+checks the encrypted stores for every reported group. Each consensus
+backend must supply its own storage evidence for every test.
 The vector case also checks a value produced only by the generation
 fixture. It verifies the generated statement on read and scans disk for
 the raw value and complete base64 groups at each possible alignment.
@@ -18579,7 +18585,13 @@ the shared WAL incarnation, application and group, the per-voter root,
 the successor key references and the old-key rejection results. It rejects
 duplicates across the catalog and data inventory. At cold reopen the drill
 derives each data root from its on-disk checkpoint and compares the owner
-and envelope hash with the rotation receipt. The volume report also
+and envelope hash with the rotation receipt. The live drill checks the root
+format version and CRC and rejects replacement or duplication of a root.
+It observes the applied index for each voter and group before rotation
+and again after recovery. A regression, changed application, pending
+snapshot or restored checkpoint behind its snapshot boundary stops the
+drill. The engine validates the checkpoint checksum and log prefix on
+reopen. The volume report also
 links every source PVC to the rolling inventory and requires distinct
 replacement claims, physical volumes and sealed archive digests.
 
@@ -18596,7 +18608,8 @@ volumes. Each shard accepted a fresh write after recovery and another
 after volume restore. Offline replay returned `consistent` for report
 SHA-256 `acfc38249ab87273f7d97f70b1ea91063d6d2725e82861f9a09a060368ecc1ba`.
 
-Batch requests use the remaining 45-second write budget. Earlier runs
+Batch requests use the remaining 45-second write budget. Each verification
+read uses the remaining time in its own 45-second window. Earlier runs
 hit the eight-second HTTP timeout on a three-shard write. A timed-out
 write terminates the drill because its outcome is unknown. Start a fresh
 fixture for a new attempt.

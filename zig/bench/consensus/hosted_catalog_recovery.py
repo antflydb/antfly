@@ -115,7 +115,7 @@ def request(
     *,
     signed=True,
     headers=None,
-    write_deadline=None,
+    request_deadline=None,
 ):
     uri = cluster.cluster[str(node)]["orchestration_url"] + path
     headers = {"Content-Type": "application/json", **(headers or {})}
@@ -125,9 +125,9 @@ def request(
     # Retry only when the server proves this mutation had no effect.
     deadline = time.monotonic() + 10
     while True:
-        timeout = 8 if write_deadline is None else write_deadline - time.monotonic()
+        timeout = 8 if request_deadline is None else request_deadline - time.monotonic()
         if timeout <= 0:
-            raise TimeoutError("write deadline expired")
+            raise TimeoutError("request deadline expired")
         status, payload, response_headers = json_response(
             uri, method, body, headers=headers, timeout=timeout
         )

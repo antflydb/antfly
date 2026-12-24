@@ -399,19 +399,30 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
 
     drill = data.DataDrill("unused", "fixture", "fixture")
     drill.groups = (12,)
+    index = 5
+    clone = False
+    corrupt = False
 
     def read(command):
         if command[-1].endswith("root_identity.checkpoint"):
             incarnation = (
                 bytes([int(command[command.index("exec") + 1].split("-")[-1])]) * 16
             )
-            raw = b"AFROOTI1" + bytes(4) + incarnation + bytes(4)
+            import zlib
+
+            raw = (
+                b"AFROOTI1"
+                + (1).to_bytes(4, "little")
+                + (bytes([4]) * 16 if clone else incarnation)
+            )
+            raw += (zlib.crc32(raw) ^ int(corrupt)).to_bytes(4, "little")
         else:
             raw = (
                 b"QPC2"
                 + (12).to_bytes(8, "little")
                 + (7).to_bytes(8, "little")
-                + bytes(72)
+                + index.to_bytes(8, "little")
+                + bytes(64)
             )
         return base64.b64encode(raw)
 
@@ -424,6 +435,37 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
             "api-transaction-sessions",
             "antfly/data-sessions/v1/" + bytes([node]).hex() * 16,
         ) in stores
+
+    index = 6
+    drill.stores(4)
+    index = 5
+    with pytest.raises(RuntimeError, match="regressed"):
+        drill.stores(4)
+    clone = True
+    with pytest.raises(RuntimeError, match="voter root"):
+        drill.stores(5)
+    corrupt = True
+    with pytest.raises(ValueError, match="root checkpoint"):
+        drill.stores(4)
+
+
+@pytest.mark.parametrize(
+    "tag,base", [(b"QPC3", 5), (b"QPC3", 0), (b"QPC3", 6), (b"QPR1", 5)]
+)
+def test_settled_checkpoint_requires_completed_snapshot(tag, base):
+    from recovery.quepaxa import applied_checkpoint
+
+    raw = tag + b"".join(i.to_bytes(8, "little") for i in (12, 7, 5))
+    raw += bytes(32) + base.to_bytes(8, "big") + bytes(64)
+    if tag == b"QPC3" and base == 5:
+        assert applied_checkpoint(raw, 12) == (7, 5)
+        with pytest.raises(ValueError):
+            applied_checkpoint(raw, 13)
+        with pytest.raises(ValueError):
+            applied_checkpoint(raw[:-1], 12)
+    else:
+        with pytest.raises(ValueError):
+            applied_checkpoint(raw, 12)
 
 
 def test_kind_data_waits_for_live_reports_before_create(monkeypatch):
@@ -472,7 +514,8 @@ def test_isolated_read_requires_shard_local_result(monkeypatch):
     drill.docs = {"row0": "expected"}
     paths = []
 
-    def wrong_row(api, node, method, path):
+    def wrong_row(api, node, method, path, *, request_deadline):
+        assert request_deadline > 0
         paths.append((node, method, path))
         return 200, b'{"body":"wrong"}'
 
@@ -1346,6 +1389,32 @@ def test_kind_write_shares_deadline_and_never_retries_unknown_outcome(monkeypatc
     assert not drill.docs
 
 
+def test_kind_verification_read_uses_remaining_deadline(monkeypatch):
+    import kind_encrypted_data as data
+    import hosted_catalog_recovery as hosted
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.docs = {"row0": "expected"}
+    drill.table = "docs"
+    drill.api.cluster["4"] = {"orchestration_url": "http://localhost"}
+    now = [10]
+    calls = []
+    monkeypatch.setattr(data.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(data.time, "sleep", lambda _: None)
+
+    def respond(uri, method, body, *, headers, timeout):
+        assert method == "GET"
+        calls.append(timeout)
+        if len(calls) == 1:
+            now[0] += 12
+            return 503, b"", {}
+        return 200, b'{"body":"expected"}', {}
+
+    monkeypatch.setattr(hosted, "json_response", respond)
+    drill.check_rows(4)
+    assert calls == [45, 33]
+
+
 def test_kind_drill_checks_every_range_on_every_voter(monkeypatch):
     import kind_encrypted_data as data
 
@@ -1367,7 +1436,7 @@ def test_kind_drill_checks_every_range_on_every_voter(monkeypatch):
     )
     paths = []
 
-    def request(api, node, method, path, *args):
+    def request(api, node, method, path, *args, request_deadline=None):
         if method == "POST":
             return 200, json.dumps(snapshot)
         paths.append((node, path))
@@ -1407,7 +1476,8 @@ def test_kind_loopback_retry_is_limited_to_address_exhaustion(monkeypatch):
     monkeypatch.setattr(data.time, "sleep", pauses.append)
     calls = iter([errno.EADDRNOTAVAIL, errno.ECONNREFUSED])
 
-    def unavailable(*args):
+    def unavailable(*args, request_deadline):
+        assert request_deadline > 0
         raise data.URLError(OSError(next(calls), "loopback"))
 
     monkeypatch.setattr(drill, "call", unavailable)

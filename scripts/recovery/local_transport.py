@@ -82,6 +82,12 @@ OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
 DERIVED_FOCUS = "encrypted-derived-grants"
 RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
+QUEPAXA_DERIVED_FOCUS = "encrypted-quepaxa-derived-grants"
+DERIVED_BACKENDS = {
+    DERIVED_FOCUS: "encrypted-volume",
+    RAFT_DERIVED_FOCUS: "encrypted-raft",
+    QUEPAXA_DERIVED_FOCUS: "encrypted-quepaxa",
+}
 VOLUME_FOCUSES = (
     *RELEASE_FOCUSES,
     DERIVED_FOCUS,
@@ -167,13 +173,34 @@ def derived_matrix(backend):
             for source in ("document", "graph", "query", "ordered", "truncated")
         ),
     }
-    for name in (
-        "artifact_vector_search_requires_source_access",
-        "statement_producer_uses_current_owner_and_api_key_filters",
-        "generated_graph_and_ranked_index_recheck_source_grants",
-        "graph_target_rechecks_its_own_artifact_sources",
-    ):
-        variants[name] = (f"{backend}-1", f"{backend}-3")
+    replicated = {
+        name: (f"1-{backend}", f"3-{backend}")
+        for name in (
+            "artifact_vector_search_requires_source_access",
+            "generated_graph_and_ranked_index_recheck_source_grants",
+            "graph_source_qualifiers_preserve_row_grants_and_membership",
+            "graph_target_rechecks_its_own_artifact_sources",
+        )
+    }
+    if backend == "encrypted-quepaxa":
+        return {
+            "test_context_sources_auth": {
+                **{f"test_{name}": values for name, values in replicated.items()},
+                "test_encrypted_write_during_producer_backfill": (backend,),
+                "test_vector_backfill_with_unrelated_rows": (backend,),
+                "test_retrieval_rechecks_grant_before_retry_and_fallback": (backend,),
+                "test_quepaxa_retrieval_revocation": tuple(
+                    f"{mode}-{change}-{backend}"
+                    for mode in ("direct", "ranked")
+                    for change in ("revoked", "regranted")
+                ),
+            }
+        }
+    variants.update(replicated)
+    variants["statement_producer_uses_current_owner_and_api_key_filters"] = (
+        f"{backend}-1",
+        f"{backend}-3",
+    )
     ranked = ["none"]
     if backend == "encrypted-volume":
         variants["hierarchy_unit_scope_preserves_independent_source_grants"] = (
@@ -207,8 +234,7 @@ def derived_matrix(backend):
 
 
 FOCUSED = {
-    DERIVED_FOCUS: derived_matrix("encrypted-volume"),
-    RAFT_DERIVED_FOCUS: derived_matrix("encrypted-raft"),
+    **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
     RAFT_UPGRADE_FOCUS: {
         "test_backup_restore": {
@@ -670,14 +696,20 @@ def verify_results(path, matrix, *, require_volume=False):
             raise ValueError(f"unexpected or repeated test: {name}")
         if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
             raise ValueError(f"required test did not pass: {name}")
-        if matrix == FOCUSED[RAFT_DERIVED_FOCUS]:
+        if matrix in (FOCUSED[RAFT_DERIVED_FOCUS], FOCUSED[QUEPAXA_DERIVED_FOCUS]):
+            consensus = "Raft" if matrix == FOCUSED[RAFT_DERIVED_FOCUS] else "QuePaxa"
             checks = [
-                prop.get("value")
+                (prop.get("name"), prop.get("value"))
                 for prop in case.findall("./properties/property")
-                if prop.get("name") == "raft_derived_storage"
+                if prop.get("name")
+                in ("raft_derived_storage", "quepaxa_derived_storage")
             ]
-            if checks != ["authenticated-and-scanned"]:
-                raise ValueError(f"missing or invalid Raft storage evidence: {name}")
+            if checks != [
+                (f"{consensus.lower()}_derived_storage", "authenticated-and-scanned")
+            ]:
+                raise ValueError(
+                    f"missing or invalid {consensus} storage evidence: {name}"
+                )
         if marker:
             markers = [
                 (prop.get("name"), prop.get("value"))
@@ -711,10 +743,10 @@ def run_suite(directory, matrix, env):
     ]
     # Collect the entire fixture variant, including future operators.
     # An unaccounted case must fail the exact evidence inventory.
-    if matrix == FOCUSED[DERIVED_FOCUS]:
-        selectors = ["test_context_sources_auth.py", "-k", "encrypted-volume"]
-    elif matrix == FOCUSED[RAFT_DERIVED_FOCUS]:
-        selectors = ["test_context_sources_auth.py", "-k", "encrypted-raft"]
+    for focus, backend in DERIVED_BACKENDS.items():
+        if matrix == FOCUSED[focus]:
+            selectors = ["test_context_sources_auth.py", "-k", backend]
+            break
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.xml"
         subprocess.run(
@@ -846,6 +878,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None):
         NATIVE_FOCUS,
         PEER_FOCUS,
         OWNER_FOCUS,
+        QUEPAXA_DERIVED_FOCUS,
     ):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
     if focus in VOLUME_FOCUSES:
