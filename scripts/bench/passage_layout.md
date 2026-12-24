@@ -998,3 +998,37 @@ tracked allocation outside a named scope. Missed counts bytes the bounded table
 could not tag. Concurrent samples can have nonzero skew. Posting and workspace
 counters overlap these totals. Compare with anonymous RSS separately and keep
 instrumentation out of timing controls.
+
+### Small storage-owner allocation experiment
+
+The Linux linked storage owner can use `ANTFLY_EXPERIMENT_OWNER_SLABS=1`.
+It is off by default. The allocator belongs to one storage context and
+handles requests through 32 KiB. Larger or more highly aligned allocations
+stay with libc. A supplied allocator takes precedence over the experiment.
+The process allocator and buffers owned by C API callers remain unchanged.
+
+A worker can free another worker's object. Each size class keeps a list of
+partially filled slabs, returns empty slabs to the OS and saves at most one
+empty slab for reuse. The maximum spare capacity is 3.25 MiB per owner.
+A pressure tick can release unused spares without waiting for active bins.
+Live slabs can still have unused capacity. Manager charges and allocation
+probe counts describe requested memory and do not include all slab slack.
+
+For an isolated Linux comparison, build `install-memory-cycle-bench`
+with ReleaseFast and run the same binary with these settings in both arms.
+
+```sh
+export ANTFLY_BENCH_MEMORY_ROWS=49152 ANTFLY_BENCH_MEMORY_CYCLES=3
+export ANTFLY_BENCH_MEMORY_READ_REPEATS=48 ANTFLY_BENCH_MEMORY_IDLE_MS=0
+export ANTFLY_BENCH_MEMORY_SYNC=1 ANTFLY_BENCH_MEMORY_COLLECT=1
+export ANTFLY_BENCH_MEMORY_FILTERED=1 ANTFLY_BENCH_MEMORY_ISOLATE_LEXICAL=1
+export ANTFLY_BENCH_MEMORY_TRUTH=1 ANTFLY_BENCH_OWNER_ALLOCATIONS=1
+zig-out/bin/memory-cycle-bench --require-no-skips
+ANTFLY_BENCH_MEMORY_PAGE_CLASS=1 ANTFLY_BENCH_MEMORY_RECYCLE=1 \
+    zig-out/bin/memory-cycle-bench --require-no-skips
+```
+
+Repeat in reverse order. Check fixed-index ordered results, exhaustive
+recall, wall time, peak and final anonymous RSS, and zero backing bytes at
+close. This fixture measures retention across updates at constant row count.
+Check search and ingestion after a real linked build before changing defaults.

@@ -901,6 +901,11 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     if (buckets and selected != null) return error.InvalidFixture;
     var pages: Counter = .{ .backing = std.heap.page_allocator };
     var heap: std.heap.DebugAllocator(.{ .stack_trace_frames = 0, .safety = false }) = .{ .backing_allocator = pages.allocator() };
+    // Run the same small-request path as the optional linked owner,
+    // preserving the page accounting used by the size-class controls.
+    var slabs = @import("../owner_slabs.zig"){ .pages = pages.allocator(), .fallback = platform.allocator.processAllocator(std.heap.page_allocator) };
+    const recycle = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_RECYCLE");
+    if (recycle and (selected != .small or exact != 0)) return error.InvalidFixture;
     var heap_live = true;
     defer if (heap_live) {
         _ = heap.deinit();
@@ -916,7 +921,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         .backing = if (buckets) heap.allocator() else platform.allocator.processAllocator(std.heap.page_allocator),
         .exact_small_bytes = exact,
         .selected = selected,
-        .selected_allocator = if (selected == .small) heap.allocator() else pages.allocator(),
+        .selected_allocator = if (recycle) slabs.allocator() else if (selected == .small) heap.allocator() else pages.allocator(),
         .pages = if (buckets or selected != null) &pages else null,
     };
     if (selected != null) {
@@ -1044,6 +1049,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         };
         try released.emit(&counter);
     }
+    slabs.deinit();
     heap_live = false;
     try std.testing.expectEqual(std.heap.Check.ok, heap.deinit());
     try std.testing.expectEqual(0, pages.live.load(.monotonic));

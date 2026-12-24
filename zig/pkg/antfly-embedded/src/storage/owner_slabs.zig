@@ -1,0 +1,296 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Small allocations for one linked Linux storage owner. The context outlives
+//! every handle and worker using this allocator. An intrusive free list lets a
+//! different worker return an object without waiting for all allocations from
+//! an ingestion batch to die. No free list spans slabs. Large and over-aligned
+//! requests use the owner's existing allocator, including after remapping.
+//! Return a slab as soon as its last object is freed. Retain one empty spare
+//! per size class to amortize map/unmap on short temporary requests.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Alignment = std.mem.Alignment;
+const Self = @This();
+
+// Eight initial sizes at 8-byte intervals, then four evenly spaced
+// sizes per power of two. There are at most 24 small and 20 larger
+// spare slabs (3.25 MiB per owner). Never reserve a slab until first use.
+const class_count = 44;
+const small_classes = 24;
+const max_size = 32 * 1024;
+fn slabSize(index: usize) usize {
+    return if (index < small_classes) 32 * 1024 else 128 * 1024;
+}
+const Class = struct {
+    index: usize,
+    stride: usize,
+
+    fn of(len: usize, alignment: Alignment) ?Class {
+        const a = alignment.toByteUnits();
+        if (len > max_size or a > max_size) return null;
+        const n = @max(8, std.mem.alignForward(usize, len, a));
+        const high = std.math.log2_int_ceil(usize, n);
+        const step = @max(8, @as(usize, 1) << @intCast(high - 3));
+        const stride = std.mem.alignForward(usize, n, step);
+        const idx = if (high <= 6) stride / 8 - 1 else 8 + (high - 7) * 4 + stride / step - 5;
+        return .{ .index = idx, .stride = stride };
+    }
+
+    fn bytes(self: Class) usize {
+        return slabSize(self.index);
+    }
+};
+
+const Slab = struct {
+    prev: ?*Slab = null,
+    next: ?*Slab = null,
+    free_head: ?*Node = null,
+    cursor: usize,
+    used: usize = 0,
+
+    const Node = struct { next: ?*Node };
+    fn space(s: *Slab, c: Class) bool {
+        return s.free_head != null or s.cursor + c.stride <= c.bytes();
+    }
+};
+
+const Bin = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    head: ?*Slab = null,
+    spare: ?*Slab = null,
+
+    fn lock(bin: *Bin) void {
+        while (!bin.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn push(bin: *Bin, slab: *Slab) void {
+        slab.prev = null;
+        slab.next = bin.head;
+        if (bin.head) |first| first.prev = slab;
+        bin.head = slab;
+    }
+    fn unlink(bin: *Bin, slab: *Slab) void {
+        if (slab.next) |n| n.prev = slab.prev;
+        if (slab.prev) |p| p.next = slab.next else bin.head = slab.next;
+        slab.prev = null;
+        slab.next = null;
+    }
+};
+
+pages: Allocator,
+fallback: Allocator,
+bins: [class_count]Bin = @splat(.{}),
+// Count page backing only. It overlaps requested bytes in the linked probe.
+committed: std.atomic.Value(usize) = .init(0),
+
+const vtable: Allocator.VTable = .{ .alloc = alloc, .free = free, .remap = remap, .resize = resize };
+
+pub fn backingOf(a: Allocator) ?Allocator {
+    if (a.vtable != &vtable) return null;
+    const self: *Self = @ptrCast(@alignCast(a.ptr));
+    return self.fallback;
+}
+
+pub fn allocator(self: *Self) Allocator {
+    return .{ .ptr = self, .vtable = &vtable };
+}
+fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+    const self: *Self = @ptrCast(@alignCast(ctx));
+    const c = Class.of(len, alignment) orelse return self.fallback.rawAlloc(len, alignment, ra);
+    const bin = &self.bins[c.index];
+    bin.lock();
+    defer bin.mutex.unlock();
+    const slab = bin.head orelse blk: {
+        const s = bin.spare orelse create: {
+            const raw = self.pages.rawAlloc(c.bytes(), .fromByteUnits(c.bytes()), ra) orelse return null;
+            _ = self.committed.fetchAdd(c.bytes(), .monotonic);
+            break :create @as(*Slab, @ptrCast(@alignCast(raw)));
+        };
+        bin.spare = null;
+        // All alignments accepted by this class divide stride.
+        s.* = .{ .cursor = std.mem.alignForward(usize, @sizeOf(Slab), @as(usize, 1) << @intCast(@ctz(c.stride))) };
+        bin.push(s);
+        break :blk s;
+    };
+    slab.used += 1;
+    const p = if (slab.free_head) |node| blk: {
+        slab.free_head = node.next;
+        break :blk @as([*]u8, @ptrCast(node));
+    } else blk: {
+        const raw: [*]u8 = @ptrCast(slab);
+        const addr = raw + slab.cursor;
+        slab.cursor += c.stride;
+        break :blk addr;
+    };
+    if (!slab.space(c)) bin.unlink(slab);
+    return p;
+}
+fn resize(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize) bool {
+    const self: *Self = @ptrCast(@alignCast(ctx));
+    const to = Class.of(n, alignment);
+    const old = Class.of(buf.len, alignment) orelse {
+        return to == null and self.fallback.rawResize(buf, alignment, n, ra);
+    };
+    return to != null and to.?.index == old.index;
+}
+fn remap(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize) ?[*]u8 {
+    if (!resize(ctx, buf, alignment, n, ra)) return null;
+    return buf.ptr;
+}
+fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
+    const self: *Self = @ptrCast(@alignCast(ctx));
+    const c = Class.of(buf.len, alignment) orelse return self.fallback.rawFree(buf, alignment, ra);
+    const bin = &self.bins[c.index];
+    const slab: *Slab = @ptrFromInt(std.mem.alignBackward(usize, @intFromPtr(buf.ptr), c.bytes()));
+    bin.lock();
+    const full = !slab.space(c);
+    slab.used -= 1;
+    if (slab.used == 0) {
+        if (!full) bin.unlink(slab);
+        if (bin.spare == null) {
+            bin.spare = slab;
+            bin.mutex.unlock();
+        } else {
+            bin.mutex.unlock();
+            const ptr: [*]u8 = @ptrCast(slab);
+            self.pages.rawFree(ptr[0..c.bytes()], .fromByteUnits(c.bytes()), ra);
+            _ = self.committed.fetchSub(c.bytes(), .monotonic);
+        }
+    } else {
+        if (full) bin.push(slab);
+        const node: *Slab.Node = @ptrCast(@alignCast(buf.ptr));
+        node.* = .{ .next = slab.free_head };
+        slab.free_head = node;
+        bin.mutex.unlock();
+    }
+}
+
+/// Avoid blocking an active size class during an optional pressure pass.
+/// A spare has no owners and cannot reenter a bin once detached.
+pub fn releaseSpares(self: *Self) void {
+    for (&self.bins, 0..) |*bin, i| {
+        if (!bin.mutex.tryLock()) continue;
+        const unused = bin.spare;
+        bin.spare = null;
+        bin.mutex.unlock();
+        if (unused) |spare| {
+            const size = slabSize(i);
+            const ptr: [*]u8 = @ptrCast(spare);
+            self.pages.rawFree(ptr[0..size], .fromByteUnits(size), @returnAddress());
+            _ = self.committed.fetchSub(size, .monotonic);
+        }
+    }
+}
+
+pub fn deinit(self: *Self) void {
+    // Join every owner worker before calling this.
+    self.releaseSpares();
+    std.debug.assert(self.committed.load(.monotonic) == 0);
+}
+
+test "lifetime scratch owner slabs respect size, alignment and release" {
+    var sizes: [class_count]usize = @splat(0);
+    for (1..32769) |n| {
+        for (0..16) |b| {
+            const a: usize = @as(usize, 1) << @intCast(b);
+            const c = Class.of(n, .fromByteUnits(a)).?;
+            try std.testing.expect(c.stride % a == 0 and c.stride >= n);
+            try std.testing.expect(sizes[c.index] == 0 or c.stride == sizes[c.index]);
+            sizes[c.index] = c.stride;
+            try std.testing.expectEqual(@as(usize, if (c.index < 24) 32768 else 131072), c.bytes());
+        }
+    }
+    var self: Self = .{ .pages = std.testing.allocator, .fallback = std.testing.allocator };
+    defer self.deinit();
+    const a = self.allocator();
+    var bufs: [501][]u8 = undefined;
+    for (&bufs, 0..) |*buf, i| {
+        buf.* = try a.alloc(u8, 1 + (i * 629) % 32880);
+        @memset(buf.*, @truncate(i));
+    }
+    for (0..bufs.len) |n| {
+        const i = (n * 31) % bufs.len;
+        const b = bufs[i];
+        try std.testing.expectEqual(@as(u8, @truncate(i)), b[b.len - 1]);
+        a.free(b);
+    }
+}
+
+test "lifetime scratch owner slabs release on cross-thread free and class changes" {
+    var self: Self = .{ .pages = std.testing.allocator, .fallback = std.testing.allocator };
+    defer self.deinit();
+    const a = self.allocator();
+    var blocks: [64][]u8 = undefined;
+    for (&blocks, 0..) |*block, i| {
+        block.* = try a.alloc(u8, if (i % 2 == 0) 4096 else 32768);
+        block.*[0] = @intCast(i);
+    }
+    const Worker = struct {
+        fn release(allocator_: Allocator, items: []const []u8) void {
+            for (items, 0..) |block, i| {
+                std.debug.assert(block[0] == i);
+                allocator_.free(block);
+            }
+        }
+    };
+    if (!@import("builtin").single_threaded) {
+        const thread = std.Thread.spawn(.{}, Worker.release, .{ a, &blocks }) catch |err| {
+            Worker.release(a, &blocks);
+            return err;
+        };
+        thread.join();
+    } else Worker.release(a, &blocks);
+    try std.testing.expect(self.committed.load(.monotonic) > 0);
+    self.releaseSpares();
+    try std.testing.expectEqual(0, self.committed.load(.monotonic));
+    var p = try a.alloc(u8, 129);
+    defer a.free(p);
+    p[0] = 11;
+    self.releaseSpares();
+    try std.testing.expect(self.committed.load(.monotonic) > 0);
+    p = try a.realloc(p, 150);
+    p = try a.realloc(p, 32769);
+    p = try a.realloc(p, 31);
+    try std.testing.expectEqual(11, p[0]);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var limited: Self = .{ .pages = failing.allocator(), .fallback = std.testing.allocator };
+    defer limited.deinit();
+    try std.testing.expectError(error.OutOfMemory, limited.allocator().alloc(u8, 128));
+    const outside = try limited.allocator().alloc(u8, max_size + 1);
+    limited.allocator().free(outside);
+}
+
+test "lifetime scratch owner slabs race optional trimming with workers" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var owner: Self = .{ .pages = std.heap.page_allocator, .fallback = std.testing.allocator };
+    defer owner.deinit();
+    const Worker = struct {
+        fn run(s: *Self, parity: usize) void {
+            const a = s.allocator();
+            for (0..2000) |i| {
+                const bytes = a.alloc(u8, if (i % 3 == 0) 120 else 512) catch @panic("test allocation failed");
+                @memset(bytes, @intCast(parity));
+                if (i % 31 == 0) s.releaseSpares();
+                for (bytes) |byte| if (byte != parity) @panic("lost live allocation");
+                a.free(bytes);
+            }
+        }
+    };
+    const worker = try std.Thread.spawn(.{}, Worker.run, .{ &owner, 1 });
+    Worker.run(&owner, 2);
+    worker.join();
+    owner.releaseSpares();
+    try std.testing.expectEqual(0, owner.committed.load(.monotonic));
+}

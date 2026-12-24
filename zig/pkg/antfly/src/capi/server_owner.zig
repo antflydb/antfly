@@ -138,9 +138,11 @@ pub const scraping = antfly.scraping;
 pub const raft_catalog = antfly.raft_catalog;
 pub const kernel_runtime_services = antfly.kernel_runtime_services;
 
+const OwnerSlabs = @import("antfly_local_sources").storage_resource_manager.OwnerSlabs;
 const AllocationProbe = @import("antfly_local_sources").storage_resource_manager.LinkedAllocationProbe;
 
 pub const StorageOwnerContext = struct {
+    owner_slabs: ?*OwnerSlabs = null,
     allocation_probe: ?*AllocationProbe = null,
     native_queries: ?*@import("../api/native_query_repository.zig").Repository = null,
     allocator_bridge: ?kernel_runtime_services.memory.Allocator = null,
@@ -273,14 +275,17 @@ pub const StorageOwnerContext = struct {
         // table before poisoning/freeing the object that contains the adapter.
         const bridge = self.allocator_bridge;
         // The context itself predates the optional allocator wrapper.
-        const backing = if (self.allocation_probe) |probe| probe.backing else self.alloc;
-        const alloc = if (bridge) |*value| value.asStd() else backing;
+        const alloc = if (bridge) |*value| value.asStd() else std.heap.c_allocator;
 
         std.debug.assert(self.lifetime_owners.count() == 0 and self.lifetime_opening == 0);
         self.lifetime_owners.deinit(self.alloc);
         if (self.allocation_probe) |probe| {
             probe.releaseOrigins(std.heap.page_allocator);
             std.heap.page_allocator.destroy(probe);
+        }
+        if (self.owner_slabs) |slabs| {
+            slabs.deinit();
+            std.heap.page_allocator.destroy(slabs);
         }
         self.* = undefined;
         alloc.destroy(self);
@@ -1065,7 +1070,18 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
         .resources = undefined,
         .backend_runtime = undefined,
     };
-    const backing = if (context.allocator_bridge) |*value| value.asStd() else std.heap.c_allocator;
+    // Only the built-in Linux owner opts in. A caller-supplied allocator
+    // remains authoritative for every byte and for fault injection.
+    if (builtin.os.tag == .linux and bridge == null and @import("antfly_platform").env.getenvBool("ANTFLY_EXPERIMENT_OWNER_SLABS")) {
+        const slabs = try std.heap.page_allocator.create(OwnerSlabs);
+        slabs.* = .{ .pages = std.heap.page_allocator, .fallback = std.heap.c_allocator };
+        context.owner_slabs = slabs;
+    }
+    errdefer if (context.owner_slabs) |slabs| {
+        slabs.deinit();
+        std.heap.page_allocator.destroy(slabs);
+    };
+    const backing = if (context.allocator_bridge) |*value| value.asStd() else if (context.owner_slabs) |slabs| slabs.allocator() else std.heap.c_allocator;
     if (builtin.os.tag == .linux and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_OWNER_ALLOCATIONS")) {
         const probe = try std.heap.page_allocator.create(AllocationProbe);
         probe.* = .{ .backing = backing, .physical_origin = db_mod.DB.physicalAllocationScope() };
@@ -1143,7 +1159,13 @@ pub fn storageOwnerContextCheckpointRelay(context: ?*anyopaque, target: *anyopaq
 
 pub fn storageOwnerContextTrimDuringQueries(context: ?*anyopaque) callconv(.c) u64 {
     const owner = asStorageOwnerContext(context) orelse return 0;
-    return owner.resources.resource_manager.trimDuringQueries();
+    const manager = &owner.resources.resource_manager;
+    const trimmed = manager.trimDuringQueries();
+    if (owner.owner_slabs) |slabs| {
+        if (manager.lifetimes.underPressure()) slabs.releaseSpares();
+    }
+    // Keep this counter specific to the existing cache trim contract.
+    return trimmed;
 }
 
 pub fn storageOwnerContextStopPhysicalMaintenance(context: ?*anyopaque) callconv(.c) void {

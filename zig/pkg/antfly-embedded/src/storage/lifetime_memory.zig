@@ -240,6 +240,10 @@ pub fn canRedirect(allocator: Allocator) bool {
             current = next;
             continue;
         }
+        if (rm.OwnerSlabs.backingOf(current)) |next| {
+            current = next;
+            continue;
+        }
         if (current.vtable != probe.allocator().vtable) return false;
         const arena: *std.heap.ArenaAllocator = @ptrCast(@alignCast(current.ptr));
         current = arena.child_allocator;
