@@ -13119,6 +13119,71 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         }
         try std.testing.expectEqual(nodes.len, hidden_count);
         try std.testing.expect((try store.getTable(alloc, group_id, candidate.child.table_id)) == null);
+        // Even a matching public range cannot stand in for release of the
+        // private reservation. Simulate that cut in an aborted transaction.
+        {
+            var txn = try store.store.beginWriteTxn();
+            defer txn.abort();
+            const identity = @import("../../replication/quepaxa_table_identity.zig");
+            const incarnation: [32]u8 = @splat('1');
+            const application = ApplyStore.successorApplicationTxn;
+            const child = candidate.child;
+            const range = candidate.child_ranges[0];
+            try std.testing.expect(try application(&txn, group_id, incarnation, genesis.value, child, range) == null);
+            var key: [192]u8 = undefined;
+            try txn.delete(try fk_generation_publication.initialGroupKey(&key, group_id, shard));
+            const released = (try application(&txn, group_id, incarnation, genesis.value, child, range)) orelse return error.MissingSuccessorPlan;
+            try std.testing.expectEqual(try identity.initialFk(group_id, incarnation, child.table_id, child.name, hidden_proof), released);
+            try std.testing.expect(released != try identity.routed(group_id, incarnation, child.table_id, child.name));
+            var successor: successor_plan.Plan = .{
+                .metadata_group = group_id,
+                .metadata_incarnation = incarnation,
+                .table_id = child.table_id,
+                .group = shard,
+                .application = released,
+                .predecessor_epoch = 1,
+                .predecessor = genesis.value.members,
+                .successor = genesis.value.members,
+                .fk_reservation = hidden_proof,
+            };
+            const encoded_plan = try std.json.Stringify.valueAlloc(alloc, successor, .{});
+            defer alloc.free(encoded_plan);
+            const decoded_plan = try successor_plan.Plan.decode(alloc, encoded_plan);
+            defer decoded_plan.deinit();
+            const serving: successor_plan.Serving = .{
+                .plan = decoded_plan.value,
+                .ready = try successor_plan.ReadyCut.init(successor, .{ .index = 2, .hash = @splat(8) }),
+            };
+            try serving.validate();
+            try std.testing.expect(successor.matchesGenesis(genesis.value));
+            try std.testing.expect(successor.matchesSuccessor(serving.genesis()));
+            for (admitted) |intent| {
+                if (intent.record.group_id != shard) continue;
+                var replacement = intent;
+                replacement.record.metadata_version = 2;
+                try std.testing.expect(!serving.genesis().matchesSuccessorPlacement(replacement));
+                replacement.record.initial_fk_root_generation = 0;
+                try std.testing.expect(serving.genesis().matchesSuccessorPlacement(replacement));
+            }
+            successor.fk_reservation.?.plan_digest[0] ^= 1;
+            try std.testing.expect(!successor.matchesGenesis(genesis.value));
+            try std.testing.expect(!std.meta.eql(try successor.digest(), serving.ready.plan_digest));
+            successor.fk_reservation = null;
+            try std.testing.expect(!successor.matchesSuccessor(serving.genesis()));
+            const ordinary = try std.json.Stringify.valueAlloc(alloc, successor, .{});
+            defer alloc.free(ordinary);
+            try std.testing.expect(std.mem.indexOf(u8, ordinary, "fk_reservation") == null);
+            var moved = range;
+            moved.range_id +%= 1;
+            try std.testing.expect(try application(&txn, group_id, incarnation, genesis.value, child, moved) == null);
+            try std.testing.expectError(error.InvalidRestoreStaging, store.retireQuePaxaPredecessorTxn(alloc, &txn, group_id, child.table_id + 1, shard));
+            try store.retireQuePaxaPredecessorTxn(alloc, &txn, group_id, child.table_id, shard);
+            for (genesis.value.members) |member| {
+                try std.testing.expectError(error.NotFound, txn.get(try placementKeyForGroup(&key, group_id, shard, member.node_id)));
+                try std.testing.expect(try store.loadPlacementVersionFenceTxn(&txn, group_id, shard, member.node_id) > 1);
+            }
+            _ = try txn.get(try placementGenesisKeyForGroup(&key, group_id, shard));
+        }
         var canceled = (try store.initialGroupReservation(group_id, shard)) orelse return error.TestUnexpectedResult;
         canceled.canceled = true;
         {
@@ -18505,6 +18570,15 @@ test "relational integrity restore staging cancellation survives snapshots witho
     const placed_table, const placed_range = (try ApplyStore.restorePlacementTableTxn(placement_scratch.allocator(), &txn, group_id, placement, proof)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(placement.table_id, placed_table.table_id);
     try std.testing.expectEqual(placement.group_id, placed_range.group_id);
+    // A matching placement proof still authorizes private cancellation
+    // cleanup. It cannot turn that same retained job into a voter handoff.
+    const genesis: initial_placement.Genesis = .{
+        .table_id = placement.table_id,
+        .group_id = placement.group_id,
+        .members = &.{},
+        .restore_reservation = proof,
+    };
+    try std.testing.expect((try ApplyStore.successorIdentityTxn(placement_scratch.allocator(), &txn, group_id, @splat('1'), genesis, placed_table, placed_range)) == null);
     try applyRestoreStagingForTest(&restored, &txn, group_id, .{ .id = plan.id, .action = .canceled, .expected_revision = 2, .receipt = .{
         .group_id = 701,
         .range_id = 701,
@@ -50540,9 +50614,9 @@ pub const ApplyStore = struct {
         return .{ .tables = owned_tables, .ranges = owned_ranges, .jobs_json = try jobs.toOwnedSlice(alloc), .initial_fk_owners = try initial_fk_owners.toOwnedSlice(alloc) };
     }
 
-    fn overlayRestoreStagingProgressTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64, id: restore_staging.Id, job: *restore_staging.Job) !void {
+    fn overlayRestoreStagingProgressTxn(txn: anytype, alloc: std.mem.Allocator, group_id: u64, id: restore_staging.Id, job: *restore_staging.Job) !void {
         var key_buf: [256]u8 = undefined;
-        const bytes = (try stagingGet(txn, try restore_staging.progressKey(&key_buf, group_id, id))) orelse return error.InvalidRestoreStaging;
+        const bytes = (try relationOptional(txn, try restore_staging.progressKey(&key_buf, group_id, id))) orelse return error.InvalidRestoreStaging;
         var progress = try std.json.parseFromSlice(restore_staging.Progress, alloc, bytes, .{});
         defer progress.deinit();
         if (progress.value.revision == 0) return error.InvalidRestoreStaging;
@@ -50630,7 +50704,31 @@ pub const ApplyStore = struct {
             if (!std.mem.eql(u8, reservation, &id)) return false;
         }
         if (try self.restoreStagingRaftAuthorityAllowedTxn(&txn, metadata_group_id, id, node_id, owner_group)) return true;
+        if (owner_group) |group| {
+            if (try self.restoreSuccessorAuthorityTxn(&txn, metadata_group_id, id, node_id, group)) return true;
+        }
         return self.restoreStagingNativeAuthorityAllowedTxn(alloc, &txn, metadata_group_id, id, node_id, owner_group);
+    }
+
+    // The spare has no placement witness until activation. Grant a scoped
+    // read only while its exact, still-valid successor reservation exists.
+    // Revalidate the published job, current range, roster and physical roots
+    // in this transaction. A pending reservation never grants a vote.
+    fn restoreSuccessorAuthorityTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group: u64, id: restore_staging.Id, node: u64, group: u64) !bool {
+        const active = try self.latestQuePaxaSuccessorCutTxn(txn, metadata_group, group);
+        const epoch = if (active) |cut| cut.predecessor_epoch + 1 else 1;
+        var key: [256]u8 = undefined;
+        const raw = (try stagingGet(txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, epoch))) orelse return false;
+        const parsed = try successor_plan.Plan.decode(self.alloc, raw);
+        defer parsed.deinit();
+        const plan = parsed.value;
+        const proof = plan.restore_reservation orelse return false;
+        if (plan.metadata_group != metadata_group or plan.group != group or plan.predecessor_epoch != epoch or
+            !std.meta.eql(proof.plan_id, id) or !try metadataIncarnationMatchesTxn(txn, metadata_group, plan.metadata_incarnation)) return false;
+        for (plan.successor) |member| {
+            if (member.node_id == node) return try self.successorPlacementVersionsTxn(txn, metadata_group, plan) != null;
+        }
+        return false;
     }
 
     fn restoreStagingRaftAuthorityAllowedTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, metadata_group_id: u64, id: restore_staging.Id, node_id: u64, owner_group: ?u64) !bool {
@@ -52857,6 +52955,11 @@ pub const ApplyStore = struct {
                             for (old.ranges) |range| {
                                 var key_buf: [256]u8 = undefined;
                                 try txn.put(try restore_staging.identityKey(&key_buf, group_id, .group, range.group_id), &command.id);
+                                // Publication has already checked the sealed predecessor
+                                // receipts. Retire its routing intents with the range, but
+                                // retain genesis, version fences, WALs and key dependencies.
+                                if (catalog != null and target.population != null)
+                                    try self.retireQuePaxaPredecessorTxn(catalog_arena.allocator(), txn, group_id, old.table.table_id, range.group_id);
                                 try txn.delete(try rangeKeyForGroup(&key_buf, group_id, range.group_id));
                                 try self.deleteTableRangeIndexTxn(txn, group_id, old.table.table_id, range.group_id);
                                 try self.deleteActiveRestoreRangeIndexTxn(txn, group_id, range.group_id);
@@ -62593,14 +62696,19 @@ pub const ApplyStore = struct {
         range_index: usize,
     };
 
-    fn restorePlacementTargetTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table_id: u64, shard: u64, proof: initial_placement.RestoreReservation) !?RestorePlacementTarget {
+    fn restorePlacementTargetTxn(a: std.mem.Allocator, txn: anytype, group: u64, table_id: u64, shard: u64, proof: initial_placement.RestoreReservation) !?RestorePlacementTarget {
         var key: [256]u8 = undefined;
-        const group_owner = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .group, shard))) orelse return null;
+        const group_owner = (try relationOptional(txn, try restore_staging.identityKey(&key, group, .group, shard))) orelse return null;
         if (!std.mem.eql(u8, group_owner, &proof.plan_id)) return null;
-        const table_owner = (try stagingGet(txn, try restore_staging.identityKey(&key, group, .table, table_id))) orelse return null;
+        return retainedRestoreTarget(a, txn, group, table_id, shard, proof);
+    }
+
+    fn retainedRestoreTarget(a: std.mem.Allocator, txn: anytype, group: u64, table_id: u64, shard: u64, proof: initial_placement.RestoreReservation) !?RestorePlacementTarget {
+        var key: [256]u8 = undefined;
+        const table_owner = (try relationOptional(txn, try restore_staging.identityKey(&key, group, .table, table_id))) orelse return null;
         if (!std.mem.eql(u8, table_owner, &proof.plan_id)) return null;
 
-        const bytes = (try stagingGet(txn, try restore_staging.jobKey(&key, group, proof.plan_id))) orelse return null;
+        const bytes = (try relationOptional(txn, try restore_staging.jobKey(&key, group, proof.plan_id))) orelse return null;
         if (bytes.len > restore_staging.max_encoded_bytes) return error.InvalidRestoreStaging;
         var job = try std.json.parseFromSliceLeaky(restore_staging.Job, a, bytes, .{ .allocate = .alloc_always });
         if (!std.mem.eql(u8, &job.plan.id, &proof.plan_id) or !std.mem.eql(u8, &job.plan_digest, &proof.plan_digest) or
@@ -62626,6 +62734,35 @@ pub const ApplyStore = struct {
         const required_state: restore_staging.State = if (command.canceling_restore) .canceling else .importing;
         if (restored.job.state != required_state) return null;
         return .{ restored.target.table, restored.target.ranges[restored.range_index] };
+    }
+
+    fn retireQuePaxaPredecessorTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table_id: u64, shard: u64) !void {
+        const loaded = (try loadQuePaxaPlacementGenesisTxn(a, txn, group, shard)) orelse return;
+        defer loaded.deinit();
+        if (loaded.value.table_id != table_id) return error.InvalidRestoreStaging;
+        var key: [256]u8 = undefined;
+        if (try stagingGet(txn, try nativeReturnCutoverKey(&key, group, shard)) != null) return;
+        const active = try self.latestQuePaxaSuccessorCutTxn(txn, group, shard);
+        var previous: ?std.json.Parsed(successor_plan.Plan) = null;
+        defer if (previous) |parsed| parsed.deinit();
+        const assignment = if (active) |cut| current: {
+            const raw = (try stagingGet(txn, try quepaxaSuccessorPlanKey(&key, group, shard, cut.predecessor_epoch))) orelse return error.InvalidRestoreStaging;
+            previous = try successor_plan.Plan.decode(a, raw);
+            const serving: successor_plan.Serving = .{ .plan = previous.?.value, .ready = cut };
+            try serving.validate();
+            if (serving.plan.metadata_group != group or serving.plan.table_id != table_id or serving.plan.group != shard)
+                return error.InvalidRestoreStaging;
+            break :current serving.genesis();
+        } else loaded.value;
+        for (assignment.members) |member| {
+            const intent = (try self.loadPlacementIntentTxn(txn, try placementKeyForGroup(&key, group, shard, member.node_id))) orelse return error.InvalidRestoreStaging;
+            defer raft_reconciler.freeIntentOwned(self.alloc, intent);
+            const matches = if (active != null) assignment.matchesSuccessorPlacement(intent) else assignment.matchesPlacement(intent);
+            if (!matches) return error.InvalidRestoreStaging;
+            try self.applyPlacementRemoveIfVersionTxn(txn, group, shard, member.node_id, intent.record.metadata_version, null);
+        }
+        const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, shard });
+        if (try txn.hasPrefix(prefix)) return error.InvalidRestoreStaging;
     }
 
     fn removeCanceledRestorePlacementsTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, shard: u64, plan_id: restore_staging.Id, plan_digest: restore_staging.Digest) !void {
@@ -63048,6 +63185,81 @@ pub const ApplyStore = struct {
         }
     };
 
+    // Release publishes the range and drops the private reservation in
+    // one transaction. The genesis proof remains part of the physical
+    // application identity throughout every subsequent voter assignment.
+    fn successorApplicationTxn(txn: *docstore.DocStore.Txn, metadata_group: u64, incarnation: [32]u8, genesis: initial_placement.Genesis, table: metadata.TableRecord, range: metadata.RangeRecord) !?u64 {
+        if (genesis.restore_reservation != null or genesis.table_id != table.table_id or
+            range.table_id != table.table_id or range.group_id != genesis.group_id) return null;
+        const identity = @import("../../replication/quepaxa_table_identity.zig");
+        if (genesis.fk_reservation) |proof| {
+            if (proof.child_table_id != range.table_id or proof.range_id != range.range_id) return null;
+            var key: [192]u8 = undefined;
+            if (try stagingGet(txn, try fk_generation_publication.initialGroupKey(&key, metadata_group, range.group_id)) != null) return null;
+            return identity.initialFk(metadata_group, incarnation, table.table_id, table.name, proof) catch return null;
+        }
+        return identity.routed(metadata_group, incarnation, table.table_id, table.name) catch return null;
+    }
+
+    const SuccessorIdentity = struct {
+        application: u64,
+        restore_scope_digest: ?[32]u8 = null,
+
+        fn matches(self: @This(), plan: successor_plan.Plan) bool {
+            return self.application == plan.application and std.meta.eql(self.restore_scope_digest, plan.restore_scope_digest);
+        }
+    };
+
+    // The active roster can change, but its restore application cannot.
+    // Reconstruct the binding from the published catalog job, including any
+    // frozen population, rather than accepting a digest supplied by a voter.
+    fn releasedRestoreIdentity(a: std.mem.Allocator, txn: anytype, metadata_group: u64, incarnation: [32]u8, genesis: initial_placement.Genesis, live: ?struct { table: metadata.TableRecord, range: metadata.RangeRecord }) !?SuccessorIdentity {
+        const proof = genesis.restore_reservation orelse return null;
+        const restored = (try restorePlacementTargetTxn(a, txn, metadata_group, genesis.table_id, genesis.group_id, proof)) orelse historical: {
+            // A later cutover reassigns the old group's reservation to its
+            // retiring job. Only historical snapshot validation can follow
+            // the completed redirect back to the prior published proof.
+            if (live != null) return null;
+            var key: [256]u8 = undefined;
+            const redirect = (try relationOptional(txn, try restore_staging.identityKey(&key, metadata_group, .old_table, genesis.table_id))) orelse return null;
+            if (redirect.len != 24 or std.mem.readInt(u64, redirect[16..24], .little) == 0) return null;
+            const owner = (try relationOptional(txn, try restore_staging.identityKey(&key, metadata_group, .group, genesis.group_id))) orelse return null;
+            if (!std.mem.eql(u8, redirect[0..16], owner) or
+                try relationOptional(txn, try rangeKeyForGroup(&key, metadata_group, genesis.group_id)) != null) return null;
+            break :historical (try retainedRestoreTarget(a, txn, metadata_group, genesis.table_id, genesis.group_id, proof)) orelse return null;
+        };
+        if (restored.job.state != .published or restored.job.plan.catalog_binding == null or
+            !std.meta.eql(restored.job.plan.expected_incarnation, @as(?[32]u8, incarnation)) or
+            restored.target.table.sql_persistence != null) return null;
+        const original = restored.target.ranges[restored.range_index];
+        const scope = try restore_staging.ownerScope(a, restored.job.plan, restored.job.plan_digest, restored.target, original);
+        try scope.validate();
+        if (!scope.isCatalogCurrentPopulation() or scope.target_namespace.shard_id != genesis.group_id or
+            scope.target_namespace.table_id != genesis.table_id) return null;
+        if (live) |current| {
+            const range = current.range;
+            if (current.table.table_id != genesis.table_id or current.table.sql_persistence != null or
+                !std.mem.eql(u8, current.table.name, restored.target.table.name) or
+                range.table_id != genesis.table_id or range.group_id != genesis.group_id or range.range_id != original.range_id or
+                !std.mem.eql(u8, range.start_key, original.start_key) or
+                !std.mem.eql(u8, range.end_key orelse "", original.end_key orelse "") or
+                metadata_table_manager.rangeDocIdentityShardId(range) != scope.target_namespace.shard_id or
+                metadata_table_manager.rangeDocIdentityRangeId(range) != scope.target_namespace.range_id) return null;
+        }
+        const digest = scope.digest();
+        const identity = @import("../../replication/quepaxa_table_identity.zig");
+        return .{
+            .application = try identity.restored(metadata_group, incarnation, genesis.table_id, restored.target.table.name, proof, digest),
+            .restore_scope_digest = digest,
+        };
+    }
+
+    fn successorIdentityTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, incarnation: [32]u8, genesis: initial_placement.Genesis, table: metadata.TableRecord, range: metadata.RangeRecord) !?SuccessorIdentity {
+        if (genesis.restore_reservation != null)
+            return releasedRestoreIdentity(a, txn, metadata_group, incarnation, genesis, .{ .table = table, .range = range });
+        return .{ .application = (try successorApplicationTxn(txn, metadata_group, incarnation, genesis, table, range)) orelse return null };
+    }
+
     fn quepaxaReplacementCandidateTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, metadata_group: u64, group: u64, unreserved_only: bool, snapshot: *RepairSnapshot) !?successor_plan.Plan {
         const query = snapshot.query;
         const placement = snapshot.placement;
@@ -63055,7 +63267,7 @@ pub const ApplyStore = struct {
         var key: [256]u8 = undefined;
         if (try stagingGet(txn, try nativeReturnCutoverKey(&key, metadata_group, group)) != null) return null;
         const genesis = (try loadQuePaxaPlacementGenesisTxn(a, txn, metadata_group, group)) orelse return null;
-        if (genesis.value.fk_reservation != null or genesis.value.restore_reservation != null) return null;
+        if (genesis.value.split_reservation != null) return null;
         const active = try self.latestQuePaxaSuccessorCutTxn(txn, metadata_group, group);
         const epoch = if (active) |cut| cut.predecessor_epoch + 1 else 1;
         if (epoch == std.math.maxInt(u64)) return null;
@@ -63067,22 +63279,27 @@ pub const ApplyStore = struct {
 
         if (try stagingGet(txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, epoch))) |raw| {
             if (unreserved_only) return null;
-            return (try successor_plan.Plan.decode(a, raw)).value;
+            const reserved = (try successor_plan.Plan.decode(a, raw)).value;
+            if (!std.meta.eql(reserved.fk_reservation, genesis.value.fk_reservation) or
+                !std.meta.eql(reserved.restore_reservation, genesis.value.restore_reservation)) return null;
+            const expected = (try successorIdentityTxn(a, txn, metadata_group, reserved.metadata_incarnation, genesis.value, table, range)) orelse return null;
+            if (!expected.matches(reserved)) return null;
+            return reserved;
         }
 
         if (!initial_placement.eligible(table, range) or !initial_placement.supportsHostedVoterCount(table.desired_replica_count) or
             (try self.loadTableTransitionFenceTxn(txn, metadata_group, table.table_id)).active()) return null;
         const raw_incarnation = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&key, metadata_group))) orelse return null;
         const incarnation = (try decodeMetadataIncarnationRecord(raw_incarnation)).incarnation;
-        const identity = @import("../../replication/quepaxa_table_identity.zig");
-        const application = try identity.routed(metadata_group, incarnation, table.table_id, table.name);
+        var previous: ?successor_plan.Plan = null;
         const current = if (active) |cut| assignment: {
             const raw = (try stagingGet(txn, try quepaxaSuccessorPlanKey(&key, metadata_group, group, cut.predecessor_epoch))) orelse
                 return error.InvalidSuccessorReadiness;
             const prior = (try successor_plan.Plan.decode(a, raw)).value;
             const serving: successor_plan.Serving = .{ .plan = prior, .ready = cut };
             try serving.validate();
-            if (prior.application != application or !std.meta.eql(prior.metadata_incarnation, incarnation)) return null;
+            if (!std.meta.eql(prior.metadata_incarnation, incarnation)) return null;
+            previous = prior;
             break :assignment serving.genesis();
         } else genesis.value;
         if (current.members.len != table.desired_replica_count) return null;
@@ -63218,15 +63435,21 @@ pub const ApplyStore = struct {
             .root_incarnation = chosen.replica_root_incarnation,
             .root_public_key = chosen.replica_root_public_key,
         };
+        // Only decode a retained restore job once a replacement was selected.
+        const binding = (try successorIdentityTxn(a, txn, metadata_group, incarnation, genesis.value, table, range)) orelse return null;
+        if (previous) |prior| if (!binding.matches(prior)) return null;
         const plan: successor_plan.Plan = .{
             .metadata_group = metadata_group,
             .metadata_incarnation = incarnation,
             .table_id = table.table_id,
             .group = group,
-            .application = application,
+            .application = binding.application,
+            .restore_reservation = genesis.value.restore_reservation,
+            .restore_scope_digest = binding.restore_scope_digest,
             .predecessor_epoch = epoch,
             .predecessor = current.members,
             .successor = next,
+            .fk_reservation = genesis.value.fk_reservation,
         };
         try plan.validate();
         if (try self.successorPlacementVersionsTxn(txn, metadata_group, plan) == null) return null;
@@ -63445,8 +63668,10 @@ pub const ApplyStore = struct {
         const table = try decodeTableRecord(a, table_bytes);
         if (!initial_placement.eligible(table, range) or table.desired_replica_count != plan.successor.len or
             (try self.loadTableTransitionFenceTxn(txn, metadata_group, plan.table_id)).active()) return null;
-        const identity = @import("../../replication/quepaxa_table_identity.zig");
-        if ((identity.routed(metadata_group, plan.metadata_incarnation, table.table_id, table.name) catch return null) != plan.application) return null;
+        if (!std.meta.eql(plan.fk_reservation, genesis.value.fk_reservation) or
+            !std.meta.eql(plan.restore_reservation, genesis.value.restore_reservation)) return null;
+        const binding = (try successorIdentityTxn(a, txn, metadata_group, plan.metadata_incarnation, genesis.value, table, range)) orelse return null;
+        if (!binding.matches(plan)) return null;
 
         const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ metadata_group, plan.group });
         if (try txn.countPrefix(prefix) != plan.predecessor.len) return null;
@@ -63525,6 +63750,8 @@ pub const ApplyStore = struct {
                 .store_id = member.store_id,
                 .peer_node_ids = roster,
             };
+            if (plan.restore_reservation != null)
+                try self.stageRestorePlacementAuthorityTxn(txn, metadata_group, plan.group, member.node_id);
             try self.persistProjectedPlacementTxn(txn, metadata_group, intent);
         }
         try txn.put(active_key, bytes);
@@ -63715,7 +63942,9 @@ pub const ApplyStore = struct {
         const serving = if (successor) |value| serving: {
             try value.validate();
             if (value.plan.metadata_group != metadata_group or value.plan.group != genesis.value.group_id or
-                value.plan.table_id != genesis.value.table_id) return error.InvalidInitialPlacement;
+                value.plan.table_id != genesis.value.table_id or
+                !std.meta.eql(value.plan.fk_reservation, genesis.value.fk_reservation) or
+                !std.meta.eql(value.plan.restore_reservation, genesis.value.restore_reservation)) return error.InvalidInitialPlacement;
             const next = value.genesis();
             if (!next.matchesSuccessorPlacement(intent)) return error.InvalidInitialPlacement;
             break :serving next;
@@ -63745,6 +63974,10 @@ pub const ApplyStore = struct {
             (try restoreReplicaOwnerTxn(tmp, &txn, metadata_group, genesis.value, proof, retained_range)) orelse return a.dupe(u8, "null")
         else
             null;
+        if (successor) |current| if (restore_owner) |owner| {
+            if (!owner.published or !owner.scope.isCatalogCurrentPopulation() or
+                !std.meta.eql(current.plan.restore_scope_digest, @as(?[32]u8, owner.scope.digest()))) return error.InvalidInitialPlacement;
+        };
         const split_owner: ?initial_placement.SplitOwner = if (genesis.value.split_reservation) |proof| owner: {
             if (try stagingGet(&txn, try quepaxaSplitPublicationKey(&key, metadata_group, request.group_id))) |raw| {
                 const parsed = try quepaxa_split_cutover.Command.decode(tmp, raw);
@@ -63788,7 +64021,7 @@ pub const ApplyStore = struct {
         if (genesis.value.fk_reservation) |proof| {
             const reservation = try stagingGet(&txn, try fk_generation_publication.initialGroupKey(&key, metadata_group, request.group_id));
             if (reservation) |raw| {
-                if (!proof.activeMatches(try fk_generation_publication.InitialGroupReservation.decode(raw))) return a.dupe(u8, "null");
+                if (successor != null or !proof.activeMatches(try fk_generation_publication.InitialGroupReservation.decode(raw))) return a.dupe(u8, "null");
                 private_initial = (try self.privateQuePaxaInitialTxn(tmp, &txn, metadata_group, request.group_id, proof)) orelse return a.dupe(u8, "null");
             } else {
                 // Release removes the private reservation atomically with
@@ -71967,6 +72200,26 @@ fn validateQuePaxaPlacementSnapshot(
         if (plan.metadata_group != metadata_group or cutovers.contains(plan.group) or
             !std.mem.eql(u8, row.key, try quepaxaSuccessorPlanKey(&key, metadata_group, plan.group, plan.predecessor_epoch)))
             return error.InvalidMetadataSnapshot;
+        if (!std.meta.eql(plan.fk_reservation, genesis.value.fk_reservation) or
+            !std.meta.eql(plan.restore_reservation, genesis.value.restore_reservation)) return error.InvalidMetadataSnapshot;
+        if (plan.restore_reservation != null and plan.predecessor_epoch == 1) {
+            const Reader = struct {
+                values: *const std.StringHashMapUnmanaged([]const u8),
+                fn get(self: @This(), k: []const u8) anyerror![]const u8 {
+                    return self.values.get(k) orelse error.NotFound;
+                }
+            };
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const reader = Reader{ .values = row_values };
+            const binding = (ApplyStore.releasedRestoreIdentity(scratch.allocator(), &reader, metadata_group, plan.metadata_incarnation, genesis.value, null) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            }) orelse return error.InvalidMetadataSnapshot;
+            if (!binding.matches(plan)) return error.InvalidMetadataSnapshot;
+        }
+        if (plan.fk_reservation != null and row_values.contains(try fk_generation_publication.initialGroupKey(&key, metadata_group, plan.group)))
+            return error.InvalidMetadataSnapshot;
         if (plan.predecessor_epoch == 1) {
             if (!plan.matchesGenesis(genesis.value)) return error.InvalidMetadataSnapshot;
         } else {
@@ -71983,6 +72236,7 @@ fn validateQuePaxaPlacementSnapshot(
             const serving: successor_plan.Serving = .{ .plan = prior_plan.value, .ready = try decodeSuccessorSnapshotCut(a, prior_cut_raw) };
             serving.validate() catch return error.InvalidMetadataSnapshot;
             if (!std.meta.eql(serving.plan.metadata_incarnation, plan.metadata_incarnation) or serving.plan.application != plan.application or
+                !std.meta.eql(serving.plan.restore_scope_digest, plan.restore_scope_digest) or
                 !plan.matchesPredecessor(serving.genesis())) return error.InvalidMetadataSnapshot;
         }
     }
@@ -72030,7 +72284,7 @@ fn validateQuePaxaPlacementSnapshot(
                 else => return error.InvalidMetadataSnapshot,
             };
             defer parsed.deinit();
-            const next: initial_placement.Genesis = .{ .group_id = group, .table_id = parsed.value.table_id, .members = parsed.value.successor };
+            const next: initial_placement.Genesis = .{ .group_id = group, .table_id = parsed.value.table_id, .members = parsed.value.successor, .fk_reservation = parsed.value.fk_reservation, .restore_reservation = parsed.value.restore_reservation };
             if (!next.matchesSuccessorPlacement(placement)) return error.InvalidMetadataSnapshot;
         } else if (!genesis.value.matchesPlacement(placement)) return error.InvalidMetadataSnapshot;
     }

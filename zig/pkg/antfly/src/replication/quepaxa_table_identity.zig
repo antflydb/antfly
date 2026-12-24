@@ -48,3 +48,30 @@ pub fn routed(metadata_group: u64, metadata_incarnation: [32]u8, table_id: u64, 
     var hash = try start(routed_domain, metadata_group, metadata_incarnation, table_id);
     return finish(&hash, table);
 }
+
+/// Publication releases the reservation but never changes the application
+/// that authenticated the original table log.
+pub fn initialFk(metadata_group: u64, metadata_incarnation: [32]u8, table_id: u64, table: []const u8, proof: @import("../metadata/fk_generation_publication.zig").InitialPlacementProof) !u64 {
+    if (proof.child_table_id != table_id or proof.range_id == 0 or
+        std.mem.allEqual(u8, &proof.plan_id, 0) or std.mem.allEqual(u8, &proof.plan_digest, 0))
+        return error.InvalidTableBinding;
+    var hash = try start("antfly-quepaxa-initial-fk-table-v1", metadata_group, metadata_incarnation, table_id);
+    hash.update(&proof.plan_id);
+    hash.update(&proof.plan_digest);
+    var range: [8]u8 = undefined;
+    std.mem.writeInt(u64, &range, proof.range_id, .big);
+    hash.update(&range);
+    return finish(&hash, table);
+}
+
+/// A successor replays the published restore application, including its
+/// original owner scope. Changing the voter set does not change this ID.
+pub fn restored(metadata_group: u64, metadata_incarnation: [32]u8, table_id: u64, table: []const u8, proof: @import("../metadata/initial_placement.zig").RestoreReservation, scope_digest: [32]u8) !u64 {
+    if (std.mem.allEqual(u8, &scope_digest, 0) or std.mem.allEqual(u8, &proof.plan_id, 0) or
+        std.mem.allEqual(u8, &proof.plan_digest, 0)) return error.InvalidTableBinding;
+    var hash = try start("antfly-quepaxa-restore-table-v1", metadata_group, metadata_incarnation, table_id);
+    hash.update(&scope_digest);
+    hash.update(&proof.plan_id);
+    hash.update(&proof.plan_digest);
+    return finish(&hash, table);
+}

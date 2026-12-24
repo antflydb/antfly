@@ -582,7 +582,10 @@ pub const consensus_proof_version: u16 = 359;
 /// SELinux authority updates and approvals carry mandatory ML-DSA-87
 /// verifiers and signatures, including reenrollment after withdrawal.
 pub const sql_selinux_approval_version: u16 = 360;
-pub const current_version: u16 = sql_selinux_approval_version;
+/// QuePaxa successor plans retain the authenticated initial placement
+/// proof of a published relation after its private reservation is released.
+pub const quepaxa_generation_successor_version: u16 = 361;
+pub const current_version: u16 = quepaxa_generation_successor_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

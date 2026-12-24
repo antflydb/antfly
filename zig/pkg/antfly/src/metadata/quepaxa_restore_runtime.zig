@@ -56,7 +56,6 @@ pub fn Runtime(comptime Group: type) type {
             const self = try alloc.create(Self);
             errdefer alloc.destroy(self);
             const catalog = catalog_http.catalogSource(group);
-            const status = catalog_http.restoreStatusSource(group);
             self.* = .{
                 .alloc = alloc,
                 .group = group,
@@ -94,11 +93,12 @@ pub fn Runtime(comptime Group: type) type {
             cfg.deployment_mode = .distributed;
             cfg.session_maintenance_local_only = true;
             cfg.session_store_path_only = true;
-            // Persist sessions in the same encrypted projection as catalog
-            // decisions. Private DDL remains separately capability-gated.
+            // The catalog can verify a command fence only when it owns
+            // both the session journal and the reserved relation generation.
             if (cfg.session_store == null and cfg.session_store_path == null) {
                 self.sessions = try Sessions.create(alloc, group.peer.log.config.group, @import("quepaxa_sessions.zig").host(group));
                 self.sessions.?.attach(&cfg);
+                cfg.sql_catalog_session_authority = true;
                 cfg.session_cleanup_generation = &self.ready_generation;
             }
             errdefer if (self.sessions) |sessions| sessions.destroy(alloc);
@@ -107,6 +107,10 @@ pub fn Runtime(comptime Group: type) type {
             cfg.backend_runtime = runtime;
             cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
             cfg.stage_independent_table_restores = true;
+            const status = if (self.sessions != null)
+                catalog_http.catalogStatusSource(group, true)
+            else
+                catalog_http.restoreStatusSource(group);
             cfg.restore_validation = .{
                 .status = status,
                 .factory = @import("../api/restore_catalog.zig").ValidationPort.SourceFactory.hosted(&self.reads, &self.writes),

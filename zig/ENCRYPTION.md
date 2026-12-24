@@ -12731,7 +12731,7 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 37-case recovery check from the repository root with the E2E
+Run the 38-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -12785,8 +12785,11 @@ a new SQL transaction with retryable SQLSTATE `53300`.
 
 The ready QuePaxa catalog owner schedules lease renewal and session expiry.
 Queued cleanup checks its assignment generation again before running. The store
-independently checks quorum ownership for reads and publications. This
-worker has no general SQL command or replication maintenance authority.
+independently checks quorum ownership for reads and publications.
+When the same catalog also owns the command journal, the worker can
+resume pending SQL completions and transaction recovery. It checks
+the assignment generation before each task. Restore-only configurations
+do not acquire this command authority.
 
 The linked voter test starts with two open sessions and an existing catalog
 row, changes ownership after a cold restart and expires only the older
@@ -13029,9 +13032,35 @@ other two directory owners. The compiled storage interface distinguishes
 an invalid snapshot from a range mismatch. Rebuild providers and consumers
 together for runtime failure ABI 96.
 
-This fixture exercises physical enrollment. Creating frozen rows with
-QuePaxa pgwire transactions and recovering them across a live QuePaxa
-membership change remain unqualified.
+For a published SQL generation, QuePaxa derives the application identity
+from the original reservation and owner scope. A live scope can admit its
+paired frozen import only when the plan, namespace and full frozen
+receipt match. The predecessor fence travels through the current public
+route. The destination install requires the private restore scope.
+
+[Successor plans](pkg/antfly/src/metadata/quepaxa_successor_plan.zig)
+commit to the generation proof across voter changes. Metadata checks the
+published job and current range before reserving a replacement. Ordinary
+routed plans omit the optional fields and retain their existing digest.
+Generation replacement requires catalog decoder 361 and a retained
+majority advertising data capability 121 before the first seal. Capability
+121 requires protected snapshot transfer and does not change the stored
+batch version.
+
+The [pgwire replacement test](e2e/antfly/test_backup_restore.py)
+`test_quepaxa_encrypted_frozen_replacement` passed on a local encrypted
+APFS volume with stripped Debug CLIs `bc9a98aafedd` and `f6095b5e0a35`.
+A serializable reader
+saw the frozen row while a new reader saw its update. The test drained
+one voter, checked all three catalog views and successor admissions,
+then stopped the data processes. The incoming disk contained the replayed
+frozen import beside the primary. Each directory authenticated separately,
+and the historical image rejected the live owner. The incoming voter and
+one retained voter recovered the update without another client write.
+The cold-start check retries transient read failures for up to 45 seconds.
+It never retries a commit with an unknown outcome.
+This run covers log replay. Forcing a compacted checkpoint through the
+same live membership change remains a separate qualification.
 
 The first test opens two serializable transactions before the import.
 Both read the original frozen values after publication. The read-only

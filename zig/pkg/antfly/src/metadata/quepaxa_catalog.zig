@@ -1033,13 +1033,25 @@ pub fn Group(comptime Peer: type) type {
                 if (prefix == null) return error.WrongCatalogCut;
                 try self.peer.requireDecoderVersion(topology_protocol.native_return_cutover_version);
             }
+            if (command == .reserve_sql_catalog_restore) {
+                // Commit to the generation-aware publication semantics before
+                // any participant can fence the predecessor.
+                if (prefix == null) return error.WrongCatalogCut;
+                try self.peer.requireDecoderVersion(topology_protocol.quepaxa_generation_successor_version);
+            }
             if (command == .reserve_quepaxa_successor) {
                 if (prefix == null) return error.WrongCatalogCut;
                 const parsed = try successor.Plan.decode(self.peer.alloc, command.reserve_quepaxa_successor);
                 defer parsed.deinit();
                 if (parsed.value.predecessor.len != parsed.value.successor.len) return error.InvalidSuccessorPlan;
                 try self.requireSuccessorPlacement(parsed.value);
-                try self.requireSuccessorDecoder();
+                // Before sealing, every catalog replica must understand the
+                // additional durable identity. Plain routed plans retain
+                // the existing quorum-only admission and wire encoding.
+                if (parsed.value.fk_reservation != null or parsed.value.restore_reservation != null)
+                    try self.peer.requireDecoderVersion(topology_protocol.quepaxa_generation_successor_version)
+                else
+                    try self.requireSuccessorDecoder();
             }
             if (command == .record_quepaxa_successor_readiness) {
                 if (prefix == null) return error.WrongCatalogCut;

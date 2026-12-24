@@ -541,6 +541,28 @@ pub fn sqlPublicationCaptureWork(svc: anytype, alloc: std.mem.Allocator, context
     return store.sqlPublicationCaptureWork(alloc, svc.metadata_group_id, request, context);
 }
 
+/// Private relation generations use the same admission and receipt checks
+/// regardless of which consensus backend owns the catalog.
+pub fn callSqlRestore(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    const control = @import("../metadata/restore_coordinator_control.zig");
+    const service = @import("../metadata/service.zig");
+    switch (input) {
+        .sql_restore_progress => |command| {
+            try service.ensureCatalogRestoreDecoderWithContext(svc, context, command.action);
+            try control.acceptCatalogProgress(svc, alloc, command, context);
+            return alloc.dupe(u8, "true");
+        },
+        .sql_restore_reserve => |request| {
+            try service.ensureCatalogRestoreDecoderWithContext(svc, context, null);
+            var job = try control.reserveCatalog(svc, alloc, request.plan, request.participant, context);
+            defer job.deinit();
+            return std.json.Stringify.valueAlloc(alloc, job.value, .{});
+        },
+        else => return error.UnsupportedOperation,
+    }
+}
+
 pub fn callSqlPrepared(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
     return switch (input) {
         .sql_prepared_mutate => |request| mutateSqlPrepared(svc, alloc, context, request),
@@ -3849,23 +3871,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_view_mutate => |request| mutateSqlView(svc, alloc, context, request),
         .sql_lock_mutate, .sql_lock_read, .sql_lock_outcome => callSqlLockAuthority(svc, alloc, context, input),
         .sql_prepared_mutate, .sql_prepared_read, .sql_prepared_outcome => callSqlPrepared(svc, alloc, context, input),
-        .sql_restore_progress => |command| {
-            if (!context.setting_admin) return error.Forbidden;
-            const control = @import("../metadata/restore_coordinator_control.zig");
-            try @import("../metadata/service.zig").ensureCatalogRestoreDecoderWithContext(svc, context, command.action);
-
-            try control.acceptCatalogProgress(svc, alloc, command, context);
-            return alloc.dupe(u8, "true");
-        },
-        .sql_restore_reserve => |request| {
-            if (!context.setting_admin) return error.Forbidden;
-            const control = @import("../metadata/restore_coordinator_control.zig");
-            try @import("../metadata/service.zig").ensureCatalogRestoreDecoderWithContext(svc, context, null);
-
-            var job = try control.reserveCatalog(svc, alloc, request.plan, request.participant, context);
-            defer job.deinit();
-            return std.json.Stringify.valueAlloc(alloc, job.value, .{});
-        },
+        .sql_restore_progress, .sql_restore_reserve => callSqlRestore(svc, alloc, context, input),
         .sql_authorization_mutate,
         .sql_authorization_read,
         .sql_authorization_outcome,

@@ -600,7 +600,11 @@ pub fn Replica(comptime voters: usize) type {
                     }
                     // The seal is irreversible. Require a retained majority
                     // that can issue hybrid receipts even if the spare fails.
-                    try self.peer.requireDecoderQuorumAmong(table.consensus_proof_decoder_version, retained[0..count]);
+                    const minimum = if (plan.restore_reservation != null or plan.fk_reservation != null)
+                        table.generation_successor_decoder_version
+                    else
+                        table.consensus_proof_decoder_version;
+                    try self.peer.requireDecoderQuorumAmong(minimum, retained[0..count]);
                 }
             }
             const index = try self.peer.reconfigurePlanned(&members, digest, entropy.interface(), 16);
@@ -684,7 +688,12 @@ pub fn Replica(comptime voters: usize) type {
                 (restore_owner != null) != (binding.restore_binding != null)) return error.WrongReplicaPlacement;
             if (restore_owner) |restored| {
                 const scope = binding.restore_binding.?;
-                if (successor != null or options.admission_root == null or
+                if (successor) |input| {
+                    if (!restored.published or !restored.scope.isCatalogCurrentPopulation() or
+                        !std.meta.eql(input.plan.restore_scope_digest, @as(?[32]u8, scope.scope_digest)))
+                        return error.WrongReplicaPlacement;
+                }
+                if (options.admission_root == null or
                     !std.mem.eql(u8, restored.table_name, binding.table) or
                     !std.meta.eql(scope, try table.RestoreBinding.fromScope(restored.scope)) or
                     !std.meta.eql(genesis.restore_reservation.?, scope.reservation)) return error.WrongReplicaPlacement;
@@ -741,7 +750,7 @@ pub fn Replica(comptime voters: usize) type {
             var peer_config = options.peer;
             if (comptime linked_storage) if (options.projection.snapshot_transfer_configured) {
                 peer_config.maintenance_decoder_version = peer_config.decoder_version;
-                peer_config.decoder_version = @max(peer_config.decoder_version, table.protected_snapshot_decoder_version);
+                peer_config.decoder_version = @max(peer_config.decoder_version, table.generation_successor_decoder_version);
             };
             var initialized_endpoints: usize = 0;
             errdefer for (peer_config.endpoints[0..initialized_endpoints]) |endpoint| a.free(endpoint);
@@ -771,7 +780,7 @@ pub fn Replica(comptime voters: usize) type {
             } else false;
             const published_split = if (split_owner) |split| split.publication != null else false;
             if (published_split and !admitted) return error.MissingReplicaLog;
-            const mode = if (admitted or (restore_owner != null and restore_owner.?.published)) .recover else options.mode;
+            const mode = if (admitted or (successor == null and restore_owner != null and restore_owner.?.published)) .recover else options.mode;
             const name = std.fs.path.basename(options.root);
             self.genesis = if (successor == null)
                 try Genesis.open(io, parent, name, config, mode)

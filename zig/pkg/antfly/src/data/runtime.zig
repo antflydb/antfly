@@ -23350,7 +23350,7 @@ pub const DataServer = struct {
         const bytes = if (remote) |source| captured: {
             // A leader read returns both the immutable plan and its current
             // revision. Reuse that authority instead of another remote read.
-            const request: stages.AuthorityRequest = .{ .node_id = source.local_node_id, .plan_id = plan_id, .include_plan = true };
+            const request: stages.AuthorityRequest = .{ .node_id = source.local_node_id, .plan_id = plan_id, .include_plan = true, .owner_group = if (use == .published_control) group_id else null };
             authority = try self.status_source.getRestoreStagingAuthority(alloc, request, context);
             try authority.?.validate(request);
             break :captured authority.?.job_json orelse return error.RestoreStagingScopeChanged;
@@ -25986,8 +25986,8 @@ pub const DataServer = struct {
     ) !?void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.ensureActive();
-        const forwarded_backup_control = authority == .relational_topology and request.batch_identity == null and
-            (if (req.relational_topology) |command| command.fence.role == .backup_snapshot else false);
+        const forwarded_topology_control = authority == .relational_topology and request.batch_identity == null and
+            @import("quepaxa_table.zig").TableHost.routedTopology(req);
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |table_host| {
                 if (authority == .relational_topology and req.restore_staging_scope != null) {
@@ -26041,7 +26041,7 @@ pub const DataServer = struct {
                     };
                     return {};
                 };
-                if (!forwarded_backup_control)
+                if (!forwarded_topology_control)
                     return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, request);
             },
             .unavailable => return error.StorageReadTemporarilyUnavailable,
@@ -28362,8 +28362,8 @@ pub const DataServer = struct {
                         .cancellation = budget.cancellation,
                     });
                 }
-                const backup_control = if (incoming_req.relational_topology) |command| command.fence.role == .backup_snapshot else false;
-                if (incoming_req.transaction == null and !incoming_req.activate_range_tracking and !backup_control)
+                const topology_control = @import("quepaxa_table.zig").TableHost.routedTopology(incoming_req);
+                if (incoming_req.transaction == null and !incoming_req.activate_range_tracking and !topology_control)
                     return error.UnsupportedTableCommand;
                 const fence = route.write_route_fence orelse try captureQuePaxaWriteFence(alloc, source, group_id, table_name, budget);
                 var bounded = fence;
@@ -37108,7 +37108,10 @@ pub const DataServer = struct {
                     error.RestoreStagingProgressChanged, error.RestoreStagingInProgress, error.RestoreStagingScopeChanged, error.RestoreStagingCanceled => continue,
                     else => return err,
                 };
-                private_activity = self.liveRuntimeWriteSource().tryBeginGroupRefreshActivity(restored.table_name, id.*) orelse continue;
+                // A successor may need to install a new generation. Holding
+                // a private refresh lease here would block that installation.
+                if (admission.successor == null)
+                    private_activity = self.liveRuntimeWriteSource().tryBeginGroupRefreshActivity(restored.table_name, id.*) orelse continue;
                 break :name restored.table_name;
             } else if (admission.private_initial) |private| name: {
                 if (public_range != null) continue;
@@ -37446,7 +37449,12 @@ pub const DataServer = struct {
         const identity = @import("../replication/quepaxa_table_identity.zig");
         if (plan.group != group or plan.predecessor_epoch != command.predecessor_epoch or plan.table_id != table.table_id or
             plan.metadata_group != catalog.metadata_group_id or !std.meta.eql(plan.metadata_incarnation, catalog.metadata_incarnation) or
-            plan.application != try identity.routed(plan.metadata_group, plan.metadata_incarnation, table.table_id, table.name) or
+            plan.application != (if (plan.fk_reservation) |proof|
+                try identity.initialFk(plan.metadata_group, plan.metadata_incarnation, table.table_id, table.name, proof)
+            else if (plan.restore_reservation) |proof|
+                try identity.restored(plan.metadata_group, plan.metadata_incarnation, table.table_id, table.name, proof, plan.restore_scope_digest orelse return error.WrongReplicaPlacement)
+            else
+                try identity.routed(plan.metadata_group, plan.metadata_incarnation, table.table_id, table.name)) or
             !std.meta.eql(command.plan_digest, try plan.digest())) return error.WrongReplicaPlacement;
         const active = try remote.readSystemCatalogAtIdentity(tmp, request, .{ .quepaxa_successor_ready_cut = .{
             .group = group,
@@ -37502,7 +37510,7 @@ pub const DataServer = struct {
             .root_incarnation = signer.root_incarnation,
             .root_public_key = signer.public_key,
         };
-        const predecessor_genesis: placement.Genesis = .{ .group_id = group, .table_id = plan.table_id, .members = plan.predecessor };
+        const predecessor_genesis: placement.Genesis = .{ .group_id = group, .table_id = plan.table_id, .members = plan.predecessor, .fk_reservation = plan.fk_reservation, .restore_reservation = plan.restore_reservation };
         var old_nodes: [Replica.voter_count]u64 = undefined;
         var new_nodes: [Replica.voter_count]u64 = undefined;
         if (plan.predecessor.len != old_nodes.len or plan.successor.len != new_nodes.len) return error.WrongReplicaPlacement;
@@ -37598,6 +37606,22 @@ pub const DataServer = struct {
         try fs_paths.createDirPathPortable(host.io, std.fs.path.dirname(layout.root_dir).?);
         var staging_admission = try projection.beginStagedGroup(group);
         defer staging_admission.deinit();
+        var restored: ?placement.RestoreOwner = null;
+        var descriptor: ?antfly.public_api.ProvisionedKernelOwnerSource.OwnedRestoreDescriptor = null;
+        defer if (descriptor) |*owned| owned.deinit(tmp);
+        var binding: ?@import("quepaxa_table.zig").RestoreBinding = null;
+        if (plan.restore_reservation) |proof| {
+            const digest = plan.restore_scope_digest orelse return error.WrongReplicaPlacement;
+            var progress: ?@import("../metadata/restore_staging.zig").Progress = null;
+            descriptor = try recoverRestoreDescriptorWithProgress(self, tmp, group, command.table, digest, proof.plan_id, .published_control, request, &progress);
+            const staging = @import("antfly_local_sources").storage_db_restore_staging_contract;
+            const bootstrap = try std.json.parseFromSliceLeaky(staging.OwnerBootstrap, tmp, descriptor.?.descriptor.restore_bootstrap_json, .{});
+            try bootstrap.validate();
+            if (!bootstrap.scope.isCatalogCurrentPopulation() or !std.meta.eql(bootstrap.scope.digest(), digest))
+                return error.WrongReplicaPlacement;
+            binding = try @import("quepaxa_table.zig").RestoreBinding.fromScope(bootstrap.scope);
+            restored = .{ .table_name = command.table, .scope = bootstrap.scope, .published = true };
+        }
         const staged = try Replica.stageSuccessor(table_host, .{
             .root = try local_host.successorReplicaPath(tmp, layout.root_dir, plan.predecessor_epoch + 1),
             .mode = .provision,
@@ -37606,15 +37630,17 @@ pub const DataServer = struct {
                 .catalog = catalog,
                 .local_root = local_root,
                 .assignment = .{
-                    .genesis = .{ .group_id = group, .table_id = plan.table_id, .members = plan.successor },
+                    .genesis = .{ .group_id = group, .table_id = plan.table_id, .members = plan.successor, .fk_reservation = plan.fk_reservation, .restore_reservation = plan.restore_reservation },
+                    .restore_owner = restored,
                     .intent = .{
-                        .record = .{ .group_id = group, .local_node_id = local_root.node_id, .replica_id = @intCast(ordinal), .metadata_version = 1, .bootstrap_mode = .quepaxa_genesis },
+                        .record = .{ .group_id = group, .local_node_id = local_root.node_id, .replica_id = @intCast(ordinal), .metadata_version = 1, .bootstrap_mode = .quepaxa_genesis, .initial_fk_root_generation = @intFromBool(plan.fk_reservation != null) },
                         .store_id = local_root.store_id,
                         .peer_node_ids = &new_nodes,
                     },
                 },
             },
-            .binding = .{ .table = command.table, .table_id = plan.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation },
+            .restore_descriptor = if (descriptor) |*owned| owned.view() else null,
+            .binding = .{ .table = command.table, .table_id = plan.table_id, .restore_binding = binding, .fk_reservation = plan.fk_reservation, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation },
             .executor = host.executor.executor(),
             .peer = peer,
             .apply = apply,
@@ -37633,7 +37659,9 @@ pub const DataServer = struct {
         const root_keys = @import("antfly_local_sources").storage_db_root_signing_identity;
         var pq = (try root_keys.loadPqIdentity(tmp, host.io, root, signer.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
         defer std.crypto.secureZero(u8, &pq.seed);
-        return std.json.Stringify.valueAlloc(a, try staged.signSuccessorReadiness(signer, &pq), .{});
+        var signing = try root_keys.load(tmp, host.io, root);
+        defer std.crypto.secureZero(u8, &signing.seed);
+        return std.json.Stringify.valueAlloc(a, try staged.signSuccessorReadiness(signing, &pq), .{});
     }
 
     const ReturnSource = @import("../replication/return_source_control.zig");

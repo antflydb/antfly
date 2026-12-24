@@ -196,7 +196,7 @@ pub const Genesis = struct {
         const record = placement.record;
         if (record.group_id != self.group_id or record.bootstrap_mode != .quepaxa_genesis or
             record.replica_id == 0 or record.replica_id > self.members.len or
-            record.initial_fk_root_generation != @as(u64, @intFromBool(self.fk_reservation != null)) or
+            record.initial_fk_root_generation != @as(u64, @intFromBool(self.fk_reservation != null and record.metadata_version == 1)) or
             record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
             placement.peer_node_ids.len != self.members.len or placement.learner_node_ids.len != 0 or
             placement.serving_state != .serving or placement.relocation_generation != 0)

@@ -109,6 +109,9 @@ const restore_write_decoder_version = protocol.batch_restore_missing_audience_pr
 pub const five_voter_successor_decoder_version: u16 = 117;
 pub const protected_snapshot_decoder_version = protocol.quepaxa_portable_native_snapshot_protocol_version;
 pub const consensus_proof_decoder_version: u16 = 118;
+// Capability probe only. Generation handoffs require protected snapshot
+// transfer, but this version is never written as a batch protocol barrier.
+pub const generation_successor_decoder_version: u16 = 121;
 pub const decoder_version = consensus_proof_decoder_version;
 
 fn validActivatedWriteProtocol(version: u16) bool {
@@ -123,13 +126,29 @@ pub const RestoreBinding = struct {
     scope_digest: [32]u8,
     target: local.storage_db_doc_identity_namespace.Namespace,
 
+    frozen_base: ?local.storage_db_relational_frozen_contract.Binding = null,
+
     pub fn fromScope(scope: restore.Scope) !RestoreBinding {
         try scope.validate();
         return .{
             .reservation = .{ .plan_id = scope.plan_id, .plan_digest = scope.plan_digest },
             .scope_digest = scope.digest(),
             .target = scope.target_namespace,
+            .frozen_base = scope.frozen_base,
         };
+    }
+
+    // One group orders both images. Only the live scope can delegate, and
+    // only to the frozen receipt it committed to before provisioning.
+    fn forOwner(self: RestoreBinding, scope: restore.Scope) !RestoreBinding {
+        const candidate = try fromScope(scope);
+        if (std.meta.eql(self, candidate)) return self;
+        const expected = self.frozen_base orelse return error.RestoreStagingScopeChanged;
+        if (candidate.frozen_base != null or !std.meta.eql(candidate.reservation, self.reservation) or
+            !candidate.target.eql(self.target)) return error.RestoreStagingScopeChanged;
+        const actual = local.storage_db_relational_frozen_contract.Binding.fromScope(scope) catch return error.RestoreStagingScopeChanged;
+        if (!std.meta.eql(expected, actual)) return error.RestoreStagingScopeChanged;
+        return candidate;
     }
 
     fn requireValidationTransaction(req: types.BatchRequest, txn: types.TransactionMutation) !types.BatchRequest {
@@ -267,7 +286,16 @@ pub const Binding = struct {
     pub fn applicationId(self: Binding) !u64 {
         const identity = @import("../replication/quepaxa_table_identity.zig");
         if (linked_storage and self.native_first) return error.StorageKernelOwnerUnavailable;
-        const domain = if (self.split_binding != null) "antfly-quepaxa-split-destination-v1" else if (self.restore_binding != null) "antfly-quepaxa-restore-table-v1" else if (self.fk_reservation != null) "antfly-quepaxa-initial-fk-table-v1" else if (self.native_first) "antfly-quepaxa-native-first-table-v1" else identity.routed_domain;
+        if (self.fk_reservation) |proof| {
+            if (self.native_first or self.split_binding != null or self.restore_binding != null) return error.InvalidTableBinding;
+            return identity.initialFk(self.metadata_group, self.metadata_incarnation, self.table_id, self.table, proof);
+        }
+        if (self.restore_binding) |binding| {
+            if (self.native_first or self.split_binding != null or self.table_id != binding.target.table_id or
+                binding.target.shard_id == 0 or binding.target.range_id == 0) return error.InvalidTableBinding;
+            return identity.restored(self.metadata_group, self.metadata_incarnation, self.table_id, self.table, binding.reservation, binding.scope_digest);
+        }
+        const domain = if (self.split_binding != null) "antfly-quepaxa-split-destination-v1" else if (self.native_first) "antfly-quepaxa-native-first-table-v1" else identity.routed_domain;
         var hash = try identity.start(domain, self.metadata_group, self.metadata_incarnation, self.table_id);
         if (self.split_binding) |binding| {
             if (self.native_first or self.fk_reservation != null or self.restore_binding != null) return error.InvalidTableBinding;
@@ -278,25 +306,6 @@ pub const Binding = struct {
                 std.mem.writeInt(u64, &encoded, value, .big);
                 hash.update(&encoded);
             }
-        }
-        if (self.restore_binding) |binding| {
-            if (self.native_first or self.fk_reservation != null or self.table_id != binding.target.table_id or
-                binding.target.shard_id == 0 or binding.target.range_id == 0 or std.mem.allEqual(u8, &binding.scope_digest, 0) or
-                std.mem.allEqual(u8, &binding.reservation.plan_id, 0) or
-                std.mem.allEqual(u8, &binding.reservation.plan_digest, 0)) return error.InvalidTableBinding;
-            hash.update(&binding.scope_digest);
-            hash.update(&binding.reservation.plan_id);
-            hash.update(&binding.reservation.plan_digest);
-        }
-        if (self.fk_reservation) |proof| {
-            if (self.native_first or proof.child_table_id != self.table_id or proof.range_id == 0 or
-                std.mem.allEqual(u8, &proof.plan_id, 0) or std.mem.allEqual(u8, &proof.plan_digest, 0))
-                return error.InvalidTableBinding;
-            hash.update(&proof.plan_id);
-            hash.update(&proof.plan_digest);
-            var range: [8]u8 = undefined;
-            std.mem.writeInt(u64, &range, proof.range_id, .big);
-            hash.update(&range);
         }
         return identity.finish(&hash, self.table);
     }
@@ -798,12 +807,17 @@ pub const TableHost = struct {
         return {};
     }
 
+    // These controls must acquire the current route before admission. A
+    // destination install uses the private scoped restore path instead.
+    pub fn routedTopology(req: types.BatchRequest) bool {
+        const command = req.relational_topology orelse return false;
+        return command.fence.role == .backup_snapshot or command.fence.role == .rewrite_source;
+    }
+
     fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
         const self: *TableHost = @ptrCast(@alignCast(ptr));
         if (req.sql_lock != null or req.row_policy_publication != null or req.row_policy_install_bundle.len != 0) return error.UnsupportedTableCommand;
-        if (req.relational_topology) |command| {
-            if (command.fence.role != .backup_snapshot) return error.UnsupportedTableCommand;
-        }
+        if (req.relational_topology != null and !routedTopology(req)) return error.UnsupportedTableCommand;
         try cancellation.check();
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
         defer self.release(entry);
@@ -1547,8 +1561,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const bootstrap = try std.json.parseFromSlice(restore.OwnerBootstrap, a, owner.restore_bootstrap_json, .{});
             defer bootstrap.deinit();
             try bootstrap.value.validate();
-            if (!std.mem.eql(u8, bootstrap.value.table_name, table) or !std.meta.eql(binding, try RestoreBinding.fromScope(bootstrap.value.scope)))
-                return error.RestoreStagingScopeChanged;
+            if (!std.mem.eql(u8, bootstrap.value.table_name, table)) return error.RestoreStagingScopeChanged;
+            const selected = try binding.forOwner(bootstrap.value.scope);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const change = mutation orelse {
@@ -1564,7 +1578,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     };
                 }
             };
-            const admitted = try binding.requireBatch(change.batch);
+            const admitted = try selected.requireBatch(change.batch);
+            if (!std.meta.eql(binding.scope_digest, selected.scope_digest)) {
+                const control = admitted.restore_staging orelse return error.InvalidRestoreStagingCommand;
+                switch (control) {
+                    .begin, .import_page, .finish => {},
+                    else => return error.InvalidRestoreStagingCommand,
+                }
+            }
             const required = @max(restore_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, admitted));
             if (required > restore_write_decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
             const now: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
@@ -1869,10 +1890,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 try validateOwnedControl(a, req);
             } else if (req.relational_topology) |control| {
                 if (self.binding.native_first) return error.UnsupportedTableCommand;
-                if (control.fence.role == .backup_snapshot) {
-                    if (req.sync_level != .write or work_token != null or identity != null)
+                if (TableHost.routedTopology(req)) {
+                    if (req.sync_level != .write or work_token != null or identity != null or parent_generation)
                         return error.UnsupportedTableCommand;
-                    try local.storage_db_relational_integrity_topology_contract.validateBackupControlBatch(req);
+                    const topology = local.storage_db_relational_integrity_topology_contract;
+                    if (control.fence.role == .backup_snapshot)
+                        try topology.validateBackupControlBatch(req)
+                    else
+                        try topology.validateSqlPredecessorBatch(req);
                 } else if (!parent_generation) try validateRetirementControl(req);
                 if (control.fence.role == .document_retirement_source and work_token == null) return error.ShardWorkChanged;
                 if (control.fence.owner_group_id != group or !control.fence.namespace.eql(.{
@@ -3231,6 +3256,24 @@ fn restoreReadError(err: anyerror) anyerror {
         => error.GroupLeaderUnavailable,
         else => err,
     };
+}
+
+test "QuePaxa restore binding admits only its paired frozen population" {
+    const pair = try @import("../storage/frozen_transfer_fixture.zig").paired(.{ .table_id = 42, .shard_id = 13, .range_id = 1 });
+    const live = try RestoreBinding.fromScope(pair.live.scope);
+    const historical = try RestoreBinding.fromScope(pair.historical.scope);
+    try std.testing.expectEqualDeep(live, try live.forOwner(pair.live.scope));
+    try std.testing.expectEqualDeep(historical, try live.forOwner(pair.historical.scope));
+    try std.testing.expectError(error.RestoreStagingScopeChanged, historical.forOwner(pair.live.scope));
+    var unrelated = pair.historical.scope;
+    unrelated.plan_digest[0] ^= 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, live.forOwner(unrelated));
+    unrelated = pair.historical.scope;
+    unrelated.catalog_intent_digest.?[0] ^= 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, live.forOwner(unrelated));
+    var changed = live;
+    changed.frozen_base.?.content[0] ^= 1;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, changed.forOwner(pair.historical.scope));
 }
 
 test "QuePaxa orders scoped restore controls after retryable read barrier failures" {

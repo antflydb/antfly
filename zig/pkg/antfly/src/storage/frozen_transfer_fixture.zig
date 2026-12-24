@@ -17,10 +17,9 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 const frozen = local.storage_db_relational_frozen_contract;
 
-/// Build the historical image and return the paired current publication.
-pub fn prepare(scratch: std.mem.Allocator, primary_path: []const u8, ns: local.storage_db_doc_identity.Namespace, opts: local.storage_db_mod.OpenOptions) !local.storage_db_restore_staging_contract.Progress {
-    const DB = local.storage_db_mod.DB;
-    const a = std.testing.allocator;
+const Progress = local.storage_db_restore_staging_contract.Progress;
+
+pub fn paired(ns: local.storage_db_doc_identity.Namespace) !struct { live: Progress, historical: Progress } {
     const population = local.storage_db_relational_population_contract;
     const stage = local.storage_db_restore_staging_contract;
     var input: population.Binding = .{
@@ -56,18 +55,6 @@ pub fn prepare(scratch: std.mem.Allocator, primary_path: []const u8, ns: local.s
         .rows_complete = true,
     };
     const binding = try frozen.Binding.fromProgress(historical);
-    const archive_path = try frozen.importPathAlloc(scratch, primary_path, binding.scope);
-    {
-        var archive_options = opts;
-        archive_options.primary_backend.lsm.directory_key = opts.frozen_directory_key;
-        var archive = try DB.open(a, archive_path, archive_options);
-        defer archive.close();
-        try archive.core.store.put(stage.key, try historical.encode(scratch));
-        try archive.core.store.put("snapshot-transfer-fixture", "historical");
-        var flushed = try archive.pinTransferablePrimarySnapshot();
-        flushed.primary.deinit();
-        @import("antfly_local_sources").storage_db_range_state.freeRange(flushed.alloc, flushed.byte_range);
-    }
     input.transaction_rows.?.image = .current;
     scope.source_artifact_digest = try input.digest();
     scope.population = input;
@@ -80,5 +67,28 @@ pub fn prepare(scratch: std.mem.Allocator, primary_path: []const u8, ns: local.s
     live.population = live_cursor;
     live.logical_digest = live_cursor.chain;
 
-    return live;
+    return .{ .live = live, .historical = historical };
+}
+
+/// Build the historical image and return the paired current publication.
+pub fn prepare(scratch: std.mem.Allocator, primary_path: []const u8, ns: local.storage_db_doc_identity.Namespace, opts: local.storage_db_mod.OpenOptions) !local.storage_db_restore_staging_contract.Progress {
+    const DB = local.storage_db_mod.DB;
+    const a = std.testing.allocator;
+    const stage = local.storage_db_restore_staging_contract;
+    const pair = try paired(ns);
+    const historical = pair.historical;
+    const binding = pair.live.scope.frozen_base.?;
+    const archive_path = try frozen.importPathAlloc(scratch, primary_path, binding.scope);
+    {
+        var archive_options = opts;
+        archive_options.primary_backend.lsm.directory_key = opts.frozen_directory_key;
+        var archive = try DB.open(a, archive_path, archive_options);
+        defer archive.close();
+        try archive.core.store.put(stage.key, try historical.encode(scratch));
+        try archive.core.store.put("snapshot-transfer-fixture", "historical");
+        var flushed = try archive.pinTransferablePrimarySnapshot();
+        flushed.primary.deinit();
+        @import("antfly_local_sources").storage_db_range_state.freeRange(flushed.alloc, flushed.byte_range);
+    }
+    return pair.live;
 }

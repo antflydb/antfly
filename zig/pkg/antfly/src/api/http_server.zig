@@ -6735,39 +6735,46 @@ pub const ApiHttpServer = struct {
         }
     }
 
-    fn runLocalSessionMaintenanceOnce(self: *ApiHttpServer) !void {
+    fn sessionMaintenanceCurrent(self: *ApiHttpServer, generation: ?u64) bool {
+        if (self.sql_command_upkeep_closing.load(.acquire)) return false;
+        const ready = self.cfg.session_cleanup_generation orelse return generation == null;
+        const expected = generation orelse return false;
+        return expected != 0 and ready.load(.acquire) == expected;
+    }
+
+    fn runLocalSessionMaintenanceOnce(self: *ApiHttpServer, generation: ?u64) !void {
         // Drain can race a maintenance quantum already submitted to the
         // job lane. Finish an admitted operation, then leave subsequent
         // scans for recovery instead of accumulating one quorum timeout
         // per independent task while the SQL owner is joining.
-        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        if (!self.sessionMaintenanceCurrent(generation)) return;
         self.runSqlCommandProducerMaintenanceOnce();
-        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        if (!self.sessionMaintenanceCurrent(generation)) return;
         @import("sql/session/completion.zig").recoverUnpublished(self, self.alloc, 32) catch |err| {
             std.log.warn("unpublished SQL completion cleanup deferred err={s}", .{@errorName(err)});
         };
-        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        if (!self.sessionMaintenanceCurrent(generation)) return;
         @import("sql/session/completion.zig").retireSettledObservations(self, self.alloc, 64) catch |err| {
             std.log.warn("SQL completion observation retirement deferred err={s}", .{@errorName(err)});
         };
-        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        if (!self.sessionMaintenanceCurrent(generation)) return;
         self.retryPendingTransactionRecovery(32) catch |err| {
             std.log.warn("failed to advance stable transaction recovery err={s}", .{@errorName(err)});
         };
-        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        if (!self.sessionMaintenanceCurrent(generation)) return;
         if (self.txn_sessions.durable) |store| {
             const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
             @import("sql/session/connections.zig").reconcileExpired(store, &self.txn_sessions, self.alloc, now_ms) catch |err| {
                 std.log.warn("expired SQL connection cleanup deferred err={s}", .{@errorName(err)});
             };
         }
-        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        if (!self.sessionMaintenanceCurrent(generation)) return;
         self.maybeCleanupExpiredSqlAbortReceipts() catch |err| {
             std.log.warn("SQL abort receipt cleanup deferred err={s}", .{@errorName(err)});
         };
-        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        if (!self.sessionMaintenanceCurrent(generation)) return;
         try self.maybeCleanupExpiredSessions();
-        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        if (!self.sessionMaintenanceCurrent(generation)) return;
         try self.maybeRenewOwnedSessionLeases();
     }
     const PublicationCaptureWorker = @import("logical_replication_capture_worker.zig");
@@ -7088,7 +7095,7 @@ pub const ApiHttpServer = struct {
                 }
                 if (!self.sql_command_upkeep_closing.load(.acquire)) self.runScopeRetirementMaintenanceOnce();
             }
-            return self.runLocalSessionMaintenanceOnce();
+            return self.runLocalSessionMaintenanceOnce(null);
         }
         // Policy phase decisions and owner receipts each use the shared HA
         // metadata/owner outbox. Run this coordinator on a writable HA primary
@@ -7198,7 +7205,7 @@ pub const ApiHttpServer = struct {
         self.runPreparedRecoveryOnce();
         self.scheduleSqlNotificationMaintenance() catch {};
         self.runSqlLockMaintenanceOnce();
-        try self.runLocalSessionMaintenanceOnce();
+        try self.runLocalSessionMaintenanceOnce(null);
         // Durable repairs and index controls are server-owned work.
         // Advance at most one queued pass per supervisor
         // tick; the repair-job FIFO and BackendRuntime maintenance queue keep
@@ -8773,6 +8780,10 @@ pub const ApiHttpServer = struct {
     fn runCatalogSessionCleanup(self: *ApiHttpServer, generation: u64) !void {
         const ready = self.cfg.session_cleanup_generation orelse return;
         if (generation == 0 or ready.load(.acquire) != generation) return;
+        // Command issuers also recover unfinished local work. Recheck
+        // ownership before every bounded task, including lease cleanup.
+        if (self.source.vtable.supports_sql_command_ownership)
+            return self.runLocalSessionMaintenanceOnce(generation);
         // The generation suppresses stale wakeups. Each transaction still
         // proves ownership through the replicated store before publication.
         try self.maybeRenewOwnedSessionLeases();

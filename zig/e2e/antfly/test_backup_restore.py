@@ -9155,6 +9155,25 @@ def _check_encrypted_session_expiry(monkeypatch, request, backend, *, continuity
     record_volume_evidence(request)
 
 
+def _create_quepaxa_relation(cluster, db, statement):
+    psycopg = pytest.importorskip("psycopg")
+
+    def create():
+        try:
+            db.execute(statement)
+        except psycopg.errors.TooManyConnections as exc:
+            if (
+                "No schema change was admitted." not in str(exc)
+                or json.loads(exc.diag.message_detail or "{}").get("retryable")
+                is not True
+            ):
+                raise
+            return False
+        return True
+
+    assert wait_until(create, timeout_s=30, interval_s=0.5), cluster.debug_logs()
+
+
 @e2e_resource("antfly_process")
 @pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
@@ -9175,27 +9194,10 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
             aborted = secrets.token_hex(32)
             pending = secrets.token_hex(32)
             with cluster.connect() as db:
-                psycopg = pytest.importorskip("psycopg")
-
-                def create():
-                    try:
-                        db.execute(
-                            "CREATE TABLE session_seed (id BIGINT PRIMARY KEY, note TEXT)"
-                        )
-                    except psycopg.errors.TooManyConnections as exc:
-                        if (
-                            "No schema change was admitted." not in str(exc)
-                            or json.loads(exc.diag.message_detail or "{}").get(
-                                "retryable"
-                            )
-                            is not True
-                        ):
-                            raise
-                        return False
-                    return True
-
-                assert wait_until(create, timeout_s=30, interval_s=0.5), (
-                    cluster.debug_logs()
+                _create_quepaxa_relation(
+                    cluster,
+                    db,
+                    "CREATE TABLE session_seed (id BIGINT PRIMARY KEY, note TEXT)",
                 )
                 db.execute("BEGIN")
                 db.execute(f"INSERT INTO session_seed VALUES (1, '{aborted}')")
@@ -9261,6 +9263,166 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
                     db.execute("SELECT note FROM session_seed").fetchall()
                 ) == sorted([(marker,), (replacement,)])
                 db.execute("COMMIT")
+        finally:
+            cluster.stop()
+    record_volume_evidence(request)
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request):
+    """Require a fresh voter to recover a frozen import and its later update."""
+    from encrypted_volumes import encrypted_image
+
+    psycopg = pytest.importorskip("psycopg")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image("quepaxa-frozen") as work:
+        rings = _quepaxa_session_keys(monkeypatch, work)
+        cluster = MetadataPgwireRecoveryCluster(
+            binary,
+            backend="quepaxa",
+            data_voters=4,
+            root_parent=work,
+            repair_placements=True,
+        )
+        try:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
+            cluster._enroll_store_roots()
+            historical, live = secrets.token_hex(32), secrets.token_hex(32)
+            query = "SELECT amount, note FROM frozen_transfer ORDER BY id"
+            with cluster.connect() as db, cluster.connect() as older:
+                _create_quepaxa_relation(
+                    cluster,
+                    db,
+                    "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)",
+                )
+                older.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
+                assert older.execute("SELECT 1::BIGINT").fetchall() == [(1,)]
+                db.execute("BEGIN")
+                db.execute("TRUNCATE frozen_transfer")
+                with db.cursor().copy(
+                    "COPY frozen_transfer FROM STDIN WITH (FORMAT CSV, FREEZE)"
+                ) as stream:
+                    stream.write(f"1,52,{historical}\n")
+                db.execute(
+                    f"UPDATE frozen_transfer SET amount = 53, note = '{live}' WHERE id = 1"
+                )
+                db.execute("COMMIT")
+                assert older.execute(query).fetchall() == [(52, historical)]
+                older.execute("COMMIT")
+                assert db.execute(query).fetchall() == [(53, live)]
+
+            def enrollments():
+                paths = list(cluster.root.rglob("table-db.frozen-import-*.enrolled"))
+                return paths if len(paths) == 3 else None
+
+            markers = wait_until(enrollments, timeout_s=45)
+            assert markers, cluster.debug_logs()
+            (group,) = {int(m.parent.name.removeprefix("group-")) for m in markers}
+            (scope,) = {m.stem.removeprefix("table-db.frozen-import-") for m in markers}
+            original = {int(m.parent.parent.name.split("-")[1]) for m in markers}
+            (incoming,) = set(cluster.data_node_ids) - original
+            outgoing = max(original)
+            successors = original - {outgoing} | {incoming}
+            replica = cluster.root / f"data-{incoming}-replicas"
+            target = replica / f"group-{group}"
+            assert not target.exists()
+            url = f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{outgoing}/shutdown"
+            response = requests.put(
+                url,
+                headers=internal_service_headers(),
+                json={"type": "remove", "reason": "e2e"},
+                timeout=10,
+            )
+            assert response.status_code == 202, response.text
+
+            def admitted():
+                snapshots = cluster.metadata_snapshots()
+                if len(snapshots) != len(cluster.metadata_admin_urls) or not all(
+                    s and _placement_rosters(s, [group])[group] == successors
+                    for s in snapshots
+                ):
+                    return False
+                if not all(
+                    (
+                        cluster.root
+                        / f"data-{n}-replicas"
+                        / f"quepaxa-data-admitted-{group}-epoch-2"
+                    ).is_file()
+                    for n in successors
+                ):
+                    return False
+                status = requests.get(
+                    url, headers=internal_service_headers(), timeout=5
+                )
+                return (
+                    status.status_code != 503
+                    and _check_response(status)["safe_to_terminate"]
+                )
+
+            assert wait_until(admitted, timeout_s=90), cluster.debug_logs()
+
+            def inspect():
+                for node in cluster.data_node_ids:
+                    _assert_markers_absent(
+                        cluster.root / f"data-{node}-replicas",
+                        [historical.encode(), live.encode()],
+                    )
+                identity = (replica / "root_identity.checkpoint").read_bytes()
+                ((primary, owner), _) = _table_directory_stores(
+                    replica, group, identity
+                )
+                history = hashlib.sha256(
+                    b"antfly/quepaxa/frozen-primary/v1\x00" + owner.encode()
+                ).hexdigest()
+                # An uncompacted predecessor replays the frozen import.
+                # A native checkpoint installs the archive inside the primary.
+                replay = target / f"table-db.frozen-import-{scope}"
+                installed = primary / f"frozen-archive-{scope}"
+                (archive,) = [path for path in (replay, installed) if path.is_dir()]
+                if archive == replay:
+                    assert replay.with_name(replay.name + ".enrolled").is_file()
+                _verify_directory_key(
+                    binary, primary, owner, rings["PRIMARY"], "PRIMARY"
+                )
+                _verify_directory_key(
+                    binary, archive, history, rings["PRIMARY"], "PRIMARY"
+                )
+                _verify_directory_key(binary, archive, owner, rings["PRIMARY"], None)
+
+            cluster.restart_cold_majority(
+                metadata=False,
+                voters=tuple(
+                    cluster.data_node_ids.index(n) for n in (incoming, min(original))
+                ),
+                inspect_stopped=inspect,
+            )
+            with cluster.connect() as db:
+
+                def recovered():
+                    try:
+                        rows = db.execute(query).fetchall()
+                    except psycopg.errors.SerializationFailure:
+                        return False
+                    except psycopg.errors.TooManyConnections as exc:
+                        # Only retry the read while the cold quorum opens.
+                        if (
+                            "A consistent SQL statement read is temporarily unavailable"
+                            not in str(exc)
+                            or json.loads(exc.diag.message_detail or "{}").get(
+                                "retryable"
+                            )
+                            is not True
+                        ):
+                            raise
+                        return False
+                    assert rows == [(53, live)]
+                    return True
+
+                assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
         finally:
             cluster.stop()
     record_volume_evidence(request)

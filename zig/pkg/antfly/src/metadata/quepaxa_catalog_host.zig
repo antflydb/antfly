@@ -53,7 +53,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = @max(topology_protocol.tenant_writer_version, topology_protocol.consensus_proof_version);
+    pub const decoder_version = @max(topology_protocol.tenant_writer_version, topology_protocol.quepaxa_generation_successor_version);
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };
@@ -68,7 +68,7 @@ fn activateCatalog(host: anytype) !void {
 
 test "QuePaxa proof decoder advertisement matches catalog admission" {
     const testing = @import("std").testing;
-    const expected = @import("topology_protocol.zig").consensus_proof_version;
+    const expected = @import("topology_protocol.zig").quepaxa_generation_successor_version;
     try testing.expectEqual(expected, Application.decoder_version);
     for (ProofPolicy.enrollment_versions) |version| {
         const admitted = catalog.catalogDecoderVersion(version);

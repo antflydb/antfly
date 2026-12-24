@@ -509,7 +509,19 @@ fn AdapterFor(comptime Group: type) type {
                     => true,
                     else => false,
                 };
-                const supported = if (publication)
+                // Private SQL generations use the existing restore authority.
+                // Match the operation and its exact decoder independently of
+                // the ordinary DDL ceiling. Recheck the active membership at
+                // the same prefix as the conditional proposal.
+                const private_relation = switch (command) {
+                    .reserve_sql_catalog_restore => required == topology_protocol.sql_catalog_reservation_version,
+                    .accept_sql_catalog_progress => required == topology_protocol.sql_catalog_progress_version,
+                    .apply_sql_prepared_transaction => required == topology_protocol.sql_catalog_atomic_admission_version or required == topology_protocol.sql_catalog_completion_version,
+                    else => false,
+                };
+                const supported = if (private_relation)
+                    activation != null and activation.?.satisfies(self.group.topologyActivation(Catalog.restore_topology_version))
+                else if (publication)
                     // Capture, voting and terminal delivery share the publisher
                     // floor. Check the current membership again at submission.
                     activation != null and activation.?.satisfies(self.group.topologyActivation(topology_protocol.sql_publication_slot_version))
@@ -974,6 +986,7 @@ fn AdapterFor(comptime Group: type) type {
                 // Preserve unknown outcomes for the issuer's durable outbox.
                 .sql_completion_reference_mutate => return retryUnapplied(&session, request, mutateSqlCompletion, .{ a, request, input }),
                 .fk_publication_completion => |query| return operations.fkPublicationCompletionJson(&session, a, request, query),
+                .sql_restore_progress, .sql_restore_reserve => return retryUnapplied(&session, request, operations.callSqlRestore, .{ a, request, input }),
                 .sql_prepared_mutate => return retryUnapplied(&session, request, operations.callSqlPrepared, .{ a, request, input }) catch |err| {
                     if (comptime @import("builtin").mode == .debug) {
                         const Diagnostics = struct {
@@ -1830,11 +1843,16 @@ pub fn ensureRestoreAdmissionReady(group: anytype) !void {
 }
 
 pub fn restoreStatusSource(group: anytype) @import("../api/http_server.zig").StatusSource {
+    return catalogStatusSource(group, false);
+}
+
+pub fn catalogStatusSource(group: anytype, comptime replicated_sessions: bool) @import("../api/http_server.zig").StatusSource {
     const Adapter = AdapterFor(@TypeOf(group.*));
     return .{ .ptr = group, .vtable = &.{
         .status = Adapter.status,
         .system_catalog = Adapter.systemCatalog,
         .tracks_sql_submission = true,
+        .supports_sql_command_ownership = replicated_sessions,
         .supports_query_definitions = true,
         .admin_snapshot = Adapter.adminSnapshot,
         .control_snapshot = Adapter.adminSnapshot,
