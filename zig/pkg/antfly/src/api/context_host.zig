@@ -788,9 +788,10 @@ const RankedProducer = struct {
     sources: []const u64,
 };
 
-/// Only direct document producers can be covered by their declared table
-/// identities alone. The owner checks all retained memberships against this
-/// exact set under the same index lease as the search, including empty pages.
+/// Direct documents, live predicates and manual graph traversals read
+/// only the declared tables. Ranked requests and generated edges may
+/// depend on additional producers. Storage checks retained memberships
+/// under the same index lease as the search, including empty pages.
 fn rankedProducer(a: Allocator, table: TableInfo, catalog: std.json.Value, name: []const u8, field: []const u8, collect: CollectEnrichments) !?RankedProducer {
     if (catalog != .object or name.len == 0) return null;
     const config = catalog.object.get(name) orelse return null;
@@ -827,7 +828,12 @@ fn rankedProducer(a: Allocator, table: TableInfo, catalog: std.json.Value, name:
         defer declaration.deinit();
         if (declaration.sources.len == 0) return null;
         for (declaration.sources) |source| {
-            if (source.kind != .document or source.artifact_names.len != 0) return null;
+            if (source.artifact_names.len != 0) return null;
+            switch (source.kind) {
+                .document, .query => {},
+                .graph => if (source.graph.include_generated) return null,
+                .search => return null,
+            }
             const id = if (source.table_id.len == 0) table.table_id else store.parseServerTableIdentity(source.table_id) orelse return null;
             if (!ids.contains(source.table_id)) try ids.put(a, try a.dupe(u8, source.table_id), id);
         }
@@ -1693,5 +1699,24 @@ test "ranked generated source pins every producer and ignores response claims" {
         const ids = page.ranked_producer_audience.?.sources;
         try std.testing.expectEqual(@as(usize, 2), ids.len);
         for ([_]u64{ 17, 9 }) |id| try std.testing.expect(std.mem.indexOfScalar(u64, ids, id) != null);
+    }
+
+    // These inputs can depend on producers outside the declared table.
+    for ([_][]const u8{
+        \\{"walk":{"query":{"table":"refs","graph_queries":{"links":{"index":"refs","traverse":{"include_generated":true}}}},"fields":["title"]}}
+        ,
+        \\{"ranked":{"query":{"table":"refs","full_text_index":"titles","full_text_search":{"field":"title","match":"moon"},"limit":1},"fields":["title"]}}
+        ,
+        \\{"doc":{"document":{"table":"refs","key_from":"/ref"},"fields":["_artifacts.summary"]}}
+        ,
+    }) |raw| {
+        const indirect = try admitAlloc(a, &tables, collect, "docs", "note", try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}), null, null);
+        var owner = tables[0];
+        owner.indexes_json = try std.fmt.allocPrint(a,
+            \\{{"notes":{{"type":"full_text","_index_incarnation":21,"sources":[{{"artifact":"note","field":"statement"}}]}},"enrichments":[{{"name":"note","context_sources_json":{f}}}]}}
+        , .{std.json.fmt(indirect, .{})});
+        var req = base;
+        try std.testing.expect(try bindRankedText(a, owner, shape, &req, collect) == null);
+        try std.testing.expect(req.recorded_context_audience == null and req.index_alias_fences.len == 0);
     }
 }

@@ -6578,13 +6578,15 @@ An incomplete capture or missing corpus proof leaves an explicit
 incomplete marker on the captured dependencies.
 
 A full-text ranking index over named generated assets can establish a
-complete table audience when every producer uses only direct document
-inputs. The host pins the physical index incarnation and sends the
-producer names and declared table identities to storage. Storage checks
+complete table audience when producers read primary fields through
+direct document lookups, live predicates or manual graph traversals.
+The host pins the physical index incarnation and sends the producer
+names and declared table identities to storage. Storage checks
 retained publication memberships under the same lease as the search.
 The descendant requires unrestricted access to the corpus and every
-producer table, including for an empty page. Generated edges, indirect
-producers and additional query stages still need independent evidence.
+producer table, including for an empty page. A generated edge, an
+artifact projection or a nested ranking stage can depend on additional
+tables, so none of these qualifies through this check.
 
 When a ranked source and a traversal share a publication, the resolver
 includes the traversal table in the inherited audience even for an empty
@@ -13050,7 +13052,9 @@ including regular and streaming responses on both storage configurations.
 The [ranked context tests](e2e/antfly/test_context_sources_auth.py) include
 a two-hop traversal whose start and end remain readable while the middle
 node is hidden. They also rank a generated note and use the result to
-generate a second artifact. The tests require both the ranked result
+generate a second artifact. The note can come from a direct document
+lookup, a live filter or a two-hop traversal with a hidden intermediate
+node. The tests require both the ranked result
 and its descendant to be readable with unrestricted grants on both
 source tables. After a cold restart the tests revoke each source grant
 separately and recheck the same bearer key, including highlights and

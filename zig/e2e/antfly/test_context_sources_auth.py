@@ -1455,6 +1455,10 @@ def test_artifact_row_filter_checks_bound_source_image(
         ("encrypted-quepaxa", "graph"),
         ("encrypted-raft", "generated_index"),
         ("encrypted-quepaxa", "generated_index"),
+        ("encrypted-raft", "generated_live"),
+        ("encrypted-quepaxa", "generated_live"),
+        ("encrypted-raft", "generated_graph"),
+        ("encrypted-quepaxa", "generated_graph"),
     ],
     indirect=["derived_artifact_auth_api"],
 )
@@ -1479,8 +1483,14 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     api.create_table("ranked_outputs", {"num_shards": 1})
     create_ranked_table("ranked_descendants", "public_search", "statement")
     mixed = predicate in ("document", "live")
-    generated = predicate in ("generated_hit", "generated_document", "generated_index")
+    generated_index = predicate in (
+        "generated_index",
+        "generated_live",
+        "generated_graph",
+    )
+    generated = generated_index or predicate in ("generated_hit", "generated_document")
     graph = predicate == "graph"
+    uses_graph = graph or predicate == "generated_graph"
     multiple = generated or mixed or graph or predicate in ("multiple", "partial")
     if multiple:
         create_ranked_table("ranked_articles", "titles", "title")
@@ -1491,7 +1501,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 "title": "moon reference article",
             }
         }
-        if graph:
+        if uses_graph:
             api.post(
                 "/tables/ranked_articles/indexes/links",
                 {"type": "graph", "edge_types": [{"name": "cites"}]},
@@ -1505,23 +1515,43 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             "ranked_articles",
             {"inserts": articles, "sync_level": "full_index"},
         )
+    graph_source = {
+        "query": {
+            "table": "ranked_articles",
+            "graph_queries": {
+                "walk": {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"keys": [{"$source": "/start"}]},
+                        "edge_types": ["cites"],
+                        "max_depth": 2,
+                    },
+                }
+            },
+        },
+        "fields": ["title"],
+    }
+    live_source = {
+        "query": {
+            "table": "ranked_articles",
+            "filter_query": {"field": "org", "term": {"$source": "/org"}},
+        },
+        "fields": ["title"],
+    }
     if generated:
+        reference = {
+            "document": {"table": "ranked_articles", "key_from": "/article"},
+            "fields": ["title"],
+        }
+        if predicate == "generated_graph":
+            reference = graph_source
+        elif predicate == "generated_live":
+            reference = live_source
         api.put(
             "/tables/ranked_inputs/artifacts/note/enrichment",
-            _enrichment(
-                echo_generator,
-                {
-                    "reference": {
-                        "document": {
-                            "table": "ranked_articles",
-                            "key_from": "/article",
-                        },
-                        "fields": ["title"],
-                    }
-                },
-            ),
+            _enrichment(echo_generator, {"reference": reference}),
         )
-        if predicate == "generated_index":
+        if generated_index:
             api.post(
                 "/tables/ranked_inputs/indexes/notes",
                 {
@@ -1543,7 +1573,11 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                     "org-id": "one",
                     "title": "horizon visible member",
                     **(
-                        {"body": "reference source", "article": "article"}
+                        {
+                            "body": "reference source",
+                            "article": "article",
+                            "start": "start",
+                        }
                         if generated
                         else {}
                     ),
@@ -1579,7 +1613,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             ),
             timeout=30,
         ), api._server.debug_logs()
-        if predicate == "generated_index":
+        if generated_index:
             ranking.update(
                 full_text_index="notes",
                 full_text_search={"field": "statement", "match": "moon"},
@@ -1608,22 +1642,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 "fields": ["_artifacts.note"],
             }
     elif graph:
-        sources["articles"] = {
-            "query": {
-                "table": "ranked_articles",
-                "graph_queries": {
-                    "walk": {
-                        "index": "links",
-                        "traverse": {
-                            "start": {"keys": [{"$source": "/start"}]},
-                            "edge_types": ["cites"],
-                            "max_depth": 2,
-                        },
-                    }
-                },
-            },
-            "fields": ["title"],
-        }
+        sources["articles"] = graph_source
     elif multiple:
         second = {
             "table": "ranked_articles",
@@ -1639,13 +1658,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 "fields": ["title"],
             }
         elif predicate == "live":
-            sources["articles"] = {
-                "query": {
-                    "table": "ranked_articles",
-                    "filter_query": {"field": "org", "term": {"$source": "/org"}},
-                },
-                "fields": ["title"],
-            }
+            sources["articles"] = live_source
         else:
             sources["articles"] = {"query": second, "fields": ["title"]}
     registered = api.put(
@@ -1669,9 +1682,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
         },
     )
     ranked_marker = (
-        "moon reference article"
-        if predicate == "generated_index"
-        else "horizon visible member"
+        "moon reference article" if generated_index else "horizon visible member"
     )
     assert _wait_until(
         lambda: (
@@ -1897,7 +1908,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             # Explicit source grants are checked before returning a report.
             # Without an attested audience the digest itself is withheld.
             assert_digest_hidden(expected_status=404 if unproven else 403)
-            if predicate == "generated_index" or graph:
+            if generated_index or graph:
                 check_origin_access(False)
             assert api.request_raw("GET", origin_report).status_code == 403
         _as(api, unfiltered, unfiltered)
@@ -1905,14 +1916,16 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             check_unfiltered()
             check_origin_access(True)
             _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+            # Keep both endpoints readable in the traversal cases.
+            hide_article = (mixed or generated) and not uses_graph
             api.put(
                 warmed_reader_filter,
-                {"term": {"org": "two" if mixed or generated else "one"}},
+                {"term": {"org": "two" if hide_article else "one"}},
             )
             _as(api, unfiltered, unfiltered)
         assert_ranked_denied()
         if mixed or generated or graph:
-            if graph:
+            if uses_graph:
                 # Both endpoints are readable. Only the intermediate node is hidden.
                 assert (
                     api.get("/tables/ranked_articles/documents/start")["org"] == "one"
@@ -1951,7 +1964,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
     check_origin_access(True)
     check_unfiltered()
 
-    if predicate == "generated_index" or graph:
+    if generated_index or graph:
         # Warm a bearer key after recovery, then revoke each input separately.
         # Neither operation changes the reader's grant on either destination.
         _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -1967,7 +1980,7 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
                 assert_ranked_denied()
                 assert api.request_raw("GET", origin_report).status_code == 403
                 assert_digest_hidden(expected_status=404 if unproven else 403)
-            if predicate == "generated_index":
+            if generated_index:
                 query = {k: v for k, v in ranking.items() if k != "table"}
                 query["highlight"] = {"fields": ["statement"]}
                 result = api.request_raw(
