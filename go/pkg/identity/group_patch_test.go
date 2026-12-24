@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +23,65 @@ func patchGroup(t *testing.T, store DirectoryStore, id, query, operations string
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	return w
+}
+
+func TestSCIMDuplicateRosterWriteIsAtomic(t *testing.T) {
+	d, request := scimFixture(t)
+	user := request("POST", "Users", `{"externalId":"u","userName":"alice"}`, 201)["id"].(string)
+	duplicates := fmt.Sprintf(`{"externalId":"eng","displayName":"Bad","members":[{"value":%q},{"value":%q}]}`, user, user)
+	request("POST", "Groups", duplicates, 400)
+	id := request("POST", "Groups", `{"externalId":"eng","displayName":"Eng"}`, 201)["id"].(string)
+	_, before, err := d.Read(t.Context(), Groups, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request("PUT", "Groups/"+id, duplicates, 400)
+	group, after, err := d.Read(t.Context(), Groups, id)
+	if err != nil || after != before || group.Display != "Eng" || len(group.Members) != 0 {
+		t.Fatal(group, before, after, err)
+	}
+	// Repeated additions are still idempotent incremental edits.
+	request("PATCH", "Groups/"+id, fmt.Sprintf(`{"Operations":[{"op":"add","path":"members","value":[{"value":%q},{"value":%q}]}]}`, user, user), 200)
+	group, _, err = d.Read(t.Context(), Groups, id)
+	if err != nil || !slices.Equal(group.Members, []Member{{user}}) {
+		t.Fatal(group, err)
+	}
+}
+
+func TestLegacyDuplicateMembersRemoved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "directory")
+	g := Resource{ID: "g", External: "eng", Display: "Eng", Members: []Member{{"a"}, {"b"}, {"a"}, {"b"}}}
+	if err := writePrivate(path, records{
+		Realm: "test", Revision: 7, Groups: map[string]Resource{"g": g},
+		Users: map[string]Resource{
+			"a": {ID: "a", External: "alice", Name: "Alice", Active: new(true)},
+			"b": {ID: "b", External: "bob", Name: "Bob", Active: new(true)},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := OpenDirectory(path, "test", RandomID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	group, rev, err := d.Read(t.Context(), Groups, "g")
+	if err != nil || rev != 7 || !slices.Equal(group.Members, []Member{{"a"}, {"b"}}) {
+		t.Fatal(group, rev, err)
+	}
+	if w := patchGroup(t, d, "g", "", `{"op":"remove","path":"members","value":[{"value":"a"}]}`); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	who, _, ok := d.Lookup(t.Context(), "alice")
+	var saved records
+	if err := readPrivate(path, &saved); err != nil || !ok || len(who.Groups) != 0 || !slices.Equal(saved.Groups["g"].Members, []Member{{"b"}}) {
+		t.Fatal(who, saved, err)
+	}
+	// Custom stores can supply a detached roster without open-time cleanup.
+	MembershipChange{Remove: []string{"a"}}.applyTo(&g)
+	if !slices.Equal(g.Members, []Member{{"b"}, {"b"}}) {
+		t.Fatal(g.Members)
+	}
 }
 
 func TestGroupPatchValidationBeforeWrite(t *testing.T) {

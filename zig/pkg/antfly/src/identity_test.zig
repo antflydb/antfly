@@ -95,21 +95,30 @@ const first = "11111111111111111111111111111111";
 const second = "22222222222222222222222222222222";
 
 test "directories reject duplicate credentials, IDs and ambiguous verifiers" {
+    const Spec = model.DirectoryConfig;
     const oauth = @import("api/oauth.zig");
     const store = @import("api/identity_store.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const w = Writer{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{"identity.read"} };
+    const w = model.WriterConfig{ .authority = first, .source = .scim, .token_sha256 = first ++ first, .actions = &.{"identity.read"}, .allowed_roles = &.{ first, second } };
     var other = w;
     other.token_sha256 = second ++ second;
-    const one = Directory{ .directory = first, .issuer = "realm", .services = &.{w} };
-    var two = Directory{ .directory = second, .issuer = "realm", .services = &.{w} };
-    try std.testing.expectError(error.InvalidConfig, model.Config.parse(a, try model.encode(a, [_]Directory{ one, two })));
-    two.services = &.{other};
-    const cfg = try model.Config.parse(a, try model.encode(a, [_]Directory{ one, two }));
+    const one = Spec{ .directory = first, .issuer = "realm", .services = &.{w} };
+    var two = Spec{ .directory = second, .issuer = "realm", .services = &.{w} };
+    try std.testing.expectError(error.InvalidConfig, model.Config.parse(a, try model.encode(a, [_]Spec{ one, two })));
+    var services = [_]model.WriterConfig{other};
+    two.services = &services;
+    const cfg = try model.Config.parse(a, try model.encode(a, [_]Spec{ one, two }));
+    const compiled = cfg.lookup(first).?.services[0];
+    try std.testing.expect(compiled.allowed_roles.index.contains(second));
+    services[0].allowed_roles = &.{ first, first };
+    try std.testing.expectError(error.Invalid, model.Config.parse(a, try model.encode(a, two)));
+    services[0].allowed_roles = &.{"invalid"};
+    try std.testing.expectError(error.Invalid, model.Config.parse(a, try model.encode(a, two)));
+    services[0].allowed_roles = &.{};
     two.directory = first;
-    try std.testing.expectError(error.InvalidConfig, model.Config.parse(a, try model.encode(a, [_]Directory{ one, two })));
+    try std.testing.expectError(error.InvalidConfig, model.Config.parse(a, try model.encode(a, [_]Spec{ one, two })));
     const fetch = struct {
         fn get(_: std.mem.Allocator, _: std.Io, _: S, _: ?S) anyerror!S {
             return error.Unexpected;
@@ -341,9 +350,13 @@ test "offboarding never reads rosters, reactivation cannot revive stale contribu
     try std.testing.expectEqual(before, try state.effectiveRevision(uid));
     _ = try run(&state, w, .{ .op = "activate_user", .id = uid });
     try std.testing.expectEqual(before, try state.effectiveRevision(uid));
-    var grant_writer = w;
-    grant_writer.actions = &.{"identity.assign"};
-    grant_writer.allowed_roles = &.{ first, second };
+    const grant_writer = try (model.WriterConfig{
+        .authority = w.authority,
+        .source = w.source,
+        .token_sha256 = w.token_sha256,
+        .actions = &.{"identity.assign"},
+        .allowed_roles = &.{ first, second },
+    }).compile(a);
     const unrelated = try run(&state, w, .{ .op = "put_group", .external_id = "unrelated", .display_name = "other", .members = [_]S{} });
     _ = try run(&state, grant_writer, .{ .op = "replace_roles", .subject_kind = "group", .id = unrelated, .source = "scim", .roles = .{first} });
     tx.group_reads = 0;

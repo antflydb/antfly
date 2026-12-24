@@ -67,6 +67,14 @@ func OpenDirectory(path, realm, token string) (*Directory, error) {
 	var saved records
 	err = readPrivate(path, &saved)
 	if err == nil {
+		// Older snapshots could contain the same member more than once.
+		// Normalize before publishing and persist with the next normal write.
+		for id, group := range saved.Groups {
+			if members := uniqueMembers(group.Members); len(members) != len(group.Members) {
+				group.Members = members
+				saved.Groups[id] = group
+			}
+		}
 		d.data = saved
 	}
 	if errors.Is(err, os.ErrNotExist) {
@@ -488,6 +496,21 @@ func (d *Directory) List(ctx context.Context, q DirectoryQuery) ([]Resource, int
 	return page, len(list), nil
 }
 
+// Compact a detached roster in first-occurrence order, in linear time.
+func uniqueMembers(members []Member) []Member {
+	if len(members) < 2 {
+		return members
+	}
+	seen := make(map[string]struct{}, len(members))
+	return slices.DeleteFunc(members, func(m Member) bool {
+		if _, duplicate := seen[m.Value]; duplicate {
+			return true
+		}
+		seen[m.Value] = struct{}{}
+		return false
+	})
+}
+
 func (d *Directory) Apply(ctx context.Context, change DirectoryChange) (Resource, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -547,6 +570,9 @@ func (d *Directory) Apply(ctx context.Context, change DirectoryChange) (Resource
 	if group && change.Remove {
 		delete(entries, id)
 	} else {
+		if len(uniqueMembers(item.Members)) != len(item.Members) {
+			return Resource{}, ErrInvalid
+		}
 		for _, member := range item.Members {
 			u, ok := next.Users[member.Value]
 			if !ok || u.Active == nil || !*u.Active {
@@ -718,7 +744,10 @@ func (d MembershipChange) applyTo(r *Resource) {
 		}
 		r.Members = slices.DeleteFunc(r.Members, func(m Member) bool {
 			add, changed := edits[m.Value]
-			delete(edits, m.Value)
+			// Consume an addition only. A removal applies to every copy.
+			if add {
+				delete(edits, m.Value)
+			}
 			return changed && !add
 		})
 	}

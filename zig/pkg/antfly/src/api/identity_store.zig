@@ -65,7 +65,8 @@ fn open(server: anytype) !*Store {
     return store;
 }
 
-pub fn bind(server: anytype, a: A, c: oauth.Config, verified: *oauth.Identity, now: i64) !?Binding {
+pub fn bind(server: anytype, a: A, verifier: *const oauth.Verifier, verified: *oauth.Identity, now: i64) !?Binding {
+    const c = verifier.config;
     const directory = c.managed_directory orelse return null;
     const config = server.cfg.identity_config orelse return error.Missing;
     const cfg = config.lookup(directory) orelse return error.Unauthorized;
@@ -80,18 +81,7 @@ pub fn bind(server: anytype, a: A, c: oauth.Config, verified: *oauth.Identity, n
     if (!catalog.eq(r.authorization_revision, verified.revision)) return error.StaleAuthorization;
     // Only current rosters and permitted native role IDs select privileges.
     // The portable issuer can additionally contribute manual and SSO grants.
-    var roles: std.ArrayList(S) = .empty;
-    for (c.mappings) |m| {
-        const matched = if (std.mem.startsWith(u8, m.group, "role-id:"))
-            oauth.contains(r.roles, m.group["role-id:".len..])
-        else if (std.mem.startsWith(u8, m.group, "manual:") or std.mem.startsWith(u8, m.group, "sso:"))
-            c.managed_subject == .principal and oauth.contains(verified.groups, m.group)
-        else
-            oauth.contains(r.group_external_ids, m.group);
-        if (matched and !oauth.contains(roles.items, m.role)) try roles.append(a, m.role);
-    }
-    if (roles.items.len == 0) return error.Unauthorized;
-    verified.roles = roles.items;
+    verified.roles = try verifier.role_index.resolve(a, r.group_external_ids, r.roles, verified.groups, true);
     verified.username = try std.fmt.allocPrint(a, "oauth:{s}:{s}", .{ directory, r.user.id });
     verified.expires = @min(verified.expires, r.deadline);
     verified.metadata = if (oauth.contains(c.attributes, "attr_region") and r.user.region.len > 0) try catalog.encode(a, .{ .attr_region = r.user.region }) else "{}";

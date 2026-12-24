@@ -71,13 +71,6 @@ const RoleSet = struct {
         }
         return set;
     }
-    pub fn jsonParse(a: A, source: anytype, options: std.json.ParseOptions) !RoleSet {
-        const roles = try std.json.innerParse(Strings, a, source, options);
-        return init(a, roles) catch |err| switch (err) {
-            error.Invalid => error.UnexpectedToken,
-            else => |e| e,
-        };
-    }
     fn containsAll(self: *const RoleSet, roles: Strings) bool {
         for (roles) |role| if (!self.index.contains(role)) return false;
         return true;
@@ -85,6 +78,38 @@ const RoleSet = struct {
 };
 
 const Source = enum { manual, scim, sso };
+// Only these two types cross the JSON boundary. Runtime writers always
+// have a validated role index, including when allowed_roles was omitted.
+pub const DirectoryConfig = struct {
+    directory: S,
+    issuer: S,
+    services: []const WriterConfig,
+
+    fn compile(self: DirectoryConfig, a: A) !Directory {
+        const services = try a.alloc(Writer, self.services.len);
+        for (self.services, services) |spec, *writer| writer.* = try spec.compile(a);
+        return .{ .directory = self.directory, .issuer = self.issuer, .services = services };
+    }
+};
+pub const WriterConfig = struct {
+    authority: S,
+    source: Source,
+    actions: Strings,
+    allowed_roles: Strings = &.{},
+    token_sha256: S,
+    expires_unix: ?i64 = null,
+
+    pub fn compile(self: WriterConfig, a: A) !Writer {
+        return .{
+            .authority = self.authority,
+            .source = self.source,
+            .actions = self.actions,
+            .allowed_roles = try RoleSet.init(a, self.allowed_roles),
+            .token_sha256 = self.token_sha256,
+            .expires_unix = self.expires_unix,
+        };
+    }
+};
 pub const Writer = struct {
     authority: S,
     source: Source,
@@ -218,17 +243,16 @@ pub const Config = struct {
         unreachable;
     }
     pub fn parse(a: A, raw: S) !Config {
-        const dirs = if (std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \n\r\t"), "["))
-            try decode([]const Directory, a, raw)
-        else blk: {
-            const one = try a.alloc(Directory, 1);
-            one[0] = try decode(Directory, a, raw);
-            break :blk one;
-        };
-        if (dirs.len == 0) return error.InvalidConfig;
+        const specs = if (std.mem.startsWith(u8, std.mem.trimStart(u8, raw, " \n\r\t"), "["))
+            try decode([]const DirectoryConfig, a, raw)
+        else
+            &[_]DirectoryConfig{try decode(DirectoryConfig, a, raw)};
+        if (specs.len == 0) return error.InvalidConfig;
+        const dirs = try a.alloc(Directory, specs.len);
         var ids: std.StringHashMapUnmanaged(void) = .empty;
         var tokens: std.StringHashMapUnmanaged(void) = .empty;
-        for (dirs) |dir| {
+        for (specs, dirs) |spec, *dir| {
+            dir.* = try spec.compile(a);
             try dir.validate();
             if ((try ids.getOrPut(a, dir.directory)).found_existing) return error.InvalidConfig;
             for (dir.services) |w| if ((try tokens.getOrPut(a, w.token_sha256)).found_existing) return error.InvalidConfig;

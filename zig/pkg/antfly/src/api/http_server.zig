@@ -10158,7 +10158,7 @@ pub const ApiHttpServer = struct {
             error.KeyRefreshUnavailable => error.KeyRefreshUnavailable,
             else => error.Unauthorized,
         };
-        const binding = @import("identity_store.zig").bind(self, a, verifier.config, &verified, now) catch |err| return switch (err) {
+        const binding = @import("identity_store.zig").bind(self, a, &verifier, &verified, now) catch |err| return switch (err) {
             error.StaleAuthorization => error.StaleAuthorization,
             else => error.Unauthorized,
         };
@@ -10194,8 +10194,7 @@ pub const ApiHttpServer = struct {
         // Include every inherited filter, even when several restrict one table.
         for (roles.items) |role| {
             if (manager.users.contains(role)) return error.Unauthorized;
-            for (verifier.config.table_grants) |grant| {
-                if (!std.mem.eql(u8, grant.role, role)) continue;
+            for (verifier.role_index.tableGrants(role)) |grant| {
                 try permissions.ensureUnusedCapacity(a, 1);
                 permissions.appendAssumeCapacity(try usermgr.Permission.initOwned(manager.alloc, .table, grant.table, switch (grant.operation) {
                     .read => .read,
