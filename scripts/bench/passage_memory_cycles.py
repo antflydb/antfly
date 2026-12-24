@@ -48,7 +48,7 @@ CASES = {
 }
 
 
-def summarize(samples, cycles, purge, read_repeats=0):
+def summarize(samples, cycles, purge, read_repeats=0, isolate_lexical=False):
     stages = ["ack", "indexed", "consolidated", "idle"]
     if purge:
         stages.append("purged")
@@ -56,9 +56,11 @@ def summarize(samples, cycles, purge, read_repeats=0):
     expected = [("baseline", 0)]
     expected.extend((p, i) for i in range(cycles) for p in stages)
     if read_repeats:
-        expected.extend(
-            (p, cycles - 1) for p in ("fixed_start", "fixed_dense", "fixed_paired")
-        )
+        phases = ["fixed_start", "fixed_dense"]
+        if isolate_lexical:
+            phases.append("fixed_lexical")
+        phases.append("fixed_paired")
+        expected.extend((p, cycles - 1) for p in phases)
     expected.extend([("db_closed", cycles), ("closed", cycles)])
     if [(s["phase"], s["cycle"]) for s in samples] != expected:
         raise ValueError("incomplete or out-of-order lifecycle")
@@ -149,7 +151,13 @@ def summarize(samples, cycles, purge, read_repeats=0):
         if (
             not order
             or order[0] is None
-            or any(s.get("ordered_rows") != order for s in fixed)
+            # The Zig loop checks the lexical ranking separately. No dense
+            # query runs at the lexical boundary, even for verification.
+            or any(
+                s.get("ordered_rows")
+                != (None if s["phase"] == "fixed_lexical" else order)
+                for s in fixed
+            )
         ):
             raise ValueError("fixed-index result order changed")
         report["fixed_reads"] = {
@@ -170,6 +178,7 @@ def summarize(samples, cycles, purge, read_repeats=0):
                 "serving_wal_retained",
             )
         }
+        report["fixed_reads"]["phases"] = phases
     return report
 
 
@@ -213,6 +222,16 @@ def main():
         default=0,
         help="Append fixed-index dense then lexical+dense repetitions (requires both indexes)",
     )
+    parser.add_argument(
+        "--isolate-lexical",
+        action="store_true",
+        help="Insert a lexical-only phase between the fixed dense and paired phases",
+    )
+    parser.add_argument(
+        "--lexical-arena",
+        action="store_true",
+        help="Use a page-backed per-request arena for lexical search scratch only",
+    )
     parser.add_argument("--cycles", type=int, default=8)
     parser.add_argument("--idle-ms", type=int, default=3000)
     parser.add_argument(
@@ -233,6 +252,8 @@ def main():
     )
     args = parser.parse_args()
     base = {k: v for k, v in os.environ.items() if not k.startswith(PREFIX)}
+    if (args.isolate_lexical or args.lexical_arena) and not args.read_repeats:
+        parser.error("lexical diagnostics require --read-repeats")
     if not 0 <= args.read_repeats <= 100000 or (
         args.read_repeats
         and any("NO_TEXT" in CASES[c] or "NO_VECTOR" in CASES[c] for c in args.cases)
@@ -249,6 +270,10 @@ def main():
             READ_REPEATS=str(args.read_repeats),
             IDLE_MS=str(args.idle_ms),
         )
+        if args.isolate_lexical:
+            config["ISOLATE_LEXICAL"] = "1"
+        if args.lexical_arena:
+            config["LEXICAL_ARENA"] = "1"
         if args.sites:
             config["SITES"] = "1"
         env = {**base, **{PREFIX + k: v for k, v in config.items()}}
@@ -271,7 +296,13 @@ def main():
             for line in result.stdout.splitlines()
             if "memory_cycle {" in line
         ]
-        summary = summarize(samples, args.cycles, name == "purge", args.read_repeats)
+        summary = summarize(
+            samples,
+            args.cycles,
+            name == "purge",
+            args.read_repeats,
+            args.isolate_lexical,
+        )
         if args.check_order:
             order = check_order(samples, order)
         summary["elapsed_ms"] = elapsed_ms

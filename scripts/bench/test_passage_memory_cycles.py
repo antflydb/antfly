@@ -80,6 +80,17 @@ class MemoryCycles(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "result order"):
             summarize(samples, 2, False, 408)
 
+        samples[-3]["ordered_rows"] = [2, 1]
+        samples.insert(-3, dict(samples[-3], phase="fixed_lexical", ordered_rows=None))
+        isolated = summarize(samples, 2, False, 408, True)["fixed_reads"]
+        self.assertEqual(isolated["phases"][2], "fixed_lexical")
+        self.assertEqual(isolated["live"], [0, 0, 0, 0])
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            summarize(samples, 2, False, 408)
+        samples[-4]["ordered_rows"] = [2, 1]
+        with self.assertRaisesRegex(ValueError, "result order"):
+            summarize(samples, 2, False, 408, True)
+
     def test_rejects_negative_or_retained_map_bytes(self):
         for field in (
             "ordinal_forward",
