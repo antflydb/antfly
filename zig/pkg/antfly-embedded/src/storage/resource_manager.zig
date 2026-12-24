@@ -588,10 +588,12 @@ pub const ServingWalMemory = struct {
 };
 
 test {
+    _ = @import("owner_slabs.zig");
     _ = @import("linked_allocation_probe.zig");
 }
 
 pub const Lifetime = @import("lifetime_memory.zig");
+pub const OwnerSlabs = @import("owner_slabs.zig");
 pub const LinkedAllocationProbe = @import("linked_allocation_probe.zig").Probe;
 
 pub const Stats = struct {
