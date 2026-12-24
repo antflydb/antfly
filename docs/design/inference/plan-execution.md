@@ -4335,6 +4335,203 @@ A4B 1,056 to 1,059 / 1,211 to 1,214 and 1,066 to 1,071 / 1,225. Test:
 "a tower's tail frame is submitted behind the layer in flight and waited
 for where no wait can be deferred".
 
+### An E4B decode step against llama.cpp's, kernel by kernel, 2026-12-24
+
+**llama.cpp's step.** A copy of llama.cpp at 0da2b84 with three
+environment switches added to its Metal backend (log every dispatch and
+barrier, issue a pipeline family zero or several times, print each
+command buffer's device interval) on the same M4 Max and the same E4B
+Q4_0 file. A token is a graph of 1,883 nodes, which its fusion table
+turns into 1,040 dispatches and 823 barriers on a concurrent encoder,
+committed as eight command buffers of 256 nodes. The buffers run for
+10.69 to 10.75 ms a token (1.23, 1.14, 1.13, 1.15, 1.28, 1.46, 1.47 and
+1.88 ms) with 0.43 to 0.49 ms a token of idle device between them, and
+its own timer reads 11.18 to 11.23. With
+`GGML_METAL_CONCURRENCY_DISABLE=1` the buffers take 10.92.
+
+Its families by removal (the device time a token falls by this much
+when the family is not issued; results are wrong, timing only), on the
+20-token prompt:
+
+| llama.cpp kernels | ms a token |
+| --- | ---: |
+| gate and up rows, 84 dispatches | 3.43 |
+| out, down and per-layer output rows (320 threadgroups), 126 dispatches | 2.41 |
+| q, k and v rows | 0.62 |
+| per-layer gate rows (32 threadgroups) | 0.22 |
+| F16 per-layer projection | 0.14 |
+| Q6_K head, every row | 1.39 |
+| attention stage; with its reduce | 0.44; 0.57 |
+| RMS norms | 1.0 |
+| add, multiply, scale, rotary and row copies | 0.48 |
+| GELU of the gate | −0.18 |
+| every weight row removed, what is left | 2.17 |
+| everything but the weight rows removed, what is left | 8.54 |
+
+The two remainders add up to the step (10.71 against 10.69 to 10.75).
+Issuing a family three times adds 3.19 ms for the gate and up rows and
+1.89 for the 320-threadgroup rows, and nothing for the attention stage
+(0.02) or the norms (−0.08): on a concurrent encoder the repeats of a
+small kernel run beside each other, so only removal measures those.
+
+**Ours, the same way.** `ANTFLY_METAL_TRACE_DISPATCH_REPEAT` now takes
+several comma-separated families, the first match deciding, with `*`
+for every label, so `q4_0=1,*=0` keeps one family and drops the rest.
+On a Debug build of the branch before this work (frame device time
+11.47 to 11.50 ms with no layers committed ahead of the frame):
+
+| our kernels | ms a token |
+| --- | ---: |
+| gate and up pair with the activation | 3.59 |
+| out, down and per-layer rows, and the greedy head's proxy (0.97) | 3.35 |
+| q, k and v rows | 0.43 |
+| attention stage and merge; the K/V seed | 1.18; 0.05 |
+| head RMS and rotary | 0.43 |
+| greedy head seed and refine | 0.11 |
+| weight rows only | 8.30 |
+| everything but the weight rows only | 2.56 |
+| the norms only; everything but rows and norms | 1.79; 1.25 |
+
+The layers' weight rows cost the same in both runtimes (6.4 ms here,
+6.7 there) and our head is 0.4 ms cheaper. The deficit was everything
+else: 2.56 ms against 2.17, and a step 0.5 ms longer than its two
+halves (10.86 against 11.39) where llama.cpp's is their sum. Attention
+by removal, stage and merge together, at 25, 1,060 and 3,473 prompt
+tokens: ours 1.17, 1.54 and 1.79 ms a token, llama.cpp 0.57, 0.76 and
+0.93 (its steps are 10.69, 10.89 and 11.09 ms, ours 11.47, 11.73 and
+12.14).
+
+**The norms.** Three of the four norm kernels of an E4B layer reduced
+their sum of squares with a halving tree in threadgroup memory: the
+post-attention norm with its residual add and the next pre-norm
+(`antfly_rms_residual_rms_f32_256`, two trees), and the post-norm with
+residual add after the feed-forward and after the per-layer projection
+(`antfly_apply_rms_norm_add_1x`, `antfly_apply_rms_norm_add_scale_1x`).
+That is 126 dispatches and 168 trees a token, each tree eight
+threadgroup barriers at 256 threads; llama.cpp's norm is one `simd_sum`
+a SIMD group and one hop through shared memory. The one-row norms now
+take the SIMD-group reduction the rows schedule already uses
+(`antfly_apply_rms_norm_add_scale_simd4`, and a new
+`antfly_rms_residual_rms_simd4_f32` whose second reduction runs over
+the sums each thread wrote, with no device barrier between the two
+norms) wherever the model declares `MetalPolicy.parallel_row_norms`,
+which Gemma 4 does. The thread count is the rows schedule's (256 at
+this width), so a row sums in the same order in prefill and decode. One
+vector a thread (640 threads, llama.cpp's shape) was a further 0.11 ms
+on the short prompt and 0.06 on the long one and was not kept, for that
+order. The sum of squares is a different FP32 order than the tree's.
+
+**The attention stage.** `paged_gqa_f16_head_split.metal` gives each
+query head and key split one SIMD group, as llama.cpp's
+`kernel_flash_attn_ext_vec` does: a lane owns a thirty-second of the
+head's columns, a key's score is a `simd_sum`, and the running maximum,
+the mass and the value accumulators stay in registers, so the stage has
+no threadgroup memory and no barrier. It writes the partials and
+statistics the existing merge reads. It takes every split dispatch of
+E2B and E4B and A4B's outside the resident request's paired and fixed
+schedules.
+
+**Frame device time** (ms a token, Debug builds run alternately twice,
+64 tokens, no layers committed ahead of the frame; the host ran about
+6% slower in these sittings than for the tables above):
+
+| | before | with the stage and the norms |
+| --- | ---: | ---: |
+| E4B, 25 prompt tokens | 12.21, 12.28 | 11.48, 11.48 |
+| E4B, 3,473 | 12.92, 12.94 | 12.17, 12.14 |
+| E2B, 25 | 6.51, 6.50 | 6.27, 6.33 |
+| E2B, 3,473 | 7.76, 7.74 | 7.41, 7.47 |
+| A4B, 25 | 9.98, 9.97 | 9.92, 9.98 |
+| A4B, 3,473 | 11.51, 11.63 | 10.98, 11.01 |
+
+The stage alone was 11.47 to 11.39 on E4B's short prompt, 11.73 to
+11.62 at 1,060 tokens and 12.10 to 12.02 at 3,473, in an earlier
+sitting. The norms alone, with the stage in both arms: E4B 12.06 and
+12.08 to 11.28 and 11.29, and 12.66 and 12.59 to 11.91 and 11.91 on the
+long prompt; E2B 6.30 and 6.32 to 6.17 and 6.14, and 7.46 and 7.45 to
+7.20 and 7.26; A4B 9.73 and 9.78 to 9.77 and 9.77, and 10.93 and 10.86
+to 10.81. E4B's 0.75 ms is the norms; E2B has two tree kernels a layer
+(the dual kernel is taken at E4B's width only); A4B's one-row norms
+already took the SIMD reduction, and its long step gains 0.5 ms from
+the stage on its global layers. After the change the families cost on
+E4B, by issuing each three times: stage 0.60 ms a token, merge 0.15,
+K/V seed 0.03, head RMS and rotary 0.29, pre-attention norm 0.16, the
+two post-norms with residual 0.38, the post-norm with the next pre-norm
+0.24. Everything but the weight rows is 1.91 ms alone, below
+llama.cpp's 2.17, and the weight rows alone 8.64 in that sitting.
+
+**Agreement with llama.cpp.** `metal_reference/validate_llama.py`,
+64 greedy tokens, Debug builds of the branch before and after. E4B
+after: 10 of 13 long prompts exact and 12 of 13 to the end of
+llama.cpp's text, 12 of 16 short prompts exact and 16 of 16 to the end,
+the counts it had. E2B before and after: 10 of 13 and 13 of 13, 14 of
+16 and 16 of 16, with the same ids on all 29 prompts (its prefill
+logits differ in the last bits, the last prompt row's norms being
+one-row norms). A4B before and after: 4 of 13 and 8 of 13, 12 of 16 and
+14 of 16, the same ids on all 29 prompts and the same prefill logits
+bit for bit.
+
+**The rows.** HTTP round trips (ms, median of 20 after three warm-ups,
+one server at a time in the order before, after, llama.cpp, llama.cpp,
+after, before; the 3,482-token rows nine requests with the median of
+the last six, in the order before, after, llama.cpp, after, before; one
+ReleaseFast build each of the branch before and after; load average 1
+to 3.8, and llama.cpp 4% off its fast state as on the rows above).
+
+| Request | Before | After | llama.cpp | After against llama.cpp |
+|---------|--------|-------|-----------|-------------------------|
+| E4B, 21 tokens | 812.0, 815.5 | 762.0, 761.0 | 778.0, 779.0 | 2.2% ahead |
+| E4B, image | 692.0, 694.0 | 668.0, 668.0 | 685.0, 685.0 | 2.5% ahead |
+| E4B, 3,482 tokens | 2,447.0, 2,450.0 | 2,400.0, 2,400.0 | 2,458.5 | 2.4% ahead |
+| E2B, 21 tokens | 423.0, 425.0 | 411.0, 412.0 | 474.0, 476.0 | 13% ahead |
+| E2B, image | 424.0, 425.0 | 415.0, 416.0 | 423.0, 425.0 | 2.0% ahead |
+| E2B, 3,482 tokens | 960.0, 959.0 | 941.0, 939.5 | 975.5 | 3.6% ahead |
+| A4B, 25 tokens | 685.5, 688.5 | 691.0, 677.0 | 693.5, 693.0 | level |
+| A4B, image | 984.0, 984.0 | 985.5, 985.0 | 1,064.0, 1,064.0 | 7.4% ahead |
+| A4B, 3,486 tokens | 3,562.0, 3,611.0 | 3,532.5, 3,529.0 | 3,410.0 | 3.5% behind |
+
+A4B's short and image rows are a second sitting with the servers 20 s
+apart (before, after, after, before, llama.cpp twice): in the first,
+our server was refused the model twice after llama.cpp's A4B had just
+left memory (the live-memory admission, 503), its other runs gave 688.0
+before and 690.0 after, and llama.cpp gave 668.0 and 685.0. A4B's long
+row has llama.cpp in its fast state. The decode loop by our server's
+timer, 64 tokens: E4B 772 and 775 ms before and 723 and 722 after
+(12.1 to 11.3 ms a token), against 742.9 and 743.6 ms by llama.cpp's
+timer the same hour (11.79 and 11.80 a token); E2B 404 and 405 to 392
+and 393 against 455.3 and 457.3; A4B 621 and 623 to 626 and 612 against
+618.4 and 617.7. On the long prompt E4B's 62 tokens take 806.0 and
+808.5 ms before and 758.5 and 759.0 after (13.0 to 12.2 a token)
+against llama.cpp's 754.8 for 63 (12.18), E2B's 64 take 486.5 and 484.5
+to 467.0 and 466.0 against 471.2, and A4B's 60 take 654.5 and 697.0 to
+623.5 and 622.5 against 610.2 for 61.
+
+The hash over a row's responses is the same before and after on every
+row, and equals llama.cpp's on the three E4B rows, E2B's image and long
+rows and A4B's long row, as before. No buffer was added; footprint
+after the phase and peak (MB), before and after: E4B short 824 to
+1,071 / 1,075 and 824 to 1,071 / 1,074 to 1,075, E4B image 1,167 to
+1,213 / 1,624 to 1,710 and 966 to 1,216 / 1,612 to 1,619, E4B long
+1,521 to 1,755 / 2,007 and 1,521 to 1,651 / 1,919; E2B short 854 to
+855 / 858 and 607 / 857 to 858; A4B short 444 to 603 / 651 to 652 and
+447 to 595 / 652 to 655. Tests: "Metal one-row decode norms match F64
+under the tree and the SIMD-group reduction" and "split decode
+attention with a SIMD group a head matches native over F16 paged KV".
+
+**Measured and not adopted.** `ANTFLY_METAL_PARALLEL_ROW_KERNELS=1` on
+E4B's step is 0.07 ms with the same ids on one prompt; it is a
+different summation order in every row kernel and was not qualified.
+llama.cpp's concurrent encoder is not what makes its small kernels
+cheap: its buffers take 10.92 ms with concurrency off against 10.7 with
+it on.
+
+**What is left in the step.** The stage is 14 µs a dispatch with one
+block of keys in one split, where the merge is under 4 and a norm 4.5:
+its cost is not the keys. The step is still about 0.8 ms longer than
+its rows and its other kernels run apart (8.64 and 1.91 against 11.36),
+which llama.cpp's is not; what the rows and the small kernels cost each
+other when interleaved was not found.
+
 ## Whisper sizes against whisper.cpp and PyTorch on Metal, 2026-12-24
 
 One M4 Max (36 GB, shared; load average 1.0 to 4.1 while timing),
@@ -4664,17 +4861,18 @@ projections reuse the model slots were not measured.
   ahead of the wait (see Whole requests for Gemma 4 against llama.cpp on
   Metal); the planned step's equivalent is
   `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1`, unmeasured. E4B's short and
-  image requests are still 3% and 1% behind llama.cpp there (its step
-  is a chain of 583 dispatches at the weight rows' memory rate with
-  about 2 ms of waiting between them; see Where an E4B decode step
-  spends its device time; a three-bit proxy for the greedy head was
-  built and dropped, a rotated truncated one measured and not built, and
-  two kernel folds were built and did not move the frame),
-  E2B's image
-  request 1%, all on a device-bound decode step or host work around the
-  vision tower. A4B's long request is 6% behind llama.cpp's fast state
-  and 1.5% with the opt-in F32-tile K/V pair, which changes greedy ids
-  on some prompts; the rest is prefill attention and norms and the
+  image requests were 3% and 1% behind llama.cpp there and are 2% ahead
+  since the one-row norms left the halving tree (see An E4B decode step
+  against llama.cpp's, kernel by kernel). What that comparison leaves
+  in the step: the split attention stage costs 14 µs a dispatch with
+  one block of keys, three times a norm, and the step is 0.8 ms longer
+  than its weight rows and its other kernels run apart, which
+  llama.cpp's is not; neither was explained. A4B's short request is
+  level with llama.cpp and was not moved. A4B's long request is 3.5%
+  behind llama.cpp's fast state (6% before the head-split stage took
+  its global layers; the opt-in F32-tile K/V pair, which changes greedy
+  ids on some prompts, took the 6% to 1.5% and was not timed again);
+  the rest is prefill attention and norms and the
   decode step's attention at 3,486 keys. E2B's image request has 18.6 ms
   of idle device around the tower, itemized in A4B's long request and
   E2B's image request by stage. The tile lost one long prompt of 13
