@@ -1272,6 +1272,48 @@ fn supportsStatementSplits(comptime Service: type) bool {
     return Service == MetadataHttpService and metadata_api.statement_split_decoder_ready;
 }
 
+// The caller owns the parent list through encoding. Only discovery uses
+// the catalog projection. Apply checks the complete cover against the
+// authoritative range rows at the reservation's own log position.
+fn bindSplitParents(service: anytype, arena: std.mem.Allocator, command: metadata_storage.TransitionCommand, request: api_operation.RequestContext) !metadata_storage.TransitionCommand {
+    if (comptime !supportsStatementSplits(@TypeOf(service.*))) return command;
+    if (command != .advance_statement_split or command.advance_statement_split.previous != null) return command;
+    try request.ensureActive();
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const contract = command.advance_statement_split.record.table_contract;
+    var scratch = std.heap.ArenaAllocator.init(service.alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const view = try store.captureCatalogTableProjection(a, service.metadata_group_id, contract.table_name, request.deadline_ns);
+    if (view.tables.len != 1 or view.tables[0].table_id != contract.table_id or
+        view.ranges.len == 0 or view.ranges.len >= 4096) return error.InvalidTableTransitionFence;
+    const ids = try orderedStatementGroups(a, a, view.ranges);
+    const step = command.advance_statement_split;
+    var bound = command;
+    bound.advance_statement_split.parents = try store.statementSplitParents(arena, service.metadata_group_id, .{
+        .table = contract.table_id,
+        .generation = step.generation,
+        .activation = step.activation,
+        .ids = ids,
+    }, .{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation }) orelse return error.InvalidTableTransitionFence;
+    try request.ensureActive();
+    return bound;
+}
+
+fn orderedStatementGroups(scratch: std.mem.Allocator, alloc: std.mem.Allocator, ranges: []const metadata_table_manager.RangeRecord) ![]u64 {
+    const selected = try scratch.dupe(metadata_table_manager.RangeRecord, ranges);
+    defer scratch.free(selected);
+    const Order = struct {
+        fn less(_: void, left: metadata_table_manager.RangeRecord, right: metadata_table_manager.RangeRecord) bool {
+            return std.mem.lessThan(u8, left.start_key, right.start_key);
+        }
+    };
+    std.mem.sort(metadata_table_manager.RangeRecord, selected, {}, Order.less);
+    const ids = try alloc.alloc(u64, selected.len);
+    for (ids, selected) |*id, range| id.* = range.group_id;
+    return ids;
+}
+
 fn splitPlanCommand(service: anytype, record: transition_state.SplitTransitionRecord, epoch: ?u64, request: api_operation.RequestContext) !metadata_storage.TransitionCommand {
     if (comptime supportsStatementSplits(@TypeOf(service.*))) {
         if (epoch) |previous| {
@@ -1465,8 +1507,12 @@ fn applyReconciliationPlanAndWaitAppliedWithContextMode(
     }
     for (plan.table_upserts) |record|
         commands.appendAssumeCapacity(.{ .upsert_table = record });
-    for (plan.split_admissions) |admission|
-        commands.appendAssumeCapacity(try splitPlanCommand(service, admission.record, admission.expected_source_epoch, request));
+    var parent_arena = std.heap.ArenaAllocator.init(alloc);
+    defer parent_arena.deinit();
+    for (plan.split_admissions) |admission| {
+        const command = try splitPlanCommand(service, admission.record, admission.expected_source_epoch, request);
+        commands.appendAssumeCapacity(try bindSplitParents(service, parent_arena.allocator(), command, request));
+    }
     for (plan.range_upserts) |record|
         commands.appendAssumeCapacity(.{ .upsert_range = record });
     for (plan.split_upserts) |record|
@@ -5317,7 +5363,14 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         if (metadata_storage.raft_apply_store.apply_contract.transitionMutatesRelationSource(command)) required_version = @max(required_version, source_floor);
     }
     var decoders: metadata_api.StatementDecoders = .{};
-    for (commands) |command| requireStatementDecoder(&decoders, std.meta.activeTag(command));
+    for (commands) |command| {
+        requireStatementDecoder(&decoders, std.meta.activeTag(command));
+        if (command == .advance_statement_split and command.advance_statement_split.previous == null) {
+            if (command.advance_statement_split.parents.len == 0) return error.InvalidTableTransitionFence;
+            decoders.parents = true;
+        }
+    }
+    if (decoders.parents and !metadata_api.statement_parents_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
     if (decoders.timeline and !metadata_api.timeline_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
     if (decoders.split and !metadata_api.statement_split_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
     if (decoders.mounted and !metadata_api.mounted_timeline_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
@@ -12159,15 +12212,7 @@ pub const MetadataHttpService = struct {
                 if (view.tables.len != 1 or view.tables[0].table_id != table_id or
                     view.ranges.len == 0 or view.ranges.len > 4096) return error.InvalidTableTransitionFence;
                 try self.checkpoint();
-                const selected = try a.dupe(metadata_table_manager.RangeRecord, view.ranges);
-                const Order = struct {
-                    fn less(_: void, left: metadata_table_manager.RangeRecord, right: metadata_table_manager.RangeRecord) bool {
-                        return std.mem.lessThan(u8, left.start_key, right.start_key);
-                    }
-                };
-                std.mem.sort(metadata_table_manager.RangeRecord, selected, {}, Order.less);
-                const ids = try a.alloc(u64, selected.len);
-                for (ids, selected) |*id, record| id.* = record.group_id;
+                const ids = try orderedStatementGroups(a, a, view.ranges);
                 const routes = try a.alloc(@import("storage/statement_frontier.zig").Base.Range, ids.len);
                 // The projection validates the complete sorted cover, membership
                 // and transition fence in a single storage read transaction.
@@ -12539,7 +12584,10 @@ pub const MetadataHttpService = struct {
                 if (basis.active or basis.generation != advance.generation or !std.meta.eql(basis.activation, advance.activation))
                     return error.InvalidTableTransitionFence;
             }
-            const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .advance_statement_split = advance }, term, null, null, request, true, null);
+            var parents = std.heap.ArenaAllocator.init(self.alloc);
+            defer parents.deinit();
+            const bound = try bindSplitParents(self, parents.allocator(), .{ .advance_statement_split = advance }, request);
+            const receipt = try self.proposeTransitionCommandWithReceiptInContext(bound, term, null, null, request, true, null);
             try self.waitForTransitionAppliedWithContext(receipt, request);
             if (!try store.statementSplitMatches(group, expected, budget)) return error.InvalidTableTransitionFence;
         }
@@ -13347,7 +13395,10 @@ pub const MetadataHttpService = struct {
         defer self.freeProjectedStores(self.alloc, stores);
         try @import("relational_topology_admission.zig").prepare(self.alloc, &contract, stores);
         if (contract.integrity_protocol != admission.record.table_contract.integrity_protocol) return error.RelationalTopologyProtocolUpgradeRequired;
-        try self.proposeTransitionCommand(try splitPlanCommand(self, admission.record, admission.expected_source_epoch, .{}));
+        var parents = std.heap.ArenaAllocator.init(self.alloc);
+        defer parents.deinit();
+        const command = try splitPlanCommand(self, admission.record, admission.expected_source_epoch, .{});
+        try self.proposeTransitionCommand(try bindSplitParents(self, parents.allocator(), command, .{}));
     }
 
     pub fn upsertReplicaIntent(
@@ -14789,7 +14840,7 @@ pub const MetadataHttpService = struct {
         const named = decoders.required();
         // A split proof covers its timeline prerequisite. It never
         // authorizes a mixed command requiring the legacy frontier codec.
-        const split_only = decoders.split and !decoders.frontier and !decoders.mounted;
+        const split_only = decoders.split and !decoders.frontier and !decoders.mounted and !decoders.parents;
         var zig017_return_error: ?anyerror = null;
         (request.ensureActive() catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -14988,6 +15039,7 @@ pub const MetadataHttpService = struct {
                     .statement_timeline_decoder = metadata_api.timeline_decoder_ready,
                     .statement_split_decoder = metadata_api.statement_split_decoder_ready,
                     .mounted_timeline_decoder = metadata_api.mounted_timeline_decoder_ready,
+                    .statement_parents_decoder = metadata_api.statement_parents_decoder_ready,
                     .metadata_group_id = self.metadata_group_id,
                     .table_topology_protocol_version = metadata_topology_protocol.current_version,
                     .metadata_incarnation = incarnation,

@@ -49,6 +49,7 @@ pub const frontier_decoder_header = "X-Antfly-Statement-Frontier-Decoder";
 
 pub const timeline_decoder_header = "X-Antfly-Statement-Timeline-Decoder";
 pub const statement_split_decoder_header = "X-Antfly-Statement-Split-Decoder-V5";
+pub const statement_parents_decoder_header = "X-Antfly-Statement-Split-Parents-V1";
 pub const mounted_timeline_decoder_header = "X-Antfly-Mounted-Timeline-Decoder-V1";
 /// Enable only with prepare and activate decoders, snapshot support, and
 /// durable downgrade protection. A legacy witness decoder is insufficient.
@@ -60,6 +61,11 @@ pub const timeline_decoder_ready = (@import("builtin").is_test and @hasDecl(@imp
 pub const statement_split_decoder_ready = timeline_decoder_ready;
 // Decoder support alone never enables the data-plane activation driver.
 pub const mounted_timeline_decoder_ready = statement_split_decoder_ready;
+pub const statement_parents_decoder_ready = mounted_timeline_decoder_ready;
+
+pub fn observedStatementParentsDecoder(headers: anytype) bool {
+    return observedDecoder(headers, statement_parents_decoder_header);
+}
 
 pub fn observedMountedTimelineDecoder(headers: anytype) bool {
     return observedDecoder(headers, mounted_timeline_decoder_header);
@@ -92,16 +98,18 @@ pub const StatementDecoders = struct {
     timeline: bool = false,
     split: bool = false,
     mounted: bool = false,
+    parents: bool = false,
 
     pub fn required(self: StatementDecoders) bool {
-        return self.frontier or self.timeline or self.split or self.mounted;
+        return self.frontier or self.timeline or self.split or self.mounted or self.parents;
     }
 
     pub fn accepts(self: StatementDecoders, status: TableTopologyProtocolStatus) bool {
         return (!self.frontier or status.statement_frontier_decoder) and
-            (!(self.timeline or self.split or self.mounted) or status.statement_timeline_decoder) and
-            (!(self.split or self.mounted) or status.statement_split_decoder) and
-            (!self.mounted or status.mounted_timeline_decoder);
+            (!(self.timeline or self.split or self.mounted or self.parents) or status.statement_timeline_decoder) and
+            (!(self.split or self.mounted or self.parents) or status.statement_split_decoder) and
+            (!(self.mounted or self.parents) or status.mounted_timeline_decoder) and
+            (!self.parents or status.statement_parents_decoder);
     }
 };
 
@@ -119,6 +127,12 @@ test "metadata table topology protocol requires fresh mounted decoder evidence" 
     try std.testing.expect(!required.accepts(peer));
     peer.statement_split_decoder = true;
     try std.testing.expect(required.accepts(peer));
+    const parents = StatementDecoders{ .parents = true };
+    try std.testing.expect(!parents.accepts(peer));
+    const P = struct { name: []const u8 = statement_parents_decoder_header, value: []const u8 = "1" };
+    try std.testing.expect(!observedStatementParentsDecoder(&[_]P{ .{}, .{} }));
+    peer.statement_parents_decoder = observedStatementParentsDecoder(&[_]P{.{}});
+    try std.testing.expect(parents.accepts(peer));
 }
 
 test "metadata table topology protocol requires independent timeline proof on every member" {
@@ -173,6 +187,7 @@ pub const TableTopologyProtocolStatus = struct {
     statement_timeline_decoder: bool = false,
     statement_split_decoder: bool = false,
     mounted_timeline_decoder: bool = false,
+    statement_parents_decoder: bool = false,
 
     metadata_group_id: u64,
     table_topology_protocol_version: u16 = 0,

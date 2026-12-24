@@ -526,6 +526,16 @@ pub const RaftApplyStore = struct {
         return .{ .parent_key = bytes[0..32].*, .decision = try alloc.dupe(u8, bytes[32..]) };
     }
 
+    pub fn statementSplitParents(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, input: @FieldType(contract.CatalogProjectionRequest, "statement_split_parents"), budget: ProjectionBudget) !?[]const @import("../metadata/storage/statement_activation.zig").SplitParent {
+        const Parent = @import("../metadata/storage/statement_activation.zig").SplitParent;
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const parents = try self.controlledProjection(?[]const Parent, scratch.allocator(), group, .{ .statement_split_parents = input }, budget) orelse return null;
+        if (parents.len != input.ids.len) return error.StorageKernelFailure;
+        for (parents, input.ids) |parent, id| if (parent.group != id) return error.StorageKernelFailure;
+        return try alloc.dupe(Parent, parents);
+    }
+
     pub fn statementSplitBasis(self: *RaftApplyStore, group: u64, table: u64, budget: ProjectionBudget) !?contract.SplitBasis {
         return self.controlledProjection(?contract.SplitBasis, self.alloc, group, .{ .statement_split_basis = table }, budget);
     }

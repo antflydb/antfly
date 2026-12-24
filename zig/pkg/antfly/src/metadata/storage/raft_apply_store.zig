@@ -13890,6 +13890,9 @@ pub const TransitionCommand = union(enum) {
     advance_statement_split: struct {
         legacy_steps: bool = false,
         replay_v3: bool = false,
+        // Initial reservation only. IDs are in key order, never placement
+        // or numeric order. Followers resolve them from authoritative rows.
+        parents: []const statement_activation.SplitParent = &.{},
         freeze: []const u8 = &.{},
         retirement: []const u8 = &.{},
         activation: [32]u8,
@@ -14046,6 +14049,7 @@ pub const TransitionCommand = union(enum) {
             },
             .advance_statement_split => |*advance| {
                 metadata_table_manager.freeSplitTransitionRecord(alloc, advance.record);
+                alloc.free(advance.parents);
                 alloc.free(advance.retirement);
                 alloc.free(advance.freeze);
             },
@@ -14358,6 +14362,16 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
             try record.table_contract.validateForSplit();
             try group_ids.requireDataGroupId(record.source_group_id);
             try group_ids.requireDataGroupId(record.destination_group_id);
+            if (advance.parents.len != 0) {
+                if (advance.previous != null or advance.parents.len >= 4096) return error.InvalidSplitAdmission;
+                var found_source = false;
+                for (advance.parents) |parent| {
+                    try group_ids.requireDataGroupId(parent.group);
+                    if (parent.group == record.destination_group_id or parent.placement.node == 0) return error.InvalidSplitAdmission;
+                    if (parent.group == record.source_group_id) found_source = true;
+                }
+                if (!found_source) return error.InvalidSplitAdmission;
+            }
             if (record.source_group_id == record.destination_group_id or record.attempt_epoch == 0 or
                 record.transition_id == 0 or record.table_contract.table_id == 0 or record.split_key == null or
                 !std.meta.eql(record.table_contract.source_identity, record.table_contract.target_identity) or
@@ -16404,7 +16418,92 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             try apply_step(a, &receiver, group, @splat(1), initial_fence.generation, null, record, .prepare);
             try apply_step(a, &receiver, group, active_digest, initial_fence.generation + 1, null, record, .prepare);
             try std.testing.expectEqualDeep(initial_fence, try receiver.getTableTransitionFence(group, 9));
+            const Parent = statement_activation.SplitParent;
+            const primary = Parent{ .group = 302, .placement = placement, .roster = Parent.membership(&.{2}, &.{}) };
+            var sibling = primary;
+            sibling.group = 301;
+            const enrolled = [_]Parent{ sibling, primary };
+            const captured = try receiver.statementSplitParents(a, group, .{ .table = 9, .activation = active_digest, .generation = initial_fence.generation, .ids = &.{ 301, 302 } }, .{}) orelse return error.InvalidTimelineOwner;
+            defer a.free(captured);
+            try std.testing.expectEqualDeep(@as([]const Parent, &enrolled), captured);
+            var reservation = TransitionCommand{ .advance_statement_split = .{
+                .activation = active_digest,
+                .generation = initial_fence.generation,
+                .previous = null,
+                .record = preparing,
+                .parents = &enrolled,
+            } };
+            const reservation_frame = try encodeTransitionCommand(a, reservation);
+            defer a.free(reservation_frame);
+            try std.testing.expect(statementEntry(reservation_frame));
+            var bound = (try decodeTransitionCommand(a, reservation_frame)).?;
+            defer bound.deinit(a);
+            try std.testing.expectEqualDeep(@as([]const Parent, &enrolled), bound.advance_statement_split.parents);
+            try std.testing.expectError(error.InvalidSplitAdmission, decodeTransitionCommand(a, reservation_frame[0 .. reservation_frame.len - 1]));
+            try std.testing.expectError(error.InvalidSplitAdmission, decodeTransitionCommand(a, reservation_frame[0 .. reservation_frame.len - 2 * Parent.wire_bytes]));
+            // The first bound command loses a generation race. Even
+            // so, a later unbound V5 reservation cannot cross this floor.
+            try std.testing.expect(!(try receiver.statementProtocol(group, .{})).requires_parents);
+            reservation.advance_statement_split.generation += 1;
+            try receiver.applyStandaloneCommand(group, reservation);
+            try std.testing.expect((try receiver.statementProtocol(group, .{})).requires_parents);
+            reservation.advance_statement_split.generation = initial_fence.generation;
             try apply_step(a, &receiver, group, active_digest, initial_fence.generation, null, record, .prepare);
+            try std.testing.expectEqualDeep(initial_fence, try receiver.getTableTransitionFence(group, 9));
+            var wrong = sibling;
+            wrong.group = 303;
+            for ([_][]const Parent{ &.{sibling}, &.{ primary, wrong } }) |invalid| {
+                reservation.advance_statement_split.parents = invalid;
+                try std.testing.expectError(error.InvalidSplitAdmission, encodeTransitionCommand(a, reservation));
+            }
+            wrong.group = 304;
+            var outdated = sibling;
+            outdated.placement.version += 1;
+            var moved_voter = sibling;
+            moved_voter.roster = Parent.membership(&.{ 2, 4 }, &.{});
+            for ([_][]const Parent{ &.{primary}, &.{ primary, sibling }, &.{ primary, primary }, &.{ wrong, primary }, &.{ outdated, primary }, &.{ moved_voter, primary } }) |invalid| {
+                reservation.advance_statement_split.parents = invalid;
+                try receiver.applyStandaloneCommand(group, reservation);
+                try std.testing.expectEqualDeep(initial_fence, try receiver.getTableTransitionFence(group, 9));
+            }
+            {
+                // Parent protocol can change after leader preflight. A
+                // mounted sibling prevents even a Raft source reservation.
+                var staged = try receiver.store.beginWriteTxn();
+                defer staged.abort();
+                var genesis_key: [192]u8 = undefined;
+                try staged.put(try placementGenesisKeyForGroup(&genesis_key, group, first_range.group_id), "reserved");
+                try receiver.advanceStatementSplitTxn(&staged, group, bound.advance_statement_split);
+                try std.testing.expectEqualDeep(initial_fence, try receiver.loadTableTransitionFenceTxn(&staged, group, 9));
+            }
+            {
+                // A drain can race discovery without changing the roster.
+                var staged = try receiver.store.beginWriteTxn();
+                defer staged.abort();
+                var owner = (try receiver.loadStoreHeaderTxn(&staged, group, 3)).?;
+                defer metadata_table_manager.freeStore(receiver.alloc, owner);
+                owner.drain_requested = true;
+                _ = try receiver.writeStoreComponentsTxn(&staged, group, 3, owner, true, null, null);
+                try receiver.advanceStatementSplitTxn(&staged, group, bound.advance_statement_split);
+                try std.testing.expectEqualDeep(initial_fence, try receiver.loadTableTransitionFenceTxn(&staged, group, 9));
+            }
+            {
+                // A replica rebuilding its planner index must still apply
+                // the same command from the canonical range records.
+                var staged = try receiver.store.beginWriteTxn();
+                errdefer staged.abort();
+                try receiver.deleteTableRangeIndexTxn(&staged, group, 9, sibling.group);
+                try staged.commit();
+            }
+            try receiver.applyStandaloneCommand(group, bound);
+            try std.testing.expectEqual(split.fence_generation, (try receiver.getTableTransitionFence(group, 9)).generation);
+            {
+                var repair = try receiver.store.beginWriteTxn();
+                errdefer repair.abort();
+                try receiver.putTableRangeIndexTxn(&repair, group, 9, sibling.group);
+                try repair.commit();
+            }
+            try std.testing.expect((try receiver.statementProtocol(group, .{})).requires_parents);
             const basis = (try receiver.statementSplitBasis(group, 9, .{})).?;
             try std.testing.expect(basis.active);
             try std.testing.expectEqual(active_digest, basis.activation);
@@ -35661,6 +35760,8 @@ pub const RaftApplyStore = struct {
         // Repeat the driver's eligibility check at durable apply. A
         // placement can transition protocols after owner discovery.
         if ((placement.record.bootstrap_mode == .quepaxa_genesis) != (binding != null)) return null;
+        if (@TypeOf(item) == statement_activation.SplitParent and
+            !std.meta.eql(item.roster, statement_activation.SplitParent.membership(placement.peer_node_ids, placement.learner_node_ids))) return null;
         if (placement.serving_state != .serving or placement.record.group_id != item.group or
             placement.record.local_node_id != expected.node or placement.store_id != expected.store or
             placement.record.replica_id != expected.replica or placement.record.metadata_version != expected.version or
@@ -35670,6 +35771,7 @@ pub const RaftApplyStore = struct {
         const current = (try self.loadStoreHeaderTxn(txn, group, expected.store)) orelse return null;
         defer metadata_table_manager.freeStore(self.alloc, current);
         if (current.node_id != expected.node or current.store_id != expected.store or current.replica_root_incarnation != expected.root) return null;
+        if (@TypeOf(item) == statement_activation.SplitParent and (!current.live or current.drain_requested)) return null;
         if (binding) |voter| if (!try self.statementVoterMatchesTxn(txn, group, incarnation, placement, current, voter)) return null;
         const enrolled = self.storeRootEnrollmentPresentTxn(txn, group, .{
             .metadata_incarnation = incarnation,
@@ -35932,6 +36034,7 @@ pub const RaftApplyStore = struct {
             .requires_timeline = if (identity) |id| id.statement_timeline else false,
             .requires_split = if (identity) |id| id.statement_split else false,
             .requires_mounted = if (identity) |id| id.mounted_timeline else false,
+            .requires_parents = if (identity) |id| id.statement_split_parents else false,
         };
         if (identity == null and checkpoint == null) {
             if (requireEmptyProjectionTxn(&txn, group)) |_| {
@@ -36270,6 +36373,10 @@ pub const RaftApplyStore = struct {
         const ids = try self.indexedTableRangeIdsTxnWithLimits(self.alloc, txn, group, table, 4095, budget);
         defer self.alloc.free(ids);
         if (ids.len != membership.count or !try self.indexedRangeMembershipMatchesTxn(txn, group, table, ids, membership)) return false;
+        return splitParentsSupportedTxn(txn, group, ids, budget);
+    }
+
+    fn splitParentsSupportedTxn(txn: *docstore.DocStore.Txn, group: u64, ids: []const u64, budget: StatementBudget) !bool {
         var key: [192]u8 = undefined;
         for (ids, 0..) |parent, index| {
             try budget.checkpointIndex(index);
@@ -36279,6 +36386,56 @@ pub const RaftApplyStore = struct {
                 try stagingGet(txn, try nativeReturnCutoverKey(&key, group, parent)) == null) return false;
         }
         return true;
+    }
+
+    pub fn statementSplitParents(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, input: @FieldType(apply_contract.CatalogProjectionRequest, "statement_split_parents"), budget: StatementBudget) !?[]const statement_activation.SplitParent {
+        try budget.checkpoint();
+        const ids = input.ids;
+        if (ids.len == 0 or ids.len >= 4096) return null;
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var key: [192]u8 = undefined;
+        const bytes = try stagingGet(&txn, try statementActivationKey(&key, group, input.table)) orelse return null;
+        const active = try StatementActivationReceipt.read(bytes) orelse return null;
+        if (active.table != input.table or !std.meta.eql(active.digest, input.activation)) return null;
+        const fence = try self.loadTableTransitionFenceTxn(&txn, group, input.table);
+        if (fence.active_count != 0 or fence.generation != input.generation or
+            ids.len != fence.membership(input.table).count or
+            !try splitParentsSupportedTxn(&txn, group, ids, budget)) return null;
+        // Only the relevant shard prefixes are scanned. No runtime reports,
+        // peer calls or other tables are needed under the catalog gate.
+        const parents = try alloc.alloc(statement_activation.SplitParent, ids.len);
+        var complete = false;
+        defer if (!complete) alloc.free(parents);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        for (ids, parents) |id, *parent| {
+            try budget.checkpoint();
+            parent.group = 0;
+            const prefix = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_placement:{d}:{d}:", .{ group, id });
+            var row = try cursor.seekAtOrAfter(prefix);
+            while (row) |entry| : (row = try cursor.next()) {
+                if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+                try budget.checkpoint();
+                const member = try decodePlacementIntent(self.alloc, entry.value);
+                defer freePlacementIntent(self.alloc, member);
+                const node = member.record.local_node_id;
+                if (member.record.group_id != id or member.record.bootstrap_mode == .quepaxa_genesis or
+                    member.serving_state != .serving or (parent.group != 0 and parent.placement.node <= node)) continue;
+                const current = try self.loadStoreHeaderTxn(&txn, group, member.store_id) orelse continue;
+                defer metadata_table_manager.freeStore(self.alloc, current);
+                const candidate = statement_activation.SplitParent{
+                    .group = id,
+                    .placement = .{ .node = node, .store = member.store_id, .root = current.replica_root_incarnation, .replica = member.record.replica_id, .version = member.record.metadata_version },
+                    .roster = statement_activation.SplitParent.membership(member.peer_node_ids, member.learner_node_ids),
+                };
+                if (try self.statementPlacementKey(&txn, group, active.incarnation, candidate) != null) parent.* = candidate;
+            }
+            if (parent.group == 0) return null;
+        }
+        try budget.checkpoint();
+        complete = true;
+        return parents;
     }
 
     // Read the activation, decision, fence and exact transition in one
@@ -56734,11 +56891,18 @@ pub const RaftApplyStore = struct {
         if ((advance.legacy_steps and identity.statement_split_retirement) or
             (!current and identity.statement_split_freeze)) return;
         if (!identity.statement_split_steps or (!advance.legacy_steps and !identity.statement_split_retirement) or
-            (current and !identity.statement_split_freeze))
+            (current and !identity.statement_split_freeze) or
+            (advance.parents.len != 0 and !identity.statement_split_parents))
         {
             identity.statement_split_steps = true;
             identity.statement_split_retirement = !advance.legacy_steps;
             identity.statement_split_freeze = current;
+            // Even a stale committed reservation requires the new decoder.
+            // Preserve that fact after log compaction, before semantic checks.
+            if (advance.parents.len != 0) {
+                identity.mounted_timeline = true;
+                identity.statement_split_parents = true;
+            }
             try writeMetadataIncarnationRecordTxn(txn, group, identity);
         }
         const record = advance.record;
@@ -56759,6 +56923,23 @@ pub const RaftApplyStore = struct {
             try self.pendingSourceSuccessorPinsRangeTxn(txn, group, record.source_group_id))) return;
         const phase = advance.previous orelse {
             if (fence.generation > std.math.maxInt(u64) - 3) return;
+            if (advance.parents.len != 0) {
+                // No index scans, owner calls or leader-local caches at apply.
+                // Contiguity proves canonical ordering and rejects duplicates.
+                if (active.table != table or advance.parents.len != fence.membership(table).count) return;
+                const ids = try self.alloc.alloc(u64, advance.parents.len);
+                defer self.alloc.free(ids);
+                for (ids, advance.parents) |*id, parent| {
+                    if (try self.statementPlacementKey(txn, group, active.incarnation, parent) == null) return;
+                    id.* = parent.group;
+                }
+                const routes = try self.alloc.alloc(statement_frontier.Base.Range, ids.len);
+                defer self.alloc.free(routes);
+                const timeline = try metadata.TableRecord.StatementTimeline.derive(active.incarnation, table, active.generation + 1);
+                _ = try statementCoverTxn(self.alloc, txn, group, active.incarnation, table, ids, routes, .{}, false, timeline, null) orelse return;
+                const logical = statement_activation.Intent.cutDigest(active.incarnation, active.definition, group, table, active.generation, active.baseline, routes);
+                if (!std.meta.eql(active.digest, logical) or !try splitParentsSupportedTxn(txn, group, ids, .{})) return;
+            } else if (identity.statement_split_parents) return;
             return self.admitCheckedSplitTxn(txn, group, record.attempt_epoch - 1, record);
         };
         const key = try splitTransitionKeyForGroup(&buf, group, record.transition_id);
@@ -59474,6 +59655,7 @@ const statement_prefixes = [_][transition_magic.len + 1]u8{
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.legacy_statement_split_step)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.retire_statement_split_v3)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.advance_statement_split)},
+    transition_magic.* ++ [_]u8{@backingInt(TransitionTag.reserve_statement_split)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.publish_statement_split)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.decide_statement_split)},
     transition_magic.* ++ [_]u8{@backingInt(TransitionTag.activate_statement_timeline)},
@@ -59512,7 +59694,8 @@ pub const FrontierAdmission = struct {
         const api = @import("../api.zig");
         if ((status.requires_timeline and !api.timeline_decoder_ready) or
             (status.requires_split and !api.statement_split_decoder_ready) or
-            (status.requires_mounted and !api.mounted_timeline_decoder_ready))
+            (status.requires_mounted and !api.mounted_timeline_decoder_ready) or
+            (status.requires_parents and !api.statement_parents_decoder_ready))
             return error.TableTopologyProtocolUpgradeRequired;
         self.recordProtocol(status);
         self.group_id = group;
@@ -59858,6 +60041,7 @@ const metadata_incarnation_extension_frontier_version: u16 = 5;
 const metadata_incarnation_extension_split_version: u16 = 7;
 const metadata_incarnation_extension_freeze_version: u16 = 10;
 const metadata_incarnation_extension_mounted_version: u16 = 11;
+const metadata_incarnation_extension_parents_version: u16 = 12;
 const metadata_incarnation_extension_retirement_version: u16 = 9;
 const metadata_incarnation_extension_steps_version: u16 = 8;
 const metadata_incarnation_extension_timeline_version: u16 = 6;
@@ -59868,6 +60052,7 @@ const MetadataIncarnationRecord = struct {
     statement_split_retirement: bool = false,
     statement_split_freeze: bool = false,
     mounted_timeline: bool = false,
+    statement_split_parents: bool = false,
     statement_timeline: bool = false,
 
     incarnation: metadata_incarnation.MetadataClusterIncarnation,
@@ -59877,7 +60062,7 @@ const MetadataIncarnationRecord = struct {
     schema_reader_floor: metadata_table_manager.SchemaReaderFloor = .{},
 
     fn decoderFloor(self: @This()) u8 {
-        return if (self.mounted_timeline) 127 else if (self.statement_split_freeze) 63 else if (self.statement_split_retirement) 31 else if (self.statement_split_steps) 15 else if (self.statement_split) 7 else if (self.statement_timeline) 3 else if (self.statement_frontier) 1 else 0;
+        return if (self.statement_split_parents) 255 else if (self.mounted_timeline) 127 else if (self.statement_split_freeze) 63 else if (self.statement_split_retirement) 31 else if (self.statement_split_steps) 15 else if (self.statement_split) 7 else if (self.statement_timeline) 3 else if (self.statement_frontier) 1 else 0;
     }
 };
 
@@ -60176,7 +60361,8 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     var pos: usize = incarnation_len + metadata_incarnation_extension_magic.len;
     const extension_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
-    const mounted = extension_version == metadata_incarnation_extension_mounted_version;
+    const parents = extension_version == metadata_incarnation_extension_parents_version;
+    const mounted = parents or extension_version == metadata_incarnation_extension_mounted_version;
     const freeze = mounted or extension_version == metadata_incarnation_extension_freeze_version;
     const retirement = freeze or extension_version == metadata_incarnation_extension_retirement_version;
     const steps = retirement or extension_version == metadata_incarnation_extension_steps_version;
@@ -60198,7 +60384,7 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     const expected_len = incarnation_len + minimum_extension_len + trailing_len + @as(usize, @intFromBool(frontier));
     if (encoded.len != expected_len) return error.InvalidMetadataIncarnation;
     // A version-bit change on an old schema record cannot activate the feature.
-    if (frontier and encoded[expected_len - 1] != @as(u8, if (mounted) 127 else if (freeze) 63 else if (retirement) 31 else if (steps) 15 else if (split_decision) 7 else if (timeline) 3 else 1)) return error.InvalidMetadataIncarnation;
+    if (frontier and encoded[expected_len - 1] != @as(u8, if (parents) 255 else if (mounted) 127 else if (freeze) 63 else if (retirement) 31 else if (steps) 15 else if (split_decision) 7 else if (timeline) 3 else 1)) return error.InvalidMetadataIncarnation;
     const runtime_status_record_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
     if (runtime_status_record_version != 0 and
@@ -60233,6 +60419,7 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
         .statement_split_retirement = retirement,
         .statement_split_freeze = freeze,
         .mounted_timeline = mounted,
+        .statement_split_parents = parents,
         .statement_timeline = timeline,
         .runtime_status_record_version = runtime_status_record_version,
         .dense_native_storage_protocol_activated_version = dense_native_storage_protocol_activated_version,
@@ -60259,7 +60446,7 @@ fn writeMetadataIncarnationRecordTxn(
     pos += metadata_incarnation_extension_magic.len;
     const has_topology_floor = record.relational_topology_protocol_activated_version != 0;
     const has_reader_floor = record.statement_frontier or record.schema_reader_floor.active();
-    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.mounted_timeline) metadata_incarnation_extension_mounted_version else if (record.statement_split_freeze) metadata_incarnation_extension_freeze_version else if (record.statement_split_retirement) metadata_incarnation_extension_retirement_version else if (record.statement_split_steps) metadata_incarnation_extension_steps_version else if (record.statement_split) metadata_incarnation_extension_split_version else if (record.statement_timeline) metadata_incarnation_extension_timeline_version else if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
+    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.statement_split_parents) metadata_incarnation_extension_parents_version else if (record.mounted_timeline) metadata_incarnation_extension_mounted_version else if (record.statement_split_freeze) metadata_incarnation_extension_freeze_version else if (record.statement_split_retirement) metadata_incarnation_extension_retirement_version else if (record.statement_split_steps) metadata_incarnation_extension_steps_version else if (record.statement_split) metadata_incarnation_extension_split_version else if (record.statement_timeline) metadata_incarnation_extension_timeline_version else if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
     pos += @sizeOf(u16);
     std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], record.runtime_status_record_version, .little);
     pos += @sizeOf(u16);
@@ -60280,6 +60467,7 @@ fn writeMetadataIncarnationRecordTxn(
         std.mem.writeInt(u32, encoded[pos..][0..4], record.schema_reader_floor.encoding_version, .little);
         pos += 4;
     }
+    if (record.statement_split_parents and !record.mounted_timeline) return error.InvalidMetadataIncarnation;
     if (record.mounted_timeline and !record.statement_split_freeze) return error.InvalidMetadataIncarnation;
     if (record.statement_split_freeze and !record.statement_split_retirement) return error.InvalidMetadataIncarnation;
     if (record.statement_split_retirement and !record.statement_split_steps) return error.InvalidMetadataIncarnation;
@@ -60775,6 +60963,7 @@ const TransitionTag = enum(u8) {
     legacy_statement_split_step = 121,
     retire_statement_split_v3 = 122,
     advance_statement_split = 123,
+    reserve_statement_split = 126,
     publish_statement_split = 120,
     decide_statement_split = 119,
     prepare_statement_timeline = 117,
@@ -61301,13 +61490,21 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
         },
         .advance_statement_split => |advance| {
             if (advance.legacy_steps or advance.replay_v3) return error.InvalidSplitAdmission;
-            try out.append(alloc, @backingInt(TransitionTag.advance_statement_split));
+            if (advance.parents.len != 0) try validateTransitionCommandDataGroupIds(command);
+            try out.append(alloc, @backingInt(if (advance.parents.len == 0) TransitionTag.advance_statement_split else TransitionTag.reserve_statement_split));
             try out.appendSlice(alloc, &advance.activation);
             try appendInt(alloc, &out, u64, advance.generation);
             try out.append(alloc, if (advance.previous) |phase| @backingInt(phase) else 255);
             try appendSplitTransitionRecord(alloc, &out, advance.record);
             try out.appendSlice(alloc, advance.retirement);
             try out.appendSlice(alloc, advance.freeze);
+            for (advance.parents) |parent| {
+                const voter = parent.placement;
+                for ([_]u64{ parent.group, voter.node, voter.store, voter.replica, voter.version }) |id|
+                    try appendInt(alloc, &out, u64, id);
+                try appendInt(alloc, &out, u128, voter.root);
+                try out.appendSlice(alloc, &parent.roster);
+            }
         },
         .admit_split_transition => |admission| {
             try out.append(alloc, @backingInt(TransitionTag.admit_split_transition));
@@ -62092,7 +62289,7 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         .remove_range => .{
             .remove_range = .{ .group_id = try readInt(encoded, &pos, u64) },
         },
-        .legacy_statement_split_step, .retire_statement_split_v3, .advance_statement_split => blk: {
+        .legacy_statement_split_step, .retire_statement_split_v3, .advance_statement_split, .reserve_statement_split => blk: {
             if (encoded.len - pos < 41) return error.InvalidSplitAdmission;
             const activation = encoded[pos..][0..32].*;
             pos += 32;
@@ -62110,7 +62307,22 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             } };
             errdefer command.deinit(alloc);
             if (encoded.len - pos > 4 * 1024 * 1024) return error.InvalidMetadataTransitionEncoding;
-            if (pos != encoded.len) {
+            if (tag == .reserve_statement_split) {
+                const tail = encoded.len - pos;
+                const Parent = statement_activation.SplitParent;
+                if (previous != 255 or tail == 0 or tail % Parent.wire_bytes != 0 or tail / Parent.wire_bytes >= 4096)
+                    return error.InvalidSplitAdmission;
+                const parents = try alloc.alloc(Parent, tail / Parent.wire_bytes);
+                command.advance_statement_split.parents = parents;
+                for (parents) |*parent| {
+                    parent.group = try readInt(encoded, &pos, u64);
+                    inline for (.{ "node", "store", "replica", "version" }) |field|
+                        @field(parent.placement, field) = try readInt(encoded, &pos, u64);
+                    parent.placement.root = try readInt(encoded, &pos, u128);
+                    parent.roster = encoded[pos..][0..32].*;
+                    pos += 32;
+                }
+            } else if (pos != encoded.len) {
                 const step = &command.advance_statement_split;
                 if (tag == .advance_statement_split and step.record.phase == .cutover_pending) {
                     step.freeze = try alloc.dupe(u8, encoded[pos..]);

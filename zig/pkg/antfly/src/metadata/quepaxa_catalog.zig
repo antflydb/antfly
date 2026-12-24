@@ -193,8 +193,9 @@ pub fn Group(comptime Peer: type) type {
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
             // An executable with activation disabled must not reopen a
             // timeline-bearing projection merely because it can replay rows.
-            if (self.peer.config.decoder_version < topology_protocol.quepaxa_statement_activation_version and
-                (try self.store.statementProtocol(cfg.group, .{})).requires_timeline)
+            const floor = try self.store.statementProtocol(cfg.group, .{});
+            if ((floor.requires_timeline and self.peer.config.decoder_version < topology_protocol.quepaxa_statement_activation_version) or
+                (floor.requires_parents and self.peer.config.decoder_version < topology_protocol.quepaxa_statement_parents_version))
                 return error.ApplicationDecoderUnavailable;
         }
 
@@ -747,6 +748,15 @@ pub fn Group(comptime Peer: type) type {
 
         fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
             switch (command) {
+                .advance_statement_split => |step| {
+                    if (prefix == null) return error.WrongCatalogCut;
+                    // Only new reservations introduce the parent-bound
+                    // encoding. A V5 recovery tail must still be deliverable.
+                    if (step.previous == null) {
+                        if (step.parents.len == 0) return error.InvalidSplitAdmission;
+                        try self.peer.requireDecoderVersion(topology_protocol.quepaxa_statement_parents_version);
+                    }
+                },
                 .prepare_statement_timeline, .activate_statement_timeline, .prepare_mounted_timeline, .activate_mounted_timeline => {
                     const version = topology_protocol.quepaxa_statement_activation_version;
                     if (prefix == null or !try self.decoderCapabilityReady(statement_decoder_key, version)) return error.ApplicationDecoderUnavailable;

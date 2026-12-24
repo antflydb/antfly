@@ -435,7 +435,9 @@ pub const tenant_writer_version: u16 = 282;
 pub const entry_catalog_revision_version: u16 = tenant_writer_version + 1;
 /// Mounted statement activation requires a decoder beyond entry-bound catalog revisions.
 pub const quepaxa_statement_activation_version: u16 = entry_catalog_revision_version + 1;
-pub const current_version: u16 = quepaxa_statement_activation_version;
+/// Parent-bound split admission uses a distinct catalog log tag.
+pub const quepaxa_statement_parents_version: u16 = quepaxa_statement_activation_version + 1;
+pub const current_version: u16 = quepaxa_statement_parents_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

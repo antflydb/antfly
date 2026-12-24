@@ -618,10 +618,21 @@ The 1520 split results cover Raft. QuePaxa orphan recovery exercises
 transaction delivery, independently of splitting. Keep mounted split
 nomination disabled until the following cases pass together.
 
-- [ ] Bind the complete parent cover in a versioned replicated command.
-  Validate canonical membership in the apply transaction. The planner's
-  derived indexes cannot substitute for that check. Include a Raft source,
-  mounted sibling and returned voter. Reject changed rosters and epochs.
+- [x] Run 1540 passed 30 frontier and worker cases and 24 QuePaxa
+  metadata HTTP tests. Initial split command 126 binds the ordered parent
+  cover, placement epochs, root incarnations and voter/learner digests.
+  Discovery scans placement prefixes for the affected ranges. Apply
+  verifies canonical records, contiguous bounds, the membership fence
+  and activation identity in one transaction. The first committed
+  parent-bound command advances the durable decoder floor even when stale. Historical V5 records
+  before that boundary and in-flight continuations remain readable.
+  Raft requires the split-parents V1 capability alongside mounted support.
+  QuePaxa requires catalog decoder 285 across the membership.
+- [x] Run 1540 rejects a store draining after discovery, a mounted
+  sibling and a legacy reservation after a stale parent-bound command.
+  A reservation succeeds without the derived range index. Runs 1538
+  and 1539 caught an invalid fixture that bypassed committed transition
+  collection. The test now uses the standalone apply entry point.
 - [ ] Encode prepare, start and acknowledgment as ordered source control
   on an exact mounted prefix. Require the current split work claim and
   metadata grant, installed route, drained unsealed head and follower
@@ -634,13 +645,6 @@ nomination disabled until the following cases pass together.
 - [ ] Replace the leader at each boundary. Require verified rollback
   before publication and idempotent completion afterward. Reopen both
   ranges and compare reads with the pre-split logical revision.
-
-- [ ] This preflight changes no replicated apply rules. Before admitting
-  mounted splits require a versioned command and canonical apply-time
-  parent membership check, authenticated application prefixes at each
-  freeze, source and destination quorum checks, exact lineage and
-  successor installation, recovery and rollback after voter replacement.
-  Keep mounted nomination gated until this protocol is qualified.
 
 - [x] Run 1450 at `6e267c6418` passed the release ladder with 350
   component checks and 34 local cluster fixtures. All ten split cases
@@ -1045,6 +1049,18 @@ The earlier 21.321 s Debug outlier lacks per-query CPU measurements
 and cannot be attributed to a specific wait from these runs.
 
 ### Distinguishing distributed admission from storage work
+
+- [x] Run 1537 passed 78 ranked and contract tests. The 56 Python
+  checks include interleaved statements, declined probes, exact fallback
+  and unavailable worker clocks.
+- [ ] Pair the slowest completed statement with its own temporal fold
+  measurements on an isolated optimized cluster. Compare admission,
+  execution and cleanup separately. The comparison report includes the
+  route maximum even without tracing. With tracing enabled the nested
+  `folds` record sums wall and worker CPU microseconds across probes
+  and exact fallback on that attempt. Missing worker samples suppress
+  the CPU total. This measures local fold workers, excluding coordinator
+  CPU and remote server CPU. Preserve untraced controls for timing.
 
 - [x] Run 1532 passed 78 ranked and boundary checks with no leaks. The
   RPC fixture declines a temporal probe on one pinned owner, observes

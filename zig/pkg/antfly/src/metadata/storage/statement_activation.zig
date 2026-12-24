@@ -26,6 +26,29 @@ const root_signing = local.storage_db_root_signing_identity;
 
 const writePlacementJson = @import("../initial_placement.zig").writePlacementJson;
 
+/// A reservation names one enrolled serving voter per parent. Recheck
+/// its placement version, root and ordered voting and learner sets at apply.
+/// This is admission evidence only. It cannot replace a signed freeze.
+pub const SplitParent = struct {
+    group: u64,
+    placement: Placement,
+    roster: [32]u8,
+
+    pub const wire_bytes = 5 * 8 + 16 + 32;
+
+    pub fn membership(voters: []const u64, learners: []const u64) [32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-split-membership/v1");
+        for ([_][]const u64{ voters, learners }) |set| {
+            number(&hash, set.len);
+            for (set) |node| number(&hash, node);
+        }
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest;
+    }
+};
+
 /// Common to every voter. The WAL enrollment identity also includes the
 /// local node and therefore cannot identify a configuration across owners.
 pub const QuePaxaConfig = struct {

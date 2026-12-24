@@ -438,6 +438,7 @@ pub const StatementProtocolObservation = struct {
     requires_timeline: bool = false,
     requires_split: bool = false,
     requires_mounted: bool = false,
+    requires_parents: bool = false,
 };
 
 pub const ActivationCandidate = struct { id: u64, target: system_catalog.Target };
@@ -743,6 +744,7 @@ pub const CatalogProjectionRequest = union(enum) {
     // Return raw SSD1 bytes, empty if absent. Delivery prefixes the
     // historical 32-byte public key. Partition keys need not be UTF-8.
     statement_split_basis: u64,
+    statement_split_parents: struct { table: u64, generation: u64, activation: [32]u8, ids: []const u64 },
     statement_split_base: struct { table: u64, ids: []const u64 },
     statement_split_freeze: u64,
     statement_split_decision: u64,
