@@ -3,6 +3,14 @@
 From `zig/`, run `zig build shard-consensus-bench -Doptimize=ReleaseSafe`.
 The target prints a CSV table and runs the ownership, agreement and replay checks.
 
+## Recording results
+
+Keep raw JSON and JSONL runs in the ignored `zig/bench/consensus/results/`
+directory or attach them to the CI run. For a release baseline, record the
+command, source revision, executable digest, host, durability settings and
+summary here. Link to a retained artifact for the trial data. Historical
+links below point to the files as merged in [PR #2102](https://github.com/antflydb/antfly/pull/2102).
+
 ## Workload and faults
 
 Three voting replicas replicate 96 writes of three bytes each, arriving every
@@ -337,7 +345,7 @@ Both stacks ran with `--mixed-rows CLIENTS 12 --mixed-default-full-text
 --mixed-row-lifecycle --mixed-write-admission-limit 32 --mixed-read-voters 2
 --mixed-read-concurrency HALF_CLIENTS`. Each cycle measures three mutations
 and three strong reads. All eight runs passed cold recovery.
-[Per-trial results and executable digests](results/hosted-stack-row-lifecycle-2026-12-11-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-stack-row-lifecycle-2026-12-11-macos-arm64.jsonl)
 
 | Clients | Stack | Ops/s | Insert p99 | Update p99 | Delete p99 | First cold read |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -385,7 +393,7 @@ and a per-voter read concurrency limit of 16.
 All three runs recovered 32 counters and 32 verified document deletions on
 both cold survivors. The QuePaxa slot count covers the 1,728 acknowledged
 mutations in each run.
-[Trial results and executable digests](results/hosted-named-full-text-2026-12-13-macos-arm64.jsonl)
+[Trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-named-full-text-2026-12-13-macos-arm64.jsonl)
 
 #### Catalog writes during indexed updates
 
@@ -440,7 +448,7 @@ quorums verified all 192 catalog receipts across the six trials, along with
 admission responses in its first two trials. In the third pair both stacks
 completed without admission retries. QuePaxa reached 35.23 creates/s and Raft
 reached 55.78 creates/s in that pair.
-[Per-trial results and executable digests](results/hosted-concurrent-catalog-2026-12-13-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-concurrent-catalog-2026-12-13-macos-arm64.jsonl)
 
 The QuePaxa sequence mutation now uses the applied catalog position obtained
 during decoder admission for its preflight. The proposal is still conditional
@@ -460,7 +468,7 @@ The paired catalog throughput gains were 27%, 44%, and 96%. All six trials
 completed without client admission retries and recovered all 192 catalog
 receipts after cold data and metadata quorum restarts. The lost-reply sequence
 test also recovered the exact original receipt on both Raft and QuePaxa.
-[Per-trial results and executable digests](results/hosted-sequence-read-reuse-2026-12-13-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-sequence-read-reuse-2026-12-13-macos-arm64.jsonl)
 
 The same preflight now reuses the decoder read for coordinated catalog
 mutations, including enums, roles, native indexes, and sequence counters.
@@ -478,7 +486,7 @@ the control exhausted its 25-second receipt lookup budget with the outcome
 still unknown. All five completed trials confirmed all 32 enum identities
 and exact receipts after cold quorum recovery. Both cold data voters
 verified all 16 counters and 16 deletions in each completed trial.
-[Per-trial results and executable digests](results/hosted-enum-catalog-read-reuse-2026-12-13-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-enum-catalog-read-reuse-2026-12-13-macos-arm64.jsonl)
 
 The named-type DDL path now records submission at the metadata proposal
 boundary. The gateway returns a retryable rejection when it has proof and
@@ -497,7 +505,7 @@ with an unknown outcome. None of the four new trials reproduced that failure.
 | Raft | 217.26–222.28 | 42.62–49.90 | 111–182 ms | 3.66–3.76 s |
 | QuePaxa | 194.89–226.16 | 16.81–25.32 | 223–570 ms | 1.34–1.42 s |
 
-[Per-trial results and executable digests](results/hosted-enum-admission-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-enum-admission-2026-12-15-macos-arm64.jsonl)
 
 The public sequence recovery scenario exercises CREATE, NEXTVAL, a
 byte-for-byte retry of a counter mutation after cold quorum restart,
@@ -516,7 +524,7 @@ Both stacks passed this scenario with stripped macOS arm64 metadata builds
 that use slot-bound proposals on QuePaxa. A separate matched mixed enum
 pair also recovered all 16 enum receipts through two endpoints per engine.
 The cold data voters verified 16 counters and 16 deletions per stack.
-[Recovery results and executable digests](results/hosted-journaled-catalog-2026-12-15-macos-arm64.jsonl)
+[Recovery results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-journaled-catalog-2026-12-15-macos-arm64.jsonl)
 
 Use `--sql-journaled-ddl` with the same backend selectors to verify table,
 role, extension, and native index receipts through two gateways after a
@@ -526,7 +534,7 @@ Wasmtime C API library when it is installed outside the system library paths.
 Both stacks recovered all four receipts with the stripped macOS arm64
 builds. Each gateway also confirmed that a fresh nonce for the same object
 still had an unknown outcome.
-[Cold recovery results and executable digests](results/hosted-journaled-ddl-2026-12-15-macos-arm64.jsonl)
+[Cold recovery results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-journaled-ddl-2026-12-15-macos-arm64.jsonl)
 
 At 16 data clients, two interleaved pairs per condition ran 25 indexed
 update and strong-read cycles per client, with the writer admission limit set
@@ -585,7 +593,7 @@ interleaved pairs, median data throughput was 168 ops/s for Raft and
 263 ops/s for QuePaxa. The median per-trial p99s for update, strong read,
 and DDL were 1,395 ms, 309 ms, and 1,090 ms on Raft and 808 ms, 177 ms,
 and 657 ms on QuePaxa.
-[Per-trial results and executable digests](results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-stack-catalog-load-2026-12-11-macos-arm64.jsonl)
 
 #### Indexed lifecycle scaling with concurrent DDL
 
@@ -610,7 +618,7 @@ clients it also recorded 8,586 and 9,982 HTTP write dispatch retries across
 its two trials. Four concurrent catalog clients completed all 32 creates
 during each timed data run. Both cold data voters verified every counter
 and deletion, and all 256 catalog receipts survived cold metadata restart.
-[Per-trial results and executable digests](results/hosted-stack-indexed-catalog-scaling-2026-12-13-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-stack-indexed-catalog-scaling-2026-12-13-macos-arm64.jsonl)
 
 Two interleaved pairs at `1b1ec9dfa6` used both complete stacks with
 `-Dstrip=true`. The run used `--mixed-rows 16 24 --mixed-default-full-text
@@ -620,7 +628,7 @@ Median data throughput was 378 ops/s on Raft and 424 ops/s on QuePaxa.
 Each engine led one pair. Median catalog throughput was 65 creates/s
 on Raft and 28 creates/s on QuePaxa. All four trials recovered the counters,
 deletions, and exact catalog receipts on cold quorums.
-[Per-trial results and executable digests](results/hosted-stack-direct-receipts-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-stack-direct-receipts-2026-12-15-macos-arm64.jsonl)
 
 A QuePaxa-only comparison used that same workload and data executable
 with metadata builds before and after `8e0cfb6f4d`. The new build answers
@@ -630,7 +638,7 @@ All four trials passed the cold checks. Median catalog throughput was
 trial with two relation-publication admission retries and a catalog p99
 above one second. Median data throughput was 468 ops/s before the
 change and 416 after it.
-[Per-trial results and executable digests](results/hosted-sequence-prepare-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-sequence-prepare-2026-12-15-macos-arm64.jsonl)
 
 At `1b156a8e66`, QuePaxa metadata ran up to eight consecutive completed
 relation-reconciliation rounds before yielding. Each round still reads a fresh
@@ -649,7 +657,7 @@ and data throughput went from 471 to 468 ops/s. Per-trial catalog p99s went from
 relation-publication admission twice. Neither candidate trial had that retry.
 All four trials recovered the indexed row state and exact catalog receipts on
 cold quorums. Both metadata builds used `-Dstrip=true`.
-[Per-trial results and executable digests](results/hosted-relation-rounds-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-relation-rounds-2026-12-15-macos-arm64.jsonl)
 
 Two alternating Raft and QuePaxa pairs at `3aa978f955` ran the 32-client
 indexed lifecycle workload above, with 32 sequence creates from four
@@ -664,7 +672,7 @@ catalog clients. Both runs used the same server executables, built with
 Table values are medians of individual trial summaries. All four trials
 verified 32 final counters and 32 deletions on a cold data quorum and
 all 32 catalog create receipts on a cold metadata quorum.
-[Per-trial results and executable digests](results/hosted-settled-proposals-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-settled-proposals-2026-12-15-macos-arm64.jsonl)
 
 The same 64-client profile also exercised a temporary 25 ms wait for a
 buffered HTTP/1 request to obtain a handler permit. The experiment set
@@ -681,7 +689,7 @@ All six trials passed the cold data and metadata checks. The wait reduced
 write dispatch retries in each pair. Both QuePaxa pairs lost catalog
 throughput, and the Raft pair lost data and catalog throughput. The
 experiment was reverted after these runs.
-[Per-trial results and executable digests](results/hosted-stack-http-admission-wait-2026-12-13-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-stack-http-admission-wait-2026-12-13-macos-arm64.jsonl)
 
 #### Paired failover trials
 
@@ -811,7 +819,7 @@ ReleaseFast midpoint build below. The new stripped ReleaseFast build
 also contains the read timeout refactor in `40d2ad26aa`. Its SHA-256 is
 `7921d8f4b17c68ecb08753dbc146b85acb23a65e68f55e2870369f2839337d2c`.
 
-All [16 contended trials](results/hosted-buffered-http-2026-12-24-macos-arm64.jsonl)
+All [16 contended trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-buffered-http-2026-12-24-macos-arm64.jsonl)
 passed cold verification. Run `hosted_failover_comparison.py` with
 `--profile contended --pairs-per-client 75 --rounds 2 --cooldown-seconds 12`
 in four blocks using the previous, new, new and previous builds. Each
@@ -832,7 +840,7 @@ shared host showed substantial variation. The first QuePaxa baseline
 ran at 239 mixed ops/s with 1826 ms write p99. An isolated run is needed
 to attribute a throughput or memory change to the HTTP implementation.
 
-An [earlier run without cooldown](results/hosted-buffered-http-interrupted-2026-12-24-macos-arm64.jsonl)
+An [earlier run without cooldown](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-buffered-http-interrupted-2026-12-24-macos-arm64.jsonl)
 stopped during trial nine. On the new binary the Raft leader reported
 commit and applied indexes of 655 when proposals 656–658 timed out. Eight
 outbound messages were pending. Both readers subsequently observed all
@@ -840,7 +848,7 @@ three increments. The client neither resubmitted them nor counted them
 as acknowledged. The logs do not establish the cause of the commit delay.
 The table excludes this entire interrupted run.
 
-The [isolated voter-loss trials](results/hosted-buffered-http-voter-loss-2026-12-24-macos-arm64.jsonl)
+The [isolated voter-loss trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-buffered-http-voter-loss-2026-12-24-macos-arm64.jsonl)
 used the same new binary with `--profile public_voter_crash --rounds 2
 --pairs-per-client 75 --cooldown-seconds 65`. Both majorities recovered
 all acknowledged writes. Two unacknowledged QuePaxa writes were present,
@@ -863,7 +871,7 @@ timeout. All four isolated trials reported zero port retries.
 
 #### Coordinated catalog fault on macOS arm64, December 24
 
-The [24 trials](results/hosted-paired-midpoint-2026-12-24-macos-arm64.jsonl)
+The [24 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-midpoint-2026-12-24-macos-arm64.jsonl)
 used a stripped ReleaseFast build at `2dceb856c1` with SHA-256
 `39d0fca50dadfd7da8fe53c4778cf71cd0081e0135a5b4b7ce94aa1430d595a8`.
 Both correctness suites had finished. The development machine was still
@@ -915,7 +923,7 @@ These measurements do not establish a deployment-wide speedup.
 
 #### Mixed writes and cold recovery on a shared macOS arm64 host, December 24
 
-All [24 trials](results/hosted-paired-failover-2026-12-24-macos-arm64.jsonl) passed cold verification using
+All [24 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-24-macos-arm64.jsonl) passed cold verification using
 one stripped ReleaseFast executable with SHA-256
 `c64c22e2d21dfcbbc5e2b8227dfe159863e269e912bb3a73460ca411bd5bce16`.
 The driver ran with `--pairs-per-client 75 --rounds 2` and reversed
@@ -999,7 +1007,7 @@ HTTP/2 retain their existing dispatch behavior. The [server regression](../../li
 uses an unavailable request executor, saturates the permit and signals
 shutdown during a handler that must complete its own I/O before joining.
 
-All [16 interleaved trials](results/hosted-catalog-peer-2026-12-23-macos-arm64.jsonl)
+All [16 interleaved trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-catalog-peer-2026-12-23-macos-arm64.jsonl)
 passed the four-client workload and cold verification described below.
 Blocks 1 and 4 used the journaled preflight build. Blocks 2 and 3 used
 the stripped ReleaseFast peer build (SHA-256
@@ -1022,7 +1030,7 @@ one trial with a statement-read retry and create p99 above one second.
 Raft throughput also varied. These observations leave the net performance
 effect uncertain.
 
-A [three-round metadata loss run](results/hosted-peer-metadata-loss-2026-12-23-macos-arm64.jsonl)
+A [three-round metadata loss run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-peer-metadata-loss-2026-12-23-macos-arm64.jsonl)
 on the same executable passed all six trials with a 20-second cooldown.
 Every trial verified 400 increments and 17 catalog receipts after cold
 restart. The first newly dispatched write acknowledgment arrived after
@@ -1035,7 +1043,7 @@ observations needed to determine visibility. It remains a failure. The
 harness now captures independent counters using the same strong-read
 diagnostics as shared keys and still fails on the first ambiguous write.
 
-The [five-round repeat](results/hosted-peer-metadata-loss-repeat-2026-12-23-macos-arm64.jsonl)
+The [five-round repeat](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-peer-metadata-loss-repeat-2026-12-23-macos-arm64.jsonl)
 passed all ten trials on the same binary. Every cold verification again
 covered 400 increments and 17 catalog receipts. First new acknowledgments
 took 23–77 ms on QuePaxa and 3,131–4,405 ms on Raft. The failure did not
@@ -1047,7 +1055,7 @@ the outcome of an individual client request.
 
 #### Concurrent catalog preflight, December 23
 
-All [16 four-client trials](results/hosted-catalog-journal-2026-12-23-macos-arm64.jsonl)
+All [16 four-client trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-catalog-journal-2026-12-23-macos-arm64.jsonl)
 passed on macOS arm64. Each block used `--profile catalog_concurrent
 --rounds 2 --cooldown-seconds 20` with 64 sequence creates, 16 data
 clients, indexed writes, strong reads and cold recovery. Within each block
@@ -1110,7 +1118,7 @@ place. Identified retries can still look up historical receipts.
 
 #### Journal contention, December 24
 
-All [32 stripped ReleaseFast trials](results/hosted-catalog-conflicts-2026-12-24-macos-arm64.jsonl)
+All [32 stripped ReleaseFast trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-catalog-conflicts-2026-12-24-macos-arm64.jsonl)
 passed cold verification on macOS arm64. The baseline at `c30cc73879`
 used SHA-256 `74bed7b7bdbd5666e6a0956d2fc08e1728ce9260f7087fb67176d55f68c665c3`.
 The candidate with the catalog changes at `742439a9a4` used
@@ -1137,7 +1145,7 @@ the competing writes that cause conflicts in place.
 
 #### Sequence admission experiment, December 23–24
 
-The [32 trials](results/hosted-sequence-preflight-2026-12-23-macos-arm64.jsonl)
+The [32 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-sequence-preflight-2026-12-23-macos-arm64.jsonl)
 used the same concurrent catalog workload with 25 pairs per data client
 and five seconds of cooldown. The candidate let an administrative sequence
 mutation wait once for another local mutation to finish, for at most
@@ -1165,7 +1173,7 @@ for the experimental binary.
 
 #### Statement capture follow-up on macOS arm64, December 23
 
-The [20 short trials after the capture change](results/hosted-paired-capture-2026-12-23-macos-arm64.jsonl)
+The [20 short trials after the capture change](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-capture-2026-12-23-macos-arm64.jsonl)
 used one stripped ReleaseFast binary at `9af92eaa68` (SHA-256
 `9af013287481265c17f0bbaec9a4cefae54e156fc5a023f5ce81530e8589d566`).
 Both roles used the same engine with three voters each. The driver ran
@@ -1205,7 +1213,7 @@ in the successful trials.
 
 #### Matched release trials on macOS arm64, December 23
 
-The [20 short trials](results/hosted-paired-failover-2026-12-23-macos-arm64.jsonl)
+The [20 short trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-23-macos-arm64.jsonl)
 used the driver at `8174f55880` and a single stripped ReleaseFast executable
 built at `2ea7c2abc7` (SHA-256 `685c965fff39fc3761cde1c00c4dbf95ddd01b93982b39132472bc8c29a3786a`).
 Both roles used the same engine, three voters each, the default full-text
@@ -1252,7 +1260,7 @@ saw 36.7–85.1% host CPU utilization including clients and unrelated work.
 Small sample sizes, especially 16 serial creates, make p99 sensitive
 to single requests. Use these figures for local comparisons only.
 
-The [eight extended shared-key trials](results/hosted-paired-contended-2026-12-23-macos-arm64.jsonl)
+The [eight extended shared-key trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-contended-2026-12-23-macos-arm64.jsonl)
 used four rounds with 2,400 indexed increments and 2,400 strong reads
 per trial. All histories and cold counts passed. QuePaxa led in throughput
 in each pair, with medians of 602 / 751 mixed operations per second.
@@ -1263,7 +1271,7 @@ Host utilization ranged from 69.0% to 89.6%.
 
 #### Local read probe experiment on macOS arm64, December 23
 
-The [16 release trials](results/hosted-paired-local-probe-2026-12-23-macos-arm64.jsonl)
+The [16 release trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-local-probe-2026-12-23-macos-arm64.jsonl)
 compare the preceding baseline with `a07892f5ff`, which read the local
 voter bound directly under its mutex. Both builds retained authenticated
 remote probes. Run the comparison driver with `--profile contended
@@ -1296,7 +1304,7 @@ diagnostic. Neither diagnostic contributes to the paired measurements.
 
 #### Peer request deadline experiment on macOS arm64, December 23
 
-The [16 trials](results/hosted-paired-peer-deadline-2026-12-23-macos-arm64.jsonl)
+The [16 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-peer-deadline-2026-12-23-macos-arm64.jsonl)
 used the same shared-key workload, block order and cooldown as the local
 probe experiment. The baseline executable was unchanged. The experimental
 build at `81a8f23195` with local changes let HTTPX supervise timed,
@@ -1323,7 +1331,7 @@ exercises its three-worker budget against a stalled endpoint.
 
 #### Ordered counter batching on macOS arm64, December 21
 
-The [four QuePaxa trials](results/hosted-counter-batching-2026-12-21-macos-arm64.jsonl)
+The [four QuePaxa trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-counter-batching-2026-12-21-macos-arm64.jsonl)
 used the contended profile above with one indexed document and 16 clients.
 Every run checked 400 increments, 400 strong reads, the contribution of
 each writer, the read history, the recovered index and 17 catalog receipts.
@@ -1347,7 +1355,7 @@ In the second pairing the batched build had higher write and read p99.
 
 #### Extended hot-key trials, December 22
 
-All [eight trials](results/hosted-hot-key-2026-12-22-macos-arm64.jsonl) passed
+All [eight trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-hot-key-2026-12-22-macos-arm64.jsonl) passed
 with the same stripped macOS arm64 ReleaseFast executable as the dispatch
 trials below. Each trial ran 150 pairs per client. The driver checked the
 history of 2,400 increments and 2,400 strong reads, then verified the counter,
@@ -1379,7 +1387,7 @@ from fresh clusters. The table excludes both incomplete runs.
 
 #### Dispatch and recovery, December 22
 
-All [16 trials](results/hosted-paired-failover-2026-12-22-dispatch-macos-arm64.jsonl)
+All [16 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-22-dispatch-macos-arm64.jsonl)
 passed on macOS arm64 with stripped ReleaseFast executable SHA-256
 `c8ea3403af057654d113c4b8028ca7d76d1d97e97dde195aaec6aa81f92783e5`.
 The driver waits for both the halfway acknowledgement count and an active
@@ -1408,7 +1416,7 @@ failover here and leave the steady throughput comparison inconclusive.
 
 #### Matched Raft comparison with counter batching, December 21
 
-All [16 trials](results/hosted-paired-failover-2026-12-21-counters-macos-arm64.jsonl)
+All [16 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-21-counters-macos-arm64.jsonl)
 passed cold verification with the batched executable above on macOS arm64.
 Both engines used that same binary for metadata and data. Round 1 ran Raft
 first and round 2 ran QuePaxa first. The table gives round 1 / round 2.
@@ -1452,7 +1460,7 @@ receipt checks throughout. These are two development builds.
 
 #### Indexed restore follow-up on macOS arm64, December 21
 
-All [16 matched trials](results/hosted-paired-failover-2026-12-21-restore-macos-arm64.jsonl)
+All [16 matched trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-21-restore-macos-arm64.jsonl)
 passed cold verification with the stripped ReleaseFast executable built at
 `490d1c0143`, SHA-256
 `9b4d9afd5587426fb2b658dfb23d5bc156a86ba53ac4c16dce0cf755cdddbe47`.
@@ -1490,7 +1498,7 @@ response alone does not establish stable tail latency.
 
 #### Peer admission follow-up on macOS arm64, December 21
 
-All [16 trials](results/hosted-paired-failover-2026-12-21-admission-macos-arm64.jsonl)
+All [16 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-21-admission-macos-arm64.jsonl)
 completed on stripped ReleaseFast build `21bcb8676e`, SHA-256
 `07d8356056ac28e046fbf17426bfefe43b2bb6a3e1b08ab7c74a63df4b060c54`.
 This build includes the peer admission fix and predates the SQL upkeep
@@ -1542,7 +1550,7 @@ The driver stopped without retrying either ambiguous increment. Neither
 run established a complete history. These failures remain relevant to
 release qualification.
 
-The [third run](results/hosted-paired-failover-2026-12-21-routing-macos-arm64.jsonl)
+The [third run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-21-routing-macos-arm64.jsonl)
 completed all 16 trials on fresh clusters with unchanged settings.
 The table reports that run alone. Each cell shows round 1 / round 2 with
 Raft first in round 1. The data failure rate counts acknowledged writes.
@@ -1574,7 +1582,7 @@ runs prevent attributing the difference to the routing change alone.
 
 #### Paired ReleaseFast results on macOS arm64, December 21
 
-All [16 trials](results/hosted-paired-failover-2026-12-21-macos-arm64.jsonl)
+All [16 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-21-macos-arm64.jsonl)
 passed the verification above. Both roles and both engines ran one stripped
 executable with SHA-256
 `a52afddc52b391fa4fac62d6883094ae280bafbcaf32391debb3caf42c3af325`.
@@ -1623,7 +1631,7 @@ the compatibility baseline.
 
 #### Paired ReleaseFast results on macOS arm64, December 19
 
-All [16 trials](results/hosted-paired-failover-2026-12-19-macos-arm64.jsonl) passed cold verification with one stripped executable
+All [16 trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-19-macos-arm64.jsonl) passed cold verification with one stripped executable
 (`59b7a2a0edbf0316b39c68214e76873a38ac303415ddcc7ba001b2b8db9d9b35`).
 Each cell gives the two rounds in chronological order. The second round
 ran QuePaxa first. Both engines used the same shared development host.
@@ -1656,7 +1664,7 @@ sampled resource costs establish multi-host capacity.
 
 #### December 19 repeat after the HTTP listener change
 
-A [second 16-trial run](results/hosted-paired-failover-2026-12-19-repeat-macos-arm64.jsonl)
+A [second 16-trial run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-19-repeat-macos-arm64.jsonl)
 used the same profiles and reversed order on the same macOS arm64 host.
 All trials passed cold verification with stripped ReleaseFast executable
 `2c70441511cd2c55cb0c5213ab92f16bdf61f1d5ae97011a2c828b9193a926c1`.
@@ -1686,7 +1694,7 @@ measurements alone do not isolate the cost of that check.
 
 #### Paired ReleaseFast results on macOS arm64, December 18
 
-The [12 individual trials](results/hosted-paired-failover-2026-12-18-macos-arm64.jsonl) used
+The [12 individual trials](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-paired-failover-2026-12-18-macos-arm64.jsonl) used
 one stripped combined executable on a shared development host. The
 [comparison driver](hosted_failover_comparison.py) reversed engine order
 for round two. Each cell lists round one followed by round two.
@@ -1782,7 +1790,7 @@ macOS Debug binaries on a shared workstation. All six trials verified 400
 updates, 400 strong reads, and 16 catalog creates before checking both cold
 majorities. The table shows medians of per-trial results. Data throughput
 counts updates and reads together and excludes catalog operations.
-[Per-trial results and executable digests](results/hosted-stack-metadata-crash-2026-12-12-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-stack-metadata-crash-2026-12-12-macos-arm64.jsonl)
 
 | Stack | Data ops/s | First new update acknowledgment | First new catalog commit | Update p99 | Catalog create p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1820,7 +1828,7 @@ The throughput window includes the metadata outage. Its duration has a large
 effect on a run of only 400 update/read pairs. The faster stack for the
 first cold read changed between trials. A steady-state comparison requires a
 separate run without the crash.
-[Per-trial timings and digests](results/hosted-stack-metadata-crash-2026-12-18-macos-arm64.jsonl)
+[Per-trial timings and digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-stack-metadata-crash-2026-12-18-macos-arm64.jsonl)
 
 #### December 18 steady-state comparison
 
@@ -1840,7 +1848,7 @@ QuePaxa handled 23% and 7% more data operations per second. Raft had lower
 catalog latency at p99 in both pairs. With only 16 catalog samples per trial,
 that percentile is the slowest create. These short single-host runs leave
 sustained throughput and resource use on separate machines open.
-[Steady-state results and digests](results/hosted-stack-indexed-steady-2026-12-18-macos-arm64.jsonl)
+[Steady-state results and digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-stack-indexed-steady-2026-12-18-macos-arm64.jsonl)
 
 #### Public register history across a consensus partition
 
@@ -1877,14 +1885,14 @@ overlapped writes.
 During the partition, Raft returned HTTP 504 and QuePaxa returned
 HTTP 503 for all three strong reads. Both recovered version 17 on a
 cold majority and reached version 25 afterward.
-[Single-writer histories and executable digests](results/hosted-public-register-history-2026-12-15-macos-arm64.jsonl)
+[Single-writer histories and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-register-history-2026-12-15-macos-arm64.jsonl)
 
 Using the same stripped binaries, each two-writer run passed with 25
 acknowledged versions, 59 strong reads, and 18 overlapping pairs of
 writes through different voters. Both cold majorities recovered value 17.
 Both histories ended at value 24 after overlapping writes of values
 24 and 25.
-[Two-writer histories and executable digests](results/hosted-public-concurrent-register-2026-12-15-macos-arm64.jsonl)
+[Two-writer histories and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-concurrent-register-2026-12-15-macos-arm64.jsonl)
 
 Add `--public-read-history-lost-replies` to drop two public write replies.
 The proxy swallows the first reply after the server commits the write.
@@ -1907,7 +1915,7 @@ strong reads, and two writes with lost replies. Both cold majorities
 recovered the committed batch's marker and register value. In a repeat
 QuePaxa run, the cold majority also recovered the value sent during
 the partition. The committed batch's separate marker survived.
-[Lost-reply histories and executable digests](results/hosted-public-register-lost-replies-2026-12-15-macos-arm64.jsonl)
+[Lost-reply histories and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-register-lost-replies-2026-12-15-macos-arm64.jsonl)
 
 The December 18 rerun used the same combined server binary as the
 metadata crash trials. Both 90-operation histories passed. Each voter
@@ -1915,7 +1923,7 @@ rejected the partitioned strong read. Both cold majorities recovered
 marker 26. Raft recovered register value 26 and QuePaxa recovered value
 27 from the second pending write. Each outcome satisfied the observed
 read and write ordering.
-[December 18 histories](results/hosted-public-register-lost-replies-2026-12-18-macos-arm64.jsonl)
+[December 18 histories](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-register-lost-replies-2026-12-18-macos-arm64.jsonl)
 
 #### Indexed inserts during a data writer crash
 
@@ -1947,7 +1955,7 @@ Debug executables on a shared workstation. Each trial issued 256 inserts and
 256 strong reads. The table reports medians of trial measurements, including
 the p99 measured within each trial. Throughput counts acknowledged writes over
 the entire timed run, including the fault and strong reads.
-[Per-trial results and executable digests](results/hosted-stack-writer-crash-2026-12-12-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-stack-writer-crash-2026-12-12-macos-arm64.jsonl)
 
 | Stack | Acknowledged writes/s | First new acknowledgement | Acknowledgement gap | Acknowledged write p99 | Strong read p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1961,7 +1969,7 @@ Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a QuePaxa data voter
 
-The [December 23 stripped Debug runs](results/hosted-quepaxa-disk-full-2026-12-23-debug-macos-arm64.jsonl)
+The [December 23 stripped Debug runs](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-quepaxa-disk-full-2026-12-23-debug-macos-arm64.jsonl)
 on macOS arm64 passed all three data and four metadata cases using a
 separate 256 MiB APFS image for each case. Each data pair recovered a
 count of three after cold restart and accepted another increment. Each
@@ -2072,11 +2080,11 @@ After a second cold restart, both survivors returned both original receipts
 and agreed on the table IDs and descriptions. The Raft follower serves the
 signed receipt read using ReadIndex and the same catalog identity checks as
 the leader.
-[Catalog results and executable digests](results/hosted-metadata-catalog-lost-replies-2026-12-15-macos-arm64.jsonl)
+[Catalog results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-metadata-catalog-lost-replies-2026-12-15-macos-arm64.jsonl)
 
 #### Rolling restarts of the distributed servers
 
-The [December 23 recovery report](results/hosted-recovery-2026-12-23-macos-arm64.json)
+The [December 23 recovery report](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-recovery-2026-12-23-macos-arm64.json)
 records 34 passing cases each for stripped Debug and ReleaseFast builds
 at `09e9e2c6f9` on macOS arm64. Each run used the combined server for both
 roles. The four upgrade cases started on the stripped ReleaseFast binary
@@ -2413,7 +2421,7 @@ Healthy and cold-majority columns report medians of eight per-cluster
 measurements per protocol. Each fault column reports the median of its four
 trials. All 16 clusters recovered all 153 expected rows on every voter.
 The Raft baseline asserted that its asynchronous sender pool was active.
-This was a shared workstation. See the [per-trial results](results/durable-loopback-macos-arm64.jsonl).
+This was a shared workstation. See the [per-trial results](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/durable-loopback-macos-arm64.jsonl).
 
 ### With the native WAL durability boundary
 
@@ -2435,7 +2443,7 @@ include catalog and projection state and any retained WAL. Measuring write
 amplification or long-run disk usage requires additional instrumentation
 and a longer run. All 16 clusters recovered all 153 rows on all three voters.
 The columns use the same per-cluster medians as the earlier comparison.
-[Per-trial results with the native WAL change](results/durable-synced-wal-macos-arm64.jsonl).
+[Per-trial results with the native WAL change](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/durable-synced-wal-macos-arm64.jsonl).
 
 ### Windowed proposal and follower append costs
 
@@ -2488,7 +2496,7 @@ QuePaxa sustained about half of Raft's healthy serial throughput at both sizes.
 The first write after suspending the original proposer took 5–9 ms with QuePaxa
 and 3.5–4.5 s with Raft under this routing policy and election configuration.
 The controller knows which voter it stopped. The timings exclude client failure
-detection and cover a single loopback raw shard. [Per-trial measurements](results/durable-payload-sizes-macos-arm64.jsonl).
+detection and cover a single loopback raw shard. [Per-trial measurements](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/durable-payload-sizes-macos-arm64.jsonl).
 
 ### Shared vote payloads at 4 KiB
 
@@ -2497,7 +2505,7 @@ and shares the bytes across the voter requests. The first comparison used four
 SIGKILL and four SIGSTOP clusters per engine. Median healthy throughput was
 390 writes/s for Raft and 179 for QuePaxa. Across all 16 clusters, each voter
 recovered all 153 acknowledged keys and their exact values.
-[Four-trial results](results/durable-shared-payload-macos-arm64.jsonl).
+[Four-trial results](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/durable-shared-payload-macos-arm64.jsonl).
 
 A second run interleaved the same Raft and QuePaxa candidates with the earlier
 QuePaxa binary from the payload-size trials. Each fault had six trials. Each
@@ -2516,7 +2524,7 @@ QuePaxa binary on healthy throughput six times. The median candidate-to-baseline
 ratio was 0.997, with a range of 0.58–1.83. The reduced WAL read count is
 verified by the first-round replication test. This workload showed no consistent
 throughput improvement. Raft led the candidate on healthy throughput in all
-12 pairs. [WAL read-count test](http_replication_test.zig) · [Interleaved per-cluster measurements](results/durable-quepaxa-builds-macos-arm64.jsonl).
+12 pairs. [WAL read-count test](http_replication_test.zig) · [Interleaved per-cluster measurements](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/durable-quepaxa-builds-macos-arm64.jsonl).
 
 To repeat the three-build comparison, supply a saved baseline replica.
 
@@ -2763,7 +2771,7 @@ compactions. The same build drained a compacted voter and recovered its
 original receipt on a cold successor quorum. The cold bootstrap workload
 verified all 264 retries and conflicting payload rejections with both the
 current and mixed data-voter builds.
-[Hosted results and executable digests](results/hosted-packed-identified-receipts-2026-12-15-macos-arm64.jsonl)
+[Hosted results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-packed-identified-receipts-2026-12-15-macos-arm64.jsonl)
 
 Two earlier stripped loopback trials with eight clients recovered 1,798
 acknowledged traffic increments and 32 subsequent increments. They recorded
@@ -2776,7 +2784,7 @@ automatic compactions and a cold data quorum restart. The first compaction
 took 46.30 s to observe under load, with repeated local writer-admission
 deferrals and a longest acknowledgment gap of 1.29 s. The server reported
 cutover durations of 686 ms and 210 ms for the two generations.
-[Trial results and executable digests](results/hosted-settled-proposals-2026-12-15-macos-arm64.jsonl)
+[Trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-settled-proposals-2026-12-15-macos-arm64.jsonl)
 
 At `80bbb9cda7`, staging used the durable local applied cut and kept the
 committed tail for the WAL rewrite. Two four-client pairs alternated data
@@ -2796,7 +2804,7 @@ deferrals did not recur in these six trials. Every run deferred once for the
 offline peer, finished two automatic compactions, and recovered exact retries
 on a cold quorum. Across the three trials per build, the first server-reported
 cutover took 125–193 ms before and 213–330 ms with the local applied cut.
-[Per-trial results and executable digests](results/hosted-local-compaction-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-local-compaction-2026-12-15-macos-arm64.jsonl)
 
 At `1b2c8854e0`, automatic compaction began retrying an unavailable
 maintenance quorum after one second plus jitter, with exponential backoff
@@ -2808,7 +2816,7 @@ reopen, the baseline took 11.17 and 22.22 s and the new scheduler took
 mismatch. All four trials preserved exact retries across two automatic
 compactions and a cold quorum restart. A separate eight-client run verified
 302 acknowledged writes after two competing compactions formed a cold quorum.
-[Per-trial results and executable digests](results/hosted-compaction-retry-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-compaction-retry-2026-12-15-macos-arm64.jsonl)
 
 A larger trial used 128 documents with 256 KiB of generated payload each.
 With two clients, both the buffered and streaming builds compacted roughly
@@ -2850,7 +2858,7 @@ longest write acknowledgment gap per trial went from 704 ms to 119 ms.
 Both builds encountered snapshot-index deferrals. The first voter's own
 reported cutover was longer in both candidate trials. All four runs preserved
 every acknowledged increment on a cold quorum of the compacted voters.
-[Per-trial results and executable digests](results/hosted-compaction-apply-progress-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-compaction-apply-progress-2026-12-15-macos-arm64.jsonl)
 
 At `857057b5c4`, a data voter selects the compacted generation and resumes
 from its verified WAL state and apply cursor. Cold startup still validates
@@ -2863,7 +2871,7 @@ Median server drain through reopen rose from 200 ms to 361 ms across the
 four cutovers per build. All six trials recovered acknowledged writes on a
 cold quorum, and the scheduled trials also replayed exact receipts.
 Live voter snapshot repair passed with the same candidate binary.
-[Per-trial results and executable digests](results/hosted-compaction-remount-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-compaction-remount-2026-12-15-macos-arm64.jsonl)
 
 Use `--five-voter-replacement` to qualify a live five-voter drain with the same
 stripped binaries. The catalog worker reserves and activates the successor.
@@ -2918,7 +2926,7 @@ trials recovered 269 archived application receipts. Their application
 journal tails held three and four additional receipts respectively.
 The repeated replacement run also recovered all acknowledged writes across
 four successive replacements.
-[Hosted results and executable digests](results/hosted-packed-inherited-receipts-2026-12-15-macos-arm64.jsonl)
+[Hosted results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-packed-inherited-receipts-2026-12-15-macos-arm64.jsonl)
 
 Run `zig build quepaxa-receipt-memory-bench -Doptimize=ReleaseFast -Dstrip=true`
 from `zig/` to measure the heap retained by a cold voter with 65,535 archived
@@ -2929,7 +2937,7 @@ zero WAL reads. The dense representation reduced retained heap from
 retained 18,099,184 bytes on both builds.
 Cold bootstrap, repeated replacement, live compaction, and mixed data
 builds also passed the exact retry checks.
-[Heap measurements and hosted recovery results](results/hosted-dense-receipt-fingerprints-2026-12-15-macos-arm64.jsonl)
+[Heap measurements and hosted recovery results](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-dense-receipt-fingerprints-2026-12-15-macos-arm64.jsonl)
 
 Storing only the first slot in the ordered retry index reduced the same
 fingerprinted workload from 20,623,472 to 18,526,312 bytes on stripped
@@ -3007,7 +3015,7 @@ quorum, including after the repair donor goes offline, both gateways replay
 every live counter’s initial insert and subsequent increments. Each replay
 must return the original JSON response and leave the counter unchanged.
 
-On December 24, the [extended runs](results/hosted-placement-churn-2026-12-24-macos-arm64.jsonl)
+On December 24, the [extended runs](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-placement-churn-2026-12-24-macos-arm64.jsonl)
 passed with 16 and 32 replacements on a shared macOS arm64 machine using
 a stripped Debug server. Four clients issued 56 inserts and 187 increments
 in the first run and 120 inserts and 413 increments in the second. Voter
@@ -3020,7 +3028,7 @@ In two runs with stripped Debug executables on arm64 macOS, the four
 cutovers with concurrent traffic acknowledged 51 increments in total. The
 longest acknowledgment gap per cutover was 578–622 ms. Both runs verified
 all acknowledged increments after the final cold restart.
-[Per-trial results and executable digests](results/hosted-placement-churn-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-placement-churn-2026-12-15-macos-arm64.jsonl)
 
 Use `--repeated-voter-replacement` with the same binaries to replace a
 second voter in that shard. The fixture drains each retiring node through
@@ -3157,7 +3165,7 @@ absent. In two runs with the outcome header, the cutover streams observed
 47 definite preflight rejections, 13 acknowledged commits, six explicit
 aborts, and two inconclusive responses. The cold voters agreed on the
 atomic row pairs for all of them.
-[Per-trial results and executable digests](results/hosted-cross-shard-replacement-2026-12-15-macos-arm64.jsonl)
+[Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-cross-shard-replacement-2026-12-15-macos-arm64.jsonl)
 
 Three earlier runs of the single-drain scenario with stripped production
 binaries on December 11, 2026 verified 183 acknowledged commits and three
@@ -3377,7 +3385,7 @@ Each client creates a distinct research job, follows its HTTP 202 Location, and 
 
 After the last cancellation, the controller kills all three servers, starting with the serving worker. It restarts only the two other servers from their own disks and times their first successful read of the last completed job and their first new HTTP 202. Raft elects its successor. The QuePaxa run supplies the successor and the expected previous assignment generation at startup. The controller rereads all 133 jobs on the surviving majority, checks their identity and cancellation flags, and compares each acknowledged terminal row in full. These recovery times include process startup, routing and job admission. The experiment covers process crashes on one filesystem. [Harness](hosted_agent_comparison.py)
 
-On a shared Apple M4 Max running macOS 27.0.1, all 16 ReleaseSafe clusters completed their timed lifecycles. All 2,048 measured cancellations returned a terminal row. The cold majorities recovered all 2,128 verified rows including the warm-ups and new post-restart jobs. Each table entry is the median of four per-cluster measurements. The latency columns report the median of the four within-trial p99s. [Per-cluster results and executable digest](results/hosted-agents-macos-arm64.jsonl)
+On a shared Apple M4 Max running macOS 27.0.1, all 16 ReleaseSafe clusters completed their timed lifecycles. All 2,048 measured cancellations returned a terminal row. The cold majorities recovered all 2,128 verified rows including the warm-ups and new post-restart jobs. Each table entry is the median of four per-cluster measurements. The latency columns report the median of the four within-trial p99s. [Per-cluster results and executable digest](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-agents-macos-arm64.jsonl)
 
 | Clients | Agent backend | Jobs/s | Create p99 | Read p99 | Cancel p99 | First cold read | First cold create |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -3447,7 +3455,7 @@ python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata --f
 
 ### Native synced append
 
-Four ReleaseSafe pairs at each concurrency interleaved the previous executable from the Raft comparison with the native synced-append candidate. The workload and host were the same. Each row reports medians across four trials. [Per-cluster results and binary digests](results/hosted-agents-synced-append-macos-arm64.jsonl)
+Four ReleaseSafe pairs at each concurrency interleaved the previous executable from the Raft comparison with the native synced-append candidate. The workload and host were the same. Each row reports medians across four trials. [Per-cluster results and binary digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-agents-synced-append-macos-arm64.jsonl)
 
 | Clients | QuePaxa build | Jobs/s | Create p99 | Read p99 | Cancel p99 | First cold create |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -3458,7 +3466,7 @@ Four ReleaseSafe pairs at each concurrency interleaved the previous executable f
 
 The candidate improved throughput by 3.20–3.82× across the eight matched pairs. All 16 clusters recovered all acknowledged rows and cancellations, for 2,128 rows verified. The mixed-version rolling exercise passed with the same two executables. The older cold majority recovered all seven acknowledged jobs, including the exact cancellation written by the newer build.
 
-A fresh Raft comparison used the synced-append executable for both engines. The same 16-cluster workload verified another 2,128 rows on cold majorities. Raft sustained higher median throughput at both concurrency levels. The QuePaxa trials used a preassigned successor, and their first cold job admission took about 1.1 s. [Matched Raft and candidate measurements](results/hosted-agents-synced-append-vs-raft-macos-arm64.jsonl)
+A fresh Raft comparison used the synced-append executable for both engines. The same 16-cluster workload verified another 2,128 rows on cold majorities. Raft sustained higher median throughput at both concurrency levels. The QuePaxa trials used a preassigned successor, and their first cold job admission took about 1.1 s. [Matched Raft and candidate measurements](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-agents-synced-append-vs-raft-macos-arm64.jsonl)
 
 | Clients | Agent backend | Jobs/s | Create p99 | Read p99 | Cancel p99 | First cold create |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -3477,7 +3485,7 @@ Pass `-- --raft-routed` to include a second Raft trial that uses the shared tabl
 
 Pass `-- --rows-per-batch 1 --clients 1 2 4 8 16` to vary the number of concurrent clients targeting one shard. Both fixtures send independent requests to the same replica. Each client sends its next request after the previous one returns. The fixture loads the request bodies before timing and measures through durable local application. Results include per-request p50 and p99 latency, and the trial fails if any request is rejected or any acknowledged document is absent or differs after cold recovery. Use executables with batch-stream support when comparing previous builds in this mode.
 
-Four matched pairs at each batch size compared Raft with the optimistic QuePaxa write path on one shared Apple M4 Max. Each trial measured 96 insert batches followed by 96 update batches. The cold majority recovered all 6,912 documents across the 16 trials. Each table entry is the median of four trial summaries. [Per-cluster results](results/native-rows-applied-predecessor-vs-raft-macos-arm64.jsonl)
+Four matched pairs at each batch size compared Raft with the optimistic QuePaxa write path on one shared Apple M4 Max. Each trial measured 96 insert batches followed by 96 update batches. The cold majority recovered all 6,912 documents across the 16 trials. Each table entry is the median of four trial summaries. [Per-cluster results](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-applied-predecessor-vs-raft-macos-arm64.jsonl)
 
 | Rows per batch | Engine | Inserts/s | Updates/s | Insert batch p50 | Update batch p50 |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -3488,13 +3496,13 @@ Four matched pairs at each batch size compared Raft with the optimistic QuePaxa 
 
 The measured build allowed all QuePaxa voters to try a local predecessor. The process tests found that a backup could begin voting during a partition and return an ambiguous outcome where its prior read quorum would have timed out before dispatch. Limit the optimization to the preferred voter, which was the writer in every measured trial. Backup nodes keep the read-quorum preflight.
 
-A separate interleaved before/after run on QuePaxa recovered another 6,912 documents. The median matched throughput gain was 8.8% for one-row inserts, 2.7% for one-row updates, 5.5% for eight-row inserts and 6.5% for eight-row updates. Two of the 16 operation and batch-size comparisons regressed. [Before/after measurements](results/native-rows-applied-predecessor-before-after-macos-arm64.jsonl)
+A separate interleaved before/after run on QuePaxa recovered another 6,912 documents. The median matched throughput gain was 8.8% for one-row inserts, 2.7% for one-row updates, 5.5% for eight-row inserts and 6.5% for eight-row updates. Two of the 16 operation and batch-size comparisons regressed. [Before/after measurements](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-applied-predecessor-before-after-macos-arm64.jsonl)
 
 #### Paired WAL commits
 
 The preferred proposer persists a new payload with its initial binding. A recorder receiving new content persists that payload and its vote together. Each transaction preserves two logical WAL records with consecutive LSNs. The benchmark verifies one paired append on the preferred writer for each timed write.
 
-Four interleaved trials at each batch size compared the paired WAL with its immediate QuePaxa baseline and the Raft fixture on the shared workstation. The cold majorities verified all 10,368 documents across 24 trials. A separate mixed-version run recovered paired records with the previous executable, applied another update, and reopened the data with the paired-WAL executable. The table reports median rows per second. [Per-trial results and executable digests](results/native-rows-paired-wal-macos-arm64.jsonl)
+Four interleaved trials at each batch size compared the paired WAL with its immediate QuePaxa baseline and the Raft fixture on the shared workstation. The cold majorities verified all 10,368 documents across 24 trials. A separate mixed-version run recovered paired records with the previous executable, applied another update, and reopened the data with the paired-WAL executable. The table reports median rows per second. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-paired-wal-macos-arm64.jsonl)
 
 | Rows per batch | Engine | Inserts/s | Updates/s |
 | ---: | --- | ---: | ---: |
@@ -3509,7 +3517,7 @@ The median matched throughput gain was 13.0% for single-row inserts, 18.8% for s
 
 A separate loopback trace of 32 sequential inserts with the paired WAL recorded a missing-predecessor response from each follower on every slot. The proposer sends the previous decision and retries the vote when a follower reports that gap.
 
-A repeat through the build target verified another 10,368 documents. Median matched throughput gains were 9.6% and 9.1% for single-row inserts and updates, and 15.6% and 16.8% for eight-row inserts and updates. With the paired WAL, QuePaxa handled 227 single-row inserts/s and 214 single-row updates/s. Raft handled 441 and 401 respectively. For eight-row batches, QuePaxa handled 1,602 inserts/s and 1,581 updates/s. Raft handled 2,678 and 2,820 respectively. [Repeat results and executable digests](results/native-rows-paired-wal-repeat-macos-arm64.jsonl)
+A repeat through the build target verified another 10,368 documents. Median matched throughput gains were 9.6% and 9.1% for single-row inserts and updates, and 15.6% and 16.8% for eight-row inserts and updates. With the paired WAL, QuePaxa handled 227 single-row inserts/s and 214 single-row updates/s. Raft handled 441 and 401 respectively. For eight-row batches, QuePaxa handled 1,602 inserts/s and 1,581 updates/s. Raft handled 2,678 and 2,820 respectively. [Repeat results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-paired-wal-repeat-macos-arm64.jsonl)
 
 #### Predecessor digest with the vote
 
@@ -3517,7 +3525,7 @@ A proposer in an ordered epoch attaches the digest of its durable predecessor to
 
 The loopback trace observed 64 missing-predecessor responses on 32 native writes before this change. With the digest attached, all 64 follower votes completed on the first request. A development-only mixed-build trial also recovered the acknowledged updates on a cold majority with one earlier executable.
 
-Six interleaved trials per workload compared the predecessor digest with the paired-WAL build and the same fixed-shard Raft fixture. The cold majorities verified all 15,552 documents across 36 trials. The table reports median rows per second. [Per-trial results and executable digests](results/native-rows-predecessor-digest-macos-arm64.jsonl)
+Six interleaved trials per workload compared the predecessor digest with the paired-WAL build and the same fixed-shard Raft fixture. The cold majorities verified all 15,552 documents across 36 trials. The table reports median rows per second. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-predecessor-digest-macos-arm64.jsonl)
 
 | Rows per batch | Engine | Inserts/s | Updates/s |
 | ---: | --- | ---: | ---: |
@@ -3530,7 +3538,7 @@ Six interleaved trials per workload compared the predecessor digest with the pai
 
 Median matched throughput gains over the paired-WAL baseline were 14.1% for one-row inserts, 13.4% for one-row updates, 9.9% for eight-row inserts, and 15.7% for eight-row updates.
 
-A four-pair repeat verified another 10,368 documents. The repeat's median matched gains were 8.4% for one-row inserts, 6.4% for one-row updates, 9.8% for eight-row inserts, and 11.1% for eight-row updates. Every matched operation and batch size improved in the repeat. [Repeat results and executable digests](results/native-rows-predecessor-digest-repeat-macos-arm64.jsonl)
+A four-pair repeat verified another 10,368 documents. The repeat's median matched gains were 8.4% for one-row inserts, 6.4% for one-row updates, 9.8% for eight-row inserts, and 11.1% for eight-row updates. Every matched operation and batch size improved in the repeat. [Repeat results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-predecessor-digest-repeat-macos-arm64.jsonl)
 
 #### Grouped follower WAL commits
 
@@ -3538,7 +3546,7 @@ A follower that already holds the predecessor payload can commit its decision to
 
 The native row benchmark counts grouped appends on the followers alongside paired appends on the writer. The mixed-version process test also lets the previous executable reopen the follower that persisted grouped records.
 
-Six interleaved trials per workload compared grouped follower commits with the predecessor-digest build and the same Raft fixture. Both followers used a grouped commit for every timed candidate write. The cold majorities verified 15,552 documents across 36 trials. The table reports median rows per second. [Per-trial results and executable digests](results/native-rows-grouped-follower-wal-macos-arm64.jsonl)
+Six interleaved trials per workload compared grouped follower commits with the predecessor-digest build and the same Raft fixture. Both followers used a grouped commit for every timed candidate write. The cold majorities verified 15,552 documents across 36 trials. The table reports median rows per second. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-grouped-follower-wal-macos-arm64.jsonl)
 
 | Rows per batch | Engine | Inserts/s | Updates/s |
 | ---: | --- | ---: | ---: |
@@ -3551,19 +3559,19 @@ Six interleaved trials per workload compared grouped follower commits with the p
 
 Median matched throughput gains were 6.6% for one-row inserts, 10.1% for one-row updates, 7.0% for eight-row inserts, and 14.4% for eight-row updates.
 
-A four-pair repeat verified another 10,368 documents. Both followers again used grouped commits for every timed candidate write. The repeat's median matched gains were 12.5% for one-row inserts, 16.1% for one-row updates, 1.8% for eight-row inserts, and 6.0% for eight-row updates. [Repeat results and executable digests](results/native-rows-grouped-follower-wal-repeat-macos-arm64.jsonl)
+A four-pair repeat verified another 10,368 documents. Both followers again used grouped commits for every timed candidate write. The repeat's median matched gains were 12.5% for one-row inserts, 16.1% for one-row updates, 1.8% for eight-row inserts, and 6.0% for eight-row updates. [Repeat results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-grouped-follower-wal-repeat-macos-arm64.jsonl)
 
 #### Eager proposer vote experiment
 
 The experimental build at `3da2a37e9a` wrote the preferred proposer's payload, binding, and local vote together. All protocol, shard HTTP, WAL, and process recovery tests passed. The benchmark confirmed one grouped proposer append per timed write and verified 15,552 documents on cold majorities across 36 trials.
 
-The six-pair serial run had a median matched change of +2.6% for one-row inserts, −3.7% for one-row updates, −1.7% for eight-row inserts, and −4.4% for eight-row updates. In a separate four-pair run, three independent shards each used one serial client and 96 batches per operation. Aggregate throughput changed by −1.4% for inserts and +2.7% for updates. The experiment was reverted after these measurements. [Serial results and executable digests](results/native-rows-eager-proposer-experiment-macos-arm64.jsonl) [Parallel-shard results](results/native-rows-eager-proposer-parallel-macos-arm64.jsonl)
+The six-pair serial run had a median matched change of +2.6% for one-row inserts, −3.7% for one-row updates, −1.7% for eight-row inserts, and −4.4% for eight-row updates. In a separate four-pair run, three independent shards each used one serial client and 96 batches per operation. Aggregate throughput changed by −1.4% for inserts and +2.7% for updates. The experiment was reverted after these measurements. [Serial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-eager-proposer-experiment-macos-arm64.jsonl) [Parallel-shard results](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-eager-proposer-parallel-macos-arm64.jsonl)
 
 #### First-round payload reuse experiment
 
 The experimental build at `554d5612db` reused admitted payload bytes for a matching first-round binding. A recovered binding with a different digest still loaded its payload from the WAL. The shard HTTP tests exercised both cases. Process recovery passed with homogeneous and mixed executable versions.
 
-Two interleaved, three-replica runs compared the candidate, the grouped follower WAL baseline, and Raft using 96 serial batches per operation. The six-pair run verified 15,552 documents and the four-pair repeat verified 47,232 documents after cold-majority restart. The candidate used grouped proposer appends for all timed writes. The follower counters recorded 384 grouped appends per trial except for one repeat trial that recorded 381. [Six-pair results and executable digests](results/native-rows-borrowed-vote-payload-macos-arm64.jsonl) [Four-pair repeat results](results/native-rows-borrowed-vote-payload-repeat-macos-arm64.jsonl)
+Two interleaved, three-replica runs compared the candidate, the grouped follower WAL baseline, and Raft using 96 serial batches per operation. The six-pair run verified 15,552 documents and the four-pair repeat verified 47,232 documents after cold-majority restart. The candidate used grouped proposer appends for all timed writes. The follower counters recorded 384 grouped appends per trial except for one repeat trial that recorded 381. [Six-pair results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-borrowed-vote-payload-macos-arm64.jsonl) [Four-pair repeat results](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-borrowed-vote-payload-repeat-macos-arm64.jsonl)
 
 | Rows per batch | Six-pair insert change | Six-pair update change | Repeat insert change | Repeat update change |
 | ---: | ---: | ---: | ---: | ---: |
@@ -3575,7 +3583,7 @@ Changes are medians of matched throughput ratios against the grouped follower WA
 
 #### Independent clients on one shard
 
-Two ReleaseSafe pairs at each concurrency ran 96 independent single-row inserts followed by 96 single-row increment transforms per cluster. All 20 trials verified the exact values of 1,920 documents on cold majorities. The workload ran on one shared Apple M4 Max while other builds were active. The table reports the median of the two trial summaries. [Per-trial results and executable digests](results/native-rows-concurrent-clients-macos-arm64.jsonl)
+Two ReleaseSafe pairs at each concurrency ran 96 independent single-row inserts followed by 96 single-row increment transforms per cluster. All 20 trials verified the exact values of 1,920 documents on cold majorities. The workload ran on one shared Apple M4 Max while other builds were active. The table reports the median of the two trial summaries. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-concurrent-clients-macos-arm64.jsonl)
 
 | Clients | QuePaxa inserts/s | QuePaxa updates/s | QuePaxa insert p99 | QuePaxa update p99 | Raft inserts/s | Raft updates/s | Raft insert p99 | Raft update p99 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -3587,13 +3595,13 @@ Two ReleaseSafe pairs at each concurrency ran 96 independent single-row inserts 
 
 QuePaxa throughput peaked at one client, and both write tails grew as clients increased. Each QuePaxa trial recorded 192 grouped proposer appends and 384 grouped follower appends. The counters measure the grouped appends that reached the WAL. Measuring competition before a slot is chosen requires instrumentation at proposal admission. The fixtures still differ in routed admission, so the measured gap covers the two fixture paths as a whole.
 
-A four-pair repeat at one, eight, and sixteen clients verified another 2,304 documents with the same executables. QuePaxa peaked at one client again. At sixteen clients, it handled 113 inserts/s and 137 updates/s, with p99 at 488 ms and 479 ms. The corresponding one-client results were 155 inserts/s and 165 updates/s, with p99 at 59 ms and 20 ms. Raft reached 725 inserts/s and 737 updates/s at sixteen clients. All QuePaxa trials again recorded 192 grouped proposer appends. The follower count was 384 in eleven trials and 381 in one. [Repeat results and executable digests](results/native-rows-concurrent-clients-repeat-macos-arm64.jsonl)
+A four-pair repeat at one, eight, and sixteen clients verified another 2,304 documents with the same executables. QuePaxa peaked at one client again. At sixteen clients, it handled 113 inserts/s and 137 updates/s, with p99 at 488 ms and 479 ms. The corresponding one-client results were 155 inserts/s and 165 updates/s, with p99 at 59 ms and 20 ms. Raft reached 725 inserts/s and 737 updates/s at sixteen clients. All QuePaxa trials again recorded 192 grouped proposer appends. The follower count was 384 in eleven trials and 381 in one. [Repeat results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-concurrent-clients-repeat-macos-arm64.jsonl)
 
 #### Local write queue experiment
 
 The queue gives local callers a turn on the mounted shard before obtaining the predecessor used to admit a write. The caller releases its turn after the requested consensus and local application guarantee. Remote proposals still contend through the consensus protocol.
 
-Four interleaved ReleaseSafe trials per load compared the queue prototype with the earlier QuePaxa binary and the fixed-shard Raft fixture. The 48 trials recovered all 4,608 documents on cold majorities. Each QuePaxa comparison in the table is the median of four matched percentages. [Per-trial results and executable digests](results/native-rows-local-write-queue-experiment-macos-arm64.jsonl)
+Four interleaved ReleaseSafe trials per load compared the queue prototype with the earlier QuePaxa binary and the fixed-shard Raft fixture. The 48 trials recovered all 4,608 documents on cold majorities. Each QuePaxa comparison in the table is the median of four matched percentages. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-local-write-queue-experiment-macos-arm64.jsonl)
 
 | Clients | Insert throughput change | Update throughput change | Insert p99 change | Update p99 change |
 | ---: | ---: | ---: | ---: | ---: |
@@ -3604,17 +3612,17 @@ Four interleaved ReleaseSafe trials per load compared the queue prototype with t
 
 At sixteen clients the queue prototype sustained median rates of 227 inserts/s and 240 updates/s. The paired Raft fixture handled 1,111 inserts/s and 1,114 updates/s. The prototype checked cancellation with the queue mutex held during the final handoff. The code revision moves that callback outside the mutex. The throughput results above are for the prototype.
 
-The revised queue passed process crash recovery and mixed-version native voting and cold recovery against the earlier QuePaxa executable. A four-pair repeat on the revised code recovered all 3,456 documents across 36 trials. At eight clients the median matched throughput gains were 26.0% for inserts and 24.6% for updates, with p99 down 76.8% and 69.8%. At sixteen clients throughput rose 10.6% and 35.4%, with p99 down 61.6% and 75.4%. The single-client throughput changes were +8.5% and +56.8% in the repeat, compared with −8.7% and −1.8% in the prototype run. [Revised queue results and executable digests](results/native-rows-local-write-queue-revised-macos-arm64.jsonl)
+The revised queue passed process crash recovery and mixed-version native voting and cold recovery against the earlier QuePaxa executable. A four-pair repeat on the revised code recovered all 3,456 documents across 36 trials. At eight clients the median matched throughput gains were 26.0% for inserts and 24.6% for updates, with p99 down 76.8% and 69.8%. At sixteen clients throughput rose 10.6% and 35.4%, with p99 down 61.6% and 75.4%. The single-client throughput changes were +8.5% and +56.8% in the repeat, compared with −8.7% and −1.8% in the prototype run. [Revised queue results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-local-write-queue-revised-macos-arm64.jsonl)
 
 #### Serial write diagnostic
 
-Four interleaved pairs on the same QuePaxa executable compared 96 serial raw puts with 96 serial native inserts. The raw fixture uses `create` and `recover` with the `write` and `read` control commands. Each raw row carries a 128-character hexadecimal value. The native path also runs Antfly's table routing, row application, and typed completion journal. Raw puts sustained a median 466 rows/s and native inserts sustained 332 rows/s. All timed rows and the raw warmup rows were verified on cold majorities. The measurements describe whole application paths with different command encoding and storage work. [Probe measurements](results/native-rows-raw-path-probe-macos-arm64.jsonl)
+Four interleaved pairs on the same QuePaxa executable compared 96 serial raw puts with 96 serial native inserts. The raw fixture uses `create` and `recover` with the `write` and `read` control commands. Each raw row carries a 128-character hexadecimal value. The native path also runs Antfly's table routing, row application, and typed completion journal. Raw puts sustained a median 466 rows/s and native inserts sustained 332 rows/s. All timed rows and the raw warmup rows were verified on cold majorities. The measurements describe whole application paths with different command encoding and storage work. [Probe measurements](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-raw-path-probe-macos-arm64.jsonl)
 
 A separate filesystem probe overlapped a typed journal append with staging the temporary checkpoint. It published the checkpoint after the result sync and exercised failures on both sides of the publication. Across six matched 96-record runs it reduced this isolated stage by 13.4%, or 22.5 microseconds per slot. This was a checkpoint-stage experiment using the production result frames and sync primitives.
 
 #### Routed Raft comparison
 
-Four interleaved ReleaseSafe pairs per workload compared the queued QuePaxa build with fixed and routed admission on the same Raft executable. Both Raft modes use the same encoder, proposal lock scope, and durable-apply wait. The routed mode additionally selects the route and validates its structural admission fence against the test catalog. The 48 three-voter trials recovered the exact values of 20,736 documents after cold restart. [Per-trial results and executable digests](results/native-rows-routed-raft-macos-arm64.jsonl)
+Four interleaved ReleaseSafe pairs per workload compared the queued QuePaxa build with fixed and routed admission on the same Raft executable. Both Raft modes use the same encoder, proposal lock scope, and durable-apply wait. The routed mode additionally selects the route and validates its structural admission fence against the test catalog. The 48 three-voter trials recovered the exact values of 20,736 documents after cold restart. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-routed-raft-macos-arm64.jsonl)
 
 | Rows per batch | Clients | Fixed Raft inserts/s | Fixed Raft updates/s | Routed Raft inserts/s | Routed Raft updates/s | QuePaxa inserts/s | QuePaxa updates/s |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -3627,7 +3635,7 @@ Each cell is the median of four trials. The absolute median matched throughput d
 
 #### Batch size at sixteen clients
 
-Four interleaved trials per batch size used the same queued QuePaxa executable with sixteen clients and one shard. A client submitted each preformed batch as one request and waited for durable application. All 16 trials recovered the exact values of 5,760 documents on cold majorities. The p99 values describe the whole batch. [Per-trial results and executable digest](results/native-rows-batch-size-sweep-macos-arm64.jsonl)
+Four interleaved trials per batch size used the same queued QuePaxa executable with sixteen clients and one shard. A client submitted each preformed batch as one request and waited for durable application. All 16 trials recovered the exact values of 5,760 documents on cold majorities. The p99 values describe the whole batch. [Per-trial results and executable digest](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-batch-size-sweep-macos-arm64.jsonl)
 
 | Rows per batch | Inserts/s | Updates/s | Insert p99 | Update p99 |
 | ---: | ---: | ---: | ---: | ---: |
@@ -3642,7 +3650,7 @@ Relative to one-row requests, the median matched throughput multipliers were 1.9
 
 The opt-in mount limit lets a queued proposer share one native command among waiting single-row writes with the same route and distinct keys. The experiment admits simple local tables and uses the earliest caller deadline. Each caller gets a success response after shared durable application. An ordinary transform-only batch can retry its calls individually after a durable `IntentConflict` if the physical owner established that its ordered mutation receipt was absent. The shard projection applies no row changes for those transforms. The certificate occupies checksummed padding in the existing result record. Older readers recover the rejection tag, and older records carry no certificate. A shared put or delete can already have reached the durable shard projection, so the cohort can still report an unknown outcome.
 
-Four interleaved trials per load sent 96 independent inserts and 96 independent increment updates through the candidate with `ANTFLY_TEST_QUEPAXA_LOCAL_BATCH=4`, its prior QuePaxa build, and both Raft fixture modes. The thirty-two trials recovered all 3,072 documents on cold majorities. At sixteen clients the candidate used 49 or 50 proposer slots for 192 requests. The median matched gains were 3.69× on inserts and 3.85× on updates, with p99 down 69.2% and 68.0%. The one-client trials used one slot per request and changed throughput by +1.0% and −1.4%. [Per-trial results and executable digests](results/native-rows-local-batching-experiment-macos-arm64.jsonl)
+Four interleaved trials per load sent 96 independent inserts and 96 independent increment updates through the candidate with `ANTFLY_TEST_QUEPAXA_LOCAL_BATCH=4`, its prior QuePaxa build, and both Raft fixture modes. The thirty-two trials recovered all 3,072 documents on cold majorities. At sixteen clients the candidate used 49 or 50 proposer slots for 192 requests. The median matched gains were 3.69× on inserts and 3.85× on updates, with p99 down 69.2% and 68.0%. The one-client trials used one slot per request and changed throughput by +1.0% and −1.4%. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-local-batching-experiment-macos-arm64.jsonl)
 
 | Sixteen-client path | Inserts/s | Updates/s | Insert p99 | Update p99 |
 | --- | ---: | ---: | ---: | ---: |
@@ -3654,13 +3662,13 @@ The opt-in process test recovered 64 same-key updates and 64 independent inserts
 
 The mixed-version rejection test holds four transaction intents during a wave of 64 independent increments. It verifies that the chosen batch reached the durable journal with a certificate, the four conflicting callers received `IntentConflict`, and the other 60 counters advanced exactly once. A separate insert wave verifies that the rejected shared put publishes no retry certificate and returns the shared unknown outcome. A surviving voter applies the commands with the current executable, then reopens its result journal with the older executable during cold recovery. The HTTP checkpoint suite also verifies that a certified rejection survives a crash between result publication and checkpoint publication.
 
-Two interleaved ReleaseSafe comparisons measured the effect of recording the certificate on uncontended keys at a server-side limit of sixteen. The first comparison ran four matched trials per load with 96 calls per operation. The repeat ran eight matched trials with 192 calls per operation. Across 72 trials, cold majorities verified 11,520 documents. At thirty-two clients, the median matched insert throughput was 2.0% lower in the first run and 5.7% lower in the repeat. The corresponding update results were 7.3% lower and 0.3% higher. At sixteen clients, matched insert throughput was 10.4% and 9.8% higher, and updates were 7.0% and 0.9% higher. [Per-trial results and executable digests](results/native-rows-certified-transform-replay-macos-arm64.jsonl)
+Two interleaved ReleaseSafe comparisons measured the effect of recording the certificate on uncontended keys at a server-side limit of sixteen. The first comparison ran four matched trials per load with 96 calls per operation. The repeat ran eight matched trials with 192 calls per operation. Across 72 trials, cold majorities verified 11,520 documents. At thirty-two clients, the median matched insert throughput was 2.0% lower in the first run and 5.7% lower in the repeat. The corresponding update results were 7.3% lower and 0.3% higher. At sixteen clients, matched insert throughput was 10.4% and 9.8% higher, and updates were 7.0% and 0.9% higher. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-certified-transform-replay-macos-arm64.jsonl)
 
 #### Server-side batch limit sweep
 
 The experimental mount accepts up to sixteen rows per batch and defaults to one. The queue takes only writes that are already waiting, including at the largest limit. The mixed-version process suite with limit sixteen recovered 64 overlapping updates written to separate slots and 64 independent inserts written in eight slots. The crash test withheld both durable follower replies for a full sixteen-row batch and killed the proposer. An older cold majority recovered every row. The crash case can be reproduced with `quepaxa-local-batch-recovery-test -- --local-batch-limit 16 --minimum-cohort-size 16 --previous-binary /path/to/quepaxa-test-replica`.
 
-Four interleaved ReleaseSafe trials per configuration exercised server-side limits of 1, 2, 4, 8, and 16 on the same QuePaxa binary alongside fixed and routed Raft. Each cluster ran on a shared macOS workstation with three voters on loopback. It processed 96 independent one-row inserts followed by 96 one-row increments and verified the final documents after cold restart without the proposer. Across the 112 trials, the cold majorities verified all 10,752 documents. Run `native_row_comparison.py` with `--local-batch-limits 1 2 4 8 16 --clients 1 4 16 32 --rows-per-batch 1 --raft-routed` and the QuePaxa and Raft fixture binaries. [Per-trial results and executable digests](results/native-rows-local-batch-limit-sweep-macos-arm64.jsonl)
+Four interleaved ReleaseSafe trials per configuration exercised server-side limits of 1, 2, 4, 8, and 16 on the same QuePaxa binary alongside fixed and routed Raft. Each cluster ran on a shared macOS workstation with three voters on loopback. It processed 96 independent one-row inserts followed by 96 one-row increments and verified the final documents after cold restart without the proposer. Across the 112 trials, the cold majorities verified all 10,752 documents. Run `native_row_comparison.py` with `--local-batch-limits 1 2 4 8 16 --clients 1 4 16 32 --rows-per-batch 1 --raft-routed` and the QuePaxa and Raft fixture binaries. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-local-batch-limit-sweep-macos-arm64.jsonl)
 
 | Clients | Write path | Inserts/s | Updates/s | Insert p99 | Update p99 | QuePaxa slots per 192 writes |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -3683,11 +3691,11 @@ The default process suite kills the proposer after native application, after pro
 
 Four interleaved ReleaseSafe trials per configuration compared native-first QuePaxa with limit sixteen, the previous projection-first QuePaxa binary, and fixed and routed Raft. Three voters ran on loopback on a shared macOS workstation. The 48 trials recovered 6,144 documents on cold majorities. At thirty-two clients, native-first QuePaxa delivered 2.24× routed Raft insert throughput and 2.25× update throughput. Its median p99 was 17.66 ms for inserts and 13.77 ms for updates, compared with 57.24 ms and 52.93 ms for routed Raft. At one client, it delivered about two-thirds of routed Raft throughput.
 
-Eight matched trials per load then compared both application orders on the same QuePaxa executable using `--compare-native-first`. The 32 trials recovered another 6,144 documents. At sixteen clients, native-first insert throughput was 2.2% lower and update throughput was 5.1% higher. At thirty-two clients, inserts were 1.4% higher and updates were 3.0% lower. [Per-trial results and executable digests](results/native-rows-native-first-macos-arm64.jsonl)
+Eight matched trials per load then compared both application orders on the same QuePaxa executable using `--compare-native-first`. The 32 trials recovered another 6,144 documents. At sixteen clients, native-first insert throughput was 2.2% lower and update throughput was 5.1% higher. At thirty-two clients, inserts were 1.4% higher and updates were 3.0% lower. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-native-first-macos-arm64.jsonl)
 
 #### Native-first batch limit above sixteen
 
-Four interleaved ReleaseSafe trials per configuration compared limits of 16, 24, and 32 on the same native-first QuePaxa executable with fixed and routed Raft. Three voters ran on a shared macOS workstation. At each client count, a trial submitted 512 independent single-row inserts and 512 single-row increments, then checked exact values on the cold majority without the acknowledging proposer. Across the 40 trials, cold majorities verified 20,480 documents. [Per-trial results and executable digests](results/native-rows-native-first-batch32-macos-arm64.jsonl)
+Four interleaved ReleaseSafe trials per configuration compared limits of 16, 24, and 32 on the same native-first QuePaxa executable with fixed and routed Raft. Three voters ran on a shared macOS workstation. At each client count, a trial submitted 512 independent single-row inserts and 512 single-row increments, then checked exact values on the cold majority without the acknowledging proposer. Across the 40 trials, cold majorities verified 20,480 documents. [Per-trial results and executable digests](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/native-rows-native-first-batch32-macos-arm64.jsonl)
 
 | Clients | Write path | Inserts/s | Updates/s | Insert p99 | Update p99 |
 | ---: | --- | ---: | ---: | ---: | ---: |
