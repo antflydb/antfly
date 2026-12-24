@@ -8339,7 +8339,7 @@ pub fn storageOwnerNativeIndexControlJson(
         };
         defer root_scope.deinit();
         root_scope.value.validate() catch return .invalid_argument;
-        const root = @import("antfly_local_sources").storage_db_root_signing_identity.load(handle.alloc, handle.db.backend_runtime.io() orelse std.Options.debug_io, root_scope.value.root_dir) catch |err| return nativeIndexValidationStatus(err);
+        const root = @import("antfly_local_sources").storage_db_root_signing_identity.loadPublic(handle.alloc, handle.db.backend_runtime.io() orelse std.Options.debug_io, root_scope.value.root_dir) catch |err| return nativeIndexValidationStatus(err);
         if (root.root_incarnation != root_scope.value.root_incarnation) return nativeIndexValidationStatus(error.PrivateIndexRootRecoveryRequired);
         var prepared = (if (operation == .release) handle.db.prepareNativeIndexOwnerRelease(parsed.value, context) else handle.db.prepareNativeIndexOwnerCancellationRelease(parsed.value, context)) catch |err| return storageOwnerStatusFromError(err);
         defer prepared.deinit();
@@ -8368,7 +8368,7 @@ pub fn storageOwnerNativeIndexControlJson(
         };
         defer root_scope.deinit();
         root_scope.value.validate() catch return .invalid_argument;
-        const root = @import("antfly_local_sources").storage_db_root_signing_identity.load(handle.alloc, handle.db.backend_runtime.io() orelse std.Options.debug_io, root_scope.value.root_dir) catch |err| return nativeIndexValidationStatus(err);
+        const root = @import("antfly_local_sources").storage_db_root_signing_identity.loadPublic(handle.alloc, handle.db.backend_runtime.io() orelse std.Options.debug_io, root_scope.value.root_dir) catch |err| return nativeIndexValidationStatus(err);
         if (root.root_incarnation != root_scope.value.root_incarnation) return nativeIndexValidationStatus(error.PrivateIndexRootRecoveryRequired);
         var prepared = handle.db.prepareNativeIndexOwnerCancellationCompletion(parsed.value, context) catch |err| return storageOwnerStatusFromError(err);
         defer prepared.deinit();

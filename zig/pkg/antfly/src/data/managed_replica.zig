@@ -2567,7 +2567,7 @@ pub const Replica = struct {
     }
 
     fn admitBootstrapTicket(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest) !BootstrapAdmission {
-        const root = try local.storage_db_root_signing_identity.load(a, io, node.replica_root_dir);
+        const root = try local.storage_db_root_signing_identity.loadPublic(a, io, node.replica_root_dir);
         const identity = request.identity;
         if (node.node_id != identity.node_id or node.store_id != identity.store_id or
             root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))

@@ -11113,7 +11113,8 @@ pub const DataServer = struct {
         const identity = try self.schemaRecoveryIdentity();
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const instance = try source.nativeExecutionInstance();
         const observation = try self.write_source.catalog.sqlRelationBinding(a, .{ .node = registration.node_id }, context.deadline_ns);
         if (observation.record == null or !std.mem.eql(u8, &observation.record.?.instance, &instance)) {
@@ -11431,7 +11432,8 @@ pub const DataServer = struct {
             if (boot.unclean_restart or candidate.table.descriptor.kind != .unlogged) return error.SqlRelationRecoveryIncomplete;
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-            const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+            var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
             const adopted = try source.adoptedRelationBindingForDescriptorAtRoot(a, metadata_group, hidden.group, target.table.name, path, owned.descriptor, before, boot, root, context);
             _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .adopted = adopted } }, root, context);
         } else try self.initializeNativeDescriptor(a, metadata_group, boot, hidden.group, target.table.name, path, owned.descriptor, hidden.plan, context);
@@ -11452,7 +11454,8 @@ pub const DataServer = struct {
         }
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const actual = observed.attempt orelse return error.SqlRelationRecoveryIncomplete;
         if (observed.image_attempt == null or observed.image_attempt.?.boot.generation != boot.generation or !std.mem.eql(u8, &observed.image_attempt.?.boot.instance, &boot.instance)) {
             _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .reserve_empty = .{ .expected = boot, .scope = creation, .table_id = target.table.table_id, .previous = actual } } }, root, context);
@@ -11489,7 +11492,8 @@ pub const DataServer = struct {
         // a logically canceled native directory outside recovery machinery.
         var prepared = try self.liveRuntimeWriteSource().prepareReplicaRetirements(a, &.{.{ .group_id = ref.group, .table_name = target.table.name }});
         defer prepared.deinit();
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         _ = self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .retire_unpublished = .{ .expected = boot, .scope = ref.plan, .table_id = ref.table, .proof_digest = try proof.digest() } } }, root, context) catch |submit_error| {
             const canonical = try self.write_source.catalog.sqlRelationBinding(a, .{ .unpublished_retirement = .{ .scope = ref.plan, .table_id = ref.table } }, context.deadline_ns);
             if (!canonical.unpublished_retirement_committed or canonical.unpublished_retirement == null or !std.mem.eql(u8, &try canonical.unpublished_retirement.?.digest(), &try proof.digest())) return submit_error;
@@ -11515,7 +11519,8 @@ pub const DataServer = struct {
         const observation = self.write_source.catalog.sqlRelationBinding(a, .{ .node = registration.node_id }, context.deadline_ns) catch return null;
         const boot = observation.requireReady() catch return null;
         if (!std.mem.eql(u8, &boot.instance, &native)) return null;
-        const root = @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir) catch return null;
+        var root = @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir) catch return null;
+        defer std.crypto.secureZero(u8, &root.seed);
         const result = self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = (self.schemaRecoveryIdentity() catch return null).metadata_group_id, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = native, .command = .{ .begin_drain = .{ .node_id = registration.node_id, .instance = native } } }, root, context) catch return null;
         return result.record;
     }
@@ -11526,7 +11531,8 @@ pub const DataServer = struct {
         const io = runtime.apiIo() orelse return error.BackendRuntimeIoUnavailable;
         const native = try source.drainRelationHosts();
         if (native.live_owners != 0 or native.opening_owners != 0 or std.mem.allEqual(u8, &native.clean_digest, 0)) return error.SqlRelationRecoveryIncomplete;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = (try self.schemaRecoveryIdentity()).metadata_group_id, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .clean_digest = native.clean_digest, .command = .{ .finish_drain = boot } }, root, .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| deadline.remainingMilliseconds() *| std.time.ns_per_ms });
     }
 
@@ -11746,7 +11752,7 @@ pub const DataServer = struct {
             self.schema_source_recovery_cursor = null;
             return false;
         };
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(self.alloc, io, owner_source.replica_root_dir);
+        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.loadPublic(self.alloc, io, owner_source.replica_root_dir);
         // This node-owned maintenance job may check the original store-root
         // enrollment with the metadata administrator's exact read grant.
         var retirement_context = context;
@@ -12031,7 +12037,8 @@ pub const DataServer = struct {
                 if (native) try self.publishNativeOwnerGroup(group, table, context);
             }
         }
-        const root = try local.storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var root = try local.storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         if (!native and self.snapshot_key_registry.directory != null) {
             self.maintainManagedSourceGrant(a, io, table, control, discovered, root, context) catch |err| switch (err) {
                 error.Canceled, error.DeadlineExceeded => return err,
@@ -22289,7 +22296,8 @@ pub const DataServer = struct {
         var arena = std.heap.ArenaAllocator.init(working.allocator());
         defer arena.deinit();
         const owner_alloc = arena.allocator();
-        const root = try local.storage_db_root_signing_identity.load(owner_alloc, io, self.write_source.replica_root_dir);
+        var root = try local.storage_db_root_signing_identity.load(owner_alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const signer: antfly.public_api.ProvisionedKernelOwnerSource.SchemaPreparationSigner = if (!native_group) raft: {
             const actual = try self.raftLocalOwnerScopeAtRoot(group, request.namespace, before.root_generation, context);
             break :raft .{ .identity = .{ .metadata_incarnation = request.metadata_incarnation, .node_id = actual.reporter.node_id, .store_id = actual.reporter.store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id } };
@@ -22427,7 +22435,8 @@ pub const DataServer = struct {
             errdefer result.deinit();
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-            const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+            var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
             const current_scope = try self.raftIndexLocalScope(group_id, rooted, context);
             result.raft_closed.proof = try permission.value.signRaftClosure(lookup, result.raft_closed.owned.data, current_scope, root);
             const signing_view = permission.value.raft_signing orelse return error.IndexOwnerReceiptChanged;
@@ -22469,7 +22478,8 @@ pub const DataServer = struct {
     fn signRaftIndexConsumption(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, binding: @import("antfly_local_sources").storage_db_relational_index_owner_job.Binding, record: @import("antfly_local_sources").storage_db_relational_index_owner_job.private_claims.SourceStream.Consumption, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/delivery_journal.zig").Consumed {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const proof = try decision.signRaftConsumption(request, binding, record, try self.raftIndexLocalScope(group_id, rooted, context), root);
         var signed = try @import("../metadata/relational_index/delivery_journal.zig").Consumed.fromRecord(record, proof);
         const view = decision.raft_signing orelse return error.IndexOwnerReceiptChanged;
@@ -22497,7 +22507,8 @@ pub const DataServer = struct {
     fn signRaftIndexClaims(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, command: @import("antfly_local_sources").storage_db_relational_index_owner_control.ClaimCommand, outcome: @import("antfly_local_sources").storage_db_relational_index_owner_control.DeliveredClaims, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").SignedClaimDelivery {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
         var signed: @import("../metadata/relational_index/publication.zig").SignedClaimDelivery = .{ .outcome = outcome, .proof = try decision.signRaftClaims(request, command, outcome, scope, root) };
         const view = decision.raft_signing orelse return error.IndexOwnerReceiptChanged;
@@ -22666,12 +22677,13 @@ pub const DataServer = struct {
             defer observed.deinit();
             response.state = observed.value.progress.cancel;
         }
-        const root = local.storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir) catch |err| {
+        var root = local.storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir) catch |err| {
             if (response.state == null) return err;
             response.signing_failure = .identity_unavailable;
             try response.validate(request);
             return .{ .raft_recovery = response };
         };
+        defer std.crypto.secureZero(u8, &root.seed);
         const root_scope: local.storage_db_relational_index_owner_control.AuditRoot = .{ .root_dir = self.write_source.replica_root_dir, .root_incarnation = root.root_incarnation };
         if (grant.retained == .installation) {
             const installed = grant.retained.installation;
@@ -22758,10 +22770,11 @@ pub const DataServer = struct {
                 response.signing_failure = .identity_unavailable;
                 break :signed null;
             };
-            const root = local.storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir) catch {
+            var root = local.storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir) catch {
                 response.signing_failure = .identity_unavailable;
                 break :signed null;
             };
+            defer std.crypto.secureZero(u8, &root.seed);
             const actual = self.raftIndexLocalScopeAtRoot(group_id, grant.identity(), session.rootGeneration(), context) catch |err| {
                 response.signing_failure = if (err == error.IndexOwnerReceiptChanged) .authority_changed else .signing_failed;
                 break :signed null;
@@ -22807,7 +22820,7 @@ pub const DataServer = struct {
         };
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try local.storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        const root = try local.storage_db_root_signing_identity.loadPublic(alloc, io, self.write_source.replica_root_dir);
         const root_scope: local.storage_db_relational_index_owner_control.AuditRoot = .{ .root_dir = self.write_source.replica_root_dir, .root_incarnation = root.root_incarnation };
         var observed = try session.audit(alloc, validation, root_scope, false);
         defer observed.deinit();
@@ -22894,10 +22907,11 @@ pub const DataServer = struct {
                 response.signing_failure = .identity_unavailable;
                 break :signed null;
             };
-            const root = local.storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir) catch {
+            var root = local.storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir) catch {
                 response.signing_failure = .identity_unavailable;
                 break :signed null;
             };
+            defer std.crypto.secureZero(u8, &root.seed);
             const actual = self.raftIndexLocalScopeAtRoot(group_id, identity, root_generation, context) catch {
                 response.signing_failure = .authority_changed;
                 break :signed null;
@@ -22924,7 +22938,8 @@ pub const DataServer = struct {
         const input: contract.LifecycleRequest = if (request.operation == .install) .{ .install = .{ .intent = try permission.raftInstallationIntent(lookup, rooted.observation.binding orelse return error.PrivateIndexRootRecoveryRequired), .budget = request.build_budget orelse .{} } } else .{ .release = try permission.raftReleaseIntent(lookup) };
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try local.storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        var root = try local.storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const root_scope: local.storage_db_relational_index_owner_control.AuditRoot = .{ .root_dir = self.write_source.replica_root_dir, .root_incarnation = root.root_incarnation };
         var prepared = try session.lifecycle(alloc, input, true, if (input == .install) root_scope else null);
         defer prepared.deinit();
@@ -22970,7 +22985,8 @@ pub const DataServer = struct {
     fn signRaftIndexValidation(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, permission: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, lookup: @import("../metadata/relational_index/publication.zig").OwnerRequest, audited: @import("antfly_local_sources").storage_db_relational_index_raft_contract.AuditProgress, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !@import("../metadata/relational_index/publication.zig").Ack {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const ack = permission.signRaftValidation(lookup, audited, audited.outcome.audit.physical_root_incarnation, try self.raftIndexLocalScope(group_id, rooted, context), root);
         return self.finishRaftIndexAck(alloc, io, permission.raft_signing, ack);
     }
@@ -22981,7 +22997,8 @@ pub const DataServer = struct {
         request.raft_reporter = .{ .node_id = registration.node_id, .store_id = registration.store_id };
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
         const ack = decision.signRaftControl(request, rooted.observation, scope, root);
         return self.finishRaftIndexAck(alloc, io, decision.raft_signing, ack);
@@ -23011,7 +23028,8 @@ pub const DataServer = struct {
     fn signRaftIndexSource(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, decision: *const @import("../metadata/relational_index/publication.zig").OwnerDecision, request: @import("../metadata/relational_index/publication.zig").OwnerRequest, result: *antfly.public_api.relational_index_owner_execution.RaftSourceResult, rooted: antfly.public_api.ProvisionedKernelOwnerSource.RootedRaftIndexOwnerObservation, context: antfly.public_api.operation.RequestContext) !void {
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const scope = try self.raftIndexLocalScope(group_id, rooted, context);
         result.signed_source = try decision.signRaftSource(request, result.wire.value, scope, root);
         const view = try decision.raftSigningView(request);
@@ -23077,10 +23095,11 @@ pub const DataServer = struct {
         };
         // Only load the existing physical-root key. Creating a replacement
         // after applying an effect could attest it under a different root.
-        const root = @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir) catch {
+        var root = @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir) catch {
             result.signingFailed(.identity_unavailable);
             return;
         };
+        defer std.crypto.secureZero(u8, &root.seed);
         const reporter = self.reporterIncarnation() catch {
             result.signingFailed(.identity_unavailable);
             return;
@@ -34593,9 +34612,9 @@ pub const DataServer = struct {
         // never permission to generate a replacement under the same UUID.
         const known_key = pinned != null or (if (previous) |record| !std.mem.allEqual(u8, &record.replica_root_public_key, 0) else false);
         const root = if (known_key)
-            try signing.load(self.alloc, io, self.write_source.replica_root_dir)
+            try signing.loadPublic(self.alloc, io, self.write_source.replica_root_dir)
         else
-            try signing.loadOrCreate(self.alloc, io, self.write_source.replica_root_dir);
+            try signing.loadOrCreatePublic(self.alloc, io, self.write_source.replica_root_dir);
         if (root.root_incarnation != binding.root_incarnation) return error.StoreRootEnrollmentChanged;
         try validatePreviousStoreRootSigning(previous, root.root_incarnation, root.public_key, true);
         if (pinned) |request| {
@@ -34641,7 +34660,8 @@ pub const DataServer = struct {
             return error.StoreRootEnrollmentChanged;
         defer std.crypto.secureZero(u8, &pq.seed);
         if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.StoreRootEnrollmentChanged;
-        const root = try signing.load(self.alloc, io, self.write_source.replica_root_dir);
+        var root = try signing.load(self.alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         lockAtomic(&self.reporter_incarnation_mutex);
         defer self.reporter_incarnation_mutex.unlock();
         const pinned = self.native_reporter_registration orelse return error.StoreRegistrationRequired;
@@ -34744,7 +34764,8 @@ pub const DataServer = struct {
         }
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         diagnostic.stage = .actual_initializer;
         const proof = try source.initializedRelationBindingForDescriptorAtRoot(a, metadata_group, group, table, path, descriptor, scope, boot, root, context);
         diagnostic.stage = .sign_request;
@@ -35319,7 +35340,8 @@ pub const DataServer = struct {
         defer antfly.metadata.table_manager.freeRuntimeGroupStatusReport(a, report);
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try local.storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var root = try local.storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         const signed = try self.attestNativeBinding(a, source, .{
             .metadata_group_id = proof.metadata_group_id,
             .identity = proof.boot.identity,
@@ -36972,7 +36994,7 @@ pub const DataServer = struct {
         const remote = self.remote_metadata orelse return error.MissingMetadataApi;
         const apply = self.data_raft_apply orelse return error.BackendRuntimeUnavailable;
         const projection = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-        const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, host.io, root);
+        const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.loadPublic(a, host.io, root);
         var it = desired.iterator();
         while (it.next()) |entry| {
             const id = entry.key_ptr;
@@ -37472,7 +37494,7 @@ pub const DataServer = struct {
         const successor = @import("../metadata/quepaxa_successor_plan.zig");
         const group = plan.group;
         const root = self.write_source.replica_root_dir;
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(tmp, host.io, root);
+        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.loadPublic(tmp, host.io, root);
         const local_root: placement.Genesis.Member = .{
             .node_id = registration.node_id,
             .store_id = registration.store_id,
@@ -37721,18 +37743,20 @@ pub const DataServer = struct {
         if (try binding.applicationId() != plan.source_application) return error.WrongHandoffApplication;
         const readiness = @import("../replication/return_readiness.zig");
         const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-        const pending: ?struct { store: *const antfly.metadata.StoreRecord, physical: signing.State } = if (!local_placement) blk: {
+        var pending: ?struct { store: *const antfly.metadata.StoreRecord, physical: signing.State } = if (!local_placement) blk: {
             const staging = @import("native_raft_return.zig");
             const store = try staging.prepublicationStore(&snapshot, table, plan, registration.node_id, registration.store_id);
             if (store.replica_root_incarnation == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0))
                 return error.WrongReplicaRoot;
             const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-            const physical = try signing.load(self.alloc, io, self.write_source.replica_root_dir);
+            var physical = try signing.load(self.alloc, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &physical.seed);
             if (physical.root_incarnation != store.replica_root_incarnation or
                 !std.mem.eql(u8, &physical.public_key, &store.replica_root_public_key))
                 return error.WrongReplicaRoot;
             break :blk .{ .store = store, .physical = physical };
         } else null;
+        defer if (pending) |*target| std.crypto.secureZero(u8, &target.physical.seed);
 
         _ = try self.ensureKernelOwnerSource();
         const apply = self.data_raft_apply orelse return error.StorageKernelSnapshotUnavailable;
@@ -37748,7 +37772,7 @@ pub const DataServer = struct {
         };
         defer state.deinit();
 
-        const destination = pending orelse return null;
+        const destination = if (pending) |*target| target else return null;
         if (!state.atNativeReturnCut(plan.cut)) return error.ConflictingReturnReadiness;
         const root_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
         var pq = (try signing.loadPqIdentity(self.alloc, root_io, self.write_source.replica_root_dir, destination.physical.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;

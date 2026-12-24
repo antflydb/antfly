@@ -43,6 +43,26 @@ const lock_name = "root_signing_identity.checkpoint.lock";
 const magic = "AFROOTS1";
 const encoded_len = magic.len + 4 + 16 + 32 + 32 + 4;
 
+/// A validated physical identity for admission and recovery checks.
+pub const PublicIdentity = struct {
+    root_incarnation: u128,
+    public_key: [32]u8,
+};
+
+pub fn loadPublic(alloc: Allocator, io: std.Io, root_dir: []const u8) !PublicIdentity {
+    return readPublic(load, alloc, io, root_dir);
+}
+
+pub fn loadOrCreatePublic(alloc: Allocator, io: std.Io, root_dir: []const u8) !PublicIdentity {
+    return readPublic(loadOrCreate, alloc, io, root_dir);
+}
+
+fn readPublic(comptime loader: anytype, alloc: Allocator, io: std.Io, root_dir: []const u8) !PublicIdentity {
+    var state = try loader(alloc, io, root_dir);
+    defer std.crypto.secureZero(u8, &state.seed);
+    return .{ .root_incarnation = state.root_incarnation, .public_key = state.public_key };
+}
+
 pub const State = struct {
     root_incarnation: u128,
     seed: [32]u8,
@@ -324,7 +344,10 @@ test "root signing identity survives reopen, rotates with root, and rejects corr
     defer alloc.free(first_path);
     const second_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/signing-b", .{tmp.sub_path});
     defer alloc.free(second_path);
+    const public = try loadOrCreatePublic(alloc, std.testing.io, first_path);
     const first = try loadOrCreate(alloc, std.testing.io, first_path);
+    try std.testing.expectEqualDeep(PublicIdentity{ .root_incarnation = first.root_incarnation, .public_key = first.public_key }, public);
+    try std.testing.expectEqualDeep(public, try loadPublic(alloc, std.testing.io, first_path));
     const checkpoint = try checkpointPathAlloc(alloc, first_path);
     defer alloc.free(checkpoint);
     const competing = try newState(.ed25519, std.testing.io, first.root_incarnation);
@@ -376,6 +399,8 @@ test "root signing identity refuses a world-readable restored checkpoint" {
     defer alloc.free(checkpoint);
     try std.Io.Dir.cwd().setFilePermissions(std.testing.io, checkpoint, @fromBackingInt(0o644), .{});
     try std.testing.expectError(error.InsecureRootSigningIdentity, load(alloc, std.testing.io, path));
+    try std.testing.expectError(error.InsecureRootSigningIdentity, loadPublic(alloc, std.testing.io, path));
+    try std.testing.expectError(error.InsecureRootSigningIdentity, loadOrCreatePublic(alloc, std.testing.io, path));
 }
 
 test "root signing identity refuses a symlinked checkpoint" {
