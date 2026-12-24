@@ -92,7 +92,7 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 150 reports physical ownership of the serving vector WAL.
 // Version 151 includes dense map, residency, scratch and allocator counters.
 // Version 152 includes working memory and per-slice live demand.
-pub const abi_version: u32 = 152;
+pub const abi_version: u32 = 153;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -404,11 +404,15 @@ pub const ContextMetricsResult = extern struct {
     scratch_spills: [3]u64 = @splat(0),
     file_pressured: u64 = 0,
     file_faults: u64 = 0,
+    pressure_events: [20]u64 = @splat(0),
+    admission_level: u64 = 0,
     file_refaults: u64 = 0,
     posting_blobs: u64 = 0,
     posting_roots: u64 = 0,
     posting_overlays: u64 = 0,
     posting_superseded: u64 = 0,
+    probe_origins: [16]u64 = @splat(0),
+    origin_missed: u64 = 0,
     probe_sizes: [3]u64 = @splat(0),
     probe_idle_resident: u64 = 0,
     resource_slices: [context_resource_slice_capacity]ContextResourceBudgetStats = @splat(ContextResourceBudgetStats{}),

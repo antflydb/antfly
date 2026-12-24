@@ -2017,6 +2017,12 @@ fn interactiveReplay(runtime: *DerivedRuntime, worker: *Worker, window: WorkerRe
 }
 
 fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker, window: WorkerReplayWindow) !derived_worker.CatchUpStats {
+    const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(switch (worker.kind.kind) {
+        .dense_vector => .dense_replay,
+        .full_text => .text_replay,
+        else => .other,
+    });
+    defer saved_origin.leave();
     const policy = window.policy;
     const interactive = interactiveReplay(runtime, worker, window);
     const quantum = @import("replay_quantum.zig").quantum(policy.max_chunk_bytes, window.max_windows, interactive, window.forced);

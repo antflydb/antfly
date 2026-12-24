@@ -634,6 +634,7 @@ pub const FileCachePressure = struct {
     major: u64,
     refault: u64,
     stalled_us: u64,
+    io_us: u64 = 0,
 };
 
 fn pressureNumber(text: []const u8, key: []const u8) ?u64 {
@@ -655,7 +656,7 @@ fn pressureNumber(text: []const u8, key: []const u8) ?u64 {
 /// Use leaf-cgroup PSI and fault counters only. A container may inherit
 /// a VM limit and report "max". In that case the manager supplies its own
 /// anonymous memory threshold rather than treating the host as a cgroup.
-pub fn fileCachePressure() ?FileCachePressure {
+pub fn fileCachePressure(include_io: bool) ?FileCachePressure {
     if (builtin.os.tag != .linux) return null;
     var member: [4096]u8 = undefined;
     const path = parseCgroupPaths(readSmallLinuxFile("/proc/self/cgroup", &member) orelse return null).v2 orelse return null;
@@ -680,7 +681,11 @@ pub fn fileCachePressure() ?FileCachePressure {
             else => unreachable,
         }
     }
-    return .{ .current = values[1], .limit = values[0], .major = values[2], .refault = values[3], .stalled_us = values[4] };
+    const io_us = if (include_io) blk: {
+        const file = std.fmt.bufPrint(&name_buf, "{s}/io.pressure", .{dir}) catch break :blk 0;
+        break :blk pressureNumber(readSmallLinuxFile(file, &data) orelse break :blk 0, "some") orelse 0;
+    } else 0;
+    return .{ .current = values[1], .limit = values[0], .major = values[2], .refault = values[3], .stalled_us = values[4], .io_us = io_us };
 }
 
 test "lifetime pressure parses file refaults and cumulative stalls only" {

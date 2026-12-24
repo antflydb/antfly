@@ -19410,6 +19410,8 @@ fn searchDenseInternalScoped(
     profile: *DenseSearchProfile,
     include_hbc_profile: bool,
 ) !types.SearchResult {
+    const saved_origin = @import("../../linked_allocation_probe.zig").Probe.enter(.query);
+    defer saved_origin.leave();
     resetLastSortRejectionDiagnostic();
     try rejectApproximateSortPageOptions(req);
     const total_start = platform_time.monotonicNs();

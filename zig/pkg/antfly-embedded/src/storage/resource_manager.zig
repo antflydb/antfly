@@ -599,6 +599,8 @@ pub const Stats = struct {
     posting_roots: u64 = 0,
     posting_overlays: u64 = 0,
     posting_superseded: u64 = 0,
+    probe_origins: [16]u64 = @splat(0),
+    origin_missed: u64 = 0,
     probe_sizes: [3]u64 = @splat(0),
     lifetime: Lifetime.Snapshot = .{},
     ordinal_forward: u64 = 0,
@@ -2195,17 +2197,22 @@ pub const ResourceManager = struct {
     const read_trim_step = 2 * 1024 * 1024;
     const read_trim_attempts = 3;
 
+    fn trimBlocker(self: *const ResourceManager, epoch: u64) ?Lifetime.Event {
+        if (self.physical_maintenance_stopping.load(.acquire)) return .trim_busy;
+        if (self.storage_io.readPressure()) return .trim_io;
+        if (self.foreground_write_sessions.load(.acquire) != 0 or
+            self.foreground_write_quiet_until_ns.load(.acquire) != epoch) return .trim_recent_write;
+        if (self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0) return .trim_replay;
+        return null;
+    }
+
     fn readTrimBlocked(self: *const ResourceManager, epoch: u64) bool {
-        return self.physical_maintenance_stopping.load(.acquire) or
-            self.storage_io.readPressure() or
-            self.foreground_write_sessions.load(.acquire) != 0 or
-            self.foreground_write_quiet_until_ns.load(.acquire) != epoch or
-            self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0;
+        return self.trimBlocker(epoch) != null;
     }
 
     fn filePressureSample(self: *ResourceManager) ?@import("antfly_platform").process_memory.FileCachePressure {
         const proc = @import("antfly_platform").process_memory;
-        const sample = proc.fileCachePressure() orelse return null;
+        const sample = proc.fileCachePressure(self.lifetimes.io_signal) orelse return null;
         if (sample.limit != 0) return sample;
         const memory = proc.snapshot();
         if (!memory.available) return null;
@@ -2215,16 +2222,20 @@ pub const ResourceManager = struct {
         return Lifetime.withBudget(sample, memory.anonymous_bytes, soft);
     }
 
+    pub fn monitorFilePressure(self: *const ResourceManager) bool {
+        return self.file_pressure or self.lifetimes.io_signal or self.lifetimes.adaptive_blocks or self.lifetimes.flex_windows;
+    }
+
     pub fn trimDuringQueries(self: *ResourceManager) u64 {
-        if (!self.post_ingest_reclaim) return 0;
         const now = self.quietWindowNowNs();
         // File reads belong to maintenance, outside admission and ledger
         // locks. A shared manager samples once across all indexes.
-        if (self.file_pressure and self.file_lock.tryLock()) {
+        if (self.monitorFilePressure() and self.file_lock.tryLock()) {
             defer self.file_lock.unlock();
             if (now -| self.file_monitor.at >= std.time.ns_per_s)
                 self.file_monitor.observe(&self.lifetimes, now, self.filePressureSample());
         }
+        if (!self.post_ingest_reclaim) return 0;
         if (self.rss_trim or self.file_pressure) {
             const released = self.trimForAnonymousAt(now, null);
             if (released != 0) return released;
@@ -2240,15 +2251,19 @@ pub const ResourceManager = struct {
     // batches, until anonymous RSS falls below the low watermark.
     fn trimForAnonymousAt(self: *ResourceManager, now: u64, injected_anon: ?u64) u64 {
         const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
-        if (now -| epoch < trim_idle_ns or self.readTrimBlocked(epoch) or
-            now < self.trim_resume_ns.load(.acquire) or !self.trim_lock.tryLock()) return 0;
+        const ledger = &self.lifetimes;
+        if (now -| epoch < trim_idle_ns) return ledger.skip(.trim_recent_write);
+        if (self.trimBlocker(epoch)) |reason| return ledger.skip(reason);
+        if (now < self.trim_resume_ns.load(.acquire)) return ledger.skip(.trim_paced);
+        if (!self.trim_lock.tryLock()) return ledger.skip(.trim_busy);
         defer self.trim_lock.unlock();
-        if (now < self.rss_next_ns or self.readTrimBlocked(epoch)) return 0;
+        if (now < self.rss_next_ns) return ledger.skip(.trim_paced);
+        if (self.trimBlocker(epoch)) |reason| return ledger.skip(reason);
         self.rss_next_ns = now +| std.time.ns_per_s;
         const anonymous = injected_anon orelse blk: {
-            if (builtin.os.tag != .linux) return 0;
+            if (builtin.os.tag != .linux) return ledger.skip(.unavailable);
             const proc = @import("antfly_platform").process_memory.snapshot();
-            if (!proc.available or proc.anonymous_bytes == 0) return 0;
+            if (!proc.available or proc.anonymous_bytes == 0) return ledger.skip(.unavailable);
             break :blk proc.anonymous_bytes;
         };
         lockAtomic(&self.mutex);
@@ -2256,7 +2271,7 @@ pub const ResourceManager = struct {
         const cache_soft = self.slices[sliceIndex(.lsm_block_table_cache)].budget.soft_limit_bytes;
         const debt = self.readTrimDebtLocked();
         self.mutex.unlock();
-        if (soft == 0 or cache_soft == 0) return 0;
+        if (soft == 0 or cache_soft == 0) return ledger.skip(.trim_budget);
         const pressure = self.file_pressure and self.lifetimes.pressured.load(.monotonic);
         // File pressure permits an earlier release of cold blocks only.
         // A file-only experiment never silently enables RSS-only trimming.
@@ -2264,15 +2279,15 @@ pub const ResourceManager = struct {
         if (anonymous <= target or (self.file_pressure and !pressure and !self.rss_trim)) {
             self.rss_left = 0;
             if (anonymous <= soft - soft / 8 or (!self.rss_trim and !pressure)) self.rss_armed = true;
-            return 0;
+            return ledger.skip(.trim_below);
         }
-        if (debt == 0) return 0;
+        if (debt == 0) return ledger.skip(.trim_below);
         if (self.rss_armed) {
             self.rss_armed = false;
             self.rss_left = @min(debt, cache_soft / 8);
             self.rss_misses = 0;
         }
-        if (self.rss_left == 0) return 0;
+        if (self.rss_left == 0) return ledger.skip(.trim_budget);
         var calls: u8 = read_trim_step / trim_chunk_bytes;
         const freed = self.reclaimToTarget(.lsm_block_table_cache, 0, .{
             .epoch = epoch,
@@ -2287,6 +2302,7 @@ pub const ResourceManager = struct {
             self.rss_misses += 1;
             if (self.rss_misses == read_trim_attempts) self.rss_left = 0;
         }
+        ledger.observeEvent(if (freed == 0) .trim_miss else .trim_released);
         return freed;
     }
 

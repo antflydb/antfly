@@ -326,6 +326,10 @@ const Sample = struct {
     text_mapped: u64 = 0,
     text_segments: u64 = 0,
     reclaimed: u64 = 0,
+    smaller_windows: u64 = 0,
+    transient_scan: u64 = 0,
+    transient_first: u64 = 0,
+    admitted_second: u64 = 0,
     trim_pending: bool = false,
     search_us: ?u64 = null,
     self_rank: ?usize = null,
@@ -382,6 +386,7 @@ const Fixture = struct {
     fn sample(self: Fixture, db: anytype, cycle: usize, phase: []const u8, search: ?Search) !void {
         const text_stats = db.snapshotTextMemoryAttributionStats();
         const source = db.sourceVectorStats() catch null;
+        const Event = @import("../resource_manager.zig").Lifetime.Event;
         const stats = self.manager.snapshot();
         var point: Sample = .{
             .scratch_current = stats.lifetime.current,
@@ -418,6 +423,10 @@ const Fixture = struct {
             .text_mapped = text_stats.text_mmap_segment_bytes,
             .text_segments = text_stats.text_segments,
             .reclaimed = stats.reclaimed_bytes,
+            .smaller_windows = stats.lifetime.events[@backingInt(Event.smaller_window)],
+            .transient_scan = stats.lifetime.events[@backingInt(Event.transient_scan)],
+            .transient_first = stats.lifetime.events[@backingInt(Event.transient_first)],
+            .admitted_second = stats.lifetime.events[@backingInt(Event.reuse)],
             .trim_pending = self.manager.nextTrimDelayNs() != null,
             .search_us = if (search) |s| s.us else null,
             .self_rank = if (search) |s| s.rank else null,
@@ -669,6 +678,13 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     try initial.emit(&counter);
     {
         var manager = Manager.init(.{});
+        // Diagnostic only. The flags still independently control admission
+        // and replay sizing. Keep this synthetic signal out of server code.
+        if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PRESSURED")) {
+            manager.lifetimes.limit = 8 * 1024 * 1024;
+            manager.lifetimes.pressured.store(true, .monotonic);
+            manager.lifetimes.admission_level.store(4, .monotonic);
+        }
         manager.serving_wal.pool_enabled = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_WAL_POOL");
         defer manager.deinit(a);
         var cache = Cache.init(a, 16 * 1024 * 1024);

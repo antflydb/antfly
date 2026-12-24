@@ -255,9 +255,15 @@ def site_totals(lines, cycles):
 
 
 SCRATCH_DOMAINS = ("construction", "checkpoint", "query")
-SCRATCH_ARMS = ("control", *SCRATCH_DOMAINS, "phase")
+PRESSURE_ARMS = ("pressured", "admission", "windows", "combined")
+PRESSURE_KEYS = {
+    "ANTFLY_EXPERIMENT_" + k
+    for k in ("FILE_PRESSURE", "IO_PRESSURE", "TRANSIENT_ADMISSION", "FLEX_REPLAY")
+}
+SCRATCH_ARMS = ("control", *SCRATCH_DOMAINS, "phase", *PRESSURE_ARMS)
 SCRATCH_KEYS = {
-    arm: "ANTFLY_EXPERIMENT_" + arm.upper() + "_SCRATCH" for arm in SCRATCH_ARMS[1:]
+    arm: "ANTFLY_EXPERIMENT_" + arm.upper() + "_SCRATCH"
+    for arm in (*SCRATCH_DOMAINS, "phase")
 }
 
 
@@ -265,8 +271,16 @@ def scratch_environment(base, arm):
     if arm is None:
         return base
     # Keep every other setting identical and remove inherited phase overrides.
-    env = {k: v for k, v in base.items() if k not in SCRATCH_KEYS.values()}
-    if arm != "control":
+    excluded = set(SCRATCH_KEYS.values()) | PRESSURE_KEYS | {PREFIX + "PRESSURED"}
+    env = {k: v for k, v in base.items() if k not in excluded}
+    if arm in PRESSURE_ARMS:
+        env[PREFIX + "PRESSURED"] = "1"
+        env[SCRATCH_KEYS["phase"]] = "1"
+        if arm in ("admission", "combined"):
+            env["ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION"] = "1"
+        if arm in ("windows", "combined"):
+            env["ANTFLY_EXPERIMENT_FLEX_REPLAY"] = "1"
+    elif arm != "control":
         env[SCRATCH_KEYS[arm]] = "1"
     return env
 
@@ -277,12 +291,23 @@ def scratch_coverage(arm, scratch):
     counts = scratch["scratch_admitted"][-1]
     result = {}
     for domain, admitted in zip(SCRATCH_DOMAINS, counts, strict=True):
-        if arm not in ("phase", domain):
+        if arm not in ("phase", domain, *PRESSURE_ARMS):
             if admitted:
                 raise ValueError("unexpected scratch activation in " + arm)
         else:
             result[domain] = "admitted" if admitted else "unexercised"
     return result
+
+
+def pressure_counts(samples):
+    # Do not count the zero-valued post-close sample as an inactive treatment.
+    keys = ("smaller_windows", "transient_scan", "transient_first", "admitted_second")
+    rows = [s for s in samples if s["phase"] in ("idle", "fixed_paired", "resumed")]
+    if not rows or not all(all(key in s for key in keys) for s in rows):
+        raise ValueError("missing pressure counters")
+    if any(type(s[k]) is not int or s[k] < 0 for s in rows for k in keys):
+        raise ValueError("invalid pressure counter")
+    return {key: max(s[key] for s in rows) for key in keys}
 
 
 def check_capacity(total, free):
@@ -435,12 +460,17 @@ def main():
                         "CHECKPOINT_SCRATCH",
                         "QUERY_SCRATCH",
                         "FILE_PRESSURE",
+                        "IO_PRESSURE",
+                        "TRANSIENT_ADMISSION",
+                        "FLEX_REPLAY",
                     )
                 }
             }
         if arm is not None:
             summary["scratch_arm"] = arm
             summary["scratch_coverage"] = scratch_coverage(arm, scratch)
+        if arm in PRESSURE_ARMS:
+            summary["synthetic_pressure"] = pressure_counts(samples)
         summary["elapsed_ms"] = elapsed_ms
         if "WAL_POOL" in config and not any(summary["idle"]["serving_wal_pool"]):
             raise ValueError("no large WAL batch exercised the pool")

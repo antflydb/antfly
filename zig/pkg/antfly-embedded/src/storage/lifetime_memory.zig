@@ -45,7 +45,34 @@ const Usage = struct {
     spills: Atomic = .init(0),
 };
 
+pub const Event = enum {
+    high_memory,
+    high_io,
+    low_occupancy,
+    no_stall,
+    low_faults,
+    unavailable,
+    transient_scan,
+    transient_first,
+    reuse,
+    ramp_admit,
+    trim_busy,
+    trim_recent_write,
+    trim_replay,
+    trim_io,
+    trim_paced,
+    trim_below,
+    trim_budget,
+    trim_miss,
+    trim_released,
+    smaller_window,
+};
+pub const event_names = std.meta.fieldNames(Event);
+pub const events_len = event_names.len;
+
 pub const Snapshot = extern struct {
+    events: [events_len]u64 = @splat(0),
+    admission_level: u64 = 0,
     current: [3]u64 = @splat(0),
     peak: [3]u64 = @splat(0),
     acquired: [3]u64 = @splat(0),
@@ -57,6 +84,14 @@ pub const Snapshot = extern struct {
 };
 
 pub const Ledger = struct {
+    events: [events_len]Atomic = @splat(.init(0)),
+    admission_level: Atomic = .init(0),
+    // A collision can affect retention only. The LSM always checks
+    // the complete generation-scoped key before serving a block.
+    recent_blocks: [1024]std.atomic.Value(u32) = @splat(.init(0)),
+    adaptive_blocks: bool = false,
+    flex_windows: bool = false,
+    io_signal: bool = false,
     enabled: [3]bool = @splat(false),
     limit: u64 = 0,
     current: Atomic = .init(0),
@@ -69,6 +104,9 @@ pub const Ledger = struct {
         if (builtin.os.tag != .linux) return .{};
         const all = perf.enabled("ANTFLY_EXPERIMENT_PHASE_SCRATCH");
         return .{
+            .io_signal = perf.enabled("ANTFLY_EXPERIMENT_IO_PRESSURE"),
+            .adaptive_blocks = perf.enabled("ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION"),
+            .flex_windows = perf.enabled("ANTFLY_EXPERIMENT_FLEX_REPLAY"),
             .enabled = .{
                 perf.enabledOverride("ANTFLY_EXPERIMENT_CONSTRUCTION_SCRATCH") orelse all,
                 perf.enabledOverride("ANTFLY_EXPERIMENT_CHECKPOINT_SCRATCH") orelse all,
@@ -84,6 +122,8 @@ pub const Ledger = struct {
             .faults = self.faults.load(.monotonic),
             .refaults = self.refaults.load(.monotonic),
         };
+        for (&self.events, &out.events) |*count, *v| v.* = count.load(.monotonic);
+        out.admission_level = self.admission_level.load(.monotonic);
         for (&self.usage, 0..) |*usage, index| {
             out.current[index] = usage.current.load(.monotonic);
             out.peak[index] = usage.peak.load(.monotonic);
@@ -92,6 +132,51 @@ pub const Ledger = struct {
             out.spills[index] = usage.spills.load(.monotonic);
         }
         return out;
+    }
+
+    pub fn observeEvent(self: *Ledger, event: Event) void {
+        _ = self.events[@backingInt(event)].fetchAdd(1, .monotonic);
+    }
+
+    pub fn skip(self: *Ledger, event: Event) u64 {
+        self.observeEvent(event);
+        return 0;
+    }
+
+    pub fn bypassBlock(self: *Ledger, level: u64, hash: u64, one_pass: bool) bool {
+        if (level == 0) return false;
+        if (hash >> 62 >= level) {
+            self.observeEvent(.ramp_admit);
+            return false;
+        }
+        if (one_pass) {
+            self.observeEvent(.transient_scan);
+            return true;
+        }
+        const tag: u32 = @truncate((hash >> 10) | 1);
+        const slot = &self.recent_blocks[hash % self.recent_blocks.len];
+        if (slot.swap(tag, .monotonic) == tag) {
+            self.observeEvent(.reuse);
+            return false;
+        }
+        self.observeEvent(.transient_first);
+        return true;
+    }
+
+    pub fn builderHeadroom(self: *const Ledger) u64 {
+        const limit = if (self.pressured.load(.monotonic)) self.limit / 4 else self.limit - self.limit / 4;
+        return limit -| self.current.load(.monotonic);
+    }
+
+    pub fn replayCapacity(self: *Ledger, maximum: usize, leaf: usize, fixed: usize, row_bytes: usize) usize {
+        if (!self.flex_windows or !self.enabled[0] or !self.pressured.load(.monotonic) or leaf == 0 or row_bytes == 0) return maximum;
+        const available = @min(40 * MiB, self.builderHeadroom());
+        const page = std.heap.pageSize();
+        const usable = (available - available % page) -| fixed;
+        const n: usize = @intCast(@min(maximum, usable / row_bytes));
+        if (n == maximum or n / leaf < 2) return maximum;
+        self.observeEvent(.smaller_window);
+        return n - n % leaf;
     }
 
     fn claim(self: *Ledger, domain: Domain, bytes: usize) bool {
@@ -394,16 +479,32 @@ pub const Monitor = struct {
         ledger.faults.store(major, .monotonic);
         ledger.refaults.store(refault, .monotonic);
         const stalled = sample.stalled_us - prev.?.stalled_us;
-        if (sample.current >= sample.limit - sample.limit / 10 and
-            stalled >= elapsed / std.time.ns_per_us / 100 and (major >= 16 or refault >= 256))
-        {
+        const occupied = sample.current >= sample.limit - sample.limit / 10;
+        const faults = major >= 16 or refault >= 256;
+        const memory = occupied and faults and stalled >= elapsed / std.time.ns_per_us / 100;
+        // With a VM-inherited limit, current is only anonymous memory.
+        // Require sustained file refaults as well as I/O wait. Initial cold
+        // reads and CPU scheduling alone are not cache pressure.
+        const io_us = if (prev.?.io_us != 0 and sample.io_us >= prev.?.io_us) sample.io_us - prev.?.io_us else 0;
+        const io_wait = ledger.io_signal and io_us >= elapsed / std.time.ns_per_us / 10;
+        const busy = sample.current >= sample.limit - sample.limit / 4;
+        const io = io_wait and busy and refault >= 256;
+        ledger.observeEvent(if (memory) .high_memory else if (io) .high_io else if (!busy) .low_occupancy else if (!faults) .low_faults else .no_stall);
+        if (memory or io) {
             self.low = 0;
             self.high +|= 1;
-            if (self.high >= 2) ledger.pressured.store(true, .monotonic);
+            if (self.high >= 2) {
+                ledger.pressured.store(true, .monotonic);
+                ledger.admission_level.store(4, .monotonic);
+            }
         } else {
             self.high = 0;
             self.low +|= 1;
-            if (self.low >= 3) ledger.pressured.store(false, .monotonic);
+            if (self.low >= 3) {
+                ledger.pressured.store(false, .monotonic);
+                // Restore a quarter of ordinary admissions per healthy tick.
+                ledger.admission_level.store(ledger.admission_level.load(.monotonic) -| 1, .monotonic);
+            }
         }
     }
 
@@ -411,6 +512,8 @@ pub const Monitor = struct {
         self.high = 0;
         self.low = 0;
         ledger.pressured.store(false, .monotonic);
+        ledger.admission_level.store(0, .monotonic);
+        ledger.observeEvent(.unavailable);
         ledger.faults.store(0, .monotonic);
         ledger.refaults.store(0, .monotonic);
     }
@@ -486,4 +589,53 @@ test "lifetime scratch captures a previously lowered snapshot filter without byp
     const stats = manager.lifetimes.snapshot();
     try std.testing.expectEqual(2, stats.acquired[2]);
     try std.testing.expectEqual(1, stats.declined[2]);
+}
+
+test "lifetime pressure requires refaults alongside IO stalls and ramps admission back" {
+    const sec = std.time.ns_per_s;
+    var ledger = Ledger{};
+    var monitor = Monitor{};
+    var sample: Pressure = .{ .current = 811, .limit = 1000, .major = 0, .refault = 0, .stalled_us = 0, .io_us = 1 };
+    monitor.observe(&ledger, sec, sample);
+    for (2..9) |i| {
+        sample.io_us += 125000;
+        if (i != 5) sample.refault += 500;
+        if (i == 4) ledger.io_signal = true;
+        sample.current = if (i == 6) 600 else 811;
+        monitor.observe(&ledger, i * sec, sample);
+        try std.testing.expectEqual(i == 8, ledger.pressured.load(.monotonic));
+    }
+    // Count the isolated spike at tick 4, but activate only on 7 and 8.
+    try std.testing.expectEqual(3, ledger.events[@backingInt(Event.high_io)].load(.monotonic));
+    for (9..15) |i| {
+        monitor.observe(&ledger, i * sec, sample);
+        try std.testing.expectEqual(@min(4, 14 - i), ledger.admission_level.load(.monotonic));
+    }
+    try std.testing.expect(!ledger.bypassBlock(2, 3 << 62, true));
+    try std.testing.expect(ledger.bypassBlock(2, 1 << 62, true));
+    monitor.observe(&ledger, 15 * sec, null);
+    try std.testing.expectEqual(0, ledger.admission_level.load(.monotonic));
+}
+
+test "lifetime scratch pressured replay accounts for the full region and keeps complete leaves" {
+    var manager = rm.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const ledger = &manager.lifetimes;
+    ledger.* = .{ .enabled = @splat(true), .limit = 128 * MiB, .flex_windows = true };
+    const maximum = 10752;
+    const fixed = 25000 * @sizeOf(usize) + 64;
+    const stride = 768 * 4 + 144;
+    try std.testing.expectEqual(maximum, ledger.replayCapacity(maximum, 256, fixed, stride));
+    ledger.pressured.store(true, .monotonic);
+    const n = ledger.replayCapacity(maximum, 256, fixed, stride);
+    try std.testing.expect(n >= 512 and n < maximum and n % 256 == 0);
+    try std.testing.expect(fixed + n * stride <= ledger.builderHeadroom());
+    try std.testing.expect(fixed + (n + 256) * stride > ledger.builderHeadroom());
+    var region = Region.init(&manager, .construction, std.testing.allocator, fixed + n * stride);
+    defer region.deinit();
+    try std.testing.expect(region.usage != null);
+    try std.testing.expectEqual(maximum, ledger.replayCapacity(maximum, 256, fixed, stride));
+    ledger.flex_windows = false;
+    try std.testing.expectEqual(maximum, ledger.replayCapacity(maximum, 256, fixed, stride));
+    try std.testing.expectEqual(1, ledger.events[@backingInt(Event.smaller_window)].load(.monotonic));
 }

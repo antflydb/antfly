@@ -2070,6 +2070,8 @@ pub const Store = struct {
     }
 
     fn prepareBatchMode(self: *Store, prepared: []const payload.Prepared, allow_checkpoint: bool) !void {
+        const saved_origin = resources.LinkedAllocationProbe.enter(.source);
+        defer saved_origin.leave();
         if (self.read_only) return error.ReadOnly;
         @import("db/write_stall_trace.zig").sourcePhase("source_capacity_check");
         const reserve = self.migration_disk_reserve.load(.acquire);

@@ -278,7 +278,10 @@ pub const StorageOwnerContext = struct {
 
         std.debug.assert(self.lifetime_owners.count() == 0 and self.lifetime_opening == 0);
         self.lifetime_owners.deinit(self.alloc);
-        if (self.allocation_probe) |probe| std.heap.page_allocator.destroy(probe);
+        if (self.allocation_probe) |probe| {
+            probe.releaseOrigins(std.heap.page_allocator);
+            std.heap.page_allocator.destroy(probe);
+        }
         self.* = undefined;
         alloc.destroy(self);
         return true;
@@ -1066,9 +1069,16 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
     if (builtin.os.tag == .linux and @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_OWNER_ALLOCATIONS")) {
         const probe = try std.heap.page_allocator.create(AllocationProbe);
         probe.* = .{ .backing = backing };
+        probe.enableOrigins(std.heap.page_allocator) catch |err| {
+            std.heap.page_allocator.destroy(probe);
+            return err;
+        };
         context.allocation_probe = probe;
     }
-    errdefer if (context.allocation_probe) |probe| std.heap.page_allocator.destroy(probe);
+    errdefer if (context.allocation_probe) |probe| {
+        probe.releaseOrigins(std.heap.page_allocator);
+        std.heap.page_allocator.destroy(probe);
+    };
     const alloc = if (context.allocation_probe) |probe| probe.allocator() else backing;
     context.alloc = alloc;
     const memory_budget = antfly.memory_budget;
@@ -1448,6 +1458,8 @@ pub fn storageOwnerContextMetrics(
         const sample = probe.snapshot();
         out_result.probe_enabled = 1;
         out_result.probe_live = sample.live;
+        out_result.probe_origins = sample.origins;
+        out_result.origin_missed = sample.origin_missed;
         out_result.probe_sizes = sample.by_size;
         out_result.probe_sampled = sample.sampled;
         out_result.probe_idle_resident = sample.idle_resident;
@@ -1459,6 +1471,8 @@ pub fn storageOwnerContextMetrics(
     out_result.scratch_spills = resources.lifetime.spills;
     out_result.file_pressured = resources.lifetime.pressured;
     out_result.file_faults = resources.lifetime.faults;
+    out_result.pressure_events = resources.lifetime.events;
+    out_result.admission_level = resources.lifetime.admission_level;
     out_result.file_refaults = resources.lifetime.refaults;
     out_result.read_trim_bytes = resources.read_trim_bytes;
     out_result.serving_wal_nodes = resources.serving_wal.nodes;

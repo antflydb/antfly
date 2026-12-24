@@ -8715,6 +8715,8 @@ const ExperimentalPostingCheckpointBuild = struct {
     }
 
     fn run(self: *ExperimentalPostingCheckpointBuild) void {
+        const saved_origin = resource_manager_mod.LinkedAllocationProbe.enter(.checkpoint);
+        defer saved_origin.leave();
         const started_ns = nowNs();
         var admitted_ns = started_ns;
         var cpu_start: ?u64 = null;
@@ -12292,6 +12294,11 @@ pub const HBCIndex = struct {
         if (delta >= 1024 * 1024 or (self.deferred_node_keys.count() & 1023) == 0) {
             self.observeApplyWorkspaceBytes();
         }
+    }
+
+    pub fn replayCapacity(self: *HBCIndex, maximum: usize, leaf: usize, fixed: usize, row_bytes: usize) usize {
+        const manager = self.resource_manager orelse return maximum;
+        return manager.lifetimes.replayCapacity(maximum, leaf, fixed, row_bytes);
     }
 
     pub fn replayRegion(self: *HBCIndex, bytes: usize) resource_manager_mod.Lifetime.Region {
