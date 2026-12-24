@@ -3351,8 +3351,8 @@ not in the footprint.
 One M4 Max (36 GB, shared with other tenants; load average 2 to 6 while
 timing, 12 once, as noted), ReleaseFast, warm servers, greedy, 64 output
 tokens (32 after the image), llama.cpp at 0da2b84 with `-ngl 99`.
-"Before" is the branch at 35335e0ae2. Gemma 4 E4B was not measured: the
-host has no E4B checkpoint.
+"Before" is the branch at 35335e0ae2. Gemma 4 E4B reached the host after
+the first tables were taken; it is in the second half of this section.
 
 Where a request spent its time before, next to llama.cpp's own stage
 timings (ms, median of five warm requests; ours from
@@ -3447,27 +3447,130 @@ to 643 / 651 to 655; 2,259), long 3,069 to 3,112 / 3,202 to 3,207 (2,923
 to 3,109 / 3,202 to 3,207; 10 GB), image 4,006 to 4,195 / 4,242 to 4,247
 (4,188 to 4,191 / 4,241 to 4,252; 10 GB).
 
+### E4B, the first token and sampled requests
+
+Later the same day, with E4B on the host and the tree at bf850b1485
+("after" below; "before" is still 35335e0ae2).
+
+E4B's stages (ms, median of five warm requests), before, after the
+changes above, and llama.cpp:
+
+| Request | Before: image, prefill, decode, total | After | llama.cpp: prompt, eval, total |
+|---------|---------------------------------------|-------|--------------------------------|
+| E4B, 20 tokens | –, 38, 774, 812 | –, 38, 736, 774 | 34, 720, 754 |
+| E4B, 3,482 tokens | –, 1,625, 785, 2,412 | –, 1,624, 759, 2,383 | 1,726, 730, 2,458 |
+| E4B, image (287 tokens) | 191, 154, 379, 724 | 162, 154, 362, 679 | 318 with the tower, 357, 674 |
+
+- **E4B's decode step is bound by the device.** With the step head, a
+  frame's tail runs 10.1 to 10.4 ms and starts 1.15 to 1.18 ms after the
+  frame ahead ends; the head's four layers fill that gap, so the device
+  does not idle between steps. That is 11.3 ms a token against 11.26 for
+  llama.cpp's whole eval step. Holding the head back costs 37 ms on the
+  short request (797 against 760); 8 and 16 head layers change nothing
+  (760 and 758). The parallel row kernels
+  (`ANTFLY_METAL_PARALLEL_ROW_KERNELS=1`) give the same token ids and the
+  same time (767 against 770 for E4B, 409 against 407 for E2B), so the
+  executor keeps the ordered ones. The per-kernel table
+  (`ANTFLY_METAL_TRACE_ENCODER_TIMING`) prints nothing for executor
+  frames, so which kernels the remaining 0.2 to 0.4 ms a token sits in is
+  not known.
+- **The first token waited for the prefill.** The gated prefill completed
+  its frame and then ran the first token's norm, LM-head and argmax as
+  command buffers of their own: 2.1 ms between the frame finishing and
+  the prefill returning, with the device idle. The frame is planned with
+  that tail, so the tail is now asked for while the frame is open and
+  rides its command buffer (0.09 ms from frame end to return, Debug
+  build, E4B text and image). A tail asked for inside a frame that was
+  not planned with it declines. The gain is inside run-to-run drift on
+  this host (below).
+- **A sampled E2B request repeated one token.** With `top_p` and no
+  `top_k` the sampling tail is appended to the decode frame. Since the
+  decoder workspaces took ownership of projection outputs (e2396dad2d)
+  the frame's LM-head writes a tensor of its own, but the tail still read
+  the runtime's sample slot, which holds what the last prefill left
+  there: "The routine routine routine …" at every `top_p`, before and
+  after the step head, with the radix sampler on or off. The tail now
+  takes the tensor the head wrote; `top_p` 0.0001 gives the greedy text.
+  E4B was not affected (its sampled requests do not take the in-frame
+  tail). Test: "metal in-frame sampling reads the logits its frame's head
+  wrote".
+- **The step head on other paths.** Head on against
+  `ANTFLY_METAL_PIPELINED_DECODE_HEAD_LAYERS=0`, E2B and E4B, Debug and
+  ReleaseFast, the same output on every line: greedy; `temperature` 0.7
+  with `top_k` 1, with `top_p` 0.0001 and with a repetition penalty;
+  `max_tokens` 1, 2 and 3; replies that end at EOS as their first token
+  (0 output tokens) and as their second; a streamed request dropped by
+  the client after 1, 3, 10 and 30 events, each followed by a greedy
+  request; two concurrent requests against the same two in sequence,
+  three rounds; one of two concurrent requests dropped; a sampled and a
+  greedy request together. No command buffer failed and nothing aborted.
+  The API and the CLI take no seed (the resident sampler's is drawn per
+  step from process state), so sampling proper cannot be compared between
+  two servers; the two settings above pick the largest logit through the
+  sampled path.
+
+As HTTP round trips (ms, median of ten after three warm-ups, one server
+at a time in the order before, after, llama.cpp, llama.cpp, after,
+before; load average 2.2 to 3.0). The token ids are the same before and
+after for all three models on the short, an 815-token, the long and the
+image prompt.
+
+| Request | Before | After | llama.cpp |
+|---------|--------|-------|-----------|
+| E4B, 20 tokens | 806.5, 804.0 | 777.0, 777.0 | 755.0, 749.5 |
+| E4B, 3,482 tokens | 2,410.5, 2,410.5 | 2,383.5, 2,377.0 | 2,463.5, 2,459.5 |
+| E4B, image | 727.0, 729.0 | 685.0, 681.0 | 675.0, 674.0 |
+| E2B, 20 tokens | 446.0, 446.0 | 411.0, 411.5 | 446.0, 447.0 |
+| E2B, 3,482 tokens | 936.0, 939.0 | 911.0, 908.0 | 974.0, 971.0 |
+| E2B, image | 462.0, 458.5 | 420.5, 418.0 | 415.0, 414.5 |
+| A4B, 24 tokens | 689.0, 681.0 | 654.0, 652.0 | 670.5, 671.5 |
+| A4B, 3,486 tokens | 3,624, 3,625 | 3,600, 3,602.5 | 3,844.5, 3,710.5 |
+| A4B, image | 985.5, 985.0 | 974.0, 973.0 | 1,096, 1,110 |
+
+With three servers of one model up together and one request at a time
+in rotating order (seven rounds, load 3 to 4): E4B short 799 before, 775
+after, 749 llama.cpp; long 2,445, 2,419, 2,464; image 728, 682, 675. E2B
+short 458, 409, 446; long 950, 922, 970; image 456, 420, 419.
+
+E4B's short request drifted over the evening with nothing changed: 760
+ms (decode 720) in four runs an hour before the table, 767 to 783
+(decode 727 to 744) around it; llama.cpp's ran 749 to 762. The drift is
+as large as the gap at its smallest, so the table's 3% is the figure to
+plan against.
+
+Footprint after the phase and peak (MB): E4B short 1,069 to 1,073 /
+1,072 to 1,077 (before 1,068 / 1,072; llama.cpp 1,533 to 1,535), long
+1,767 to 1,770 / 2,374 to 2,377 (2,040 / 2,441; 3,027 to 3,029), image
+1,984 to 1,985 / 2,393 to 2,395 (1,953 to 2,010 / 2,441; 3,029 to 3,172
+/ 3,174). E2B and A4B are where they were.
+
 What is left:
 
-- E4B is unmeasured after these changes. Its rows were behind by 61 ms
-  (short) and 41 ms (image) on another M4 Max the day before; the pool
-  order and the step head should apply to it as they do to E2B, but
-  nothing here says by how much.
-- E2B's image request is 1% behind llama.cpp (420 against 416; before,
-  462 to 466 on the same runs). Of its 163 ms image stage, about 10 are
-  host work before the first tower frame (PNG decoding, resizing, patch
-  rows) and about 5 between the projector and the prefill frame; the
-  first tower layer takes 14.6 ms against 8.9 for the rest, after 30 ms
-  of an idle device. The device also idles 3.4 ms between the prefill
-  frame and the first decode frame, which is encoded only after the host
-  has read the prefill's token.
-- A4B's long request is behind: 3,600 ms against 3,493 for llama.cpp
-  once its files are warm (its first server run after one of ours takes
-  3,650 to 3,740). Prefill is 2,940 ms of ours; see Prefill kernels.
-  Decode at that length was 665 ms for 60 tokens against 612 before the
-  step head.
+- E4B's short request is 3% behind llama.cpp (777 against 750 to 755)
+  and its image request 1% (681 to 685 against 674 to 675); its long
+  request is 3% ahead. Both gaps are decode steps the device is busy for
+  the whole of: 11.3 to 11.5 ms a token against 11.1 to 11.3. Closing
+  them is kernel work on the E4B step (42 layers of Q4_0 rows and the
+  262,144-row head), and it needs the per-kernel table to cover executor
+  frames first.
+- E2B's image request is 1% behind (418 to 420.5 against 414.5 to 415;
+  level in rotation, 420 against 419). Its image stage is 162 ms. Host
+  ticks in a Debug build (host times inflated, device times not): 18 ms
+  decoding the PNG, 22 ms resizing and cutting patch rows, 10 ms from
+  there to the first tower frame, and 8 ms releasing the projector's
+  weights between the projector finishing and the prefill frame
+  beginning, the device idle throughout. In ReleaseFast the first three
+  total about 10 ms and the last about 3 to 5.
+  `ANTFLY_INFERENCE_METAL_RESIDENT_PROJECTOR=1` changes nothing (163 ms
+  either way). The first tower layer still takes 14.6 ms against 8.9.
+- A4B's long request was ahead in these runs (3,600 against 3,710 and
+  3,845), but llama.cpp's 3,493 ms state from the first tables did not
+  come back, so its stages in that state are not decomposed and the row
+  is not settled. Prefill is 2,940 ms of ours; see Prefill kernels.
 - A4B's vision tower runs outside its layer frames, so chaining them
   does nothing for it.
+- A sampled first token (anything but greedy) still computes its logits
+  after the prefill frame, in command buffers of their own.
 
 ## Not done
 
@@ -3582,7 +3685,10 @@ What is left:
   executor's step has since gained 3% to 6% by committing its first layers
   ahead of the wait (see Whole requests for Gemma 4 against llama.cpp on
   Metal); the planned step's equivalent is
-  `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1`, unmeasured.
+  `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1`, unmeasured. E4B's short and
+  image requests are still 3% and 1% behind llama.cpp there, E2B's image
+  request 1%, all on a device-bound decode step or host work around the
+  vision tower.
 - **Resident models.** Qwen4's single-token decode runs through a plan
   (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
   request registers its step with `CudaCompute` and the plan calls its 42
