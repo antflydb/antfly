@@ -2677,6 +2677,40 @@ fn serverGenerateTimingEnabled() bool {
     return platform.env.getenvBool("ANTFLY_SERVER_GENERATE_TIMING");
 }
 
+/// Where one transcription request spends host time around the windows the
+/// stage timing covers, under ANTFLY_SERVER_GENERATE_TIMING=1: acquiring the
+/// loaded model, building the request pipeline, the windowed transcription
+/// itself, and copying the result out of the request workspace.
+const TranscriptionHostTiming = struct {
+    const Stage = enum { runtime, pipeline, windows, result };
+    enabled: bool,
+    last_ns: u64 = 0,
+    stage_ns: std.EnumArray(Stage, u64) = .initFill(0),
+
+    fn begin() TranscriptionHostTiming {
+        const enabled = serverGenerateTimingEnabled();
+        return .{ .enabled = enabled, .last_ns = if (enabled) platform.time.monotonicNs() else 0 };
+    }
+
+    fn mark(self: *TranscriptionHostTiming, stage: Stage) void {
+        if (!self.enabled) return;
+        const now = platform.time.monotonicNs();
+        self.stage_ns.getPtr(stage).* += now -| self.last_ns;
+        self.last_ns = now;
+    }
+
+    fn log(self: *const TranscriptionHostTiming, model: []const u8) void {
+        if (!self.enabled) return;
+        std.log.info("transcription host timing model={s} runtime_us={d} pipeline_us={d} windows_us={d} result_us={d}", .{
+            model,
+            self.stage_ns.get(.runtime) / std.time.ns_per_us,
+            self.stage_ns.get(.pipeline) / std.time.ns_per_us,
+            self.stage_ns.get(.windows) / std.time.ns_per_us,
+            self.stage_ns.get(.result) / std.time.ns_per_us,
+        });
+    }
+};
+
 fn logTranscriptionTiming(comptime task: []const u8, model: []const u8, transcript: *const long_transcription.Result) void {
     if (!serverGenerateTimingEnabled()) return;
     const timing = transcript.timing;
@@ -13541,10 +13575,12 @@ pub const Node = struct {
     }
 
     fn recognizePcmInWorkspace(self: *Node, work: std.mem.Allocator, output: std.mem.Allocator, model_path: []const u8, request: transcribing_api.Request, pcm: audio_mod.PcmAudio, control: InferenceExecutionControl, max_working_bytes: usize, expected_revision: ?[64]u8, attribution: speaker_attribution_mod.Options) !long_transcription.Result {
+        var host_timing = TranscriptionHostTiming.begin();
         var transcriber = TranscriberRuntime{ .node = self, .allocator = work, .model_path = try work.dupe(u8, model_path) };
         defer transcriber.deinit();
         var stage: TranscriberRuntimeStage = .manifest;
         try self.loadTranscriberRuntime(&transcriber, null, 0, control, &stage);
+        host_timing.mark(.runtime);
         if (expected_revision) |expected| {
             // Media replay pins the loaded native generation. A composite
             // needs its own portable revision before it can satisfy that pin.
@@ -13561,6 +13597,7 @@ pub const Node = struct {
             if (admitted_workspace) |workspace| try workspace.bindSession(transcriber.encoder.withAdmissionControl(control));
             pipeline.whisper.native_workspace = admitted_workspace;
         }
+        host_timing.mark(.pipeline);
 
         // The same windowed path the HTTP handler takes: clips longer than
         // one Whisper window are cut at pauses and decoded window by window,
@@ -13568,11 +13605,15 @@ pub const Node = struct {
         // 30 seconds.
         var result = try long_transcription.transcribeLong(work, &pipeline, pcm.samples, pcm.sample_rate, .{ .control = control });
         defer result.deinit();
+        host_timing.mark(.windows);
         if (request.diarization) |diarization| {
             try control.update(.executing, 0, 0);
             try self.assignTranscriptSpeakers(work, &result, pcm.samples, pcm.sample_rate, control, diarization, attribution);
         }
-        return result.clone(output);
+        const cloned = try result.clone(output);
+        host_timing.mark(.result);
+        host_timing.log(model_path);
+        return cloned;
     }
 
     const diarization_session = @import("../execution/nemotron3_diarization_session.zig");
@@ -25805,8 +25846,10 @@ pub const Node = struct {
                 try current.check();
             }
         };
+        const decode_started = if (serverGenerateTimingEnabled()) platform.time.monotonicNs() else 0;
         var decoded = try audio_mod.decodeBounded(a, bytes, .{ .control = .{ .context = &control, .check_fn = DecodeControl.check } }, audio_admission.max_decode_working_bytes);
         defer decoded.deinit();
+        if (serverGenerateTimingEnabled()) std.log.info("read audio decode model={s} bytes={d} decode_us={d}", .{ model_path, bytes.len, (platform.time.monotonicNs() -| decode_started) / std.time.ns_per_us });
         try control.check();
         // The PCM path must preserve encoded-container integrity validation.
         if (audio_mod.detectFormat(bytes) == .flac) {
