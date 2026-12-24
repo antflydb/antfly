@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 
 from collect_vector_inventory import ReplicaIndexes
-from recovery.authority import pin_executable
+from recovery.authority import pin_executable, read_bytes
 from recovery.drills import verify_denial_diagnostic
 from recovery.evidence import (
     VerificationError,
@@ -38,7 +38,7 @@ from recovery.evidence import (
 )
 from recovery.generations import current_generations, recovery_generation
 from recovery.index_controls import WAL_RECEIPTS
-from recovery.key_dependency import EnvelopeDependency
+from recovery.key_dependency import EnvelopeDependency, valid_name
 from recovery.native import verify_directory_control
 from recovery.retained_inventory import (
     directory_envelope_members,
@@ -57,7 +57,7 @@ def require(test, message):
         raise InvalidRotation(message)
 
 
-def read_ring(path, pins):
+def read_ring(path, pins, *, historical=False):
     info = path.lstat()
     require(
         stat.S_ISREG(info.st_mode)
@@ -66,20 +66,32 @@ def read_ring(path, pins):
         "expected a private local keyring",
     )
     pins[path] = file_generation(info)
-    raw = path.read_bytes()
+    raw = read_bytes(((path, pins[path]),), limit=65536)
     ring = json.loads(raw, object_pairs_hook=unique_fields)
-    (entry,) = ring["keys"]
-    key_id = ring["active"]
+    entries = ring["keys"]
+    active = ring["active"]
     require(
-        isinstance(key_id, str)
-        and key_id.strip()
-        and key_id == entry["id"]
-        and re.fullmatch("[0-9a-fA-F]{64}", entry["key"]),
-        "expected one active local key",
+        isinstance(entries, list) and entries and (historical or len(entries) == 1),
+        "expected one active local key for live rotation",
     )
-    return dict(id=key_id, sha256=hashlib.sha256(raw).hexdigest()), bytes.fromhex(
-        entry["key"]
+    keys = {}
+    for entry in entries:
+        key_id = entry["id"]
+        require(
+            valid_name(key_id)
+            and key_id not in keys
+            and re.fullmatch("[0-9a-fA-F]{64}", entry["key"]),
+            "invalid or repeated local key",
+        )
+        keys[key_id] = bytes.fromhex(entry["key"])
+    require(
+        valid_name(active) and active in keys and len(set(keys.values())) == len(keys),
+        "invalid active key or repeated key material",
     )
+    pin = dict(id=active, sha256=hashlib.sha256(raw).hexdigest())
+    if len(keys) > 1:
+        pin["ids"] = sorted(keys)
+    return pin, keys
 
 
 def generation_lock(member):
@@ -238,7 +250,7 @@ def targets(
     return selected
 
 
-def verify(binary, path, owner, keyring, key_id):
+def verify(binary, path, owner, keyring, allowed_ids):
     result = subprocess.run(
         [
             binary,
@@ -255,7 +267,7 @@ def verify(binary, path, owner, keyring, key_id):
     )
     row = json.loads(result.stdout, object_pairs_hook=unique_fields)
     receipt = EnvelopeDependency.directory_receipt(row, owner=owner, path=path)
-    require(receipt.key_reference == key_id, "unexpected wrapping key")
+    require(receipt.key_reference in allowed_ids, "unexpected wrapping key")
     return row
 
 
@@ -376,18 +388,26 @@ def reconcile(args, root, fd):
     old, prior = read_ring(args.current, pins)
     new, successor = read_ring(args.successor, pins)
     require(
-        old["id"] != new["id"] and prior != successor, "expected distinct wrapping keys"
+        old["id"] != new["id"] and prior[old["id"]] != successor[new["id"]],
+        "expected distinct wrapping keys",
     )
     history = {} if args.retained_keyring else None
     history_pins = {}
     if history is not None:
-        retained_ring, material = read_ring(args.retained_keyring, pins)
-        for ring, other in ((old, prior), (new, successor)):
+        retained_ring, materials = read_ring(
+            args.retained_keyring, pins, historical=True
+        )
+        # An identifier must mean the same key in every profile. Also reject
+        # the inverse alias, which would make a retirement check ambiguous.
+        live = prior | successor
+        for key_id, material in materials.items():
             require(
-                (retained_ring["id"] == ring["id"]) == (material == other),
+                (key_id in live and live[key_id] == material)
+                or (key_id not in live and material not in live.values()),
                 "inconsistent retained key identity",
             )
-        del material
+        retained_ids = frozenset(materials)
+        del materials, material, live
     del prior, successor
     # Reuse the coverage walk for index discovery. It pins all directory
     # entries, envelopes, enrollment markers and secondary index members.
@@ -441,9 +461,7 @@ def reconcile(args, root, fd):
         for path, owner in history.items():
             envelope = path / "directory.key"
             _, digest = pin_inventory_file(envelope, history_pins[envelope], {})
-            row = verify(
-                args.antfly, path, owner, args.retained_keyring, retained_ring["id"]
-            )
+            row = verify(args.antfly, path, owner, args.retained_keyring, retained_ids)
             require(row["sha256"] == digest, "retained receipt differs from disk")
             retained[path] = row
         spec.update(
@@ -498,7 +516,7 @@ def reconcile(args, root, fd):
     def verified_successor(name):
         path = paths[name]
         owner = selected[path]
-        row = verify(args.antfly, path, owner, args.successor, new["id"])
+        row = verify(args.antfly, path, owner, args.successor, (new["id"],))
         EnvelopeDependency.directory_rotation(
             before[name],
             row,
@@ -549,7 +567,7 @@ def reconcile(args, root, fd):
         owner = selected[path]
         _, physical_digest = pin_inventory_file(envelope, pins[envelope], {})
         if args.plan is None or before[name]["sha256"] == physical_digest:
-            row = verify(args.antfly, path, owner, args.current, old["id"])
+            row = verify(args.antfly, path, owner, args.current, (old["id"],))
             if args.plan is not None:
                 require(row == before[name], "predecessor receipt changed")
             pending.append(name)
@@ -661,7 +679,7 @@ def run(argv=None):
     parser.add_argument(
         "--retained-keyring",
         type=Path,
-        help="authenticate and preserve frozen history with this single-key ring",
+        help="authenticate and preserve frozen history with this local read keyring",
     )
     parser.add_argument(
         "--retained-profile", help="inventory profile for frozen history"

@@ -35,6 +35,10 @@ voter = test_rewrap_stopped_voter.voter
     [
         None,
         "historical_key",
+        "mixed",
+        "mixed_unlisted",
+        "mixed_conflict",
+        "mixed_receipt",
         "conflicting_ids",
         "unknown_group",
         "wrong_backend",
@@ -67,6 +71,10 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
         plan["retained_keyring"]["id"] = "historical"
         if fault == "historical_key":
             plan["retained_keyring"]["sha256"] = "a" * 64
+    if fault and fault.startswith("mixed"):
+        plan["retained_keyring"]["ids"] = ["historical", "old"]
+        if fault != "mixed_conflict":
+            plan["retained_keyring"]["sha256"] = "a" * 64
     retained = plan["retained_stores"] = {}
     group = "group-51"
     frozen = group + "/table-db.frozen-import-" + "a" * 64
@@ -94,9 +102,14 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
         source = "group-51/table-db" + ("/change_journal" if journal else "")
         row = deepcopy(plan["stores"][source])
         row["key_dependency"]["member"] = owner
-        row["key_dependency"]["key_reference"] = row["wrapping_key_id"] = plan[
-            "retained_keyring"
-        ]["id"]
+        key = plan["retained_keyring"]["id"]
+        if "ids" in plan["retained_keyring"] and name in (image, archive):
+            key = (
+                "unlisted"
+                if fault == "mixed_unlisted" and name == archive
+                else "historical"
+            )
+        row["key_dependency"]["key_reference"] = row["wrapping_key_id"] = key
         row["sha256"] = hashlib.sha256(name.encode()).hexdigest()
         retained[name] = row
         copies.append(
@@ -130,6 +143,9 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
         )
     if fault == "receipt":
         rows[-1]["wrapping_key_id"] = "new"
+    elif fault == "mixed_receipt":
+        # A different approved ID cannot stand in for this particular cut.
+        rows[-1]["wrapping_key_id"] = "old"
     elif fault == "owner":
         copies[-1]["owner"] = owners[1]
     elif fault == "envelope":
@@ -153,15 +169,101 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
     )
     entry = dict(scope=dict(directory_envelope_roots=roots), voter_rotations=[pin])
 
+    bindings = voter_rotation.RotationBindings()
+
     def replay():
         return voter_rotation.reconcile(
-            entry, copies, dict(copies=rows), Path.read_bytes
+            entry, copies, dict(copies=rows), Path.read_bytes, bindings=bindings
         )
 
-    if fault not in (None, "historical_key"):
+    if fault not in (None, "historical_key", "mixed"):
         with pytest.raises((ValueError, KeyError)):
             replay()
+        assert bindings == voter_rotation.RotationBindings()
     else:
         (summary,), rotated = replay()
+        assert bindings.roots == {plan["root_id"]}
+        assert bindings.stores == {row["store_id"] for row in final["stores"].values()}
+        assert bindings.keyrings == {
+            ring["sha256"]: ring
+            for ring in (plan["current"], plan["successor"], plan["retained_keyring"])
+        }
         assert summary["retained_stores"] == 4
         assert rotated[plan["root_id"]].refs == live
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [
+        None,
+        "old",
+        {},
+        [],
+        ["old"],
+        ["old", "old"],
+        ["old", "earlier"],
+        ["earlier", "other"],
+        ["", "old"],
+        [" ", "old"],
+        ["a" * 1025, "old"],
+        ["a\x00", "old"],
+        [[], "old"],
+    ],
+)
+def test_reject_invalid_retained_key_roster(ids):
+    with pytest.raises(ValueError):
+        voter_rotation._keyring_ids(
+            dict(id="old", sha256="a" * 64, ids=ids), {}, retained=True
+        )
+
+
+def test_retained_key_roster_bound_across_voters():
+    pins = {}
+    ring = dict(id="old", sha256="a" * 64, ids=["earlier", "old"])
+    assert voter_rotation._keyring_ids(ring, pins, retained=True) == {"earlier", "old"}
+    assert voter_rotation._keyring_ids(ring.copy(), pins, retained=True) == {
+        "earlier",
+        "old",
+    }
+    with pytest.raises(ValueError):
+        voter_rotation._keyring_ids(ring, pins)
+    for change in (dict(id="earlier"), dict(ids=["different", "old"])):
+        with pytest.raises(ValueError):
+            voter_rotation._keyring_ids(ring | change, pins, retained=True)
+
+
+@pytest.mark.parametrize("fault", [None, "root", "store", "roster", "active"])
+def test_cross_scope_rotation_claims(fault):
+    import verify_key_retirement_evidence as evidence
+
+    reports, results = {}, {}
+    targets = ["prior"]
+    for scope in ("alpha", "beta", "gamma", "other"):
+        scan = evidence.FleetEvidence(targets)
+        scan.rotated_voters[scope] = object()
+        binding = scan.rotation_bindings
+        binding.roots.add("alpha" if scope == "beta" and fault == "root" else scope)
+        binding.stores.add("alpha" if scope == "beta" and fault == "store" else scope)
+        digest = ("a" if scope != "other" else "b") * 64
+        ring = dict(id="old", ids=["old", "prior"], sha256=digest)
+        if scope == "beta":
+            if fault == "roster":
+                ring["ids"] = ["old", "other"]
+            if fault == "active":
+                ring["id"] = "prior"
+        binding.keyrings[digest] = ring
+        scan.matches.append(("prior", dict(ref=scope)))
+        reports[scope] = (
+            dict(audit=evidence.LOCAL, inventory=scope),
+            dict(copies=[], status=evidence.DEPENDENCY),
+            scan,
+        )
+        results[scope] = dict(status=evidence.DEPENDENCY)
+    verdict = evidence.fleet_status(targets, reports, results)
+    expected = {"alpha", "beta"} if fault else set()
+    if fault in ("active", "roster"):
+        expected.add("gamma")
+    assert set(verdict["unverified_scopes"]) == expected
+    (key,) = verdict["keys"]
+    assert key["status"] == (evidence.UNVERIFIED if fault else evidence.DEPENDENCY)
+    assert {row["scope_id"] for row in key["dependencies"]} == reports.keys()

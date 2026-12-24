@@ -129,9 +129,20 @@ def voter(tmp_path, monkeypatch, request):
                 stdout=b"",
                 stderr=b"antfly storage: key (error.Unavailable)\n",
             )
-        if data[1] not in (0, 1) or rings[data[1]] != rest[0]:
-            raise subprocess.CalledProcessError(1, command)
-        key = rest[0].name
+        if rest[0].name == "historical":
+            # As in native verification, an envelope selects its wrapping ID
+            # independently of the keyring's active writer.
+            key = ("old", "new", "archive")[data[1]]
+            entries = json.loads(rest[0].read_text())["keys"]
+            if not any(
+                entry["id"] == key and entry["key"] == f"{data[1] + 1:02x}" * 32
+                for entry in entries
+            ):
+                raise subprocess.CalledProcessError(1, command)
+        else:
+            if data[1] not in (0, 1) or rings[data[1]] != rest[0]:
+                raise subprocess.CalledProcessError(1, command)
+            key = rest[0].name
         row = dict(
             format="directory_key",
             store_id=data[:1].hex() * 16,
@@ -272,6 +283,143 @@ def test_retained_ring_cannot_alias_a_rotation_key(frozen_voter, ring, alias):
     path.chmod(0o600)
     with pytest.raises(ValueError, match="retained key identity"):
         rotate.run([*voter.prepare, "--retained-keyring", str(path)])
+    assert not voter.writes
+
+
+@pytest.fixture
+def mixed_history(frozen_voter):
+    voter = frozen_voter
+    _, image, archive, _ = voter.history
+    (image / "directory.key").write_bytes(b"\x05\x02")
+    (archive / "directory.key").write_bytes(b"\x05\x01")
+    path = voter.plan.with_name("historical")
+    entries = [json.loads(ring.read_text())["keys"][0] for ring in voter.rings]
+    entries.append(dict(id="archive", key="03" * 32))
+    path.write_text(json.dumps(dict(active="new", keys=entries)))
+    path.chmod(0o600)
+    voter.retained = ["--retained-keyring", str(path)]
+    return voter, path
+
+
+def test_mixed_history_pins_each_authenticated_key_across_resume(mixed_history):
+    voter, path = mixed_history
+    before = {
+        directory: (directory / "directory.key").read_bytes()
+        for directory in voter.history
+    }
+    plan = approve_history(voter)
+    assert plan["retained_keyring"] == dict(
+        id="new",
+        ids=["archive", "new", "old"],
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    for directory, key in zip(
+        voter.history, ["old", "archive", "new", "old"], strict=True
+    ):
+        receipt = plan["retained_stores"][str(directory.relative_to(voter.root))]
+        assert (
+            receipt["wrapping_key_id"]
+            == receipt["key_dependency"]["key_reference"]
+            == key
+        )
+    rotate.run([*voter.command, "--max-envelopes", "1"])
+    assert rotate.run([*voter.command, "--max-envelopes", "4"])["phase"] == "rewrapped"
+    rows = rotate.run(
+        [*voter.command, "--inventory-profile", "live", "--retained-profile", "history"]
+    )["copies"]
+    held = {
+        Path(row["path"]).parent: row["sha256"]
+        for row in rows
+        if row["format"] == "directory_key" and row["recovery_profile"] == "history"
+    }
+    assert held == {
+        directory: hashlib.sha256(raw).hexdigest() for directory, raw in before.items()
+    }
+    assert all(
+        (directory / "directory.key").read_bytes() == raw
+        for directory, raw in before.items()
+    )
+    assert voter.writes == voter.paths
+
+
+@pytest.mark.parametrize("flag", ["--current", "--successor"])
+def test_multi_key_ring_is_for_history_only(mixed_history, flag):
+    voter, path = mixed_history
+    with pytest.raises(ValueError):
+        rotate.run([*voter.prepare, *voter.retained, flag, str(path)])
+    assert not voter.writes
+
+
+@pytest.mark.parametrize("substitute", ["unknown", "old"])
+def test_mixed_history_binds_receipt_to_ring_and_plan(
+    mixed_history, monkeypatch, substitute
+):
+    voter, _ = mixed_history
+    approve_history(voter)
+    native = rotate.subprocess.run
+
+    def change_key(command, **options):
+        result = native(command, **options)
+        if (
+            command[2] == "verify-directory-key"
+            and command[3].parent == voter.history[1]
+        ):
+            row = json.loads(result.stdout)
+            row["wrapping_key_id"] = row["key_dependency"]["key_reference"] = substitute
+            result.stdout = json.dumps(row)
+        return result
+
+    monkeypatch.setattr(rotate.subprocess, "run", change_key)
+    with pytest.raises(
+        ValueError,
+        match="unexpected wrapping key"
+        if substitute == "unknown"
+        else "changed voter plan",
+    ):
+        rotate.run([*voter.command, "--max-envelopes", "1"])
+    assert not voter.writes
+
+
+@pytest.mark.parametrize("change", ["active", "reorder", "drop", "replace"])
+def test_mixed_history_rechecks_ring_before_resuming(mixed_history, change):
+    voter, path = mixed_history
+    approve_history(voter)
+    rotate.run([*voter.command, "--max-envelopes", "1"])
+    ring = json.loads(path.read_text())
+    if change == "active":
+        ring["active"] = "old"
+    elif change == "reorder":
+        ring["keys"].reverse()
+    elif change == "drop":
+        ring["keys"].pop()
+    else:
+        ring["keys"][-1]["key"] = "ab" * 32
+    path.write_text(json.dumps(ring))
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        rotate.run([*voter.command, "--max-envelopes", "4"])
+    assert voter.writes == voter.paths[:1]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["duplicate_id", "duplicate_material", "absent_active", "live_id", "live_material"],
+)
+def test_mixed_history_rejects_ambiguous_inactive_entries(mixed_history, fault):
+    voter, path = mixed_history
+    ring = json.loads(path.read_text())
+    if fault == "duplicate_id":
+        ring["keys"].append(dict(id="archive", key="ab" * 32))
+    elif fault == "duplicate_material":
+        ring["keys"].append(dict(id="copy", key="03" * 32))
+    elif fault == "absent_active":
+        ring["active"] = "absent"
+    elif fault == "live_id":
+        ring["keys"][0]["key"] = "ab" * 32
+    else:
+        ring["keys"][0]["id"] = "renamed"
+    path.write_text(json.dumps(ring))
+    with pytest.raises(ValueError):
+        rotate.run([*voter.prepare, *voter.retained])
     assert not voter.writes
 
 

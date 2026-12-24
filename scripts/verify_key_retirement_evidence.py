@@ -721,6 +721,7 @@ class FleetEvidence:
         self.directory_paths = {}
         self.directory_owners = {}
         self.rotated_voters = {}
+        self.rotation_bindings = voter_rotation.RotationBindings()
         self.restored_from = None
         self.snapshot_paths = SnapshotPaths()
 
@@ -996,6 +997,16 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
                 results[scope_id].update(
                     status=UNVERIFIED, reason="conflicting fleet envelope bindings"
                 )
+    for scope_id in voter_rotation.conflicting_scopes(
+        {
+            name: scan.rotation_bindings
+            for name, (_, _, scan) in reports.items()
+            if scan.rotated_voters
+        }
+    ):
+        results[scope_id].update(
+            status=UNVERIFIED, reason="conflicting fleet voter rotations"
+        )
     for scope_id in conflicting_object_heads(reports):
         results[scope_id].update(
             status=UNVERIFIED, reason="conflicting current object versions"
@@ -2991,6 +3002,7 @@ def reconcile(
                                 rotation_members,
                                 report,
                                 lambda path: roster.read(path, sources),
+                                bindings=fleet.rotation_bindings,
                             )
                         )
                         rotation_members.clear()

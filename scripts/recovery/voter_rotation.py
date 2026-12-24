@@ -18,7 +18,7 @@
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .evidence import (
@@ -27,7 +27,7 @@ from .evidence import (
     table_owners,
     unique_fields,
 )
-from .key_dependency import EnvelopeDependency
+from .key_dependency import EnvelopeDependency, valid_name
 from .replica_directories import replica_table_path, transaction_sessions
 from .replica_roster import planned_node
 
@@ -50,14 +50,14 @@ def validate_pins(pins, base, seen):
         if not root.is_absolute() or ".." in root.parts or root in seen:
             raise ValueError("invalid or repeated voter rotation root")
         seen.add(root)
-        for field in ("plan", "completion"):
+        for document in ("plan", "completion"):
             if (
-                not isinstance(pin[field], str)
-                or not pin[field].strip()
-                or not DIGEST.fullmatch(pin[field + "_sha256"])
+                not isinstance(pin[document], str)
+                or not pin[document].strip()
+                or not DIGEST.fullmatch(pin[document + "_sha256"])
             ):
                 raise ValueError("invalid voter rotation document pin")
-            pin[field] = (base / pin[field]).absolute()
+            pin[document] = (base / pin[document]).absolute()
 
 
 def _document(pin, field, read):
@@ -84,29 +84,48 @@ def _owners(plan):
         or groups != sorted(set(groups))
     ):
         raise ValueError("invalid voter rotation roster")
-    fields = ["current", "successor"]
-    if "retained_stores" in plan or "retained_keyring" in plan:
-        if (
-            not isinstance(plan.get("retained_stores"), dict)
-            or not plan["retained_stores"]
-            or "retained_keyring" not in plan
-        ):
-            raise ValueError("missing retained voter stores or keyring")
-        fields.append("retained_keyring")
-    identities = {}
-    for field in fields:
-        ring = plan[field]
-        if (
-            not isinstance(ring, dict)
-            or ring.keys() != {"id", "sha256"}
-            or not isinstance(ring["sha256"], str)
-            or not DIGEST.fullmatch(ring["sha256"])
-            or identities.setdefault(ring["sha256"], ring["id"]) != ring["id"]
-        ):
-            raise ValueError("invalid rotation keyring pin")
-    if plan["current"]["sha256"] == plan["successor"]["sha256"]:
-        raise ValueError("repeated rotation keyring")
     return store_owners(plan["backend"], identity, groups)
+
+
+def _keyring_ids(ring, fingerprints, *, retained=False):
+    if (
+        not isinstance(ring, dict)
+        or not valid_name(ring.get("id"))
+        or not isinstance(ring.get("sha256"), str)
+        or not DIGEST.fullmatch(ring["sha256"])
+    ):
+        raise ValueError("invalid rotation keyring pin")
+    if retained and ring.keys() == {"id", "sha256", "ids"}:
+        ids = ring["ids"]
+        if (
+            not isinstance(ids, list)
+            or len(ids) < 2
+            or any(not valid_name(key) for key in ids)
+            or sorted(set(ids)) != ids
+            or ring["id"] not in ids
+        ):
+            raise ValueError("invalid retained keyring identities")
+    elif ring.keys() == {"id", "sha256"}:
+        ids = [ring["id"]]
+    else:
+        raise ValueError("invalid rotation keyring fields")
+    # A file reused by another voter must describe the same active key
+    # and complete set of identities everywhere in this fleet scope.
+    if fingerprints.setdefault(ring["sha256"], ring) != ring:
+        raise ValueError("inconsistent rotation keyring pin")
+    return frozenset(ids)
+
+
+def _rotation_keys(plan, fingerprints):
+    current = _keyring_ids(plan["current"], fingerprints)
+    successor = _keyring_ids(plan["successor"], fingerprints)
+    if current == successor:
+        raise ValueError("repeated rotation keyring")
+    if "retained_stores" not in plan and "retained_keyring" not in plan:
+        return frozenset()
+    if not isinstance(plan.get("retained_stores"), dict) or not plan["retained_stores"]:
+        raise ValueError("missing retained voter stores")
+    return _keyring_ids(plan.get("retained_keyring"), fingerprints, retained=True)
 
 
 def store_owners(backend, identity, groups):
@@ -219,7 +238,37 @@ def require_live_roster(rotations, members):
         raise ValueError("rotated voter missing from live recovery")
 
 
-def reconcile(entry, copies, report, read):
+@dataclass
+class RotationBindings:
+    """Validated claims from one local rotation scope, excluding retained store IDs."""
+
+    keyrings: dict = field(default_factory=dict)
+    roots: set = field(default_factory=set)
+    stores: set = field(default_factory=set)
+
+
+def conflicting_scopes(scopes):
+    """Reject duplicate live identities and inconsistent keyring pins across disks."""
+    owners = {}
+    fingerprints = {}
+    conflicts = set()
+    for scope, bindings in scopes.items():
+        for kind, ids in (("root", bindings.roots), ("store", bindings.stores)):
+            for identity in ids:
+                previous = owners.setdefault((kind, identity), scope)
+                if previous != scope:
+                    conflicts.update((previous, scope))
+        for digest, ring in bindings.keyrings.items():
+            fingerprints.setdefault(digest, (ring, set()))[1].add(scope)
+    # Include later voters that reused a disputed digest, even if they
+    # agreed with its first claimant.
+    for digest, (ring, sources) in fingerprints.items():
+        if any(scopes[scope].keyrings[digest] != ring for scope in sources):
+            conflicts.update(sources)
+    return conflicts
+
+
+def reconcile(entry, copies, report, read, *, bindings=None):
     """Require an exact set of active roots and independently audited stores."""
     members = {Path(item["path"]): item for item in copies}
     if (
@@ -231,11 +280,13 @@ def reconcile(entry, copies, report, read):
     receipts = {row["ref"]: row for row in report["copies"]}
     roots, keys, stores = set(), set(), set()
     rotations = {}
+    fingerprints = {}
     summaries = []
     for pin in entry["voter_rotations"]:
         plan = _document(pin, "plan", read)
         final = _document(pin, "completion", read)
         owners = _owners(plan)
+        retained_keys = _rotation_keys(plan, fingerprints)
         if (
             plan["root_id"] in rotations
             or type(final["version"]) is not int
@@ -290,10 +341,7 @@ def reconcile(entry, copies, report, read):
             dependency = EnvelopeDependency.directory_receipt(
                 receipt, owner=owner, path=store
             )
-            if (
-                path in keys
-                or dependency.key_reference != plan["retained_keyring"]["id"]
-            ):
+            if path in keys or dependency.key_reference not in retained_keys:
                 raise ValueError("unexpected retained voter dependency")
             key = members[path]
             _audit_envelope(
@@ -326,4 +374,8 @@ def reconcile(entry, copies, report, read):
         or any(not any(str(p) in roots for p in path.parents) for path in members)
     ):
         raise ValueError("rotated voter coverage differs from approved roster")
+    if bindings is not None:
+        bindings.keyrings.update(fingerprints)
+        bindings.roots.update(rotations)
+        bindings.stores.update(stores)
     return summaries, rotations

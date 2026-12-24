@@ -12357,12 +12357,18 @@ voter=(python3 scripts/rewrap_stopped_voter.py --antfly "$ANTFLY"
 
 For enrolled frozen imports, generation images or installed archives, add
 `--retained-keyring "$HISTORY_RING"` to the voter command before planning.
-Use the single-key ring that opens every frozen envelope on this voter.
-It can be the current ring. The plan pins its fingerprint and the exact
-`retained_stores` receipts. Review these separately. Each batch verifies
-them again and leaves the frozen envelopes unchanged. A changed roster,
-mixed historical keys or an unfinished restore stage blocks rotation.
-Keep the historical key available for recovery after switching live writers.
+Supply a private local ring that opens every frozen envelope on this voter.
+It can contain several keys. Keep the current and successor write rings
+single-key. An ID shared between rings must denote the same material.
+The command rejects a second ID for the same material.
+
+Review `retained_keyring` and `retained_stores` in the plan. The pin
+includes the file digest, active ID and, for a multi-key ring, a sorted
+`ids` list. Each receipt records the key that actually opened its envelope.
+Every batch verifies the original receipts and leaves history unchanged.
+A changed ring, missing key, changed roster or unfinished restore stage
+blocks rotation. Keep all required historical keys available for recovery
+after switching live writers.
 
 Review the version 2 plan's group list, store IDs, old envelope digests,
 keyring fingerprints and `storage_modes`. Each mode binds the authenticated
@@ -12411,7 +12417,10 @@ successor. For a plan with frozen copies, also pass
 each sealed generation image to the verification command. Installed archives
 are covered under their parent table. List the historical envelope references
 in the fleet's `retained_directories` separately from live recovery stores.
-A retained predecessor dependency still blocks retirement.
+Repeat `--retiring-key` for each candidate to see its remaining dependencies.
+The fleet verifier rejects conflicting claims about a keyring fingerprint
+and duplicate live voter or store identities across rotation scopes. A
+retained predecessor dependency still blocks retirement.
 
 Map `rotated` to the successor keyring in the verifier's profile file.
 Use a separate output file for each voter.
@@ -12897,9 +12906,11 @@ group as well as process-wide compaction progress.
 Each case also makes an isolated copy of the stopped voter on the same
 encrypted volume. It discards the first rewrap response, resumes from
 the disk, verifies the new live envelopes and compares the historical
-envelope digests against the originals. A second inventory resolves the
-two profiles separately. The fleet verifier must report every remaining
-predecessor dependency and withhold retirement without cold recovery
+envelope digests against the originals. When an independent frozen journal
+exists, the fixture first wraps that journal under a separate historical
+key on the disposable copy. A second inventory resolves the two profiles
+separately. The fleet verifier must report every remaining predecessor
+dependency and withhold retirement without cold recovery
 evidence. The original voter restarts with its original keyring. These
 are local single-disk checks. A fleet retirement decision also requires
 independent coverage of every voter and retained copy.

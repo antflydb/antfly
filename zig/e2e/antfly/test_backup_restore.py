@@ -157,6 +157,25 @@ def _quepaxa_application(wal, group):
     return application
 
 
+def _placed_raft_groups(cluster):
+    return {
+        int(intent["record"]["group_id"])
+        for snapshot in cluster.metadata_snapshots()
+        if snapshot
+        for intent in snapshot["placement_intents"]
+    }
+
+
+def _remaining_table_groups(replica, approved, group):
+    # TRUNCATE can leave a predecessor enrolled on a subset of disks.
+    # Never approve an unknown group just because it exists on disk.
+    return {
+        old
+        for old in approved - {group}
+        if (replica / f"group-{old}/table-directory-key.enrolled").is_file()
+    }
+
+
 def _check_frozen_roster(
     cluster,
     replica,
@@ -318,6 +337,41 @@ def _check_frozen_roster(
             ring = Path(
                 cluster.process_env[f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING"]
             )
+            history_ring = ring
+            retiring = ["PRIMARY"]
+            # Give one independent journal on this disposable fixture an
+            # earlier wrapping key. Never change the source or sealed images.
+            journal = next(
+                (name for name in held if name.endswith("/change_journal")), None
+            )
+            if journal:
+                earlier = {"id": "prior-journal", "key": secrets.token_hex(32)}
+                old_ring = Path(work) / "prior.json"
+                old_ring.touch(mode=0o600)
+                old_ring.write_text(
+                    json.dumps(dict(active=earlier["id"], keys=[earlier]))
+                )
+                subprocess.run(
+                    [
+                        cluster.cli_binary,
+                        "storage",
+                        "rewrap-directory-primary",
+                        copy / journal,
+                        retained[replica / journal],
+                        ring,
+                        old_ring,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=60,
+                )
+                held[journal] = file_sha256(copy / journal / "directory.key").hex()
+                history_ring = Path(work) / "history.json"
+                history_ring.touch(mode=0o600)
+                contents = json.loads(ring.read_bytes())
+                contents["keys"].append(earlier)
+                history_ring.write_text(json.dumps(contents))
+                retiring.append(earlier["id"])
             _, invoke = _rewrap_stopped_groups(
                 cluster,
                 copy,
@@ -325,6 +379,7 @@ def _check_frozen_roster(
                 ring,
                 successor,
                 held=held,
+                history_ring=history_ring,
             )
             rows = json.loads(
                 invoke(
@@ -345,11 +400,22 @@ def _check_frozen_roster(
                 and not Path(row["path"]).parent.name.startswith("frozen-archive-")
             ]
             rotated, audit = _audit_rotated_copies(
-                cluster, rows, roots, successor, "PRIMARY", history=ring
+                cluster,
+                rows,
+                roots,
+                successor,
+                "PRIMARY",
+                history=history_ring,
+                additional_keys=retiring[1:],
             )
             # A stopped copy proves the remaining dependency but cannot
             # supply live cold recovery evidence for predecessor retirement.
-            _check_voter_fleet(rotated, roots, audit, ["PRIMARY"], 2, rotated=True)
+            assert {
+                row["wrapping_key_id"]
+                for row in audit["copies"]
+                if row["status"] == "requires_key"
+            } == set(retiring)
+            _check_voter_fleet(rotated, roots, audit, retiring, 2, rotated=True)
 
 
 def _session_directory(replica, identity):
@@ -7403,7 +7469,9 @@ def _rewrap_replacement_primary(cluster, group, node, ring, successor):
     return _rewrap_stopped_groups(cluster, root, (group,), ring, successor)
 
 
-def _rewrap_stopped_groups(cluster, root, groups, ring, successor, *, held=None):
+def _rewrap_stopped_groups(
+    cluster, root, groups, ring, successor, *, held=None, history_ring=None
+):
     root = root.resolve(strict=True)
     key_id = json.loads(successor.read_text())["active"]
     identity = (root / "root_identity.checkpoint").read_bytes()
@@ -7428,7 +7496,7 @@ def _rewrap_stopped_groups(cluster, root, groups, ring, successor, *, held=None)
     ]
 
     if held:
-        command.extend(["--retained-keyring", ring])
+        command.extend(["--retained-keyring", history_ring])
 
     def invoke(*args):
         result = subprocess.run([*command, *args], capture_output=True, timeout=60)
@@ -7510,7 +7578,15 @@ def _assert_graph_and_text_inventory(copies):
 
 
 def _audit_rotated_copies(
-    cluster, copies, roots, successor, key_id, *, predecessor=False, history=None
+    cluster,
+    copies,
+    roots,
+    successor,
+    key_id,
+    *,
+    predecessor=False,
+    history=None,
+    additional_keys=(),
 ):
     manifest = cluster.root / (
         "predecessor.json" if predecessor else "rotated-primaries.json"
@@ -7534,6 +7610,7 @@ def _audit_rotated_copies(
             "--require-key-descriptors",
             "--retiring-key",
             key_id,
+            *(arg for item in additional_keys for arg in ("--retiring-key", item)),
             *(arg for root in roots for arg in ("--directory-envelope-root", root)),
         ],
         capture_output=True,
@@ -8881,11 +8958,14 @@ def _check_voter_fleet(
         )
         assert blocked["fleet"]["unverified_scopes"] == []
         assert "cold voter recovery" in blocked["fleet"]["voter_recovery"]["reason"]
+        expected_refs = {key: set() for key in retiring}
+        for row in report["copies"]:
+            if row["status"] == "requires_key":
+                expected_refs[row["wrapping_key_id"]].add(row["ref"])
         assert {
-            dependency["ref"]
+            key["key"]: {dep["ref"] for dep in key["dependencies"]}
             for key in blocked["fleet"]["keys"]
-            for dependency in key["dependencies"]
-        } == {row["ref"] for row in report["copies"] if row["status"] == "requires_key"}
+        } == expected_refs
         return plan
     dependencies = json.loads(fleet.stdout)["dependency_manifest"]
     assert dependencies["plan_sha256"] == hashlib.sha256(plan.read_bytes()).hexdigest()
@@ -9850,6 +9930,7 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                     ).fetchall()
                     == []
                 )
+                approved_groups = _placed_raft_groups(cluster)
                 db.execute("BEGIN")
                 db.execute("TRUNCATE frozen_seed")
                 with db.cursor().copy(
@@ -9860,6 +9941,7 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                     f"UPDATE frozen_seed SET amount = 53, note = '{live}' WHERE id = 1"
                 )
                 db.execute("COMMIT")
+                approved_groups.update(_placed_raft_groups(cluster))
                 assert db.execute(
                     "SELECT amount FROM frozen_seed ORDER BY id"
                 ).fetchall() == [(53,), (55,)]
@@ -9968,6 +10050,9 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                             frozen / "change_journal": journal,
                             **{manifest.parent: history for manifest in images},
                         },
+                        historical_groups=_remaining_table_groups(
+                            replica, approved_groups, group
+                        ),
                     )
                     node = int(replica.name.split("-")[1])
                     ((wal, wal_owner),) = _raft_wal_directories(
@@ -10047,6 +10132,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 db.execute(
                     "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)"
                 )
+                approved_groups = _placed_raft_groups(cluster)
                 db.execute("BEGIN")
                 db.execute("TRUNCATE frozen_transfer")
                 with db.cursor().copy(
@@ -10057,6 +10143,7 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                     f"UPDATE frozen_transfer SET amount = 53, note = '{live}' WHERE id = 1"
                 )
                 db.execute("COMMIT")
+                approved_groups.update(_placed_raft_groups(cluster))
 
                 def enrollments():
                     paths = list(
@@ -10190,7 +10277,15 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                     for seal in images.glob("*/generation-image.json"):
                         retained[seal.parent] = history
                 _check_frozen_roster(
-                    cluster, replica, group, identity, "raft", retained
+                    cluster,
+                    replica,
+                    group,
+                    identity,
+                    "raft",
+                    retained,
+                    historical_groups=_remaining_table_groups(
+                        replica, approved_groups, group
+                    ),
                 )
                 ((wal, wal_owner),) = _raft_wal_directories(
                     replica, node, (group,), identity
