@@ -1122,7 +1122,14 @@ def _assert_retired_resolver(api, *, cluster=None, scoped=False):
             for index, gateway in enumerate(gateways):
                 # An observing gateway can still have the catalog cut between
                 # DELETE and POST. Only poll reads during propagation.
-                detail = gateway._request("GET", path)
+                try:
+                    detail = gateway._request("GET", path)
+                except (requests.ConnectionError, requests.Timeout) as exc:
+                    if cluster is None:
+                        raise
+                    cluster.assert_processes_alive()
+                    observations[index] = {"detail": str(exc)}
+                    continue
                 if cluster is not None and detail.status_code in (404, 503):
                     observations[index] = {"detail": detail.status_code}
                     continue
@@ -1145,11 +1152,18 @@ def _assert_retired_resolver(api, *, cluster=None, scoped=False):
                     or status["readiness_state"] != "ready"
                 ):
                     continue
-                reply = gateway._request(
-                    "POST",
-                    f"/tables/{source}/query",
-                    {"limit": 0, "graph_queries": {"n": traversal}},
-                )
+                try:
+                    reply = gateway._request(
+                        "POST",
+                        f"/tables/{source}/query",
+                        {"limit": 0, "graph_queries": {"n": traversal}},
+                    )
+                except (requests.ConnectionError, requests.Timeout) as exc:
+                    if cluster is None:
+                        raise
+                    cluster.assert_processes_alive()
+                    observations[index]["query"] = str(exc)
+                    continue
                 if cluster is not None and reply.status_code == 503:
                     observations[index]["query"] = reply.text[:200]
                     continue
