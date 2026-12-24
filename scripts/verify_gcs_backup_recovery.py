@@ -21,7 +21,6 @@ import http.client
 import json
 import re
 import subprocess
-import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -54,7 +53,6 @@ def download(reader, path, selector, archive, size, deadline):
 
 
 def verify(args):
-    args.deadline = time.monotonic() + args.timeout_seconds
     for identifier in (args.project_number, args.generation):
         if not NUMBER.fullmatch(identifier):
             raise VerificationError("expected positive decimal GCS identities")
@@ -64,6 +62,7 @@ def verify(args):
         raise VerificationError("expected a Cloud KMS key or key version resource name")
     recovery = ArchiveRecovery(args, managed=args.checks is not None)
 
+    args = recovery.args
     reader = GoogleReader(args.deadline, sources=recovery.observed)
     meta = reader.get
 

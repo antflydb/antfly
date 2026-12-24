@@ -61,7 +61,8 @@ from recovery.key_dependency import (
 
 def recovery_deadline(args):
     deadline = getattr(args, "deadline", None)
-    return deadline if deadline is not None else time.monotonic() + args.timeout_seconds
+    limit = time.monotonic() + args.timeout_seconds
+    return limit if deadline is None else min(deadline, limit)
 
 
 def pin_recovery_cli(args):
@@ -528,6 +529,7 @@ class ArchiveRecovery:
         self.args.deadline = recovery_deadline(args)
         if not valid_archive_size(args.archive_size) or args.timeout_seconds <= 0:
             raise VerificationError("archive size and timeout must be positive")
+        remaining_seconds(self.args.deadline)
         digests = [args.archive_sha256]
         if not managed:
             digests.append(args.document_sha256)
@@ -552,6 +554,8 @@ class ArchiveRecovery:
             if managed
             else None
         )
+
+        remaining_seconds(self.args.deadline)
 
     def restore_download(self, prefix, download, confirm_provider):
         """Bind a private download to provider checks before and after recovery."""

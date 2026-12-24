@@ -211,8 +211,41 @@ def test_direct_recovery_preserves_request_deadline_and_reusable_profile(
     args.deadline = 107
     third = drills.ArchiveRecovery(args, managed=False)
     assert third.args.deadline == 107
+    args.deadline = 999
+    assert drills.ArchiveRecovery(args, managed=False).args.deadline == 111
+    assert args.deadline == 999
     with pytest.raises(drills.VerificationError, match="deadline exceeded"):
         first.restore_download("fixture", None, None)
+
+
+@pytest.mark.parametrize("provider", ["gcs", "s3"])
+def test_expired_recovery_stops_before_provider_identity(provider, monkeypatch):
+    import verify_aws_storage_encryption as aws
+    import verify_gcs_backup_recovery as gcs
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("expired recovery attempted provider access")
+
+    args = SimpleNamespace(
+        timeout_seconds=30,
+        deadline=0,
+        archive_size=1,
+        project_number="12345",
+        bucket="tenant-backups",
+        generation="1746201600000000",
+        kms_key="projects/backup/locations/global/keyRings/recovery/cryptoKeys/storage",
+        checks=None,
+        object_key="tenant/backup.afe",
+        version_id="v1",
+    )
+    monkeypatch.setattr(gcs, "GoogleReader", unexpected)
+    monkeypatch.setattr(aws, "recovery_identity", unexpected)
+    with pytest.raises(drills.VerificationError, match="deadline exceeded"):
+        if provider == "gcs":
+            gcs.verify(args)
+        else:
+            aws.verify_s3_restore(unexpected, unexpected, args, managed=False)
+    assert args.deadline == 0
 
 
 def test_options_use_mount_relative_keyrings_and_pin_both_paths(tmp_path):
