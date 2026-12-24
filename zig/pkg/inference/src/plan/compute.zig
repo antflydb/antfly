@@ -1425,6 +1425,12 @@ pub const PlanCompute = struct {
         return interval;
     }
 
+    /// `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=0` holds a pipelined frame's
+    /// commands until its predecessor has been waited for.
+    fn streamAheadEnabled() bool {
+        return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_STREAM_AHEAD", true);
+    }
+
     fn relaunchDiagEnabled() bool {
         const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
         return std.mem.eql(u8, value, "1");
@@ -1629,8 +1635,13 @@ pub const PlanCompute = struct {
             self.token_staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
         };
         if (self.pipelined) {
-            // The predecessor has finished before this frame is handed over;
-            // the host encoded this one while it ran.
+            // The host encoded this frame while its predecessor ran. Its
+            // commands go to the device now, behind the predecessor's:
+            // held until the host has seen that one finish, they leave the
+            // device idle between every two steps (0.3 to 0.4 ms a token on
+            // an M4 Max, most of it the time a fresh submission takes to
+            // start). The frame itself is still submitted after the wait.
+            if (streamAheadEnabled()) self.inner.decoderRuntimeStreamFrameAhead();
             try self.inner.decoderRuntimeWaitSubmittedFrame();
             return self.inner.decoderRuntimeSubmitFrame();
         }

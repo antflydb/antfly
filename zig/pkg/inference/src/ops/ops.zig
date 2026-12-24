@@ -3307,6 +3307,7 @@ pub const ComputeBackend = struct {
         endPlannedComputeScope: ?*const fn (ctx: *anyopaque) void = null,
         setParallelRowKernels: ?*const fn (ctx: *anyopaque, enabled: bool) void = null,
         streamFrame: ?*const fn (ctx: *anyopaque) void = null,
+        streamFrameAhead: ?*const fn (ctx: *anyopaque) void = null,
         wake: ?*const fn (ctx: *anyopaque) void = null,
         stageReadback: ?*const fn (ctx: *anyopaque, tensor: CT) void = null,
         /// Copy the first value of `tensor` into mapped token slot `slot`
@@ -8139,6 +8140,15 @@ pub const ComputeBackend = struct {
     /// submits or cancels as one; a backend that cannot do this ignores it.
     pub fn decoderRuntimeStreamFrame(self: *const ComputeBackend) void {
         if (self.vtable.regions.decoder.streamFrame) |op| op(self.ptr);
+    }
+
+    /// As `decoderRuntimeStreamFrame`, for a frame encoded behind one that
+    /// was submitted and has not been waited for: its commands queue behind
+    /// that frame's, so the device goes from one to the other without
+    /// waiting for the host. The caller still waits for the earlier frame
+    /// before it submits this one.
+    pub fn decoderRuntimeStreamFrameAhead(self: *const ComputeBackend) void {
+        if (self.vtable.regions.decoder.streamFrameAhead) |op| op(self.ptr);
     }
 
     /// The caller is about to do host work and then open a frame: start the

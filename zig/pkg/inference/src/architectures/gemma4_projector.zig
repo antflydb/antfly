@@ -4971,6 +4971,18 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_VISION") and
         cb.decoderRuntimeSetPipelinedFrames(true);
     const group = if (pipeline) @max(@as(usize, 1), admitted_layers / 2) else if (can_group) policy.layerCapacity(@intCast(geometry.width), @intCast(geometry.height), batch, admitted_layers) else 1;
+    // A generation tower keeps one frame a layer. Each layer is encoded
+    // while the device runs the one before it, and its commands queue behind
+    // that one's: waiting for a layer before encoding the next left the
+    // device idle between every two layers, and an idle device clocks down.
+    // ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD=0 restores the wait; the
+    // profile needs it, because it flushes at every phase.
+    const chained = !can_group and cb.kind() == .metal and store.gguf != null and !store.metalDiffusionSource() and
+        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
+        platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD", true) and
+        !platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE") and
+        !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame() and
+        cb.decoderRuntimeSetPipelinedFrames(true);
     const started = platform.time.monotonicNs();
     var frame: Submission = .{ .backend = cb };
     var pending: PendingSubmission = .{ .backend = cb };
@@ -4983,6 +4995,7 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
             _ = cb.decoderRuntimeSetPipelinedFrames(false);
             cb.releaseFrameActivationViews() catch {};
         }
+        if (chained) _ = cb.decoderRuntimeSetPipelinedFrames(false);
     }
     const resident_tower = if (store.huggingface and cb.kind() == .cuda)
         if (source_sequence) |physical| try cb.runEmbeddingGemma2SourceVisionTower(hidden, geometry.grid_x * geometry.grid_y, physical, geometry.grid_x, geometry.grid_y, batch) else try cb.runEmbeddingGemma2VisionTower(hidden, geometry.grid_x * geometry.grid_y, geometry.grid_x, geometry.grid_y, batch)
@@ -5000,12 +5013,13 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
         defer if (rotary) |tables| tables.deinit(cb);
         for (0..cfg.block_count) |layer| {
             try cb.checkExecutionControl();
-            if (can_group and !frame.owns) frame = if (pipeline) try Submission.beginPipelined(cb) else try Submission.begin(cb);
+            if ((can_group or chained) and !frame.owns) frame = if (pipeline or chained) try Submission.beginPipelined(cb) else try Submission.begin(cb);
             const next = try encoderBlockBatch(cb, allocator, store, cfg, hidden, geometry, layer, batch, rotary);
             cb.free(hidden);
             hidden = next;
             if (frame.owns and ((layer + 1) % group == 0 or layer + 1 == cfg.block_count)) {
-                if (pipeline and layer + 1 < cfg.block_count) {
+                if (chained) cb.decoderRuntimeStreamFrameAhead();
+                if ((pipeline or chained) and layer + 1 < cfg.block_count) {
                     try frame.submitWithActivationViews(&pending);
                 } else {
                     try pending.wait();

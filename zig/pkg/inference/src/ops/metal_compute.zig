@@ -41646,6 +41646,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         _ = metal_runtime.antfly_metal_decode_runtime_stream_active_frame(runtime);
     }
 
+    pub fn decoderRuntimeStreamFrameAheadOp(ctx: *anyopaque) void {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return;
+        const previous = metal_runtime.antfly_metal_decode_runtime_set_stream_ahead_of_submitted_frame(runtime, 1);
+        _ = metal_runtime.antfly_metal_decode_runtime_stream_active_frame(runtime);
+        if (previous == 0) _ = metal_runtime.antfly_metal_decode_runtime_set_stream_ahead_of_submitted_frame(runtime, 0);
+    }
+
     /// Host inputs of up to 4 MiB reach the device without a wait of their
     /// own; a failed copy fails the wait of the frame that reads it. For a
     /// model whose inputs are read by frames.
@@ -42564,6 +42572,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.decoder.beginPlannedComputeScope = decoderRuntimeBeginPlannedComputeScopeOp;
         vt.regions.decoder.setParallelRowKernels = decoderRuntimeSetParallelRowKernelsOp;
         vt.regions.decoder.streamFrame = decoderRuntimeStreamFrameOp;
+        vt.regions.decoder.streamFrameAhead = decoderRuntimeStreamFrameAheadOp;
         vt.regions.decoder.wake = decoderRuntimeWakeOp;
         vt.regions.decoder.stageReadback = decoderRuntimeStageReadbackOp;
         vt.regions.decoder.stageToken = decoderRuntimeStageTokenOp;

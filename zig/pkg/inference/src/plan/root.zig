@@ -977,6 +977,60 @@ test "plan compute submits each segment as one backend command frame" {
     try std.testing.expect(!Capable.frame_open);
 }
 
+test "plan compute hands a pipelined frame over before its predecessor is waited for" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const input = [_]f32{ 0.5, -1, 2, 3, 0.25, -0.75 };
+    const expected = try tinyForward(&native.cb, a, &input, true);
+    defer a.free(expected);
+    const Log = struct {
+        var events: [32]u8 = undefined;
+        var count: usize = 0;
+        fn note(event: u8) void {
+            if (count < events.len) events[count] = event;
+            count += 1;
+        }
+        fn ahead(_: *anyopaque) void {
+            note('a');
+        }
+        fn wait(_: *anyopaque) anyerror!void {
+            note('w');
+        }
+        fn submit(ctx: *anyopaque) anyerror!void {
+            note('s');
+            return Capable.submitAndWaitFrame(ctx);
+        }
+    };
+    Log.count = 0;
+    var vtable: ops.ComputeBackend.VTable = undefined;
+    const capable = Capable.backend(native.cb, &vtable);
+    vtable.regions.commands.submitFrame = Log.submit;
+    vtable.regions.commands.waitSubmittedFrame = Log.wait;
+    vtable.regions.decoder.streamFrameAhead = Log.ahead;
+    const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
+    defer plan.destroy();
+    try plan.setPipelined(true);
+    const cb = plan.backend();
+    plan.begin(1);
+    const out = try tinyForward(&cb, a, &input, true);
+    defer a.free(out);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, expected, out);
+    try std.testing.expect(plan.stats.frames > 0);
+    try std.testing.expect(Log.count <= Log.events.len);
+    // Every frame is handed over, then its predecessor awaited, then it is
+    // submitted.
+    var submits: usize = 0;
+    for (Log.events[0..Log.count], 0..) |event, index| {
+        if (event != 's') continue;
+        submits += 1;
+        try std.testing.expect(index >= 2);
+        try std.testing.expectEqualStrings("aw", Log.events[index - 2 .. index]);
+    }
+    try std.testing.expectEqual(@as(usize, @intCast(plan.stats.frames)), submits);
+}
+
 test "plan compute reruns a forward unframed where its frame failed" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);
