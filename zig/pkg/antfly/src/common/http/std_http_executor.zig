@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const httpx = @import("httpx");
+const wire = @import("httpx_request.zig");
 const common = @import("antfly_local_sources").common_http_http_common;
 const std_http_listener = @import("antfly_local_sources").common_http_std_http_listener;
 const threaded_connect_io = @import("antfly_local_sources").common_threaded_connect_io;
@@ -245,23 +246,8 @@ pub const StdHttpExecutor = struct {
         var client = httpx.Client.initWithConfig(std.heap.page_allocator, io, config);
         defer client.deinit();
 
-        const extra_count = @as(usize, @intFromBool(req.content_type != null)) +
-            @as(usize, @intFromBool(req.authorization != null));
-        const header_pairs = try alloc.alloc([2][]const u8, req.headers.len + extra_count);
+        const header_pairs = try wire.requestHeaders(alloc, req);
         defer alloc.free(header_pairs);
-        var header_index: usize = 0;
-        if (req.content_type) |content_type| {
-            header_pairs[header_index] = .{ "content-type", content_type };
-            header_index += 1;
-        }
-        if (req.authorization) |authorization| {
-            header_pairs[header_index] = .{ "authorization", authorization };
-            header_index += 1;
-        }
-        for (req.headers) |header| {
-            header_pairs[header_index] = .{ header.name, header.value };
-            header_index += 1;
-        }
 
         const Adapter = struct {
             alloc: std.mem.Allocator,
@@ -289,25 +275,9 @@ pub const StdHttpExecutor = struct {
             }
         };
         var adapter = Adapter{ .alloc = alloc, .downstream = downstream };
-        const method: httpx.Method = switch (req.method) {
-            .GET => .GET,
-            .POST => .POST,
-            .PUT => .PUT,
-            .DELETE => .DELETE,
-            .PATCH => .PATCH,
-        };
-        if (req.delivery_tracker) |tracker| tracker.markMayHaveBeenSent();
-        var response = try client.requestToWriter(method, req.uri, .{
-            .headers = header_pairs,
-            .max_response_size = if (req.max_response_bytes != null) req.responseLimit(self.cfg.max_response_bytes) else null,
-            .body = if (req.body.len == 0) null else req.body,
-            .timeout_ms = if (req.timeout_ms) |timeout_ms| timeout_ms else null,
-            .cancellation = if (req.cancellation) |cancellation| blk: {
-                const token_value = cancellation.token();
-                break :blk httpx.CancellationToken.fromCallback(token_value.ptr, token_value.is_cancelled_fn);
-            } else null,
-            .follow_redirects = false,
-        }, &adapter, null, null);
+        var options = wire.requestOptions(req, header_pairs);
+        options.max_response_size = if (req.max_response_bytes != null) req.responseLimit(self.cfg.max_response_bytes) else null;
+        var response = try client.requestToWriter(wire.requestMethod(req.method), req.uri, options, &adapter, null, null);
         defer response.deinit();
         try downstream.flush();
     }
@@ -424,47 +394,12 @@ pub const StdHttpExecutor = struct {
         defer if (!self.cfg.keep_alive) local_client.deinit();
         const client = if (self.cfg.keep_alive) &self.resolved_client else &local_client;
 
-        const extra_count = @as(usize, @intFromBool(req.content_type != null)) +
-            @as(usize, @intFromBool(req.authorization != null));
-        const header_pairs = try alloc.alloc([2][]const u8, req.headers.len + extra_count);
+        const header_pairs = try wire.requestHeaders(alloc, req);
         defer alloc.free(header_pairs);
-        var header_index: usize = 0;
-        if (req.content_type) |content_type| {
-            header_pairs[header_index] = .{ "content-type", content_type };
-            header_index += 1;
-        }
-        if (req.authorization) |authorization| {
-            header_pairs[header_index] = .{ "authorization", authorization };
-            header_index += 1;
-        }
-        for (req.headers) |header| {
-            header_pairs[header_index] = .{ header.name, header.value };
-            header_index += 1;
-        }
 
-        const method: httpx.Method = switch (req.method) {
-            .GET => .GET,
-            .POST => .POST,
-            .PUT => .PUT,
-            .DELETE => .DELETE,
-            .PATCH => .PATCH,
-        };
-        // The resolved client owns URI parsing, connection establishment,
-        // transmission, and response receipt behind one opaque call. Local
-        // header construction above can still prove `not_sent`; once this
-        // boundary is crossed, any error must conservatively assume delivery.
-        if (req.delivery_tracker) |tracker| tracker.markMayHaveBeenSent();
-        var response = try client.request(method, req.uri, .{
-            .headers = header_pairs,
-            .max_response_size = req.responseLimit(self.cfg.max_response_bytes),
-            .body = if (req.body.len == 0) null else req.body,
-            .timeout_ms = if (req.timeout_ms) |timeout_ms| timeout_ms else null,
-            .cancellation = if (req.cancellation) |cancellation| blk: {
-                const token_value = cancellation.token();
-                break :blk httpx.CancellationToken.fromCallback(token_value.ptr, token_value.is_cancelled_fn);
-            } else null,
-            .follow_redirects = false,
-        });
+        var options = wire.requestOptions(req, header_pairs);
+        options.max_response_size = req.responseLimit(self.cfg.max_response_bytes);
+        var response = try client.request(wire.requestMethod(req.method), req.uri, options);
         defer response.deinit();
 
         const content_type = if (response.contentType()) |value|
@@ -1271,7 +1206,7 @@ test "std http executor forwards only end-to-end request headers" {
     try std.testing.expect(shouldForwardRequestHeader(&headers, headers[7].name));
 }
 
-test "resolved std http executor preserves delivery provenance across opaque exchange" {
+test "resolved std http executor preserves delivery provenance across network admission and response copy" {
     const App = struct {
         calls: std.atomic.Value(usize) = .init(0),
 
@@ -1322,8 +1257,26 @@ test "resolved std http executor preserves delivery provenance across opaque exc
     try std.testing.expectEqual(common.RequestDeliveryTracker.State.not_sent, setup_delivery.load());
     try std.testing.expectEqual(@as(usize, 0), app.calls.load(.acquire));
 
+    // The controlled task is admitted, but no worker remains to send.
+    // The same request is safe to submit again with capacity available.
+    var saturated = StdHttpExecutor.init(std.testing.allocator, .{
+        .resolve_before_connect = true,
+        .io_concurrent_limit = 1,
+    });
+    defer saturated.deinit();
+    var refused: common.RequestDeliveryTracker = .{};
+    try std.testing.expectError(error.ConcurrencyUnavailable, saturated.executor().execute(std.testing.allocator, .{
+        .method = .POST,
+        .uri = uri,
+        .body = "{}",
+        .timeout_ms = 1000,
+        .delivery_tracker = &refused,
+    }));
+    try std.testing.expectEqual(.not_sent, refused.load());
+    try std.testing.expectEqual(@as(usize, 0), app.calls.load(.acquire));
+
     // The second caller allocation copies the response content type. Failing
-    // it proves that the opaque exchange completed before response ownership
+    // it proves that the exchange completed before response ownership
     // could be transferred, so replay must remain forbidden.
     var response_failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
     var response_delivery: common.RequestDeliveryTracker = .{};
@@ -1412,11 +1365,13 @@ test "std http executor streams response metadata and body past buffered limit" 
         var capture = Capture{ .alloc = std.testing.allocator };
         defer capture.deinit();
 
+        var delivery: common.RequestDeliveryTracker = .{};
         try std.testing.expect((try executor.executor().executeStream(
             std.testing.allocator,
-            .{ .method = .GET, .uri = uri },
+            .{ .method = .GET, .uri = uri, .delivery_tracker = &delivery },
             capture.writer(),
         )).?);
+        try std.testing.expectEqual(.may_have_been_sent, delivery.load());
         try std.testing.expectEqual(@as(u16, 200), capture.status);
         try std.testing.expectEqual(@as(usize, 1), capture.starts);
         try std.testing.expect(capture.writes > 1);

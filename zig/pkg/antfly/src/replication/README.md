@@ -13,6 +13,8 @@ Raft and QuePaxa order commands within a group. Hot standby tracks a deployment'
 
 The HTTP clients for metadata, transaction participants, forwarded batches and backups classify each transport failure with `write_outcome.transportFailure`. An executor can prove it sent no bytes. An executor without delivery tracking can establish non-delivery only on connection refusal. Once transmission may have started, even a connection refusal leaves the attempt unknown.
 
+The [shared HTTP request adapter](../common/http/httpx_request.zig) uses the same delivery observer for buffered and streaming requests on both HTTPX executors. Worker admission, DNS and connection setup precede the send notification. The observer marks possible delivery immediately before HTTP/1 request bytes or HTTP/2 headers can be sent. A response copy failure cannot reset that evidence.
+
 A rejection describes one attempt. It cannot resolve an earlier ambiguous attempt under the same identity. The batch coordinator also checks predicates, cancellation, and its attempt limit. A lost reply after possible dispatch leaves the result unknown. Reconcile an identified write with its original identity. Starting a new anonymous write can duplicate the effect. Local application with a pending standby acknowledgement requires waiting for the original position. A generic HTTP 503 supplies no evidence of rejection.
 
 ## Admitting reads
