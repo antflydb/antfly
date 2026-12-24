@@ -801,6 +801,45 @@ bracket the measured workload before cold verification. They include
 setup state at the start and can include outstanding background work at
 the end. Check voter counts before interpreting any drop during failover.
 
+#### Buffered HTTP worker comparison on macOS arm64, December 24
+
+The buffered client in `8fa6f2ee51` runs the deadline wait on its caller.
+The task that owns the socket remains independently cancellable during
+DNS, connect and response reads. Streaming and shorter connect deadlines
+still have their own watchdogs. The previous binary is the stripped
+ReleaseFast midpoint build below. The new stripped ReleaseFast build
+also contains the read timeout refactor in `40d2ad26aa`. Its SHA-256 is
+`7921d8f4b17c68ecb08753dbc146b85acb23a65e68f55e2870369f2839337d2c`.
+
+All [16 contended trials](results/hosted-buffered-http-2026-12-24-macos-arm64.jsonl)
+passed cold verification. Run `hosted_failover_comparison.py` with
+`--profile contended --pairs-per-client 75 --rounds 2 --cooldown-seconds 12`
+in four blocks using the previous, new, new and previous builds. Each
+block reverses engine order on its second round. All 16 clients increment
+one indexed counter and perform strong reads. Each cell gives the median
+of four trials. Both peak columns use simultaneous samples of six voters.
+The thread peak can occur at a different time from the RSS peak.
+
+| Build | Engine | Mixed ops/s | Write p99 ms | Read p99 ms | Voter CPU s | Peak threads | Peak RSS MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Previous | Raft | 541.5 | 73.5 | 87.3 | 25.9 | 444 | 1536.2 |
+| New | Raft | 540.3 | 71.4 | 89.9 | 25.6 | 440 | 1458.9 |
+| Previous | QuePaxa | 571.8 | 82.1 | 174.1 | 19.7 | 800 | 2152.0 |
+| New | QuePaxa | 813.2 | 57.3 | 49.6 | 15.0 | 724.5 | 2498.4 |
+
+QuePaxa used fewer peak threads and had higher median peak RSS. The
+shared host showed substantial variation. The first QuePaxa baseline
+ran at 239 mixed ops/s with 1826 ms write p99. An isolated run is needed
+to attribute a throughput or memory change to the HTTP implementation.
+
+An [earlier run without cooldown](results/hosted-buffered-http-interrupted-2026-12-24-macos-arm64.jsonl)
+stopped during trial nine. On the new binary the Raft leader reported
+commit and applied indexes of 655 when proposals 656–658 timed out. Eight
+outbound messages were pending. Both readers subsequently observed all
+three increments. The client neither resubmitted them nor counted them
+as acknowledged. The logs do not establish the cause of the commit delay.
+The table excludes this entire interrupted run.
+
 #### Coordinated catalog fault on macOS arm64, December 24
 
 The [24 trials](results/hosted-paired-midpoint-2026-12-24-macos-arm64.jsonl)
