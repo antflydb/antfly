@@ -44832,6 +44832,55 @@ test "metal_compute: dense Qwen3 batched head norm rope preserves epsilon" {
     }
 }
 
+test "metal_compute: a first-token tail declines inside a frame that was not planned with it" {
+    if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const width = 4;
+    const vocab = 6;
+
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    const norm = try cb.fromFloat32Shape(&.{ 1, 1, 1, 1 }, &.{width});
+    defer cb.free(norm);
+    var head_data: [vocab * width]f32 = @splat(0);
+    // Row 4 is the largest for the hidden row below.
+    for (0..vocab) |row| head_data[row * width + row % width] = if (row == 4) 3 else 1;
+    const head = try cb.fromFloat32Shape(&head_data, &.{ vocab, width });
+    defer cb.free(head);
+    const bias = try cb.fromFloat32Shape(&.{ 0, 0, 0, 0, 0, 0 }, &.{vocab});
+    defer cb.free(bias);
+    try std.testing.expect(try cb.decoderRuntimePrepareRmsNorm(&.{ .slot = 0, .weight = norm, .hidden_size = width }));
+    try std.testing.expect(try cb.decoderRuntimePrepareLinear(&.{ .slot = 0, .weight = head, .bias = bias, .in_dim = width, .out_dim = vocab }));
+    const hidden = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 2, 1, 0.5, 0.25 }, &.{ 1, width }));
+    defer cb.free(hidden);
+    const request = ops.DecoderRuntimeApplyRmsNormLinearArgmaxRequest{
+        .input = hidden,
+        .norm_slot = 0,
+        .linear_slot = 0,
+        .hidden_size = width,
+        .eps = 1e-6,
+        .out_dim = vocab,
+    };
+
+    // On its own the tail waits on its command buffers and returns a token.
+    try std.testing.expectEqual(@as(?usize, 4), try cb.decoderRuntimeApplyRmsNormLinearArgmax(&request));
+
+    // Inside an open frame its input may not have run yet. A frame planned
+    // with the tail takes it into the frame; any other frame must be finished
+    // by its owner first, so the tail declines and leaves the frame open.
+    try std.testing.expect(try cb.decoderRuntimeBeginFrame());
+    {
+        errdefer cb.decoderRuntimeCancelFrame() catch {};
+        try std.testing.expectEqual(@as(?usize, null), try cb.decoderRuntimeApplyRmsNormLinearArgmax(&request));
+        try std.testing.expect(cb.decoderRuntimeHasActiveFrame());
+    }
+    try cb.decoderRuntimeCancelFrame();
+    try std.testing.expectEqual(@as(?usize, 4), try cb.decoderRuntimeApplyRmsNormLinearArgmax(&request));
+}
+
 test "metal_compute: dense causal attention without kv cache matches native" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
