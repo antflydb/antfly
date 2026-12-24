@@ -34,7 +34,12 @@ from .evidence import (
 from .generations import recovery_generation
 from .index_controls import WAL_CONTROLS, WAL_RECEIPTS, wal_store
 from .native import verify_directory_control
-from .quepaxa import metadata_role
+from .quepaxa import (
+    CATALOG_STORES,
+    catalog_directory,
+    metadata_role,
+    parse_consensus_owner,
+)
 from .replica_directories import replica_wal_path
 from .key_dependency import EnvelopeDependency, valid_name
 
@@ -399,10 +404,47 @@ def require_voter_roots(items, base, roots):
             raise ValueError("voter WAL inventory requires a covering directory root")
 
 
+def _check_metadata_pairs(base, items):
+    """Reconcile native catalog and agent stores per physical root on replay."""
+    directories = {}
+    for key in items:
+        if key["format"] != "directory_key" or "disposition" in key:
+            continue
+        store = Path(os.path.abspath(base / key["path"])).parent
+        # Detached archives may use arbitrary names. Only canonical WAL
+        # and projection locations form a native physical voter layout.
+        if (
+            store.name != CATALOG_STORES["wal"]
+            and store.parts[-2:] != Path(CATALOG_STORES["metadata"]).parts
+        ):
+            continue
+        if store in directories:
+            raise ValueError("duplicate QuePaxa store directory")
+        directories[store] = key["owner"]
+
+    pairs = {}
+    for store, owner in directories.items():
+        location = catalog_directory(store, owner, directories)
+        if location is None:
+            continue
+        if replica_wal_path(store):
+            raise ValueError("QuePaxa metadata WAL in data voter directory")
+        root, role = location
+        identity = parse_consensus_owner(owner)[:-1]
+        # Retained images can share all consensus identifiers with the live
+        # voter. Never join a projection to the WAL on a different disk.
+        pairs.setdefault(root, {})[role] = identity
+    for pair in pairs.values():
+        if pair.keys() != CATALOG_STORES.keys() or len(set(pair.values())) != 1:
+            raise ValueError("incomplete or inconsistent QuePaxa metadata pair")
+
+
 def check_voter_controls(base, items, receipts, *, family, generations=None):
     """Bind each live control to its physical store, key and audited generation."""
     require(family in VOTER_CONTROL_FAMILIES, "invalid voter control family")
     keys = [item for item in items if voter_control_family(base, item) == family]
+    if family == "metadata":
+        _check_metadata_pairs(base, items)
     if not keys:
         return []
     stores = {Path(os.path.abspath(base / key["path"])).parent for key in keys}

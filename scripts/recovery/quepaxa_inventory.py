@@ -42,6 +42,7 @@ def collect_replicas(
     derive_targets,
     *,
     validate_root=None,
+    validate_catalog=None,
     indexes=None,
     retired_members=(),
     replica_envelopes_pin=None,
@@ -82,6 +83,8 @@ def collect_replicas(
                 and path.is_relative_to(root / "quepaxa-history-archives")
             }:
                 raise ValueError("incomplete QuePaxa history manifest inventory")
+            if validate_catalog is not None:
+                validate_catalog(root, generations, retained=kind == "retained")
             history = {}
             if validate_root is not None:
                 validate_root(root, generations, cache, *options)

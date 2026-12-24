@@ -575,3 +575,84 @@ def test_successful_command_without_replacement_cannot_advance(voter, monkeypatc
     with pytest.raises(rotate.InvalidRotation, match="left predecessor"):
         rotate.run([*approved, "--advance"])
     assert rotate.run(approved)["pending"] == ["wal", "metadata"]
+
+
+@pytest.mark.parametrize(
+    "generation", [None, "00" * 16, "AB" * 16, "ab" * 15, "cd" * 16]
+)
+def test_rebuilt_catalog_requires_explicit_generation(voter, generation):
+    root, command, _ = voter
+    marker = root / "quepaxa-generation.v1"
+    marker.write_text("ab" * 16)
+    args = [] if generation is None else ["--voter-generation", generation]
+    with pytest.raises(ValueError, match="generation"):
+        rotate.run(command + args)
+
+
+def test_rotation_binds_voter_generation_across_resume(voter):
+    root, command, _ = voter
+    marker = root / "quepaxa-generation.v1"
+    expected = "bc" * 16
+    args = command + ["--voter-generation", expected]
+    with pytest.raises(ValueError, match="generation"):
+        rotate.run(args)
+    marker.write_text(expected)
+    doc = rotate.run(args)
+    assert doc["voter_generation"] == expected
+    plan = root.parent / "replacement"
+    plan.write_text(json.dumps(doc))
+    approved = args + [
+        "--plan",
+        str(plan),
+        "--expect-plan-sha256",
+        hashlib.sha256(plan.read_bytes()).hexdigest(),
+    ]
+    assert rotate.run(approved)["pending"] == ["wal", "metadata"]
+    marker.write_text("ef" * 16)
+    with pytest.raises(ValueError, match="generation"):
+        rotate.run([*approved, "--advance"])
+
+
+def test_fleet_rechecks_rotated_catalog_generation_on_mount(rotated_catalog):
+    from recovery import voter_rotation as fleet
+    from recovery.evidence import file_generation
+
+    root, copies, rows, _, pin, docs, final = rotated_catalog
+    generation = "bc" * 16
+    plan = json.loads(docs["plan"])
+    plan["voter_generation"] = final["voter_generation"] = generation
+    docs["plan"] = json.dumps(plan).encode()
+    final["plan_sha256"] = pin["plan_sha256"] = hashlib.sha256(docs["plan"]).hexdigest()
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    bindings = fleet.RotationBindings()
+    _, rotations = fleet.reconcile(
+        dict(voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(root)])),
+        copies,
+        dict(copies=rows),
+        docs.__getitem__,
+        bindings=bindings,
+    )
+    assert bindings.catalog_generations == {plan["incarnation"]: generation}
+    paths = [root, root / "wal", root / "metadata/metadata-apply-store"]
+    marker = root / "quepaxa-generation.v1"
+
+    def verify():
+        observed = {p: file_generation(p.lstat()) for p in paths}
+        if marker.exists():
+            observed[marker] = file_generation(marker.lstat())
+        fleet.check_metadata_mounts(rotations, observed)
+
+    with pytest.raises(ValueError, match="generation"):
+        verify()
+    marker.write_text(generation)
+    verify()
+    marker.write_text("cd" * 16)
+    with pytest.raises(ValueError, match="generation"):
+        verify()
+    scopes = {"a": bindings}
+    for name, value in (("b", generation), ("c", None), ("d", "cd" * 16)):
+        scopes[name] = fleet.RotationBindings(
+            catalog_generations={plan["incarnation"]: value}
+        )
+    assert fleet.conflicting_scopes(scopes) == set(scopes)

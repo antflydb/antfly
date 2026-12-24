@@ -18,6 +18,7 @@
 
 from dataclasses import dataclass
 import hashlib
+from pathlib import Path
 import re
 
 from .replica_directories import (
@@ -115,6 +116,55 @@ def metadata_role(owner):
     if parts[0] in ("quepaxa-wal", "quepaxa-metadata"):
         return parts[0].removeprefix("quepaxa-")
     return None
+
+
+def catalog_directory(directory, owner, directories):
+    """Recognize a native catalog or agent path after validating the consensus owner."""
+    role = metadata_role(owner)
+    if role is None:
+        # The projection has a dedicated layout. A bare WAL name alone
+        # is ambiguous, so also check for its projection across scopes.
+        projection = CATALOG_STORES["metadata"]
+        if directory.parts[-2:] == Path(projection).parts or (
+            directory.name == CATALOG_STORES["wal"]
+            and directory.parent.absolute() / projection in directories
+        ):
+            raise ValueError("expected QuePaxa catalog or agent owner")
+        return None
+    for expected, path in CATALOG_STORES.items():
+        suffix = Path(path).parts
+        if directory.parts[-len(suffix) :] != suffix:
+            continue
+        if role != expected:
+            raise ValueError("QuePaxa catalog owner differs from physical role")
+        return directory.parents[len(suffix) - 1].absolute(), role
+    raise ValueError("unrecognized live QuePaxa catalog directory")
+
+
+def parse_consensus_owner(owner):
+    parts = owner.split("/")
+    # Match replica_protection.QuePaxa.encode, including arbitrary
+    # agent groups and the opaque ordered log with application zero.
+    if (
+        len(parts) != 6
+        or parts[0] not in ("quepaxa-wal", "quepaxa-metadata")
+        or not re.fullmatch(r"[0-9a-f]{64}", parts[1])
+        or not all(
+            re.fullmatch(r"0|[1-9][0-9]{0,19}", part) and int(part) < 2**64
+            for part in parts[2:]
+        )
+    ):
+        raise ValueError("invalid QuePaxa directory owner")
+    incarnation = parts[1]
+    application, group, epoch, node = map(int, parts[2:])
+    if not group or not epoch or not node:
+        raise ValueError("invalid QuePaxa consensus identity")
+    role = parts[0].removeprefix("quepaxa-")
+    if group == CATALOG_GROUP and application != CATALOG_APP:
+        raise ValueError("invalid QuePaxa catalog application")
+    if metadata_role(owner) is not None and epoch != 1:
+        raise ValueError("QuePaxa catalog and agent stores require epoch one")
+    return incarnation, application, group, epoch, node, role
 
 
 def catalog_targets(node, incarnation, *, agent_group=None):

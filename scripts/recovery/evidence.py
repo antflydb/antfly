@@ -343,6 +343,38 @@ def pin_inventory_file(path, generation, cache):
     return cache[generation]
 
 
+def validate_voter_generation(value):
+    """Match metadata.incarnation.isValid for a replacement generation."""
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch("[0-9a-f]{32}", value)
+        or not int(value, 16)
+    ):
+        raise ValueError("invalid QuePaxa voter generation")
+
+
+def check_catalog_generation(
+    root, generations, expected, *, retained=False, agent_group=None
+):
+    """Match peerKey's enrollment before treating a stopped catalog as live."""
+    if expected is not None:
+        validate_voter_generation(expected)
+    marker = root / "quepaxa-generation.v1"
+    if root / "quepaxa-generation.pending" in generations:
+        raise ValueError("unfinished QuePaxa voter generation publication")
+    observed = None
+    if marker in generations:
+        generation = generations[marker]
+        if generation[2] != 32:
+            raise ValueError("invalid QuePaxa voter generation size")
+        observed = pin_inventory_file(marker, generation, {})[0].decode("ascii")
+        validate_voter_generation(observed)
+    if agent_group is not None and (expected is not None or observed is not None):
+        raise ValueError("catalog voter generation supplied for an agent group")
+    if not retained and observed != expected:
+        raise ValueError("QuePaxa voter generation differs from approved catalog")
+
+
 def key_reference_index(scopes):
     """Map every observed key version to its manifest resources and exact roles.
 

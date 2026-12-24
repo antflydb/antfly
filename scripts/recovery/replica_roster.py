@@ -15,6 +15,7 @@
 
 """Membership accounting for live consensus reports and stopped replica inventories."""
 
+from collections import Counter
 import hashlib
 import re
 import struct
@@ -25,8 +26,8 @@ from .key_dependency import validate_wal_owner
 from .replica_directories import replica_table_path, replica_wal_path, table_owners
 from .quepaxa import (
     AGENT_APP,
-    CATALOG_APP,
-    CATALOG_GROUP,
+    catalog_directory,
+    parse_consensus_owner,
     CATALOG_STORES,
     DataLineage,
     Shard,
@@ -600,21 +601,6 @@ def _require_data_owner(directory, owner):
         raise ValueError("expected data session owner")
 
 
-def _catalog_directory(directory, owner):
-    """Recognize a native catalog or agent path after validating the consensus owner."""
-    role = metadata_role(owner)
-    if role is None:
-        return None
-    for expected, path in CATALOG_STORES.items():
-        suffix = Path(path).parts
-        if directory.parts[-len(suffix) :] != suffix:
-            continue
-        if role != expected:
-            raise ValueError("QuePaxa catalog owner differs from physical role")
-        return directory.parents[len(suffix) - 1].absolute(), role
-    raise ValueError("unrecognized live QuePaxa catalog directory")
-
-
 def _live_siblings(disk, groups):
     """Only the active generation of each currently served group is live."""
     yield disk / "data-apply-store"
@@ -636,29 +622,6 @@ def _retained_table_role(directory):
         if directory not in (group / "table-db", group / "table-db" / "change_journal"):
             return group, bool(match["frozen"]), bool(match["journal"])
     return None
-
-
-def _quepaxa_owner(owner):
-    parts = owner.split("/")
-    # Match replica_protection.QuePaxa.encode, including arbitrary
-    # agent groups and the opaque ordered log with application zero.
-    if (
-        len(parts) != 6
-        or not re.fullmatch(r"[0-9a-f]{64}", parts[1])
-        or not all(
-            re.fullmatch(r"0|[1-9][0-9]{0,19}", part) and int(part) < 2**64
-            for part in parts[2:]
-        )
-    ):
-        raise ValueError("invalid QuePaxa directory owner")
-    incarnation = parts[1]
-    application, group, epoch, node = map(int, parts[2:])
-    if not group or not epoch or not node:
-        raise ValueError("invalid QuePaxa consensus identity")
-    role = parts[0].removeprefix("quepaxa-")
-    if group == CATALOG_GROUP and application != CATALOG_APP:
-        raise ValueError("invalid QuePaxa catalog application")
-    return incarnation, application, group, epoch, node, role
 
 
 class LiveReplicaOwners:
@@ -761,7 +724,7 @@ class LiveReplicaOwners:
     def check_retained_wal(self, owner):
         if not owner.startswith("quepaxa-wal/"):
             return
-        catalog, application, group, epoch, _, _ = _quepaxa_owner(owner)
+        catalog, application, group, epoch, _, _ = parse_consensus_owner(owner)
         if group < 2**63 and application != AGENT_APP:
             self._lineage.retained(catalog, group, application, epoch)
 
@@ -808,6 +771,13 @@ class LiveReplicaOwners:
         disk = None
         metadata_roots = {}
         metadata_roles = {}
+        directories = self._directories
+        if not self._indexed_scopes:
+            directories = Counter(
+                path.parent.absolute()
+                for path in (inventory_dir / value for value in paths.values())
+                if path.name == "directory.key"
+            )
         tables = {}
         table_backends = {}
         groups = set()
@@ -839,28 +809,15 @@ class LiveReplicaOwners:
                 raise ValueError("historical directory in live voter roster")
             verified = self.record(member, owner)
             _require_data_owner(directory, owner)
-            location = _catalog_directory(directory, owner)
+            location = catalog_directory(directory, owner, directories)
             if location is not None:
                 root, role = location
                 group = int(owner.split("/")[3])
                 if metadata_roots.setdefault(group, root) != root:
                     raise ValueError("mixed QuePaxa catalog roots")
                 metadata_roles.setdefault(group, set()).add(role)
-                if self._indexed_scopes:
-                    unique = self._directories.get(directory.absolute()) == (
-                        member.get("scope_id"),
-                        ref,
-                    )
-                else:
-                    unique = (
-                        sum(
-                            (inventory_dir / path).absolute()
-                            == directory.absolute() / "directory.key"
-                            for path in paths.values()
-                        )
-                        == 1
-                    )
-                if not unique:
+                expected = (member.get("scope_id"), ref) if self._indexed_scopes else 1
+                if directories.get(directory.absolute()) != expected:
                     raise ValueError("ambiguous QuePaxa catalog directory")
             if verified is not None:
                 bound[ref] = verified
@@ -999,7 +956,9 @@ class LiveReplicaOwners:
             group, node = int(raft[2]), int(raft[3])
             role = "wal"
         elif owner.startswith(("quepaxa-wal/", "quepaxa-metadata/")):
-            incarnation, application, group, epoch, node, role = _quepaxa_owner(owner)
+            incarnation, application, group, epoch, node, role = parse_consensus_owner(
+                owner
+            )
             # Agent groups have their own incarnation. Compare live members
             # within a group, and bind each projection to its local WAL epoch.
             config = (incarnation, application, epoch)

@@ -33,7 +33,7 @@ from recovery.envelope_rotation import (
     require,
     rewrap,
 )
-from recovery.evidence import VerificationError, unique_fields
+from recovery.evidence import VerificationError, unique_fields, check_catalog_generation
 from recovery.generations import current_generations
 from recovery.quepaxa import catalog_targets, metadata_mount_digest
 from recovery.retained_inventory import directory_envelope_members
@@ -72,6 +72,8 @@ def reconcile(args, root, fd):
         agent_group=args.agent_group,
         rings=rings,
     )
+    if args.voter_generation is not None:
+        spec["voter_generation"] = args.voter_generation
     before = {}
     if args.plan:
         plan_pins = pin_file(args.plan)
@@ -102,6 +104,9 @@ def reconcile(args, root, fd):
             and required <= envelopes
             and not snapshots,
             "unexpected metadata roster",
+        )
+        check_catalog_generation(
+            root, generations, args.voter_generation, agent_group=args.agent_group
         )
         return generations
 
@@ -199,6 +204,9 @@ def run(argv=None):
     parser.add_argument("--incarnation", required=True)
     parser.add_argument("--node", type=int, required=True)
     parser.add_argument("--agent-group", type=int)
+    parser.add_argument(
+        "--voter-generation", help="Expected generation of this rebuilt catalog disk"
+    )
     for role in ("wal", "metadata"):
         parser.add_argument(
             "--" + role,

@@ -350,3 +350,138 @@ def test_catalog_register_rejects_live_retained_swap(tmp_path, agent_group):
     assert check(current, old)
     with pytest.raises(ValueError, match="independent registration"):
         check(old, current)
+
+
+@pytest.mark.parametrize("agent_group", [None, 901])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "role",
+        "incarnation",
+        "group",
+        "node",
+        "epoch",
+        "split_root",
+        "omitted",
+        "opaque_wal",
+        "opaque_pair",
+        "wrong_pair_epoch",
+        "data_voter",
+        "detached",
+    ],
+)
+def test_strict_control_replay_binds_metadata_pair_per_disk(
+    tmp_path, agent_group, fault
+):
+    from recovery.envelope_rotation import check_voter_controls
+    from recovery.quepaxa import catalog_targets
+
+    voters = [replica(tmp_path, i) for i in (1, 2, 3)]
+    retained = replica(tmp_path / "retained", 1)
+    copies = collector.collect(
+        SCOPE, [1, 2, 3], voters, [retained], agent_group=agent_group
+    )["copies"]
+    # Keep all envelopes and their individual controls internally consistent.
+    # Only the physical pair on the retained disk changes.
+    root = retained[1]
+    wal = str(root / "wal") + "/"
+    if fault == "omitted":
+        copies = [row for row in copies if not row["path"].startswith(wal)]
+    for row in copies:
+        if row["path"].startswith(str(root) + "/"):
+            if fault == "wrong_pair_epoch":
+                row["owner"] = row["owner"][:-3] + "2/1"
+            if fault == "opaque_pair":
+                row["owner"] = "opaque"
+            if fault in ("data_voter", "detached"):
+                for field in ("path", "envelope"):
+                    if field not in row:
+                        continue
+                    if fault == "data_voter":
+                        row[field] = row[field].replace(
+                            str(root), str(tmp_path / "group-7/node-1")
+                        )
+                    else:
+                        row[field] = (
+                            row[field]
+                            .replace(wal, str(root / "saved-log") + "/")
+                            .replace("metadata/metadata-apply-store/", "saved-state/")
+                        )
+        if not row["path"].startswith(wal):
+            continue
+        if fault == "role":
+            row["owner"] = row["owner"].replace("quepaxa-wal/", "quepaxa-metadata/")
+        elif fault == "incarnation":
+            row["owner"] = row["owner"].replace(SCOPE.encode().hex(), "61" * 32)
+        elif fault == "group":
+            row["owner"] = catalog_targets(1, SCOPE.encode().hex(), agent_group=902)[
+                0
+            ].owner
+        elif fault == "node":
+            row["owner"] = row["owner"][:-1] + "2"
+        elif fault == "epoch":
+            row["owner"] = row["owner"][:-3] + "2/1"
+        elif fault == "opaque_wal":
+            row["owner"] = "opaque"
+        elif fault == "split_root":
+            for field in ("path", "envelope"):
+                if field in row:
+                    row[field] = row[field].replace(
+                        wal, str(tmp_path / "other" / "wal") + "/"
+                    )
+    receipts = {
+        row["ref"]: dict(
+            object_id=row["owner"], wrapping_key_id=row["recovery_profile"]
+        )
+        for row in copies
+    }
+
+    def check():
+        return check_voter_controls(tmp_path, copies, receipts, family="metadata")
+
+    if fault in (None, "detached"):
+        assert len(check()) == 16
+    else:
+        with pytest.raises(ValueError):
+            check()
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "swap", "omit", "pending", "other", "zero", "agent"]
+)
+def test_catalog_rebuild_requires_approved_live_generation(tmp_path, fault):
+    voters = [replica(tmp_path, n) for n in (1, 2, 3)]
+    old = replica(tmp_path / "previous", 3)
+    expected = "cd" * 16
+    for _, root, *_ in voters:
+        (root / "quepaxa-generation.v1").write_text(expected)
+    if fault == "swap":
+        old, voters[2] = voters[2], old
+    elif fault == "pending":
+        (voters[0][1] / "quepaxa-generation.pending").write_text(expected)
+    elif fault == "other":
+        (voters[1][1] / "quepaxa-generation.v1").write_text("de" * 16)
+    elif fault == "zero":
+        (old[1] / "quepaxa-generation.v1").write_text("00" * 16)
+
+    def collect():
+        return collector.collect(
+            SCOPE,
+            [1, 2, 3],
+            voters,
+            [old],
+            voter_generation=None if fault == "omit" else expected,
+            agent_group=91 if fault == "agent" else None,
+        )
+
+    if fault:
+        with pytest.raises(ValueError, match="generation"):
+            collect()
+    else:
+        assert (
+            len(
+                [row for row in collect()["copies"] if row["format"] == "directory_key"]
+            )
+            == 8
+        )

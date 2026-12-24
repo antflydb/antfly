@@ -24,6 +24,8 @@ from pathlib import Path
 from .envelope_rotation import check_store_controls
 from .index_controls import WAL_CONTROLS
 from .evidence import (
+    check_catalog_generation,
+    validate_voter_generation,
     frozen_checkpoint,
     mutable_table_primary,
     string_set,
@@ -222,12 +224,16 @@ class RotatedMetadata:
     root: Path
     identity: tuple[int, int]
     mount_sha256: str
+    voter_generation: str | None = None
 
 
 def check_metadata_mounts(rotations, observed):
     """Use the same scan that verified the envelopes and is rechecked at publication."""
     for voter in rotations.values():
-        if isinstance(voter, RotatedMetadata) and (
+        if not isinstance(voter, RotatedMetadata):
+            continue
+        check_catalog_generation(voter.root, observed, voter.voter_generation)
+        if (
             observed.get(voter.root, ())[:2] != voter.identity
             or metadata_mount_digest(voter.root, observed) != voter.mount_sha256
         ):
@@ -277,12 +283,14 @@ class RotationBindings:
     keyrings: dict = field(default_factory=dict)
     roots: set = field(default_factory=set)
     stores: set = field(default_factory=set)
+    catalog_generations: dict = field(default_factory=dict)
 
 
 def conflicting_scopes(scopes):
     """Reject duplicate live identities and inconsistent keyring pins across disks."""
     owners = {}
     fingerprints = {}
+    catalogs = {}
     conflicts = set()
     for scope, bindings in scopes.items():
         for kind, ids in (("root", bindings.roots), ("store", bindings.stores)):
@@ -290,8 +298,13 @@ def conflicting_scopes(scopes):
                 previous = owners.setdefault((kind, identity), scope)
                 if previous != scope:
                     conflicts.update((previous, scope))
+        for catalog, generation in bindings.catalog_generations.items():
+            catalogs.setdefault(catalog, {}).setdefault(generation, set()).add(scope)
         for digest, ring in bindings.keyrings.items():
             fingerprints.setdefault(digest, (ring, set()))[1].add(scope)
+    for versions in catalogs.values():
+        if len(versions) > 1:
+            conflicts.update(*versions.values())
     # Include later voters that reused a disputed digest, even if they
     # agreed with its first claimant.
     for digest, (ring, sources) in fingerprints.items():
@@ -304,8 +317,12 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
     """Bind each role to its own approved key change and independent audit."""
     root = Path(pin["root"])
     roles = {"wal", "metadata"}
+    if "voter_generation" in plan:
+        validate_voter_generation(plan["voter_generation"])
+        if plan.get("agent_group") is not None:
+            raise ValueError("unexpected catalog generation on agent rotation")
     if (
-        plan.keys()
+        plan.keys() - {"voter_generation"}
         != {
             "version",
             "root",
@@ -400,6 +417,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         root,
         (plan["device"], plan["inode"]),
         plan["mount_sha256"],
+        plan.get("voter_generation"),
     )
 
 
@@ -426,7 +444,11 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                 pin, plan, final, members, receipts, keys, stores, fingerprints
             )
             identity = ("metadata", plan["node"])
-            group = (plan["incarnation"], plan["agent_group"])
+            group = (
+                plan["incarnation"],
+                plan["agent_group"],
+                rotation.voter_generation,
+            )
             if identity in rotations or (rotations and metadata_group != group):
                 raise ValueError("mixed or duplicate metadata rotation roster")
             metadata_group = group
@@ -575,6 +597,8 @@ def reconcile(entry, copies, report, read, *, bindings=None):
         if metadata_group is None:
             bindings.roots.update(rotations)
         else:
-            bindings.roots.update((*metadata_group, node) for _, node in rotations)
+            bindings.roots.update((*metadata_group[:2], node) for _, node in rotations)
+            if metadata_group[1] is None:
+                bindings.catalog_generations[metadata_group[0]] = metadata_group[2]
         bindings.stores.update(stores)
     return summaries, rotations

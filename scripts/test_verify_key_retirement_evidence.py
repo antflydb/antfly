@@ -14344,6 +14344,45 @@ def test_fleet_requires_both_catalog_stores(voter_plan, omit):
         assert outcome["fleet"]["voter_recovery"]["store_count"] == 4
 
 
+@pytest.mark.parametrize(
+    "agent_group,fault,retained",
+    [
+        (None, None, None),
+        (42, None, None),
+        (None, "epoch", None),
+        (42, "epoch", None),
+        (None, "opaque", None),
+        (None, "data", None),
+        (None, "opaque", "metadata"),
+        (None, "opaque", "wal"),
+    ],
+)
+def test_fleet_replays_native_metadata_identity(
+    voter_plan, agent_group, fault, retained
+):
+    from recovery.quepaxa import catalog_targets
+
+    _pair_catalog_voter(voter_plan, retained)
+    _, _, _, _, publish, now = voter_plan
+    owners = {}
+    for target in catalog_targets(1, "61" * 32, agent_group=agent_group):
+        owner = target.owner
+        if fault == "epoch":
+            owner = owner.removesuffix("/1/1") + "/2/1"
+        elif fault == "opaque":
+            owner = "unrelated-" + target.role
+        elif fault == "data":
+            owner = f"quepaxa-{target.role}/{'61' * 32}/10/42/1/1"
+        owners["live-1" if target.role == "wal" else "generation"] = owner
+    _bind_live_owners(voter_plan, owners)
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR
+
+
 @pytest.mark.parametrize("role", ["wal", "metadata"])
 @pytest.mark.parametrize(
     "fault",

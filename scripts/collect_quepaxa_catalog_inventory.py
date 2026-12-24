@@ -17,10 +17,12 @@
 """Collect candidate key dependencies for a stopped epoch-one QuePaxa catalog or agent group."""
 
 import argparse
+from functools import partial
 import json
 import sys
 
 from recovery import replica_envelopes
+from recovery.evidence import check_catalog_generation
 from recovery.quepaxa import catalog_targets
 from recovery.quepaxa_inventory import collect_replicas
 
@@ -32,6 +34,7 @@ def collect(
     retained=(),
     *,
     agent_group=None,
+    voter_generation=None,
     retired_members=(),
     replica_envelopes_pin=None,
 ):
@@ -56,6 +59,9 @@ def collect(
         voters,
         retained,
         targets,
+        validate_catalog=partial(
+            check_catalog_generation, expected=voter_generation, agent_group=agent_group
+        ),
         retired_members=retired_members,
         replica_envelopes_pin=replica_envelopes_pin,
     )
@@ -68,6 +74,10 @@ def main():
         "--agent-group",
         type=int,
         help="Collect this agent group using its own incarnation instead of the main catalog",
+    )
+    parser.add_argument(
+        "--voter-generation",
+        help="Approved generation for every live rebuilt catalog voter",
     )
     parser.add_argument("--members", type=int, nargs="+", required=True)
     parser.add_argument("--retired-members", type=int, nargs="+", default=[])
@@ -89,6 +99,7 @@ def main():
             args.voter,
             args.retained,
             agent_group=args.agent_group,
+            voter_generation=args.voter_generation,
             retired_members=args.retired_members,
             replica_envelopes_pin=args.replica_envelopes,
         )
