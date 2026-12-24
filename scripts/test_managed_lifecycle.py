@@ -660,7 +660,9 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
     receipt = dict(file_id="cd" * 16, source_sha256=plan["source_sha256"], rows=3)
     db.migrate_plaintext_table.return_value = receipt
     db.list_tables.return_value = []
-    db.pending_plaintext_migrations.return_value = [dict(receipt, table="docs")]
+    db.pending_plaintext_migrations.return_value = [
+        dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+    ]
     table.key_dependencies.return_value = dict(file_id=receipt["file_id"])
     table.file_inventory.return_value = dict(
         file_generations=[dict(role="active", presence="file")]
@@ -692,6 +694,57 @@ def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
     assert db.migrate_plaintext_table.call_args.kwargs["stage_only"] == (
         boundary == "stage"
     )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "copying", "file_sha256": None},
+        {"state": "copying"},
+        {"state": "cancelling"},
+        {"state": None},
+        {"rows": False},
+        {"rows": 0.0},
+        {"file_sha256": None},
+        {"file_sha256": "ab"},
+    ],
+)
+def test_migration_resume_requires_verified_native_stage(tmp_path, change):
+    # A valid empty import and an interrupted copy can both have zero rows.
+    # Only the verified reservation can publish after the source is unmounted.
+    db = Mock()
+    secret = secrets.token_bytes(32)
+    cursor = tmp_path / "checkpoint"
+    plan = dict(
+        operation="migrate",
+        table="docs",
+        schema={"storage_mode": "protected_document"},
+        source=str(tmp_path / "offline"),
+        source_sha256="ab" * 32,
+    )
+    receipt = dict(file_id="cd" * 16, source_sha256=plan["source_sha256"], rows=0)
+    db.migrate_plaintext_table.return_value = receipt
+    db.list_tables.return_value = []
+    table = db.protected_table.return_value
+    table.key_dependencies.return_value = dict(file_id=receipt["file_id"])
+    table.file_inventory.return_value = dict(
+        file_generations=[dict(role="active", presence="file")]
+    )
+    verified = dict(receipt, table="docs", state="verified", file_sha256="ef" * 32)
+    db.pending_plaintext_migrations.return_value = [verified]
+    assert advance(db, plan, cursor, operator_secret=secret)["phase"] == "staged"
+    original = cursor.read_bytes()
+    db.migrate_plaintext_table.reset_mock()
+    db.pending_plaintext_migrations.return_value = [dict(verified, **change)]
+    with pytest.raises(ValueError):
+        advance(db, plan, cursor, operator_secret=secret)
+    db.migrate_plaintext_table.assert_not_called()
+    assert cursor.read_bytes() == original
+
+    db.pending_plaintext_migrations.return_value = [verified]
+    assert advance(db, plan, cursor, operator_secret=secret)["phase"] == "complete"
+    db.migrate_plaintext_table.assert_called_once()
+    assert db.migrate_plaintext_table.call_args.kwargs["stage_only"] is False
 
 
 def test_scope_binds_checkpoint_to_store(tmp_path):

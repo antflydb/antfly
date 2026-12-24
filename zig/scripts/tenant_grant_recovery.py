@@ -107,6 +107,12 @@ def prepare(
         )
     ):
         raise ValueError("use an HTTPS API root or loopback")
+    # Epoch zero is the default for grants predating an explicit recovery
+    # epoch. A valid issuer signature must never reauthorize that default.
+    if not integer(epoch) or not epoch:
+        raise ValueError("expected a fresh grant epoch")
+    if not integer(table_id) or not table_id:
+        raise ValueError("expected a positive grant table ID")
     if set(manifest) != {
         "format",
         "api_root",
@@ -119,7 +125,6 @@ def prepare(
         or manifest["api_root"] != base
         or not integer(manifest["table_id"])
         or manifest["table_id"] != table_id
-        or not table_id
         or not integer(manifest["grant_epoch"])
         or manifest["grant_epoch"] != epoch
         or not isinstance(manifest["grants"], list)
@@ -217,8 +222,6 @@ def collect(session, manifest, base, table_id, epoch):
 
 def issue(proposal, decisions, base, table_id, epoch):
     """The target supplies only concurrency preconditions, never permissions."""
-    if not epoch:
-        raise ValueError("expected a fresh grant epoch")
     versions = prepare(proposal, base, table_id, epoch, allow_identities=True)
     allowed = prepare(decisions, base, table_id, epoch, collect_versions=True)
     if allowed.keys() - versions.keys():

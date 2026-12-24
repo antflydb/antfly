@@ -577,13 +577,20 @@ def _migrate(db, plan, state, secret, check):
                 for job in db.pending_plaintext_migrations(operator_secret=secret)
                 if job["table"] == name
             ]
+            _require(len(jobs) == 1, "migration reservation changed")
+            job = jobs[0]
+            # A copying reservation also reports zero rows. A staged retry
+            # must publish the verified file, never resume plaintext import.
             _require(
-                len(jobs) == 1
-                and jobs[0]["file_id"] == state["file_id"]
-                and jobs[0]["source_sha256"] == plan["source_sha256"]
-                and jobs[0]["rows"] == state["rows"],
+                job.get("state") == "verified"
+                and job.get("file_id") == state["file_id"]
+                and job.get("source_sha256") == plan["source_sha256"]
+                and type(job.get("rows")) is int
+                and job["rows"] == state["rows"],
                 "migration reservation changed",
             )
+            # Native publication authenticates the bytes against this digest.
+            _hex(job.get("file_sha256"), 64)
         # Opening a table and enumerating reservations may both block.
         # A changed checkpoint or authority must stop publication itself.
         check()

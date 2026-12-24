@@ -95,6 +95,33 @@ def test_recovery_rejects_stale_or_wrong_target(changes):
         recovery.reissue(None, {**manifest(), **changes}, BASE, 37, 91)
 
 
+@pytest.mark.parametrize(
+    "table_id, epoch, error",
+    [(37, 0, "grant epoch"), (37, True, "grant epoch"), (37.0, 91, "table ID")],
+)
+def test_signed_recovery_requires_explicit_integer_target(
+    tmp_path, table_id, epoch, error
+):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
+
+    key = MLDSA87PrivateKey.generate()
+    public = tmp_path / "issuer.pem"
+    public.write_bytes(
+        key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    path = tmp_path / "signed.json"
+    signature = tmp_path / "signed.json.sig"
+    raw = json.dumps({**manifest(), "grant_epoch": int(epoch)}).encode()
+    path.write_bytes(raw)
+    signature.write_bytes(key.sign(raw, context=recovery.MANIFEST_CONTEXT))
+
+    with pytest.raises(ValueError, match=error):
+        recovery.apply_signed(None, path, signature, public, (BASE, table_id, epoch))
+
+
 def test_recovery_validates_all_records_before_writing():
     data = manifest()
     key = recovery.grant_key("t1", "basic:reader")
