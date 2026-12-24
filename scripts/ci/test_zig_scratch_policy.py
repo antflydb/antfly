@@ -16,6 +16,7 @@
 """Flag direct scratch writers and storage key envelope bypasses for review."""
 
 import ast
+import hashlib
 import json
 import re
 import unittest
@@ -2150,6 +2151,20 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertLess(
                 flow.index("subscriptionProofVerifierTxn("), flow.index(".verifyPq(")
             )
+
+    def test_released_root_receipts_stay_frozen(self):
+        # The verification tests consume bytes from the released signers.
+        # Re-issuing them with today's signer loses compatibility evidence.
+        directory = ROOT / "antfly/src/metadata/testdata/v0.3.12"
+        for name, expected in {
+            "child.json": "203fed834d55b765f3590ab0f36c530492ff7154c53495a5d3a369f5d489afb6",
+            "fk.json": "4c255c5bd84120c19a63aa7ab47464bbc2cc0bdaff065536ecb29e47db9be6b8",
+        }.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    hashlib.sha256((directory / name).read_bytes()).hexdigest(),
+                    expected,
+                )
 
     def test_retained_proof_domains_match_wire_contract(self):
         # Round trips and uniqueness checks still pass if two families swap

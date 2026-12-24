@@ -129,7 +129,18 @@ test "retirement ACK validates exact canceled work and current physical-root sig
         .replica = work,
     };
     const receipt = try contract.Receipt.fromUnlinkedIntent(.{ .ticket = ticket, .phase = .unlinked }, 31);
-    const signed = try auth.SignedReceipt.sign(root, receipt);
+    // Feed the released ACK through both durable work indexes and the
+    // current reporter checks, independently of the current signer.
+    const Fixture = struct {
+        enrollment: @import("store_root_enrollment.zig").Request,
+        ack: auth.SignedReceipt,
+    };
+    const released = try std.json.parseFromSlice(Fixture, std.testing.allocator, @embedFile("testdata/v0.3.12/fk.json"), .{});
+    defer released.deinit();
+    try released.value.enrollment.validate();
+    try std.testing.expectEqualDeep(root.public_key, released.value.enrollment.identity.public_key);
+    const signed = released.value.ack;
+    try std.testing.expectEqualDeep(receipt, signed.receipt);
     const publication: CanceledPublication = .{
         .child_table_id = 3,
         .plan_id = work.plan_id,

@@ -103,3 +103,29 @@ test "initial child hybrid attestation requires the enrolled verifier and exact 
     changed.mldsa87.?[0] = '!';
     try std.testing.expectError(error.InvalidGenerationPublication, changed.verifyPq(&public, digest));
 }
+
+test "initial child physical attestation verifies frozen v0.3.12 receipt only under historical policy" {
+    const Fixture = struct {
+        enrollment: @import("store_root_enrollment.zig").Request,
+        attestation: Attestation,
+        digest: [32]u8,
+    };
+    const a = std.testing.allocator;
+    const encoded = std.mem.trimEnd(u8, @embedFile("testdata/v0.3.12/child.json"), "\n");
+    const parsed = try std.json.parseFromSlice(Fixture, a, encoded, .{});
+    defer parsed.deinit();
+    const record = parsed.value;
+    try record.enrollment.validate();
+    try std.testing.expectEqualDeep(record.enrollment.identity, record.attestation.identity);
+    try record.attestation.verify(record.digest);
+    const serialized = try std.json.Stringify.valueAlloc(a, record, .{});
+    defer a.free(serialized);
+    try std.testing.expectEqualStrings(encoded, serialized);
+    var changed = record.digest;
+    changed[0] ^= 1;
+    try std.testing.expectError(error.InvalidGenerationPublication, record.attestation.verify(changed));
+    var pair = try signing.MLDSA87.KeyPair.generateDeterministic(@splat(11));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+    const public = pair.public_key.toBytes();
+    try std.testing.expectError(error.InvalidGenerationPublication, record.attestation.verifyPq(&public, record.digest));
+}

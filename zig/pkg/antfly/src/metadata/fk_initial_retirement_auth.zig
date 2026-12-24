@@ -144,3 +144,30 @@ test "initial FK retirement ACK signature binds ticket, reporter, and physical r
     const original = try SignedReceipt.sign(root, receipt);
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, original.verifyRetainedClassical(other_key.public_key.toBytes()));
 }
+
+test "initial FK retirement ACK signature verifies frozen v0.3.12 receipt only for retained work" {
+    const Fixture = struct {
+        enrollment: @import("store_root_enrollment.zig").Request,
+        ack: SignedReceipt,
+    };
+    const a = std.testing.allocator;
+    const encoded = std.mem.trimEnd(u8, @embedFile("testdata/v0.3.12/fk.json"), "\n");
+    const parsed = try std.json.parseFromSlice(Fixture, a, encoded, .{});
+    defer parsed.deinit();
+    const record = parsed.value;
+    try record.enrollment.validate();
+    const identity = record.enrollment.identity;
+    const ticket = record.ack.receipt.ticket;
+    try std.testing.expectEqualDeep(identity.metadata_incarnation, ticket.metadata_incarnation);
+    try std.testing.expectEqual(identity.node_id, ticket.replica.node_id);
+    try std.testing.expectEqual(identity.store_id, ticket.replica.store_id);
+    try std.testing.expectEqual(identity.root_incarnation, ticket.replica.store_root_incarnation);
+    try record.ack.verifyRetainedClassical(identity.public_key);
+    const serialized = try std.json.Stringify.valueAlloc(a, record, .{});
+    defer a.free(serialized);
+    try std.testing.expectEqualStrings(encoded, serialized);
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, record.ack.verifyEnrolled(identity.public_key, null));
+    var changed = record.ack;
+    changed.receipt.reporter_incarnation += 1;
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, changed.verifyRetainedClassical(identity.public_key));
+}
