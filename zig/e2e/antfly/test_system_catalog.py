@@ -313,7 +313,49 @@ def test_distributed_graph_and_saved_source_survive_cold_catalog(
         assert not listed(writer, "/sources", "source_id", saved)
 
 
-@both_replication_backends
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_sql_cast_requires_all_voters_without_quorum_activation(
+    three_by_three_backup_cluster,
+):
+    # The absence of a user-defined cast also needs a capability proof.
+    # An ordinary majority cannot substitute for the missing voter's proof.
+    cluster = three_by_three_backup_cluster
+    with requests.Session() as session:
+
+        def cast():
+            return session.post(
+                cluster.data_api_urls[1] + "/sql",
+                json={"statement": """SELECT ('{"kind":"custom"}'::jsonb)::text"""},
+                timeout=20,
+            )
+
+        def converted():
+            response = cast()
+            assert response.status_code == 200, response.text
+            assert json.loads(response.json()["rows"][0][0]) == {"kind": "custom"}
+
+        converted()
+        cluster.restart_cold_majority(metadata=True)
+        denied = cast()
+        assert denied.status_code == 503, denied.text
+        result = denied.json()
+        assert result["code"] == "53300" and result["retryable"] is True
+        assert "rows" not in result
+        cluster.restart_crashed_node(metadata=True, index=0)
+        converted()
+        cluster.assert_processes_alive()
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param({"backend": "raft"}, id="raft"),
+        _quepaxa_backend(quorum_ranked_sql=True),
+    ],
+    indirect=True,
+)
 def test_distributed_sql_type_catalog_survives_cold_majority(
     three_by_three_backup_cluster,
 ):

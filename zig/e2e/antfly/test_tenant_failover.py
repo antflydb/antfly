@@ -66,6 +66,7 @@ from test_backup_restore import (
     _file_location,
     _is_metadata_not_leader_response,
     _quepaxa_backend,
+    _ranked_control,
     _restore_admission_job_id,
     _seed_cluster_docs_when_writable,
 )
@@ -74,26 +75,6 @@ from test_backup_restore import (
 class TenantCluster(ThreeByThreeBackupCluster):
     tenant_data_gateway = True
     auth_enabled = True
-    voter_generation = None
-    quorum_ranked_sql = False
-
-    def _metadata_command(self, node_id, *, recover=False):
-        cmd = super()._metadata_command(node_id, recover=recover)
-        if self.voter_generation is not None or self.quorum_ranked_sql:
-            path = Path(cmd[cmd.index("--quepaxa-catalog") + 1])
-            spec = json.loads(path.read_text())
-            if self.voter_generation is not None:
-                spec["voter_generation"] = self.voter_generation
-            if self.quorum_ranked_sql:
-                spec["quorum_ranked_sql"] = True
-            path.write_text(json.dumps(spec))
-        return cmd
-
-    def _data_command(self, index):
-        cmd = super()._data_command(index)
-        if self.quorum_ranked_sql:
-            cmd.append("--quorum-ranked-sql")
-        return cmd
 
 
 class PoolCluster(TenantCluster):
@@ -3934,45 +3915,6 @@ def test_tenant_native_sql_writes(tenant_cluster):
     grant(replicate=True)
     sql("DELETE FROM tenant_grants", [], 403)
     c.assert_processes_alive()
-
-
-def _ranked_control(c, action, epoch=None, *, node=0, expected=200, auth=True):
-    body = {
-        "action": action,
-        "incarnation": c.catalog_incarnation,
-        "generation": c.voter_generation or "",
-    }
-    if epoch is not None:
-        body["expected_epoch"] = epoch
-
-    def send():
-        r = requests.post(
-            c.metadata_admin_urls[node] + "/internal/v1/catalog/ranked-sql",
-            json=body,
-            headers=internal_service_headers() if auth else {},
-            timeout=8,
-        )
-        return r
-
-    response = send()
-    if expected == 200:
-
-        def applied():
-            nonlocal response
-            if response.status_code == 503:
-                response = send()
-            return response.status_code != 503
-
-        assert wait_until(applied, timeout_s=15), response.text[:200]
-    assert response.status_code == expected, response.text[:200]
-    if expected == 200:
-        ack = response.json()
-        assert ack["version"] == 1 and ack["node"] == node + 1
-        assert (
-            ack["incarnation"] == c.catalog_incarnation
-            and ack["generation"] == body["generation"]
-        )
-        return ack
 
 
 def _ranked_response(session, url):

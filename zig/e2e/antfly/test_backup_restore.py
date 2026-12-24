@@ -1363,7 +1363,48 @@ def test_metadata_quorum_leader_discovery_requires_self_confirmation() -> None:
     assert metadata_quorum_leader_id(statuses, cluster_size=3) is None
 
 
+def _ranked_control(c, action, epoch=None, *, node=0, expected=200, auth=True):
+    body = {
+        "action": action,
+        "incarnation": c.catalog_incarnation,
+        "generation": c.voter_generation or "",
+    }
+    if epoch is not None:
+        body["expected_epoch"] = epoch
+
+    def send():
+        r = requests.post(
+            c.metadata_admin_urls[node] + "/internal/v1/catalog/ranked-sql",
+            json=body,
+            headers=internal_service_headers() if auth else {},
+            timeout=8,
+        )
+        return r
+
+    response = send()
+    if expected == 200:
+
+        def applied():
+            nonlocal response
+            if response.status_code == 503:
+                response = send()
+            return response.status_code != 503
+
+        assert wait_until(applied, timeout_s=15), response.text[:200]
+    assert response.status_code == expected, response.text[:200]
+    if expected == 200:
+        ack = response.json()
+        assert ack["version"] == 1 and ack["node"] == node + 1
+        assert (
+            ack["incarnation"] == c.catalog_incarnation
+            and ack["generation"] == body["generation"]
+        )
+        return ack
+
+
 class ThreeByThreeBackupCluster:
+    voter_generation = None
+    quorum_ranked_sql = False
     auth_enabled = False
     data_node_count = 3
     repair_placements = False
@@ -1400,6 +1441,7 @@ class ThreeByThreeBackupCluster:
         document_artifacts=None,
         inference_config=None,
         native_secret_key=None,
+        quorum_ranked_sql=False,
     ):
         self.binary = binary
         self.metadata_command_prefix = (
@@ -1408,6 +1450,7 @@ class ThreeByThreeBackupCluster:
         self.data_command_prefix = (data_binary,) if data_binary else (binary, "data")
         self.cli_binary = cli_binary or binary
         self.backend = backend
+        self.quorum_ranked_sql = quorum_ranked_sql
         self.data_backend = backend if data_backend is None else data_backend
         if data_voters is None:
             data_voters = self.data_node_count
@@ -1637,6 +1680,16 @@ class ThreeByThreeBackupCluster:
                         "incarnation": self.catalog_incarnation,
                         "mode": "recover" if recover else "provision",
                         "initial_placement": True,
+                        **(
+                            {"voter_generation": self.voter_generation}
+                            if self.voter_generation is not None
+                            else {}
+                        ),
+                        **(
+                            {"quorum_ranked_sql": True}
+                            if self.quorum_ranked_sql
+                            else {}
+                        ),
                         "initial_placement_backend": self.data_backend,
                         "repair_placements": self.repair_placements,
                         **(
@@ -1700,6 +1753,8 @@ class ThreeByThreeBackupCluster:
             command.extend(["--auth", "true"])
         if self.data_backend == "quepaxa":
             command.append("--quepaxa-data")
+            if self.quorum_ranked_sql:
+                command.append("--quorum-ranked-sql")
         return command
 
     @contextmanager
@@ -2872,6 +2927,12 @@ def three_by_three_backup_cluster(
                 binary, online_merge_enabled=options, **binaries
             )
         try:
+            if cluster.quorum_ranked_sql:
+                # Establish the capability while every voter is live. Recovery
+                # must reopen this exact activation without a second enrollment.
+                state = _ranked_control(cluster, "status")
+                assert state["epoch"] == 0 and not state["active"]
+                assert _ranked_control(cluster, "activate", state["epoch"])["active"]
             yield cluster
         finally:
             report = getattr(request.node, "rep_call", None)

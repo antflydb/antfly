@@ -432,6 +432,15 @@ The metadata server verifies the executing slot and prefix before reading the
 applied journal. The journal holds the retry key and its admission window
 controls which operations can still be observed.
 
+Cast and routine snapshots require a capability check even when the
+lookup finds no custom cast. By default, all voters must prove support.
+To keep these reads available on a cold majority, follow the
+[ranked SQL activation procedure](../../../docs/design/tenant-placement-controller.md#replicated-ranked-sql-activation)
+while all voters are online. The [shared SQL catalog test](../../e2e/antfly/test_system_catalog.py)
+checks the original cast, named types, and DDL receipts on two reopened
+voters without reactivation. A separate test leaves the default policy in
+place and requires SQLSTATE `53300` until the missing voter returns.
+
 The logical publication and connected subscription coordinators use the
 committed catalog work assignment. Catalog mutations recheck that assignment
 when accepting worker effects. QuePaxa data owners sign publication capture,
