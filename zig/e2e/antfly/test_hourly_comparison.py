@@ -40,6 +40,7 @@ from test_hourly_statement import (
     failure_category,
     fence_profile,
     fold_profile,
+    fold_records,
     histogram_errors,
     hourly_config,
     hourly_documents,
@@ -122,11 +123,26 @@ def statement_attempts(lines, duration_ms):
     active = {}
     failures = []
     slowest = {}
+    folds = {}
     sequence = ("acquire", "pinned", "execute", "executed", "release", "released")
     pattern = re.compile(
         r"statement_phase id=(\d{1,20}) phase=(acquire|pinned|execute|executed|release|released|failed) shard=0 elapsed_ms=(\d{1,12})"
     )
     for line in lines:
+        if line.startswith("statement_fold "):
+            for ident, row in fold_records([line], duration_ms):
+                attempt = active.get(ident)
+                if not attempt or "execute" not in attempt or "executed" in attempt:
+                    continue
+                # A declined probe can be followed by multiple exact runs.
+                # Count all work, including partial probes, on this attempt.
+                stats = folds.setdefault(ident, Counter())
+                stats["calls"] += 1
+                stats["exact_calls"] += row["exact"]
+                stats["wall_us"] += row["wall_us"]
+                stats["cpu_us"] += row["cpu_us"]
+                stats["unmeasured"] += row["shards"] - row["measured"]
+            continue
         match = pattern.fullmatch(line.rstrip("\r\n"))
         if not match:
             continue
@@ -134,7 +150,9 @@ def statement_attempts(lines, duration_ms):
         elapsed = int(value)
         if elapsed > duration_ms:
             active.pop(ident, None)
+            folds.pop(ident, None)
         elif phase == "released":
+            stats = folds.pop(ident, None)
             attempt = active.pop(ident, None)
             if (
                 attempt is None
@@ -154,6 +172,10 @@ def statement_attempts(lines, duration_ms):
                     "post_execution": attempt["release"] - attempt["executed"],
                     "cleanup": elapsed - attempt["release"],
                 }
+                if stats:
+                    if stats["unmeasured"]:
+                        del stats["cpu_us"]
+                    slowest["folds"] = dict(stats)
         elif phase == "acquire":
             if ident in active:
                 active[ident] = None
@@ -211,6 +233,35 @@ def test_failed_statement_attempts_keep_interleaved_readers_separate():
             "failed": 5102,
         },
     ]
+
+
+def test_slowest_statement_pairs_its_own_folds_and_rejects_partial_cpu():
+    def fold(i, exact, measured):
+        return (
+            f"statement_fold exact={exact} shards=2 finished=2 measured={measured} "
+            f"wall_us=1200 cpu_us=1800 max_dispatch_us=20 max_worker_us=900 id={i}"
+        )
+
+    def phase(i, name, elapsed):
+        return f"statement_phase id={i} phase={name} shard=0 elapsed_ms={elapsed}"
+
+    for measured in (1, 2):
+        lines = [
+            phase(i, name, t)
+            for i in (1, 2)
+            for t, name in enumerate(("acquire", "pinned", "execute"))
+        ]
+        lines.extend([fold(1, 0, 2), fold(2, 0, 2), fold(1, 1, measured)])
+        lines.extend(
+            phase(i, name, t)
+            for i in (2, 1)
+            for t, name in enumerate(("executed", "release", "released"), 20 // i)
+        )
+        _, slowest = statement_attempts(lines, 30)
+        expected = dict(calls=2, exact_calls=1, wall_us=2400, unmeasured=2 - measured)
+        if measured == 2:
+            expected["cpu_us"] = 3600
+        assert slowest["folds"] == expected
 
 
 def read_profiles(path, start, end, duration_ms):
@@ -842,6 +893,7 @@ def test_hourly_comparison(stateful_api):
                 count=bins.total(),
                 mean_ms=sum(ms * count for ms, count in bins.items()) / bins.total(),
                 p99_ms=percentile_99_ms(bins),
+                max_ms=max(bins),
             )
             for key, bins in latency.items()
         },

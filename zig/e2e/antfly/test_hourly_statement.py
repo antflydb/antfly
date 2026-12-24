@@ -1044,19 +1044,18 @@ def test_alignment_counts_preserve_zero_and_ignore_partial_records():
     ) == {0: 1, 12: 1}
 
 
-def fold_profile(lines, *, trace_duration_ms):
-    """Keep the slowest whole fold together. CPU summed over workers can exceed wall."""
+def fold_records(lines, trace_duration_ms):
     fields = "exact shards finished measured wall_us cpu_us max_dispatch_us max_worker_us".split()
     pattern = re.compile(
-        "statement_fold " + " ".join(rf"{k}=(\d{{1,20}})" for k in fields)
+        "statement_fold "
+        + " ".join(rf"{k}=(\d{{1,20}})" for k in fields)
+        + r"(?: id=(\d{1,20}))?"
     )
-    bins = defaultdict(Counter)
-    worst = {}
     for line in lines:
         match = pattern.fullmatch(line.rstrip("\r\n"))
         if not match:
             continue
-        row = dict(zip(fields, map(int, match.groups()), strict=True))
+        row = dict(zip(fields, map(int, match.groups()[:-1]), strict=True))
         n = row["shards"]
         wall = row["wall_us"]
         if (
@@ -1068,12 +1067,22 @@ def fold_profile(lines, *, trace_duration_ms):
             or max(row["max_worker_us"], row["max_dispatch_us"]) > wall
         ):
             continue
+        yield match.groups()[-1], row
+
+
+def fold_profile(lines, *, trace_duration_ms):
+    """Keep the slowest whole fold together. CPU summed over workers can exceed wall."""
+    bins = defaultdict(Counter)
+    worst = {}
+    for _, row in fold_records(lines, trace_duration_ms):
+        n = row["shards"]
+        wall = row["wall_us"]
         kind = "exact" if row["exact"] else "materialized"
         if row["finished"] != n:
             kind += "_incomplete"
         if kind not in worst or wall > worst[kind]["wall_us"]:
             worst[kind] = row
-        for key in fields[4:]:
+        for key in ("wall_us", "cpu_us", "max_dispatch_us", "max_worker_us"):
             if key == "cpu_us" and row["measured"] != n:
                 continue
             bins[f"{kind}_{key[:-3]}"][(row[key] + 999) // 1000] += 1
