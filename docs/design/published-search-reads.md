@@ -1011,6 +1011,72 @@ ordering or an algebraic index. Host load exceeded the release gate.
 The earlier 21.321 s Debug outlier lacks per-query CPU measurements
 and cannot be attributed to a specific wait from these runs.
 
+### Distinguishing distributed admission from storage work
+
+- [x] At 39080f9e4a run 1505 passed 76 cohort and boundary tests,
+  run 1507 built the optimized trace server and run 1508 passed 22
+  Python harness checks. The trace aggregates worker CPU per reduction
+  and records dispatch delay, wall time and partial completion separately.
+  Workers run in bounded waves. Dispatch delay includes any inline work
+  before the measured worker begins. A failed attempt can be retried
+  before an HTTP response, so count HTTP outcomes independently.
+- [ ] Establish isolated optimized results after the changes below. The
+  two diagnostic controls had competing builds. Full trace 1510 stopped
+  when free space dropped below 20 GiB after sampling batch 130.
+
+Before the fixes, the 12,000-row concurrent control (1509) completed
+277 correct reads and the isolated control (1512) completed 400. The
+following means are in milliseconds. Phase traces round up to whole
+milliseconds and cover all participating statements except where a
+particular route is named.
+
+| Phase | Concurrent | Isolated |
+|---|---:|---:|
+| Acquire | 222.1 | 39.2 |
+| Fence portion of acquisition | 130.0 | 16.7 |
+| Execute including handoff | 99.7 | 87.2 |
+| Materialized fold wall / worker CPU | 34.9 / 2.0 | 22.6 / 2.0 |
+| Exact fold wall / worker CPU | 41.7 / 22.4 | 40.3 / 23.9 |
+
+The slowest acquisition in 1509 took 2,988 ms, including 2,858 ms in
+the outer fence phase. The longest individual measured storage fence
+was 10 ms. The outer phase includes repeated attempts, worker scheduling
+and policy lookup. This is insufficient to assign causality to the 504.
+
+- [x] c0d7b6cf35 makes final validation the responsibility of the
+  statement delivery boundary. Nested reductions retain their native
+  per-operation checks. Direct callers validate before receiving any
+  metadata. Buffered and streaming encoders validate after preparation.
+  The two-owner test counts one final remote validation for materialized
+  and fallback histograms and rejects revoked direct results.
+- [x] bffceae399 bounds the close worker's initial catalog lookup to
+  250 ms and retains dirty work across timeout. An exhausted range
+  cursor releases its generation at the dispatch boundary. Run 1511
+  passed 79 tests across the cohort and cleanup suites.
+- [x] cd5773ab03 shares the authoritative policy observation within
+  one table's local descriptor batch. An explicit zero version is
+  checked again before delivery so a newly protected table fails closed.
+  Run 1513 passed 77 tests, including 16 captures, table mismatch,
+  policy change, metadata unavailability and batch release checks.
+
+- [x] Run 1514 built the integrated stripped Debug server at cd5773ab03
+  with migration, mounted migration and terminal traces on. Run 1515
+  passed the small profile with 168 correct reads. Run 1516 passed the
+  12,000-row stress-medium profile with 32 replacements, 196 correct
+  materialized reads and 28 correct scans. All 35 decisions retired.
+  The writer advanced twice during a scan. An internal topology retry
+  completed without a client error. The medium fixture measured acquisition
+  p99 of 316 ms, execution p99 of 444 ms and release p99 of 1 ms. These
+  timings under load are correctness diagnostics only.
+- [ ] Rerun comparison, prolonged resource qualification, split and
+  replacement checks after integrating upstream main.
+
+To reproduce the trace use the migration arm from the comparison
+fixture with `-Dstatement-terminal-trace=true` added to the optimized
+build and `ANTFLY_STATEMENT_PHASES=1` in the cluster environment.
+Use the same workload and build mode across both sides. Do not compare
+these diagnostics directly against untraced throughput.
+
 ### Optimized Raft diagnostics with the 1492 migration binary
 
 - [ ] Resolve the normal-query 504 and repeat on an isolated host.
