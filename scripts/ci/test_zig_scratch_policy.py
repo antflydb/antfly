@@ -3472,10 +3472,31 @@ class StorageKeyPolicy(unittest.TestCase):
         self.assertIn("desc.enrolled_file_idorelsereturn", verify)
         self.assertNotIn(".enrolled_file_id=", verify)
 
+    def test_offline_rewrap_uses_shared_native_command(self):
+        scripts = ROOT.parents[1] / "scripts"
+        paths = [*scripts.glob("*.py"), *(scripts / "recovery").rglob("*.py")]
+        commands = []
+        for path in paths:
+            if path.name.startswith("test_"):
+                continue
+            source = path.read_text()
+            if "rewrap-directory-primary" not in source:
+                continue
+            for node in ast.walk(ast.parse(source)):
+                if (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and "rewrap-directory-primary" in node.value
+                ):
+                    commands.append(path.relative_to(scripts).as_posix())
+        self.assertEqual(commands, ["recovery/envelope_rotation.py"])
+
     def test_shared_recovery_modules_do_not_import_verifier_commands(self):
         package = ROOT.parents[1] / "scripts/recovery"
         direct = []
         commands = [
+            "rewrap_stopped_metadata.py",
+            "rewrap_stopped_voter.py",
             "stage_native_recovery.py",
             "verify_artifact_recovery.py",
             "verify_aws_storage_encryption.py",

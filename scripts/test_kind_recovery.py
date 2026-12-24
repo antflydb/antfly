@@ -296,7 +296,13 @@ fi
     prepare, first, resume = rotation_scripts(
         str(cli), [("wal", "directory", "journal")], require_marker=False
     )
-    script = (prepare + "\n" + resume).replace("/old/wal", str(key))
+    successor = tmp_path / "current"
+    successor.write_text("replacement")
+    script = (
+        (prepare + "\n" + resume)
+        .replace("/old/wal", str(key))
+        .replace("/current/wal", str(successor))
+    )
     result = subprocess.run(
         ["sh", "-c", script],
         cwd=tmp_path,
@@ -624,6 +630,8 @@ fi
     cli.chmod(0o700)
     (tmp_path / "old").mkdir()
     (tmp_path / "old/wal").write_text("fixture")
+    (tmp_path / "current").mkdir()
+    (tmp_path / "current/wal").write_text("successor")
     targets = []
     for number in range(1, 4):
         owner = f"store{number}"
@@ -1389,3 +1397,43 @@ def test_catalog_owner_requires_primary_enrollment_on_detached_disk():
             EnvelopeDependency.check_replica_policy(
                 dict(report(1), index_format="graph"), path, owner=target.owner
             )
+
+
+@pytest.mark.parametrize("fault", ["unreadable", "unavailable", "missing-ring"])
+def test_resume_preflights_later_stores_before_any_mutation(tmp_path, fault):
+    cli = tmp_path / "cli"
+    cli.write_text("""#!/bin/sh
+set -eu
+if test "$2" = rewrap-directory-primary; then
+    touch mutation
+elif test "$4" = projection; then
+    if test "$FAULT" = unavailable; then
+        echo 'antfly storage: failed (error.Unavailable)' >&2
+        exit 1
+    elif test "$FAULT" = unreadable; then
+        exit 2
+    fi
+fi
+""")
+    cli.chmod(0o700)
+    targets = [
+        ("wal", "wal", "journal"),
+        ("metadata", "metadata/metadata-apply-store", "projection"),
+    ]
+    for directory in ("old", "current"):
+        (tmp_path / directory).mkdir()
+        for role, _, _ in targets:
+            if (
+                fault == "missing-ring"
+                and directory == "current"
+                and role == "metadata"
+            ):
+                continue
+            (tmp_path / directory / role).write_text("fixture")
+    _, _, resume = rotation_scripts(str(cli), targets, require_marker=False)
+    script = resume.replace("/old/", "old/").replace("/current/", "current/")
+    result = subprocess.run(
+        ["sh", "-c", script], cwd=tmp_path, env={"FAULT": fault}, capture_output=True
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / "mutation").exists()

@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 import re
 import stat
 import subprocess
@@ -73,16 +74,32 @@ def read_ring(path, pins, *, historical=False):
     return pin, keys
 
 
+def verification_command(binary, path, owner, keyring):
+    return [
+        binary,
+        "storage",
+        "verify-directory-key",
+        Path(path) / "directory.key",
+        owner,
+        keyring,
+    ]
+
+
+def rewrap_command(binary, path, owner, current, successor):
+    return [
+        binary,
+        "storage",
+        "rewrap-directory-primary",
+        path,
+        owner,
+        current,
+        successor,
+    ]
+
+
 def verify(binary, path, owner, keyring, allowed_ids):
     result = subprocess.run(
-        [
-            binary,
-            "storage",
-            "verify-directory-key",
-            path / "directory.key",
-            owner,
-            keyring,
-        ],
+        verification_command(binary, path, owner, keyring),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=30,
@@ -105,14 +122,7 @@ def verified_successor(binary, path, owner, current, successor, old, new, before
         successor=new["id"],
     )
     denied = subprocess.run(
-        [
-            binary,
-            "storage",
-            "verify-directory-key",
-            path / "directory.key",
-            owner,
-            current,
-        ],
+        verification_command(binary, path, owner, current),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=30,
@@ -125,15 +135,7 @@ def verified_successor(binary, path, owner, current, successor, old, new, before
 
 def rewrap(binary, path, owner, current, successor):
     subprocess.run(
-        [
-            binary,
-            "storage",
-            "rewrap-directory-primary",
-            path,
-            owner,
-            current,
-            successor,
-        ],
+        rewrap_command(binary, path, owner, current, successor),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=60,

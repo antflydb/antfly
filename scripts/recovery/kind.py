@@ -31,6 +31,7 @@ from recovery.archives import (
     valid_lite_recovery,
 )
 from recovery.authority import PinnedInventory
+from recovery.envelope_rotation import rewrap_command, verification_command
 from recovery.generations import current_generations
 from recovery.evidence import audit_timestamp, string_set, timestamp, unique_fields
 from recovery.key_dependency import (
@@ -79,33 +80,27 @@ def rotation_scripts(cli, targets, *, require_marker):
     if not targets:
         raise ValueError("empty rotation")
     prepare = ["set -eu"]
-    resume = ["set -eu"]
+    preflight = ["set -eu"]
+    resume = []
     for i, (role, suffix, owner) in enumerate(targets):
         path = "/disk/replicas/" + suffix
         before, after = "/old/" + role, "/current/" + role
-        verify = [
-            cli,
-            "storage",
-            "verify-directory-key",
-            path + "/directory.key",
-            owner,
-        ]
-        old = shlex.join([*verify, before])
-        new = shlex.join([*verify, after])
+        old = shlex.join(map(str, verification_command(cli, path, owner, before)))
+        new = shlex.join(map(str, verification_command(cli, path, owner, after)))
         rewrap = (
-            shlex.join(
-                [cli, "storage", "rewrap-directory-primary", path, owner, before, after]
-            )
-            + " >/dev/null"
+            shlex.join(rewrap_command(cli, path, owner, before, after)) + " >/dev/null"
         )
         if require_marker:
             marker = shlex.join(["test", "-f", path + "/wal.protection"])
             prepare.append(marker)
-            resume.append(marker)
+            preflight.append(marker)
         prepare.append(old)
         if i == 0:
             first = rewrap
-        resume.append(shlex.join(["test", "-s", before]))
+        for ring in (before, after):
+            check = shlex.join(["test", "-s", ring])
+            preflight.append(check)
+            prepare.append(check)
         rejected = [
             'test "$?" -eq 1',
             # Debug builds may print a trace before the CLI diagnostic.
@@ -113,6 +108,16 @@ def rotation_scripts(cli, targets, *, require_marker):
             """case "${rejection##*'\n'}" in """
             "'antfly storage: '*' (error.Unavailable)') ;; *) exit 43 ;; esac",
         ]
+        # Authenticate every store before resuming any write. Repeat the
+        # check at the write boundary, since the pod may resume mid-roster.
+        preflight.extend(
+            [
+                f"if rejection=$({old} 2>&1); then :; else",
+                *rejected,
+                f"{new} >/dev/null",
+                "fi",
+            ]
+        )
         # Never treat a missing keyring, an I/O error or a damaged
         # envelope as evidence that the operation already finished.
         resume.extend(
@@ -132,7 +137,7 @@ def rotation_scripts(cli, targets, *, require_marker):
                 new,
             ]
         )
-    return "\n".join(prepare), "set -eu\n" + first, "\n".join(resume)
+    return "\n".join(prepare), "set -eu\n" + first, "\n".join(preflight + resume)
 
 
 def rotation_inventory(log, node, targets, generation):
