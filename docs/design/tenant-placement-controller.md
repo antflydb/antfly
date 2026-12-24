@@ -667,6 +667,11 @@ original disk fencing even after recovery. A party with the cluster key
 is trusted. This procedure needs exclusive access to both surviving
 disks and enough space for staging. It cannot recover loss of a majority.
 
+For protected catalogs, pass the approved `--voter-generation` to the
+[stopped catalog collector and rotation command](../../zig/ENCRYPTION.md#resume-a-stopped-quepaxa-metadata-rotation).
+Keep the retired disk in the retained inventory. Rewrapping its keys
+does not enroll it into the new voter generation.
+
 Enroll the original data voters before taking one offline. Register and
 enroll the replacement under its new node and store IDs before requesting
 removal of the old voter. Reusing an API address does not transfer signing

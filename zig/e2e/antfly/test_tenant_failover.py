@@ -8130,4 +8130,64 @@ def test_tenant_catalog_replacement(tenant_cluster, monkeypatch):
                 for table in snapshot["tables"]
             )
     finally:
-        c.restart_crashed_node(metadata=True, index=0)
+        if not protected:
+            c.restart_crashed_node(metadata=True, index=0)
+    if protected:
+        from test_backup_restore import _rotate_stopped_metadata
+
+        # Only the replacement can carry the new commit to the cold quorum.
+        stop_processes(c.data_procs, grace_s=30)
+        stop_processes(c.metadata_procs[1:], grace_s=30)
+        rings = {
+            role: Path(c.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"])
+            for role in ("WAL", "METADATA")
+        }
+        data_env = c.process_env
+        c.process_env = data_env.copy()
+        check = _rotate_stopped_metadata(
+            c.cli_binary,
+            c.root,
+            c.catalog_incarnation,
+            {node: c.root / f"metadata-{node}-replicas" for node in (1, 2, 3)},
+            c.metadata_procs,
+            c.process_env,
+            rings,
+            3,
+            [b"after_rebuild"],
+            prior_root=parked,
+            voter_generation=c.voter_generation,
+        )
+        rejected = subprocess.run(
+            stale,
+            env=c.process_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert rejected.returncode != 0 and "WrongVoterGeneration" in rejected.stderr
+        c.restart_crashed_nodes(metadata=True, indices=(0, 2))
+        check((1, 3))
+
+        def committed(index):
+            snapshot = _recovery_snapshot(c, index)
+            return snapshot and any(
+                int(table["table_id"]) == int(created.json()["table_id"])
+                for table in snapshot["tables"]
+            )
+
+        for index in (0, 2, 1):
+            if index == 1:
+                c.restart_crashed_node(metadata=True, index=1)
+                check((2,))
+            assert wait_until(lambda: committed(index), timeout_s=45)
+        # The data WAL is a separate key domain and was not rotated here.
+        c.process_env = data_env
+        c.restart_crashed_nodes(metadata=False, indices=(0, 1, 2))
+        assert wait_until(c.all_data_nodes_registered, timeout_s=50)
+        for index, endpoint in enumerate(endpoints):
+            assert wait_until(lambda: _ranked_access(endpoint, index), timeout_s=45)
+            assert wait_until(
+                lambda: _replacement_grant_probe(endpoint, cursor), timeout_s=30
+            )
+        c.assert_processes_alive()

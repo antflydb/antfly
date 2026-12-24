@@ -13301,12 +13301,23 @@ rings outside that root. Use distinct IDs and material for the current
 and successor WAL and projection keys. Add `--agent-group "$agent_group"`
 and use the agent incarnation when operating on an agent voter.
 
+After a catalog rebuild, supply `--voter-generation "$voter_generation"`
+at planning time and on every retry. Take this value from the approved
+recovery profile. The generation must match the 32 lowercase hex bytes
+in `quepaxa-generation.v1` and cannot be all zeros. For an original
+unmarked disk or an agent, omit the option. For a retained disk from an
+earlier rebuild, use its own approved generation. Finish interrupted
+publication before rotating. A pending marker blocks the operation.
+
 ```bash
 umask 077
 rotate=(python3.12 scripts/rewrap_stopped_metadata.py
   --antfly "$ANTFLY_BINARY" --root "$replica" --node "$voter_id"
   --incarnation "$incarnation" --wal "$wal_current" "$wal_next"
   --metadata "$metadata_current" "$metadata_next")
+if [[ -n "${voter_generation:-}" ]]; then
+  rotate+=(--voter-generation "$voter_generation")
+fi
 "${rotate[@]}" > "$plan"
 ```
 
@@ -13350,7 +13361,10 @@ They did not exercise a hosted fleet approval.
 
 For in-place rotation with `verify_mounted_files`, the approved
 `mount_sha256` binds the device and inode of the voter root, WAL and
-metadata projection directories. The verifier compares the same filesystem
+metadata projection directories. The verifier also compares the mounted
+generation marker to the approved rotation plan. Live rotation plans for
+the same catalog incarnation must agree on the generation across all
+scopes. The verifier compares the same filesystem
 observations it uses to check the enrolled envelopes and rechecks those
 observations before publishing a decision. A clone with identical envelope
 bytes cannot stand in for any of those directories. This identity is
@@ -13367,6 +13381,13 @@ voter. For each root the last two arguments name the WAL and metadata
 recovery profiles, in that order. List every retained disk separately,
 even when its voter ID and keys match a live disk. Keep the output and
 profile files outside the inspected roots.
+
+The example below uses the initial unmarked roster. After a catalog
+rebuild, add `--voter-generation "$voter_generation"` to the collector.
+Every live disk must carry that approved generation. Older disks remain
+eligible for `--retained` with their original markers. Strict replay
+checks the native WAL and metadata projection as a pair on each disk.
+They must agree on the incarnation, application, group, epoch and node.
 
 ```sh
 python3.12 scripts/collect_quepaxa_catalog_inventory.py \
@@ -17288,6 +17309,16 @@ the retiring voter went offline after an authorized read. The survivors
 committed a grant withdrawal before admitting the replacement. All three
 endpoints denied SQL, vector search, document lookup and continuation with
 the original cursor. Ranked reads for another tenant still succeeded.
+The protected catalog drill with stripped Debug CLI `babc762090d2805f`
+committed a new table on voters 2 and 3 after rebuilding voter 3. It
+stopped all processes and rotated the catalog WAL and projection keys on
+all three live disks and the retired disk. The retired disk still failed
+the generation check. Voters 1 and 3 recovered the table before voter 2
+rejoined. After the data processes restarted with their original keys,
+the drill checked the authorized ranked read and the withdrawn reader on
+all three endpoints. This result covers the catalog keys only. Data WAL
+copies still require their original key.
+
 The protected QuePaxa data replacement drill with stripped Debug CLI
 `babc762090d2805f` also verified both shard activations against all three
 catalog voters. After stopping the data processes it replayed four sealed

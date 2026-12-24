@@ -9859,6 +9859,8 @@ def _rotate_stopped_metadata(
     markers,
     *,
     agent_group=None,
+    prior_root=None,
+    voter_generation=None,
 ):
     """Authenticate and rewrap one stopped metadata group and a retained issuer."""
     from test_encrypted_volume_recovery import keyring
@@ -9877,7 +9879,16 @@ def _rotate_stopped_metadata(
     if agent_group is not None:
         retained_ref += f"agent-{agent_group}/"
 
-    retained = shutil.copytree(roots[issuer], work / "retained-catalog", symlinks=True)
+    if prior_root is None:
+        retained = shutil.copytree(
+            roots[issuer], work / "retained-catalog", symlinks=True
+        )
+    else:
+        assert (
+            voter_generation is not None
+            and not (prior_root / "quepaxa-generation.v1").exists()
+        )
+        retained = prior_root
     profiles = {}
     receipts = {}
     mounts = {}
@@ -9904,6 +9915,8 @@ def _rotate_stopped_metadata(
         ]
         if agent_group is not None:
             command.extend(["--agent-group", str(agent_group)])
+        if voter_generation is not None and root != prior_root:
+            command.extend(["--voter-generation", voter_generation])
         for role in ("WAL", "METADATA"):
             command.extend(["--" + role.lower(), rings[role], next_rings[role]])
         raw = subprocess.check_output(command, timeout=30)
@@ -9995,6 +10008,8 @@ def _rotate_stopped_metadata(
         ]
         if agent_group is not None:
             command.extend(["--agent-group", str(agent_group)])
+        if voter_generation is not None:
+            command.extend(["--voter-generation", voter_generation])
         for node, root in roots.items():
             command.extend(["--voter", str(node), root, "WAL-next", "METADATA-next"])
         audited = list(roots.values())
@@ -10149,8 +10164,7 @@ def _rotate_stopped_metadata(
     assert payload_hashes() == original
     for role, ring in next_rings.items():
         env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
-    # Preflight the exact directories that will be promoted. Both copies
-    # share the same catalog owner and physical store IDs after rewrap.
+    # Both generations share catalog owners. Only a same-generation copy can be promoted.
     rows = [
         row
         for row in json.loads(manifest.read_bytes())["copies"]
@@ -10182,22 +10196,28 @@ def _rotate_stopped_metadata(
             )
 
     preflight(roots[issuer], roots[issuer])
-    preflight(retained, retained)
+    if prior_root is None:
+        preflight(retained, retained)
     with pytest.raises(ValueError, match="mixed QuePaxa catalog roots"):
         preflight(roots[issuer], retained)
-    # Force cold recovery to use the rewrapped retained copy for this voter.
-    roots[issuer].rename(work / "parked-catalog")
-    retained.rename(roots[issuer])
+    if prior_root is None:
+        # Force cold recovery to use the rewrapped retained copy for this voter.
+        roots[issuer].rename(work / "parked-catalog")
+        retained.rename(roots[issuer])
     assert mounts[roots[issuer]] != mounts[retained]
 
     def check_reopened(nodes):
         for node in nodes:
             root = roots[node]
-            source = retained if node == issuer else root
+            source = retained if prior_root is None and node == issuer else root
             stores = catalog_targets(node, scope, agent_group=agent_group)
             directories = [root, *(root / store.path for store in stores)]
 
             def check_mount():
+                if voter_generation is not None:
+                    assert (
+                        root / "quepaxa-generation.v1"
+                    ).read_text() == voter_generation
                 observed = {path: file_generation(path.lstat()) for path in directories}
                 assert metadata_mount_digest(root, observed) == mounts[source]
 
