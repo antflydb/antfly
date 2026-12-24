@@ -153,6 +153,8 @@ def derived_matrix(backend):
         "retrieval_rechecks_grant_after_model_call": (
             f"revoked-{backend}",
             f"regranted-{backend}",
+            f"ranked-revoked-{backend}",
+            f"ranked-regranted-{backend}",
         ),
         "artifact_row_filter_checks_bound_source_image": tuple(
             f"{backend}-{source}"

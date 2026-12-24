@@ -16,6 +16,7 @@
 """Flag direct scratch writers and storage key envelope bypasses for review."""
 
 import ast
+import json
 import re
 import unittest
 from collections import Counter
@@ -107,9 +108,19 @@ REVIEWED = [
 
 
 def operations(
-    source, methods=WRITERS, *, receiver=None, check_binding=False, writes_only=()
+    source,
+    methods=WRITERS,
+    *,
+    receiver=None,
+    check_binding=False,
+    writes_only=(),
+    bare=(),
 ):
-    if not any(name in source for name in methods | {"protect_pages"}):
+    methods = methods | {"protect_pages"}
+    names = methods | set(bare)
+    if check_binding:
+        names.add("storage_binding")
+    if not any(name in source for name in names):
         return
     ts = tokens(source)
     pairs = delimiter_pairs(ts)
@@ -126,6 +137,23 @@ def operations(
                 skip_until = pairs[body]
         if token.value == "fn" and i + 1 < len(ts) and ts[i + 1].kind == "identifier":
             function = ts[i + 1].value
+        if token.value in bare and i and ts[i - 1].value != "fn":
+            yield function, token.value
+            continue
+        # A literal @field can name a file method or a policy field without a
+        # dotted reference. Require review even when the method is aliased.
+        if token.value == "@field" and receiver is None and i + 1 in pairs:
+            last = pairs[i + 1] - 1
+            field = ts[last - 1] if ts[last].value == "," else ts[last]
+            if field.kind == "string" and field.value[1:-1] in methods:
+                yield function, "@field:" + field.value[1:-1]
+        if (
+            check_binding
+            and token.value == "storage_binding"
+            and ts[i + 1].value == "="
+        ):
+            yield function, binding_assignment(ts, pairs, i)
+            continue
         if token.value == "protect_pages" or (
             i and ts[i - 1].value == "." and token.value in methods
         ):
@@ -139,18 +167,18 @@ def operations(
                 continue
             if receiver and (i < 2 or ts[i - 2].value != receiver):
                 continue
-            if check_binding and ts[i + 1].value == "=":
-                rhs = [part.value for part in ts[i + 2 : i + 7]]
-                if rhs[:2] != ["storage_binding", "."] and rhs != [
-                    "self",
-                    ".",
-                    "protection",
-                    ".",
-                    "openIndex",
-                ]:
-                    yield function, "unbound:" + token.value
-                    continue
-            yield function, token.value
+            if check_binding and token.value in methods and ts[i + 1].value == "=":
+                yield function, binding_assignment(ts, pairs, i)
+            else:
+                yield function, token.value
+
+
+def binding_assignment(ts, pairs, i):
+    """Keep the whole binding, including any fallback after a valid prefix."""
+    end = i + 2
+    while end < len(ts) and ts[end].value not in {",", ";", "}"}:
+        end = pairs[end] + 1 if ts[end].value in {"(", "[", "{"} else end + 1
+    return " ".join(token.value for token in ts[i:end])
 
 
 def record_operations(source):
@@ -1745,6 +1773,58 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertLess(
                 flow.index("subscriptionProofVerifierTxn("), flow.index(".verifyPq(")
             )
+
+    def test_retained_proof_domains_match_wire_contract(self):
+        # Round trips and uniqueness checks still pass if two families swap
+        # domains together. Keep the effective ML-DSA contexts and both root
+        # domains pinned independently, including Zig's trailing NUL escapes.
+        expected = json.loads(
+            Path(__file__).with_name("proof_domains.json").read_text()
+        )
+        root = ROOT / "antfly/src/metadata"
+        detached = (root / "detached_proof.zig").read_text()
+        domains = function_flow(detached, "domain")
+        pairs = re.findall(r'\.(\w+)=>"([^"]+)",', domains)
+        self.assertCountEqual([name for name, _ in pairs], expected["mldsa87_context"])
+        context = function_flow(detached, "context")
+        direct = set()
+        for arm in re.findall(r"((?:\.\w+,)*\.\w+)=>self\.domain\(\),", context):
+            direct.update(name[1:] for name in arm.split(","))
+        self.assertEqual(context.count("=>"), context.count("=>self.domain(),") + 1)
+        self.assertIn(
+            'inlineelse=>|family|comptimefamily.domain()++"/mldsa87/v1",', context
+        )
+        for name, domain in pairs:
+            with self.subTest(family=name):
+                actual = domain if name in direct else domain + "/mldsa87/v1"
+                self.assertEqual(actual, expected["mldsa87_context"][name])
+        for method, operation in (
+            ("signRaw", "root.sign(message,self.context())"),
+            ("signWithVerifier", "root.signWithPublic(message,self.context(),public)"),
+            ("verifyRaw", "signing.verifyPq(public,message,self.context(),raw)"),
+            (
+                "verifyEnrolled",
+                "signing.verifyPinnedPq(pin,public,message,self.context(),raw)",
+            ),
+        ):
+            self.assertIn(operation, function_flow(detached, method))
+
+        proof = (root / "store_root_attestation.zig").read_text()
+        arms = re.findall(r"\.(\w+)=>\.\{([^{}]+)\}", function_flow(proof, "domains"))
+        for field, key in (
+            ("signature", "root_signature"),
+            ("accepted", "root_acceptance"),
+        ):
+            self.assertCountEqual([name for name, _ in arms], expected[key])
+            for name, fields in arms:
+                with self.subTest(family=name, field=field):
+                    self.assertIn(f'.{field}="{expected[key][name]}",', fields)
+        self.assertIn(
+            "hash.update(domains.signature);", function_flow(proof, "message")
+        )
+        self.assertIn(
+            "hash.update(domains.accepted);", function_flow(proof, "commitment")
+        )
 
     def test_historical_store_root_families_keep_their_enrollment_floor(self):
         # Uniqueness of domains and the presence of exactly one policy do
@@ -3698,7 +3778,10 @@ class StorageKeyPolicy(unittest.TestCase):
             test "fixture" { _ = try IndexManager.init(a, dir); }
             fn open() void {
                 _ = try IndexManager.initWithOptions(a, dir, .{});
+                const storage_binding = try foreign.openIndex(kind, cfg.name);
                 _ = .{ .directory_index = null };
+                opts.directory_index = storage_binding.directory orelse fallback;
+                @field(opts, "directory_index") = null;
             }
         """
         self.assertEqual(
@@ -3709,7 +3792,18 @@ class StorageKeyPolicy(unittest.TestCase):
         )
         self.assertEqual(
             list(operations(source, {"directory_index"}, check_binding=True)),
-            [("open", "unbound:directory_index")],
+            [
+                (
+                    "open",
+                    "storage_binding = try foreign . openIndex ( kind , cfg . name )",
+                ),
+                ("open", "directory_index = null"),
+                (
+                    "open",
+                    "directory_index = storage_binding . directory orelse fallback",
+                ),
+                ("open", "@field:directory_index"),
+            ],
         )
 
     def test_rebinding_indexes_preserves_scratch_without_borrowing_foreign_keys(self):
@@ -3769,21 +3863,44 @@ class StorageKeyPolicy(unittest.TestCase):
             "posting_scope",
             "scratch_requires_encryption",
         }
-        actual = []
-        for path in (db / "catalog").rglob("*.zig"):
+        actual = {}
+        catalog = db / "catalog"
+        for path in catalog.rglob("*.zig"):
             source = path.read_text()
             self.assertNotIn(".protection.owner(", source)
             for function, method in operations(source, methods, check_binding=True):
-                if method in methods or method.startswith("unbound:"):
-                    actual.append((path.name, function, method))
-        expected = [
-            *(("openDetachedKind", m) for m in methods),
-            ("openDetachedKind", "directory_index"),  # sparse and LEANN
-            ("resetSparseIndexForArtifactRebuild", "directory_index"),
-            ("reopenDenseIndexStorage", "posting_scope"),
-        ]
-        self.assertCountEqual(
-            actual, [("index_manager.zig", f, m) for f, m in expected]
+                key = (path.relative_to(catalog).as_posix(), function)
+                actual.setdefault(key, []).append(method)
+        # Review each source and sink. Dense and sparse indexes share the
+        # directory_index option but derive distinct scopes.
+        expected = {
+            "openDetachedKind": [
+                "storage_binding = try self.protection.openIndex(kind, cfg.name)",
+                "directory_text = storage_binding.directory",
+                "scratch_requires_encryption = storage_binding.protected_scratch",
+                "posting_scope = storage_binding.posting",
+                "directory_index = storage_binding.leann",
+                "directory_index = storage_binding.directory",
+                "directory_parent = storage_binding.parent",
+            ],
+            "resetSparseIndexForArtifactRebuild": [
+                "storage_binding = try self.protection.openIndex(.sparse_vector, index_name)",
+                "directory_index = storage_binding.directory",
+            ],
+            "reopenDenseIndexStorage": [
+                "storage_binding = try self.protection.openIndex(.dense_vector, entry.config.name)",
+                "posting_scope = storage_binding.posting",
+            ],
+        }
+        self.assertEqual(
+            actual,
+            {
+                ("index_manager.zig", function): [
+                    " ".join(token.value for token in tokens(binding))
+                    for binding in bindings
+                ]
+                for function, bindings in expected.items()
+            },
         )
 
     def test_lite_and_archive_keys_use_fixed_size_envelopes(self):
@@ -3899,6 +4016,44 @@ class ScratchPolicy(unittest.TestCase):
                     ("antfly/src/api/lake_index_native_files.zig", hook): 1,
                 }
             ),
+        )
+
+    def test_catalog_writes_require_storage_review(self):
+        catalog = ROOT / "antfly-embedded/src/storage/db/catalog"
+        methods = OPERATOR_IO | {"createFilePortable", "openFilePortable", "setLength"}
+        actual = Counter(
+            (path.relative_to(catalog).as_posix(), function, method)
+            for path in catalog.rglob("*.zig")
+            for function, method in operations(
+                path.read_text(), methods, bare={"writeFileAtomicallyDurable"}
+            )
+        )
+        reviewed = [
+            # Storage adapter and existing mapped-segment accounting.
+            ("releaseCatalogRead", "NativeStorage"),
+            *[("initWithOptions", "NativeStorage")] * 3,
+            ("snapshotTextMemoryAttributionWithDetail", "mmap"),
+            # Directory marker, repair PID and authenticated root pointer.
+            ("createGenerationDirectory", "writeFileAbsolute"),
+            ("markRepairShadow", "writeFileAbsolute"),
+            ("writeActiveIndexRootPointer", "writeFileAbsolute"),
+            ("writeActiveIndexRootPointer", "writeFileAtomicallyDurable"),
+            ("writeRepairShadowInProgressMarker", "writeFileAtomicallyDurable"),
+            ("writeFileAtomicallyDurable", "createFilePortable"),
+            ("writeFileAtomicallyDurable", "writer"),
+            # Test-only helpers outside Zig test blocks.
+            ("installEmptyLiteDenseV2Fixture", "writeFileAbsolute"),
+            ("checkRestoredNativeGeneration", "writeFile"),
+            *[("checkRestoredNativeGeneration", "writeFileAtomicallyDurable")] * 2,
+            *[("exerciseTextMergeFileProvenance", "writePositionalAll")] * 2,
+            ("exerciseSplitMatrix", "NativeStorage"),
+            ("exerciseSplitMatrix", "openFile"),
+        ]
+        expected = Counter(("index_manager.zig", f, m) for f, m in reviewed)
+        self.assertEqual(
+            actual,
+            expected,
+            f"New catalog I/O {actual - expected}. Removed {expected - actual}",
         )
 
     def test_text_spools_share_index_scratch_policy(self):
@@ -4556,6 +4711,8 @@ class ScratchPolicy(unittest.TestCase):
         fn sort() void {
             const help = ".writeFile()";
             const open = dir.createFile;
+            const reflected = @field(std.Io.Dir, "createFile");
+            @field(opts, "protect_pages",) = false;
             try dir.@"createFile"(io);
             try existing.writePositionalAll(io, bytes, 0);
             const write = existing.writeStreamingAll;
@@ -4567,6 +4724,8 @@ class ScratchPolicy(unittest.TestCase):
             list(operations(source)),
             [
                 ("sort", "createFile"),
+                ("sort", "@field:createFile"),
+                ("sort", "@field:protect_pages"),
                 ("sort", "createFile"),
                 ("sort", "writePositionalAll"),
                 ("sort", "writeStreamingAll"),

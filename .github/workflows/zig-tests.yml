@@ -353,7 +353,7 @@ jobs:
             .github/workflows/zig-vopr-soak.yml \
             scripts/ci/check_zig_checksum_usage.py \
             scripts/ci/test_check_zig_checksum_usage.py \
-            scripts/ci/test_zig_scratch_policy.py \
+            scripts/ci/test_zig_scratch_policy.py scripts/ci/proof_domains.json \
             scripts/ci/toolchain-policy.json \
             .github/actions/load-toolchain-policy/action.yml \
             scripts/test-backup-s3-integration.sh \

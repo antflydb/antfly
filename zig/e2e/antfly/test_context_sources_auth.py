@@ -3888,25 +3888,95 @@ def test_graph_target_rechecks_its_own_artifact_sources(
 @pytest.mark.parametrize(
     "derived_artifact_auth_api", ["encrypted-raft", "encrypted-volume"], indirect=True
 )
-@pytest.mark.parametrize("regrant", [False, True], ids=["revoked", "regranted"])
+@pytest.mark.parametrize(
+    "regrant,ranked",
+    [
+        pytest.param(False, False, id="revoked"),
+        pytest.param(True, False, id="regranted"),
+        pytest.param(False, True, id="ranked-revoked"),
+        pytest.param(True, True, id="ranked-regranted"),
+    ],
+)
 def test_retrieval_rechecks_grant_after_model_call(
     derived_artifact_auth_api,
     regrant,
+    ranked,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("answers", {"num_shards": 1})
     marker = "restricted nebula"
+    document = {"title": marker, "body": marker}
+    query = {
+        "table": "answers",
+        "full_text_search": {"query": "body:nebula"},
+        "limit": 5,
+    }
+    resource = "answers"
+    grants = [("answers", "read")]
+    if ranked:
+        # The public body does not match. Only a foreign artifact dependency
+        # determines membership, and the reader keeps access to the hit itself.
+        resource = "answer_sources"
+        grants.append((resource, "read"))
+        api.create_table(resource, {"num_shards": NUM_SHARDS})
+        api.batch_write(
+            resource,
+            {"inserts": {"origin": {"title": marker}}, "sync_level": "full_index"},
+        )
+        api.put(
+            "/tables/answers/artifacts/brief/enrichment",
+            _enrichment(
+                echo_generator,
+                {
+                    "source": {
+                        "document": {"table": resource, "key_from": "/source"},
+                        "fields": ["title"],
+                    }
+                },
+            ),
+        )
+        api.post(
+            "/tables/answers/indexes/brief_search",
+            {
+                "type": "full_text",
+                "sources": [{"artifact": "brief", "field": "statement"}],
+            },
+        )
+        document = {
+            "title": "visible result",
+            "body": "visible result",
+            "source": "origin",
+        }
+        query.update(
+            full_text_index="brief_search",
+            full_text_search={"field": "statement", "match": "nebula"},
+            fields=["body"],
+        )
     api.batch_write(
         "answers",
         {
-            "inserts": {"doc:a": {"title": marker, "body": marker}},
-            "sync_level": "full_index",
+            "inserts": {"doc:a": document},
+            "sync_level": "enrichments" if ranked else "full_index",
         },
     )
+    if ranked:
+
+        def published():
+            result = api.post(
+                "/tables/answers/query",
+                {k: v for k, v in query.items() if k != "table"},
+            )
+            return result["responses"][0]["hits"]["hits"]
+
+        hits = _wait_until(published)
+        assert hits and len(hits) == 1, echo_generator.inputs
+        expected_prompt = "id=" + hits[0]["_id"]
+    else:
+        expected_prompt = marker
     reader = "answer_reader"
-    _create_user(api, reader, [("answers", "read")])
+    _create_user(api, reader, grants)
     permissions = f"/auth/v1/users/{reader}/permissions"
     answer = "classified generated answer"
     revoke = threading.Event()
@@ -3915,14 +3985,14 @@ def test_retrieval_rechecks_grant_after_model_call(
     def grant():
         api.post(
             permissions,
-            {"resource": "answers", "resource_type": "table", "type": "read"},
+            {"resource": resource, "resource_type": "table", "type": "read"},
         )
 
     def reply(payload):
-        assert marker in json.dumps(payload)
+        assert expected_prompt in json.dumps(payload)
         if revoke.is_set():
             result = api.request_raw(
-                "DELETE", permissions + "?resource=answers&resourceType=table"
+                "DELETE", permissions + f"?resource={resource}&resourceType=table"
             )
             assert result.status_code == 204, result.text
             # An identical grant at a newer revision can admit a fresh
@@ -3953,13 +4023,7 @@ def test_retrieval_rechecks_grant_after_model_call(
                     "api_key": "fixture-key",
                 },
                 "steps": {"generation": {}},
-                "queries": [
-                    {
-                        "table": "answers",
-                        "full_text_search": {"query": "body:nebula"},
-                        "limit": 5,
-                    }
-                ],
+                "queries": [query],
             },
             stream=stream,
             timeout=30,
@@ -3973,6 +4037,23 @@ def test_retrieval_rechecks_grant_after_model_call(
     assert removed.is_set(), (denied.text, echo_generator.errors)
     assert denied.status_code == 403, denied.text
     assert answer not in denied.text and marker not in denied.text
+
+    if ranked:
+        assert hits[0]["_id"] not in denied.text
+        if not regrant:
+            _as(api, reader, reader)
+            try:
+                public = api.get("/tables/answers/documents/doc:a?fields=body")
+                assert public["body"] == document["body"]
+                forbidden = api.request_raw(
+                    "POST",
+                    "/tables/answers/query",
+                    json={k: v for k, v in query.items() if k != "table"},
+                )
+                assert forbidden.status_code == 403, forbidden.text
+                assert hits[0]["_id"] not in forbidden.text
+            finally:
+                _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
 
     # A stream may already have delivered an authorized hit. Revocation
     # during generation must stop the next handoff even after HTTP 200.
