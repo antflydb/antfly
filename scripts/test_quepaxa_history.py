@@ -521,9 +521,20 @@ def test_chain_cli_requires_approved_intermediate_rosters(tmp_path, capsys, faul
         assert not capsys.readouterr().out
     else:
         main(args)
-        assert json.loads(capsys.readouterr().out) == [
-            item["1"]["ready"] for item in capture
-        ]
+        expected = [item["1"]["ready"] for item in capture]
+        assert json.loads(capsys.readouterr().out) == expected
+        pins = [bytes(cut["plan_digest"]).hex() for cut in expected]
+        for ordered in (pins[:-1], pins[::-1], [*pins, pins[0]], pins):
+            command = args + [
+                arg for pin in ordered for arg in ("--expected-plan-digest", pin)
+            ]
+            if ordered == pins:
+                main(command)
+                assert json.loads(capsys.readouterr().out) == expected
+            else:
+                with pytest.raises(SystemExit):
+                    main(command)
+                assert not capsys.readouterr().out
 
 
 @pytest.mark.parametrize("role", ["predecessor", "successor"])
@@ -566,3 +577,127 @@ def test_removed_root_cannot_change_identity_on_reentry(rebound):
         reconcile_activation_chain(
             [first, second, third], [1, 2, 3], incarnation="a" * 32
         )
+
+
+def _pending_handoff(reservation=None):
+    step = _handoff(7, 27, [4, 5, 6], [4, 5, 7], reservation=reservation)
+    ready = step["records"]["1"]["ready"]
+    for item in step["records"].values():
+        item.update(ready=None, active=None)
+    return dict(step, voters=[1, 2, 3], incarnation="a" * 32), ready
+
+
+@pytest.mark.parametrize("reservation", [None, "fk", "restore"])
+def test_pending_handoff_matches_approved_plan(reservation):
+    from recovery.quepaxa import reconcile_activation, reconcile_pending
+
+    step, ready = _pending_handoff(reservation)
+    step["records"]["2"]["plan"]["predecessor"][0]["root_public_key"] = chr(4) * 32
+    assert reconcile_pending(**step) == bytes(ready["plan_digest"])
+    with pytest.raises(ValueError):
+        reconcile_activation(**step)
+
+
+@pytest.mark.parametrize("field", ["ready", "active"])
+@pytest.mark.parametrize("state", ["published", "empty", "missing"])
+def test_pending_requires_explicit_null_for_each_receipt(field, state):
+    from recovery.quepaxa import reconcile_pending
+
+    step, ready = _pending_handoff()
+    record = step["records"]["3"]
+    if state == "missing":
+        del record[field]
+    else:
+        record[field] = ready if state == "published" else {}
+    with pytest.raises(ValueError):
+        reconcile_pending(**step)
+
+
+def test_pending_requires_every_metadata_voter_to_agree_on_the_complete_plan():
+    from recovery.quepaxa import reconcile_pending
+
+    step, _ = _pending_handoff()
+    records = step["records"]
+    voter = records.pop("2")
+    with pytest.raises(ValueError, match="metadata voters"):
+        reconcile_pending(**step)
+    records["2"] = voter
+    # Both orders match the approved physical roots, but slot assignments differ.
+    voter["plan"]["successor"].reverse()
+    with pytest.raises(ValueError, match="disagree"):
+        reconcile_pending(**step)
+
+
+@pytest.mark.parametrize("change", ["incarnation", "epoch", "predecessor", "successor"])
+def test_pending_rejects_unanimous_unapproved_plan(change):
+    from recovery.quepaxa import Shard, reconcile_pending
+
+    step, _ = _pending_handoff()
+    if change == "incarnation":
+        step["incarnation"] = "b" * 32
+    elif change == "epoch":
+        step["shard"] = Shard(42, 91, 8)
+    else:
+        step[change][4] += 10
+    with pytest.raises(ValueError):
+        reconcile_pending(**step)
+
+
+def test_pending_rejects_epoch_without_representable_successor():
+    from recovery.quepaxa import Shard, reconcile_pending
+
+    step, _ = _pending_handoff()
+    step["shard"] = Shard(42, 91, 2**64 - 1)
+    for record in step["records"].values():
+        record["plan"]["predecessor_epoch"] = step["shard"].epoch
+    with pytest.raises(ValueError):
+        reconcile_pending(**step)
+
+
+def test_cli_keeps_pending_reservation_distinct_from_ready_cut(tmp_path, capsys):
+    from verify_quepaxa_activation import main
+
+    step, ready = _pending_handoff()
+    path = tmp_path / "observations"
+    args = [
+        str(path),
+        "--incarnation",
+        step["incarnation"],
+        "--metadata-voters",
+        "1",
+        "2",
+        "3",
+        "--shard",
+        "42",
+        "91",
+        "7",
+    ]
+    for role in ("predecessor", "successor"):
+        for node, root in step[role].items():
+            args.extend(["--" + role, str(node), root.to_bytes(16, "little").hex()])
+
+    def invoke(*options):
+        raw = json.dumps(step["records"]).encode()
+        path.write_bytes(raw)
+        main([*args, "--sha256", hashlib.sha256(raw).hexdigest(), *options])
+
+    def rejected(*options):
+        with pytest.raises(SystemExit):
+            invoke(*options)
+        assert not capsys.readouterr().out
+
+    invoke("--pending")
+    digest = bytes(ready["plan_digest"]).hex()
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "pending",
+        "plan_digest": digest,
+    }
+    rejected()
+    rejected("--pending", "--expected-plan-digest", "0" * 64)
+    rejected("--pending", "--via", "4", "a" * 32)
+    for record in step["records"].values():
+        record.update(ready=ready, active=ready)
+    rejected("--pending")
+    rejected("--expected-plan-digest", "0" * 64)
+    invoke("--expected-plan-digest", digest)
+    assert json.loads(capsys.readouterr().out) == ready

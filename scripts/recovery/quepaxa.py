@@ -300,26 +300,21 @@ def native_ready_cut(receipt):
     return result
 
 
-def require_activation(
-    plan, ready, active, *, incarnation, shard, predecessor, successor
-):
-    """Bind trusted catalog responses to preflight root incarnations and the applied WAL."""
-
+def _approved_plan_digest(plan, *, incarnation, shard, predecessor, successor):
+    """Bind a catalog plan to the preflight shard and physical root incarnations."""
     try:
-        cut = native_ready_cut(ready)
         if (
             not isinstance(plan, dict)
-            or cut != native_ready_cut(active)
+            or not isinstance(shard, Shard)
             or plan["metadata_incarnation"] != incarnation
             or plan["metadata_group"] != CATALOG_GROUP
             or plan["group"] != shard.group
-            or cut["group"] != shard.group
             or plan["application"] != shard.application
             or plan["predecessor_epoch"] != shard.epoch
-            or cut["predecessor_epoch"] != shard.epoch
-            or successor_digest(plan) != bytes(cut["plan_digest"])
+            or shard.epoch == 2**64 - 1
         ):
-            raise ValueError("QuePaxa activation disagrees with approved handoff")
+            raise ValueError("QuePaxa plan disagrees with approved handoff")
+        digest = successor_digest(plan)
         for role, expected in (("predecessor", predecessor), ("successor", successor)):
             members = plan[role]
             if (
@@ -334,25 +329,77 @@ def require_activation(
                 or {m["node_id"]: m["root_incarnation"] for m in members} != expected
             ):
                 raise ValueError("QuePaxa physical roster mismatch")
-        return cut
+        return digest
     except (TypeError, KeyError, OverflowError) as exc:
-        raise ValueError("invalid QuePaxa activation record") from exc
+        raise ValueError("invalid QuePaxa plan") from exc
 
 
-def reconcile_activation(records, voters, **placement):
+def require_activation(
+    plan, ready, active, *, incarnation, shard, predecessor, successor
+):
+    """Bind trusted catalog responses to preflight root incarnations and the applied WAL."""
+    digest = _approved_plan_digest(
+        plan,
+        incarnation=incarnation,
+        shard=shard,
+        predecessor=predecessor,
+        successor=successor,
+    )
+    cut = native_ready_cut(ready)
+    if (
+        cut != native_ready_cut(active)
+        or cut["group"] != shard.group
+        or cut["predecessor_epoch"] != shard.epoch
+        or digest != bytes(cut["plan_digest"])
+    ):
+        raise ValueError("QuePaxa activation disagrees with approved handoff")
+    return cut
+
+
+def _catalog_records(records, voters):
+    try:
+        voters = tuple(voters)
+    except TypeError as exc:
+        raise ValueError("invalid QuePaxa metadata voters") from exc
     if (
         not voters
-        or any(type(v) is not int or not 0 < v < 2**64 for v in voters)
+        or any(not _positive(v, 64) for v in voters)
         or len(set(voters)) != len(voters)
         or not isinstance(records, dict)
         or records.keys() != {str(v) for v in voters}
     ):
         raise ValueError("expected exactly the approved metadata voters")
-    agreed = None
     for voter in voters:
         item = records[str(voter)]
         if not isinstance(item, dict) or item.keys() != {"plan", "ready", "active"}:
             raise ValueError("expected plan, ready and active catalog responses")
+        yield item
+
+
+def reconcile_pending(records, voters, *, incarnation, shard, predecessor, successor):
+    """Require a unanimous approved plan and explicit absence of both receipts."""
+    agreed = None
+    for item in _catalog_records(records, voters):
+        if item["ready"] is not None or item["active"] is not None:
+            raise ValueError(
+                "expected pending QuePaxa plan without ready or active cut"
+            )
+        digest = _approved_plan_digest(
+            item["plan"],
+            incarnation=incarnation,
+            shard=shard,
+            predecessor=predecessor,
+            successor=successor,
+        )
+        if agreed is not None and agreed != digest:
+            raise ValueError("metadata voters disagree on pending QuePaxa plan")
+        agreed = digest
+    return agreed
+
+
+def reconcile_activation(records, voters, **placement):
+    agreed = None
+    for item in _catalog_records(records, voters):
         cut = require_activation(**item, **placement)
         if agreed is not None and agreed != cut:
             raise ValueError("metadata voters disagree on QuePaxa activation")

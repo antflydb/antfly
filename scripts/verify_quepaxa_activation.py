@@ -22,7 +22,7 @@ import re
 
 from recovery.authority import pin_file, read_bytes
 from recovery.evidence import unique_fields
-from recovery.quepaxa import Shard, reconcile_activation_chain
+from recovery.quepaxa import Shard, reconcile_activation_chain, reconcile_pending
 
 
 def roster(entries):
@@ -67,7 +67,19 @@ def main(argv=None):
         metavar="NODE_OR_ROOT",
         help="One intermediate roster as NODE ROOT pairs. Repeat in epoch order.",
     )
+    parser.add_argument(
+        "--pending",
+        action="store_true",
+        help="Check one reservation before readiness. Does not produce a replay cut.",
+    )
+    parser.add_argument(
+        "--expected-plan-digest",
+        action="append",
+        help="Require the approved plan digest. Repeat once per handoff in epoch order.",
+    )
     args = parser.parse_args(argv)
+    if args.via and args.pending:
+        parser.error("reservation checks require a single handoff")
     try:
         raw = read_bytes(pin_file(args.observations), limit=2 * 1024 * 1024)
         if hashlib.sha256(raw).hexdigest() != args.sha256:
@@ -86,22 +98,35 @@ def main(argv=None):
         if not isinstance(records, list) or len(records) != len(expected) - 1:
             raise ValueError("expected one catalog capture for each handoff")
         group, application, first_epoch = args.shard
-        cuts = reconcile_activation_chain(
-            [
-                dict(
-                    records=item,
-                    shard=Shard(group, application, first_epoch + offset),
-                    predecessor=expected[offset],
-                    successor=expected[offset + 1],
-                )
-                for offset, item in enumerate(records)
-            ],
-            args.metadata_voters,
-            incarnation=args.incarnation,
-        )
+        steps = [
+            dict(
+                records=item,
+                shard=Shard(group, application, first_epoch + offset),
+                predecessor=expected[offset],
+                successor=expected[offset + 1],
+            )
+            for offset, item in enumerate(records)
+        ]
+        if args.pending:
+            digest = reconcile_pending(
+                **steps[0], voters=args.metadata_voters, incarnation=args.incarnation
+            ).hex()
+            observed = [digest]
+            result = {"status": "pending", "plan_digest": digest}
+        else:
+            cuts = reconcile_activation_chain(
+                steps, args.metadata_voters, incarnation=args.incarnation
+            )
+            observed = [bytes(cut["plan_digest"]).hex() for cut in cuts]
+            result = cuts if args.via else cuts[0]
+        if (
+            args.expected_plan_digest is not None
+            and args.expected_plan_digest != observed
+        ):
+            raise ValueError("catalog plan differs from approved reservation")
     except (ValueError, OSError, RecursionError) as exc:
         parser.error(str(exc))
-    print(json.dumps(cuts if args.via else cuts[0], sort_keys=True))
+    print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":

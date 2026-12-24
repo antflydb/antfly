@@ -445,6 +445,21 @@ authenticated capture and its independent digest. It cannot establish
 who collected the responses. Keep the original receipt with the
 retention record and compare it again after cold recovery.
 
+For a single reserved plan that has not reached readiness, add `--pending`.
+Every metadata voter must return the plan and explicit JSON `null` values
+for both `ready` and `active`. A missing response is insufficient. The
+result contains `"status": "pending"` and a lowercase hex `plan_digest`.
+Keep this digest with the approved roster. The result cannot authorize
+replay or retirement.
+
+After a restart, capture the responses again and independently pin that
+file's SHA-256. Supply `--expected-plan-digest "$plan_digest"` with the
+new capture and the original placement arguments. Keep `--pending` for a
+still-pending plan. Omit it to require matching ready and active receipts.
+If only the ready cut exists, wait for activation before accepting a replay
+cut. A majority can certify readiness while one incoming voter is offline.
+Check the applied membership of each voter separately.
+
 For consecutive replacements, store the captures in a JSON array in
 handoff order. Approve the digest of the entire array. Pass one `--via`
 argument per intermediate roster, with alternating voter IDs and root
@@ -461,8 +476,10 @@ python3 scripts/verify_quepaxa_activation.py chain.json \
   > ready-cuts.json
 ```
 
-The verifier emits the ordered array of cuts only after checking every
-step. The previous successor and next predecessor must agree on the
+When the original reservation digests are available, repeat
+`--expected-plan-digest` once per handoff in epoch order. A partial,
+reordered or extra list fails verification. The verifier emits the ordered
+array of cuts only after checking every step. The previous successor and next predecessor must agree on the
 ordered node, store, root and public key assignments, application, table,
 group and reservation scope. Epochs must be consecutive and seal indexes
 must increase. When a root reappears after a gap, its public key, node
