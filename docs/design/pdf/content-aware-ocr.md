@@ -126,6 +126,15 @@ Check coverage against the **retained** literal bytes after quality selection. M
 
 For eligible review pages with stored missing regions, prefer a bounded recovery-only retry. Match the source digest, page, geometry and pinned readers first. Retain the transcript, descriptions and any prior candidates. A conflicting identifier or a previous attempt must not cause an automatic overwrite. Copy, charge and release the complete evidence with the unit at every staging and cache boundary.
 
+Plan recovery in the displayed raster. Normalize inherited PDF rotations
+modulo 360 and accept only quarter turns with a finite, positive-area page
+box. Map each crop back to the original PDF points once. Native rendering
+uses the actual pixel grid and effective DPI. Compatibility rendering uses
+the recorded drawing transform, including any padding and translated origin.
+Reject mismatched orientations and stale dimensions before a reader call.
+Full-page suggestions retain the displayed pixel coordinates and remain
+separate from searchable text until review.
+
 The unit stores detections and rendered dimensions for durable page recovery. An enrichment runtime can also reuse validated detection responses across work on the same raster. Its cache has 64 direct-mapped entries of at most 64 KiB each. A versioned digest binds exact trusted input bytes, MIME type, dimensions, immutable detector model revision and configuration. Bump the domain version when preprocessing or decoding changes. Mutable model references, untrusted media, oversized responses and contention bypass caching. Entries never outlive the runtime. A miss falls back to normal detection. Reader and caption changes always require a new coverage decision.
 
 For qualification, track calls avoided, reasons for each skip, detector errors, missing boxes, crop count, model revisions and elapsed time by stage. Measure decode, preprocessing, graph execution and postprocessing separately from transport and end-to-end time. Compare recall on small labels, handwriting, tables, photographed text and redactions. Keep a learned classifier optional until it improves the measured cost at the same recall.

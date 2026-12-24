@@ -256,7 +256,8 @@ pub const Session = struct {
         CGContextFillRect(context, destination);
         // GetDrawingTransform only scales down. Obtain the logical page
         // transform first, then scale its basis and translation explicitly.
-        const quarter_turn = switch (@mod(CGPDFPageGetRotationAngle(page), 360)) {
+        const rotation = CGPDFPageGetRotationAngle(page);
+        const quarter_turn = switch (@mod(rotation, 360)) {
             90, 270 => true,
             else => false,
         };
@@ -277,10 +278,15 @@ pub const Session = struct {
             .rgba = rgba,
             .width = width,
             .height = height,
-            .compatibility_transform = if (transform.b == 0 and transform.c == 0 and transform.a > 0 and transform.d > 0)
-                .{ .scale_x = transform.a, .scale_y = transform.d, .offset_x = transform.tx, .offset_y = transform.ty }
-            else
-                null,
+            .compatibility_transform = @import("pdf_values").PageRasterTransform.fromDrawingTransform(
+                rotation,
+                transform.a,
+                transform.b,
+                transform.c,
+                transform.d,
+                transform.tx,
+                transform.ty,
+            ),
         };
     }
 };

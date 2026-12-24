@@ -111,8 +111,9 @@ Content-Type: application/json
 
 Follow the range cursors. Sum `review_preview.documents`, `pages`,
 `reused_ocr_pages` and `unknown_documents` across passes. The preview reads
-published manifests and schedules no work. Each selected page allows at most
-one whole-page model call during a successful pass, excluding provider retries.
+published manifests and schedules no work. A whole-page review allows one
+alternate call per page. A localized review can read multiple crops up to
+the configured region limit. Both estimates exclude provider retries.
 The estimate can change as writes arrive. Unknown, incomplete, incompatible
 and missing publications can require separate handling. Use `incomplete` for
 operational failures. Stage recipe changes on a separate producer.
@@ -130,6 +131,23 @@ Omitting reasons selects all retryable review pages. The reason counts in
 6. `garbled_text`
 7. `redaction_marker`
 8. `table_fragment`
+
+The quality count describes pages that still need attention. The retry
+count describes pages eligible for another automatic pass. With
+`review_selection_version` 2, a grounded page with a completed suggestion,
+a rejected alternate or unsupported geometry stays visible for human review
+but drops out of the retry histogram. Interrupted reads remain eligible.
+Older manifests can overestimate eligible pages until republication. Replay
+consumes the original histogram and checks the evidence before calling a
+reader. A zero-call skip records its cause in `extraction_warning` without
+creating a model receipt. On an interrupted review, the prior receipt
+continues to describe the last actual invocation.
+
+For full-page grounded suggestions, a repeated footer records `footer_echo`
+and a repeated transcript records `unchanged_text`. An empty result or a
+generated description records `empty_band_result` or `generated_description`.
+Check `reference_mismatch` for an uncorroborated or conflicting identifier.
+Older releases grouped these outcomes together.
 
 Admission checks the source row. Replay checks the producer, PDF digest,
 retained units and page inventory. A repair produces a new generation even

@@ -613,12 +613,30 @@ pub const PixelFormat = enum {
     }
 };
 
-/// Axis-aligned page-to-device transform used for an unrotated compatibility raster.
+/// Orthogonal PDF-to-device transform. Scales follow the original PDF axes,
+/// translation follows the final bottom-left device axes (including padding).
 pub const PageRasterTransform = struct {
     scale_x: f64,
     scale_y: f64,
     offset_x: f64,
     offset_y: f64,
+
+    rotation: PageRotation = .none,
+
+    pub fn fromDrawingTransform(angle: i32, a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64) ?@This() {
+        for ([_]f64{ a, b, c, d, tx, ty }) |v| if (!std.math.isFinite(v)) return null;
+        const rotation = normalizedPageRotation(angle) catch return null;
+        const swapped = rotation == .clockwise_90 or rotation == .clockwise_270;
+        const sx = if (swapped) b else a;
+        const sy = if (swapped) c else d;
+        // Allow only floating point roundoff in the two zero coefficients.
+        if (@abs(if (swapped) a else b) > 1e-12 * @abs(sx) or
+            @abs(if (swapped) d else c) > 1e-12 * @abs(sy)) return null;
+        if (sx == 0 or sy == 0 or
+            (sx < 0) != (rotation == .clockwise_90 or rotation == .clockwise_180) or
+            (sy < 0) != (rotation == .clockwise_180 or rotation == .clockwise_270)) return null;
+        return .{ .scale_x = @abs(sx), .scale_y = @abs(sy), .offset_x = tx, .offset_y = ty, .rotation = rotation };
+    }
 
     pub fn toPagePoints(self: @This(), page_box: PageBox, width: u32, height: u32, bbox: [4]f64) ?[4]f64 {
         for ([_]f64{ self.scale_x, self.scale_y, self.offset_x, self.offset_y, page_box.min_x, page_box.min_y, page_box.max_x, page_box.max_y } ++ bbox) |v|
@@ -626,11 +644,19 @@ pub const PageRasterTransform = struct {
         if (self.scale_x <= 0 or self.scale_y <= 0 or page_box.min_x >= page_box.max_x or page_box.min_y >= page_box.max_y) return null;
         const h: f64 = @floatFromInt(height);
         if (bbox[0] < 0 or bbox[1] < 0 or bbox[0] >= bbox[2] or bbox[1] >= bbox[3] or bbox[2] > @as(f64, @floatFromInt(width)) or bbox[3] > h) return null;
+        const left = bbox[0] - self.offset_x;
+        const right = bbox[2] - self.offset_x;
+        const bottom = h - bbox[3] - self.offset_y;
+        const top = h - bbox[1] - self.offset_y;
+        const box: [4]f64 = switch (self.rotation) {
+            .none => .{ left, bottom, right, top },
+            .clockwise_90 => .{ -top, left, -bottom, right },
+            .clockwise_180 => .{ -right, -top, -left, -bottom },
+            .clockwise_270 => .{ bottom, -right, top, -left },
+        };
         return clipRasterBboxToPage(page_box, .{
-            (bbox[0] - self.offset_x) / self.scale_x,
-            (h - bbox[3] - self.offset_y) / self.scale_y,
-            (bbox[2] - self.offset_x) / self.scale_x,
-            (h - bbox[1] - self.offset_y) / self.scale_y,
+            box[0] / self.scale_x, box[1] / self.scale_y,
+            box[2] / self.scale_x, box[3] / self.scale_y,
         });
     }
 };
@@ -650,8 +676,8 @@ pub const RenderedPageRaster = struct {
 
     pub fn bboxToPagePoints(self: @This(), page_box: PageBox, rotation: ?i32, bbox: [4]f64) ?[4]f64 {
         if (self.quality == .compatibility_backend) {
-            if ((rotation orelse 0) != 0) return null;
             const transform = self.compatibility_transform orelse return null;
+            if (transform.rotation != (normalizedPageRotation(rotation) catch return null)) return null;
             return transform.toPagePoints(page_box, self.width, self.height, bbox);
         }
         return nativeRasterBboxToPagePoints(page_box, self.effective_dpi, self.width, self.height, rotation, bbox);
