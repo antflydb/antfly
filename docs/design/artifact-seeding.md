@@ -753,6 +753,11 @@ published pages predate those fingerprints.
 
 ### Reviewed fragments on an incomplete page
 
+For a reviewed replacement of a complete literal page, use the
+[transcript repair](pdf/content-aware-ocr.md#whole-page-transcript-repair)
+unit. This binds the prior text digest and journal event to the source
+and generation. A reviewer cannot use it to claim machine attribution.
+
 A repair unit may carry a `review` in place of whole-page `text`.
 The review binds the PDF SHA-256 and reviewer to up to 256 fragments with
 64 KiB of text in total. Each fragment has text and a normalized rectangle

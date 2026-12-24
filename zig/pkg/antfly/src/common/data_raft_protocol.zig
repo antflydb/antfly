@@ -115,7 +115,8 @@ pub const batch_group_receiver_cut_protocol_version: u16 = 102;
 /// Ordered seed effects can include a bound origin, a mapped vote that
 /// outlives its mapping, a unit chunk seed or direct seed metadata.
 pub const batch_seed_effects_protocol_version: u16 = batch_group_receiver_cut_protocol_version + 1;
-pub const batch_protocol_version: u16 = batch_seed_effects_protocol_version;
+pub const batch_retained_literal_protocol_version: u16 = batch_seed_effects_protocol_version + 1;
+pub const batch_protocol_version: u16 = batch_retained_literal_protocol_version;
 
 pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {
     return switch (req.transaction orelse return false) {

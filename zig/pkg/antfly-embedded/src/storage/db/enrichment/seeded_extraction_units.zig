@@ -129,6 +129,13 @@ pub const RepairPagesSink = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const page = if (unit.page_number) |number| self.pages.fetchRemove(number) else null;
         const seed = page orelse return self.inner.on_unit(self.inner.ptr, unit);
+        if (seed.value.transcript) |change| {
+            // A prior publication attempt can already have spilled this page.
+            if (try change.alreadyApplied(self.alloc, unit.*)) return self.inner.on_unit(self.inner.ptr, unit);
+            var observed = try change.apply(self.alloc, unit.*);
+            defer self.alloc.free(observed.ocr_output_quality.?);
+            return self.inner.on_unit(self.inner.ptr, &observed);
+        }
         if (seed.value.review) |review| {
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();

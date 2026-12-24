@@ -134,7 +134,7 @@ func decodeTraversal(data []byte, v any) error {
 
 // Explicitly restrict operations and serving aliases to known literal
 // pipelines. A staged artifact cannot be selected by a public request.
-var pdfGenerations = []string{"v1", "v2", "v3"}
+var pdfGenerations = []string{"v1", "v2", "v3", "v3_preserved"}
 
 func pdfGeneration(index string) (corpusPipeline, bool) {
 	for _, name := range pdfGenerations {

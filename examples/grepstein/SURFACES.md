@@ -136,7 +136,11 @@ exports and uploads. Never upload the spool or approval bundle as a directory.
 2. Export each selected binding into a fresh private directory. Resume an
    interrupted run with the same arguments. The command prints the spool path.
    Allow space for two files per record plus staged partitions and originals
-   inventory. See [snapshot semantics](../../docs/design/grepstein/dataset-publication.md).
+   inventory. For `v3_preserved`, use the same private review table and
+   read permissions as qualification. A resumed export rechecks each source
+   against both frozen readings and any required decisions. Only the
+   verification flag and published text leave the journal workflow. Reviewer
+   identity, history and private evidence stay private. See [snapshot semantics](../../docs/design/grepstein/dataset-publication.md).
 
    ```sh
    grepstein export --url "$API" --state state/pdf --table records --pipeline v2 --output private/cut1
