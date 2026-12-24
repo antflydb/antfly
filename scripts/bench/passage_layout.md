@@ -741,6 +741,33 @@ python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench
   --read-repeats 408 --isolate-lexical --check-order
 ```
 
+Use the following order for a paired screen. Each arm runs in its own
+process. The driver clears inherited scratch switches, verifies ordered
+results across arms and reports unexercised domains. The Linux cgroup
+limit and allocator diagnostics must be held fixed across comparisons.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --filtered --rows 16384 --cycles 5 --idle-ms 0 \
+  --read-repeats 96 --isolate-lexical \
+  --scratch-arms control query checkpoint construction phase \
+    phase construction checkpoint query control
+```
+
+Run in a directory with temporary disk space above the database reserve.
+For example, the 2,048-row check failed with a 768 MiB tmpfs. A 2 GiB
+tmpfs with the same 1 GiB cgroup memory limit passed. The driver checks
+the space available before each process. Leave room for the fixture and
+its checkpoints beyond the reserve.
+
+The five-update screen on a 16,384-row Linux fixture exercised all
+three domains. Both combined arms admitted one construction region,
+one checkpoint region and 203 request regions. All ten arms preserved
+the same ordered hits. After fixed reads, anonymous memory was 412 and
+440 MiB for controls, 351 and 382 MiB for query scratch alone, and 402
+and 473 MiB for the combined arms. These observations were taken during
+a separate build. They establish coverage and do not qualify a default.
+
 The filtered synthetic workload includes every row through the same text
 predicate. Check all ten returned IDs across arms as well as across cycles
 of the same revision. A synthetic pass cannot establish OfficeQA recall,
