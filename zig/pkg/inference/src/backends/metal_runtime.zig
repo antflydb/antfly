@@ -4044,7 +4044,27 @@ fn applyAttentionF32DeviceBatched(comptime device_only: bool, self: anytype, req
         @import("../execution/transfer_audit.zig").upload(mask.len);
         return output;
     }
-    const rc = antfly_metal_decode_runtime_apply_attention_f32_device_batched(
+    // One sequence's cross attention: the same positions as the batched
+    // entry below, with the split kernels for every query row.
+    const cross_rows = @hasField(@TypeOf(request), "cross_rows") and request.cross_rows and request.batch == 1 and
+        request.num_heads == request.num_kv_heads and request.query_position_offset == request.kv_len and
+        request.kv_position_offset == 0 and request.sliding_window == 0 and
+        total_sequence_len == request.kv_len + request.q_len;
+    const rc = if (cross_rows) antfly_metal_cross_attention_rows(
+        runtime,
+        request.q.deviceHandle(),
+        request.q.deviceByteOffset(),
+        request.k.deviceHandle(),
+        request.k.deviceByteOffset(),
+        request.v.deviceHandle(),
+        request.v.deviceByteOffset(),
+        request.q_len,
+        request.kv_len,
+        request.num_heads,
+        request.head_dim,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+    ) else antfly_metal_decode_runtime_apply_attention_f32_device_batched(
         runtime,
         request.q.deviceHandle(),
         request.q.deviceByteOffset(),
@@ -21825,6 +21845,7 @@ pub extern fn antfly_metal_decode_runtime_apply_attention_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+extern fn antfly_metal_cross_attention_rows(runtime: *RawMetalDecodeRuntime, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, queries: usize, keys: usize, heads: usize, dim: usize, out: ?*anyopaque, oo: usize) c_int;
 extern fn antfly_metal_masked_cross_attention(runtime: *RawMetalDecodeRuntime, q: ?*anyopaque, qo: usize, k: ?*anyopaque, ko: usize, v: ?*anyopaque, vo: usize, batch: usize, queries: usize, keys: usize, heads: usize, head_dim: usize, out: ?*anyopaque, oo: usize, key_mask: [*]const u8, key_mask_bytes: usize) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_attention_f32_device_batched(
     runtime: ?*RawMetalDecodeRuntime,

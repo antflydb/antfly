@@ -48381,6 +48381,10 @@ enum {
     ANTFLY_METAL_ATTENTION_SPLIT_CHUNK = 128,
     ANTFLY_METAL_ATTENTION_SPLIT_WORDS = 72,
     ANTFLY_METAL_ATTENTION_SHORT_MAX_KEYS = 2048,
+    // A short block of queries takes one launch pair per query. Cross
+    // attention, whose queries are a decoder's rows and far fewer than its
+    // keys, takes them for every row.
+    ANTFLY_METAL_ATTENTION_SPLIT_BLOCK_MAX_QUERIES = 32,
 };
 
 typedef struct {
@@ -48393,15 +48397,18 @@ typedef struct {
 } antfly_metal_short_attention_schedule;
 
 static bool antfly_metal_select_short_attention_schedule(antfly_metal_decode_runtime *runtime,
-    size_t batch, size_t queries, size_t keys, size_t heads, size_t dim,
+    size_t batch, size_t queries, size_t keys, size_t heads, size_t dim, bool split_every_query,
     antfly_metal_short_attention_schedule *schedule) {
     *schedule = (antfly_metal_short_attention_schedule){0};
     if (!runtime->attention_1x_hd64_enabled || dim != 64u || keys > ANTFLY_METAL_ATTENTION_SHORT_MAX_KEYS) return true;
     schedule->single_query = queries == 1u && runtime->attention_f32_decode_1x_hd64_pipeline != nil;
     if (!runtime->attention_1x_split_enabled || keys < 256u) return true;
     schedule->split = schedule->single_query;
-    // A short block of queries uses a distinct partials region per query.
-    schedule->split_multi = queries > 1u && queries <= 32u && batch == 1u &&
+    // A block of queries uses a distinct partials region per query. The
+    // generic kernel walks every key on one thread per query head, which
+    // for a long prompt over a full encoder window is most of a prefill.
+    schedule->split_multi = queries > 1u && batch == 1u &&
+        (split_every_query || queries <= ANTFLY_METAL_ATTENTION_SPLIT_BLOCK_MAX_QUERIES) &&
         runtime->attention_f32_decode_1x_hd64_split_stage_pipeline != nil &&
         runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline != nil;
     if (!schedule->split && !schedule->split_multi) return true;
@@ -48418,7 +48425,7 @@ int antfly_metal_cross_attention_workspace(antfly_metal_decode_runtime *runtime,
     // would use generic attention. Fund the maximum eligible live extent.
     if (live_prefix && keys > ANTFLY_METAL_ATTENTION_SHORT_MAX_KEYS) keys = ANTFLY_METAL_ATTENTION_SHORT_MAX_KEYS;
     antfly_metal_short_attention_schedule schedule;
-    if (!antfly_metal_select_short_attention_schedule(runtime, 1, queries, keys, heads, dim, &schedule)) return -10;
+    if (!antfly_metal_select_short_attention_schedule(runtime, 1, queries, keys, heads, dim, true, &schedule)) return -10;
     *bytes = schedule.partial_bytes;
     return 0;
 }
@@ -48448,7 +48455,8 @@ static int antfly_metal_apply_attention_f32_device_batched(
     bool planned_storage,
     void *workspace_handle,
     size_t workspace_bytes,
-    bool shared_decode_schedule
+    bool shared_decode_schedule,
+    bool split_every_query
 ) {
     if (runtime == NULL || q_handle == NULL || k_handle == NULL || v_handle == NULL || output_handle == NULL) return -1;
     if (runtime->attention_f32_pipeline == nil) return -2;
@@ -48484,7 +48492,7 @@ static int antfly_metal_apply_attention_f32_device_batched(
             !antfly_metal_buffer_range_valid(output_buffer, output_offset, q_bytes)) return -7;
 
         antfly_metal_short_attention_schedule schedule;
-        if (!antfly_metal_select_short_attention_schedule(runtime, batch, q_len, kv_len, num_heads, head_dim, &schedule)) return -10;
+        if (!antfly_metal_select_short_attention_schedule(runtime, batch, q_len, kv_len, num_heads, head_dim, split_every_query, &schedule)) return -10;
         id<MTLBuffer> split_partials = nil;
         if (planned_storage) {
             if (key_mask != NULL || workspace_bytes < schedule.partial_bytes ||
@@ -48682,7 +48690,7 @@ int antfly_metal_decode_runtime_apply_attention_f32_device_batched(
 ) {
     return antfly_metal_apply_attention_f32_device_batched(runtime, q_handle, q_offset, k_handle, k_offset,
         v_handle, v_offset, batch, q_len, kv_len, num_heads, num_kv_heads, head_dim,
-        query_position_offset, kv_position_offset, sliding_window, total_sequence_len, output_handle, output_offset, NULL, 0, false, NULL, 0, false);
+        query_position_offset, kv_position_offset, sliding_window, total_sequence_len, output_handle, output_offset, NULL, 0, false, NULL, 0, false, false);
 }
 
 int antfly_metal_masked_cross_attention(antfly_metal_decode_runtime *runtime,
@@ -48690,7 +48698,7 @@ int antfly_metal_masked_cross_attention(antfly_metal_decode_runtime *runtime,
     size_t heads, size_t head_dim, void *out, size_t oo, const uint8_t *key_mask, size_t key_mask_bytes) {
     if (key_mask == NULL) return -7;
     return antfly_metal_apply_attention_f32_device_batched(runtime, q, qo, k, ko, v, vo, batch,
-        queries, keys, heads, heads, head_dim, 0, 0, 0, keys, out, oo, key_mask, key_mask_bytes, false, NULL, 0, false);
+        queries, keys, heads, heads, head_dim, 0, 0, 0, keys, out, oo, key_mask, key_mask_bytes, false, NULL, 0, false, false);
 }
 
 int antfly_metal_cross_attention_planned(antfly_metal_decode_runtime *runtime,
@@ -48699,7 +48707,18 @@ int antfly_metal_cross_attention_planned(antfly_metal_decode_runtime *runtime,
     size_t total;
     if (__builtin_add_overflow(keys, queries, &total)) return -5;
     return antfly_metal_apply_attention_f32_device_batched(runtime, q, qo, k, ko, v, vo, 1,
-        queries, keys, heads, heads, dim, keys, 0, 0, total, out, oo, NULL, 0, true, workspace, workspace_bytes, shared_decode_schedule);
+        queries, keys, heads, heads, dim, keys, 0, 0, total, out, oo, NULL, 0, true, workspace, workspace_bytes, shared_decode_schedule, true);
+}
+
+// Cross attention of one sequence with every key visible, outside a
+// schedule: the partials are the runtime's own buffer.
+int antfly_metal_cross_attention_rows(antfly_metal_decode_runtime *runtime,
+    void *q, size_t qo, void *k, size_t ko, void *v, size_t vo, size_t queries, size_t keys,
+    size_t heads, size_t dim, void *out, size_t oo) {
+    size_t total;
+    if (__builtin_add_overflow(keys, queries, &total)) return -5;
+    return antfly_metal_apply_attention_f32_device_batched(runtime, q, qo, k, ko, v, vo, 1,
+        queries, keys, heads, heads, dim, keys, 0, 0, total, out, oo, NULL, 0, false, NULL, 0, false, true);
 }
 
 int antfly_metal_decode_runtime_florence_window_pack_f32_device(

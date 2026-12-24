@@ -18586,6 +18586,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .sliding_window = 0,
             .total_sequence_len = total_sequence_len,
             .key_mask = @as(?[]const u8, key_mask),
+            .cross_rows = true,
         })) |tensor| {
             if (traceFlorence2ResidentMetal()) {
                 std.debug.print(
@@ -57980,7 +57981,9 @@ test "Metal planned cross attention runs the shared decode schedule only for a c
         const v = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ @intCast(keys), width }));
         defer cb.free(v);
         const key_shape = Shape.init(.f32, &.{ keys, width });
-        for ([_]u32{ 1, 4 }) |queries| {
+        // 40 rows is past the block the runtime's own partials buffer
+        // serves: a planned caller's rows all take the split kernels.
+        for ([_]u32{ 1, 4, 40 }) |queries| {
             const q_values = try a.alloc(f32, queries * width);
             defer a.free(q_values);
             for (q_values) |*value| value.* = random.float(f32) * 2 - 1;
@@ -58057,6 +58060,78 @@ test "Metal planned cross attention runs the shared decode schedule only for a c
                 for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-5);
             }
         }
+    }
+}
+
+test "Metal cross attention outside a schedule takes the split kernels for every query row" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const compute = context.metal_hosted.compute;
+    const cb = compute.ownedComputeBackend();
+    const runtime = compute.provider_impl.raw_decode_runtime;
+    const heads = 3;
+    const dim = 64;
+    const width = heads * dim;
+    const keys = 300;
+    var prng = std.Random.DefaultPrng.init(0x5eed_c505);
+    const random = prng.random();
+    const k_values = try a.alloc(f32, keys * width);
+    defer a.free(k_values);
+    const v_values = try a.alloc(f32, keys * width);
+    defer a.free(v_values);
+    for (k_values) |*value| value.* = random.float(f32) * 2 - 1;
+    for (v_values) |*value| value.* = random.float(f32) * 2 - 1;
+    const k = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k_values, &.{ keys, width }));
+    defer cb.free(k);
+    const v = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ keys, width }));
+    defer cb.free(v);
+    // A conditioning prompt is longer than the 32-row block; each of its
+    // rows equals the same row projected alone.
+    const queries = 40;
+    const q_values = try a.alloc(f32, queries * width);
+    defer a.free(q_values);
+    for (q_values) |*value| value.* = random.float(f32) * 2 - 1;
+    const q = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ queries, width }));
+    defer cb.free(q);
+    const before = metal_runtime_mod.runtimeMemorySnapshot(runtime);
+    const block = try cb.crossAttention(q, k, v, null, 1, queries, keys, heads, dim);
+    defer cb.free(block);
+    const after = metal_runtime_mod.runtimeMemorySnapshot(runtime);
+    try std.testing.expectEqual(before.attention_1x_hd64_dispatches + 1, after.attention_1x_hd64_dispatches);
+    const actual = try cb.toFloat32(block, a);
+    defer a.free(actual);
+    const scores = try a.alloc(f64, keys);
+    defer a.free(scores);
+    for (0..queries) |row| for (0..heads) |head| {
+        var best = -std.math.inf(f64);
+        for (scores, 0..) |*score, key| {
+            var dot: f64 = 0;
+            for (0..dim) |e| dot += @as(f64, q_values[row * width + head * dim + e]) * k_values[key * width + head * dim + e];
+            score.* = dot / 8.0;
+            best = @max(best, score.*);
+        }
+        var denom: f64 = 0;
+        for (scores) |*score| {
+            score.* = @exp(score.* - best);
+            denom += score.*;
+        }
+        for (0..dim) |e| {
+            var value: f64 = 0;
+            for (scores, 0..) |score, key| value += score * v_values[key * width + head * dim + e];
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(value / denom)), actual[row * width + head * dim + e], 2e-5);
+        }
+    };
+    for ([_]usize{ 0, 33, 39 }) |row| {
+        const one = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values[row * width ..][0..width], &.{ 1, width }));
+        defer cb.free(one);
+        const alone = try cb.crossAttention(one, k, v, null, 1, 1, keys, heads, dim);
+        defer cb.free(alone);
+        const single = try cb.toFloat32(alone, a);
+        defer a.free(single);
+        try std.testing.expectEqualSlices(f32, single, actual[row * width ..][0..width]);
     }
 }
 
