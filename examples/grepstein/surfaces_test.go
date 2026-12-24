@@ -260,7 +260,7 @@ func TestOperatorIsolation(t *testing.T) {
 }
 
 func TestPlatformFollowsServingAlias(t *testing.T) {
-	for _, suffix := range []string{"v1", "v2", "v3", "unapproved"} {
+	for _, suffix := range []string{"v1", "v2", "v3", "v3_preserved", "unapproved"} {
 		p, _ := selectPipeline(suffix)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/tables/corpus/index-aliases/document_search" {
@@ -595,6 +595,33 @@ func TestCompareRetainedManifestAndFailedPublication(t *testing.T) {
 	}
 }
 
+func TestDiscoveryIncludesPreviouslyAcceptedInvisibleText(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "match_all") {
+			fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
+			return
+		}
+		if !strings.Contains(string(body), "provenance.native_text_diagnostics") {
+			t.Error("missing diagnostic projection")
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_source":{"provenance":{
+            "page_number":1,"method":"pdf_text","ocr_attempted":false,"ocr_used":false,
+            "tasks":{"native_text":"completed","ocr":"not_applicable"},"quality":{"status":"accepted","version":1},
+            "native_text_diagnostics":{"policy":"page","semantic_coverage":"partial","has_nontext_visual":true,
+                "invisible_runs":232,"source_run_count":233,"glyph_mappings":{"fallback":601}}
+        }}}]}}]}`)
+	}))
+	defer srv.Close()
+	o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL + "/tables/docs"}}
+	p, _ := selectPipeline("v3_preserved")
+	result, err := o.discover(t.Context(), p, "")
+	b, _ := json.Marshal(result)
+	if err != nil || !strings.Contains(string(b), `"needs_review":1`) || !strings.Contains(string(b), "unverified_text_layer") || strings.Contains(string(b), "glyph_mappings") {
+		t.Fatal(err, string(b))
+	}
+}
+
 func TestPrivateReviewCrop(t *testing.T) {
 	receipt := map[string]any{"route": "photo", "outcome": "review"}
 	prov := map[string]any{"ocr_recovery": receipt, "ocr_output_quality": `{"pdf_evidence":{"reader_output":"DIPLOMA","review_crop":true}}`}
@@ -895,5 +922,51 @@ func TestCaptionTraversalLocation(t *testing.T) {
 	w = callSurface(h, "POST", "/v1/tables/visual/query", strings.Replace(request, `"limit":1`, `"limit":2`, 1))
 	if w.Code != 200 || strings.Contains(w.Body.String(), "text_regions") {
 		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestSealedPublicationJobsBindBothDirections(t *testing.T) {
+	for _, action := range publicationActions {
+		job := "grepstein-v3-preserved-" + action
+		dest, expected, err := publicationTarget(action, "v3_preserved", job)
+		if err != nil || action == "restore" && (dest != "v1" || expected != "document_text_v3_preserved") || action != "restore" && (dest != "v3_preserved" || expected != "document_text") {
+			t.Fatal(action, dest, expected, err)
+		}
+		if _, _, err := publicationTarget(action, "v3_preserved", "grepstein-"+action); err == nil {
+			t.Fatal("legacy job dispatched")
+		}
+		if _, _, err := publicationTarget(action, "", job); err == nil {
+			t.Fatal("unconfigured v3 job dispatched")
+		}
+		if _, _, err := publicationTarget(action, "", "grepstein-"+action); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"v1", "v3", "captions_v1", "unapproved"} {
+		if _, err := publicationPipelineName(name); err == nil {
+			t.Fatal(name)
+		}
+	}
+}
+
+func TestOpenQualifiedReviewPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/tables/docs/documents/example" {
+			t.Error(r.Method, r.URL)
+		}
+		sendJSON(w, map[string]any{"version": strings.Repeat("a", 64) + ":1", "mime_type": "application/pdf", "metadata": map[string]any{"page_start": 4, "page_end": 6, "original_pages": 10}})
+	}))
+	defer srv.Close()
+	o := adminOps{collection: explorerCollection{ID: "pdf", tableURL: srv.URL + "/tables/docs"}, client: srv.Client()}
+	cmd := operation{Action: "review-page", Pipeline: "v3_preserved", ID: "example", Page: "5"}
+	out, err := o.execute(t.Context(), cmd, false)
+	if err != nil || out.(map[string]any)["page"] != 5 {
+		t.Fatal(out, err)
+	}
+	for _, n := range []string{"0", "-1", "3", "7", "05", ""} {
+		cmd.Page = n
+		if _, err := o.execute(t.Context(), cmd, false); err == nil {
+			t.Fatal("accepted original page", n)
+		}
 	}
 }

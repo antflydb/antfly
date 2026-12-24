@@ -22010,13 +22010,7 @@ pub const DataServer = struct {
     }
 
     fn hasExplicitSeedMembers(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !bool {
-        const local = @import("antfly_local_sources");
-        for (req.writes) |write| if (try local.storage_db_artifact_seeds.documentHasSeedMember(alloc, write.value)) return true;
-        for (req.transforms) |transform| for (transform.operations) |operation| {
-            const reserved = (local.storage_db_transform.reservedProjectionPath(operation.path) catch null) orelse continue;
-            if (reserved.field == .artifacts or reserved.field == .chunks or reserved.field == .seed_conflict) return true;
-        };
-        return false;
+        return @import("antfly_local_sources").storage_db_artifact_seeds.hasExplicitMembers(alloc, req);
     }
 
     const RaftBatchRequirements = struct {
@@ -22248,6 +22242,8 @@ pub const DataServer = struct {
             if (onlineMergeRaftBatchRequiresArtifactBarrier(req) and try command.catalogs.hasGraph())
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_active_graph_merge_protocol_version);
         }
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.retained_literal_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_retained_literal_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.content_aware_ocr_protocol))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_content_aware_ocr_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.caption_selection_protocol))

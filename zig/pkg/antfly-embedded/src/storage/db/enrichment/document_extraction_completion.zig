@@ -176,7 +176,7 @@ pub const ManifestHeader = struct {
         return if (self.coverage().failed) .failed else .complete;
     }
 
-    fn mergeState(self: *const @This()) PublicationState {
+    pub fn mergeState(self: *const @This()) PublicationState {
         const route = self.route_type orelse return .pending;
         if (route.len == 0) return .pending;
         if (std.mem.eql(u8, route, "error") or self.last_error != null) return .failed;

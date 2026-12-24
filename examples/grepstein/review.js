@@ -63,16 +63,22 @@ function reviewControls(side, original, page, version, pipeline) {
   token.placeholder = "Reviewer token";
   token.setAttribute("aria-label", "Reviewer token");
   const editor = document.createElement("div");
-  function button(parent, label, run) {
+  function button(parent, label, run, field) {
     const control = document.createElement("button");
     control.type = "button";
     control.textContent = label;
     control.onclick = async () => {
+      if (control.disabled || field?.readOnly) return;
       control.disabled = true;
+      if (field) field.readOnly = true;
       try { await run(); } catch (err) { message.textContent = err.message; }
-      finally { control.disabled = false; }
+      finally {
+        control.disabled = false;
+        if (field) field.readOnly = false;
+      }
     };
     parent.append(control);
+    return control;
   }
   async function request(suffix, command) {
     const response = await fetch(endpoint + suffix, {
@@ -127,10 +133,10 @@ function reviewControls(side, original, page, version, pipeline) {
     message.textContent = "";
   });
   const verification = document.createElement("div");
-  const candidates = pipeline ? [pipeline] : ["v2", "v3"];
+  const candidates = pipeline ? [pipeline] : ["v2", "v3", "v3_preserved"];
   let loadID = 0;
   for (const name of candidates) {
-    if (name !== "v2" && name !== "v3") continue;
+    if (name !== "v2" && name !== "v3" && name !== "v3_preserved") continue;
     const suffix = "&pipeline=" + name;
     button(side, "Review full " + name + " transcript", async () => {
       const id = ++loadID;
@@ -142,22 +148,88 @@ function reviewControls(side, original, page, version, pipeline) {
       const info = document.createElement("p"), text = document.createElement("pre");
       const receipt = data.verification, head = data.decision;
       info.textContent = name + " · page " + page + " · generation " + receipt.generation + " · " + receipt.reason +
-        (data.verified ? " · Verified by " + head.reviewer : head.event ? " · Previous verification revoked or stale" : " · Unverified");
+        (data.verified ? " · Verified by " + head.reviewer : data.correction_displaced ? " · Previous correction displaced" : head.action === "correct" ? " · Correction by " + head.reviewer + " awaits verification" : head.event ? " · Previous verification revoked or stale" : " · Unverified");
       text.style.whiteSpace = "pre-wrap";
       text.textContent = data.text;
       verification.append(info, text);
       const help = document.createElement("p");
-      help.textContent = "Compare the entire transcript against the original, including every label and table cell. If anything is missing or wrong, leave it unverified. Publishing fragments alone cannot fix the indexed text.";
+      help.textContent = data.comparison ?
+        "Check the entire page against the original and both frozen readings. Correct missing text before verifying. Keep redactions intact." :
+        "Compare the entire transcript against the original, including every label and table cell. If anything is missing or wrong, leave it unverified. Publishing fragments alone cannot fix the indexed text.";
       verification.append(help);
-      button(verification, data.verified ? "Revoke verification" : "I verified the entire transcript", async () => {
-        const {pending, repair} = await request(suffix, {action:data.verified ? "revoke" : "verify",
+      message.textContent = "";
+      let edit, original, publish;
+      const changed = () => edit && edit.value !== original;
+      if (receipt.reason === "unverified_text_layer") {
+        help.textContent = "This scan contains an invisible text layer. Compare dates, addresses and identifiers with the visible page. Keep all redactions intact.";
+      }
+      if (data.comparison) {
+        for (const generation of ["v1", "v2"]) {
+          const witness = document.createElement("details"), summary = document.createElement("summary"), value = document.createElement("pre");
+          summary.textContent = "Compare with " + generation;
+          value.style.whiteSpace = "pre-wrap";
+          value.textContent = data.comparison[generation];
+          witness.open = !!receipt.change;
+          witness.append(summary, value);
+          verification.append(witness);
+        }
+        if (data.correction_displaced) {
+          const warning = document.createElement("p"), prior = document.createElement("pre");
+          warning.textContent = "The current generation does not contain the previous correction. Compare it with the original before editing or verifying.";
+          prior.style.whiteSpace = "pre-wrap";
+          prior.textContent = head.transcript;
+          verification.append(warning, prior);
+        }
+        if (data.publication_pending) {
+          message.textContent = "Correction queued for indexing. Reload after the generation changes.";
+          return;
+        }
+        if (!data.verified) {
+          edit = document.createElement("textarea");
+          edit.setAttribute("aria-label", "Complete literal page correction");
+          edit.value = data.text;
+          // Textareas normalize line endings on assignment.
+          original = edit.value;
+          edit.rows = 12;
+          verification.append(edit);
+          publish = button(verification, "Publish corrected transcript", async () => {
+            if (id !== loadID) return;
+            if (!changed()) throw Error("Edit the transcript before publishing.");
+            if (!confirm("Replace this entire page in the candidate search index? Keep the page stamp and redactions. Verify the indexed result separately.")) return;
+            const {repair} = await request(suffix, {action:"correct", transcript:edit.value, version,
+              row_version:data.row_version, previous:head.event, verification:receipt});
+            if (id !== loadID) return;
+            verification.replaceChildren();
+            token.value = "";
+            message.textContent = repair ? "Correction committed. Contact the operator for repair." :
+              "Correction saved. Reload after indexing and verify the new transcript against the original.";
+          }, edit);
+          publish.disabled = true;
+          edit.oninput = () => { publish.disabled = !changed(); };
+          if (data.comparison.missing_fragment) {
+            message.textContent = "Include all published fragments before verifying.";
+            return;
+          }
+        }
+      }
+      const verify = button(verification, data.verified ? "Revoke verification" : "I verified the entire transcript", async () => {
+        if (id !== loadID) return;
+        if (changed()) throw Error("Publish or discard your edits before verifying the indexed transcript.");
+        if (data.correction_displaced && !confirm("Verify the current transcript without the previous correction? Check every changed line against the original first.")) return;
+        if (!data.verified && receipt.change && !confirm("The transcript differs from a frozen reading. Have you compared both readings against the original and verified all differences, including omitted words and cells?")) return;
+        const {pending, repair} = await request(suffix, {...(data.correction_displaced ? {acknowledge_displaced:true} : {}), ...(!data.verified && receipt.change ? {acknowledge_difference:true} : {}), action:data.verified ? "revoke" : "verify",
           version, row_version:data.row_version, previous:head.event, verification:receipt});
         if (id !== loadID) return;
         verification.replaceChildren();
         token.value = "";
         message.textContent = repair ? "Decision committed. Contact the operator for repair." : pending ?
           "Decision committed. Visibility pending." : data.verified ? "Verification revoked." : "Transcript verified. Qualification still checks for lost evidence.";
-      });
+      }, edit);
+      if (edit) edit.oninput = () => {
+        publish.disabled = !changed();
+        verify.disabled = changed();
+        message.textContent = changed() ? "Unsaved edits. Publish the correction and reload before verifying." : "";
+      };
       message.textContent = "";
     });
   }
