@@ -188,6 +188,7 @@ def derived_matrix(backend):
                 **{f"test_{name}": values for name, values in replicated.items()},
                 "test_encrypted_write_during_producer_backfill": (backend,),
                 "test_vector_backfill_with_unrelated_rows": (backend,),
+                "test_generated_chunk_replay_after_skipped_backfill": (backend,),
                 "test_retrieval_rechecks_grant_before_retry_and_fallback": (backend,),
                 "test_quepaxa_retrieval_revocation": tuple(
                     f"{mode}-{change}-{backend}"

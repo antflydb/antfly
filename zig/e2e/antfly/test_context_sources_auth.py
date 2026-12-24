@@ -402,11 +402,15 @@ def _artifact_row_manifest(owner_url: str, key: str, name: str) -> dict | None:
     return manifest if manifest["format"] in (3, 4) else None
 
 
-def _assert_artifact_highlight(result, key, artifact, expected):
-    identity = ":".join(
+def _artifact_identity(key, artifact):
+    return ":".join(
         base64.urlsafe_b64encode(part.encode()).rstrip(b"=").decode()
         for part in (key, artifact)
     )
+
+
+def _assert_artifact_highlight(result, key, artifact, expected):
+    identity = _artifact_identity(key, artifact)
     (hit,) = result["responses"][0]["hits"]["hits"]
     assert hit["_id"] == f"af1:asset:{identity}", hit
     assert any(
@@ -5246,3 +5250,141 @@ def test_vector_backfill_with_unrelated_rows(
         assert _wait_until(projected, timeout=60, interval=0.5), _projection_status(
             api, "historical", "semantic"
         )
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-quepaxa"], indirect=True
+)
+def test_generated_chunk_replay_after_skipped_backfill(
+    derived_artifact_auth_api,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+    progressive_openai_embedder,
+):
+    api = derived_artifact_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("history", {"num_shards": NUM_SHARDS})
+    # Each range has a live title-only row. No producer can create a
+    # vector until an eligible body arrives after the cold restart.
+    artifacts = "/tables/history/artifacts"
+    api.create_table("upstream", {"num_shards": 1})
+    api.batch_write("upstream", {"inserts": {"ref": {"title": "private context"}}})
+    api.put(
+        f"{artifacts}/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "upstream", "key_from": "/source"},
+                    "fields": ["title"],
+                }
+            },
+        ),
+    )
+    api.put(
+        f"{artifacts}/chunks/enrichment",
+        {
+            "kind": "chunk",
+            "field": "statement",
+            "source_artifact_name": "brief",
+            "chunk_size": 128,
+            "chunk_overlap": 16,
+            "chunker": {
+                "provider": "antfly",
+                "model": "fixed-bert-tokenizer",
+                "store_chunks": True,
+                "text": {"target_tokens": 64, "overlap_tokens": 8},
+            },
+        },
+    )
+    api.put(
+        f"{artifacts}/dense/enrichment",
+        {
+            "kind": "embedding",
+            "expected_dims": 3,
+            "field": "text",
+            "source_artifact_name": "chunks",
+            "producer": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": progressive_openai_embedder.url,
+            },
+        },
+    )
+    path = "/tables/history/indexes/semantic"
+    api.post(
+        path,
+        {
+            "type": "embeddings",
+            "coverage_policy": "partial",
+            "sources": [{"artifact": "dense"}],
+        },
+    )
+
+    observed = {}
+
+    def caught_up(produced):
+        response = api.request_raw("GET", path)
+        if response.status_code == 503:
+            return False
+        response.raise_for_status()
+        status = response.json()["status"]
+        coverage = status.get("coverage") or {}
+        publication = status.get("publication") or {}
+        for key in (
+            "source_total",
+            "produced",
+            "skipped",
+            "terminal_failed",
+            "healthy",
+        ):
+            observed[key] = coverage.get(key)
+        for key in (
+            "total_indexed",
+            "replay_applied_sequence",
+            "replay_target_sequence",
+        ):
+            observed[key] = status.get(key)
+        return (
+            coverage.get("healthy")
+            and coverage["source_total"] == NUM_SHARDS + produced
+            and coverage["skipped"] == NUM_SHARDS
+            and coverage["produced"] == produced
+            and coverage["terminal_failed"] == 0
+            and status["replay_applied_sequence"] == status["replay_target_sequence"]
+            # Coverage counts source documents. A generated statement can
+            # produce multiple independently searchable chunk vectors.
+            and publication.get("complete")
+            and publication["target_vectors"] == publication["searchable_vectors"]
+            and publication["searchable_vectors"] == status["total_indexed"]
+            and (status["total_indexed"] > 0) == bool(produced)
+        )
+
+    for cold in (False, True):
+        if cold:
+            api.restart()
+            _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        assert _wait_until(lambda: caught_up(0), timeout=60), str(observed)
+    body = secrets.token_hex(16)
+    api.markers.add(body.encode())
+    api.batch_write(
+        "history",
+        {
+            "inserts": {"eligible": {"body": body, "source": "ref"}},
+            "sync_level": "write",
+        },
+    )
+    assert _wait_until(lambda: caught_up(1), timeout=60), str(observed)
+
+    result = api.post(
+        "/tables/history/query",
+        {
+            "embeddings": {"semantic": [1.0, 0.0, 0.0]},
+            "indexes": ["semantic"],
+            "limit": 10,
+        },
+    )
+    hits = result["responses"][0]["hits"]["hits"]
+    identity = _artifact_identity("eligible", "chunks")
+    expected = {f"af1:chunk:{identity}:{i}" for i in range(observed["total_indexed"])}
+    assert {hit["_id"] for hit in hits} == expected

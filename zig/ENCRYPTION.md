@@ -12912,7 +12912,7 @@ clear its key dependencies.
 
 #### Derived access on encrypted volumes, Raft and QuePaxa
 
-Run the 24 mounted-volume, 35 encrypted Raft and 15 encrypted QuePaxa
+Run the 24 mounted-volume, 35 encrypted Raft and 16 encrypted QuePaxa
 cases with the packaged CLI.
 
 ```sh
@@ -17581,6 +17581,23 @@ after 180 seconds. A separate populated graph experiment reached both
 vector indexes but timed out on a later query. Do not count either run
 as end-to-end qualification. Strict coverage still requires a produced
 result for each source.
+
+Ordered stream closure now wakes each affected projection after committing
+coverage. Root and unit dispatch both notify the replay executor and the
+enrichment runtime, including retries that add only a request to the
+journal. The worker still checks the publication target and the source
+generation before advancing.
+
+Stripped Debug CLI `8e59f76b0720` passed four consecutive runs of the
+three-shard generated chunk regression. Each run waited for three skips
+and current replay without another write, restarted all nodes, then
+inserted one eligible document and verified its searchable chunk IDs.
+An earlier run on the same binary timed out with two skips out of three.
+This remains a local timing risk during producer backfill. The same
+binary passed the three-shard vector authorization test with an empty
+output table and a separate experiment retaining the title-only rows.
+The experiment requested partial embedding coverage and waited for each
+index to become queryable before installing the next one.
 
 CLI `babc762090d2` passed the remaining single-shard replicated portable
 restore. A previous attempt timed out and a retry exposed an enrichment

@@ -40131,6 +40131,7 @@ pub const DB = struct {
             null;
         defer if (census_budget) |*budget| budget.deinit();
         var local_plan_pending = false;
+        var census_changed = false;
         var prepared_census: ?@import("artifact_stream_progress.zig").Prepared = null;
         defer if (prepared_census) |*value| value.deinit();
         var prepared_inventory: ?@import("artifact_chunk_inventory_progress.zig").Prepared = null;
@@ -40402,7 +40403,7 @@ pub const DB = struct {
                     } else if (prepared_inventory) |*value| {
                         _ = value.stage(&txn, self.root_incarnation) catch |err| break :blk err;
                     } else {
-                        _ = @import("artifact_stream_progress.zig").stage(&txn, self.root_incarnation, &(prepared_census orelse return error.InvalidBatchRequest)) catch |err| break :blk err;
+                        census_changed = @import("artifact_stream_progress.zig").stage(&txn, self.root_incarnation, &(prepared_census orelse return error.InvalidBatchRequest)) catch |err| break :blk err;
                     }
                     break :blk null;
                 };
@@ -40469,11 +40470,22 @@ pub const DB = struct {
             try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
             try txn.commit();
             txn_open = false;
+            const census_sequence = if (census_changed) self.core.nextDerivedSequence() else 0;
             if (command.mode == .activate) self.local_execution.producer_catalog_generation.store(0, .release);
             self.core.unlockApply();
             apply_held = false;
             releaseReplicationMutationShared(&replication_mutation);
             if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units) {
+                // A closed stream may settle a skipped input without adding
+                // a vector or appending replay. Wake the affected consumers
+                // at the committed cut even if their target has not changed.
+                // Each worker still verifies its own publication boundary.
+                if (census_changed) {
+                    if (prepared_census.?.coverage) |credit| {
+                        for (credit.transitions) |transition|
+                            self.executor.notifyIndexes(census_sequence, &.{transition.index_name});
+                    }
+                }
                 // Receiver acceptance drives the document's next completion
                 // prefix. Waiting for the producer cadence would hold it up
                 // to a readiness backoff whenever unrelated work is pending,
@@ -48057,12 +48069,9 @@ pub const DB = struct {
         }
         const parent = plan.plan().generated_templates[ordinal];
         const wake: enrichment_types.GeneratedEnrichmentRef = .{ .kind = parent.kind, .index_name = parent.index_name, .artifact_name = parent.artifact_name, .embedding_name = parent.embedding_name, .doc_key = admission.page.document };
-        const sequence = try appendDerivedBatchRecordContextWithAdmissions(&ctx, .{ .generated_enrichment_refs = (&wake)[0..1] }, .{
+        return appendDerivedBatchRecordContextWithAdmissions(&ctx, .{ .generated_enrichment_refs = (&wake)[0..1] }, .{
             .unit_work = .{ .admission = admission, .root = self.root_incarnation, .plan_generation = plan.generation() },
         });
-        self.executor.notifySequence(sequence);
-        if (self.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
-        return sequence;
     }
 
     /// Retire only receiver-verified work; callback submission is not an ack.
@@ -73413,10 +73422,12 @@ fn appendDerivedBatchRecordContextWithAdmissions(ctx: *const BatchExecutionConte
     releaseReplicationMutationShared(&replication_mutation);
     try deferred_replication_gates.waitForDurabilityAndAuthority(ctx.replication_write_gate);
     try effect.clear(ctx);
-    if (work != null) {
-        // Maintenance can append after the last foreground notification. Wake
-        // the consumer only after the request and its dispatch marker are
-        // durable; queue admission alone never credits producer completion.
+    if (work != null or unit_work != null) {
+        // Root and unit dispatch both append replay after foreground writes
+        // can have stopped. A retry after the last census may produce no
+        // artifact at all. Wake projections at the durable request boundary
+        // so they can verify and cross that metadata-only tail themselves.
+        ctx.executor.notifySequence(sequence);
         if (ctx.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
     }
     if (marker) |*m| if (!m.follower) {
@@ -175493,7 +175504,17 @@ test "db ordered artifact inventory producer dispatch is durable and never compl
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/producer-dispatch", .{tmp.sub_path});
     defer alloc.free(path);
-    const options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+    var runtime = try background_runtime_mod.BackendRuntimeHandle.init(alloc, .{ .backend = .io_threaded });
+    defer runtime.deinit();
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .backend_runtime = runtime.ptr(),
+        .executor = .{ .backend = .manual },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    };
     var expected_sequence: u64 = 0;
     var expected_dispatch_sequence: u64 = 0;
     for (0..2) |pass| {
@@ -175524,6 +175545,9 @@ test "db ordered artifact inventory producer dispatch is durable and never compl
                 break :blk active;
             };
             const before = db.core.store.lastReplaySequence(0);
+            // Observe notifications without running a projection or allowing a
+            // subsequent write to conceal a missed metadata-only replay tail.
+            try db.executor.addWorker("observer", .{ .name = "observer", .kind = .dense_vector }, before);
             {
                 // A catalog race must not leave either a journal request or
                 // a dispatch marker. The next valid pass must still admit it.
@@ -175564,6 +175588,7 @@ test "db ordered artifact inventory producer dispatch is durable and never compl
             expected_sequence = db.core.store.lastReplaySequence(0);
             expected_dispatch_sequence = expected_sequence;
             try std.testing.expect(expected_sequence > before);
+            try std.testing.expectEqual(expected_sequence - before, db.executor.snapshotStats().max_replay_lag_sequences);
             try std.testing.expectEqual(expected_sequence, db.enrichment_runtime.?.stats().target_sequence);
         }
         _ = try db.advanceArtifactProducerWorkPage();
@@ -175590,6 +175615,8 @@ test "db ordered artifact inventory producer dispatch is durable and never compl
             try std.testing.expect(try db.advanceArtifactProducerWorkPage());
             const retried_sequence = db.core.store.lastReplaySequence(0);
             try std.testing.expect(retried_sequence > expected_sequence);
+            try std.testing.expectEqual(retried_sequence - db.executor.appliedSequence("observer").?, db.executor.snapshotStats().max_replay_lag_sequences);
+            db.executor.removeWorker("observer");
             try std.testing.expectEqual(retried_sequence, db.enrichment_runtime.?.stats().target_sequence);
             expected_sequence = retried_sequence;
             var read = try db.core.store.beginReadTxn();
