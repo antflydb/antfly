@@ -4255,6 +4255,86 @@ to 2,153 and 1,752 / 2,148 to 2,261; A4B 3,121 to 3,202 / 3,283 to
 3,328 and 2,955 to 2,969 / 3,329 to 3,389. Test: "a tower lead frame is
 cancelled once unless the tower takes it".
 
+### Between the image tower and the prefill frame, 2026-12-24
+
+**Completion order.** A queue reports its command buffers complete in
+the order they were committed: in the ReleaseFast trace the token
+lookup's buffer ran on the device from 691.0 to 692.4 ms and was
+reported done at 697.652, directly after the tower's last frames
+(697.639 and 697.647). Any command buffer waited for behind the tower's
+deferred frame therefore holds the host until the tower ends.
+
+**Built and dropped: the embedding rows without a wait, and a frame
+streamed at its submit.** With the lookup, the scale and the row copy
+committed and kept as unwaited uploads are (a runtime setting the media
+prompt turned on while a deferred frame was in flight; the copy's host
+shortcut refused while such a buffer was pending), all three are
+committed 7 ms before the tower ends instead of the last two after it,
+and the prefill frame is committed 0.4 ms sooner (147.48 ms after the
+request's first command buffer against 147.88). The request does not
+move: E2B's image request is 424.0 and 424.0 with it and 424.0 and
+423.0 without, E4B's 692.0 and 693.0 against 692.0 and 693.0. The frame
+timeline says why. The tower's last frame is waited for 1.4 ms after
+its commit, right after the three buffers and before the prefill frame
+is begun (the prefill frame begins 0.13 ms after the tower is reported
+done), so the prefill frame is still encoded after the tower. A second
+change, which handed a frame's encoded commands to the queue before its
+submit waited for a deferred frame ahead of it, never ran on this path
+for the same reason. A first design that encoded the three operations
+into a frame lent to the prefill stage gave wrong tokens on E2B and E4B:
+their media prefill runs in the gated executor's prepared frame, which
+does not take over a frame that is already open. Neither change is in
+the tree.
+
+**What is left.** 1.85 ms of idle device between the tower and the
+prefill frame: 0.13 ms from the wait's return to the frame's begin,
+0.75 ms encoding it, and 0.9 ms between its commit and its first
+kernel. The wait is taken where the media preparation hands over to the
+prefill; a probe placed after the preparation returns still sees the
+deferred frame, and the next frame begun finds it gone. The caller of
+that wait was not identified; the quiesce between one stage's operation
+and the next is the candidate, and closing the gap then means a frame in
+flight crossing that boundary, which the operation contract rules out
+today. The 5.3 ms of PNG decode, resize
+and patch rows ahead of the first command buffer has no device work to
+overlap with: the tower's first frame needs the patch rows, and the
+resize and the PNG filters are
+already vector code (`zig/lib/image/src/processing.zig`). Only a second
+host thread for the decode would overlap it; that was not built.
+
+**The rows.** HTTP round trips (ms, median of 20 after three warm-ups,
+one server at a time in the order before, tower frames only, after,
+llama.cpp, llama.cpp, after, tower frames only, before; load average
+0.5 to 1.5; one ReleaseFast build with the dropped change in it,
+"before" being all three switches at 0 and "tower frames only" being the
+tree as committed). llama.cpp was in its fast state; the host ran every
+row about 4% slower than on 2026-12-23, llama.cpp's included.
+
+| Request | Before | Tower frames only | With the dropped change | llama.cpp |
+|---------|--------|-------------------|-------------------------|-----------|
+| E2B, image | 428.0, 429.0 | 424.0, 423.0 | 424.0, 424.0 | 423.5, 423.0 |
+| E4B, image | 695.5, 698.0 | 692.0, 693.0 | 692.0, 693.0 | 685.0, 685.0 |
+| A4B, image | 986.5, 987.0 | 985.0, 961.5 | 986.0, 985.0 | 1,064.0, 1,064.0 |
+| E2B, 21 tokens | 421.0, 424.0 | | 423.0, 424.0 | 473.0, 473.0 |
+| E4B, 21 tokens | 812.0, 814.0 | | 814.0, 816.0 | 779.0, 779.0 |
+| A4B, 25 tokens | 693.0, 693.0 | | 691.0, 690.0 | 696.0, 695.0 |
+
+A second pass of the whole table agreed within 2 ms on every row but
+one (A4B's image request with the tower frames only, 986.0 and 986.0).
+E2B's image request is level with llama.cpp and E4B's is 1% behind;
+E4B's short request is 4% behind on its decode step. Ids are the same in
+every arm on each row, and before and with the dropped change on the
+3,483-token and 1,070-token prompts and on a video request (a 7-second clip, 614 prompt tokens on E2B and E4B
+and 618 on A4B, three requests each; A4B's second request differs from
+its first and third in the same way in both arms). The video batches are
+the other caller of a chained tower whose rows stay on the device.
+Footprint after the image phase and peak (MB): E2B 705 to 706 / 1,467
+to 1,589 before and 748 / 1,372 to 1,379 with the tower frames; E4B
+1,213 to 1,214 / 1,609 to 1,617 and 1,222 to 1,225 / 1,735 to 1,747;
+A4B 1,056 to 1,059 / 1,211 to 1,214 and 1,066 to 1,071 / 1,225. Test:
+"a tower's tail frame is submitted behind the layer in flight and waited
+for where no wait can be deferred".
+
 ## Whisper sizes against whisper.cpp and PyTorch on Metal, 2026-12-24
 
 One M4 Max (36 GB, shared; load average 0.6 to 5.5 while timing),
@@ -4555,10 +4635,12 @@ is listed only so nobody re-derives it.
   E2B's image request by stage. The tile lost one long prompt of 13
   against llama.cpp and stays opt-in, and the tower's first and last
   frames gave back 4.8 ms of the idle device, which makes E2B's image
-  request level with llama.cpp; the 2.8 ms between the tower and the
-  prefill frame and the host's 5.3 ms ahead of it are what is left (see
-  The F32 tile against llama.cpp, the eight-row pair and the image
-  tower's frames).
+  request level with llama.cpp; 1.85 ms between the tower and the
+  prefill frame, held by the wait where the media preparation hands over
+  to the prefill, and the host's 5.3 ms ahead of the tower are what is
+  left (see The F32 tile against llama.cpp, the eight-row pair and the
+  image tower's frames, and Between the image tower and the prefill
+  frame).
 - **Resident models.** Qwen4's single-token decode runs through a plan
   (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
   request registers its step with `CudaCompute` and the plan calls its 42
