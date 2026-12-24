@@ -6287,4 +6287,17 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     try std.testing.expectEqual(protocol.batch_context_artifact_output_binding_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
     request.record_context_artifact_audience = true;
     try std.testing.expectEqual(protocol.batch_context_artifact_audience_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    request.bind_context_artifact_output = false;
+    request.record_context_artifact_audience = false;
+    const preserved =
+        \\{"type":"document_extraction","config":{"ocr":{"content_aware":true,"preserve_from":"units_v1"}}}
+    ;
+    const migrating = try catalog.serializeCatalog(a, &.{.{ .name = "literal", .kind = .asset, .source_field = "pdf", .producer_json = preserved }});
+    defer a.free(migrating);
+    request.artifact_catalog.?.binding.effect_protocol = try cache.effectProtocolFor(a, .{ .enrichments = migrating }, previous, 15);
+    try std.testing.expectEqual(inventory.retained_literal_protocol, request.artifact_catalog.?.binding.effect_protocol);
+    try std.testing.expectEqual(protocol.batch_retained_literal_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    try std.testing.expectEqual(@as(u16, 104), protocol.batch_retained_literal_protocol_version);
+    request.record_context_artifact_audience = true;
+    try std.testing.expectEqual(protocol.batch_context_artifact_audience_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
 }

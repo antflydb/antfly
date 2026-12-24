@@ -1123,6 +1123,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         fn requirePreparedEnrichmentCatalog(self: anytype, alloc: Allocator, packet: execution_resources.PreparedEnrichments, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
+            // Seed-effect packets have their own version. Apply the same
+            // catalog binding and key validation as for legacy packets.
             if (!packet.supportedVersion()) return error.VersionConflict;
             if (plan.artifact_catalogs) |catalogs| {
                 if (std.mem.eql(u8, &packet.catalog_digest, &catalogs.digest())) return;
@@ -1715,7 +1717,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const upstream = request.upstream_artifact_name;
                     const reads_inventory = precompute_mode == .all and request.kind == .asset and upstream.len != 0 and
                         (pinned.local_coverage.label_inputs.contains(upstream) or pinned.local_coverage.needsInventory(upstream));
-                    const precompute = !reads_inventory and try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
+                    // A synchronous replacement cannot verify the previous PDF publication
+                    // or replay human repairs. Let the ordered collector own these producers.
+                    const retained = request.kind == .asset and try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json);
+                    if (retained and precompute_mode == .direct) return error.CommitRequirementFailed;
+                    const precompute = !retained and !reads_inventory and try shouldPrecomputeGeneratedRequest(self, precompute_mode, request);
                     var reprocess_snapshot: @import("enrichment/document_extraction_completion.zig").Snapshot = .{};
                     var force_extraction = false;
                     const only_incomplete_assets = selection == .incomplete or selection == .needs_review or selection == .page_digests;
@@ -1736,6 +1742,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             };
                             defer if (manifest) |raw| alloc.free(raw);
                             if (manifest) |raw| reprocess_snapshot = try @import("enrichment/document_extraction_completion.zig").snapshot(alloc, raw);
+                            if (retained) try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(self, "core").*, request.doc_key, requestArtifactName(request), request.producer_json, reprocess_snapshot.generation, false);
                             if (selection == .page_digests) {
                                 if (!reprocess_snapshot.canRepairDigests()) return error.OcrResumeRequiresFullReprocess;
                             } else if (selection == .needs_review) {

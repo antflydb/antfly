@@ -411,6 +411,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) anyerror!void {
             self.preparation_context = opts.preparation_context;
             if (opts.preparation_context) |context| try context.check();
+            // Validate and resolve the original transform exactly once, in
+            // the engine that applies it. A substituted request has lost
+            // the transform paths that establish seed-only ownership.
+            if (comptime @import("../engine_selection.zig").enabled) {
+                prepared_row_allocator.captureIoDomain();
+                return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, incoming_req, profile, opts, generated_memo, prepared_row_allocator });
+            }
             var decoded_prepared = if (incoming_req.prepared_enrichments_json) |json|
                 try std.json.parseFromSlice(execution_resources.PreparedEnrichments, S.ownerField(self, "alloc").*, json, .{ .allocate = .alloc_always })
             else
@@ -424,7 +431,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (seeds_packet == (req.commit_requires == .direct_enrichments)) return error.InvalidBatchRequest;
                 // A transaction's seeds packet is consumed at its resolution.
                 if (seeds_packet and req.transaction != null) return error.InvalidBatchRequest;
+                if (!seeds_packet and packet.value.seed_only_documents.len != 0) return error.InvalidBatchRequest;
                 if (opts.transaction_resolution == null) {
+                    if (seeds_packet) try @import("artifact_seeds.zig").validateSeedOnlyDocuments(S.ownerField(self, "alloc").*, req, packet.value.seed_only_documents);
                     req.writes = packet.value.writes;
                     req.deletes = packet.value.deletes;
                     req.transforms = &.{};
@@ -433,10 +442,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
-            if (comptime @import("../engine_selection.zig").enabled) {
-                prepared_row_allocator.captureIoDomain();
-                return @import("antfly_source_root").antfly_sources.storage_engine.call("batchPrepared", .{ self, req, profile, opts, generated_memo, prepared_row_allocator });
-            }
             @setEvalBranchQuota(100_000);
             const maintenance_contract = @import("relational/indexes/maintenance_contract.zig");
             var maintenance_attempted = false;
@@ -2536,6 +2541,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         while (keys.next()) |key| preparation_alloc.free(key.*);
                         skipped.deinit(preparation_alloc);
                     }
+                    // A prepared seed-only transform also has a resolved
+                    // document intent. Retire its lock and commit its effects
+                    // without applying the literal row again in the manager.
+                    if (opts.transaction_resolution != null and relationalColumns(self) == null)
+                        try artifact_only.appendSlice(preparation_alloc, seed_only);
                     for (seed_only) |document| {
                         const store_key = try encodeStoreLookupKeyAlloc(self, preparation_alloc, document);
                         skipped.put(preparation_alloc, store_key, {}) catch |err| {

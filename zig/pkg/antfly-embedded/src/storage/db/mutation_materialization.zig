@@ -8601,13 +8601,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (seed.units) |page| {
                     const number = page.page_number.?;
                     if (number > page_count) return error.ArtifactSeedNotAccepted;
-                    if (page.page_bbox != null or page.review != null) {
+                    if (page.page_bbox != null or page.review != null or page.transcript != null) {
                         const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
                         defer alloc.free(id);
                         const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
                         defer alloc.free(unit_key);
-                        const bytes = (try S.ownerField(db, "core").*.getStoreValue(alloc, unit_key)) orelse return error.ArtifactSeedNotAccepted;
-                        defer alloc.free(bytes);
+                        // The physical row can outlive the selected extraction generation.
+                        // Pin the resolved page for validation, including reviews of legacy units.
+                        var unit_read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                        defer unit_read.abort();
+                        const bytes = try @import("artifact_extraction_generation.zig").readUnit(alloc, &unit_read, unit_key) orelse return error.ArtifactSeedNotAccepted;
+                        if (page.transcript) |edit| {
+                            if (!try @import("artifact_inventory.zig").Catalogs.requiresRetainedReplay(alloc, request.producer_json)) return error.ArtifactSeedNotAccepted;
+                            try @import("artifact_seed_chunks.zig").checkPublicationSlot(alloc, S.ownerField(db, "core").*, request.doc_key, artifact_name, request.producer_json, from_generation, true);
+                            if (!config.content_aware or !config.pinned_ocr_reader or config.ocr_mode != .auto or
+                                !(try completion.snapshot(alloc, existing_manifest.?)).complete() or
+                                !std.mem.eql(u8, published.?.pdf_sha256 orelse return error.ArtifactSeedNotAccepted, edit.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            try edit.validatePage(alloc, bytes, request.doc_key, artifact_name, id, source_url);
+                            continue;
+                        }
                         const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, quality: ?struct { version: u8, status: []const u8 } = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
                         defer page_header.deinit();
                         const header = page_header.value.provenance;

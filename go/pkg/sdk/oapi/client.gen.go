@@ -26371,6 +26371,9 @@ type DocumentExtractionOcrConfig struct {
 	// Mode `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page. `visual_descriptions` produces only generated visual descriptions in a separate PDF-only artifact. Requires explicit_only routing and an image-capable reader or generator. Omit prompt and OCR recovery options.
 	Mode DocumentExtractionOcrConfigMode `json:"mode,omitempty,omitzero"`
 
+	// PreserveFrom Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
+	PreserveFrom string `json:"preserve_from,omitempty,omitzero"`
+
 	// Prompt Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts.
 	Prompt string `json:"prompt,omitempty,omitzero"`
 
@@ -26385,6 +26388,9 @@ type DocumentExtractionOcrConfig struct {
 
 	// RecoveryModel Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
 	RecoveryModel string `json:"recovery_model,omitempty,omitzero"`
+
+	// RecoveryRender How PDF pages are rasterized for OCR.
+	RecoveryRender DocumentExtractionRenderConfig `json:"recovery_render,omitempty,omitzero"`
 
 	// Render How PDF pages are rasterized for OCR.
 	Render DocumentExtractionRenderConfig `json:"render,omitempty,omitzero"`

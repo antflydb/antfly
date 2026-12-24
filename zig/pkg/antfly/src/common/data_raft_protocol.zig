@@ -115,43 +115,44 @@ pub const batch_group_receiver_cut_protocol_version: u16 = 102;
 /// Ordered seed effects can include a bound origin, a mapped vote that
 /// outlives its mapping, a unit chunk seed or direct seed metadata.
 pub const batch_seed_effects_protocol_version: u16 = batch_group_receiver_cut_protocol_version + 1;
-/// Version 104 binds an ordered context artifact's exact bytes to its
+pub const batch_retained_literal_protocol_version: u16 = batch_seed_effects_protocol_version + 1;
+/// Version 105 binds an ordered context artifact's exact bytes to its
 /// lineage in the same write transaction.
-pub const batch_context_artifact_output_binding_protocol_version: u16 = 104;
-/// Version 105 retains the historical source audience alongside the output.
-pub const batch_context_artifact_audience_protocol_version: u16 = 105;
-/// Version 106 carries certified source audience memberships to merge receivers.
-pub const batch_merge_context_audience_protocol_version: u16 = 106;
-/// Version 107 negotiates retained audience capture and replays those effects.
-pub const batch_merge_context_audience_tail_protocol_version: u16 = 107;
-/// Version 108 imports unresolved context audiences with staged restore artifacts.
-pub const batch_restore_context_audience_protocol_version: u16 = 108;
-/// Version 109 admits verified table bindings while restoring audiences.
-pub const batch_restore_owner_audience_protocol_version: u16 = 109;
-/// Version 110 fences restored producers whose historical records are absent.
-pub const batch_restore_missing_audience_protocol_version: u16 = 110;
-/// Version 111 carries publication intents that recorded inherited audiences.
-pub const batch_inherited_context_audience_protocol_version: u16 = 111;
-/// Version 112 carries versioned artifact upload journal controls.
-pub const batch_artifact_standby_journal_protocol_version: u16 = 112;
-/// Version 113 carries an ordered abort of a specific marked graph upload.
-pub const batch_graph_publication_abort_protocol_version: u16 = 113;
-/// Version 114 carries journaled authority votes for generated graph transactions.
-pub const batch_graph_authority_journal_protocol_version: u16 = 114;
-/// Version 115 carries ordered terminal decisions for marked graph authorities.
-pub const batch_graph_authority_terminal_protocol_version: u16 = 115;
-/// Version 116 carries ordered receipt release for marked graph transactions.
-pub const batch_graph_receipt_release_protocol_version: u16 = 116;
-/// Version 117 binds the graph journal to a staged upload on its first write.
-pub const batch_graph_upload_journal_protocol_version: u16 = 117;
-/// Version 118 commits source-row evidence in a publication intent.
-pub const batch_context_row_evidence_protocol_version: u16 = 118;
-/// Version 119 retains exact inherited rows in a publication intent.
-pub const batch_context_inherited_rows_protocol_version: u16 = 119;
-/// Version 120 restores bound lineage through an authenticated owner mapping.
-pub const batch_restore_artifact_lineage_protocol_version: u16 = 120;
-/// Version 121 rebinds and validates complete filter-query membership on restore.
-pub const batch_restore_query_lineage_protocol_version: u16 = 121;
+pub const batch_context_artifact_output_binding_protocol_version: u16 = 105;
+/// Version 106 retains the historical source audience alongside the output.
+pub const batch_context_artifact_audience_protocol_version: u16 = 106;
+/// Version 107 carries certified source audience memberships to merge receivers.
+pub const batch_merge_context_audience_protocol_version: u16 = 107;
+/// Version 108 negotiates retained audience capture and replays those effects.
+pub const batch_merge_context_audience_tail_protocol_version: u16 = 108;
+/// Version 109 imports unresolved context audiences with staged restore artifacts.
+pub const batch_restore_context_audience_protocol_version: u16 = 109;
+/// Version 110 admits verified table bindings while restoring audiences.
+pub const batch_restore_owner_audience_protocol_version: u16 = 110;
+/// Version 111 fences restored producers whose historical records are absent.
+pub const batch_restore_missing_audience_protocol_version: u16 = 111;
+/// Version 112 carries publication intents that recorded inherited audiences.
+pub const batch_inherited_context_audience_protocol_version: u16 = 112;
+/// Version 113 carries versioned artifact upload journal controls.
+pub const batch_artifact_standby_journal_protocol_version: u16 = 113;
+/// Version 114 carries an ordered abort of a specific marked graph upload.
+pub const batch_graph_publication_abort_protocol_version: u16 = 114;
+/// Version 115 carries journaled authority votes for generated graph transactions.
+pub const batch_graph_authority_journal_protocol_version: u16 = 115;
+/// Version 116 carries ordered terminal decisions for marked graph authorities.
+pub const batch_graph_authority_terminal_protocol_version: u16 = 116;
+/// Version 117 carries ordered receipt release for marked graph transactions.
+pub const batch_graph_receipt_release_protocol_version: u16 = 117;
+/// Version 118 binds the graph journal to a staged upload on its first write.
+pub const batch_graph_upload_journal_protocol_version: u16 = 118;
+/// Version 119 commits source-row evidence in a publication intent.
+pub const batch_context_row_evidence_protocol_version: u16 = 119;
+/// Version 120 retains exact inherited rows in a publication intent.
+pub const batch_context_inherited_rows_protocol_version: u16 = 120;
+/// Version 121 restores bound lineage through an authenticated owner mapping.
+pub const batch_restore_artifact_lineage_protocol_version: u16 = 121;
+/// Version 122 rebinds and validates complete filter-query membership on restore.
+pub const batch_restore_query_lineage_protocol_version: u16 = 122;
 pub const batch_protocol_version: u16 = batch_restore_query_lineage_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
@@ -178,10 +179,10 @@ pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
     return null;
 }
 /// QuePaxa protected checkpoints can re-encrypt native runs under transfer keys.
-pub const quepaxa_portable_native_snapshot_protocol_version: u16 = 122;
+pub const quepaxa_portable_native_snapshot_protocol_version: u16 = 123;
 /// Raft native checkpoints rewrap the primary and frozen base under
 /// recipient-independent transfer keys. Only configured peers advertise it.
-pub const raft_portable_native_snapshot_protocol_version: u16 = 123;
+pub const raft_portable_native_snapshot_protocol_version: u16 = 124;
 pub const maximum_decodable_batch_protocol_version: u16 = raft_portable_native_snapshot_protocol_version;
 
 pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {
@@ -396,9 +397,9 @@ test "graph capability never treats the decoder ceiling as serving support" {
 
 test "upstream split finalization and draft artifact gates use distinct protocol versions" {
     const testing = @import("std").testing;
-    const earlier_draft_ceiling: u16 = 97;
     try testing.expectEqual(@as(u16, 80), batch_split_finalize_ack_protocol_version);
-    try testing.expect(batch_context_artifact_output_binding_protocol_version > earlier_draft_ceiling);
+    try testing.expectEqual(@as(u16, 104), batch_retained_literal_protocol_version);
+    try testing.expect(batch_context_artifact_output_binding_protocol_version > batch_retained_literal_protocol_version);
     try testing.expectEqual(batch_restore_query_lineage_protocol_version, batch_protocol_version);
 }
 /// Version 25 carries leader-planned LEANN records (`_leann_record`), which
