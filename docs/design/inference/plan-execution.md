@@ -3163,10 +3163,10 @@ image:
 
 | Model | Before, after long / peak | Now, after long / peak | Reference, after long / peak |
 |-------|---------------------------|------------------------|------------------------------|
-| Gemma 4 E2B Q4_0 | 1,690 / 2,242 | 1,160 to 1,408 / 1,702 | llama.cpp 1,478 / 1,582 |
-| Gemma 4 E4B Q4_0 | 6,079 / 6,524 | 1,759 to 1,976 / 2,348 | llama.cpp 1,587 / 1,894 |
-| Gemma 4 26B A4B Q4_0 | 2,925 / 4,223 | 2,924 / 4,287 | llama.cpp 3,065 / 3,661 |
-| Whisper small | 1,076 / 1,422 | 717 to 868 / 1,058 | whisper.cpp 703 to 849 / 849 |
+| Gemma 4 E2B Q4_0 | 1,690 / 2,242 | 1,151 to 1,403 / 1,773 | llama.cpp 1,478 / 1,582 |
+| Gemma 4 E4B Q4_0 | 6,079 / 6,524 | 1,728 to 1,976 / 2,354 | llama.cpp 1,587 / 1,894 |
+| Gemma 4 26B A4B Q4_0 | 2,925 / 4,223 | 2,924 to 3,161 / 3,354 | llama.cpp 3,065 / 3,667 |
+| Whisper small | 1,076 / 1,422 | 717 to 867 / 1,040 | whisper.cpp 703 to 849 / 849 |
 | EmbeddingGemma 2 | 1,057 to 1,199 / 2,273 | 1,049 to 1,052 / 2,272 | PyTorch MPS 6,851 (text), 4,559 (image) |
 | GLiNER2.5 | 1,046 to 1,051 / 1,283 | 1,046 to 1,196 / 1,294 | PyTorch MPS 1,964 / 2,633 |
 | Parakeet | 2,627 / 3,034 | 2,629 to 2,741 / 3,019 | PyTorch MPS 6,585 |
@@ -3177,23 +3177,32 @@ image:
 For the models without a long prompt the column is the footprint after
 their largest request (512 tokens x 32, 180 s of audio, a full page);
 the same figure moves by up to 150 MB between runs of one binary.
-EmbeddingGemma 2 holds 1,822 after an image. A4B's peak is after the image phase (4,003 to 4,242 against 3,446 to
-3,661 for llama.cpp). The A4B rows were taken with
-`--process-memory-budget-mb 30000`, which a second long request needed
-then and no longer does.
+EmbeddingGemma 2 holds 1,822 after an image. The Gemma 4 and Whisper
+"now" figures are the branch at c6fa362806, which also carries later
+decode and vision changes; the build before the three changes dated
+2026-12-24 below (ad21121b23) reads E2B 1,176 to 1,403 / 1,779, E4B
+1,700 to 1,984 / 2,359, A4B 2,928 / 4,291 and Whisper 718 to 872 /
+1,066 on the same night. Each peak is the process's after the image
+phase; after the long prompt alone it is 1,672 to 1,681 (E2B), 2,261 to
+2,275 (E4B) and 3,236 to 3,253 (A4B). A4B holds 2,962 to 3,200 after an
+image against 3,457 for llama.cpp; it held 3,964 to 4,243. The A4B rows
+were taken with `--process-memory-budget-mb 30000`, which a second long
+request needed then and no longer does.
 
 A range in the Gemma 4 and Whisper rows is one build read at different
 moments: the system keeps 136 to 232 MB of released Metal memory
 counted against the process ("reclaimable" in `footprint`) for a while,
 and whisper.cpp and llama.cpp show the same step. Whisper small now
-holds what whisper.cpp holds, and its peak is 25% above whisper.cpp's
-instead of 46%. The peak is the first request: the 12 cross-attention
-key and value planes (106 MiB as float32; whisper.cpp keeps them as
-float16), the self-attention planes (31 MiB), the encoder frame's
-scratch (108 MiB, still held by the frame while the decoder is set up),
-and the 40 MiB of encoder projection weights that the first frame packs
-and releases. E4B's prefill peak is 24% above llama.cpp's instead of
-29%, and E2B's 8%.
+holds what whisper.cpp holds, and its peak is 22% above whisper.cpp's
+instead of 46%. Every request now reaches the same owned-buffer peak,
+192 MiB above the 586 MiB the model holds: the 12 cross-attention key
+and value planes (106 MiB as float32; whisper.cpp keeps them as
+float16), the self-attention planes (31 MiB), and the encoder frame's
+scratch (53 MiB: two 17.6 MiB FFN buffers, two of 4.4 and one of 8.8,
+still held by the frame while the decoder is set up). The first request
+no longer adds the 40 MiB of encoder projection weights that its first
+frame packed. E4B's peak is 24% above llama.cpp's and E2B's 12%; A4B's
+is under llama.cpp's.
 
 Under the automatic memory policy the second long A4B request was
 refused (`pressure=live_host`, HTTP 503). Live-host admission took the
@@ -3263,6 +3272,26 @@ against 298.0, 297.0; E4B long 2388.5, 2446.5 and 2393.0, 2451.0 against
 model in the first table, and the CLI's token ids at 400, 1,000 and
 3,000 prompt tokens on E2B and E4B.
 
+The three changes dated 2026-12-24 below were timed the same way against
+ad21121b23 (load average 2 to 8, 18 once). Before, now and reference,
+both passes: Whisper 5 s 103.0, 104.0 and 102.5, 102.0 against 108.0,
+108.0; 30 s 267.0, 267.0 and 267.0, 266.0 against 297.5, 298.0; A4B
+short 648.0, 656.0 and 644.5, 651.0 against 662.5, 679.5; A4B long
+3567.5, 3576.5 and 3568.0, 3582.0 against 3520.0, 3428.0; A4B image
+967.0, 970.0 and 963.0, 970.0 against 1060.5, 1049.5; E4B short 780.0,
+766.5 and 767.0, 766.0 against 741.0, 735.0; E4B long 2410.5, 2377.0 and
+2375.0, 2376.0 against 2415.0, 2409.5; E4B image 688.0, 675.0 and 675.0,
+674.0 against 664.0, 664.0; E2B short 397.0, 402.5 and 397.0, 402.0
+against 446.0, 446.0; E2B long 924.0, 911.0 and 913.5, 911.0 against
+945.0, 948.5; E2B image 417.0, 415.0 and 416.0, 416.0 against 409.0,
+413.5. The responses are byte-identical on every row of every model in
+the first table, and the CLI's token ids at 400, 1,000 and 3,000 prompt
+tokens on E2B and E4B. An earlier A4B pass ran while the host was short
+of memory: the build before was refused (503) and this one ran at half
+speed with one short response of thirteen hashing differently; the
+repeat above and two separate runs of each build agree on every
+response.
+
 What changed:
 
 - **The tiled Q4_0 projection reads the mapped weights.** A long Gemma 4
@@ -3311,6 +3340,32 @@ What changed:
 - **Prefill scratch is reserved for the widest attention.** Sized by the
   first local layer, the first global layer of a chunk replaced eight
   slots (156 MiB on E4B), five of them still held by earlier commands.
+- **A4B's vision tower reads its BF16 matrices from the mapped file**
+  (2026-12-24). The provider-kept projector slots took a private
+  snapshot of every source-bound BF16 matrix: 81 FFN matrices of 9.5 MiB
+  and 108 attention matrices of 2.5 MiB, about 1,040 MiB after the first
+  image. A tensor in a GGUF file is not page-aligned, so the slot's
+  buffer is a second mapping (`mach_vm_remap`) of the pages that hold
+  the matrix and every dense-slot bind takes the slot's offset into it;
+  the slot outlives the caller's own mapping. A matrix whose offset is
+  not a multiple of 16 bytes, or whose pages cannot be shared, is
+  copied as before, as is any matrix that is not in a file mapping.
+  `ANTFLY_METAL_DISABLE_MAPPED_BF16_LINEARS=1` restores the copies. The
+  first image after load takes 1,034 ms instead of 4,481. E2B and E4B
+  load their vision weights per request and do not take this path. The
+  load lease still charges the projector's file bytes.
+- **Graph plan slots above 8 MiB keep a sixteenth of the request**
+  (2026-12-24), not 8 MiB. A buffer that any command has used is charged
+  whole, headroom included. The CLI's peak on the 3,000-token prompt
+  falls from 2,048 to 1,982 MB (E4B) and 1,446 to 1,382 (E2B); the
+  server's peak after the 3,482-token prompt, whose second chunk is
+  smaller, does not move (2,261 to 2,275 against 2,269 to 2,296).
+- **Whisper's encoder Q/K/V packs are made at load** (2026-12-24). The
+  first frame made them while it still held the member buffers, so the
+  first request carried both (40 MiB). A pack made outside a frame is
+  copied by its own command buffer and the members become views of it
+  before any request (`ANTFLY_METAL_DISABLE_LOAD_TIME_QKV_PACKS=1` leaves
+  it to the first frame). Peak 1,059 to 1,066 becomes 1,025 to 1,040.
 - `ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=<n>` logs every owned buffer
   of at least n MiB with its purpose and the running total, its release,
   and the index of a graph plan slot when one is allocated or grown.
@@ -3322,7 +3377,8 @@ scratch between frames (`ANTFLY_METAL_FRAME_SCRATCH_RETAIN_MB=256` and
 `512`: E4B 2,426 and 2,356 against 2,346, E2B 1,758 and 1,709 against
 1,702), waiting for Whisper's encoder before the decoder is set up
 (`ANTFLY_WHISPER_METAL_DISABLE_DEFERRED_ENCODER_WAIT=1`: 4 ms slower on
-the 5 s clip for 6 to 37 MB), and Whisper without packs
+the 5 s clip for 6 to 37 MB; with the packs made at load, 9 ms slower
+for 1,017 to 1,030 against 1,025 to 1,040), and Whisper without packs
 (`ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV=0`: three times slower).
 
 The prefill chunk is the remaining Gemma 4 peak. The CLI on the
@@ -3342,9 +3398,11 @@ What a 2,048-row chunk holds, from the buffer trace on E4B: 1,152 MiB of
 graph plan slots (910 on E2B), six of them intermediate-width at 80 MiB
 (slots 13 and 21 to 25); three per-layer vector buffers of 84 MiB; and
 about 130 MiB of other per-chunk tensors. The slots stay after the
-request and the rest is released when the chunk ends. Which slots a
-chunk writes was not measured: a private buffer's untouched pages are
-not in the footprint.
+request and the rest is released when the chunk ends. A private buffer
+that any command has used is charged whole and one that none has used is
+not charged at all: with each slot's residency read after the prefill,
+the chunk uses slots 6 to 9, 11 to 13 and 17 to 24 (776 MiB with their
+headroom then) and never touches slots 0 to 5, 10, 14 to 16 and 25.
 
 ## Whole requests for Gemma 4 against llama.cpp on Metal, 2026-12-23
 
@@ -3576,24 +3634,26 @@ What is left:
 
 - **Memory on Metal against the references** (see Process memory
   against the reference runtimes on Metal):
-  - Gemma 4's prefill peak is 24% (E4B) and 8% (E2B) above llama.cpp's
-    with one prompt served; a 1,024-row chunk closes it for 30 ms and 9
-    ms of prefill, which would put both long rows behind llama.cpp. The
-    chunk's working set is led by six intermediate-width plan slots and
-    three per-layer vector buffers; fewer of either needs kernels that
-    write in place or fused.
-  - Whisper small's peak is 1,058 MB against 849 for whisper.cpp. The
-    first request holds float32 cross-attention planes (106 MiB), the
-    encoder frame's scratch (108 MiB) while the decoder is set up, and
-    the encoder projection weights its first frame packs (40 MiB; the
-    decoder's packs are made at load and add nothing).
-  - Gemma 4 A4B holds 4,003 to 4,242 MB after an image against 3,446 to
-    3,661 for llama.cpp with one prompt served. The image request adds
-    1,048 MiB of owned buffers: 770 MiB is model-cache weights it loads
-    (81 private buffers of 9.5 MiB, each uploaded through a staging
-    copy; the vision tower by their timing), and the rest is
-    unclassified buffers still held after it. Reading those weights from
-    the mapped file instead is not done.
+  - Gemma 4's peak is 24% (E4B) and 12% (E2B) above llama.cpp's with
+    one prompt served; a 1,024-row chunk closes the prefill part for 30
+    ms and 9 ms of prefill, which would put both long rows behind
+    llama.cpp. The chunk's working set is led by the intermediate-width
+    plan slots it uses (13 and 21 to 24) and three per-layer vector
+    buffers; fewer of either needs kernels that write in place or fused
+    (a row-wise RMS norm written over its input, for the vectors).
+  - Whisper small's peak is 1,025 to 1,040 MB against 849 for
+    whisper.cpp. Each request holds float32 cross-attention planes (106
+    MiB) and the encoder frame's scratch (53 MiB) while the decoder is
+    set up. Float16 cross-attention planes (53 MiB less) are not done,
+    not even as a switch: the planes are float32 parameters of the dense
+    decoder schedule that Florence shares, and its attention kernels
+    have no float16 key and value operand. The decoder's 432 MiB of
+    float32 projection weights are private copies of the checkpoint;
+    every matrix in the safetensors file starts 8 bytes past a multiple
+    of 16, so reading them in place needs kernels that accept that
+    offset or a checkpoint re-packed at pull.
+  - The load lease still charges A4B's projector its file bytes, though
+    its matrices are now read from the mapping.
   - A generation run is credited the Metal runtime's retained KV planes
     and plan slots only while no other run of the model is admitted, so
     long requests queued behind one another are each still charged in
