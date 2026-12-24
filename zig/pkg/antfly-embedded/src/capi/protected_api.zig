@@ -276,10 +276,18 @@ fn inventoryFiles(root: *h.Handle, name: []const u8, secret: []const u8, out: *B
 pub fn antfly_db_protected_verify_retired_file(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, generation_suffix: Slice) callconv(.c) Code {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_verify_retired_file), .{ .name = "antfly_db_protected_verify_retired_file" }), .{ ptr, name, operator_secret, generation_suffix });
-    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes() }, verifyRetiredFile);
+    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes(), null }, verifyRetiredFile);
 }
 
-fn verifyRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suffix: []const u8) !void {
+pub fn antfly_db_protected_retired_key_dependencies(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, generation_suffix: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_retired_key_dependencies), .{ .name = "antfly_db_protected_retired_key_dependencies" }), .{ ptr, name, operator_secret, generation_suffix, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes(), out }, verifyRetiredFile);
+}
+
+fn verifyRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suffix: []const u8, out: ?*Buffer) !void {
     if (!h.liteOpenModeCanWrite(root.open_mode)) return error.ReadOnly;
     const authority = root.protected_authority orelse return error.Forbidden;
     try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
@@ -287,7 +295,15 @@ fn verifyRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suff
     try catalog.loadCatalog(root);
     const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
     const record = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
-    try protected.verifyRetiredGeneration(root, id, record.value, version, secret);
+    var report = @import("../storage/lite/protected_documents.zig").DependencyReport{ .allocator = std.heap.c_allocator };
+    // Hold the result until the reservation fence and final path identity
+    // have also been verified. A failed verification cannot publish bytes.
+    errdefer if (report.bytes) |bytes| report.allocator.free(bytes);
+    try protected.verifyRetiredGeneration(root, id, record.value, version, secret, if (out != null) &report else null);
+    if (out) |target| {
+        const bytes = report.bytes orelse return error.SourceFileChanged;
+        target.* = .{ .ptr = bytes.ptr, .len = bytes.len };
+    }
 }
 
 pub fn antfly_db_protected_reclaim_retired_file(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, generation_suffix: Slice, envelope_sha256: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
@@ -433,7 +449,7 @@ fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_select_decrypted_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_pending_migrations", "antfly_db_protected_cancel_plaintext_copy" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_select_decrypted_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_retired_key_dependencies", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_pending_migrations", "antfly_db_protected_cancel_plaintext_copy" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

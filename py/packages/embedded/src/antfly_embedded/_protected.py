@@ -38,6 +38,8 @@ def protected_call(
     wipe = getattr(root._lib, "antfly_buffer_free_zero", None)
     if function is None and operation == "protected_select_decrypted_json":
         raise errors.UnsupportedError(message="This native library does not support decrypted SQL on protected tables")
+    if function is None and operation == "protected_retired_key_dependencies":
+        raise errors.UnsupportedError(message="This native library does not report retired key dependencies")
     if function is None or wipe is None:
         raise errors.UnsupportedError(message="This native library does not expose named protected tables")
     handle = root._acquire()
@@ -64,6 +66,21 @@ def protected_call(
         for owner in owners:
             ctypes.memset(owner, 0, ctypes.sizeof(owner))
         root._release()
+
+
+def _key_dependency_report(result: bytes | None, include_descriptors: bool) -> dict:
+    report = decode_json_response(result, False) if result else None
+    if not isinstance(report, dict):
+        raise RuntimeError("native library did not report managed key dependencies")
+    if include_descriptors:
+        descriptors = report.get("key_dependencies")
+        if not isinstance(descriptors, dict) or not all(
+            isinstance(descriptors.get(k), dict) for k in ("file", "field")
+        ):
+            raise RuntimeError("native library did not report managed key descriptors")
+    else:
+        report.pop("key_dependencies", None)
+    return report
 
 
 class ProtectedTable:
@@ -245,16 +262,21 @@ class ProtectedTable:
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
         (result,) = protected_call(self._root, "protected_key_dependencies", self._name, operator_secret, outputs=1)
-        report = decode_json_response(result, False)
-        if include_descriptors:
-            descriptors = report.get("key_dependencies")
-            if not isinstance(descriptors, dict) or not all(
-                isinstance(descriptors.get(k), dict) for k in ("file", "field")
-            ):
-                raise RuntimeError("native library did not report managed key descriptors")
-        else:
-            report.pop("key_dependencies", None)
-        return report
+        return _key_dependency_report(result, include_descriptors)
+
+    def retired_key_dependencies(self, version: str | None, *, operator_secret: bytes) -> dict:
+        """Authenticate a retained generation and return its file and field key descriptors.
+
+        Pass a version from file_inventory(), using None for the original unsuffixed file.
+        Both historical wrapping keys must be available.
+        """
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        suffix = b"" if version is None else encode_text(version)
+        (result,) = protected_call(
+            self._root, "protected_retired_key_dependencies", self._name, operator_secret, suffix, outputs=1
+        )
+        return _key_dependency_report(result, include_descriptors=True)
 
     def file_inventory(self, *, operator_secret: bytes) -> dict:
         """Reconcile this table's catalog generations with local directory entries."""

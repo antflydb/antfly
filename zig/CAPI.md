@@ -760,6 +760,15 @@ envelope with its cutover digest when present. Python exposes this as
 `table.verify_retired_file(version, operator_secret=secret)`, where
 `version=None` selects the original file.
 
+`antfly_db_protected_retired_key_dependencies` takes the same arguments
+and a final `antfly_buffer *out_json`. It performs those checks and returns
+the same descriptor schema as `antfly_db_protected_key_dependencies` for
+that exact retained file. Free the result with `antfly_buffer_free`. Use
+`table.retired_key_dependencies(version, operator_secret=secret)` in Python.
+Both historical wrapping keys are required. A missing or reclaimed
+generation cannot supply a descriptor. An envelope rewrap can preserve
+the file ID, so keep the inventory suffix with the report.
+
 `antfly_db_protected_reclaim_retired_file` removes one idle, recorded
 predecessor. Supply the same suffix, operator secret and the raw 32-byte
 file envelope digest recorded at cutover. Only a cancelled file rewrap

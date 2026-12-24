@@ -77,3 +77,13 @@ def test_decrypted_select_never_falls_back_to_public_sql(monkeypatch: pytest.Mon
             table.select("proof", "SELECT * FROM reports", decrypt=True)
         with pytest.raises(TypeError, match="decrypt must be a bool"):
             table.select("proof", "SELECT * FROM reports", decrypt="false")  # type: ignore[arg-type]
+
+
+def test_retired_dependencies_never_fall_back_to_active_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    lib = _LibraryWithout("antfly_db_protected_retired_key_dependencies")
+    _ffi._configure(lib)  # type: ignore[arg-type]
+    assert lib.antfly_db_protected_key_dependencies.argtypes is not None
+    monkeypatch.setattr(lib, "antfly_db_close", lambda handle: None)
+    monkeypatch.setattr(_ffi, "get_lib", lambda: lib)
+    with Database(1) as db, pytest.raises(errors.UnsupportedError, match="retired key dependencies"):
+        db.protected_table("reports").retired_key_dependencies(None, operator_secret=bytes(32))

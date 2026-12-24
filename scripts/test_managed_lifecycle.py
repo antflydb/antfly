@@ -374,6 +374,14 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="cleanup unverified"):
             advance(db, cancelled, tmp_path / "aborted", operator_secret=secret)
     assert candidate_path.read_bytes() == candidate_bytes
+    recovered = managed.inspect(tmp_path / "db", options, secret)
+    (abandoned,) = recovered["tables"]["docs"]["retired"]
+    assert abandoned["role"] == "cancelled" and abandoned["presence"] == "file"
+    for role in ("file", "field"):
+        assert (
+            abandoned["key_dependencies"][role]["key_reference"]
+            == abandoned[role + "_wrapping_key_id"]
+        )
     candidate_path.unlink()
     rotate = dict(rotation(), expected_file_id=staged["file_id"])
     with monkeypatch.context() as patch:
@@ -1162,6 +1170,40 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
             digest = (
                 digest.encode() if isinstance(digest, str) else bytes(digest)
             ).hex()
+        inspection = managed_lifecycle.run(
+            [
+                "--directory",
+                str(tmp_path / row["directory"]),
+                "--directory-owner",
+                row["directory_owner"],
+                "--directory-keyring",
+                str(tmp_path / "directory"),
+                "--operator-secret-file",
+                str(tmp_path / row["operator_secret"]),
+                "--options",
+                str(tmp_path / "options"),
+                "inspect",
+                "--ordinary-table",
+                "ordinary",
+            ]
+        )
+        inspected = inspection["tables"]["docs"]
+        predecessor = next(
+            item for item in inspected["retired"] if item["version"] is None
+        )
+        assert (
+            predecessor["file_id"]
+            != current["file_id"]
+            == inspected["active"]["file_id"]
+        )
+        prior = predecessor["key_dependencies"]
+        active = inspected["active"]["key_dependencies"]
+        assert prior["kind"] == ("relational" if i and relational else "document")
+        assert prior["primary_binding"] == active["primary_binding"]
+        for role in ("file", "field"):
+            assert prior[role]["key_reference"] == "old"
+            assert active[role]["key_reference"] == "new"
+            assert prior[role]["member"] != active[role]["member"]
         for kind in ("recover", "retire"):
             plan = dict(
                 operation=kind,

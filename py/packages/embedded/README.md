@@ -446,6 +446,26 @@ With `raw=True`, the result is the JSON response as bytes. Treat either
 result as plaintext. A native library without decrypted SQL support
 raises `UnsupportedError` if you request it.
 
+### Inspecting retained encryption keys
+
+After a rotation, use the version from the table's file inventory to inspect a
+retained generation. The original unsuffixed file has version `None`.
+
+```python
+table = db.protected_table("reports")
+inventory = table.file_inventory(operator_secret=secret)
+for generation in inventory["file_generations"]:
+    if generation["role"] == "retired" and generation["presence"] == "file":
+        report = table.retired_key_dependencies(generation["version"], operator_secret=secret)
+        descriptors = report["key_dependencies"]
+```
+
+The report includes authenticated file and field descriptors, just like
+`table.key_dependencies(operator_secret=secret, include_descriptors=True)`
+for the active generation. Keep both historical wrapping keys available for
+verification. A missing or unverifiable predecessor cannot establish that a
+key is safe to retire.
+
 ## Cypher and SQL graph composition
 
 `graph_catalog_json`, `cypher_json`, and `graph_write_status` expose durable named graphs, Cypher queries and mutations, and

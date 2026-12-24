@@ -293,6 +293,22 @@ impl ProtectedTable<'_> {
         })
     }
 
+    /// Authenticate a retained generation and report its file and field key
+    /// descriptors in the same format as [`Self::key_dependencies_json`].
+    /// Pass the version from [`Self::file_inventory_json`] or an empty suffix
+    /// for the original generation. Both historical keys must be available.
+    pub fn retired_key_dependencies_json(&self, secret: &[u8], suffix: &str) -> Result<Vec<u8>> {
+        self.db.read_buffer(|h, out| unsafe {
+            sys::antfly_db_protected_retired_key_dependencies(
+                h,
+                self.name(),
+                slice(secret),
+                slice(suffix.as_bytes()),
+                out,
+            )
+        })
+    }
+
     /// Reconcile the writer's recorded generations with files on disk.
     pub fn file_inventory_json(&self, secret: &[u8]) -> Result<Vec<u8>> {
         self.db.read_buffer(|h, out| unsafe {

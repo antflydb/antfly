@@ -326,6 +326,16 @@ fn field_rekey_resumes_and_reclaims_only_the_pinned_predecessor() {
                 changed
             );
         }
+        let predecessor = parse(&table.key_dependencies_json(SECRET).unwrap());
+        assert_eq!(
+            predecessor["key_dependencies"]["file"]["key_reference"],
+            "key"
+        );
+        assert_eq!(
+            predecessor["key_dependencies"]["field"]["key_reference"],
+            "next"
+        );
+        assert!(table.retired_key_dependencies_json(SECRET, "").is_err());
         let request = json!({
             "operation_id":"1234567890abcdef1234567890abcdef", "expected_file_id":id,
             "file_key_id":"next","field_key_id":"next","max_rows":1
@@ -352,6 +362,11 @@ fn field_rekey_resumes_and_reclaims_only_the_pinned_predecessor() {
             .expect("bounded rotation did not finish");
         assert_eq!(completed["rows_copied"], 3);
         assert_ne!(completed["file_id"].as_str().unwrap(), id);
+        assert!(table.retired_key_dependencies_json(&[0; 32], "").is_err());
+        assert_eq!(
+            parse(&table.retired_key_dependencies_json(SECRET, "").unwrap()),
+            predecessor
+        );
         table.verify_retired_file(SECRET, "").unwrap();
         assert!(
             table
@@ -375,6 +390,7 @@ fn field_rekey_resumes_and_reclaims_only_the_pinned_predecessor() {
                 ),
                 removed
             );
+            assert!(table.retired_key_dependencies_json(SECRET, "").is_err());
         }
         db.close().unwrap();
 
@@ -393,6 +409,66 @@ fn field_rekey_resumes_and_reclaims_only_the_pinned_predecessor() {
                 "protected"
             );
         }
+    });
+}
+
+#[test]
+fn retired_dependencies_follow_the_physical_version_across_file_rewraps() {
+    fixture(|root| {
+        let db = open(root);
+        db.create_table_json("reports", SCHEMA).unwrap();
+        let table = db.protected_table("reports");
+        let write = grant(
+            &parse(&table.policy_json().unwrap()),
+            "write",
+            &["writer"],
+            false,
+            None,
+        );
+        table
+            .put(&write, "item", br#"{"notes":"protected","n":1}"#, &[])
+            .unwrap();
+        let original = parse(&table.key_dependencies_json(SECRET).unwrap());
+        table
+            .rewrap_key_json(SECRET, br#"{"scope":"file","key_id":"next"}"#)
+            .unwrap();
+        let next = parse(&table.key_dependencies_json(SECRET).unwrap());
+        assert_eq!(original["file_id"], next["file_id"]);
+        assert_ne!(
+            original["file_wrapping_key_id"],
+            next["file_wrapping_key_id"]
+        );
+        let inventory = parse(&table.file_inventory_json(SECRET).unwrap());
+        let active = inventory["file_generations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["role"] == "active")
+            .unwrap();
+        let version = active["version"].as_str().unwrap();
+        assert!(
+            table
+                .retired_key_dependencies_json(SECRET, version)
+                .is_err()
+        );
+        table
+            .rewrap_key_json(SECRET, br#"{"scope":"file","key_id":"key"}"#)
+            .unwrap();
+        db.close().unwrap();
+
+        let db = open(root);
+        let table = db.protected_table("reports");
+        for (suffix, expected) in [("", original), (version, next)] {
+            assert_eq!(
+                parse(&table.retired_key_dependencies_json(SECRET, suffix).unwrap()),
+                expected
+            );
+        }
+        assert!(
+            table
+                .retired_key_dependencies_json(SECRET, "invalid")
+                .is_err()
+        );
     });
 }
 

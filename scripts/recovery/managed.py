@@ -184,8 +184,20 @@ def _collect(name, table, secret, reclaimed):
         # cancellation record survives cleanup. If still present, count both keys.
         digest = None if cancelled else _binary(keys["file_envelope_sha256"]).hex()
         proof = None
+        details = {}
         if entry["presence"] == "file":
-            table.verify_retired_file(v, **auth)
+            report = table.retired_key_dependencies(v, **auth)
+            if (
+                report["file_id"] != _binary(keys["file_id"]).hex()
+                or report["policy_id"] != active["policy_id"]
+                or any(
+                    report[field] != keys[field]
+                    for field in ("file_wrapping_key_id", "field_wrapping_key_id")
+                )
+            ):
+                raise ValueError("retained generation differs from signed cutover")
+            details = {field: report[field] for field in MANAGED_CIPHERS}
+            details["key_dependencies"] = report["key_dependencies"]
         elif entry["presence"] == "missing":
             if not cancelled:
                 proof = reclaimed.pop((name, v, digest), None)
@@ -205,6 +217,7 @@ def _collect(name, table, secret, reclaimed):
                 file_id=_binary(keys["file_id"]).hex(),
                 file_wrapping_key_id=keys["file_wrapping_key_id"],
                 field_wrapping_key_id=keys["field_wrapping_key_id"],
+                **details,
             )
         )
     if previous or len(current) != 1:
@@ -308,7 +321,15 @@ def _components(directory, receipt):
             if file in tracked:
                 raise ValueError("duplicate managed file")
             tracked.add(file)
+            pair = descriptors[name]
             if not live:
+                if item["presence"] == "missing" and (
+                    "key_dependencies" in item
+                    or any(k in item for k in MANAGED_CIPHERS)
+                ):
+                    raise ValueError(
+                        "absent predecessor cannot report authenticated envelopes"
+                    )
                 cancelled = item["role"] == "cancelled"
                 if item["role"] not in ("retired", "cancelled") or not ID.fullmatch(
                     item["file_id"]
@@ -330,6 +351,19 @@ def _components(directory, receipt):
                     continue
                 if item["presence"] != "file":
                     raise ValueError("invalid retired file")
+                # A file rewrap may preserve the file ID across generations.
+                # Authenticate each pair independently, then bind it to the
+                # table owner. Never substitute the active wrapper records.
+                if any(item.get(k) != "aes256-gcm" for k in MANAGED_CIPHERS):
+                    raise ValueError("invalid retained cipher suite")
+                pair = managed_descriptors([dict(item, table=name)], required=True)[
+                    name
+                ]
+                if any(
+                    item["key_dependencies"][k] != active["key_dependencies"][k]
+                    for k in ("kind", "primary_binding")
+                ):
+                    raise ValueError("retained generation owner changed")
             files.add(file)
             components = tuple(
                 KeyDependency(
@@ -338,7 +372,7 @@ def _components(directory, receipt):
                     item[role + "_wrapping_key_id"],
                     member=file,
                     ciphers=frozenset(["aes256-gcm"]),
-                    envelope=descriptors[name][role] if live else None,
+                    envelope=pair[role],
                 )
                 for role in ("file", "field")
             )

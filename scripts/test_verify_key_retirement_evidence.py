@@ -12720,7 +12720,45 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
         for d in old["dependencies"]
         if d.get("format") == "managed_directory"
     } == {"active", "retired"}
-    digest = doc["tables"]["reports"]["retired"][0]["envelope_sha256"]
+    resources = {
+        item["resource"]["state"]: item
+        for item in manifest_scopes(result)["local"]["resources"]
+        if item["resource"].get("format") == "managed_directory"
+    }
+    assert resources.keys() == {"active", "retired"}
+    original = doc["tables"]["reports"]["retired"][0]
+    assert resources["active"]["resource"]["file_id"] == original["file_id"]
+    for state, item in resources.items():
+        envelopes = {c["role"]: c["envelope"] for c in item["components"]}
+        assert envelopes["file"]["key_reference"] == (
+            "old" if state == "retired" else "next"
+        )
+        assert envelopes["field"]["key_reference"] == "old"
+        assert all(e["recovery"] == "cold_reopen_and_read" for e in envelopes.values())
+    # An independent pin on a receipt cannot repair an incomplete pair or
+    # make a successor wrapper describe the predecessor it replaced.
+    pinned = local["managed_directories"][0]
+    saved_receipt = receipt.read_bytes()
+    for fault in ("omit", "substitute", "cipher", "field"):
+        changed = deepcopy(doc)
+        prior = changed["tables"]["reports"]["retired"][0]
+        if fault == "omit":
+            del prior["key_dependencies"]
+        elif fault == "substitute":
+            prior["key_dependencies"] = changed["tables"]["reports"]["active"][
+                "key_dependencies"
+            ]
+        elif fault == "cipher":
+            prior["field_value_cipher"] = "unknown"
+        else:
+            prior["key_dependencies"]["field"]["member"] = "ee" * 32
+        raw = json.dumps(changed).encode()
+        receipt.write_bytes(raw)
+        pinned["sha256"] = hashlib.sha256(raw).hexdigest()
+        assert check()["status"] == evidence.UNVERIFIED
+    receipt.write_bytes(saved_receipt)
+    pinned["sha256"] = hashlib.sha256(saved_receipt).hexdigest()
+    digest = original["envelope_sha256"]
     with af.open(path, storage=af.Storage.DIRECTORY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
@@ -12783,6 +12821,7 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
         with pytest.raises(ValueError, match="reclaim evidence changed"):
             publish(*proof)
     restored = publish(*proof)
+    assert "key_dependencies" not in restored["tables"]["reports"]["retired"][0]
     assert (
         restored["tables"]["reports"]["retired"][0]["reclaim_plan_sha256"]
         == completed["plan_sha256"]

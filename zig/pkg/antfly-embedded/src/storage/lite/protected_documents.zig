@@ -35,6 +35,11 @@ const salt_len = FileCipher.salt_len;
 const field_overhead = salt_len + Cipher.tag_length;
 const max_document = 256 * 1024;
 
+pub const DependencyReport = struct {
+    allocator: A,
+    bytes: ?[]u8 = null,
+};
+
 pub const GenerationKeyDependencies = struct {
     file_id: [16]u8,
     file_cipher: @import("file_cipher.zig").Suite,
@@ -2097,6 +2102,10 @@ pub const Table = opaque {
         var verified: record.KeyDependency = undefined;
         const field = try s.authenticatedFieldRecordWithDependency(&verified);
         defer s.alloc.free(field);
+        return dependencyJson(a, s, &generation, verified);
+    }
+
+    fn dependencyJson(a: A, s: *State, generation: *const @import("native.zig").GenerationKey, verified: record.KeyDependency) ![]u8 {
         // Both file layers and the field record are already authenticated.
         // Read their metadata without another provider call.
         const protection = try FileProtection.fromAuthenticated(generation.envelope);
@@ -2151,7 +2160,7 @@ pub const Table = opaque {
         };
     }
 
-    pub fn verifyGenerationKeyDependencies(self: *Table, operator_secret: []const u8, expected: GenerationKeyDependencies) !std.Io.File.Stat {
+    pub fn verifyGenerationKeyDependencies(self: *Table, operator_secret: []const u8, expected: GenerationKeyDependencies, report: ?*DependencyReport) !std.Io.File.Stat {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
         s.mutex.lockUncancelable(s.io);
@@ -2166,9 +2175,11 @@ pub const Table = opaque {
             std.crypto.hash.sha2.Sha256.hash(generation.envelope, &actual, .{});
             if (!std.crypto.timing_safe.eql([32]u8, recorded, actual)) return error.SourceFileChanged;
         }
-        const field = try s.authenticatedFieldRecord();
+        var verified: record.KeyDependency = undefined;
+        const field = try s.authenticatedFieldRecordWithDependency(&verified);
         defer s.alloc.free(field);
-        if (!std.mem.eql(u8, (try record.decode(field)).key_id, expected.field_wrapping_key_id)) return error.SourceFileChanged;
+        if (!std.mem.eql(u8, verified.key_id, expected.field_wrapping_key_id)) return error.SourceFileChanged;
+        if (report) |out| out.bytes = try dependencyJson(out.allocator, s, &generation, verified);
         return s.connection.backend.native_docstore.?.file.file.stat(s.io);
     }
 
@@ -2573,8 +2584,8 @@ pub const ColumnTable = opaque {
         return self.table().generationKeyDependencies(a, operator_secret);
     }
 
-    pub fn verifyGenerationKeyDependencies(self: *ColumnTable, operator_secret: []const u8, expected: GenerationKeyDependencies) !std.Io.File.Stat {
-        return self.table().verifyGenerationKeyDependencies(operator_secret, expected);
+    pub fn verifyGenerationKeyDependencies(self: *ColumnTable, operator_secret: []const u8, expected: GenerationKeyDependencies, report: ?*DependencyReport) !std.Io.File.Stat {
+        return self.table().verifyGenerationKeyDependencies(operator_secret, expected, report);
     }
 
     pub fn signedEnrollment(self: *ColumnTable, operator_secret: []const u8) !EnrollmentReceipt {

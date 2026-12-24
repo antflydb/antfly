@@ -46,6 +46,15 @@ func (t *ProtectedTable) KeyDependenciesJSON(operatorSecret []byte) ([]byte, err
 	})
 }
 
+// RetiredKeyDependenciesJSON authenticates a retained generation and reports
+// its file and field key descriptors in the same format as KeyDependenciesJSON.
+// Pass the generation suffix from FileInventoryJSON, or "" for the original file.
+func (t *ProtectedTable) RetiredKeyDependenciesJSON(operatorSecret []byte, suffix string) ([]byte, error) {
+	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_protected_retired_key_dependencies(db, name, secret, borrowInput([]byte(suffix)), out)
+	})
+}
+
 // FileInventoryJSON compares catalog generations to local files on the writer.
 func (t *ProtectedTable) FileInventoryJSON(operatorSecret []byte) ([]byte, error) {
 	return t.operatorJSON(operatorSecret, func(db *C.antfly_db, name, secret C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {

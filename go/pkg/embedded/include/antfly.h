@@ -753,6 +753,9 @@ antfly_error_code antfly_db_protected_select_decrypted_json(antfly_db *db, antfl
 antfly_error_code antfly_db_protected_key_dependencies(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_buffer *out_json);
 /* Compare the writer's managed table catalog with its local file entries. */
 antfly_error_code antfly_db_protected_inventory_files(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_buffer *out_json);
+/* Authenticate a retained generation against its signed cutover record and
+ * report file and field descriptors. An empty suffix selects the original file. */
+antfly_error_code antfly_db_protected_retired_key_dependencies(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice generation_suffix, antfly_buffer *out_json);
 /* Verify one recorded predecessor. An empty suffix selects the original file. */
 antfly_error_code antfly_db_protected_verify_retired_file(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice generation_suffix);
 /* Remove an authenticated predecessor if it is idle. Pass the raw 32-byte

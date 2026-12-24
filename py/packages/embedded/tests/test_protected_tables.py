@@ -1386,6 +1386,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
                 table.rewrap_key(scope, "new", operator_secret=secret)
             deploy(scope, "old", ["old", "new"])
             if scope == "file":
+                first_report = table.key_dependencies(operator_secret=secret, include_descriptors=True)
                 deploy("field", "old", ["old"])
             assert table.rewrap_key(scope, "new", operator_secret=secret)
             if scope == "file":
@@ -1430,6 +1431,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
+        second_report = table.key_dependencies(operator_secret=secret, include_descriptors=True)
         assert table.rewrap_key("file", "old", operator_secret=secret)
         assert table.key_dependencies(operator_secret=secret) == {
             **expected,
@@ -1449,6 +1451,12 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         active = _policy_hex(table.policy()["file_rotation"]["version"])
         previous = _policy_hex(second["version"])
         table.verify_retired_file(None, operator_secret=secret)
+        assert table.retired_key_dependencies(None, operator_secret=secret) == first_report
+        for version in (previous, active):
+            with pytest.raises(af.errors.AntflyError):
+                table.retired_key_dependencies(version, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.retired_key_dependencies(None, operator_secret=secrets.token_bytes(32))
         with pytest.raises(af.errors.AntflyError):
             table.verify_retired_file(previous, operator_secret=secret)
         with pytest.raises(af.errors.AntflyError):
@@ -1457,7 +1465,10 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             table.verify_retired_file(None, operator_secret=secrets.token_bytes(32))
         deploy("file", "old", ["old", "new"])
         table.verify_retired_file(previous, operator_secret=secret)
+        assert table.retired_key_dependencies(previous, operator_secret=secret) == second_report
         deploy("field", "old", ["old"])
+        with pytest.raises(af.errors.AntflyError):
+            table.retired_key_dependencies(None, operator_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             table.verify_retired_file(None, operator_secret=secret)
         deploy("field", "new", ["new"])
@@ -1475,6 +1486,8 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         shutil.copyfile(files / f"{prefix}-{active}.aflite", first_path)
         with pytest.raises(af.errors.AntflyError):
             table.verify_retired_file(None, operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.retired_key_dependencies(None, operator_secret=secret)
         first_path.unlink()
         expected_inventory = {
             "table_id": int(prefix),
@@ -1516,6 +1529,8 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
                 assert first_path.exists()
         assert table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
         assert not first_path.exists()
+        with pytest.raises(af.errors.AntflyError):
+            table.retired_key_dependencies(None, operator_secret=secret)
         assert not table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
         assert table.policy()["retired_generations"]["files"] == [first, second]
         assert table.file_inventory(operator_secret=secret)["file_generations"][1]["presence"] == "missing"
@@ -1660,6 +1675,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
             assert public == {"patient": {"visits": 1}}
         db.backup_to_file(prior_archive, keyring=archive_key, tables=["reports"])
         original = table.key_dependencies(operator_secret=secret)
+        original_report = table.key_dependencies(operator_secret=secret, include_descriptors=True)
         assert original["file_cipher"] == (file_cipher or "aes256-gcm")
         request = dict(
             operation_id=secrets.token_hex(16),
@@ -1772,6 +1788,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         assert predecessor["keys"]["file_wrapping_key_id"] == "old"
         assert predecessor["keys"]["field_wrapping_key_id"] == "old"
         table.verify_retired_file(None, operator_secret=secret)
+        assert table.retired_key_dependencies(None, operator_secret=secret) == original_report
         db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
 
     deploy("new", ["new"])

@@ -1003,6 +1003,13 @@ unsafe extern "C" {
         operator_secret: antfly_slice,
         out_json: *mut antfly_buffer,
     ) -> antfly_error_code;
+    pub fn antfly_db_protected_retired_key_dependencies(
+        db: *mut antfly_db,
+        table_name: antfly_slice,
+        operator_secret: antfly_slice,
+        generation_suffix: antfly_slice,
+        out_json: *mut antfly_buffer,
+    ) -> antfly_error_code;
     pub fn antfly_db_protected_inventory_files(
         db: *mut antfly_db,
         table_name: antfly_slice,

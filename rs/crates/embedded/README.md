@@ -45,7 +45,12 @@ for temporary access. They erase native buffers when the callback exits.
 Erase any plaintext copies you retain.
 
 The trusted host can stage and publish verified plaintext copies, rewrap
-keys, resume field rekeying and reclaim verified retired files. See
+keys, resume field rekeying and reclaim verified retired files. Use
+`key_dependencies_json` for the active generation. For each retained file
+listed by `file_inventory_json`, pass its version to
+`retired_key_dependencies_json` with the operator secret. Use an empty
+string for the original file's null version. The report authenticates
+the historical file and field keys before returning their descriptors. See
 [the integration tests](tests/protected.rs) for the request formats.
 
 ## Example

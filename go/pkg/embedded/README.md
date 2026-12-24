@@ -307,7 +307,10 @@ reopen. Table references retain the root DB and name only.
 Operators can stage a detached plaintext copy with `StagePlaintextJSON`,
 list pending copies with `PendingProtectedMigrationsJSON` and resume publication
 with `MigratePlaintextJSON` using the same schema and trusted source digest.
-Use `KeyDependenciesJSON` and `FileInventoryJSON` to inspect rotation.
+Use `KeyDependenciesJSON` for the active generation. For each retained
+file listed by `FileInventoryJSON`, call `RetiredKeyDependenciesJSON` with
+its version suffix (`""` for the original file). This authenticates both
+historical envelopes and reports the keys needed to recover that generation.
 `RewrapKeyJSON` changes a wrapping key. For data-key replacement, repeat
 `RekeyFieldJSON` with stable operation and source file IDs until complete.
 Verify retained files before cleanup. Reclaim an idle predecessor only after

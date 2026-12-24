@@ -167,13 +167,13 @@ fn generationVersion(stem: []const u8, name: []const u8) ?GenerationVersion {
 
 /// Verify the exact retired path and the dependency record signed at cutover.
 /// Historical files can use either authenticated enrollment layout.
-pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, secret: []const u8) !void {
+pub fn verifyRetiredGeneration(handle: *h.Handle, id: u64, protection: catalog.Protection, version: ?GenerationVersion, secret: []const u8, report: ?*values.DependencyReport) !void {
     const authority = handle.protected_authority orelse return error.Forbidden;
     const cfg = try authority.config(protection);
     const retired = try findRetiredGeneration(protection, version);
     const path = try generationPath(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, id, version);
     defer handle.alloc.free(path);
-    _ = try verifiedRetiredPath(handle.alloc, authority.io.io(), path, cfg, protection.relational_schema, retired, secret);
+    _ = try verifiedRetiredPath(handle.alloc, authority.io.io(), path, cfg, protection.relational_schema, retired, secret, report);
 }
 
 fn findRetiredGeneration(protection: catalog.Protection, version: ?GenerationVersion) !catalog.RetiredGeneration {
@@ -217,14 +217,14 @@ fn reclaimAuthorizedGeneration(handle: *h.Handle, id: u64, protection: catalog.P
         try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
         return false;
     }
-    const verified = try verifiedRetiredPath(a, io, path, cfg, protection.relational_schema, file, secret);
+    const verified = try verifiedRetiredPath(a, io, path, cfg, protection.relational_schema, file, secret, null);
     try native.reclaimRetiredDataFile(a, io, path, verified);
     return true;
 }
 
 const native = @import("../storage/lite/native.zig");
 
-fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, schema: ?[]const u8, file: catalog.RetiredGeneration, secret: []const u8) !std.Io.File.Stat {
+fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, schema: ?[]const u8, file: catalog.RetiredGeneration, secret: []const u8, report: ?*values.DependencyReport) !std.Io.File.Stat {
     const initial = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     if (initial.kind != .file) return error.SourceFileChanged;
     const keys = file.keys;
@@ -245,7 +245,7 @@ fn verifiedRetiredPath(a: A, io: std.Io, path: []const u8, base: values.Config, 
     defer owner.close();
     const opened = switch (owner) {
         inline else => |table| verified: {
-            const stat = try table.verifyGenerationKeyDependencies(secret, keys);
+            const stat = try table.verifyGenerationKeyDependencies(secret, keys, report);
             if (file.cancelled_rewrap) try table.fieldRekeyFence(secret, file.version orelse return error.InvalidProtectedFieldPolicy, .verify);
             break :verified stat;
         },

@@ -150,6 +150,9 @@ func TestProtectedFieldRotation(t *testing.T) {
 	if _, err := table.KeyDependenciesJSON(make([]byte, 32)); err == nil {
 		t.Fatal("wrong operator admitted")
 	}
+	if _, err := table.RetiredKeyDependenciesJSON(secret, ""); err == nil {
+		t.Fatal("active file accepted as a predecessor")
+	}
 	before, err := table.KeyDependenciesJSON(secret)
 	if err != nil {
 		t.Fatal(err)
@@ -217,6 +220,33 @@ func TestProtectedFieldRotation(t *testing.T) {
 	if err := table.VerifyRetiredFile(secret, ""); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := table.RetiredKeyDependenciesJSON(make([]byte, 32), ""); err == nil {
+		t.Fatal("wrong operator admitted for retired dependencies")
+	}
+	if _, err := table.RetiredKeyDependenciesJSON(secret, strings.Repeat("a", 32)); err == nil {
+		t.Fatal("unrecorded generation accepted")
+	}
+	retained, err := table.RetiredKeyDependenciesJSON(secret, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type descriptor struct {
+		Reference string `json:"key_reference"`
+	}
+	var historical struct {
+		ID   string `json:"file_id"`
+		Keys struct {
+			File  descriptor `json:"file"`
+			Field descriptor `json:"field"`
+		} `json:"key_dependencies"`
+	}
+	if err := json.Unmarshal(retained, &historical); err != nil {
+		t.Fatal(err)
+	}
+	// The predecessor had already rewrapped the field key when the file rotated.
+	if historical.ID != current.ID || historical.Keys.File.Reference != "key" || historical.Keys.Field.Reference != "next" {
+		t.Fatal("retained descriptors do not match the generation at cutover")
+	}
 	if _, err := table.ReclaimRetiredFileJSON(secret, "", make([]byte, 32)); err == nil {
 		t.Fatal("unverified reclaim accepted")
 	}
@@ -254,6 +284,9 @@ func TestProtectedFieldRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, table = open()
+	if _, err := table.RetiredKeyDependenciesJSON(secret, ""); err == nil {
+		t.Fatal("reported dependencies for a reclaimed file")
+	}
 	grant := protectedProof(t, table, secret, "read", false, "reader", "doctor")
 	row, _, err := table.Get(grant, "c", true)
 	if err != nil || !bytes.Contains(row, []byte("protected")) {

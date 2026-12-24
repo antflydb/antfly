@@ -13647,6 +13647,17 @@ and refuses stale success if the successor changed or a reclaimed file
 returned. Cancelled candidates have a separate signed catalog record.
 A candidate still on disk counts against both wrapping keys until cleanup.
 
+For each present predecessor or cancelled candidate, the inspector requests
+`retired_key_dependencies` from the embedded SDK. One native verification
+authenticates the file and field envelopes, checks the signed key IDs and
+file identity and produces both descriptors. The fleet manifest associates
+each pair with its physical filename and generation. A rewrap can preserve
+the file ID across generations while changing only one wrapping key.
+Reconciliation checks the original table binding, both key references and
+the cipher for each layer. Reinspect existing stores with a matching SDK
+and library before using a receipt that lacks retained descriptors.
+A missing generation must not claim freshly authenticated envelope details.
+
 For a mixed directory, include both directory mount flags and repeat
 `--ordinary-table NAME` for every ordinary named table. Pin the same names
 in the `ordinary_tables` array alongside `tables` in the fleet entry.
