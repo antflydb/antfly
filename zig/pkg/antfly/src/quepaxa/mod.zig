@@ -15,7 +15,7 @@
 
 //! Antfly host adapters for the QuePaxa library.
 const std = @import("std");
-const transport = @import("../raft/transport/mod.zig");
+const transport = @import("../common/http/mod.zig");
 
 /// Replica startup must unwind its WAL and projection if transport setup fails.
 pub fn initPeerExecutor(executor: *transport.StdHttpExecutor, alloc: std.mem.Allocator, frame_limit: usize) !void {

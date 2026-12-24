@@ -18,7 +18,7 @@ const std = @import("std");
 const httpx = @import("httpx");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const time = @import("antfly_platform").time;
-const transport = @import("../raft/transport/mod.zig");
+const PeerListener = @import("../quepaxa/httpx_runtime.zig").Runtime;
 const auth = @import("../api/internal_service_auth.zig");
 const routes = @import("http_server.zig");
 const lifecycle = @import("../common/runtime_lifecycle.zig");
@@ -89,7 +89,7 @@ pub const ServiceAuth = struct {
                 std.mem.eql(u8, ctx.request.uri.query orelse "", "rewrite=true");
             if (public_routes.isPrivacyControlPath(path) or schema_rewrite or public_routes.isRestoreWorkerPath(path) or public_routes.isAgentCatalogPath(path)) {
                 if (!restore.available(restore.ptr)) {
-                    const common = @import("../raft/transport/http_common.zig");
+                    const common = @import("antfly_local_sources").common_http_http_common;
                     if (public_routes.isPrivacyControlPath(path)) {
                         // No handler ran. The gateway can safely try another
                         // voter even for a non-idempotent scan submission.
@@ -143,7 +143,7 @@ pub fn Server(comptime voters: usize) type {
         registration: @import("node_operations.zig").RegistrationBackend,
         http_server: httpx.Server,
         admin_listener: httpx.ListenerTask,
-        peer_listener: transport.HttpxRuntime,
+        peer_listener: PeerListener,
         service_auth: ServiceAuth,
         ready: std.atomic.Value(bool) = .init(false),
         stopping: std.atomic.Value(bool) = .init(false),
@@ -207,7 +207,7 @@ pub fn Server(comptime voters: usize) type {
             try self.admin.registerTableDefinitionMutations(&self.http_server);
             try self.admin.registerTableTopologyMutations(&self.http_server);
             if (credentials.restore) |restore| try restore.register(restore.ptr, &self.http_server);
-            self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
+            self.peer_listener = try PeerListener.startBounded(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
             errdefer self.peer_listener.deinitWithTimeout(0) catch {};
             self.admin_listener = httpx.ListenerTask.init(&self.http_server);
             try self.admin_listener.start();

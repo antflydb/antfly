@@ -266,7 +266,7 @@ pub fn Archive(comptime Replica: type) type {
             a.destroy(self);
         }
 
-        pub fn open(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8, node: u64, catalog: CatalogIdentity, peer: Peer.Config, executor: @import("../raft/transport/mod.zig").RequestExecutor) !?*Self {
+        pub fn open(a: std.mem.Allocator, io: std.Io, root: []const u8, name: []const u8, node: u64, catalog: CatalogIdentity, peer: Peer.Config, executor: @import("../common/http/mod.zig").RequestExecutor) !?*Self {
             const base = try catalogPath(a, root, catalog);
             defer a.free(base);
             const path = try std.fs.path.join(a, &.{ base, name });
@@ -314,7 +314,7 @@ pub fn Archive(comptime Replica: type) type {
 
         /// Recover a sealed predecessor whose server stopped before retiring its
         /// live mount. The active catalog supplies both the cut and the plan digest.
-        pub fn publishRetired(a: std.mem.Allocator, io: std.Io, root: []const u8, source: []const u8, catalog: CatalogIdentity, config: Log.Config, cut: qp.membership.Anchor, plan_digest: [32]u8, peer_config: Peer.Config, transport: @import("../raft/transport/mod.zig").RequestExecutor, name_buf: []u8) !?[]const u8 {
+        pub fn publishRetired(a: std.mem.Allocator, io: std.Io, root: []const u8, source: []const u8, catalog: CatalogIdentity, config: Log.Config, cut: qp.membership.Anchor, plan_digest: [32]u8, peer_config: Peer.Config, transport: @import("../common/http/mod.zig").RequestExecutor, name_buf: []u8) !?[]const u8 {
             const parent = std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(source) orelse ".", .{}) catch |err| switch (err) {
                 error.FileNotFound => return null,
                 else => return err,

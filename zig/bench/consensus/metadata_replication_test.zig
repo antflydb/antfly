@@ -3254,6 +3254,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer transport.deinit();
     {
         const peer = &servers[0].?.peer_listener;
+        try std.testing.expectEqual(@as(u32, 32), peer.stats().max_connections);
         var socket = try @import("httpx").Socket.connect(peer.server.boundAddress().?, io);
         defer socket.close();
         try socket.setRecvTimeout(5000);
@@ -5515,4 +5516,42 @@ test "QuePaxa metadata ownership refreshes publication races without reusing a p
     group = .{ .failures = &.{ error.PrefixChanged, error.PrefixChanged, error.PrefixChanged } };
     try std.testing.expectError(error.PrefixChanged, coordinator.step(&group, 2));
     try std.testing.expectEqual(@as(usize, 3), group.reads);
+}
+
+test "QuePaxa HTTP shared peer listener preserves the Raft route and headers" {
+    const t = antfly.raft.transport;
+    const Probe = struct {
+        fn execute(_: *anyopaque, _: std.mem.Allocator, req: t.HttpRequest) !t.HttpResponse {
+            if (std.mem.eql(u8, req.uri, t.Routes.quepaxa_peer)) return .{ .status = 202 };
+            if (!std.mem.eql(u8, req.uri, t.Routes.raft_batch)) return .{ .status = 404 };
+            if (!std.mem.eql(u8, req.header("x-antfly-raft-group-id") orelse "", "17") or
+                !std.mem.eql(u8, req.header("x-antfly-raft-term") orelse "", "9") or
+                !std.mem.eql(u8, req.header("x-antfly-raft-from-node-id") orelse "", "1") or
+                !std.mem.eql(u8, req.header("x-antfly-raft-to-node-id") orelse "", "2")) return .{ .status = 400 };
+            return .{ .status = 200 };
+        }
+    };
+    var probe: Probe = .{};
+    var listener = try t.HttpxRuntime.start(a, std.testing.io, .{ .ptr = &probe, .vtable = &.{ .execute = Probe.execute } });
+    defer listener.deinit();
+    var client = t.StdHttpExecutor.init(a, .{ .request_timeout_ms = 5000 });
+    defer client.deinit();
+    var wire: t.AbsoluteHttpExecutor = .{ .alloc = a, .base_uri = listener.base_uri, .inner = client.executor() };
+    var raft = try wire.executor().execute(a, .{
+        .method = .POST,
+        .uri = t.Routes.raft_batch,
+        .headers = &.{
+            .{ .name = "x-antfly-raft-group-id", .value = "17" },
+            .{ .name = "x-antfly-raft-term", .value = "9" },
+            .{ .name = "x-antfly-raft-from-node-id", .value = "1" },
+            .{ .name = "x-antfly-raft-to-node-id", .value = "2" },
+        },
+    });
+    defer raft.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), raft.status);
+    var peer = try wire.executor().execute(a, .{ .method = .POST, .uri = t.Routes.quepaxa_peer });
+    defer peer.deinit(a);
+    try std.testing.expectEqual(@as(u16, 202), peer.status);
+    try std.testing.expectEqual(@as(u64, 2), listener.requestCount());
+    try std.testing.expectEqual(@as(u32, 32), listener.stats().max_connections);
 }
