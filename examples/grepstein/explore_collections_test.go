@@ -409,6 +409,11 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 		t.Fatal("missing valid full-page review")
 	}
 	full.Recovery.Calls = 2
+	crop.Recovery.Calls = 2
+	if full.reviewCandidates() == nil || crop.reviewCandidates() != nil {
+		t.Fatal("second call must restore the original full-page frame")
+	}
+	full.Recovery.Calls = 3
 	if full.reviewCandidates() != nil {
 		t.Fatal("accepted multiple full-page invocations")
 	}

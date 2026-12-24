@@ -81,7 +81,7 @@ type reviewCandidates struct {
 
 func (g pageGeometry) reviewCandidates() *reviewCandidates {
 	receipt := g.Recovery
-	plain := receipt.Route == "quality_retry" && receipt.Calls == 1
+	plain := receipt.Route == "quality_retry" && receipt.Calls <= 2
 	if (!plain && receipt.Route != "detected") || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
 		return nil
 	}
@@ -93,6 +93,11 @@ func (g pageGeometry) reviewCandidates() *reviewCandidates {
 		return nil
 	}
 	if fmt.Sprintf("%x", sha256.Sum256([]byte(page.Reader))) != receipt.ModelHash {
+		return nil
+	}
+	// A contextual retry follows one rejected detail. Only the original
+	// full-page frame can supply a suggestion on that second call.
+	if plain && (len(page.Items) != 1 || receipt.Calls == 2 && page.Items[0].Detail != nil) {
 		return nil
 	}
 	for _, item := range page.Items {

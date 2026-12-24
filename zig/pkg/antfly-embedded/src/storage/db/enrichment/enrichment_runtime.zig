@@ -27130,6 +27130,29 @@ test "content aware OCR limits the final photo and detector route only" {
 /// The original render wave has released its leases before recovery starts.
 /// Hold one admitted page, run its bounded crops serially, and commit the
 /// replacement only after the complete set corroborates the retained text.
+// A tightly cropped photograph can look like a figure to a reader that
+// transcribes the label with the surrounding page in view. Only retry an
+// inconclusive localized read. Never override an identifier disagreement,
+// retry a provider failure here, or publish the alternate as literal text.
+fn needsPageContext(localized: bool, result: RegionRecoveryOutcome, calls: u8, limit: u8) bool {
+    if (!localized or calls != 1 or limit < 2) return false;
+    return switch (result) {
+        .generated_description, .empty_band_result, .footer_echo, .unchanged_text => true,
+        else => false,
+    };
+}
+
+test "content aware OCR bounds contextual recovery to an inconclusive label crop" {
+    try std.testing.expect(needsPageContext(true, .generated_description, 1, 2));
+    try std.testing.expect(needsPageContext(true, .footer_echo, 1, 2));
+    try std.testing.expect(!needsPageContext(false, .generated_description, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .empty_band_result, 1, 1));
+    try std.testing.expect(!needsPageContext(true, .review_only, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .reference_mismatch, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .{ .failed = error.Timeout }, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .footer_echo, 2, 4));
+}
+
 fn recoverTruncatedPdfPage(
     runtime: *EnrichmentRuntime,
     alloc: Allocator,
@@ -27146,6 +27169,38 @@ fn recoverTruncatedPdfPage(
     offset: u8,
     calls: *u8,
     route: *@FieldType(document_extraction_mod.Recovery, "route"),
+) !RegionRecoveryOutcome {
+    const contextual = route.* == .quality_retry and config.recovery_render != null and
+        plainReview(config, unit.*) and document_extraction_mod.footerIdentifier(unit.text);
+    var localized = false;
+    if (!contextual or offset == 0) {
+        const result = try readRecoveryView(runtime, alloc, work, producer, coordinator, config, base_policy, source_bytes, fingerprint, content_type, unit, limit, offset, calls, route, &localized);
+        if (!needsPageContext(localized, result, calls.*, limit)) return result;
+    } else if (offset != 1 or limit < 2) return .unsupported_geometry;
+    // The crop lease and high-resolution raster are released before a
+    // second render. Retry a failed second slot directly at baseline scale.
+    var original = config;
+    original.recovery_render = null;
+    return readRecoveryView(runtime, alloc, work, producer, coordinator, original, base_policy, source_bytes, fingerprint, content_type, unit, 1, 0, calls, route, &localized);
+}
+
+fn readRecoveryView(
+    runtime: *EnrichmentRuntime,
+    alloc: Allocator,
+    work: Allocator,
+    producer: asset_producer_mod.Producer,
+    coordinator: *RuntimePdfOcrCoordinator,
+    config: document_extraction_mod.Config,
+    base_policy: GeneratedTextBatchPolicy,
+    source_bytes: []const u8,
+    fingerprint: []const u8,
+    content_type: []const u8,
+    unit: *document_extraction_mod.Unit,
+    limit: u8,
+    offset: u8,
+    calls: *u8,
+    route: *@FieldType(document_extraction_mod.Recovery, "route"),
+    used_localized: *bool,
 ) !RegionRecoveryOutcome {
     const recovery = @import("ocr_region_recovery.zig");
     const plain = route.* == .quality_retry and plainReview(config, unit.*);
@@ -27262,6 +27317,7 @@ fn recoverTruncatedPdfPage(
     if (enhanced and (original_w == 0 or original_h == 0 or @max(x_ratio, y_ratio) - @min(x_ratio, y_ratio) > @as(u64, original_w) + original_h + page.width + page.height)) return .unsupported_geometry;
     var detected: ?recovery.Plan = if (route.* == .detected) (try grounded_page.planForRecovery(work, unit.*, original_w, original_h, limit, config, offset)) orelse return .unsupported_geometry else null;
     const localized = if (enhanced and plain and document_extraction_mod.footerIdentifier(unit.text)) try recovery.detailForReview(page.bytes, page.width, page.height, stride, owner, true) else null;
+    used_localized.* = localized != null;
     const detail = if (!plain and route.* == .quality_retry and config.ocr_mode == .auto)
         try recovery.photoDetail(page.bytes, page.width, page.height, stride, owner)
     else

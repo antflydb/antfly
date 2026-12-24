@@ -1123,7 +1123,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         }
 
         fn requirePreparedEnrichmentCatalog(self: anytype, alloc: Allocator, packet: execution_resources.PreparedEnrichments, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
-            if (packet.version != 1) return error.VersionConflict;
+            // Seed-effect packets have their own version. Apply the same
+            // catalog binding and key validation as for legacy packets.
+            if (!packet.supportedVersion()) return error.VersionConflict;
             if (plan.artifact_catalogs) |catalogs| {
                 if (std.mem.eql(u8, &packet.catalog_digest, &catalogs.digest())) return;
             }

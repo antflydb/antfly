@@ -35149,6 +35149,12 @@ pub const DB = struct {
             // ordinary write; a direct packet only its requirement.
             const seeds_packet = value.value.mode == .seeds;
             if (seeds_packet == (req.commit_requires == .direct_enrichments)) return error.InvalidBatchRequest;
+            if (seeds_packet) {
+                try @import("artifact_seeds.zig").validateSeedOnlyDocuments(preparation_alloc, req, value.value.seed_only_documents);
+                // Reserved SQL revisions must materialize their primary rows.
+                // Reject incompatible participants before voting to commit.
+                if (req.document_revision_handoff != null and value.value.seed_only_documents.len != 0) return error.InvalidBatchRequest;
+            } else if (value.value.seed_only_documents.len != 0) return error.InvalidBatchRequest;
             const digest = try execution_resources.PreparedEnrichments.requestDigest(preparation_alloc, transactionPreparationRequest(req));
             if (!std.mem.eql(u8, &digest, &value.value.request_digest)) return error.InvalidBatchRequest;
             {
