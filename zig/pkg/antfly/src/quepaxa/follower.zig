@@ -285,8 +285,11 @@ test "QuePaxa scheduled voters cannot occupy every worker behind a stalled shard
     };
     const Peer = struct {
         pub const Config = struct { endpoints: [3][]const u8 };
-        pub const FollowStatus = enum { idle, more, unavailable, sealed };
+        pub const FollowStatus = enum { idle, more, unavailable, sealed, snapshot_required };
         io: std.Io,
+        log: struct {
+            config: struct { group: u64 = 1, node: u64 = 1, members: [3]u64 = .{ 1, 2, 3 } } = .{},
+        } = .{},
 
         fn followUntil(self: *@This(), voter: usize, gate: *Gate, _: usize, _: ?*const std.atomic.Value(bool)) !FollowStatus {
             if (voter == 0) gate.entered.set(self.io);

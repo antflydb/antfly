@@ -811,12 +811,6 @@ pub const DataApplyProjectionKind = enum(u32) {
     group_state_keys_page = 7,
     topology_rejection = 8,
     merge_membership = 9,
-    /// after_sequence=index, through_sequence=term, after_key=exact projected entry.
-    statement_route = 16,
-    /// Read the installed cut after log compaction. Never authorizes apply.
-    statement_baseline = 17,
-    /// Validate prospective handoff at next position without changing state.
-    check_statement_successor = 18,
     /// Raw retained normal entry; after_sequence=index, through_sequence=term.
     committed_normal_entry = 10,
     quepaxa_work_assignment = 11,
@@ -829,6 +823,12 @@ pub const DataApplyProjectionKind = enum(u32) {
     /// after_sequence=cut, after_key=approved import origin.
     verify_native_raft_import = 15,
     observe_batch_admission = 16,
+    /// after_sequence=index, through_sequence=term, after_key=exact projected entry.
+    statement_route = 17,
+    /// Read the installed cut after log compaction. Never authorizes apply.
+    statement_baseline = 18,
+    /// Validate prospective handoff at next position without changing state.
+    check_statement_successor = 19,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.

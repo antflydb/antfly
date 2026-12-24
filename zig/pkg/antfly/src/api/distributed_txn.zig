@@ -5367,7 +5367,7 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
                     const range = for (routes.ranges) |range| {
                         if (range.group_id == participant.group_id) break range;
                     } else return error.TopologyChanged;
-                    try bindParticipantRoute(participant, identity, topology_epoch, range, true);
+                    try bindParticipantRoute(participant, identity, 0, topology_epoch, range, routes.descriptor.?.statement_timeline, true);
                 }
             }
             participant.decision_epoch = decision_epoch;

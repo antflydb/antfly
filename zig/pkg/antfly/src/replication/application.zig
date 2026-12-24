@@ -15,6 +15,7 @@
 
 //! Shared application and snapshot contracts for replicated shards.
 const std = @import("std");
+const raft_engine = @import("raft_engine");
 const checkpoint_storage = @import("replication_checkpoint");
 
 pub const ApplyBatch = struct {
