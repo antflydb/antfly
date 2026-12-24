@@ -31,6 +31,10 @@ pub const Probe = struct {
     by_size: [3]Atomic = @splat(.init(0)),
     slots: [4096]Slot = @splat(.{}),
 
+    // Attached once at context creation. Thread-local values in an
+    // independently compiled storage archive cannot be observed here
+    // without asking the archive on this same worker.
+    physical_origin: ?*const fn () callconv(.c) u8 = null,
     address_table: ?[]Atomic = null,
     origin_bytes: [16]Atomic = @splat(.init(0)),
     unclassified: Atomic = .init(0),
@@ -84,6 +88,16 @@ pub const Probe = struct {
         const hash = (@as(u64, @intFromPtr(ptr)) >> 8) *% 0x9e3779b97f4a7c15;
         const start: usize = @intCast((hash >> 50) * ways);
         return self.address_table.?[start..][0..ways];
+    }
+
+    fn allocationOrigin(self: *const Probe, len: usize) Origin {
+        if (len > 32 * 1024 and self.address_table != null) {
+            if (self.physical_origin) |read| {
+                const tag = read();
+                if (tag > 0 and tag < origins.len) return @fromBackingInt(tag);
+            }
+        }
+        return current;
     }
 
     fn accountOrigin(self: *Probe, ptr: [*]u8, len: usize, origin: Origin) void {
@@ -189,7 +203,7 @@ pub const Probe = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Probe = @ptrCast(@alignCast(ctx));
         const p = self.backing.rawAlloc(len, alignment, ra) orelse return null;
-        self.accountOrigin(p, len, current);
+        self.accountOrigin(p, len, self.allocationOrigin(len));
         self.record(p, len, true);
         return p;
     }
@@ -210,7 +224,7 @@ pub const Probe = struct {
             self.accountOrigin(buf.ptr, buf.len, origin);
             return false;
         }
-        self.accountOrigin(buf.ptr, len, origin);
+        self.accountOrigin(buf.ptr, len, if (buf.len <= 32 * 1024) self.allocationOrigin(len) else origin);
         self.record(buf.ptr, len, true);
         self.record(buf.ptr, buf.len, false);
         return true;
@@ -224,7 +238,7 @@ pub const Probe = struct {
             self.accountOrigin(buf.ptr, buf.len, origin);
             return null;
         };
-        self.accountOrigin(next, len, origin);
+        self.accountOrigin(next, len, if (buf.len <= 32 * 1024) self.allocationOrigin(len) else origin);
         self.record(next, len, true);
         self.record(buf.ptr, buf.len, false);
         return next;
@@ -352,5 +366,35 @@ test "linked owner allocation probe accounts for changes across classes and thre
     }
     try std.testing.expectEqual(0, probe.snapshot().live);
     try std.testing.expectEqual(0, probe.snapshot().origin_missed);
+    try std.testing.expectEqual(@as([16]u64, @splat(0)), probe.snapshot().origins);
+}
+
+test "linked owner allocation probe uses the physical worker origin through an allocator bridge" {
+    const Worker = struct {
+        threadlocal var tag: u8 = 0;
+        fn read() callconv(.c) u8 {
+            return tag;
+        }
+    };
+    var probe: Probe = .{ .backing = std.testing.allocator, .physical_origin = Worker.read };
+    try probe.enableOrigins(std.testing.allocator);
+    defer probe.releaseOrigins(std.testing.allocator);
+    const scope = Probe.enter(.query);
+    defer scope.leave();
+    const a = probe.allocator();
+    const local = try a.alloc(u8, 65536);
+    defer Worker.tag = 0;
+    Worker.tag = @backingInt(Probe.Origin.dense_replay);
+    const physical = try a.alloc(u8, 65536);
+    Worker.tag = @backingInt(Probe.Origin.lsm_read);
+    const nested = try a.alloc(u8, 65536);
+    const totals = probe.snapshot().origins;
+    for ([_]Probe.Origin{ .query, .dense_replay, .lsm_read }) |kind| {
+        try std.testing.expectEqual(65536, totals[@backingInt(kind)]);
+    }
+    a.free(local);
+    a.free(nested);
+    a.free(physical);
+    try std.testing.expectEqual(0, probe.snapshot().live);
     try std.testing.expectEqual(@as([16]u64, @splat(0)), probe.snapshot().origins);
 }

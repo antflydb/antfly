@@ -1306,8 +1306,11 @@ test "storage owner runtime status distinguishes absent and busy source vectors"
         const path = try tempTestPath(alloc, test_tmp.path(), if (with_source) "with-source" else "without-source");
         defer alloc.free(path);
         defer cleanupTestDir(path);
+        // The caller receives an owner-independent buffer. Releasing it
+        // via the ABI has to leave the owner allocation ledger balanced.
+        var owner = std.testing.FailingAllocator.init(std.heap.c_allocator, .{});
         var handle = Handle{
-            .alloc = alloc,
+            .alloc = owner.allocator(),
             .db = try db_mod.DB.open(alloc, path, .{
                 .table_storage = .{ .dense_embeddings = if (with_source) .vector_store else .primary_lsm },
                 .start_index_workers = false,
@@ -1340,7 +1343,8 @@ test "storage owner runtime status distinguishes absent and busy source vectors"
             &.{ .table_name = .fromSlice("docs") },
             &response,
         ));
-        defer alloc.free(response.ptr.?[0..@intCast(response.len)]);
+        defer storageOwnerBufferDestroy(&response);
+        try std.testing.expectEqual(owner.allocated_bytes, owner.freed_bytes);
         const Status = struct { source_vectors: ?struct { retained_payloads: u64 } = null };
         var parsed = try std.json.parseFromSlice(Status, alloc, response.ptr.?[0..@intCast(response.len)], .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
