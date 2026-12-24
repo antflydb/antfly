@@ -2942,6 +2942,15 @@ quorum, including after the repair donor goes offline, both gateways replay
 every live counter’s initial insert and subsequent increments. Each replay
 must return the original JSON response and leave the counter unchanged.
 
+On December 24, the [extended runs](results/hosted-placement-churn-2026-12-24-macos-arm64.jsonl)
+passed with 16 and 32 replacements on a shared macOS arm64 machine using
+a stripped Debug server. Four clients issued 56 inserts and 187 increments
+in the first run and 120 inserts and 413 increments in the second. Voter
+100 missed 30 live replacements in the longer run, recovered with voter
+135 and then recovered its next write with voter 134 after losing 135.
+These runs check one shard through repeated replacement. They do not
+measure throughput or simultaneous churn across many shards.
+
 In two runs with stripped Debug executables on arm64 macOS, the four
 cutovers with concurrent traffic acknowledged 51 increments in total. The
 longest acknowledgment gap per cutover was 578–622 ms. Both runs verified
