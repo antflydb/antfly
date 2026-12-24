@@ -1265,6 +1265,13 @@ pub fn Peer(comptime Log: type) type {
             return got.message.read_bound;
         }
 
+        /// An application capability is independent of the numeric decoder
+        /// floor. A newer snapshot codec does not imply a new command handler.
+        pub fn requireAllCapabilities(self: *Self, required: u64) !void {
+            if (required == 0) return error.ReadCapabilityUnavailable;
+            _ = try self.readQuorumWithLocal(null, required, true);
+        }
+
         /// Query one member using the normal authenticated read probe. Its
         /// response is a liveness hint, never a quorum proof.
         pub fn probeVoter(self: *Self, node: u64) !u64 {

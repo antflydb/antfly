@@ -54,6 +54,39 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
 }
 
+test "QuePaxa HTTP context activation requires fresh capability evidence from every voter" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+
+    const table = antfly.data.quepaxa_table;
+    const setCapabilities = struct {
+        fn run(peer: *Group, mask: u64) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.decoder_version = table.generation_successor_decoder_version;
+            peer.config.read_capabilities = mask;
+        }
+    }.run;
+    const required = table.context_capability;
+    const other = required << 1;
+    const proposer = &cluster.peers[0];
+    for (&cluster.peers) |*peer| setCapabilities(peer, required | other);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(0));
+    try proposer.requireAllCapabilities(required | other);
+    for (&cluster.peers) |*peer| {
+        // A voter can support the newest snapshot codec yet lack context apply.
+        setCapabilities(peer, other);
+        try proposer.requireDecoderVersion(table.generation_successor_decoder_version);
+        try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required | other));
+        setCapabilities(peer, required | other);
+        try proposer.requireAllCapabilities(required);
+    }
+    cluster.stop(2);
+    try proposer.requireDecoderQuorum(table.generation_successor_decoder_version);
+    try std.testing.expectError(error.ReadCapabilityUnavailable, proposer.requireAllCapabilities(required));
+}
+
 test "QuePaxa HTTP excludes voters preparing to drain from overlapping maintenance" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);

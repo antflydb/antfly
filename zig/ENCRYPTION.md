@@ -17465,12 +17465,34 @@ during generation, immediate regrant, streaming, retries and fallback.
 Voter 4 receives the writes. Voter 5 handles retrieval and changes to its
 listener-local Basic account. This covers replicated documents and local
 grant checks. It does not establish replication of Basic accounts.
-The separate ranked case that depends on an artifact from another table
-remains open on QuePaxa. Its enrichment worker reported
-`ContextDependencyNotOwner` before the model received a request. The
-[context readiness checks](pkg/antfly/src/data/runtime.zig) require
-negotiated support for inherited audience and row evidence. Keep those
-checks in place until QuePaxa can replicate the corresponding commands.
+
+For cross-table artifact dependencies, the
+[context worker](pkg/antfly/src/data/runtime.zig) checks shard placement
+before consulting Raft leadership. The declaration cache selects source
+and destination tables for maintenance. Its ownership hint only schedules
+work. QuePaxa fences plans and acknowledgments with the assignment used
+to read the work. Only isolated inbox notices can cross the forwarding
+boundary. The receiver checks the route, standby capabilities and request
+budget before applying the notice through its own assignment.
+
+The [QuePaxa mount](pkg/antfly/src/data/quepaxa_table.zig) requires every
+voter to advertise context support before first use on that mount. Some
+older decoders advertised a higher version for unrelated commands.
+A numeric version alone therefore cannot enable context replication.
+The owner also commits a protocol barrier if the durable version is
+below 113. A remount repeats capability admission.
+
+On stripped Debug CLI `333b30edd1e6`, the encrypted one- and three-shard
+QuePaxa graph tests revoked the reader's source grant and restarted all
+six processes. They changed the source, observed the replacement statement
+as administrator and checked that both the reader and an inherited API key
+still lacked access. Regrant exposed the new statement. Revoking just the
+key then denied that key while leaving the user's permissions intact.
+
+Ranked retrieval from a foreign statement reached the generator on
+QuePaxa. Repeated runs also found a replica whose document lookup returned
+the statement while its local full-text projection stayed in backfill.
+Cross-voter ranked retrieval remains under qualification.
 
 CLI `babc762090d2` passed the remaining single-shard replicated portable
 restore. A previous attempt timed out and a retry exposed an enrichment

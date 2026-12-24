@@ -756,6 +756,7 @@ pub fn Replica(comptime voters: usize) type {
             binding.table = try a.dupe(u8, binding.table);
             errdefer a.free(binding.table);
             var peer_config = options.peer;
+            if (comptime linked_storage) peer_config.read_capabilities |= table.context_capability;
             if (comptime linked_storage) if (options.projection.snapshot_transfer_configured) {
                 peer_config.maintenance_decoder_version = peer_config.decoder_version;
                 peer_config.decoder_version = @max(peer_config.decoder_version, table.generation_successor_decoder_version);

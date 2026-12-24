@@ -1199,6 +1199,48 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(source, "verifyRaw"),
         )
 
+    def test_quepaxa_context_writes_require_owned_replication(self):
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        table = (ROOT / "antfly/src/data/quepaxa_table.zig").read_text()
+        # A QuePaxa process can also have a Raft host. Resolve placement
+        # before consulting Raft or issuing a local standalone mutation.
+        proposal = function_flow(runtime, "contextProposeOwned")
+        self.assertLess(
+            proposal.index("host.route(group_id)"), proposal.index("batchGroupLocal(")
+        )
+        self.assertIn("mounted.batchOwned(", proposal)
+        self.assertIn("options.remote!=command.isInbox()", proposal)
+        for callback in (
+            "contextIsLeader",
+            "contextArtifactInputsReady",
+            "contextRowEvidenceReady",
+            "contextInheritedRowsReady",
+        ):
+            flow = function_flow(runtime, callback)
+            self.assertLess(
+                flow.index("host.route(group_id)"), flow.index("self.data_raft==null")
+            )
+        forwarded = function_flow(runtime, "localRaftBatchGroupForwarded")
+        inbox = forwarded.split("if(req.context_dependency)|command|{", 1)[1].split(
+            "return{};", 1
+        )[0]
+        self.assertIn("tryantfly.db.types.validateContextDependencyCommand(req)", inbox)
+        self.assertIn("!command.isInbox()", inbox)
+        self.assertIn("tryself.requireArtifactJournalStandbys(req)", inbox)
+        self.assertIn("trybounded.ensureActive()", inbox)
+        self.assertIn("table_host.batchOwned(", inbox)
+        work = function_flow(table.split("pub fn Mount(", 1)[1], "acquireContextWork")
+        self.assertLess(
+            work.index("Peer.requireAllCapabilities"), work.index("Peer.submitAfter")
+        )
+        self.assertLess(
+            work.index("Peer.submitAfter"), work.index("context_activated.store(true")
+        )
+        self.assertIn(
+            "trytypes.validateContextDependencyCommand(incoming)",
+            function_flow(table, "batchRouted"),
+        )
+
     def test_quepaxa_activation_requires_distinct_successor_signers(self):
         source = (ROOT / "antfly/src/metadata/quepaxa_successor_plan.zig").read_text()
         readiness = source.split("pub const Readiness = struct {", 1)[1]

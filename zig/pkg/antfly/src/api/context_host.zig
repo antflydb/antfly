@@ -336,6 +336,7 @@ pub const Host = struct {
         arena: ?std.heap.ArenaAllocator = null,
         inbound: ctx.InboundIndex = .{},
         any_context_sources: bool = false,
+        participants: std.AutoHashMapUnmanaged(u64, void) = .empty,
         checked_at_ns: u64 = 0,
         generation: u64 = 0,
 
@@ -373,7 +374,17 @@ pub const Host = struct {
                 if (d.context_sources_json.len != 0) break true;
             } else false;
             const inbound = try ctx.InboundIndex.build(arena.allocator(), alloc, live, .copy);
+            var participants: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            for (live) |d| {
+                if (d.context_sources_json.len == 0) continue;
+                if (parseIdentity(d.table_id)) |id| try participants.put(arena.allocator(), id, {});
+            }
+            var ids = inbound.by_table.keyIterator();
+            while (ids.next()) |key| {
+                if (parseIdentity(key.*)) |id| try participants.put(arena.allocator(), id, {});
+            }
             if (self.arena) |*old| old.deinit();
+            self.participants = participants;
             self.arena = arena;
             self.inbound = inbound;
             self.any_context_sources = any;
@@ -388,8 +399,16 @@ pub const Host = struct {
         if (self.cache.arena) |*arena| arena.deinit();
         self.cache.arena = null;
         self.cache.inbound = .{};
+        self.cache.participants = .empty;
         self.cache.valid = false;
         self.cache.mutex.unlock();
+    }
+
+    /// Scheduling hint only. A later catalog refresh retries skipped groups.
+    pub fn participatesInContext(self: *Host, table_id: u64) bool {
+        if (!self.cache.mutex.tryLock()) return false;
+        defer self.cache.mutex.unlock();
+        return self.cache.valid and self.cache.participants.contains(table_id);
     }
 
     /// Whether any table declares context sources. Successful maintenance
@@ -1081,6 +1100,7 @@ test "context host caches catalog declarations until the catalog changes" {
     test_collect_calls = 0;
     // No context sources anywhere: idle maintenance can skip the sweep.
     try std.testing.expect(!try host.anyContextSources(alloc, 1, std.time.ns_per_s));
+    try std.testing.expect(!host.participatesInContext(7));
     const parsed_once = test_collect_calls;
 
     // The maintenance probe must not hold the spin lock while the remote
@@ -1130,6 +1150,9 @@ test "context host caches catalog declarations until the catalog changes" {
     fake.docs_indexes = try std.fmt.allocPrint(a, "{{\"enrichments\":[{{\"name\":\"brief\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(stored, .{})});
     try std.testing.expect(try host.anyContextSourcesFrom(alloc, expired, std.time.ns_per_s, &host, Probe.overlap));
     try std.testing.expect(host.cache.any_context_sources);
+    try std.testing.expect(host.participatesInContext(7));
+    try std.testing.expect(host.participatesInContext(9));
+    try std.testing.expect(!host.participatesInContext(8));
     try std.testing.expectEqual(@as(u64, 1), host.cache.checked_at_ns);
     const out = try host.call(alloc, @backingInt(host_json.Op.topology), 1, "orgs", "");
     defer alloc.free(out);

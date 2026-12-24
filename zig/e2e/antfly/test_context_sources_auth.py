@@ -3952,6 +3952,11 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api",
+    ["directory", "encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
+    indirect=True,
+)
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_graph_target_rechecks_its_own_artifact_sources(
     derived_artifact_auth_api,
@@ -4005,16 +4010,7 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     # MATCH resolves the declared alias to its durable table identity.
     # Use the same physical endpoint a generated edge records.
     target_id = api.get("/tables/targets")["table_id"]
-    snapshot = requests.get(
-        f"{api._server._server.metadata_admin_url}/metadata/v1/admin/snapshot",
-        timeout=5,
-    )
-    snapshot.raise_for_status()
-    physical = next(
-        table["name"]
-        for table in snapshot.json()["tables"]
-        if int(table["table_id"]) == int(target_id)
-    )
+    physical = _physical_table(api, target_id)
     edge = {"target": "destination", "metadata": {"target_table": "targets"}}
     qualified = {"target": "destination", "metadata": {"target_table": physical}}
     api.batch_write(
@@ -4209,10 +4205,35 @@ def test_graph_target_rechecks_its_own_artifact_sources(
     )
     check(False)
     check_key(False)
-    api._server.restart()
+    if isinstance(api, _QuePaxaArtifactApi):
+        api.restart()
+    else:
+        api._server.restart()
     check(False)
     check_key(False)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    if isinstance(api, _QuePaxaArtifactApi):
+        # The producer may still rebuild while this reader has no source
+        # grant. Require the recovered notice path to replace the old
+        # publication before testing both forms of access again.
+        previous = marker
+        marker = "restricted aurora"
+        api.batch_write(
+            "inputs",
+            {
+                "inserts": {"secret": {"title": marker, "org": "allowed"}},
+                "sync_level": "full_index",
+            },
+        )
+        assert _wait_until(
+            _statement_containing(
+                api, "targets", "destination", "brief", marker, absent=(previous,)
+            ),
+            timeout=60,
+        )
+        check(False)
+        check_key(False)
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.post(
         permissions, {"resource": "inputs", "resource_type": "table", "type": "read"}
     )

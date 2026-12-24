@@ -113,9 +113,11 @@ pub const consensus_proof_decoder_version: u16 = 118;
 // transfer, but this version is never written as a batch protocol barrier.
 pub const generation_successor_decoder_version: u16 = 121;
 pub const decoder_version = consensus_proof_decoder_version;
+pub const context_capability: u64 = 1 << 8;
+const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
 
 fn validActivatedWriteProtocol(version: u16) bool {
-    return version <= restore_write_decoder_version or version == protected_snapshot_decoder_version;
+    return version <= restore_write_decoder_version or version == context_protocol or version == protected_snapshot_decoder_version;
 }
 
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
@@ -373,9 +375,10 @@ pub const TableHost = struct {
         retiring: bool = false,
         drained: std.Io.Condition = .init,
     };
-    const WorkMode = enum { current, recover };
+    const WorkMode = enum { current, recover, context };
     const Work = struct {
         ptr: *anyopaque,
+        context_owner: *const std.atomic.Value(bool),
         acquire: *const fn (*anyopaque, types.CancellationToken, WorkMode) anyerror!WorkToken,
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
         batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt, ?*const merge_write.OrderedAdmission) anyerror!void,
@@ -530,6 +533,20 @@ pub const TableHost = struct {
         defer self.mutex.unlock(self.io);
         entry.active -= 1;
         if (entry.retiring and entry.active == 0) entry.drained.signal(self.io);
+    }
+
+    /// The hint is only for scheduling inside a storage callback. Do not
+    /// run a read barrier there: applying its prefix may need the same owner.
+    pub fn contextOwner(self: *TableHost, group: u64) bool {
+        const entry = (self.acquire(group) catch return false) orelse return false;
+        defer self.release(entry);
+        return entry.work.context_owner.load(.acquire);
+    }
+
+    pub fn acquireContextWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
+        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
+        defer self.release(entry);
+        return entry.work.acquire(entry.work.ptr, cancellation, .context);
     }
 
     pub fn acquireWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
@@ -855,6 +872,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         write_queue: WriteQueue = .{},
         work_probe_mutex: std.Io.Mutex = .init,
         work_probe: ?WorkProbe = null,
+        context_owner: std.atomic.Value(bool) = .init(false),
+        context_activated: std.atomic.Value(bool) = .init(false),
 
         const WorkProbe = struct {
             const interval_ns = 250 * std.time.ns_per_ms;
@@ -869,7 +888,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         };
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{ .ptr = self, .context_owner = &self.context_owner, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
         }
 
         pub fn publicServing(self: *const Self) bool {
@@ -1088,6 +1107,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return switch (mode) {
                 .current => self.acquireWork(cancellation),
                 .recover => self.acquireAvailableWork(cancellation),
+                .context => self.acquireContextWork(cancellation),
             };
         }
 
@@ -1361,6 +1381,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const group = self.peer.log.config.group;
                 capture.assignment = null;
                 capture.decision = 0;
+                defer if (capture.assignment == null or capture.assignment.?.claim.node != self.peer.log.config.node or
+                    capture.assignment.?.configuration != self.peer.log.config.epoch)
+                {
+                    self.context_owner.store(false, .release);
+                };
                 const assignment = (try projection.workAssignment(group)) orelse return;
                 if (assignment.generation > index) return error.InvalidShardWorkClaim;
                 const decision = (try self.peer.log.executedCommand(assignment.generation, &assignment.claim.encode())) orelse return error.InvalidShardWorkClaim;
@@ -1693,6 +1718,36 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.requireLocalWork(observation);
         }
 
+        fn acquireContextWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            if (self.binding.native_first or !self.publicServing()) return error.UnsupportedTableCommand;
+            const token = try self.acquireAvailableWork(cancellation);
+            // Members in earlier builds advertise higher, unrelated decoder
+            // numbers. Require explicit context support once per mount, even
+            // when the protected snapshot floor already exceeds this floor.
+            if (!self.context_activated.load(.acquire)) {
+                const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+                const quorum = self.workWait(cancellation);
+                try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, context_capability });
+                const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+                const random = entropy.interface();
+                const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
+                const active = try projection.raftBatchProtocolVersionForRequest(token.group);
+                if (!validActivatedWriteProtocol(active) or active < row_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+                if (active < context_protocol) {
+                    try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, context_protocol });
+                    const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(self.peer.alloc, self.binding.table, context_protocol);
+                    defer self.peer.alloc.free(barrier);
+                    _ = try quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, random.int(u128) | 1, barrier, random, self.max_rounds });
+                    _ = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
+                    if (try projection.raftBatchProtocolVersionForRequest(token.group) < context_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+                }
+                self.context_activated.store(true, .release);
+            }
+            self.context_owner.store(true, .release);
+            return token;
+        }
+
         fn acquireAvailableWork(self: *Self, cancellation: types.CancellationToken) !WorkToken {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const quorum = self.workWait(cancellation);
@@ -1885,6 +1940,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     work_token != null or identity != null or command.native_control != null) return error.UnsupportedTableCommand;
                 try sql_locks.validateBatch(req);
                 try validateSqlLockRoute(command, fence);
+            } else if (req.context_dependency != null) {
+                if (work_token == null) return error.ShardWorkChanged;
+                if (!self.context_activated.load(.acquire) or self.binding.native_first or req.sync_level != .write or
+                    identity != null or parent_generation or fence.protocol == metadata.CatalogRouteFence.decision_protocol)
+                    return error.UnsupportedTableCommand;
+                try types.validateContextDependencyCommand(incoming);
             } else if (req.graph_endpoint_cleanup) {
                 if (work_token == null) return error.ShardWorkChanged;
                 if (self.binding.native_first or !req.graph_endpoint_cleanup_planned or req.sync_level != .write or
@@ -1941,7 +2002,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else try requireRows(req);
             const minimum = try requiredBatchProtocol(a, req);
             const required_protocol = if (private_control != null) @max(row_protocol, minimum) else writeProtocol(req, minimum);
-            if (required_protocol > public_write_decoder_version or minimum > required_protocol)
+            const ceiling = if (req.context_dependency != null) context_protocol else public_write_decoder_version;
+            if (required_protocol > ceiling or minimum > required_protocol)
                 return error.UnsupportedRaftBatchProtocolVersion;
             if (req.sync_level != .propose and !self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
 
@@ -2227,7 +2289,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         else
                             row_protocol;
                         break :required_version @max(minimum, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
-                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or req.transaction != null)
+                    } else if (isDagActivationCommand(req) or req.graph_endpoint_cleanup or req.context_dependency != null or req.transaction != null)
                         writeProtocol(req, try requiredBatchProtocol(a, req))
                     else
                         writeProtocol(req, 0);
@@ -2409,7 +2471,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const source = &self.apply.write_source;
             const capabilities = source.catalog.vtable;
             const has_point = capabilities.linearizable_table_routing_snapshot != null or capabilities.table_routing_snapshot_with_budget != null;
-            if (preflight_write and req.row_policy_publication == null and (!linked_storage or !has_point)) {
+            if (preflight_write and req.context_dependency == null and req.row_policy_publication == null and (!linked_storage or !has_point)) {
                 try source.preflightDenseRepairWriteAdmission(fence.route.group_id, table);
                 if (req.writes.len != 0 or req.transforms.len != 0) try source.preflightGroupedSourceWriteAdmission(a, fence.route.group_id, table, req);
             }
@@ -2424,7 +2486,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (!observed.eql(.fromSnapshot(snapshot)) or owner.identity.table_id != fence.table_id or
                     owner.identity.shard_id != fence.route.identity_namespace.shard_id or owner.identity.range_id != fence.route.range_id or
                     owner.restore != null or owner.initial_child_bootstrap_json != null) return error.TopologyChanged;
-                if (has_point and preflight_write and req.row_policy_publication == null) try owner_source.preflightReplicatedWrite(a, fence.route.group_id, table, &owner, req, .{
+                if (has_point and preflight_write and req.context_dependency == null and req.row_policy_publication == null) try owner_source.preflightReplicatedWrite(a, fence.route.group_id, table, &owner, req, .{
                     .deadline_ns = deadline,
                     .deadline_io = source.catalog.budget(null).io,
                     .cancellation = cancellation,
@@ -2444,7 +2506,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try cut.validate(command.admission);
                     if (command.operation != .close) try cut.requireExecuting(command.admission);
                 }
-            } else if (req.split_transition == null and req.row_policy_publication == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req)) {
+            } else if (req.split_transition == null and req.row_policy_publication == null and req.context_dependency == null and !req.graph_endpoint_cleanup and !isDagActivationCommand(req)) {
                 proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
             }
             return runtime.DataServer.encodeAdmittedTableBatch(a, self.binding.table, proposal, active, time, owner);
@@ -2899,13 +2961,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (record.sql_persistence != null or record.sql_materialized_view_id != null or
                 record.storage.engine != .local or record.storage_migration != null) return error.UnsupportedTableCommand;
             try checkRouteScope(fence, routing);
-            if (history_control or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
+            if (history_control or req.context_dependency != null or req.graph_endpoint_cleanup or req.activate_range_tracking or ownedControlNamespace(req) != null or req.transaction != null or req.relational_topology != null or (!online_merge and req.online_source != null) or req.sql_lock != null or req.row_policy_publication != null) {
                 for (routing.ranges) |range| {
                     if (range.group_id == group and std.meta.eql(routing.routeForRange(range), fence.route)) break;
                 } else return error.TopologyChanged;
             }
             // Cleanup keys address the shard's guarded internal retirement queue.
-            if (!online_merge and !req.graph_endpoint_cleanup) try checkRowKeys(routing, fence, req);
+            if (!online_merge and req.context_dependency == null and !req.graph_endpoint_cleanup) try checkRowKeys(routing, fence, req);
             return record;
         }
 
@@ -3594,6 +3656,7 @@ fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {
     // preparation does not leave the surviving quorum unable to roll it back.
     if (req.split_transition != null or req.split_checkpoint != null) return protocol.batch_split_cancel_protocol_version;
     if (req.row_policy_publication != null) return @max(protocol.batch_coupled_schema_policy_protocol_version, minimum);
+    if (req.context_dependency != null) return context_protocol;
     if (req.graph_endpoint_cleanup or isDagActivationCommand(req)) return @max(row_protocol, minimum);
     if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null) return retirement_protocol;
