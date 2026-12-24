@@ -339,9 +339,22 @@ pub fn planForRecovery(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32
             (page.detector.len != 0 and !std.mem.eql(u8, page.detector, recipe.detector_model)) or
             (page.detections.len != 0 and page.detector.len == 0) or
             page.candidates.len > offset or
+            (page.candidates.len == 0) != (page.recovery_reader.len == 0) or
             (page.candidates.len != 0 and !std.mem.eql(u8, page.recovery_reader, recipe.ocr_recovery_model))) return null;
     }
-    return planBoxes(page.missing, w, h, limit);
+    const crops = planBoxes(page.missing, w, h, limit) orelse return null;
+    if (config != null) {
+        if (offset >= crops.count) return null;
+        // A rejected crop consumes a slot but leaves no candidate. Each
+        // retained box must match a distinct earlier slot, in plan order.
+        var next: usize = 0;
+        for (page.candidates) |candidate| {
+            while (next < offset and !std.meta.eql(candidate.box, crops.boxes[next].rasterBbox())) next += 1;
+            if (next == offset) return null;
+            next += 1;
+        }
+    }
+    return crops;
 }
 
 test "content aware OCR binds a recovery crop to the original raster and models" {
@@ -366,6 +379,9 @@ test "content aware OCR binds a recovery crop to the original raster and models"
     var changed = config;
     changed.ocr_recovery_model = "different";
     try std.testing.expect(try planForRecovery(a, unit, 80, 100, 2, changed, 1) == null);
+    try save(a, &unit, .{ .width = 80, .height = 100, .reader = "primary", .missing = &.{ .{ 2, 3, 20, 15 }, .{ 45, 77, 77, 95 } } });
+    try addReview(a, a, &unit, initial.boxes[1].rasterBbox(), "wrong slot", "alternate");
+    try std.testing.expect(try planForRecovery(a, unit, 80, 100, 2, config, 1) == null);
 }
 
 fn planBoxes(boxes: []const PixelBox, w: u32, h: u32, limit: u8) ?recovery.Plan {

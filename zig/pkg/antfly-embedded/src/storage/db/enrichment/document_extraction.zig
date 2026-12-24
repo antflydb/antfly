@@ -1454,6 +1454,14 @@ pub const RecoveryDiagnostic = struct {
     cause: []const u8,
     calls: u8,
 
+    pub fn terminalSkip(self: @This()) bool {
+        if (self.calls != 0) return false;
+        inline for (.{ "unsupported_geometry", "unsupported_reader_media", "attachment_limit", "unpinned_reader", "missing_reference" }) |reason| {
+            if (std.mem.eql(u8, self.cause, reason)) return true;
+        }
+        return false;
+    }
+
     pub fn parse(warning: []const u8) ?@This() {
         const prefix = "; region_recovery=";
         const start = std.mem.lastIndexOf(u8, warning, prefix) orelse return null;
@@ -1516,21 +1524,30 @@ pub const PageQuality = struct {
 
     pub fn reviewReason(self: @This(), u: Unit, version: u8) ?@import("../types.zig").ReviewReason {
         const reason = self.retryReason(u) orelse return null;
-        if (version == 1 or u.grounded_page_json == null) return reason;
+        if (version == 1) return reason;
+        // Legacy photo candidates still need one local projection against
+        // the verified native stamp. Quarantined prose alone cannot trigger
+        // a fresh reader guess, even when the original had no grounding.
+        if (std.mem.eql(u8, u.method, "ocr_photo_candidate") and !hasUncoveredDetection(u))
+            return if (legacyPhotoFooter(u) != null) reason else null;
+        if (hasReviewCrop(u) or (hasGeneratedFigure(u) and !hasLocalizedOmission(u))) return null;
+        if (u.grounded_page_json == null) return reason;
         // Grounded review preserves the primary. Only an interrupted read
         // can resume an alternate, never an accepted or rejected suggestion.
         const detected = hasUncoveredDetection(u);
         if (!detected and !self.plainReviewReason(u)) return reason;
-        if (detected and (!hasLocalizedOmission(u) or hasReviewCrop(u) or reason == .identifier_disagreement)) return null;
+        if (detected and (!hasLocalizedOmission(u) or reason == .identifier_disagreement)) return null;
         if (!validRecoveryGeometry(u) or (!detected and !hasMeaningfulOcrContent(u.text))) return null;
         const warning = u.extraction_warning orelse "";
         if (u.ocr_recovery) |receipt| {
             const route: @FieldType(Recovery, "route") = if (detected) .detected else .quality_retry;
             if (receipt.outcome != .failed or receipt.route != route or retryRegion(warning, receipt.calls) == null) return null;
         } else {
-            if (std.mem.indexOf(u8, u.grounded_page_json.?, "\"candidates\":[{") != null) return null;
+            if (hasGroundedCandidate(u)) return null;
             if (RecoveryDiagnostic.parse(warning)) |skip| {
-                if (skip.calls == 0 and std.mem.eql(u8, skip.cause, "unsupported_geometry")) return null;
+                // A rolling upgrade can retain the diagnostic but omit
+                // the structured receipt. Never guess the crop cursor.
+                if (skip.calls != 0 or skip.terminalSkip()) return null;
             }
         }
         return reason;
@@ -1779,6 +1796,24 @@ pub fn hasLocalizedOmission(u: Unit) bool {
     return std.mem.indexOf(u8, u.grounded_page_json orelse return false, "\"missing\":[[") != null;
 }
 
+// Legacy photo candidates ended with the retained stamp on its own
+// line. After projection the lone stamp cannot be projected again.
+pub fn legacyPhotoFooter(u: Unit) ?[]const u8 {
+    if (!std.mem.eql(u8, u.method, "ocr_photo_candidate") or u.tables_json != null or !u.ocr_used or u.text.len > 8192) return null;
+    if (@hasField(Unit, "page_review") and u.page_review != null) return null;
+    const trimmed = std.mem.trimEnd(u8, u.text, &std.ascii.whitespace);
+    const split = std.mem.lastIndexOfScalar(u8, trimmed, '\n') orelse return null;
+    return trimmed[split + 1 ..];
+}
+
+pub fn hasGroundedCandidate(u: Unit) bool {
+    return std.mem.indexOf(u8, u.grounded_page_json orelse return false, "\"candidates\":[{") != null;
+}
+
+pub fn hasGeneratedFigure(u: Unit) bool {
+    return std.mem.indexOf(u8, u.ocr_output_quality orelse "", "\"generated_figure\":true") != null;
+}
+
 pub fn hasReviewCrop(u: Unit) bool {
     return std.mem.indexOf(u8, u.ocr_output_quality orelse return false, "\"review_crop\":true") != null;
 }
@@ -1886,6 +1921,27 @@ test "content aware OCR separates grounded review quality from actionable retrie
     unit.extraction_warning = @constCast("; region_recovery=unsupported_geometry; region_calls=0");
     counts.record(unit);
     try std.testing.expectEqual(7, counts.summary.needs_review);
+    for ([_][]const u8{
+        "; region_recovery=attachment_limit; region_calls=0",
+        "; region_recovery=unsupported_reader_media; region_calls=0",
+        "; region_recovery=reference_mismatch; region_calls=1",
+    }) |warning| {
+        unit.extraction_warning = @constCast(warning);
+        try std.testing.expect(q.reviewReason(unit, review_selection_version) == null);
+        try std.testing.expect(q.reviewReason(unit, 1) != null);
+    }
+    unit.extraction_warning = @constCast("; region_recovery=InferenceCapacityUnavailable; region_calls=0");
+    try std.testing.expect(q.reviewReason(unit, review_selection_version) != null);
+    unit.extraction_warning = null;
+    var quarantined = unit;
+    quarantined.grounded_page_json = null;
+    for ([_][]const u8{ "{\"review_crop\":true}", "{\"generated_figure\":true}" }) |quality| {
+        quarantined.ocr_output_quality = @constCast(quality);
+        const attention = pageQuality(quarantined);
+        try std.testing.expect(attention.status == .needs_review);
+        try std.testing.expect(attention.reviewReason(quarantined, review_selection_version) == null);
+        try std.testing.expect(attention.reviewReason(quarantined, 1) == .uncovered_text_regions);
+    }
     try std.testing.expectEqual(2, counts.summary.retryable_pages);
     try std.testing.expectEqual(2, counts.summary.by_reason[@backingInt(@import("../types.zig").ReviewReason.table_fragment)]);
     try std.testing.expectEqual(0, counts.summary.selected(1));
