@@ -175,3 +175,131 @@ def test_sealed_checkpoint_indexes_require_their_own_envelope(voter):
         assert secondary_envelopes(repair) == (key,)
         # Omitting the coverage declaration cannot hide a physical root.
         assert index_primary({"format": "directory_key"}, key) == primary
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "complete",
+        "omit",
+        "missing_audit",
+        "wrong_digest",
+        "old_report",
+        "other_disk",
+        "repeated_path",
+        "detached",
+    ],
+)
+def test_primary_audit_reconciles_all_sibling_cuts_across_scopes(voter, change):
+    import verify_key_retirement_evidence as fleet
+    from recovery.retained_inventory import table_sibling_snapshot
+
+    _, group, _ = voter
+    table = group / "table-db"
+    frozen, image, _ = history(group)
+    staged = shutil.copytree(table, group / "table-db.restore-stage-1-a")
+    digest, _ = table_sibling_snapshot(table)
+    targets = ["earlier"]
+    reports = {}
+    results = {}
+
+    def scope(name, roots):
+        scan = fleet.FleetEvidence(targets)
+        entry = dict(audit=fleet.LOCAL, inventory=group / f"{name}.json")
+        report = dict(
+            copies=[],
+            status=fleet.CLEAR,
+            directory_envelope_coverage=[
+                dict(path=str(root), status="verified") for root in roots
+            ],
+        )
+        results[name] = dict(status=fleet.CLEAR)
+        reports[name] = entry, report, scan
+        return report, scan
+
+    primary, _ = scope("primary", [table])
+    if change != "old_report":
+        primary["directory_envelope_coverage"][0]["table_siblings_sha256"] = digest
+    roots = [frozen, image, staged]
+    report, scan = scope(
+        "history", roots if change != "missing_audit" else [frozen, staged]
+    )
+    for root in roots:
+        for path in root.rglob("directory.key"):
+            if root == image and change == "omit":
+                continue
+            ref = str(path.relative_to(group))
+            scan.directory_paths[ref] = ref
+            if root == image and change == "other_disk":
+                scan.directory_paths[ref] = "elsewhere/" + ref
+            value = hashlib.sha256(path.read_bytes()).hexdigest()
+            if root == image and change == "wrong_digest":
+                value = "a" * 64
+            report["copies"].append(
+                dict(
+                    ref=ref,
+                    format="directory_key",
+                    status="verified_other_key",
+                    expected_sha256=value,
+                )
+            )
+    if change in ("repeated_path", "detached"):
+        other = image if change == "repeated_path" else group / "elsewhere" / image.name
+        extra, peer = scope("peer", [other])
+        peer.directory_paths["same"] = str(other / "directory.key")
+        extra["copies"].append(
+            dict(
+                ref="same",
+                format="directory_key",
+                status="verified_other_key",
+                expected_sha256="e" * 64,
+            )
+        )
+    scan.matches.append(("earlier", dict(ref="still-required")))
+    verdict = fleet.fleet_status(targets, reports, results)
+    valid = change in ("complete", "detached")
+    assert ("primary" in verdict["unverified_scopes"]) == (not valid)
+    assert verdict["keys"][0]["status"] == (
+        fleet.DEPENDENCY if valid else fleet.UNVERIFIED
+    )
+    assert verdict["keys"][0]["dependencies"] == [
+        dict(scope_id="history", ref="still-required")
+    ]
+
+
+@pytest.mark.parametrize(
+    "change", ["add", "replace", "delete", "orphan", "link", "no_pin"]
+)
+def test_sibling_observations_survive_until_local_audit_finishes(voter, change):
+    from recovery.retained_inventory import (
+        directory_envelope_members,
+        table_sibling_snapshot,
+    )
+    from verify_retained_backup_keys import reconcile_directory_envelopes
+
+    _, group, _ = voter
+    table = group / "table-db"
+    frozen, image, _ = history(group)
+    snapshot = directory_envelope_members(table)
+    siblings = table_sibling_snapshot(table)
+    if change == "add":
+        shutil.copytree(frozen, group / "table-db.restore-stage-a-b")
+    elif change == "replace":
+        (image / "directory.key").write_bytes(b"replacement")
+    elif change == "delete":
+        (frozen / "change_journal/directory.key").unlink()
+    elif change == "orphan":
+        shutil.rmtree(frozen)
+    elif change == "link":
+        (group / "table-db.restore-stage-a-b").symlink_to(frozen)
+    (coverage,) = reconcile_directory_envelopes(
+        {table: snapshot},
+        [],
+        [],
+        group,
+        siblings={} if change == "no_pin" else {table: siblings},
+    )
+    assert coverage["reason"] == "directory_envelope_contents_changed"
+    if change in ("orphan", "delete", "link"):
+        with pytest.raises(ValueError):
+            table_sibling_snapshot(table)

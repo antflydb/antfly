@@ -135,6 +135,8 @@ from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
     directory_envelope_members,
+    live_table_root,
+    table_sibling_snapshot,
     inventory,
     match_history_pin,
     native_primary_owner_groups,
@@ -1638,7 +1640,9 @@ def check_secondary_coverage(root, generations, copies, results, inventory_dir):
     inventory.verify(generations, collect_wal=True)
 
 
-def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
+def reconcile_directory_envelopes(
+    snapshots, copies, results, inventory_dir, *, siblings=None
+):
     declared = {}
     for copy, result in zip(copies, results, strict=True):
         if copy["format"] == "directory_key" and "disposition" not in copy:
@@ -1660,6 +1664,14 @@ def reconcile_directory_envelopes(snapshots, copies, results, inventory_dir):
             continue
         try:
             stable = directory_envelope_members(root) == snapshot
+            if live_table_root(root):
+                if not siblings or root not in siblings:
+                    raise ValueError("missing initial table sibling inventory")
+                commitment, pins = siblings[root]
+                report["table_siblings_sha256"] = commitment
+                stable = stable and all(
+                    file_generation(path.lstat()) == pin for path, pin in pins.items()
+                )
         except (OSError, ValueError, RuntimeError):
             stable = False
         if not stable:
@@ -1909,10 +1921,13 @@ def main(argv=None):
             except (OSError, ValueError):
                 repository_snapshots[root] = None
     directory_snapshots = {}
+    siblings = {}
     for root in dict.fromkeys(
         Path(os.path.abspath(path)) for path in args.directory_envelope_root
     ):
         try:
+            if live_table_root(root):
+                siblings[root] = table_sibling_snapshot(root)
             directory_snapshots[root] = directory_envelope_members(root)
         except (OSError, ValueError, RuntimeError):
             directory_snapshots[root] = None
@@ -1998,7 +2013,11 @@ def main(argv=None):
             )
         if directory_snapshots:
             report["directory_envelope_coverage"] = reconcile_directory_envelopes(
-                directory_snapshots, copies, results, args.inventory.parent
+                directory_snapshots,
+                copies,
+                results,
+                args.inventory.parent,
+                siblings=siblings,
             )
 
     # Exhaustive root walks can outlive an input keyring, signature or

@@ -797,8 +797,8 @@ def test_directory_envelope_coverage(
     if scenario == "late_rotation":
         original = retention.reconcile_directory_envelopes
 
-        def rotate(*args):
-            coverage = original(*args)
+        def rotate(*args, **kwargs):
+            coverage = original(*args, **kwargs)
             ring.write_bytes(b"new keyring")
             return coverage
 

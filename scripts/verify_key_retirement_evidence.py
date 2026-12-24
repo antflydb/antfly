@@ -80,6 +80,7 @@ from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.evidence import (
     RecoveryReceiptIndex,
     archive_cipher_index,
+    canonical_json_sha256,
     key_reference_index,
     string_set,
     timestamp,
@@ -129,6 +130,7 @@ from recovery.retained_dependencies import (
 from recovery.retained_inventory import (
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
+    live_table_root,
     match_history_pin,
     native_primary_owner_groups,
     raft_snapshot_members,
@@ -978,6 +980,57 @@ def fleet_cipher_status(targets, reports, results):
     return list(rows.values())
 
 
+def conflicting_table_siblings(reports):
+    """Reconcile narrow table audits with covered sibling keys across scopes."""
+    claims = {}
+    for scope, (entry, report, _) in reports.items():
+        if entry["audit"] != LOCAL:
+            continue
+        for coverage in report.get("directory_envelope_coverage", ()):
+            root = Path(coverage["path"])
+            if live_table_root(root):
+                claims.setdefault(root.parent, {})[scope] = coverage.get(
+                    "table_siblings_sha256"
+                )
+    if not claims:
+        return set()
+
+    siblings = {group: {} for group in claims}
+    conflicts = set()
+    for scope, (entry, report, scan) in reports.items():
+        if entry["audit"] != LOCAL or not scan.directory_paths:
+            continue
+        base = entry["inventory"].parent
+        roots = {
+            Path(row["path"]) for row in report.get("directory_envelope_coverage", ())
+        }
+        for row in report["copies"]:
+            ref = row["ref"]
+            if ref not in scan.directory_paths:
+                continue
+            path = base / scan.directory_paths[ref]
+            if ".." in path.parts or roots.isdisjoint(path.parents):
+                continue
+            for group in path.parents:
+                if group not in claims:
+                    continue
+                relative = path.relative_to(group)
+                if relative.parts[0].startswith("table-db."):
+                    previous = siblings[group].setdefault(
+                        str(relative), row["expected_sha256"]
+                    )
+                    if previous != row["expected_sha256"]:
+                        conflicts.update(claims[group])
+                        conflicts.add(scope)
+                break
+    for group, scopes in claims.items():
+        digest = canonical_json_sha256(siblings[group])
+        conflicts.update(
+            scope for scope, expected in scopes.items() if expected != digest
+        )
+    return conflicts
+
+
 def fleet_status(targets, reports, results, fleet_ciphers=()):
     by_key = {
         key: {"key": key, "dependencies": [], "unresolved": []}
@@ -1006,6 +1059,11 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
     ):
         results[scope_id].update(
             status=UNVERIFIED, reason="conflicting fleet voter rotations"
+        )
+    for scope_id in conflicting_table_siblings(reports):
+        results[scope_id].update(
+            status=UNVERIFIED,
+            reason="table sibling coverage differs from fleet inventory",
         )
     for scope_id in conflicting_object_heads(reports):
         results[scope_id].update(
@@ -2989,7 +3047,7 @@ def reconcile(
                     report,
                     roster.read(entry["inventory"], sources),
                     fleet.directory_paths
-                    if "voter_recovery" in recoveries or "managed_directories" in entry
+                    if fleet is not None and entry["audit"] == LOCAL
                     else None,
                     rotation_members=rotation_members,
                     snapshot_paths=fleet.snapshot_paths if collect_mounts else None,

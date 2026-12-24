@@ -23,7 +23,9 @@ from pathlib import Path
 
 from recovery.archives import managed_table_inventory
 from recovery.evidence import (
+    canonical_json_sha256,
     enrollment_envelopes,
+    pin_inventory_file,
     inherited_journal_marker,
     table_primary,
     mutable_table_primary,
@@ -556,10 +558,7 @@ def inventory(raw):
     return copies
 
 
-def retained_table_envelopes(backend, root_id, groups, generations):
-    """Derive history from a pinned walk, restricted to declared table groups."""
-    result = {}
-    owners = {}
+def _retained_table_roles(groups, generations):
     for path in generations:
         frozen = True
         if (
@@ -598,19 +597,57 @@ def retained_table_envelopes(backend, root_id, groups, generations):
                 )
         else:
             continue
+        for index, envelope in enumerate(required):
+            if envelope not in generations:
+                raise ValueError("missing retained table envelope")
+            yield group, frozen, index, envelope
+
+
+def retained_table_envelopes(backend, root_id, groups, generations):
+    """Derive history from a pinned walk, restricted to declared table groups."""
+    result = {}
+    owners = {}
+    for group, frozen, index, envelope in _retained_table_roles(groups, generations):
         key = group, frozen
         if key not in owners:
             owners[key] = table_owners(
                 backend, root_id, int(group.name.removeprefix("group-")), frozen=frozen
             )
-        for index, envelope in enumerate(required):
-            if envelope not in generations:
-                raise ValueError("missing retained table envelope")
-            result[envelope] = owners[key][index]
+        result[envelope] = owners[key][index]
     return dict(sorted(result.items()))
 
 
-def directory_envelope_members(root, *, track_payloads=False, table_group=False):
+def live_table_root(path):
+    return (
+        path.name == "table-db"
+        and re.fullmatch("group-[1-9][0-9]*", path.parent.name) is not None
+    )
+
+
+def table_sibling_snapshot(table):
+    """Bind a narrow live primary audit to separate imports and staged cuts."""
+    group = table.parent
+    envelopes, required, generations, _ = directory_envelope_members(
+        group, table_group=True, siblings_only=True
+    )
+    expected = {path for _, _, _, path in _retained_table_roles({group}, generations)}
+    if envelopes != expected or not required <= envelopes:
+        raise ValueError("incomplete table sibling coverage")
+    cache = {}
+    commitment = canonical_json_sha256(
+        {
+            str(path.relative_to(group)): pin_inventory_file(
+                path, generations[path], cache
+            )[1]
+            for path in envelopes
+        }
+    )
+    return commitment, generations
+
+
+def directory_envelope_members(
+    root, *, track_payloads=False, table_group=False, siblings_only=False
+):
     """Snapshot physical directories, envelopes and enrollment markers."""
     if root.resolve(strict=True) != root:
         raise ValueError("expected a physical directory envelope root")
@@ -636,6 +673,12 @@ def directory_envelope_members(root, *, track_payloads=False, table_group=False)
                         item.name.startswith("table-db")
                         or item.name == "table-directory-key.enrolled"
                     )
+                ):
+                    continue
+                if (
+                    siblings_only
+                    and directory == root
+                    and not item.name.startswith("table-db.")
                 ):
                     continue
                 member = directory / item.name

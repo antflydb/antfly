@@ -12425,6 +12425,17 @@ each sealed generation image to the verification command. Installed archives
 are covered under their parent table. List the historical envelope references
 in the fleet's `retained_directories` separately from live recovery stores.
 Repeat `--retiring-key` for each candidate to see its remaining dependencies.
+
+When the audit root is exactly `group-N/table-db`, the local report
+records `table_siblings_sha256` even if the sibling set is empty. This
+digest covers relative envelope paths and SHA-256 values for frozen
+imports, sealed images and staged generations beside the live table.
+The local verdict covers the selected roots. Before retiring any key,
+run the fleet verifier with independent coverage of the siblings. They
+can be in another scope on the same physical disk. Missing commitments,
+omitted keys or mismatched digests prevent fleet clearance. Recollect
+older table-only reports before using them in a new fleet decision.
+
 The fleet verifier rejects conflicting claims about a keyring fingerprint
 and duplicate live voter or store identities across rotation scopes. A
 retained predecessor dependency still blocks retirement.
