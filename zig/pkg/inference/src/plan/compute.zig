@@ -530,6 +530,9 @@ pub const PlanCompute = struct {
     /// Frames submit without waiting; each waits for its predecessor first
     /// (`setPipelined`). One frame runs while the host encodes the next.
     pipelined: bool = false,
+    /// Hand a pipelined frame's commands over before its predecessor has
+    /// been waited for. Null takes `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD`.
+    stream_ahead: ?bool = null,
     /// The one-value result the frame that computes it copies into a mapped
     /// token slot (`stageToken`).
     token_stage: ?struct { handle: *Handle, slot: usize } = null,
@@ -1425,10 +1428,11 @@ pub const PlanCompute = struct {
         return interval;
     }
 
-    /// `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=0` holds a pipelined frame's
-    /// commands until its predecessor has been waited for.
+    /// `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1` hands a pipelined frame's
+    /// commands over before its predecessor has been waited for. Off until
+    /// a planned decode step has been timed with it.
     fn streamAheadEnabled() bool {
-        return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_STREAM_AHEAD", true);
+        return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_STREAM_AHEAD", false);
     }
 
     fn relaunchDiagEnabled() bool {
@@ -1635,13 +1639,14 @@ pub const PlanCompute = struct {
             self.token_staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
         };
         if (self.pipelined) {
-            // The host encoded this frame while its predecessor ran. Its
-            // commands go to the device now, behind the predecessor's:
-            // held until the host has seen that one finish, they leave the
-            // device idle between every two steps (0.3 to 0.4 ms a token on
-            // an M4 Max, most of it the time a fresh submission takes to
-            // start). The frame itself is still submitted after the wait.
-            if (streamAheadEnabled()) self.inner.decoderRuntimeStreamFrameAhead();
+            // The host encoded this frame while its predecessor ran. With
+            // `stream_ahead` its commands go to the device now, behind the
+            // predecessor's: held until the host has seen that one finish,
+            // they leave the device idle between every two steps (0.3 to
+            // 0.4 ms a token for the executor's steps on an M4 Max, most of
+            // it the time a fresh submission takes to start). The frame
+            // itself is still submitted after the wait.
+            if (self.stream_ahead orelse streamAheadEnabled()) self.inner.decoderRuntimeStreamFrameAhead();
             try self.inner.decoderRuntimeWaitSubmittedFrame();
             return self.inner.decoderRuntimeSubmitFrame();
         }

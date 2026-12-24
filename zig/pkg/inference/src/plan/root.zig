@@ -1011,6 +1011,7 @@ test "plan compute hands a pipelined frame over before its predecessor is waited
     const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
     defer plan.destroy();
     try plan.setPipelined(true);
+    plan.stream_ahead = true;
     const cb = plan.backend();
     plan.begin(1);
     const out = try tinyForward(&cb, a, &input, true);

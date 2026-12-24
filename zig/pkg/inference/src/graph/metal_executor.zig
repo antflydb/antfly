@@ -2014,7 +2014,8 @@ const RuntimeContext = struct {
             if (token < 0) return error.InvalidModelOutput;
             if (try cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.continuation)) {
                 // Same metadata-only speculative append as the existing
-                // cancel path; B never executes or claims written KV rows.
+                // cancel path. Only B's head may have executed; the step
+                // that consumes this append writes the row again.
                 self.pipelined_kv_advanced_for = request.position + 1;
             } else if ((try decoder_gated_runtime.decoderRuntimePipelinedControl(&self.cb, .submit_pending)) != null) {
                 self.pipelined_decode_armed = true;
