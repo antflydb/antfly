@@ -130,7 +130,9 @@ pub fn resolveCudaA4bGptInferenceConfig(
         (if (std.mem.eql(u8, scope, "off")) 0 else backend_contracts.resident_expert_prefill_planes_mb)
     else
         0;
-    const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse backend_contracts.resident_expert_prefill_weights_mb + planes_mb, 64 * 1024));
+    // The mirrors exist only without the int8 activation tiles.
+    const mirrors_mb: u32 = if (@import("../execution/gemma4_native_plan.zig").quantizedProjections()) 0 else backend_contracts.resident_expert_prefill_weights_mb;
+    const prefill_weights_mb: u32 = @intCast(@min(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_PREFILL_WEIGHTS_MB") orelse mirrors_mb + planes_mb, 64 * 1024));
     const sized = backend_contracts.deviceSizedResidentExpertRequest(request, backend_contracts.qualifiedGeometry(detected.geometry) orelse detected.geometry, device_bytes, prefill_scratch_mb, prefill_weights_mb);
     return try backend_contracts.buildCudaA4bInferenceConfig(sized, detected.geometry);
 }

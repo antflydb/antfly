@@ -48,7 +48,7 @@ pub fn idleChunkCeiling(
     const ceiling = @max(configured_ceiling, 1);
     if (backend == .cuda) {
         if (@import("gemma4_native_plan.zig").Plan.resolve(config)) |plan|
-            return @min(ceiling, plan.geometry.prefillQueryLimit());
+            return @min(ceiling, plan.geometry.idlePrefillRows());
     }
     if (backend == .metal and
         config.family == .gemma and

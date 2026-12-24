@@ -89,7 +89,7 @@ fn reserveLoadPlan(host: Host, path: []const u8, backend: backends.BackendRuntim
         allow_automatic.* = false;
         return host.reserve_fn(host.context, path, backend, limits, plan.*, host.required_residency, failure);
     };
-    allow_automatic.* = optional;
+    allow_automatic.* = optional or plan.automatic_cuda_plan_unfunded;
     return reservation;
 }
 

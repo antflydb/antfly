@@ -54,6 +54,9 @@ pub const ModelLoadAdmissionPlan = struct {
     /// Explicit operator requests never receive a compatibility fallback.
     optional_cuda_peak_weight_bytes: usize = 0,
     optional_cuda_resident_weight_bytes: usize = 0,
+    /// The automatic CUDA plan needs no mirror bytes: its projections read
+    /// the quantized weights, so admission cannot withhold it.
+    automatic_cuda_plan_unfunded: bool = false,
 
     pub fn mappedBf16Plan(self: @This()) !@This() {
         var mapped = self;
@@ -727,6 +730,10 @@ pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, ba
         const arch = try @import("../architectures/model_definition.zig").detectArchitectureWithGgufFile(man.allocator, root, man, store.ggufFile());
         if (arch == .gpt and (explicit or native_plan.automaticArtifact(arch.gpt, store.ggufFile()))) admitted: {
             const selected = native_plan.Geometry.resolve(arch.gpt) orelse break :admitted;
+            if (native_plan.quantizedProjections()) {
+                result.automatic_cuda_plan_unfunded = !explicit;
+                break :admitted;
+            }
             const mirrors = try selected.mirroredBf16Bytes(store.ggufFile() orelse break :admitted);
             if (!explicit) {
                 result.optional_cuda_peak_weight_bytes = mirrors;
@@ -1345,8 +1352,11 @@ test "automatic native load admission uses parsed inventory independent of gener
     // actual selected artifact and derive geometry/storage from its metadata.
     manifest.gguf_generator_gemma4 = false;
     const plan = try estimateModelLoadAdmission(path, manifest, .{ .backend = .cuda }, null, false);
-    try std.testing.expectEqual(@as(usize, 4508876800), plan.optional_cuda_peak_weight_bytes);
-    try std.testing.expectEqual(@as(usize, 4508876800), plan.optional_cuda_resident_weight_bytes);
+    // Projections on the quantized weights fund no mirror.
+    const mirrors: usize = if (native_plan.quantizedProjections()) 0 else 4508876800;
+    try std.testing.expectEqual(mirrors, plan.optional_cuda_peak_weight_bytes);
+    try std.testing.expectEqual(mirrors, plan.optional_cuda_resident_weight_bytes);
+    try std.testing.expectEqual(mirrors == 0, plan.automatic_cuda_plan_unfunded);
     const direct = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .gguf_path = manifest.gguf_path.? };
     const direct_plan = try withNativeAuxiliaryAdmissionForPolicy(direct, .cuda, .{ .peak = .{}, .resident = .{} }, false);
     try std.testing.expectEqual(plan.optional_cuda_peak_weight_bytes, direct_plan.optional_cuda_peak_weight_bytes);
@@ -1364,6 +1374,6 @@ test "automatic native load admission uses parsed inventory independent of gener
     try std.testing.expectEqual(native_plan.Projection.bf16_donors, selected.projection);
     try std.testing.expect(@import("cuda_weights.zig").nativeExecutionPlan(&prepared, .{ .allow_automatic_plan = false }) == null);
     const mandatory = plan.withoutOptionalCudaMirrors();
-    try std.testing.expect(mandatory.peak.backend_weight_bytes < plan.peak.backend_weight_bytes);
-    try std.testing.expect(mandatory.resident.backend_weight_bytes < plan.resident.backend_weight_bytes);
+    try std.testing.expectEqual(plan.peak.backend_weight_bytes - mirrors, mandatory.peak.backend_weight_bytes);
+    try std.testing.expectEqual(plan.resident.backend_weight_bytes - mirrors, mandatory.resident.backend_weight_bytes);
 }

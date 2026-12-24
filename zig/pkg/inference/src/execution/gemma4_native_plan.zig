@@ -176,6 +176,13 @@ pub const Plan = struct {
     }
 };
 
+/// Multi-row Q4_0 projections read the resident GGUF blocks through int8
+/// activation tiles, so no BF16 mirror or tensor-core pack is built or
+/// admitted. `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` restores both copies.
+pub fn quantizedProjections() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES", true);
+}
+
 pub const Geometry = struct {
     donor_layers: usize,
     projection_input_width: usize = 0,
@@ -195,6 +202,17 @@ pub const Geometry = struct {
     /// Explicit chunks and scheduler admission remain authoritative.
     pub fn prefillQueryLimit(_: Geometry) usize {
         return @import("../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxQueryRows();
+    }
+
+    /// Rows an idle scheduler gives one prefill chunk. Activations are
+    /// bounded by the chunk, not the prompt: on the GB10 a 3,481-token E4B
+    /// prompt holds 1,012 MiB of temporaries as 2,048-row chunks (412 ms),
+    /// 510 MiB as 1,024-row chunks (419 ms) and 331 MiB as 512-row chunks
+    /// (464 ms, level with llama.cpp's 512-row batches at 471 ms).
+    pub const idle_prefill_rows = 1024;
+
+    pub fn idlePrefillRows(self: Geometry) usize {
+        return @min(self.prefillQueryLimit(), idle_prefill_rows);
     }
 
     /// Short prefixes retain their allocation-free functional program. Long
@@ -262,6 +280,7 @@ test "native Gemma4 donor mirror inventory excludes the shared suffix and non-pr
 
 test "Gemma4 CUDA bounded prefill scratch retains explicit chunks" {
     const geometry: Geometry = .{ .donor_layers = 24 };
+    try std.testing.expectEqual(@as(usize, 1024), geometry.idlePrefillRows());
     try std.testing.expectEqual(@as(usize, 8192), geometry.prefillChunkRows(8192, 0));
     try std.testing.expectEqual(@as(usize, 2048), geometry.prefillChunkRows(8193, 0));
     try std.testing.expectEqual(@as(usize, 2048), geometry.prefillChunkRows(131040, 0));
