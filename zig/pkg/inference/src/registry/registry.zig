@@ -1975,11 +1975,14 @@ fn manifestTypeFromTasks(tasks: []const []const u8, fallback: manifest_mod.Model
     for (tasks) |task| {
         if (std.mem.eql(u8, task, "generate") or std.mem.eql(u8, task, "generators")) return .generator;
     }
-    for (tasks) |task| {
-        if (std.mem.eql(u8, task, "read") or std.mem.eql(u8, task, "readers")) return .reader;
-    }
+    // A transcriber also serves "read" (audio documents), so it is named
+    // before the reader: the other order publishes a speech model as an
+    // image reader, and its audio requests are refused.
     for (tasks) |task| {
         if (std.mem.eql(u8, task, "transcribe") or std.mem.eql(u8, task, "transcribers")) return .transcriber;
+    }
+    for (tasks) |task| {
+        if (std.mem.eql(u8, task, "read") or std.mem.eql(u8, task, "readers")) return .reader;
     }
     for (tasks) |task| {
         if (std.mem.eql(u8, task, "rewrite") or std.mem.eql(u8, task, "rewriters")) return .rewriter;
@@ -2780,6 +2783,30 @@ test "synthesized pulled manifest accepts plural task directory hints" {
     try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"tasks\":[\"read\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"inputs\":[\"image\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"capabilities\"") == null);
+}
+
+test "synthesized pulled manifest keeps a speech model a transcriber without a task hint" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "models/whisper-tiny");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "models/whisper-tiny/config.json",
+        .data = "{\"model_type\":\"whisper\"}",
+    });
+
+    const model_dir = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "models/whisper-tiny" });
+    defer allocator.free(model_dir);
+
+    const manifest_json = try synthesizePulledModelManifestJson(allocator, model_dir, null, null);
+    defer allocator.free(manifest_json);
+
+    try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"type\":\"transcriber\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"tasks\":[\"transcribe\",\"read\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest_json, "\"inputs\":[\"audio\"]") != null);
 }
 
 test "synthesized pulled manifest records a vad task as an audio classifier" {
