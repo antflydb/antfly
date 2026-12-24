@@ -17626,7 +17626,8 @@ CI inventories direct signature verifiers in the server and embedded
 packages, including relative imports of the root signer. It also flags
 direct Ed25519 and ML-DSA signing key declarations under each Zig
 package's `src` tree for review, including qualified imports and type
-aliases. The ML-DSA-87 inventory counts direct key references per file.
+aliases. Proof and search inventories normalize literal Zig `@field`
+selectors before tracing aliases. The ML-DSA-87 inventory counts direct key references per file.
 It cannot establish which permission checks a caller performed. A
 separate authorization inventory covers new search request construction
 throughout the server, including C ABI and serverless adapters.

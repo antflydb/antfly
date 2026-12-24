@@ -22,7 +22,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
-from check_zig_checksum_usage import delimiter_pairs, tokens
+from check_zig_checksum_usage import Token, delimiter_pairs, tokens
 
 ROOT = Path(__file__).resolve().parents[2] / "zig/pkg"
 WRITERS = {
@@ -230,16 +230,43 @@ def namespace_alias_target(ts, pairs, i):
         j = pairs[j + 1]
     elif ts[j].kind != "identifier":
         return None
-    while j + 2 < len(ts) and ts[j + 1].value == "." and ts[j + 2].kind == "identifier":
+    while (
+        j + 2 < len(ts)
+        and ts[j + 1].value == "."
+        and ts[j + 2].kind in ("identifier", "quoted_identifier")
+    ):
         j += 2
     return j if j + 1 < len(ts) and ts[j + 1].value == ";" else None
+
+
+def policy_tokens(source):
+    """Normalize literal @field selectors before tracing namespace aliases."""
+    ts = tokens(source)
+    if "@field" not in source:
+        return ts
+    pairs = delimiter_pairs(ts)
+    skip = set()
+    for i, token in enumerate(ts):
+        if token.value != "@field" or i + 1 not in pairs:
+            continue
+        end = pairs[i + 1]
+        if ts[end - 1].value == ",":
+            end -= 1
+        if end <= i + 4 or ts[end - 2].value != "," or ts[end - 1].kind != "string":
+            continue
+        field = ts[end - 1]
+        ts[end - 2] = Token("punct", ".", ts[end - 2].offset)
+        ts[end - 1] = Token("identifier", field.value[1:-1], field.offset)
+        skip.update((i, i + 1))
+        skip.update(range(end, pairs[i + 1] + 1))
+    return [t for i, t in enumerate(ts) if i not in skip]
 
 
 def fresh_search_requests(source):
     """Detect explicit and inferred SearchRequest constructors outside Zig tests."""
     if "SearchRequest" not in source:
         return
-    ts = tokens(source)
+    ts = policy_tokens(source)
     pairs = delimiter_pairs(ts)
     values = [t.value for t in ts]
     # Zig declarations can follow their uses. Resolve local type aliases
@@ -309,7 +336,7 @@ def primitive_proof_operations(source, *, signing=False):
         and "root_signing_identity.zig" not in source
     ):
         return
-    ts = tokens(source)
+    ts = policy_tokens(source)
     pairs = delimiter_pairs(ts)
 
     def namespace(index):
@@ -326,7 +353,7 @@ def primitive_proof_operations(source, *, signing=False):
     references = []
     assignments = []
     for i, token in enumerate(ts):
-        if i <= skip or token.kind != "identifier":
+        if i <= skip or token.kind not in ("identifier", "quoted_identifier"):
             continue
         if token.value == "test":
             body = i + 1
@@ -490,6 +517,32 @@ class HybridProofPolicy(unittest.TestCase):
                 if owner == "finalizePlan"
             ],
             ["schema_command_fence", "init", "verifyFor", "encodeBegin"],
+        )
+
+    def test_literal_field_aliases_require_proof_and_search_review(self):
+        source = """
+            const Ed = @field(@import("std").crypto.sign, "Ed25519");
+            const PQ = @field(std.crypto.sign.mldsa, "MLDSA87",);
+            const Request: type = @field(api, "SearchRequest");
+            fn issue() void {
+                const Key = @field(Ed, "KeyPair");
+                _ = PQ.@"SecretKey";
+                _ = Request{};
+            }
+            fn accept() void {
+                _ = @field(@field(std.crypto.sign, "Ed25519"), "Signature");
+                _ = @field(@import("root_signing_identity.zig"), "verify");
+            }
+            test "fixture" { _ = @field(Ed, "Signature"); }
+        """
+        self.assertEqual(list(fresh_search_requests(source)), ["issue"])
+        self.assertEqual(
+            list(primitive_proof_operations(source, signing=True)),
+            [("issue", "ed25519"), ("issue", "mldsa87")],
+        )
+        self.assertEqual(
+            list(primitive_proof_operations(source)),
+            [("accept", "ed25519"), ("accept", "root")],
         )
 
     def test_classical_signer_aliases(self):
