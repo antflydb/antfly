@@ -135,13 +135,17 @@ Omitting reasons selects all retryable review pages. The reason counts in
 The quality count describes pages that still need attention. The retry
 count describes pages eligible for another automatic pass. With
 `review_selection_version` 2, a grounded page with a completed suggestion,
-a rejected alternate or unsupported geometry stays visible for human review
+a rejected alternate or an unsupported render stays visible for human review
 but drops out of the retry histogram. Interrupted reads remain eligible.
 Older manifests can overestimate eligible pages until republication. Replay
 consumes the original histogram and checks the evidence before calling a
 reader. A zero-call skip records its cause in `extraction_warning` without
 creating a model receipt. On an interrupted review, the prior receipt
-continues to describe the last actual invocation.
+continues to describe the last actual invocation. A retained warning with
+prior calls but no structured receipt cannot establish which crop to
+resume. Keep that page in the review queue. Quarantined descriptions
+without localized omissions and already projected photo stamps also
+stay out of the automatic retry count.
 
 For full-page grounded suggestions, a repeated footer records `footer_echo`
 and a repeated transcript records `unchanged_text`. An empty result or a

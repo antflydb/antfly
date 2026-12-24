@@ -135,6 +135,11 @@ Reject mismatched orientations and stale dimensions before a reader call.
 Full-page suggestions retain the displayed pixel coordinates and remain
 separate from searchable text until review.
 
+A detail crop can omit the printed page stamp. Reject a conflicting
+stamp or a footer echo, and report a review suggestion only if a
+candidate was retained. On continuation, match prior candidates in order
+against distinct completed crop slots. Rejected slots can leave gaps.
+
 The unit stores detections and rendered dimensions for durable page recovery. An enrichment runtime can also reuse validated detection responses across work on the same raster. Its cache has 64 direct-mapped entries of at most 64 KiB each. A versioned digest binds exact trusted input bytes, MIME type, dimensions, immutable detector model revision and configuration. Bump the domain version when preprocessing or decoding changes. Mutable model references, untrusted media, oversized responses and contention bypass caching. Entries never outlive the runtime. A miss falls back to normal detection. Reader and caption changes always require a new coverage decision.
 
 For qualification, track calls avoided, reasons for each skip, detector errors, missing boxes, crop count, model revisions and elapsed time by stage. Measure decode, preprocessing, graph execution and postprocessing separately from transport and end-to-end time. Compare recall on small labels, handwriting, tables, photographed text and redactions. Keep a learned classifier optional until it improves the measured cost at the same recall.
