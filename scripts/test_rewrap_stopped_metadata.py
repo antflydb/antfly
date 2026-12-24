@@ -133,26 +133,8 @@ def test_advance_requires_approved_plan(voter):
     assert rotate.run(approved)["pending"] == ["wal", "metadata"]
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        None,
-        "pending",
-        "pin",
-        "owner",
-        "role",
-        "key",
-        "audit",
-        "payload",
-        "group",
-        "missing",
-        "swapped",
-        "node",
-    ],
-)
-def test_fleet_matches_both_successors_to_cold_member(voter, fault):
-    from recovery import voter_rotation as fleet
-
+@pytest.fixture
+def rotated_catalog(voter):
     root, _, _ = voter
     plan = json.loads((root.parent / "plan").read_bytes())
     targets = rotate.catalog_targets(2, plan["incarnation"].encode().hex())
@@ -206,6 +188,30 @@ def test_fleet_matches_both_successors_to_cold_member(voter, fault):
     pin = dict(root=str(root), plan="plan", completion="completion")
     docs = {"plan": json.dumps(plan).encode()}
     final["plan_sha256"] = pin["plan_sha256"] = hashlib.sha256(docs["plan"]).hexdigest()
+    return root, copies, rows, member, pin, docs, final
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "pending",
+        "pin",
+        "owner",
+        "role",
+        "key",
+        "audit",
+        "payload",
+        "group",
+        "missing",
+        "swapped",
+        "node",
+    ],
+)
+def test_fleet_matches_both_successors_to_cold_member(rotated_catalog, fault):
+    from recovery import voter_rotation as fleet
+
+    root, copies, rows, member, pin, docs, final = rotated_catalog
     if fault == "pending":
         final["pending"] = ["metadata"]
     elif fault == "pin":
@@ -246,3 +252,111 @@ def test_fleet_matches_both_successors_to_cold_member(voter, fault):
             check()
     else:
         check()
+
+
+@pytest.mark.parametrize("old", ["wal-0", "metadata-0"])
+def test_manifest_needs_independent_cold_receipts_for_each_predecessor(
+    rotated_catalog, old
+):
+    from datetime import datetime, timedelta, UTC
+    import verify_key_retirement_evidence as evidence
+
+    root, copies, rows, member, pin, docs, final = rotated_catalog
+
+    def save(name, doc):
+        raw = json.dumps(doc).encode()
+        (root.parent / name).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    (root.parent / "plan").write_bytes(docs["plan"])
+    pin["completion_sha256"] = save("completion", final)
+    now = datetime.now(UTC)
+
+    def stamp(offset):
+        return (now + timedelta(seconds=offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    inv = save("inventory", dict(version=1, copies=copies))
+    opened = {}
+    for copy, row in zip(copies, rows, strict=True):
+        row.update(
+            format="directory_key",
+            expected_sha256=copy["sha256"],
+            envelope_cipher="aes256-gcm",
+            status="verified_other_key",
+        )
+        opened[row["ref"]] = dict(
+            store_id=row["object_id"],
+            envelope_sha256=copy["sha256"],
+            wrapping_key_id=row["wrapping_key_id"],
+        )
+    audit = dict(
+        audit=evidence.LOCAL,
+        started_at=stamp(-20),
+        completed_at=stamp(-10),
+        status=evidence.CLEAR,
+        inventory_sha256=inv,
+        retiring_keys=[old],
+        retiring_archive_ciphers=[],
+        copies=rows,
+        directory_envelope_coverage=[
+            dict(path=str(root), status="verified", envelope_count=2)
+        ],
+    )
+    scope = dict(
+        id="local",
+        audit=evidence.LOCAL,
+        scope=dict(repository_roots=[], directory_envelope_roots=[str(root)]),
+        inventory="inventory",
+        inventory_sha256=inv,
+        report="audit",
+        report_sha256=save("audit", audit),
+        retiring_keys=[old],
+        retiring_archive_ciphers=[],
+        key_dependency_version=1,
+        voter_rotations=[pin],
+    )
+    plan = dict(
+        version=3,
+        not_before=stamp(-60),
+        valid_until=stamp(60),
+        require_audit_pins=True,
+        fleet_retiring_keys=[old],
+        scopes=[scope],
+    )
+
+    def check():
+        save("fleet", plan)
+        return evidence.reconcile(
+            root.parent / "fleet", lambda: now, dependency_manifest=True
+        )
+
+    blocked = check()
+    assert not blocked["fleet"]["unverified_scopes"], blocked["scopes"]
+    assert "cold voter recovery" in blocked["fleet"]["voter_recovery"]["reason"], (
+        blocked
+    )
+    member.update(cluster="fixture", rollout="rotation", scope_id="local")
+    cold = dict(
+        member,
+        stores=opened,
+        cold_reopen=True,
+        local_read=True,
+        quorum_healthy=True,
+        recovered_at=stamp(-5),
+        inventory_sha256=inv,
+    )
+    recovery = dict(
+        roster=[member],
+        path="cold",
+        sha256=save("cold", dict(version=1, voters=[cold])),
+    )
+    plan.update(version=4, voter_recovery=recovery)
+    verified = check()
+    assert verified["status"] == evidence.CLEAR, verified
+    resources = verified["dependency_manifest"]["scopes"][0]["resources"]
+    assert len(resources) == 2
+    for row in resources:
+        assert row["voter_recovery"]["rotation_plan_sha256"] == pin["plan_sha256"]
+    cold["local_read"] = False
+    recovery["sha256"] = save("cold", dict(version=1, voters=[cold]))
+    assert check()["status"] == evidence.UNVERIFIED
