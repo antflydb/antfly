@@ -907,6 +907,34 @@ Raft throughput also increased. These measurements cannot isolate a causal
 speedup. Concurrent catalog throughput and metadata thread counts still
 favor Raft.
 
+#### Sequence admission experiment, December 23–24
+
+The [32 trials](results/hosted-sequence-preflight-2026-12-23-macos-arm64.jsonl)
+used the same concurrent catalog workload with 25 pairs per data client
+and five seconds of cooldown. The candidate let an administrative sequence
+mutation wait once for another local mutation to finish, for at most
+10 ms or the remaining request budget. After that it could proceed with
+normal conditional admission. The first four blocks used baseline, candidate,
+candidate, baseline. The next four reversed that order. Within each block
+the order was Raft, QuePaxa, QuePaxa, Raft. Each row reports medians of
+eight trials, including the median of the individual p99 values.
+
+| Build | Engine | Creates/s | Create p99 ms | Data ops/s | Metadata CPU s | Peak RSS MiB | Peak threads | Host busy |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | Raft | 120.44 | 90.49 | 397.35 | 4.21 | 528 | 167 | 97% |
+| Baseline | QuePaxa | 86.69 | 101.97 | 453.69 | 3.62 | 914 | 318.5 | 97% |
+| Candidate | Raft | 127.12 | 120.78 | 405.53 | 4.18 | 583 | 168.5 | 95% |
+| Candidate | QuePaxa | 82.20 | 101.26 | 449.77 | 3.77 | 996 | 333 | 94% |
+
+All trials passed cold verification. The first four blocks favored waiting,
+but the effect reversed in the second set. The busy shared host and wide
+trial spread limit the comparison. We removed the wait because it showed
+no repeatable improvement. Stripped ReleaseFast SHA-256 values were
+`74bed7b7bdbd5666e6a0956d2fc08e1728ce9260f7087fb67176d55f68c665c3`
+for the baseline at `c30cc73879` and
+`4662165704c2d496c9ca5f91dd3302de830752e777c733fee92331f75dd8852b`
+for the experimental binary.
+
 #### Statement capture follow-up on macOS arm64, December 23
 
 The [20 short trials after the capture change](results/hosted-paired-capture-2026-12-23-macos-arm64.jsonl)
