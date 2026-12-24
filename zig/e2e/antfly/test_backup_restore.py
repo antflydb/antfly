@@ -68,8 +68,13 @@ from helpers import assert_created_index, retry_index_creation, wait_until
 from native_debug import debuggable_command, native_stack_dumps
 from port_reservations import LoopbackPortReservations
 from process_lifecycle import quepaxa_metadata_worker
-from recovery_files import assert_no_cleartext as _assert_markers_absent
-from recovery_files import contains_marker, file_sha256
+from recovery_files import (
+    assert_no_cleartext as _assert_markers_absent,
+    assert_voter_no_cleartext,
+    contains_marker,
+    embedded_markers,
+    file_sha256,
+)
 
 BACKUP_CONNECTION = "e2e-backups"
 
@@ -4600,10 +4605,7 @@ def _retained_row_markers(row, *, prefix_length=None):
     for value in row.values():
         raw = value[:prefix_length].encode()
         assert len(raw) >= 32
-        markers.append(raw)
-        for offset in range(3):
-            complete = (len(raw) - offset) // 3 * 3
-            markers.append(base64.b64encode(raw[offset : offset + complete]))
+        markers.extend(embedded_markers(raw))
     return markers
 
 
@@ -16518,10 +16520,7 @@ def _cross_backend_table_recovery(
                             store_ids.add(receipt["store_id"])
                     # Also scan sibling payloads and snapshot staging. A valid
                     # envelope alone does not prove that a write used the WAL.
-                    for suffix in ("", "-replicas", "-snapshots"):
-                        _assert_markers_absent(
-                            target.root / f"data-{node}{suffix}", markers
-                        )
+                    assert_voter_no_cleartext(target.root, node, markers)
                 for group in topology[1]:
                     primary = replica / f"group-{group}" / "table-db"
                     if target_backend == "raft":

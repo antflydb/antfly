@@ -74,6 +74,7 @@ class _EncryptedArtifactApi(AuthApi):
 
 
 def _verify_raft_table_keys(server, rings, markers):
+    from recovery_files import embedded_markers
     from test_backup_restore import (
         _assert_markers_absent,
         _raft_directory_inventory,
@@ -105,7 +106,14 @@ def _verify_raft_table_keys(server, rings, markers):
     # per-group apply, WAL, table and change-journal keys.
     assert len(observed) == 4 * len(groups) + 2
     assert markers, "expected at least one source value to check on disk"
-    _assert_markers_absent(root, markers)
+    _assert_markers_absent(
+        root,
+        {
+            part
+            for raw in markers
+            for part in (embedded_markers(raw) if len(raw) >= 16 else (raw,))
+        },
+    )
 
 
 def _record_mounted_root(request, volume, root):
@@ -1921,13 +1929,20 @@ def test_hierarchy_member_hint_requires_source_access(
         assert '"hits"' not in denied.text
 
 
-def _check_rerank_revision(api, server, path, query, reader, filter_path, markers):
-    # Change the source policy after admission, once the model has scored
-    # the candidates. Restoring it must not revive an older request.
+def _check_model_revision(
+    api, server, path, query, reader, filter_path, markers, *, downstream_reranker=None
+):
+    # Change the source policy after admission, once the model has processed
+    # its input. Restoring it must not revive an older request.
+    if downstream_reranker is not None:
+        before = downstream_reranker.requests_received
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     updated = threading.Event()
 
-    def change_source_filter():
+    def change_source_filter(inputs=None):
+        # Ignore background enrichment requests on the same provider.
+        if inputs is not None and query["semantic_search"] not in inputs:
+            return
         server.before_reply = None
         api.put(filter_path, {"term": {"org": "unavailable"}})
         removed = api.request_raw("DELETE", filter_path)
@@ -1943,6 +1958,8 @@ def _check_rerank_revision(api, server, path, query, reader, filter_path, marker
         server.before_reply = None
     assert updated.is_set(), blocked.text
     assert blocked.status_code == 403, blocked.text
+    if downstream_reranker is not None:
+        assert downstream_reranker.requests_received == before
     for marker in (
         '"hits"',
         '"graph_results"',
@@ -1954,6 +1971,8 @@ def _check_rerank_revision(api, server, path, query, reader, filter_path, marker
     _as(api, reader, reader)
     fresh = api.post(path, query)["responses"][0]
     assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
+    if downstream_reranker is not None:
+        assert downstream_reranker.requests_received > before
     return fresh
 
 
@@ -2002,7 +2021,7 @@ def _check_rerank_key_revocation(api, server, path, query, reader, markers):
 def test_artifact_vector_search_requires_source_access(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixture
-    openai_embedder,
+    progressive_openai_embedder,
     inference_embedder,
     inference_reranker_server,
     num_shards,
@@ -2015,6 +2034,10 @@ def test_artifact_vector_search_requires_source_access(
         "vector_inputs",
         {"inserts": {"source": {"org": "private", "title": "Protected vector input"}}},
     )
+    # The generator alone creates this marker. No source row or index
+    # definition contains it, so a cold scan also exercises derived storage.
+    generated_marker = "78b80ef95d4a189a9e9214cb09198ec4"
+    echo_generator.statement_prefix = generated_marker + " "
     artifacts = "/tables/vector_outputs/artifacts"
     api.put(
         f"{artifacts}/brief/enrichment",
@@ -2062,7 +2085,7 @@ def test_artifact_vector_search_requires_source_access(
         "producer": {
             "provider": "openai",
             "model": "text-embedding-3-small",
-            "url": openai_embedder,
+            "url": progressive_openai_embedder.url,
         },
     }
     for name, index, source in (
@@ -2304,9 +2327,11 @@ def test_artifact_vector_search_requires_source_access(
             api.get("/tables/vector_outputs/documents/generated?fields=_artifacts"),
             api.post(query_path, search),
         )
-        assert "Protected vector input" in (
-            _statement(api, "vector_outputs", "generated", "brief") or ""
-        )
+        statement = _statement(api, "vector_outputs", "generated", "brief") or ""
+        assert "Protected vector input" in statement
+        assert statement.startswith(generated_marker)
+        if isinstance(api, _EncryptedArtifactApi):
+            api.markers.add(generated_marker.encode())
         assert_projections(allowed=True)
         assert vector_ready(semantic), api.post(query_path, semantic)
         for query in sparse_queries:
@@ -2361,7 +2386,14 @@ def test_artifact_vector_search_requires_source_access(
             assert vector_ready(query), (query, api.post(query_path, query))
         counted = api.post(query_path, count)
         count_hits = counted["responses"][0]["hits"]
-        assert count_hits["total"] == vector_hits["total"], counted
+        current = vector_ready(search)
+        assert current, counted
+        assert count_hits["total"] == current["total"], (counted, current)
+        assert count_hits["total"] == vector_hits["total"], (
+            counted,
+            vector_hits,
+            current,
+        )
         assert count_hits["hits"] == [], counted
 
     _as(api, "vector_reader", "vector_reader")
@@ -2371,7 +2403,36 @@ def test_artifact_vector_search_requires_source_access(
         assert_search_denied()
 
     filter_path = "/auth/v1/users/vector_reader/row-filters/vector_inputs"
-    fresh = _check_rerank_revision(
+    # Use distinct query text to force a provider call even with a warm
+    # embedding cache. A grant revision during query embedding must cut off
+    # the next model before it sees any protected candidate or parent.
+    fresh = _check_model_revision(
+        api,
+        progressive_openai_embedder,
+        query_path,
+        {
+            **semantic,
+            "semantic_search": "protected vector revision probe",
+            "full_text_search": reranked["full_text_search"],
+            "aggregations": facets,
+            "reranker": reranked["reranker"],
+            "profile": True,
+        },
+        "vector_reader",
+        filter_path,
+        (
+            "Protected vector input",
+            generated_marker,
+            '"generated"',
+            '"aggregations"',
+            '"buckets"',
+            '"profile"',
+        ),
+        downstream_reranker=inference_reranker_server,
+    )
+    assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
+
+    fresh = _check_model_revision(
         api,
         inference_reranker_server,
         query_path,
@@ -3555,7 +3616,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     # supplies a highlighted snippet and the graph reads public edges.
     # A grant change during reranking must invalidate both result sets.
     for seeded_walk in (primary_walk, *vector_walks, ranked_manual):
-        fresh = _check_rerank_revision(
+        fresh = _check_model_revision(
             api,
             inference_reranker_server,
             query_path,

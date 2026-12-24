@@ -2302,6 +2302,7 @@ class OpenAiEmbeddingServer:
         self.response_delay_s = response_delay_s
         self.rate_limit_after_requests = rate_limit_after_requests
         self.rate_limit_input_substring: str | None = None
+        self.before_reply = None
         self._request_count = 0
         self._request_lock = threading.Lock()
         self._accepted_requests = 0
@@ -2394,6 +2395,8 @@ class OpenAiEmbeddingServer:
                         },
                     }
                 ).encode("utf-8")
+                if callback := outer.before_reply:
+                    callback(inputs)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))

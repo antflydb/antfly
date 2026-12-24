@@ -1732,9 +1732,9 @@ def _rewrap_replacement_primaries(cluster, node, groups):
 def test_enrolled_owner_becomes_encrypted_replacement_voter(
     three_by_three_backup_cluster,
 ):
+    from recovery_files import assert_voter_no_cleartext
     from test_backup_restore import (
         _assert_local_rows_at,
-        _assert_markers_absent,
         _batch_cluster_docs_when_writable,
         _create_cluster_table_when_admitted,
     )
@@ -1939,5 +1939,4 @@ def test_enrolled_owner_becomes_encrypted_replacement_voter(
         close_owner()
         markers = [item["body"].encode() for item in (docs | fresh).values()]
         markers += [base64.b64encode(item) for item in markers]
-        for suffix in ("", "-replicas", "-snapshots"):
-            _assert_markers_absent(cluster.root / f"data-{incoming}{suffix}", markers)
+        assert_voter_no_cleartext(cluster.root, incoming, markers)

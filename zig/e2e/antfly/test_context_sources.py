@@ -40,6 +40,7 @@ class EchoGenerator:
     """OpenAI-compatible structured generator echoing each item's input."""
 
     def __init__(self) -> None:
+        self.statement_prefix = ""
         self.inputs: list[str] = []
         self.errors: list[Exception] = []
         self.lock = threading.Lock()
@@ -77,7 +78,10 @@ class EchoGenerator:
                 items.append(
                     {
                         "item": item["id"],
-                        "value": {"kind": "fact", "statement": item["input"]},
+                        "value": {
+                            "kind": "fact",
+                            "statement": self.statement_prefix + item["input"],
+                        },
                     }
                 )
         call = {
