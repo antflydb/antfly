@@ -644,13 +644,14 @@ fn AdapterFor(comptime Group: type) type {
                 const cut = try self.admittedCut(command);
                 const entropy: std.Random.IoSource = .{ .io = self.group.peer.io };
                 const id = entropy.interface().int(u128) | 1;
-                if (submitted) |observed| observed.* = true;
-                const proposed = if (self.catalog_worker) |owner|
-                    runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.publishWorkAfter, .{ self.group, owner, cut, id, command })
-                else
-                    runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfter, .{ self.group, cut, id, command });
-                return proposed catch |err| {
-                    const mapped = proposalError(err);
+                // runRequest joins the task even on timeout. Publish its
+                // witness only after the join, preserving any earlier submit.
+                var dispatched = false;
+                defer if (dispatched) {
+                    if (submitted) |observed| observed.* = true;
+                };
+                return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeAfterObserved, .{ self.group, self.catalog_worker, cut, id, command, &dispatched }) catch |err| {
+                    const mapped = observedProposalError(err, dispatched);
                     if (command == .apply_transaction_sessions and mapped == error.MetadataMutationOutcomeUnknown) {
                         std.log.debug("transaction session proposal outcome unknown at catalog prefix={} err={s}", .{ cut.index, @errorName(err) });
                     }
@@ -679,13 +680,22 @@ fn AdapterFor(comptime Group: type) type {
                     }
                 }
                 const cut = try self.admittedCut(command);
-                if (submitted) |observed| observed.* = true;
-                const receipt = runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeJournaledAfter, .{ self.group, cut, command }) catch |err| {
-                    event = if (err == error.PrefixChanged) .prefix_changed else .proposal_error;
-                    return proposalError(err);
+                var dispatched = false;
+                defer if (dispatched) {
+                    if (submitted) |observed| observed.* = true;
+                };
+                const receipt = runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeJournaledAfterObserved, .{ self.group, cut, command, &dispatched }) catch |err| {
+                    event = if (err == error.PrefixChanged) .prefix_changed else if (dispatched) .proposal_error else .admission_error;
+                    return observedProposalError(err, dispatched);
                 };
                 event = .committed;
                 return receipt;
+            }
+
+            fn observedProposalError(err: anyerror, dispatched: bool) anyerror {
+                const mapped = proposalError(err);
+                if (!dispatched and mapped == error.MetadataMutationOutcomeUnknown) return err;
+                return mapped;
             }
 
             fn proposalError(err: anyerror) anyerror {

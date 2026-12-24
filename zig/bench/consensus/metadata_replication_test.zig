@@ -231,7 +231,10 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     const reserved: antfly.metadata.TransitionCommand = .{ .initialize_metadata_incarnation = before_retry.incarnation };
     try std.testing.expectError(error.PrefixChanged, second.proposeJournaledAfter(before_retry, reserved));
     const current = try second.readCut();
-    try std.testing.expectError(error.ReservedCatalogActivation, second.proposeJournaledAfter(current, reserved));
+    try std.testing.expectError(error.ReservedCatalogActivation, second.proposeJournaledAfterObserved(current, reserved, &submitted));
+    try std.testing.expect(!submitted);
+    try std.testing.expectError(error.ReservedCatalogActivation, second.proposeAfterObserved(null, current, 3, reserved, &submitted));
+    try std.testing.expect(!submitted);
     var corrupt = current;
     corrupt.prefix[0] ^= 1;
     try std.testing.expectError(error.WrongCatalogCut, second.proposeJournaledAfter(corrupt, command));

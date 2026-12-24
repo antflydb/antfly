@@ -2422,7 +2422,14 @@ pub const MetadataHttpServer = struct {
                 try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied);
                 return ctx.status(409).text(@errorName(err));
             }
-            if (!submitted) try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+            if (!submitted) {
+                try ctx.setHeader(routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed);
+                // A stale snapshot is a routing failure only while the
+                // owner can prove this request never reached proposal.
+                if (metadata_authority.isRetryableError(err)) return ctx.status(503).text(@errorName(err));
+            } else if (input == .mutate) {
+                std.log.warn("catalog mutation failed after possible submission kind={s} action={s} err={s}", .{ @tagName(input.mutate.mutation.kind), @tagName(input.mutate.mutation.action), @errorName(err) });
+            }
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
         };
         defer ctx.allocator.free(response);
@@ -6649,9 +6656,14 @@ test "system catalog read identity avoids diagnostic inventories and fences repl
         }
         try std.testing.expectEqual(prior_reads, fixture.reads);
         try std.testing.expectEqual(prior_submits + 1, fixture.schema_submits);
-        for ([_]anyerror{ error.CatalogOccupancyNotReady, error.MetadataMutationOutcomeUnknown }, 0..) |err, index| {
-            fixture.schema_error = err;
-            fixture.schema_effect = index == 1;
+        for ([_]struct { failure: anyerror, submitted: bool }{
+            .{ .failure = error.CatalogOccupancyNotReady, .submitted = false },
+            .{ .failure = error.MetadataMutationOutcomeUnknown, .submitted = true },
+            .{ .failure = error.MetadataSnapshotHeadMismatch, .submitted = false },
+            .{ .failure = error.MetadataSnapshotHeadMismatch, .submitted = true },
+        }) |case| {
+            fixture.schema_error = case.failure;
+            fixture.schema_effect = case.submitted;
             var req = try httpx.Request.init(alloc, .POST, routes.Routes.internal_schema_validation);
             defer req.deinit();
             try req.setBody(command);
@@ -6665,8 +6677,8 @@ test "system catalog read identity avoids diagnostic inventories and fences repl
             defer ctx.deinit();
             var response = try server.metadataSchemaValidation(&ctx);
             defer response.deinit();
-            try std.testing.expectEqual(system_catalog.httpStatus(err), response.status.code);
-            try std.testing.expectEqualStrings(if (index == 0) routes.Routes.raft_mutation_outcome_not_proposed else routes.Routes.raft_mutation_outcome_unknown, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
+            try std.testing.expectEqual(if (case.submitted) system_catalog.httpStatus(case.failure) else @as(u16, 503), response.status.code);
+            try std.testing.expectEqualStrings(if (!fixture.schema_effect) routes.Routes.raft_mutation_outcome_not_proposed else routes.Routes.raft_mutation_outcome_unknown, response.headers.get(routes.Routes.raft_mutation_outcome_header).?);
         }
         fixture.schema_error = null;
         fixture.schema_effect = false;

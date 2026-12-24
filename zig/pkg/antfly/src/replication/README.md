@@ -15,6 +15,8 @@ The HTTP clients for metadata, transaction participants, forwarded batches and b
 
 The [shared HTTP request adapter](../common/http/httpx_request.zig) uses the same delivery observer for buffered and streaming requests on both HTTPX executors. Worker admission, DNS and connection setup precede the send notification. The observer marks possible delivery immediately before HTTP/1 request bytes or HTTP/2 headers can be sent. A response copy failure cannot reset that evidence.
 
+The [QuePaxa catalog adapter](../metadata/quepaxa_catalog_http.zig) tracks proposal admission separately from HTTP delivery. A request can reach the owner and still fail during worker admission, ownership validation, or command encoding. The owner joins the proposal task before checking whether it entered consensus. A stale snapshot before submission can then carry a retryable rejection. After submission the same error leaves the outcome unknown unless the owner has proof that another command won the slot.
+
 A rejection describes one attempt. It cannot resolve an earlier ambiguous attempt under the same identity. The batch coordinator also checks predicates, cancellation, and its attempt limit. A lost reply after possible dispatch leaves the result unknown. Reconcile an identified write with its original identity. Starting a new anonymous write can duplicate the effect. Local application with a pending standby acknowledgement requires waiting for the original position. A generic HTTP 503 supplies no evidence of rejection.
 
 ## Admitting reads

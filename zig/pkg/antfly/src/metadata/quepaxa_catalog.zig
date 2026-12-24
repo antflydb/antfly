@@ -761,18 +761,19 @@ pub fn Group(comptime Peer: type) type {
         /// Commit the exact command after the catalog service's admission
         /// checks. The receipt also covers commands that apply as no-ops.
         pub fn propose(self: *Self, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
-            return self.proposeUserAt(null, request_id, command, false);
+            return self.proposeUserAt(null, request_id, command, false, null);
         }
 
         /// Bind admission to the observed catalog cut. If another command
         /// advances the log, callers must observe and authorize work again.
         pub fn proposeAfter(self: *Self, cut: ReadCut, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
-            return self.proposeAfterWithAuthority(cut, request_id, command, false);
+            return self.proposeAfterObserved(null, cut, request_id, command, null);
         }
 
-        fn proposeAfterWithAuthority(self: *Self, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, owns_work: bool) !CommittedReceipt {
+        pub fn proposeAfterObserved(self: *Self, owner: ?jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
+            if (owner) |token| try self.requireWorkAfter(token, cut);
             try self.requireReadCut(cut, .historical);
-            return self.proposeUserAt(cut.index, request_id, command, owns_work);
+            return self.proposeUserAt(cut.index, request_id, command, owner != null, submitted);
         }
 
         fn requireReadCut(self: *Self, cut: ReadCut, mode: enum { historical, current }) !void {
@@ -942,12 +943,11 @@ pub fn Group(comptime Peer: type) type {
         pub fn publishWork(self: *Self, token: jobs.WorkToken, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
             const observed = try self.readOwnership();
             if (!std.meta.eql(token, try self.requireWork(observed))) return error.NotLeader;
-            return self.proposeUserAt(observed.index, request_id, command, true);
+            return self.proposeUserAt(observed.index, request_id, command, true, null);
         }
 
         pub fn publishWorkAfter(self: *Self, token: jobs.WorkToken, cut: ReadCut, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
-            try self.requireWorkAfter(token, cut);
-            return self.proposeAfterWithAuthority(cut, request_id, command, true);
+            return self.proposeAfterObserved(token, cut, request_id, command, null);
         }
 
         /// This worker recovers by reading its durable state and taking a new
@@ -966,9 +966,9 @@ pub fn Group(comptime Peer: type) type {
             if (cut.index != observed.index) return error.PrefixChanged;
         }
 
-        fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool) !CommittedReceipt {
+        fn proposeUserAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, owns_work: bool, submitted: ?*bool) !CommittedReceipt {
             try self.validateUserProposal(prefix, command, owns_work);
-            return self.proposeAt(prefix, request_id, command);
+            return self.proposeAtObserved(prefix, request_id, command, submitted);
         }
 
         fn validateUserProposal(self: *Self, prefix: ?u64, command: storage.TransitionCommand, owns_work: bool) !void {
@@ -1345,23 +1345,33 @@ pub fn Group(comptime Peer: type) type {
         /// The state machine journals the public operation's identity and
         /// outcome. The consensus receipt only identifies its executing slot.
         pub fn proposeJournaledAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !CommittedReceipt {
+            return self.proposeJournaledAfterObserved(cut, command, null);
+        }
+
+        pub fn proposeJournaledAfterObserved(self: *Self, cut: ReadCut, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
             try self.requireReadCut(cut, .current);
             const encoded = try self.encodeProposalAt(cut.index, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const nonce = random.int(u64);
+            if (submitted) |observed| observed.* = true;
             const index = try self.peer.submitSlotBoundAfter(cut.index, nonce, encoded, random, self.max_rounds);
             const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), encoded);
             return self.captureReceipt(index, null, value);
         }
 
         fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
+            return self.proposeAtObserved(prefix, request_id, command, null);
+        }
+
+        fn proposeAtObserved(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand, submitted: ?*bool) !CommittedReceipt {
             if (request_id == activation_request) return error.ReservedCatalogActivation;
             const encoded = try self.encodeProposalAt(prefix, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
+            if (submitted) |observed| observed.* = true;
             const index = if (prefix) |cut|
                 try self.peer.submitAfter(cut, request_id, encoded, random, self.max_rounds)
             else
