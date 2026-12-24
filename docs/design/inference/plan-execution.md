@@ -4088,6 +4088,71 @@ A4B's footprint after the long phase and its peak (MB): 2,878 to 2,913 /
 3,205 to 3,248 before, 2,920 to 3,153 / 3,247 to 3,306 after, 2,920 to
 2,923 / 3,247 to 3,250 with the F32 tile; llama.cpp 10 GB.
 
+### The rows on 2026-12-24
+
+One ReleaseFast build of this branch against the baseline build and
+llama.cpp on the M4 Max, thirteen requests a run with the median of the
+last ten, in the order baseline, new, llama.cpp, llama.cpp, new,
+baseline. The host had other work on it (load 2.7 to 3.9). Milliseconds
+a request; footprint after the phase and its peak in MB.
+
+| | baseline | new | llama.cpp | new against llama.cpp | new footprint / peak | llama.cpp footprint / peak |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| E4B short (20 tokens, 64 out) | 810, 803 | 776, 775 | 751, 750 | 3.4% behind | 827 / 1,077 | 1,538 / 1,538 |
+| E4B long (3,483, 61 out) | 2,411, 2,417 | 2,413, 2,409 | 2,460, 2,461 | 2.0% ahead | 1,499 / 2,000 | 3,031 / 3,032 |
+| E4B image (287, 32 out) | 729, 729 | 684, 683 | 676, 676 | 1.1% behind | 1,766 / 2,148 | 3,174 / 3,174 |
+| E2B short | 445, 450 | 409, 412 | 446, 446 | 8.0% ahead | 859 / 862 | 1,376 / 1,376 |
+| E2B long | 935, 937 | 927, 928 | 972, 975 | 4.7% ahead | 1,120 / 1,271 | 1,909 / 1,909 |
+| E2B image | 457, 460 | 420, 420 | 414, 417 | 1.1% behind | 1,140 / 1,522 | 1,993 / 1,994 |
+| A4B short | 684, 678 | 660, 661 | 674, 673 | 1.9% ahead | 654 / 656 | 2,123 / 2,259 |
+| A4B long | 3,626, 3,624 | 3,605, 3,602 | 3,715, 3,695 | 2.7% ahead of its median, 3.5% behind its fast state | 3,113 / 3,207 | 10 GB |
+| A4B image | 983, 984 | 973, 974 | 1,068, 1,109 | 8.8% ahead | 3,122 / 3,283 | 10 GB |
+
+llama.cpp's E4B and E2B figures are the ones every earlier run gave
+(750, 2,460, 674 to 676; 446, 972 to 974, 414 to 417), its fast state.
+Its A4B long request has two: each run began at 3,469 to 3,488 ms for
+three to seven requests and then moved to 3,620 to 3,900, where the
+median sits; ours is behind the first and ahead of the second. Its A4B
+image request was 1,061 to 1,071 when quiet (the figure used) with
+excursions to 1,300 in the second run. The baseline's long and image
+figures predate the idle prefill chunks (1,024 rows on E2B, 1,536 on
+E4B) and the mapped A4B vision weights, which is most of the footprint
+difference on those rows.
+
+Token ids on the short, 815-token, 3,482-token and image prompts equal
+the baseline's on all three models (16 id lines each). The 13 response
+texts of a row equal llama.cpp's on every E4B row, on E2B's image row
+and on A4B's long row. E2B's short and long rows and A4B's short and
+image rows differ from llama.cpp's, and the baseline's differ the same
+way.
+
+E4B's decode step by the wall, from requests of 64 and 192 tokens on the
+short prompt (the difference over 128 tokens, medians of eight, ours,
+llama.cpp twice, ours): 11.69 and 11.74 ms a token, then 11.83 and
+11.85, against llama.cpp's 11.35, 11.33, 11.35 and 11.34, 3.0% to 4.5%
+behind. llama.cpp's own timer gives 11.12 to 11.23 ms a token over 64
+tokens and 11.26 to 11.30 over 192, its fast state. One of the eight
+192-token texts differs from llama.cpp's (the others are equal); the
+baseline was not run at 192 tokens.
+
+A test now takes the tail inside a frame: a gated prefill plan of one
+layer and the tail over a Q8_0 head, the tail's window of the frame's
+contract handed over as the frame executor does, and the first token
+returned by the tail with the frame completed and the contract counted
+once. The layer is planned and not run. A dense head cannot stand in:
+the planned tail declines one (the plan records F32 for it and the
+encoder expects no format), which no gated model reaches.
+
+`ANTFLY_METAL_DISABLE_PLANNED_ENCODER_COALESCING=1` is unchanged and
+still fails on Gemma 4. Letting a scope begun inside another take the
+next encoder, as `ANTFLY_METAL_TRACE_ENCODER_TIMING_SCOPES=1` does, gets
+past `RingKvRequiresPagedAttention` and decodes 14 tokens, then a copy
+inside a helper's own encoder opens a blit on the frame and Metal
+aborts; that change was not kept. The switch stays because
+`scripts/lightonocr3/check_metal_projections.m` runs its recurrent
+decode with it. For Gemma 4 the per-kernel table comes from
+`ANTFLY_METAL_TRACE_ENCODER_TIMING_SCOPES=1`.
+
 ## Not done
 
 - **Memory on Metal against the references** (see Process memory
