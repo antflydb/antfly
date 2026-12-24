@@ -20357,6 +20357,13 @@ pub extern fn antfly_metal_decode_runtime_begin_embedding_workspace(runtime: ?*R
 pub extern fn antfly_metal_decode_runtime_end_embedding_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_trim_embedding_workspace(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_decode_runtime_embedding_workspace_bytes(runtime: ?*RawMetalDecodeRuntime) usize;
+pub extern fn antfly_metal_decode_runtime_greedy_head_screen(
+    runtime: ?*RawMetalDecodeRuntime,
+    count_rows: c_int,
+    proxy_bytes: ?*usize,
+    bound_bytes: ?*usize,
+    rescored_rows: ?*u32,
+) c_int;
 pub extern fn antfly_metal_decode_runtime_expert_subbuffer_cache_snapshot(
     runtime: ?*const RawMetalDecodeRuntime,
     hits: *u64,
@@ -47431,6 +47438,161 @@ test "metal native decoder runtime argmax suppress stays device resident" {
 
     const suppress_two = [_]i32{ 3001, 17 };
     try std.testing.expectEqual(@as(usize, 1025), (try argmaxLogitsSuppressDevice(&provider, logits_tensor, out_dim, &suppress_two)) orelse return error.UnexpectedNull);
+}
+
+const TestQ6HeadRow = struct {
+    id: u32,
+    /// Weight index (below 32) and Q6_K level (0..63; 32 is zero).
+    levels: []const [2]u8,
+};
+
+const TestQ6HeadResult = struct { token: u32, rescored: u32, proxy_bytes: usize, bound_bytes: usize };
+
+/// Greedy token of a 262,144-row Q6_K head of width 1,536 whose rows are zero
+/// except `rows`, for an input of alternating +1 and -1. Every weight shares
+/// `scale`, so a row scores `scale` times the signed sum of (level - 32).
+fn testGreedyQ6Head(runtime: *RawMetalDecodeRuntime, scale: f16, rows: []const TestQ6HeadRow) !TestQ6HeadResult {
+    const width = 1536;
+    const vocab = 262144;
+    const row_bytes = width / 256 * 210;
+    const table = try std.testing.allocator.alloc(u8, vocab * row_bytes);
+    defer std.testing.allocator.free(table);
+    @memset(table, 0);
+    for (rows) |row| {
+        const block = table[@as(usize, row.id) * row_bytes ..][0..210];
+        @memset(block[128..192], 0xaa); // high bits of level 32
+        @memset(block[192..208], 1);
+        std.mem.writeInt(u16, block[208..210], @bitCast(scale), .little);
+        for (row.levels) |entry| {
+            try std.testing.expect(entry[0] < 32 and entry[1] < 64);
+            block[entry[0]] = entry[1] & 15;
+            block[128 + @as(usize, entry[0])] = 0xa8 | (entry[1] >> 4);
+        }
+    }
+    var input: [width]f32 = undefined;
+    for (&input, 0..) |*value, index| value.* = if (index % 2 == 0) 1 else -1;
+    const norm: [width]f32 = @splat(1);
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_rms_norm(runtime, 0, &norm, width));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_quantized_linear_slot(
+        runtime,
+        @backingInt(MetalQuantFormat.q6_k),
+        0,
+        table.ptr,
+        table.len,
+        width,
+        vocab,
+    ));
+    var hidden = try testDeviceTensorFromSlice(runtime, &input, &[_]i32{ 1, width });
+    defer hidden.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_greedy_head_screen(runtime, 1, null, null, null));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_encode_rms_norm_quantized_linear_argmax_device(
+        runtime,
+        0,
+        0,
+        std.math.maxInt(usize),
+        @backingInt(MetalQuantFormat.q6_k),
+        hidden.deviceHandle(),
+        hidden.deviceByteOffset(),
+        width,
+        1e-6,
+        vocab,
+        null,
+        0,
+        .{},
+    ));
+    var result: TestQ6HeadResult = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_read_token_id(runtime, &result.token));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_greedy_head_screen(
+        runtime,
+        0,
+        &result.proxy_bytes,
+        &result.bound_bytes,
+        &result.rescored,
+    ));
+    return result;
+}
+
+test "metal greedy Q6_K head picks the exact row where its Q4_0 proxy cannot" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    // Weight 1 sits at level 0 (-32 steps) against an input of -1, so every
+    // row scores 32 before its other weights and a proxy step is four steps.
+    const anchor = [2]u8{ 1, 0 };
+    // Nine and ten steps both round to the proxy's eight: the two rows have
+    // the same proxy bytes and are one Q6_K level apart.
+    const nine = [_][2]u8{ anchor, .{ 2, 41 } };
+    const ten = [_][2]u8{ anchor, .{ 2, 42 } };
+    for ([_][2]u32{ .{ 5, 70001 }, .{ 70001, 5 } }) |ids| {
+        const tie = try testGreedyQ6Head(runtime, 1.0 / 64.0, &.{
+            .{ .id = ids[0], .levels = &nine },
+            .{ .id = ids[1], .levels = &ten },
+        });
+        try std.testing.expectEqual(ids[1], tie.token);
+        try std.testing.expectEqual(@as(u32, 2), tie.rescored);
+    }
+
+    // The proxy ranks these two the wrong way round. Eight steps are a proxy
+    // level, so the first row's proxy is its exact 40. Twelve weights of one
+    // step all round to zero, so the second row's proxy is 32 for an exact
+    // 44. The proxy's winner sets a limit of 40 that the exact winner's proxy
+    // score is under: only the residual bound keeps it.
+    const eight = [_][2]u8{ anchor, .{ 2, 40 } };
+    const ones = [_][2]u8{
+        anchor,      .{ 2, 33 },  .{ 4, 33 },  .{ 6, 33 },  .{ 8, 33 },  .{ 10, 33 }, .{ 12, 33 },
+        .{ 14, 33 }, .{ 16, 33 }, .{ 18, 33 }, .{ 20, 33 }, .{ 22, 33 }, .{ 24, 33 },
+    };
+    for ([_][2]u32{ .{ 9, 200000 }, .{ 200000, 9 } }) |ids| {
+        const inverted = try testGreedyQ6Head(runtime, 1.0 / 64.0, &.{
+            .{ .id = ids[0], .levels = &eight },
+            .{ .id = ids[1], .levels = &ones },
+        });
+        try std.testing.expectEqual(ids[1], inverted.token);
+        try std.testing.expectEqual(@as(u32, 2), inverted.rescored);
+    }
+
+    // A best score under the absolute allowance orders nothing: every row is
+    // rescored and the exact scores alone decide.
+    const flat = try testGreedyQ6Head(runtime, 1.0 / 131072.0, &.{
+        .{ .id = 5, .levels = &nine },
+        .{ .id = 70001, .levels = &ten },
+    });
+    try std.testing.expectEqual(@as(u32, 70001), flat.token);
+    try std.testing.expectEqual(@as(u32, 262144), flat.rescored);
+}
+
+test "metal greedy Q6_K head derives one Q4_0 proxy and its row bounds" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    var proxy_bytes: usize = 1;
+    var bound_bytes: usize = 1;
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_greedy_head_screen(runtime, 0, &proxy_bytes, &bound_bytes, null));
+    try std.testing.expectEqual(@as(usize, 0), proxy_bytes + bound_bytes);
+
+    const head = try testGreedyQ6Head(runtime, 1.0 / 64.0, &.{.{ .id = 77, .levels = &.{.{ 1, 0 }} }});
+    try std.testing.expectEqual(@as(u32, 77), head.token);
+    // 18 bytes for 32 weights (a half scale and 32 nibbles), against the
+    // table's 210 bytes for 256; and two floats a row plus the limits.
+    const vocab: usize = 262144;
+    try std.testing.expectEqual(vocab * (1536 / 32) * 18, head.proxy_bytes);
+    try std.testing.expectEqual(vocab * 2 * @sizeOf(f32) + 2 * @sizeOf(f32), head.bound_bytes);
+
+    // Replacing the table rederives into the same buffers.
+    const again = try testGreedyQ6Head(runtime, 1.0 / 64.0, &.{.{ .id = 4242, .levels = &.{.{ 1, 0 }} }});
+    try std.testing.expectEqual(@as(u32, 4242), again.token);
+    try std.testing.expectEqual(head.proxy_bytes, again.proxy_bytes);
+    try std.testing.expectEqual(head.bound_bytes, again.bound_bytes);
 }
 
 test "metal native top-p samplers can select the nucleus crossing token" {

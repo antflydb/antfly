@@ -1856,8 +1856,10 @@ typedef struct {
 } antfly_metal_retained_pool;
 
 typedef struct {
-    id<MTLComputePipelineState> pack, seed, refine;
-    id<MTLBuffer> source, proxy, bounds, limits;
+    id<MTLComputePipelineState> pack, seed, refine, survivors;
+    id<MTLBuffer> source, proxy, bounds, limits, survivor_counts;
+    uint64_t traced_tokens;
+    bool trace, trace_print;
     id<MTLCommandBuffer> preparation;
     size_t source_offset, slot;
     uint64_t generation;
@@ -19644,6 +19646,19 @@ static NSString *antfly_metal_shader_source(void) {
            "        antfly_q6_k_scalar_even_impl<1u, 0u, 1u>(x, weights + row * p.row_blocks * 210u, scores + row, p, nullptr, lane, 0, uint3(0));\n"
            "        survivors &= survivors - 1u;\n"
            "    }\n"
+           "}\n"
+           "\n"
+           "// Counts the rows the refine step kept for exact scores into the token's\n"
+           "// slot. Dispatched only when counting is on (ANTFLY_METAL_TRACE_Q6_SCREEN=1\n"
+           "// or a test).\n"
+           "kernel void antfly_q6_k_argmax_survivors(\n"
+           "    device const float *scores [[buffer(0)]], device atomic_uint *counts [[buffer(1)]],\n"
+           "    constant uint2 &slot_rows [[buffer(3)]],\n"
+           "    ushort lane [[thread_index_in_simdgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint id = group * 32u + lane;\n"
+           "    const bool kept = id < slot_rows.y && scores[id] != -INFINITY;\n"
+           "    const uint n = popcount(simd_or(kept ? (1u << lane) : 0u));\n"
+           "    if (lane == 0u && n != 0u) atomic_fetch_add_explicit(&counts[slot_rows.x], n, memory_order_relaxed);\n"
            "}\n"
            "\n"
            ANTFLY_MSL_ABI_QUANT_REDUCE(antfly_q6_k_linear_1x_reduce) "\n"
@@ -42445,6 +42460,9 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             runtime->q6_screen.pack = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_prepare_q4_bounds");
             runtime->q6_screen.seed = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_argmax_seed");
             runtime->q6_screen.refine = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_argmax_refine");
+            runtime->q6_screen.survivors = antfly_metal_make_pipeline(device, precise_library, @"antfly_q6_k_argmax_survivors");
+            runtime->q6_screen.trace_print = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_Q6_SCREEN"));
+            runtime->q6_screen.trace = runtime->q6_screen.trace_print;
             runtime->head_rms_rope_split_f32_sg32_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_head_rms_rope_split_f32_sg32");
             runtime->qkv_head_rms_rope_f32_sg32_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_qkv_head_rms_rope_f32_sg32");
             if (runtime->head_rms_rope_split_f32_sg32_pipeline.threadExecutionWidth != 32 ||
@@ -50078,6 +50096,24 @@ static int antfly_metal_encode_greedy_q6_projection(
         screen->limits, 0, &params, sizeof(params));
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(vocab / 128, 1, 1), MTLSizeMake(128, 1, 1));
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    // ANTFLY_METAL_TRACE_Q6_SCREEN=1 counts the rows each token rescored.
+    // A token's count is read eight tokens later, when its frame is done.
+    if (screen->trace && screen->survivors != nil) {
+        enum { slots = 4096, lag = 8 };
+        if (screen->survivor_counts == nil)
+            screen->survivor_counts = [runtime->device newBufferWithLength:slots * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        if (screen->survivor_counts != nil) {
+            uint32_t *counts = screen->survivor_counts.contents;
+            const uint64_t token = screen->traced_tokens++;
+            if (screen->trace_print && token >= lag) fprintf(stderr, "metal_q6_screen: survivors=%u\n", counts[(token - lag) % slots]);
+            const uint32_t slot_rows[2] = { (uint32_t)(token % slots), (uint32_t)vocab };
+            counts[slot_rows[0]] = 0;
+            antfly_metal_set_compute_pipeline(encoder, screen->survivors);
+            antfly_metal_bind_three_buffers(encoder, descriptor->output_buffer, descriptor->output_offset,
+                screen->survivor_counts, 0, screen->survivor_counts, 0, slot_rows, sizeof(slot_rows));
+            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(vocab / 32, 1, 1), MTLSizeMake(32, 1, 1));
+        }
+    }
     antfly_metal_workload_profile_record_quant_matmul(runtime, descriptor,
         ANTFLY_METAL_QUANT_MATMUL_DISPATCH_MMV, ANTFLY_METAL_WORKLOAD_IMPLEMENTATION_BUNDLED);
     return 0;
@@ -84575,6 +84611,25 @@ int antfly_metal_workspace_frame_staging_capture(antfly_metal_decode_runtime *ru
     *required = geometry.capacity_bytes;
     return antfly_metal_capture_workspace_role(runtime, runtime->frame_host_staging_buffers[index],
         runtime->frame_host_staging_capacities[index], *required, 1, role);
+}
+
+// What the greedy head derived from its Q6_K table, and how many rows the
+// last counted token rescored exactly. Counting is off until `count_rows` is
+// passed once (or ANTFLY_METAL_TRACE_Q6_SCREEN=1); the count is valid once
+// that token's frame has completed.
+int antfly_metal_decode_runtime_greedy_head_screen(
+    antfly_metal_decode_runtime *runtime, int count_rows, size_t *proxy_bytes, size_t *bound_bytes, uint32_t *rescored_rows
+) {
+    if (runtime == NULL) return -1;
+    antfly_metal_q6_screen *screen = &runtime->q6_screen;
+    if (count_rows) screen->trace = true;
+    if (proxy_bytes != NULL) *proxy_bytes = screen->proxy.length;
+    if (bound_bytes != NULL) *bound_bytes = screen->bounds.length + screen->limits.length;
+    if (rescored_rows != NULL) {
+        const uint32_t *counts = screen->survivor_counts.contents;
+        *rescored_rows = counts != NULL && screen->traced_tokens != 0 ? counts[(screen->traced_tokens - 1) % 4096] : UINT32_MAX;
+    }
+    return 0;
 }
 
 size_t antfly_metal_decode_runtime_embedding_workspace_bytes(antfly_metal_decode_runtime *runtime) {
