@@ -13234,6 +13234,15 @@ requires the document watermark. The test checks the new roster across
 metadata replicas, verifies the encrypted archive and restarts a quorum
 including the incoming voter.
 
+The local replacement rerun on encrypted APFS passed in 108 seconds
+using the stripped Debug CLI (SHA-256
+`6594dd7917ebe009fc2b01f984445f37b4450bf88a4c2138dcf45685310dbf22`).
+It verified the incoming voter's encrypted archive, roster and current
+row after cold quorum recovery. The same CLI passed the generated
+ranking tests for document, live predicate and manual traversal inputs
+on encrypted Raft and QuePaxa. These checks used disposable local
+clusters and provide no evidence about cloud IAM or managed keys.
+
 The three Raft cases and both QuePaxa replacement paths collect the
 stopped table inventory and authenticate it with the retained-key CLI.
 The fleet manifest must include each historical envelope under the
