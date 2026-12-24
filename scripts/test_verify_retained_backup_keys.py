@@ -4600,6 +4600,11 @@ def test_history_needs_replay_and_stable_journal(
         ("omitted_retained", 2),
         ("omitted_normalized", 2),
         ("duplicate", 2),
+        ("wrong_voter", 2),
+        ("wrong_group", 2),
+        ("opaque_wal", 2),
+        ("zero_reference", 2),
+        ("uppercase_reference", 2),
         ("different_owner", 2),
         ("wrong_term", 2),
         ("different_size", 2),
@@ -4623,7 +4628,8 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
     current = node / "snapshots" / "state-27-2.snap"
     current.parent.mkdir()
     current.write_bytes(b"snapshot")
-    retained = current.parent / "retained" / ("af" * 32 + ".snap")
+    reference = {"zero_reference": "00", "uppercase_reference": "AF"}.get(change, "af")
+    retained = current.parent / "retained" / (reference * 32 + ".snap")
     retained.parent.mkdir()
     if change == "historical":
         retained.write_bytes(b"old-wrap")
@@ -4663,6 +4669,18 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         copies.append({**copies[-1], "ref": "alias"})
     if change == "different_owner":
         copies[-1]["owner"] = owner[:-1] + "5"
+    if change in ("wrong_voter", "wrong_group"):
+        # Internally consistent receipts still need to match the voter path.
+        for item in copies:
+            item["owner"] = (
+                owner[:-1] + "5"
+                if change == "wrong_voter"
+                else owner.replace("/17/", "/18/")
+            )
+    if change == "opaque_wal":
+        # Changing the WAL owner must not turn sibling snapshots into
+        # detached files outside the required enrollment scan.
+        copies = [dict(copies[0], owner="opaque")]
     if change == "staged":
         current.with_suffix(".snap.tmp-1").touch()
     if change in ("unexpected_directory", "unexpected_retained_directory"):
@@ -4759,6 +4777,18 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
         )
         with pytest.raises(ValueError):
             fleet.local_dependencies(report["copies"][-1], True)
+        # A replay may have no access to the original disk. It must still
+        # reject an entire internally consistent cut moved to a different voter.
+        relocated = node.with_name("node-5")
+        coverage["path"] = str(relocated)
+        for item in copies:
+            item["path"] = str(relocated / Path(item["path"]).relative_to(node))
+        with pytest.raises(ValueError, match="Raft WAL owner differs"):
+            fleet.match_local_inventory(
+                json.dumps(dict(version=1, copies=copies)).encode(),
+                report,
+                inventory_dir=tmp_path,
+            )
 
 
 @pytest.mark.parametrize(

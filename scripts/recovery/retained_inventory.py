@@ -23,7 +23,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from recovery.manifest_trust import policy_binding, trust_pin
-from recovery.replica_directories import table_owners
+from recovery.replica_directories import replica_wal_path, table_owners
 from recovery.quepaxa import require_ready_cut
 from recovery.archives import managed_table_inventory
 from recovery.evidence import (
@@ -54,6 +54,7 @@ from recovery.key_dependency import (
     valid_source_pin,
     RAFT_SNAPSHOT_OWNER,
     valid_transfer_scope,
+    validate_wal_owner,
     NATIVE_PRIMARY_AFE_FORMAT,
     physical_wrapper_locations,
     RAFT_RETENTION_ARTIFACTS,
@@ -764,15 +765,24 @@ def raft_snapshot_members(root, copies, inventory_dir):
         if not path.is_relative_to(root):
             continue
         if item["format"] == "directory_key":
-            if path.parts[-3:] == (
-                "raft-log",
-                "state-wal",
-                "directory.key",
-            ) and RAFT_SNAPSHOT_OWNER.fullmatch(item["owner"]):
-                snapshots = path.parents[2] / "snapshots"
-                if not snapshots.is_relative_to(root):
-                    raise ValueError("Raft WAL audit root excludes sibling snapshots")
-                voters[snapshots] = item["owner"]
+            if path.parts[-3:] != ("raft-log", "state-wal", "directory.key"):
+                continue
+            # A retained disk may have no live roster check. Its canonical
+            # voter path still mandates snapshot coverage, even when the
+            # supplied owner is opaque or names another group or voter.
+            owner = validate_wal_owner(item["owner"])
+            voter = path.parents[2]
+            if replica_wal_path(path.parent) and (
+                owner is None
+                or voter.parts[-2:] != (f"group-{owner[2]}", f"node-{owner[3]}")
+            ):
+                raise ValueError("Raft WAL owner differs from voter directory")
+            if owner is None:
+                continue
+            snapshots = voter / "snapshots"
+            if not snapshots.is_relative_to(root):
+                raise ValueError("Raft WAL audit root excludes sibling snapshots")
+            voters[snapshots] = item["owner"]
         else:
             if path in declared or ".." in Path(item["path"]).parts:
                 raise ValueError("duplicate or ambiguous Raft snapshot path")
@@ -783,7 +793,7 @@ def raft_snapshot_members(root, copies, inventory_dir):
         if directory not in voters:
             continue
         valid_name = (
-            re.fullmatch("[0-9a-fA-F]{64}[.]snap", path.name)
+            re.fullmatch("[0-9a-f]{64}[.]snap", path.name) and int(path.stem, 16)
             if retained
             else path.name == f"state-{item['index']}-{item['term']}.snap"
         )
