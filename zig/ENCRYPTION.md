@@ -16391,6 +16391,17 @@ backoff. Denial releases the concurrency permit and preserves the original
 authorization error. Revocation stops cascade fallback and partial results.
 These checks cannot recall inputs a provider already received.
 
+Remote capability discovery can send the source table, model and request
+shape before inference begins. Guarded generated decisions, named embeddings
+and rerankers recheck the grant around the lookup, including cache hits,
+and before each catalog request, transport retry and model activation.
+A denied attempt ends the caller's lookup. Other waiters can elect a new
+owner without inheriting the denial or a cached provider failure.
+Guarded requests refresh in the foreground so a background task cannot
+retain the borrowed grant. Discovery does not consume inference quota.
+Request-scoped embedders inherit the grant during construction so that
+an undeclared vector dimension cannot trigger an unguarded probe.
+
 The [Cypher policy test](e2e/antfly/test_cypher_search.py) with stripped
 Debug CLI `bb23a4ec790b` verified row removal and reinstatement on one
 and two shards, with and without a graph label predicate. The test waits

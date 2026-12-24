@@ -2808,12 +2808,19 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             function_flow(source, "batchPartial"),
         )
         tasks = (root / "common/inference_tasks.zig").read_text()
-        task = function_flow(tasks, "embedForTask")
-        self.assertLess(
-            task.index("entry.guarded_attempt="),
-            task.index("embedder.embedTaskBatchWithContext("),
+        self.assertIn(
+            ".admission_guard=self.embedding_guard,",
+            function_flow(tasks, "initEmbedder"),
         )
         managed = (root / "inference/managed_embedder.zig").read_text()
+        self.assertIn(
+            ".guarded_attempt=if(options.admission_guard)|guard|",
+            function_flow(managed, "buildManagedEmbeddingEntry"),
+        )
+        self.assertIn(
+            "attempt.quota=entry.quota.?.limiter();",
+            function_flow(managed, "attachProviderQuota"),
+        )
         local = function_flow(managed, "embedBatchWithEntryForTaskOnce")
         self.assertLess(
             local.index("tryattempt.guard.revalidate();"),
@@ -2858,11 +2865,49 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         )
         self.assertNotIn("quota.limiter().observer(", flow)
 
+    def test_provider_discovery_guards_cached_results_and_physical_attempts(self):
+        embedded = ROOT / "antfly-embedded/src/inference"
+        for path, method, binding in (
+            (
+                embedded / "managed_embedder.zig",
+                "discoverRemoteEmbeddingLease",
+                "&attempt.guard",
+            ),
+            (
+                ROOT / "antfly/src/reranking/mod.zig",
+                "rerankContentWithOptions",
+                "guard",
+            ),
+        ):
+            flow = function_flow(path.read_text(), method)
+            lookup = flow.index(".getOrDiscoverLeaseWithContext(")
+            self.assertIn(f"DiscoveryAdmission.fromGuard({binding})", flow[:lookup])
+            self.assertIn(
+                ".admission=if(admission)|*guard|guardelsenull,", flow[lookup:]
+            )
+        capabilities = (embedded / "remote_capabilities.zig").read_text()
+        entry = function_flow(capabilities, "getOrDiscoverLeaseWithContext")
+        before, after = entry.split("self.lookupLease(")
+        for side in (before, after):
+            self.assertIn("tryguard.revalidate();", side)
+        lookup = function_flow(capabilities, "lookupLease")
+        self.assertIn(
+            "if(wait_context.admission!=null)wait_context.refresh_in_background=false;",
+            lookup,
+        )
+        for operation in ("discoverWithContextOnce", "loadMissingModelInstance"):
+            self.assertIn(
+                ".attempt_observer=context.observer(),",
+                function_flow(capabilities, operation),
+            )
+
     def test_generated_windows_and_retries_inherit_grants(self):
         root = ROOT / "antfly-embedded/src"
         decision = (root / "functions/runtime.zig").read_text()
-        setup = function_flow(decision, "generateBatchPartial")
-        self.assertIn("engine.options.authorization=", setup)
+        for caller in ("resolveGenerator", "generateBatchPartial"):
+            self.assertIn("self.constrainedRuntime(", function_flow(decision, caller))
+        setup = function_flow(decision, "constrainedRuntime")
+        self.assertIn(".authorization=if(self.derived_release!=null)", setup)
         self.assertIn(".check_fn=authorizeGeneration", setup)
         self.assertIn(
             "tryauthorizeInvocation(@constCast(ptr));",
@@ -2872,6 +2917,13 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "tryself.checkRelease();", function_flow(decision, "authorizeInvocation")
         )
         provider = (root / "generating/constrained_runtime.zig").read_text()
+        discovery = function_flow(provider, "resolveCapabilities")
+        before = discovery.index("tryauthorization.check();")
+        local = discovery.index("managed.AntflyProviderBoundary.call(")
+        remote = discovery.index("self.cache.getOrDiscoverLeaseWithContext(")
+        self.assertLess(before, local)
+        self.assertIn("context.admission=&admission;", discovery[before:remote])
+        self.assertIn("tryauthorization.check();", discovery[local:remote])
         flow = function_flow(provider, "invoke")
         retry = flow.index("while(true){")
         guard = flow.index("tryself.runtime.options.authorization.check();", retry)

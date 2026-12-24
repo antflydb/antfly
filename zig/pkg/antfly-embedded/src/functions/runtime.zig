@@ -307,17 +307,23 @@ pub const Runtime = struct {
         return caps;
     }
     fn constrainedRuntime(self: *Runtime, cache: *remote_capabilities.Cache) constrained_runtime.Runtime {
-        return .{ .http = self.http, .cache = cache, .options = .{
-            .antfly_provider = self.antfly_provider,
-            .provider_runtime = self.provider_runtime,
-            .secret_store = self.secret_store,
-            .inference_api_key = self.antfly_api_key,
-            .max_response_bytes = max_response_bytes,
-            .source_table = self.source_table,
-            .execution = .{ .routing = .{ .source_table = self.source_table } },
-            .request_context = self.context,
-            .limits = self.limits,
-        } };
+        return .{
+            .http = self.http,
+            .cache = cache,
+            .options = .{
+                .antfly_provider = self.antfly_provider,
+                .provider_runtime = self.provider_runtime,
+                .secret_store = self.secret_store,
+                .inference_api_key = self.antfly_api_key,
+                .max_response_bytes = max_response_bytes,
+                .source_table = self.source_table,
+                .execution = .{ .routing = .{ .source_table = self.source_table } },
+                .request_context = self.context,
+                // Planning, execution and renewed leases use the same grant.
+                .authorization = if (self.derived_release != null) .{ .context = self, .check_fn = authorizeGeneration } else .{},
+                .limits = self.limits,
+            },
+        };
     }
     pub fn evaluateGeneratedPartial(self: *Runtime, a: std.mem.Allocator, name: []const u8, requests: []const decisions.Request) !GeneratedBatch {
         if (requests.len == 0) return error.InvalidDecisionSpecification;
@@ -388,9 +394,6 @@ pub const Runtime = struct {
         const media = batchHasImages(requests);
         const resolved = try self.resolveGenerator(requests[0].decider, source_table, media);
         var engine = self.constrainedRuntime(&resolved.cache);
-        // Use the chain's control so the same grant gates quota admission,
-        // transport retries, split windows, repair and lease renewal.
-        if (self.derived_release != null) engine.options.authorization = .{ .context = self, .check_fn = authorizeGeneration };
         if (resolved.http) |*client| engine.http = client;
         engine.capability_snapshot = resolved.capabilities;
         engine.required_media = media;
@@ -2334,6 +2337,62 @@ test "decision functions generated statement renews revoked leases without chang
         }
         group.cancel(io);
         if (failure) |err| return err;
+    }
+}
+
+test "decision functions discovery honors revocation before model activation and retries" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(a, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const Fixture = struct {
+        var revoked = std.atomic.Value(bool).init(false);
+        fn check(_: *anyopaque) !void {
+            if (revoked.load(.acquire)) return error.Forbidden;
+        }
+        fn catalog(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("photos", req.header("X-Antfly-Source-Table") orelse return error.MissingScope);
+            revoked.store(true, .release);
+        }
+        fn serve(server: *httpx.TestServer, failure: *?anyerror) void {
+            while (true) server.handleOne() catch |err| {
+                if (err != error.Canceled and err != error.Cancelled) failure.* = err;
+                return;
+            };
+        }
+    };
+    var registry = registry_mod.Registry.init(a);
+    defer registry.deinit();
+    try registry.registerDeciderConfig("judge", .{ .decision_method = .generated, .generator = .{ .provider = .antfly, .model = "vision", .url = "" }, .probabilities = .verdict_only });
+    for ([_]u16{ 200, 503 }) |status| {
+        var server = try httpx.TestServer.start(a, io, &.{
+            .{ .path = "/ai/v1/models", .assert_request = Fixture.catalog, .respond = .{
+                .status = status,
+                .headers = &.{.{ .name = remote_capabilities.model_activation_header, .value = "supported" }},
+                .body = "{\"generators\":{}}",
+            } },
+            .{ .method = .POST, .path = "/ai/v1/models/instances" },
+        });
+        defer server.deinit();
+        var failure: ?anyerror = null;
+        var group = std.Io.Group.init;
+        defer group.cancel(io);
+        try group.concurrent(io, Fixture.serve, .{ &server, &failure });
+        var client = httpx.Client.initWithConfig(a, io, .{ .retry_policy = .{ .max_retries = 1 } });
+        defer client.deinit();
+        var runtime = Runtime{ .registry = &registry, .resolution_allocator = a, .http = &client, .io = io, .antfly_url = server.baseUrl(), .derived_release = DerivedRelease.init(&server, Fixture.check) };
+        defer runtime.deinit();
+        Fixture.revoked.store(false, .release);
+        try std.testing.expectError(error.Forbidden, runtime.resolveGenerator("judge", "photos", true));
+        try std.testing.expectEqual(error.Forbidden, runtime.release_failure.?);
+        // Regrant cannot revive a request that already observed revocation.
+        Fixture.revoked.store(false, .release);
+        try std.testing.expectError(error.Forbidden, runtime.resolveGenerator("judge", "photos", true));
+        try std.testing.expectEqual(@as(usize, 0), runtime.resolved_generators.items.len);
+        group.cancel(io);
+        if (failure) |err| return err;
+        try std.testing.expectEqual(@as(usize, 1), server.routeHitCount(0));
+        try std.testing.expectEqual(@as(usize, 0), server.routeHitCount(1));
     }
 }
 

@@ -302,14 +302,6 @@ pub const Executor = struct {
         defer embedder.deinit();
         if (!embedder.hasDenseEntries() or embedder.hasSparseEntries()) return error.UnsupportedInferenceFeature;
         const dims = cfg.dimensions orelse cfg.dimension orelse embedder.entries[0].dimensions;
-        // This embedder belongs to this synchronous call only. Never
-        // retain the borrowed callback in a registry or provider runtime.
-        if (self.embedding_guard) |guard| {
-            for (embedder.entries) |*entry| entry.guarded_attempt = .{
-                .guard = guard,
-                .quota = if (entry.quota) |quota| quota.limiter() else null,
-            };
-        }
         return embedder.embedTaskBatchWithContext(a, "gateway", texts, dims, task_type, self.context);
     }
 
@@ -342,6 +334,7 @@ pub const Executor = struct {
         const indexes = try std.fmt.allocPrint(a, "{{\"gateway\":{{\"type\":\"embeddings\",\"field\":\"text\",\"sparse\":{s},\"embedder\":{s}{s}}}}}", .{ if (cfg.sparse orelse false) "true" else "false", config_json, dimension_field });
         defer a.free(indexes);
         return managed.ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, .{
+            .admission_guard = self.embedding_guard,
             .antfly_provider = self.antfly_provider,
             .io = self.http.io,
             .provider_http = if (self.use_scoped_provider_http) self.http else null,

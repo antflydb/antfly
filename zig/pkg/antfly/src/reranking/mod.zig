@@ -537,6 +537,7 @@ pub fn rerankContentWithOptions(
             const discovery_headers = try placement.withShape(headers, .{ .items = 1, .media = has_media, .modalities = .{ .text = true, .image = has_media }, .output_tokens = 0, .candidates = documents.len });
             var capability_identity: remote_capabilities.LeaseIdentity = .{};
             if (cfg.model.len > 0) {
+                var admission = if (options.admission_guard) |*guard| remote_capabilities.DiscoveryAdmission.fromGuard(guard) else null;
                 const capability_lease = try capability_cache.?.getOrDiscoverLeaseWithContext(
                     http,
                     endpoint,
@@ -544,6 +545,7 @@ pub fn rerankContentWithOptions(
                     .rerank,
                     discovery_headers,
                     .{
+                        .admission = if (admission) |*guard| guard else null,
                         .deadline_ns = request_context.deadline_ns,
                         .cancellation = request_context.cancellation orelse .none,
                     },
@@ -1378,7 +1380,17 @@ test "reranking runtime remote Antfly secret rotation changes headers without re
     }
     try std.testing.expect(held.limiter().requests < 1);
     try std.testing.expectEqual(@as(u32, 0), held.limiter().in_flight);
-    // No server handler: the third attempt must expire before dispatch.
+    // The warm catalog is still subject to the reader's current grant,
+    // even when a quota wait would otherwise hide the denial.
+    const Deny = struct {
+        fn check(_: *anyopaque) !void {
+            return error.Forbidden;
+        }
+    };
+    var denied = options;
+    denied.admission_guard = .{ .ptr = &server, .check = Deny.check };
+    try std.testing.expectError(error.Forbidden, rerankDocumentsWithOptions(alloc, &client, cfg, denied, "query", &.{"document"}));
+    // No server handler: the next authorized attempt must expire before dispatch.
     try std.testing.expectError(error.Timeout, rerankDocumentsWithOptions(alloc, &client, cfg, options, "query", &.{"document"}));
     var rotated_auth = try RequestAuthentication.init(alloc, cfg, &store);
     defer rotated_auth.deinit(alloc);

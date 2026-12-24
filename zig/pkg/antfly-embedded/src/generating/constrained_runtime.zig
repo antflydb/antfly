@@ -123,8 +123,10 @@ pub const Runtime = struct {
     fn resolveCapabilities(self: *Runtime, a: Allocator, cfg: *generating.GeneratorConfig, shape: ?remote.DiscoveryShape) !constrained.Capabilities {
         try cfg.validate();
         if (cfg.provider != .antfly) return hostedCapabilities(cfg.*);
+        const authorization = self.options.authorization;
         var native: ?work.InferenceCapabilities = null;
         if (cfg.url.len == 0) {
+            try authorization.check();
             const local = self.options.antfly_provider orelse return error.UnsupportedConstrainedOutput;
             if (local.generate_json == null) return error.UnsupportedConstrainedOutput;
             if (local.model_capabilities_with_context) |resolve| {
@@ -133,6 +135,7 @@ pub const Runtime = struct {
             } else if (local.model_capabilities) |resolve| {
                 native = try managed.AntflyProviderBoundary.call("model_capabilities", local.boundary_dispatch, resolve, .{ local.ptr, a, cfg.model, work.Task.generate });
             }
+            try authorization.check();
         } else {
             const headers = try self.remoteHeaders(a, cfg.*);
             defer headers.deinit(a);
@@ -141,7 +144,13 @@ pub const Runtime = struct {
             var placement: remote.DiscoveryHeaders = .{};
             const base = headers.entries[0..headers.count];
             const discovery_headers = if (shape) |invocation| try placement.withShape(base, invocation) else base;
-            const lease = try self.cache.getOrDiscoverLeaseWithContext(self.http, cfg.url, cfg.model, .generate, discovery_headers, self.waitContext());
+            var context = self.waitContext();
+            var admission: remote.DiscoveryAdmission = undefined;
+            if (authorization.check_fn) |check| {
+                admission = .{ .context = authorization.context.?, .check_fn = check };
+                context.admission = &admission;
+            }
+            const lease = try self.cache.getOrDiscoverLeaseWithContext(self.http, cfg.url, cfg.model, .generate, discovery_headers, context);
             native = lease.capabilities;
             cfg.capability_token = if (lease.routing_token) |token| try a.dupe(u8, token.slice()) else null;
             cfg.capability_revision = if (lease.descriptor_revision) |revision| try a.dupe(u8, revision.slice()) else null;
