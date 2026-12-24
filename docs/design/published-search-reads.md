@@ -1087,8 +1087,38 @@ and policy lookup. This is insufficient to assign causality to the 504.
 - [ ] Classify the 1519 QuePaxa disjoint prepare HTTP 503. That run
   did not record the response category. Disk pressure remains a
   hypothesis. Require continuous valid reads during orphan resolution.
-- [ ] Rerun comparison, prolonged resource qualification, split and
-  replacement checks after integrating upstream main.
+- [x] Run 1520 passed all 15 remaining topology cases. The QuePaxa
+  orphan stayed readable through 59 exact reads, aborted and retired.
+  Owner replacement, restore, activation, participant loss and all ten
+  split cuts passed. This does not explain the previous HTTP 503.
+- [x] Run 1521 used the migrated, traced, stripped Debug build of
+  cbcb4c0b6e with the c80d013c0b harness. Across 16 shards and 120,000
+  rows, all 5,844 reads passed over 1,200 replacements in 685.919 s.
+  Three readers used materialization and one forced exact scans. Up to
+  11 commits overlapped a scan. All 1,224 decisions retired. Peak sampled
+  combined RSS was 2,430,448 KiB and disk usage was 836,276 KiB. WAL
+  size decreased nine times. One minute after retirement, combined RSS
+  was 1,960,720 KiB and disk usage was 756,796 KiB. A single run cannot
+  establish a long-term retention bound.
+- [ ] Investigate the 24 background TimelineRecoveryJob ReadUnavailable
+  events. Activation logged TopologyChanged at visibility and hosted
+  attempt boundaries. No client error or read-index timeout was observed.
+- [ ] Repeat optimized controls after merging upstream. Count speed
+  comparisons only for equivalent correct work on an uncontended host.
+
+| 1521 path | Reads | Mean ms | p99 ms | Max ms | Peak fold wall ms | CPU for that fold ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Materialized | 5,626 | 364.94 | 866 | 1,504 | 578.571 | 8.607 |
+| Exact | 218 | 3,146.92 | 4,398 | 4,549 | 4,371.898 | 3,651.348 |
+
+The fold maxima pair wall and worker CPU from each same reduction.
+They are independent of the end-to-end maxima. Acquisition p99 was
+651 ms, release p99 was 1 ms and batch p99 was 1,080 ms. The slowest
+acquisition used three attempts over 1,272 ms, including 745 ms of
+fencing and 274 ms of visibility checks. The slowest measured individual
+storage fence took 63 ms. Load exceeded 18 on 14 CPUs. Separate queueing
+and admission from worker CPU before tuning predicate execution.
+The 8.52 completed reads/s reflect this four-client workload.
 
 To reproduce the trace use the migration arm from the comparison
 fixture with `-Dstatement-terminal-trace=true` added to the optimized
