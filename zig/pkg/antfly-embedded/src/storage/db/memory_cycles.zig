@@ -444,8 +444,13 @@ const Fixture = struct {
         }
     }
 
-    fn lexical(self: Fixture, db: anytype) ![10]?usize {
-        var result = try db.search(self.counter.allocator(), .{
+    fn lexical(self: Fixture, db: anytype, scratch: bool) ![10]?usize {
+        // Vary the request allocator alone. Index, cache and worker allocations
+        // keep the original database allocator and all results die in scope.
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = if (scratch) arena.allocator() else self.counter.allocator();
+        var result = try db.search(a, .{
             .index_name = "text",
             .full_text = .{ .match = .{ .field = "body", .text = "synthetic" } },
             .limit = 10,
@@ -466,13 +471,20 @@ const Fixture = struct {
     // No writes between these samples. Keep the lexical and dense calls
     // separate, matching the two requests used by the passage client.
     fn fixedReads(self: Fixture, db: anytype, cycle: usize, repeat: usize) !void {
-        const order = try self.lexical(db);
+        const scratch = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_LEXICAL_ARENA");
+        const isolate = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_ISOLATE_LEXICAL");
+        const order = try self.lexical(db, scratch);
         const ref = (try self.verify(db, cycle)).?;
         try self.sample(db, cycle, "fixed_start", ref);
         for ([_]bool{ false, true }) |paired| {
+            if (paired and isolate) {
+                for (0..repeat) |_| try std.testing.expectEqualDeep(order, try self.lexical(db, scratch));
+                // Do not run a dense verification before this memory sample.
+                try self.sample(db, cycle, "fixed_lexical", null);
+            }
             var last = ref;
             for (0..repeat) |_| {
-                if (paired) try std.testing.expectEqualDeep(order, try self.lexical(db));
+                if (paired) try std.testing.expectEqualDeep(order, try self.lexical(db, scratch));
                 last = (try self.verify(db, cycle)).?;
                 try std.testing.expectEqualDeep(ref.rows, last.rows);
             }
@@ -485,7 +497,7 @@ const Fixture = struct {
         const entry = db.core.index_manager.denseIndex("vec") orelse return error.IndexNotFound;
         entry.ordinal_vector_ids.clearRetainingCapacity();
         entry.vector_ordinals.clearRetainingCapacity();
-        try std.testing.expectEqualDeep(order, try self.lexical(db));
+        try std.testing.expectEqualDeep(order, try self.lexical(db, scratch));
         try std.testing.expectEqualDeep(ref.rows, (try self.verify(db, cycle)).?.rows);
     }
 

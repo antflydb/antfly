@@ -365,6 +365,25 @@ checks on the same tree. This comparison avoids variations in partitioning
 across independent asynchronous builds. The synthetic workload repeats one
 query per channel. It does not model the distribution of a frozen corpus.
 
+For a separate lexical sample, add `--isolate-lexical`. After the dense
+phase the fixture repeats the same lexical request and checks the exact
+lexical order on every call. It samples memory before issuing any more
+dense searches. The paired phase still follows. Read the boundary names
+from `summary.fixed_reads.phases`.
+
+Repeat that run with `--lexical-arena` to allocate the lexical request's
+temporary data and results from a fresh page-backed arena per request.
+The database, caches, workers and dense searches keep their original
+allocators. The arena ends before each sample. Its temporary allocations
+are outside the fixture's live-byte counter, so compare retained memory
+at phase boundaries. Peak live counts across allocators are incomparable.
+
+```sh
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --rows 65536 --cycles 2 --idle-ms 0 --read-repeats 408 \
+  --check-order --isolate-lexical
+```
+
 #### Memory controls and counters
 
 * Each storage resource manager shares a capacity limit across both dense
@@ -445,6 +464,43 @@ boundaries. The 1 MiB limit declined 20,284 growth attempts. Ordered
 results remained stable within each run. Independent asynchronous builds
 with the same settings can differ in top-ten order, so rebuilding is
 unsuitable as a cache-only correctness control.
+
+#### Fixed-index retention at 65,536 rows
+
+The 65,536-row fixture command above without `--isolate-lexical` ran in
+three new processes with the automatic map limit, two update cycles,
+and the same four-CPU guest with a 3 GiB container limit and a tmpfs. The stripped Linux
+fixture at `4002bd7aec` had SHA-256
+`2340a679204781f128373658eff8962351987c5564936861024959bf1d5bfc75`.
+Each process checked its own rankings, including after clearing the
+ordinal maps. The two maps held 3,408,280 bytes in every run. Times
+include loading, convergence, collection and query checks. Memory is MiB.
+
+| Allocator in execution order | Elapsed s | Anonymous after dense | After paired | After close | Live after paired |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| collect | 70.42 | 591.64 | 2,390.81 | 2,348.29 | 81.16 |
+| buckets_collect | 89.46 | 571.34 | 571.28 | 100.36 | 79.23 |
+| collect | 67.91 | 684.15 | 702.64 | 655.66 | 80.97 |
+
+Live bytes returned to zero on close. Paired growth varied from 18 to
+1,799 MiB across the two process-allocator runs. The magnitude did not
+repeat. Page-backed buckets released more memory by close but increased
+elapsed time. Keep this a diagnostic comparison.
+
+In a separate `--sites` run at 32,768 rows, 285.25 MiB of the 339.32 MiB
+anonymous RSS at close coincided with still-resident addresses previously
+used for small allocations. No tracked live request overlapped those
+pages. Other allocations can reuse addresses. The census records address
+history and cannot establish current ownership.
+
+This toolchain's static multithreaded Linux build uses Zig's
+`lib/c/malloc.zig` for C allocation. Its `free` delegates to
+`std.heap.SmpAllocator` for this target. Large blocks can be unmapped
+individually. Freed small blocks go on reuse lists. A small
+`aarch64-linux-musl` ReleaseFast program linked with `-lc` and the same
+Zig 0.17 toolchain confirmed that path. It explains how idle blocks can
+remain resident without demonstrating the source of every resident page
+in the database.
 
 #### Fixed-cardinality diagnostic results
 
