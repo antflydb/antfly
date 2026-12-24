@@ -20176,8 +20176,8 @@ pub const Node = struct {
         }
         var owns_generation_lock = !isolated_generation and prepared_generation == null;
         defer if (owns_generation_lock) {
-            if (second_locked_model) |second| second.unlockNativeGeneration();
-            first_locked_model.unlockNativeGeneration();
+            if (second_locked_model) |second| second.finishNativeGenerationRun();
+            first_locked_model.finishNativeGenerationRun();
         };
         var generation_allocator = executor_microbatch.SynchronizedAllocator{ .child = ctx.allocator };
         const execution_allocator = if (isolated_generation) generation_allocator.allocator() else ctx.allocator;
@@ -20572,8 +20572,8 @@ pub const Node = struct {
             cb.deinit();
             cb_live = false;
             if (owns_generation_lock) {
-                if (second_locked_model) |second| second.unlockNativeGeneration();
-                first_locked_model.unlockNativeGeneration();
+                if (second_locked_model) |second| second.finishNativeGenerationRun();
+                first_locked_model.finishNativeGenerationRun();
                 owns_generation_lock = false;
             }
             return nativeCheckpointResponse(ctx, prepare, body.model, execution_control, completion);
