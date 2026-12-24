@@ -12371,6 +12371,15 @@ affected group. Keep the stopped voter fenced throughout the operation.
 Obtain its root identity and complete group list from the approved
 placement inventory. Check that the mounted disk belongs to that voter.
 
+Raft and QuePaxa data voters and QuePaxa metadata voters share the
+[envelope progress check](../scripts/recovery/envelope_rotation.py).
+On resume, a predecessor must match its pinned receipt. For a replaced
+envelope the successor must authenticate the same store, the predecessor
+must fail with the expected key rejection, and the WAL controls must
+authenticate. A successful command that leaves the predecessor in place
+does not advance the plan. After a lost response, resume with the original
+approved plan so the verifier can recognize a completed replacement.
+
 The following Bash example uses a Raft voter. For QuePaxa, set
 `--backend quepaxa`. Repeat `--group` for every enrolled table group.
 Use separate private keyring files with distinct IDs and key material.

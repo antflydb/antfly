@@ -217,6 +217,38 @@ def authenticate_controls(binary, path, owner, ring, envelope_digest, controls):
         )
 
 
+def inspect_rotation(
+    binary,
+    path,
+    owner,
+    generation,
+    controls,
+    current,
+    successor,
+    old,
+    new,
+    before,
+    *,
+    after_write=False,
+):
+    """Recover progress from an authenticated predecessor or successor on disk."""
+    _, digest = pin_inventory_file(path / "directory.key", generation, {})
+    pending = before is None or before["sha256"] == digest
+    if pending:
+        require(not after_write, "rewrap left predecessor in place")
+        ring = current
+        row = verify(binary, path, owner, current, (old["id"],))
+        require(before is None or row == before, "predecessor receipt changed")
+    else:
+        ring = successor
+        row = verified_successor(
+            binary, path, owner, current, successor, old, new, before
+        )
+    require(row["sha256"] == digest, "directory receipt differs from disk")
+    authenticate_controls(binary, path, owner, ring, digest, controls)
+    return row, pending
+
+
 def control_inventory(envelope, controls):
     """Keep each authenticated control linked to its physical wrapping envelope."""
     directory = Path(envelope["path"]).parent

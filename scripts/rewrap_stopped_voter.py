@@ -30,13 +30,12 @@ from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
 from recovery.envelope_rotation import (
     InvalidRotation,
-    authenticate_controls,
+    inspect_rotation,
     control_inventory,
     storage_controls,
     read_ring,
     require,
     verify,
-    verified_successor,
     rewrap,
 )
 from recovery.evidence import (
@@ -372,7 +371,8 @@ def reconcile(args, root, fd):
         require(
             plan == spec
             and type(plan["version"]) is int
-            and before.keys() == paths.keys(),
+            and before.keys() == paths.keys()
+            and all(isinstance(receipt, dict) for receipt in before.values()),
             "changed voter plan",
         )
 
@@ -407,34 +407,30 @@ def reconcile(args, root, fd):
     pending = []
     identities = set()
 
-    check()
-    for name, path in paths.items():
+    def inspect(name, *, after_write=False):
+        path = paths[name]
         envelope = path / "directory.key"
         pins[envelope] = recovery_generation(envelope)[1]
-        owner = selected[path]
-        _, physical_digest = pin_inventory_file(envelope, pins[envelope], {})
-        if args.plan is None or before[name]["sha256"] == physical_digest:
-            row = verify(args.antfly, path, owner, args.current, (old["id"],))
-            if args.plan is not None:
-                require(row == before[name], "predecessor receipt changed")
-            pending.append(name)
-            ring = args.current
-        else:
-            row = verified_successor(
-                args.antfly,
-                path,
-                owner,
-                args.current,
-                args.successor,
-                old,
-                new,
-                before[name],
-            )
-            ring = args.successor
-        authenticate_controls(
-            args.antfly, path, selected[path], ring, physical_digest, controls[path]
+        row, needs_rewrap = inspect_rotation(
+            args.antfly,
+            path,
+            selected[path],
+            pins[envelope],
+            controls[path],
+            args.current,
+            args.successor,
+            old,
+            new,
+            before[name] if args.plan is not None else None,
+            after_write=after_write,
         )
-        require(row["sha256"] == physical_digest, "directory receipt differs from disk")
+        if needs_rewrap:
+            pending.append(name)
+        return row
+
+    check()
+    for name in paths:
+        row = inspect(name)
         require(row["store_id"] not in identities, "duplicate voter store")
         identities.add(row["store_id"])
         entries[name] = row
@@ -469,30 +465,8 @@ def reconcile(args, root, fd):
                 "changed archive roster",
             )
             roster[path] = pin
-        envelope = path / "directory.key"
         require(current_generations(cli), "rotation executable changed")
-        pins[envelope] = recovery_generation(envelope)[1]
-        row = verified_successor(
-            args.antfly,
-            path,
-            owner,
-            args.current,
-            args.successor,
-            old,
-            new,
-            before[name],
-        )
-        _, physical_digest = pin_inventory_file(envelope, pins[envelope], {})
-        require(row["sha256"] == physical_digest, "directory receipt differs from disk")
-        authenticate_controls(
-            args.antfly,
-            path,
-            selected[path],
-            args.successor,
-            physical_digest,
-            controls[path],
-        )
-        entries[name] = row
+        entries[name] = inspect(name, after_write=True)
     remaining = pending[args.max_envelopes :]
     if snapshots is not None:
         require(not remaining, "unfinished primary rotation")

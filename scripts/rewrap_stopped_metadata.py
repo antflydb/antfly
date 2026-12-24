@@ -27,15 +27,13 @@ import subprocess
 from recovery.authority import pin_executable, pin_file, read_bytes
 from recovery.envelope_rotation import (
     InvalidRotation,
-    authenticate_controls,
+    inspect_rotation,
     storage_controls,
     read_ring,
     require,
     rewrap,
-    verified_successor,
-    verify,
 )
-from recovery.evidence import VerificationError, pin_inventory_file, unique_fields
+from recovery.evidence import VerificationError, unique_fields
 from recovery.generations import current_generations
 from recovery.quepaxa import catalog_targets, metadata_mount_digest
 from recovery.retained_inventory import directory_envelope_members
@@ -136,7 +134,8 @@ def reconcile(args, root, fd):
     if args.plan:
         require(
             json.dumps(plan, sort_keys=True) == json.dumps(spec, sort_keys=True)
-            and before.keys() == paths.keys(),
+            and before.keys() == paths.keys()
+            and all(isinstance(receipt, dict) for receipt in before.values()),
             "changed metadata plan",
         )
     entries = {}
@@ -145,31 +144,19 @@ def reconcile(args, root, fd):
     def inspect(target, changed):
         role = target.role
         envelope = paths[role]
-        _, digest = pin_inventory_file(envelope, generations[envelope], {})
-        current, successor = getattr(args, role)
-        old, new = rings[role]
-        if changed or (before and before[role]["sha256"] != digest):
-            ring = successor
-            row = verified_successor(
-                binary,
-                envelope.parent,
-                target.owner,
-                current,
-                successor,
-                old,
-                new,
-                before[role],
-            )
-        else:
-            ring = current
-            row = verify(binary, envelope.parent, target.owner, current, (old["id"],))
-            require(not before or row == before[role], "changed predecessor receipt")
-            pending.append(target)
-        require(row["sha256"] == digest, "receipt differs from disk")
-        authenticate_controls(
-            binary, envelope.parent, target.owner, ring, digest, controls[role]
+        entries[role], needs_rewrap = inspect_rotation(
+            binary,
+            envelope.parent,
+            target.owner,
+            generations[envelope],
+            controls[role],
+            *getattr(args, role),
+            *rings[role],
+            before[role] if args.plan else None,
+            after_write=changed,
         )
-        entries[role] = row
+        if needs_rewrap:
+            pending.append(target)
 
     for target in targets:
         inspect(target, False)

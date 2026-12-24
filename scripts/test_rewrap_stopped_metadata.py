@@ -71,7 +71,7 @@ def voter(tmp_path, monkeypatch):
         assert envelope_digest == hashlib.sha256(envelope.read_bytes()).hexdigest()
 
     monkeypatch.setattr("recovery.envelope_rotation.verify_directory_control", manifest)
-    monkeypatch.setattr(rotate, "verify", verify)
+    monkeypatch.setattr("recovery.envelope_rotation.verify", verify)
     writes = []
     monkeypatch.setattr(rotate, "rewrap", lambda *args: writes.append(args))
     plan = tmp_path / "plan"
@@ -550,3 +550,22 @@ def test_strict_metadata_inventory_replays_control_coverage_without_rotation(
             evidence.match_inventory(entry, report, raw)
     else:
         evidence.match_inventory(entry, report, raw)
+
+
+def test_approved_rotation_rejects_null_predecessor(voter):
+    root, _, approved = voter
+    plan = root.parent / "plan"
+    spec = json.loads(plan.read_bytes())
+    spec["stores"]["wal"] = None
+    plan.write_text(json.dumps(spec))
+    approved[-1] = hashlib.sha256(plan.read_bytes()).hexdigest()
+    with pytest.raises(rotate.InvalidRotation, match="changed metadata plan"):
+        rotate.run([*approved, "--advance"])
+
+
+def test_successful_command_without_replacement_cannot_advance(voter, monkeypatch):
+    _, _, approved = voter
+    monkeypatch.setattr(rotate, "rewrap", lambda *args: None)
+    with pytest.raises(rotate.InvalidRotation, match="left predecessor"):
+        rotate.run([*approved, "--advance"])
+    assert rotate.run(approved)["pending"] == ["wal", "metadata"]
