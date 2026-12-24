@@ -940,6 +940,33 @@ can now reject an old index under the voter lock before reconstructing
 its prefix or encoding the command. The final prefix check remains in
 place. Identified retries can still look up historical receipts.
 
+#### Journal contention, December 24
+
+All [32 stripped ReleaseFast trials](results/hosted-catalog-conflicts-2026-12-24-macos-arm64.jsonl)
+passed cold verification on macOS arm64. The baseline at `c30cc73879`
+used SHA-256 `74bed7b7bdbd5666e6a0956d2fc08e1728ce9260f7087fb67176d55f68c665c3`.
+The candidate with the catalog changes at `742439a9a4` used
+`a63dcd7669211577ef09f679ae51fe472e997457045bed2a4a28dfd096f20175`.
+The first four blocks used baseline, candidate, candidate, baseline and
+the next four reversed that order. Each block ran `--profile catalog_concurrent
+--rounds 2 --pairs-per-client 25 --cooldown-seconds 5` in Raft, QuePaxa,
+QuePaxa, Raft order. Each row reports medians over eight trials.
+
+| Build | Engine | Creates/s | Create p99 ms | Data ops/s | Metadata CPU s | Peak RSS MiB | Peak threads | Host busy |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | Raft | 136.05 | 78.19 | 441.11 | 4.20 | 577 | 164 | 91% |
+| Baseline | QuePaxa | 78.71 | 100.54 | 459.59 | 3.88 | 982 | 298.5 | 92% |
+| Candidate | Raft | 155.28 | 66.95 | 419.06 | 4.26 | 574 | 163 | 90% |
+| Candidate | QuePaxa | 87.34 | 113.05 | 435.70 | 3.99 | 966 | 316.5 | 92% |
+
+The candidate recorded 512 QuePaxa commits, 82 superseded preflights
+and 99 prefix changes with zero other admission or proposal errors. Two
+distributed qualification suites shared the host. Both engines showed
+higher median catalog throughput in the candidate blocks and QuePaxa
+showed higher p99. This comparison cannot isolate a speedup. The earlier
+rejection saves encoding work on an already obsolete proposal. It leaves
+the competing writes that cause conflicts in place.
+
 #### Sequence admission experiment, December 23–24
 
 The [32 trials](results/hosted-sequence-preflight-2026-12-23-macos-arm64.jsonl)
