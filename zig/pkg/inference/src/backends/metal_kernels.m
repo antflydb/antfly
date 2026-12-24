@@ -24398,15 +24398,16 @@ static NSString *antfly_metal_shader_source(void) {
            // tile-codegen:begin attention.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_attention_f32_decode_1x_hd64_split_stage(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *partials [[buffer(3)]], constant antfly_metal_attention_f32_params &p [[buffer(4)]], constant uint &chunk [[buffer(5)]], device const uchar *mask [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint NSG = 4u;\n"
-           "    const uint h = tg.x; const uint s = tg.y; const uint b = tg.z;\n"
-           "    if (h >= p.num_heads || b >= p.batch || p.q_len != 1u || p.head_dim != 64u || chunk == 0u) return;\n"
+           "    // One group per head, key split and query row; a batch item's rows share its keys.\n"
+           "    const uint h = tg.x; const uint s = tg.y; if (p.q_len == 0u) return; const uint row = tg.z; const uint b = row / p.q_len;\n"
+           "    if (h >= p.num_heads || b >= p.batch || p.head_dim != 64u || chunk == 0u) return;\n"
            "    const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint kv_h = h / heads_per_group;\n"
            "    const uint q_stride = p.num_heads * p.head_dim; const uint kv_stride = p.num_kv_heads * p.head_dim;\n"
-           "    const uint q_base = b * q_stride + h * p.head_dim; const uint kv_batch_base = b * p.kv_len * kv_stride; const uint kv_head_off = kv_h * p.head_dim;\n"
+           "    const uint q_base = row * q_stride + h * p.head_dim; const uint kv_batch_base = b * p.kv_len * kv_stride; const uint kv_head_off = kv_h * p.head_dim;\n"
            "    const uint splits = (p.kv_len + chunk - 1u) / chunk;\n"
-           "    const uint part_base = ((b * p.num_heads + h) * splits + s) * 72u;\n"
+           "    const uint part_base = ((row * p.num_heads + h) * splits + s) * 72u;\n"
            "    const uint start = s * chunk; const uint end = min(start + chunk, p.kv_len);\n"
-           "    const uint query_pos = p.query_position_offset; const float scale = rsqrt(float(p.head_dim)); const float neg_inf = -3.402823466e+38f;\n"
+           "    const uint query_pos = p.query_position_offset + (row - b * p.q_len); const float scale = rsqrt(float(p.head_dim)); const float neg_inf = -3.402823466e+38f;\n"
            "    threadgroup float *scores = shmem; threadgroup float *part = shmem + chunk; threadgroup float *acc = shmem + chunk + 8u;\n"
            "    const uint d = (uint(sgitg) & 1u) * 32u + uint(lane); const uint parity = uint(sgitg) >> 1u;\n"
            "    if (start >= end) {\n"
@@ -24439,16 +24440,16 @@ static NSString *antfly_metal_shader_source(void) {
            // tile-codegen:end attention.direct.22 family
            // tile-codegen:begin attention.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_attention_f32_decode_1x_hd64_split_reduce(device const float *partials [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_attention_f32_params &p [[buffer(2)]], constant uint &splits [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-           "    const uint h = tg.x; const uint b = tg.y;\n"
-           "    if (h >= p.num_heads || b >= p.batch || tid >= 64u || p.head_dim != 64u) return;\n"
-           "    const uint base = (b * p.num_heads + h) * splits * 72u;\n"
+           "    const uint h = tg.x; const uint row = tg.y;\n"
+           "    if (h >= p.num_heads || row >= p.batch * p.q_len || tid >= 64u || p.head_dim != 64u) return;\n"
+           "    const uint base = (row * p.num_heads + h) * splits * 72u;\n"
            "    float best = -3.402823466e+38f;\n"
            "    for (uint s = 0u; s < splits; ++s) best = max(best, partials[base + s * 72u]);\n"
            "    float denom = 0.0f; float acc = 0.0f;\n"
            "    if (best > -3.0e+38f) {\n"
            "        for (uint s = 0u; s < splits; ++s) { const float m = partials[base + s * 72u]; if (m <= -3.0e+38f) continue; const float w = exp(m - best); denom += partials[base + s * 72u + 1u] * w; acc += partials[base + s * 72u + 2u + tid] * w; }\n"
            "    }\n"
-           "    const uint out_base = b * p.num_heads * p.head_dim + h * p.head_dim;\n"
+           "    const uint out_base = row * p.num_heads * p.head_dim + h * p.head_dim;\n"
            "    output[out_base + tid] = denom > 0.0f ? acc / denom : 0.0f;\n"
            "}\n"
            // tile-codegen:end attention.direct.23 family
@@ -48587,30 +48588,20 @@ static int antfly_metal_apply_attention_f32_device_batched(
         if (use_split_multi) {
             const uint32_t chunk32 = (uint32_t)split_chunk;
             const uint32_t splits32 = (uint32_t)split_count;
-            const size_t row_bytes = num_heads * head_dim * sizeof(float);
-            // Each query has its own partials region and output row, so
-            // every stage runs before one barrier and every reduce after it.
+            // The kernels index the query row in the grid: each row has its
+            // own partials region and output row over the shared keys, so a
+            // block is one stage launch, one barrier and one reduce launch.
             antfly_metal_set_compute_pipeline(encoder, (runtime->attention_f32_decode_1x_hd64_split_stage_pipeline));
             [encoder setThreadgroupMemoryLength:antfly_metal_threadgroup_memory_16((split_chunk + 8u + 64u) * sizeof(float)) atIndex:0];
-            for (size_t qi = 0; qi < q_len; ++qi) {
-                antfly_metal_attention_f32_params qparams = params;
-                qparams.q_len = 1u;
-                qparams.query_position_offset = (uint32_t)(query_position_offset + qi);
-                antfly_metal_bind_four_buffers(encoder, q_buffer, q_offset + qi * row_bytes, k_buffer, k_offset, v_buffer, v_offset, split_partials, qi * per_query_bytes, &qparams, sizeof(qparams));
-                [encoder setBytes:&chunk32 length:sizeof(chunk32) atIndex:5];
-                antfly_metal_bind_attention_key_mask(encoder, 6u, key_mask_buffer, key_mask, key_mask_bytes);
-                antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(num_heads, split_count, 1), MTLSizeMake(128u, 1, 1));
-            }
+            antfly_metal_bind_four_buffers(encoder, q_buffer, q_offset, k_buffer, k_offset, v_buffer, v_offset, split_partials, 0, &params, sizeof(params));
+            [encoder setBytes:&chunk32 length:sizeof(chunk32) atIndex:5];
+            antfly_metal_bind_attention_key_mask(encoder, 6u, key_mask_buffer, key_mask, key_mask_bytes);
+            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(num_heads, split_count, q_len), MTLSizeMake(128u, 1, 1));
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             antfly_metal_set_compute_pipeline(encoder, (runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline));
-            for (size_t qi = 0; qi < q_len; ++qi) {
-                antfly_metal_attention_f32_params qparams = params;
-                qparams.q_len = 1u;
-                qparams.query_position_offset = (uint32_t)(query_position_offset + qi);
-                antfly_metal_bind_two_buffers(encoder, split_partials, qi * per_query_bytes, output_buffer, output_offset + qi * row_bytes, &qparams, sizeof(qparams));
-                [encoder setBytes:&splits32 length:sizeof(splits32) atIndex:3];
-                antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(num_heads, 1, 1), MTLSizeMake(64u, 1, 1));
-            }
+            antfly_metal_bind_two_buffers(encoder, split_partials, 0, output_buffer, output_offset, &params, sizeof(params));
+            [encoder setBytes:&splits32 length:sizeof(splits32) atIndex:3];
+            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(num_heads, q_len, 1), MTLSizeMake(64u, 1, 1));
             runtime->attention_1x_hd64_dispatches += 1;
             if (!planned_encoder) [encoder endEncoding];
             if (frame_owned) {
