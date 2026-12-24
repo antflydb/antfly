@@ -60,19 +60,32 @@ pub fn idleChunkCeiling(
         config.sliding_window == 512 and
         !config.gemma4_mtp_assistant)
     {
-        // The single-request budget still admits the largest affordable chunk.
+        // E4B. Activations are bounded by the chunk, not the prompt: a
+        // 3,482-token prompt peaks at 2,339 MB as 2,048-row chunks and 1,915
+        // as 1,024-row chunks, for 5 to 35 ms of a 2.4 s request, which
+        // still leads llama.cpp's 512-row batches. The single-request
+        // budget still admits the largest affordable chunk below this.
         if (config.hidden_size == 2560 and config.num_hidden_layers == 42 and
             config.intermediate_size == 10240 and config.num_kv_shared_layers == 18 and !config.usesMoe())
-            return @min(ceiling, 2048);
+            return @min(ceiling, metalQualifiedIdleRows());
         return @min(ceiling, 512);
     }
+    // E2B on Metal, by the same measurement: 1,800 MB against 1,531.
+    if (backend == .metal and gemma4E2bGeometry(config)) return @min(ceiling, metalQualifiedIdleRows());
     // Gemma4 E2B CUDA evidence currently selects the fixed 512-row schedule.
     // A forced 2051-row pass triggered a >2 GiB deferred-free drain, while
     // balanced 411-row and 513-row candidates were both slower. Keep the
     // fingerprint-specific winner until a new plan is promoted by paired E2E
     // evidence.
-    if (backend == .cuda and
-        config.family == .gemma and
+    if (backend == .cuda and gemma4E2bGeometry(config)) return @min(ceiling, 512);
+    // Resident A4B on Metal: chunks within the grouped device routes (896
+    // rows); a 2048-row chunk selects its routes on the host instead.
+    if (backend == .metal and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(config)) return @min(ceiling, 896);
+    return ceiling;
+}
+
+fn gemma4E2bGeometry(config: gpt_arch.Config) bool {
+    return config.family == .gemma and
         config.hidden_size == 1536 and
         config.num_hidden_layers == 35 and
         config.num_attention_heads == 8 and
@@ -84,14 +97,17 @@ pub fn idleChunkCeiling(
         config.num_kv_shared_layers == 20 and
         config.sliding_window == 512 and
         config.hasPle() and
-        !config.gemma4_mtp_assistant)
-    {
-        return @min(ceiling, 512);
-    }
-    // Resident A4B on Metal: chunks within the grouped device routes (896
-    // rows); a 2048-row chunk selects its routes on the host instead.
-    if (backend == .metal and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(config)) return @min(ceiling, 896);
-    return ceiling;
+        !config.gemma4_mtp_assistant;
+}
+
+/// Rows an idle scheduler gives one prefill chunk of a qualified Gemma 4
+/// geometry on Metal: the bound the CUDA plan uses.
+/// `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS=2048` restores the larger chunk;
+/// an explicit request chunk is not bounded by either.
+fn metalQualifiedIdleRows() usize {
+    const rows = platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS") orelse
+        @import("gemma4_native_plan.zig").Geometry.idle_prefill_rows;
+    return @max(rows, 1);
 }
 
 /// Resolve the native physical row bound for text and prepared embeddings.
@@ -3207,7 +3223,7 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
     e4b.num_hidden_layers = 42;
     e4b.intermediate_size = 10240;
     e4b.num_kv_shared_layers = 18;
-    try std.testing.expectEqual(@as(usize, 2048), idleChunkCeiling(.metal, e4b, 4096));
+    try std.testing.expectEqual(@as(usize, 1024), idleChunkCeiling(.metal, e4b, 4096));
     try std.testing.expectEqual(@as(usize, 128), idleChunkCeiling(.metal, e4b, 128));
     try std.testing.expectEqual(
         @as(usize, 512),
@@ -3243,6 +3259,9 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
         @as(usize, 256),
         idleChunkCeiling(.cuda, gemma4_e2b_cuda, 256),
     );
+    // The same geometry on Metal takes the bound E4B does.
+    try std.testing.expectEqual(@as(usize, 1024), idleChunkCeiling(.metal, gemma4_e2b_cuda, 2048));
+    try std.testing.expectEqual(@as(usize, 256), idleChunkCeiling(.metal, gemma4_e2b_cuda, 256));
     try std.testing.expectEqual(
         @as(usize, 2048),
         idleChunkCeiling(.metal, .{ .family = .gemma }, 2048),
