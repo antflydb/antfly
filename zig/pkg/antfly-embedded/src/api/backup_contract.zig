@@ -39,6 +39,7 @@ pub const backup_fence_topology_count_header = "X-Antfly-Backup-Topology-Count";
 pub const backup_fence_topology_header = "X-Antfly-Backup-Topology-SHA256";
 pub const backup_cohort_fence_header = "X-Antfly-Backup-Cohort-Fence";
 pub const backup_pin_rebuilding = "backup pin waiting for index repair";
+pub const backup_pin_enriching = "backup pin waiting for enrichment";
 pub const backup_pin_control_header = "X-Antfly-Backup-Pin-Control";
 pub const backup_sealed_handle_header = "X-Antfly-Backup-Sealed-Handle";
 pub const SealedHandle = @import("../metadata/backup_cohort.zig").SealReceipt;

@@ -4276,6 +4276,7 @@ pub const AntflyApiHandler = struct {
                 return switch (err) {
                     error.InvalidBackupFence => textResponse(ctx, 400, "invalid backup pin owner"),
                     error.IndexRebuilding => textResponse(ctx, 503, @import("antfly_local_sources").api_backup_contract.backup_pin_rebuilding),
+                    error.EnrichmentRetryInProgress => textResponse(ctx, 503, @import("antfly_local_sources").api_backup_contract.backup_pin_enriching),
                     error.IntegrityTopologyChanged, error.IntegrityTopologyMissing, error.IntegrityCatalogChanged, error.CatalogChanged => textResponse(ctx, 409, "backup pin authority changed"),
                     else => textResponse(ctx, 503, "backup pin operation must be retried"),
                 };

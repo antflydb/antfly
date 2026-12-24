@@ -282,7 +282,7 @@ pub fn Session(comptime Source: type) type {
                     // Yield the owner lease and preserve the exact pin and fence.
                     // The coordinator bounds the backoff by the original deadline.
                     const body = self.pin(owner, .{ .seal = .{ .id = owner.artifact_id, .fence = owner.fence } }) catch |err| switch (err) {
-                        error.IndexRebuilding => return .waiting_for_producers,
+                        error.IndexRebuilding, error.EnrichmentRetryInProgress => return .waiting_for_producers,
                         else => return err,
                     };
                     defer self.alloc.free(body);
@@ -412,10 +412,14 @@ test "backup cohort admission waits for producer drain without advancing or repl
     write_vtable.backup_pin_control = Fake.pin;
     session.request.deadline_ns = std.math.maxInt(u64);
     session.parsed.value.state.phase = .capturing;
-    fake.failure = error.IndexRebuilding;
-    try std.testing.expectEqual(.waiting_for_producers, try session.prepareSlice());
-    try std.testing.expectEqual(.capturing, session.parsed.value.state.phase);
-    try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
+    const revision = session.parsed.value.revision;
+    for ([_]anyerror{ error.IndexRebuilding, error.EnrichmentRetryInProgress }) |failure| {
+        fake.failure = failure;
+        try std.testing.expectEqual(.waiting_for_producers, try session.prepareSlice());
+        try std.testing.expectEqual(.capturing, session.parsed.value.state.phase);
+        try std.testing.expectEqual(revision, session.parsed.value.revision);
+        try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
+    }
     fake.failure = error.BackupRepositoryBusy;
     try std.testing.expectError(error.BackupRepositoryBusy, session.prepareSlice());
     try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);

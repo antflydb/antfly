@@ -1160,7 +1160,12 @@ pub const ApiHttpClient = struct {
             404 => error.NotFound,
             409 => error.CatalogChanged,
             408, 504 => error.Timeout,
-            503 => if (std.mem.eql(u8, response.body, backup_contract.backup_pin_rebuilding)) error.IndexRebuilding else error.BackupRepositoryBusy,
+            503 => if (std.mem.eql(u8, response.body, backup_contract.backup_pin_rebuilding))
+                error.IndexRebuilding
+            else if (std.mem.eql(u8, response.body, backup_contract.backup_pin_enriching))
+                error.EnrichmentRetryInProgress
+            else
+                error.BackupRepositoryBusy,
             else => error.UnexpectedHttpStatus,
         };
     }
