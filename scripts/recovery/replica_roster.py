@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Membership accounting for stopped consensus replica inventories."""
+"""Membership accounting for live consensus reports and stopped replica inventories."""
 
 import hashlib
 import re
@@ -246,13 +246,13 @@ def _catalog_voters(config):
     return config["voters"]
 
 
-def _catalog_groups(cluster, groups, *, joint=False):
-    if (
-        not isinstance(groups, dict)
-        or not groups
-        or not isinstance(cluster, str)
-        or not cluster.strip()
-    ):
+def _require_cluster(cluster):
+    if not isinstance(cluster, str) or not cluster.strip():
+        raise ValueError("missing catalog cluster")
+
+
+def _catalog_groups(groups, *, joint=False):
+    if not isinstance(groups, dict) or not groups:
         raise ValueError("missing catalog groups")
     expected = {}
     for name, group in groups.items():
@@ -276,9 +276,8 @@ def _catalog_groups(cluster, groups, *, joint=False):
     return expected
 
 
-def placement_digest(cluster, groups, placement):
-    """Bind each active voter to its placement, including outgoing voters."""
-    expected = _catalog_groups(cluster, groups, joint=True)
+def _validate_placement(groups, placement):
+    expected = _catalog_groups(groups, joint=True)
     if (
         not isinstance(placement, dict)
         or placement.keys() != {"backend", "generations"}
@@ -298,7 +297,77 @@ def placement_digest(cluster, groups, placement):
             )
         ):
             raise ValueError("invalid catalog placement")
+
+
+def placement_digest(cluster, groups, placement):
+    """Bind each active voter to its placement, including outgoing voters."""
+    _require_cluster(cluster)
+    _validate_placement(groups, placement)
     return canonical_json_sha256([PLACEMENT_FORMAT, cluster, groups, placement])
+
+
+def raft_committed_placements(reports, stage):
+    """Adapt directly captured Raft membership views to a rolling transition.
+
+    The caller pins the capture and approved stage independently. Every member,
+    including outgoing-only voters, must have applied the same configuration
+    entry for its group. A heartbeat or catalog intent cannot establish this.
+    """
+    from .rolling import _check_committed_placements
+
+    if not isinstance(stage, dict) or stage.keys() != {"groups", "placement"}:
+        raise ValueError("expected Raft groups and approved placement")
+    groups = stage["groups"]
+    _validate_placement(groups, stage["placement"])
+    if stage["placement"]["backend"] != "raft" or not isinstance(reports, list):
+        raise ValueError("expected direct Raft membership reports")
+
+    def valid_id(value):
+        return type(value) is int and 0 < value < 2**64
+
+    observed = {}
+    indexes = {}
+    for row in reports:
+        if not isinstance(row, dict) or row.keys() != {
+            "group_id",
+            "node_id",
+            "relocation_generation",
+            "voters",
+            "outgoing",
+            "membership_index",
+            "applied_index",
+        }:
+            raise ValueError("invalid Raft membership report")
+        index = row["membership_index"]
+        if (
+            not valid_id(row["group_id"])
+            or not valid_id(row["node_id"])
+            or not valid_id(index)
+            or not valid_id(row["applied_index"])
+            or row["applied_index"] < index
+        ):
+            raise ValueError("invalid Raft identity or unapplied membership")
+        group, node = str(row["group_id"]), str(row["node_id"])
+        if group not in groups or indexes.setdefault(group, index) != index:
+            raise ValueError("unexpected group or inconsistent Raft membership index")
+        members = observed.setdefault(group, {})
+        if node in members:
+            raise ValueError("duplicate Raft membership report")
+        config = groups[group]
+        report = {"backend": "raft", "generation": row["relocation_generation"]}
+        for field, expected in (
+            ("voters", config["voters"]),
+            ("outgoing", config.get("outgoing", {}).get("voters", [])),
+        ):
+            values = row[field]
+            if not isinstance(values, list) or not all(map(valid_id, values)):
+                raise ValueError("invalid Raft voter IDs")
+            report[field] = list(map(str, values))
+            if report[field] != expected:
+                raise ValueError("Raft voter order differs from approved membership")
+        members[node] = report
+    _check_committed_placements(observed, stage)
+    return observed
 
 
 def stable_catalog_placements(cluster, groups, snapshots, *, backend):
@@ -310,9 +379,9 @@ def stable_catalog_placements(cluster, groups, snapshots, *, backend):
     """
     if not isinstance(snapshots, list) or not snapshots:
         raise ValueError("missing membership observations")
+    _require_cluster(cluster)
     expected = {
-        int(g): list(map(int, ids))
-        for g, ids in _catalog_groups(cluster, groups).items()
+        int(g): list(map(int, ids)) for g, ids in _catalog_groups(groups).items()
     }
     pending = False
     first = None

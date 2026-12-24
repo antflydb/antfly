@@ -1520,3 +1520,144 @@ def test_raft_pending_bootstrap_agrees_before_catalog_restart(fault):
             observe()
     else:
         assert observe() == {4: 0, 5: 1, 6: 2, 7: 3}
+
+
+def _raft_placement_capture():
+    old = dict(voters=["1", "2", "3"], quorum=2)
+    stage = dict(
+        groups={"17": dict(voters=["2", "3", "4"], quorum=2, outgoing=old), "23": old},
+        placement=dict(
+            backend="raft",
+            generations={
+                "17": {"1": 0, "2": 0, "3": 2, "4": 9},
+                "23": {"1": 1, "2": 1, "3": 0},
+            },
+        ),
+    )
+    rows = [
+        dict(
+            group_id=int(name),
+            node_id=int(node),
+            relocation_generation=generation,
+            voters=[2, 3, 4] if name == "17" else [1, 2, 3],
+            outgoing=[1, 2, 3] if name == "17" else [],
+            membership_index=int(name),
+            applied_index=int(name) + int(node) - 1,
+        )
+        for name, generations in stage["placement"]["generations"].items()
+        for node, generation in generations.items()
+    ]
+    return stage, rows
+
+
+def test_raft_placement_uses_each_voters_applied_configuration():
+    from recovery.replica_roster import raft_committed_placements
+
+    stage, rows = _raft_placement_capture()
+    observed = raft_committed_placements(rows[::-1], stage)
+    assert observed.keys() == {"17", "23"}
+    assert observed["17"].keys() == {"1", "2", "3", "4"}
+    assert observed["17"]["1"] == dict(
+        backend="raft", generation=0, voters=["2", "3", "4"], outgoing=["1", "2", "3"]
+    )
+    assert observed["23"]["1"] == dict(
+        backend="raft", generation=1, voters=["1", "2", "3"], outgoing=[]
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"group_id": "17"},
+        {"group_id": 18},
+        {"node_id": True},
+        {"node_id": 5},
+        {"membership_index": 16},
+        {"membership_index": 0},
+        {"applied_index": 16},
+        {"applied_index": 17.0},
+        {"applied_index": 2**64},
+        {"relocation_generation": False},
+        {"relocation_generation": 1},
+        {"voters": [2, 4, 3]},
+        {"voters": [2, 3, 4.0]},
+        {"outgoing": [True, 2, 3]},
+        {"outgoing": [2, 1, 3]},
+        {"outgoing": []},
+        {"learner_node_ids": [5]},
+    ],
+)
+def test_raft_placement_rejects_invalid_outgoing_report(change):
+    from recovery.replica_roster import raft_committed_placements
+
+    stage, rows = _raft_placement_capture()
+    rows[0].update(change)
+    with pytest.raises(ValueError):
+        raft_committed_placements(rows, stage)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_group",
+        "outgoing",
+        "incoming",
+        "duplicate",
+        "backend",
+        "generation",
+        "quorum",
+    ],
+)
+def test_raft_placement_requires_complete_approved_union(fault):
+    from recovery.replica_roster import raft_committed_placements
+
+    stage, rows = _raft_placement_capture()
+    if fault == "missing_group":
+        del rows[4:]
+    elif fault == "outgoing":
+        del rows[0]
+    elif fault == "incoming":
+        del rows[3]
+    elif fault == "duplicate":
+        rows.append(rows[0])
+    elif fault == "backend":
+        stage["placement"]["backend"] = "quepaxa"
+    elif fault == "generation":
+        stage["placement"]["generations"]["17"]["1"] = False
+    else:
+        stage["groups"]["17"]["outgoing"]["quorum"] = 1
+    with pytest.raises(ValueError):
+        raft_committed_placements(rows, stage)
+
+
+@pytest.mark.parametrize("fault", [None, "stage", "reports", "duplicate"])
+def test_raft_placement_cli_pins_both_inputs(tmp_path, capsys, fault):
+    import hashlib
+    import json
+    from verify_raft_placement import main
+
+    stage, rows = _raft_placement_capture()
+    args = []
+    for name, obj in (("stage", stage), ("reports", rows)):
+        path = tmp_path / name
+        raw = json.dumps(obj).encode()
+        if fault == "duplicate" and name == "reports":
+            raw = raw.replace(b'"node_id": 1', b'"node_id": 1, "node_id": 1', 1)
+        path.write_bytes(raw + (b" " if fault == name else b""))
+        args.extend(
+            [
+                f"--{name}",
+                str(path),
+                f"--{name}-sha256",
+                hashlib.sha256(raw).hexdigest(),
+            ]
+        )
+    if fault:
+        with pytest.raises(SystemExit) as error:
+            main(args)
+        assert error.value.code == 2
+        assert not capsys.readouterr().out
+    else:
+        main(args)
+        result = json.loads(capsys.readouterr().out)
+        assert result["committed_placements"]["17"]["4"]["generation"] == 9

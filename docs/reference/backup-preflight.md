@@ -411,6 +411,47 @@ reopen the store. Retry interrupted commands with the same replacement
 recipient. Cold-open the root and all named tables with only the new key
 before retiring the old key, and reconcile retained copies separately.
 
+### Verify a Raft handoff
+
+Use the approved rolling stage and a separate capture from the Raft hosts.
+The stage contains only `groups` and `placement`. For example, a swap of
+voter 3 for voter 4 in group 3021 has this joint stage.
+
+```json
+{
+  "groups": {
+    "3021": {
+      "voters": ["1", "2", "4"],
+      "quorum": 2,
+      "outgoing": {"voters": ["1", "2", "3"], "quorum": 2}
+    }
+  },
+  "placement": {
+    "backend": "raft",
+    "generations": {"3021": {"1": 0, "2": 0, "3": 0, "4": 0}}
+  }
+}
+```
+
+Collect a JSON array with one observation per group and voter, including
+outgoing-only voters. Each observation contains numeric `group_id`, `node_id`,
+`relocation_generation`, `membership_index`, `applied_index` and ordered
+numeric arrays `voters` and `outgoing`. Use the index of the committed
+configuration entry. Each voter must have applied that entry. For a stable
+stage omit the group's `outgoing` object and report an empty outgoing array.
+
+```sh
+python3 scripts/verify_raft_placement.py \
+  --stage stage.json --stage-sha256 "$APPROVED_STAGE_SHA256" \
+  --reports reports.json --reports-sha256 "$CAPTURE_SHA256"
+```
+
+Pass the resulting `committed_placements` to the rolling transition check.
+Keep the raw reports and both digests with the recovery record. The verifier
+checks agreement and coverage. The collector must authenticate the hosts,
+bind the capture to the intended cluster and establish freshness. Never
+derive observations from the desired catalog placement.
+
 ### Verify a QuePaxa handoff
 
 Before replacing a voter, record both ordered physical assignments and
