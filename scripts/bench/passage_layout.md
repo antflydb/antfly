@@ -1061,3 +1061,40 @@ the v0.3.x build at `77c4e4dc79`, four CPUs and a 3 GiB container limit.
 
 These single diagnostic samples justify testing uninstrumented latency
 and throughput separately. They do not establish a production budget.
+
+The lifecycle driver runs these settings in separate processes. Use the
+following command on Linux with an idle benchmark disk.
+
+```sh
+ANTFLY_BENCH_OWNER_ALLOCATIONS=1 python3 scripts/bench/passage_memory_cycles.py \
+  zig/zig-out/bin/memory-cycle-bench --cases slabs slabs collect \
+  --rows 49152 --cycles 12 --idle-ms 0 --read-repeats 48 \
+  --filtered --isolate-lexical --cycle-truth
+```
+
+`--cycle-truth` requires unchanged ordered hits within each cycle and
+reports overlap with exhaustive neighbors. Reference computation contributes
+to elapsed time. Retain `--check-order` for identical-tree comparisons.
+`idle_after_checkpoint` records the first idle sample following each
+observed checkpoint advance, with the amount of WAL still outstanding.
+The cycle field is zero-based. Multiple checkpoints can elapse between
+samples. Compare at similar replay debt rather than assuming all idle
+samples represent the same amount of live state.
+
+On the same Linux build, after 12 cycles, the control and both slab runs
+each held about 95 MiB of requested live memory. Anonymous RSS was
+1,982 MiB for the control and 190 and 287 MiB for the slab runs. After
+close, live allocations returned to zero in all three runs. Anonymous RSS
+was still 1,928 MiB for the control and 65 and 160 MiB for the slab runs.
+
+Two longer slab runs showed the following anonymous memory (MiB) after
+advances at cycles 11, 22 and 33, counting completed cycles from one.
+
+| Run | First advance | Second advance | Third advance | Highest idle sample |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 154 | 140 | 227 | 397 |
+| 2 | 217 | 214 | 209 | 423 |
+
+Both reached zero tracked live and backing bytes at close. Memory varied
+with WAL debt, and the first run retained more after its third advance.
+These finite measurements do not establish a hard upper bound on RSS.

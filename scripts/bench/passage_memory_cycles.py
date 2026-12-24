@@ -47,6 +47,7 @@ CASES = {
     "ann_cut": {"SYNC": "1", "COLLECT": "1", "ANN_CUT": str(2 * 1024**2)},
     "buckets": {"BUCKETS": "1"},
     "small_collect": {"PAGE_CLASS": "1", "SYNC": "1", "COLLECT": "1"},
+    "slabs": {"SYNC": "1", "COLLECT": "1", "PAGE_CLASS": "1", "RECYCLE": "1"},
     "medium_collect": {"PAGE_CLASS": "2", "SYNC": "1", "COLLECT": "1"},
     "large_collect": {"PAGE_CLASS": "3", "SYNC": "1", "COLLECT": "1"},
     "buckets_collect": {"BUCKETS": "1", "SYNC": "1", "COLLECT": "1"},
@@ -180,9 +181,28 @@ def summarize(samples, cycles, purge, read_repeats=0, isolate_lexical=False):
     # between samples. Do not count the initial base as a checkpoint.
     cuts = [s.get("ann_checkpoint_through") for s in idle]
     if any(cut is not None for cut in cuts):
-        if any(cut is None for cut in cuts) or cuts != sorted(cuts):
+        if any(type(cut) is not int or cut < 0 for cut in cuts) or cuts != sorted(cuts):
             raise ValueError("incomplete or regressing serving checkpoint")
-        report["serving_checkpoint_advances"] = sum(a < b for a, b in pairwise(cuts))
+        # Compare idle samples at similar levels of live replay debt. RSS,
+        # requested bytes and committed pages overlap. Never add them together.
+        points = []
+        for i, (a, b) in enumerate(pairwise(cuts), start=1):
+            if a == b:
+                continue
+            row = idle[i]
+            points.append(
+                {
+                    "cycle": row["cycle"],
+                    "through": b,
+                    "wal_bytes": row.get("ann_wal_bytes"),
+                    "live": row["live"],
+                    "backing_bytes": row.get("backing_bytes"),
+                    "anon": row["anon"],
+                    "retired": row["retired"],
+                }
+            )
+        report["serving_checkpoint_advances"] = len(points)
+        report["idle_after_checkpoint"] = points
     if purge:
         after = [s for s in samples if s["phase"] == "purged"]
         if any(s["anon"] is None or s["malloc_used"] is None for s in after):
@@ -502,6 +522,11 @@ def main():
         type=int,
         help="Limit small_collect to requests of exactly this size (1-32768).",
     )
+    parser.add_argument(
+        "--cycle-truth",
+        action="store_true",
+        help="Check per-cycle top-ten overlap against exhaustive neighbors and require unchanged order on the same index. Includes reference work in elapsed time.",
+    )
     args = parser.parse_args()
     base = {k: v for k, v in os.environ.items() if not k.startswith(PREFIX)}
     if (args.isolate_lexical or args.lexical_arena) and not args.read_repeats:
@@ -521,6 +546,12 @@ def main():
         parser.error("--exact-small requires small_collect and a size from 1 to 32768")
     if args.paired_admission and (not args.filtered or args.scratch_arms):
         parser.error("--paired-admission requires --filtered without --scratch-arms")
+    if args.cycle_truth and (
+        args.compare_geometry or any("NO_VECTOR" in CASES[c] for c in args.cases)
+    ):
+        parser.error(
+            "--cycle-truth needs a vector index and is redundant with --compare-geometry"
+        )
     if args.compare_geometry and (
         not args.scratch_arms
         or not set(args.scratch_arms) <= set(PRESSURE_ARMS)
@@ -547,7 +578,7 @@ def main():
             config["EXACT_SMALL"] = str(args.exact_small)
         if args.paired_admission:
             config["PAIRED"] = "1"
-        if args.compare_geometry:
+        if args.compare_geometry or args.cycle_truth:
             config["TRUTH"] = "1"
         if args.filtered:
             if "NO_TEXT" in config or "NO_VECTOR" in config:
@@ -605,10 +636,10 @@ def main():
                 pressure_counts(samples)["smaller_windows"]
             )
             orders[geometry] = check_order(samples, orders.get(geometry))
-            if args.compare_geometry:
-                summary["truth_top_ten_matches"] = exact_matches(
-                    result.stdout.splitlines(), orders[geometry], args.rows
-                )
+        if args.compare_geometry or args.cycle_truth:
+            summary["truth_top_ten_matches"] = exact_matches(
+                result.stdout.splitlines(), check_order(samples, None), args.rows
+            )
         if args.paired_admission:
             summary["paired_admission"] = paired_admission(
                 result.stdout.splitlines(), args.cycles
