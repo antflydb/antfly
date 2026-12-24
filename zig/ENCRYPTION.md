@@ -17443,7 +17443,7 @@ The stripped CLI qualified migration of the complete data voter roster
 in a plaintext QuePaxa group through full-history and compacted handoff.
 Rolling migration of existing QuePaxa catalog and agent replicas is qualified
 on encrypted APFS.
-Across focused runs, all 92 cases in
+Across focused runs, the original 92 cases in
 [test_context_sources_auth.py](e2e/antfly/test_context_sources_auth.py)
 passed on stripped Debug builds. CLI `0ab34c906454` covered 85 of the
 original 86 cases. One encrypted Raft teardown exhausted local sockets
@@ -17452,6 +17452,25 @@ covering physical, logical and unqualified same-table graph edges on
 directory, encrypted Raft and encrypted-volume fixtures. They check
 traversal and MATCH after narrowing the owner's row grant, removing
 that constraint and revoking the scoped key.
+
+CLI `babc762090d2` passed five more cases on a protected QuePaxa cluster
+with three data voters and three catalog voters. The one- and three-shard graph cases repeat the row-filter denial
+after a cold restart of all six processes. Each shard receives a probe
+write to materialize its apply store. The fixture verifies the enrolled
+owners and keys on every stopped data voter and scans for raw and
+base64-encoded source values.
+
+The retrieval cases cover a direct full-text source, grant withdrawal
+during generation, immediate regrant, streaming, retries and fallback.
+Voter 4 receives the writes. Voter 5 handles retrieval and changes to its
+listener-local Basic account. This covers replicated documents and local
+grant checks. It does not establish replication of Basic accounts.
+The separate ranked case that depends on an artifact from another table
+remains open on QuePaxa. Its enrichment worker reported
+`ContextDependencyNotOwner` before the model received a request. The
+[context readiness checks](pkg/antfly/src/data/runtime.zig) require
+negotiated support for inherited audience and row evidence. Keep those
+checks in place until QuePaxa can replicate the corresponding commands.
 
 CLI `babc762090d2` passed the remaining single-shard replicated portable
 restore. A previous attempt timed out and a retry exposed an enrichment

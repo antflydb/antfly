@@ -60,8 +60,8 @@ NUM_SHARDS = 3
 class _EncryptedArtifactApi(AuthApi):
     """Record source values actually written by each case for the cold disk scan."""
 
-    def __init__(self, server):
-        super().__init__(server.api_url, server)
+    def __init__(self, server, *, api_url=None):
+        super().__init__(api_url or server.api_url, server)
         self.markers = set()
 
     def batch_write(self, table_name, payload):
@@ -73,8 +73,76 @@ class _EncryptedArtifactApi(AuthApi):
         return result
 
 
-def _verify_raft_table_keys(server, rings, markers):
+class _QuePaxaArtifactApi(_EncryptedArtifactApi):
+    def __init__(self, cluster):
+        super().__init__(cluster, api_url=cluster.data_api_urls[0])
+
+    def create_table(self, table_name, payload=None):
+        from test_backup_restore import _create_cluster_table_when_admitted
+
+        definition = payload or {"num_shards": 1}
+        table = _create_cluster_table_when_admitted(
+            self._server, self.s, table_name, definition
+        )
+        assert _wait_until(
+            lambda: self._server.fully_replicated_topology(
+                table_name, shard_count=definition["num_shards"]
+            )
+        )
+        if definition["num_shards"] > 1:
+            # A never-written group has no apply-store envelope. Commit a
+            # nonmatching row to each shard so every projection is audited.
+            probes = {}
+            for row in self._server.last_metadata_snapshots[0]["ranges"]:
+                if int(row["table_id"]) != int(table["table_id"]):
+                    continue
+                key = (row["start_key"] or "0000") + "-disk-probe"
+                assert row["end_key"] is None or key < row["end_key"]
+                probes[key] = {"title": secrets.token_hex(24)}
+            assert len(probes) == definition["num_shards"]
+            self.batch_write(table_name, {"inserts": probes, "sync_level": "write"})
+        return table
+
+    def restart(self):
+        from test_tenant_failover import _stop
+
+        cluster = self._server
+        for metadata in (False, True):
+            for index in range(3):
+                _stop(cluster, metadata, index)
+        for metadata in (True, False):
+            cluster.restart_crashed_nodes(metadata=metadata, indices=range(3))
+        assert _wait_until(cluster.all_data_nodes_registered, timeout=45)
+
+
+def _physical_table(api, table_id):
+    if isinstance(api, _QuePaxaArtifactApi):
+        snapshot = api._server.metadata_snapshot_response(0, request_timeout_s=5)
+    else:
+        snapshot = requests.get(
+            f"{api._server._server.metadata_admin_url}/metadata/v1/admin/snapshot",
+            timeout=5,
+        )
+    snapshot.raise_for_status()
+    return next(
+        row["name"]
+        for row in snapshot.json()["tables"]
+        if int(row["table_id"]) == int(table_id)
+    )
+
+
+def _source_markers(markers):
     from recovery_files import embedded_markers
+
+    assert markers, "expected at least one source value to check on disk"
+    return {
+        part
+        for raw in markers
+        for part in (embedded_markers(raw) if len(raw) >= 16 else (raw,))
+    }
+
+
+def _verify_raft_table_keys(server, rings, markers):
     from test_backup_restore import (
         _assert_markers_absent,
         _raft_directory_inventory,
@@ -105,15 +173,7 @@ def _verify_raft_table_keys(server, rings, markers):
     # Apply root and transaction sessions each own a key, plus the
     # per-group apply, WAL, table and change-journal keys.
     assert len(observed) == 4 * len(groups) + 2
-    assert markers, "expected at least one source value to check on disk"
-    _assert_markers_absent(
-        root,
-        {
-            part
-            for raw in markers
-            for part in (embedded_markers(raw) if len(raw) >= 16 else (raw,))
-        },
-    )
+    _assert_markers_absent(root, _source_markers(markers))
 
 
 def _record_mounted_root(request, volume, root):
@@ -130,6 +190,40 @@ def derived_artifact_auth_api(request, monkeypatch, tmp_path):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if not Path(binary).is_file() or Path(binary).name != "antfly":
         pytest.skip("requires the packaged antfly CLI")
+    if request.param == "encrypted-quepaxa":
+        if os.environ.get("ANTFLY_E2E_QUEPAXA") != "1":
+            pytest.skip("set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification")
+        from test_backup_restore import (
+            _assert_quepaxa_table_protection,
+            _quepaxa_session_keys,
+        )
+        from test_tenant_failover import TenantCluster, _stop
+
+        monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+        _quepaxa_session_keys(monkeypatch, tmp_path)
+        cluster = TenantCluster(
+            binary,
+            backend="quepaxa",
+            root_parent=tmp_path,
+            protect_quepaxa_replica=True,
+        )
+        try:
+            api = _QuePaxaArtifactApi(cluster)
+            yield api
+            snapshots = cluster.metadata_snapshots()
+            groups = [{row["group_id"] for row in snap["ranges"]} for snap in snapshots]
+            assert groups[0] and all(group == groups[0] for group in groups)
+            for index in range(len(cluster.data_procs)):
+                _stop(cluster, False, index)
+            _assert_quepaxa_table_protection(
+                cluster, groups[0], _source_markers(api.markers)
+            )
+            request.node.user_properties.append(
+                ("quepaxa_derived_storage", "authenticated-and-scanned")
+            )
+        finally:
+            cluster.stop()
+        return
     if request.param == "encrypted-raft":
         rings = {}
         for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT", "WAL"):
@@ -3701,6 +3795,11 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
 
 
 @pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api",
+    ["directory", "encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
+    indirect=True,
+)
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     derived_artifact_auth_api, num_shards
@@ -3728,16 +3827,7 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
         },
     )
     table_id = api.get(f"/tables/{table}")["table_id"]
-    snapshot = requests.get(
-        f"{api._server._server.metadata_admin_url}/metadata/v1/admin/snapshot",
-        timeout=5,
-    )
-    snapshot.raise_for_status()
-    physical = next(
-        row["name"]
-        for row in snapshot.json()["tables"]
-        if int(row["table_id"]) == int(table_id)
-    )
+    physical = _physical_table(api, table_id)
     forms = {"logical": table, "physical": physical, "local": None}
     api.post(
         f"/tables/{table}/indexes/manual",
@@ -3846,6 +3936,9 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.put(policy, {"term": {"org": "beta"}})
     denied_anchor(limited)
+    if isinstance(api, _QuePaxaArtifactApi):
+        api.restart()
+        denied_anchor(limited)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     assert api.request_raw("DELETE", policy).status_code == 204
     api.s.headers["Authorization"] = f"Bearer {limited['encoded']}"
@@ -4164,7 +4257,39 @@ def test_retrieval_rechecks_grant_after_model_call(
     ranked,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
-    api = derived_artifact_auth_api
+    _exercise_retrieval_revocation(
+        derived_artifact_auth_api, regrant, ranked, echo_generator
+    )
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "derived_artifact_auth_api", ["encrypted-quepaxa"], indirect=True
+)
+@pytest.mark.parametrize("regrant", [False, True], ids=["revoked", "regranted"])
+def test_quepaxa_retrieval_revocation(
+    derived_artifact_auth_api,
+    regrant,
+    echo_generator,  # noqa: F811 - imported pytest fixture
+):
+    # QuePaxa does not yet negotiate inherited context audiences for
+    # foreign artifact inputs. Exercise the direct full-text source here.
+    _exercise_retrieval_revocation(
+        derived_artifact_auth_api, regrant, False, echo_generator
+    )
+
+
+def _retrieval_ingress(api):
+    # Basic accounts and their policies belong to the serving listener.
+    # Write the source through voter 4, then exercise voter 5's reader.
+    if isinstance(api, _QuePaxaArtifactApi):
+        ingress = AuthApi(api._server.data_api_urls[1], api._server)
+        _as(ingress, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        return ingress
+    return api
+
+
+def _exercise_retrieval_revocation(api, regrant, ranked, generator):
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("answers", {"num_shards": 1})
     marker = "restricted nebula"
@@ -4189,7 +4314,7 @@ def test_retrieval_rechecks_grant_after_model_call(
         api.put(
             "/tables/answers/artifacts/brief/enrichment",
             _enrichment(
-                echo_generator,
+                generator,
                 {
                     "source": {
                         "document": {"table": resource, "key_from": "/source"},
@@ -4232,10 +4357,11 @@ def test_retrieval_rechecks_grant_after_model_call(
             return result["responses"][0]["hits"]["hits"]
 
         hits = _wait_until(published)
-        assert hits and len(hits) == 1, echo_generator.inputs
+        assert hits and len(hits) == 1, generator.inputs
         expected_prompt = "id=" + hits[0]["_id"]
     else:
         expected_prompt = marker
+    api = _retrieval_ingress(api)
     reader = "answer_reader"
     _create_user(api, reader, grants)
     permissions = f"/auth/v1/users/{reader}/permissions"
@@ -4268,7 +4394,7 @@ def test_retrieval_rechecks_grant_after_model_call(
             }
         ).encode()
 
-    echo_generator.reply = reply
+    generator.reply = reply
 
     def run(stream=False):
         return requests.post(
@@ -4280,7 +4406,7 @@ def test_retrieval_rechecks_grant_after_model_call(
                 "generator": {
                     "provider": "openai",
                     "model": "gpt-4.1",
-                    "url": echo_generator.url,
+                    "url": generator.url,
                     "api_key": "fixture-key",
                 },
                 "steps": {"generation": {}},
@@ -4291,11 +4417,11 @@ def test_retrieval_rechecks_grant_after_model_call(
         )
 
     accepted = run()
-    assert accepted.status_code == 200, (accepted.text, echo_generator.errors)
+    assert accepted.status_code == 200, (accepted.text, generator.errors)
     assert accepted.json()["generation"] == answer
     revoke.set()
     denied = run()
-    assert removed.is_set(), (denied.text, echo_generator.errors)
+    assert removed.is_set(), (denied.text, generator.errors)
     assert denied.status_code == 403, denied.text
     assert answer not in denied.text and marker not in denied.text
 
@@ -4326,7 +4452,7 @@ def test_retrieval_rechecks_grant_after_model_call(
         assert events.headers["Content-Type"].startswith("text/event-stream")
         content = events.content.decode()
         assert "event: error" in content and '"Forbidden"' in content
-        assert removed.is_set(), (content, echo_generator.errors)
+        assert removed.is_set(), (content, generator.errors)
         assert "event: hit" in content
         assert answer not in content
         assert "event: generation" not in content
@@ -4336,13 +4462,15 @@ def test_retrieval_rechecks_grant_after_model_call(
     if not regrant:
         grant()
     fresh = run()
-    assert fresh.status_code == 200, (fresh.text, echo_generator.errors)
+    assert fresh.status_code == 200, (fresh.text, generator.errors)
     assert fresh.json()["generation"] == answer
 
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "derived_artifact_auth_api", ["encrypted-raft", "encrypted-volume"], indirect=True
+    "derived_artifact_auth_api",
+    ["encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
+    indirect=True,
 )
 def test_retrieval_rechecks_grant_before_retry_and_fallback(
     derived_artifact_auth_api,
@@ -4363,6 +4491,7 @@ def test_retrieval_rechecks_grant_before_retry_and_fallback(
             "sync_level": "full_index",
         },
     )
+    api = _retrieval_ingress(api)
     reader = "answer_reader"
     _create_user(api, reader, [("answers", "read")])
     permissions = f"/auth/v1/users/{reader}/permissions"
