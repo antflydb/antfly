@@ -120,6 +120,7 @@ from recovery.key_dependency import (
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.replica_roster import LiveReplicaOwners
+from recovery.envelope_rotation import check_metadata_controls
 from recovery.retained_dependencies import (
     local_components,
     local_dependencies,
@@ -1594,6 +1595,7 @@ def match_local_inventory(
     snapshot_paths=None,
     directory_owners=None,
     rotation_members=None,
+    require_metadata_controls=False,
 ):
     copies = {row["ref"]: row for row in report["copies"]}
     expected = local_inventory(raw)
@@ -1705,6 +1707,8 @@ def match_local_inventory(
         scopes = directory_scope_members(roots, inventory_dir, expected)
         for root, coverage in zip(roots, coverage_rows, strict=True):
             members_in_root = scopes[root]
+            if require_metadata_controls:
+                check_metadata_controls(inventory_dir, members_in_root, copies)
             digest = secondary_commitment(root, inventory_dir, members_in_root, copies)
             if coverage.get("secondary_index_sha256") != digest:
                 raise ValueError("secondary index coverage differs from inventory")
@@ -1773,6 +1777,7 @@ def match_inventory(
             snapshot_paths=snapshot_paths,
             directory_owners=directory_owners,
             rotation_members=rotation_members,
+            require_metadata_controls=entry.get("key_dependency_version") == 1,
         )
     if mode in (EBS, S3):
         # The default is a dependency even if no resource has been created yet.

@@ -124,16 +124,19 @@ def reconcile(args, root, fd):
                 ).encode()
             )
     spec["payload_generation_sha256"] = digest.hexdigest()
+    controls = {
+        role: storage_controls(envelope.parent, pins, require_logged=True)
+        for role, envelope in paths.items()
+    }
+    spec["wal_protection"] = {
+        role: rows["wal_protection"][1] for role, rows in controls.items()
+    }
     if args.plan:
         require(
             json.dumps(plan, sort_keys=True) == json.dumps(spec, sort_keys=True)
             and before.keys() == paths.keys(),
             "changed metadata plan",
         )
-    controls = {
-        role: storage_controls(envelope.parent, pins, require_logged=True)
-        for role, envelope in paths.items()
-    }
     entries = {}
     pending = []
 

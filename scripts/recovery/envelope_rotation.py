@@ -29,6 +29,7 @@ from .evidence import file_generation, unique_fields, pin_inventory_file
 from .generations import recovery_generation
 from .index_controls import WAL_RECEIPTS
 from .native import verify_directory_control
+from .quepaxa import metadata_role
 from .key_dependency import EnvelopeDependency, valid_name
 
 
@@ -149,7 +150,10 @@ def rewrap(binary, path, owner, current, successor):
 
 def storage_controls(path, pins, *, require_logged=False):
     marker_path = path / "wal.protection"
-    pins[marker_path] = recovery_generation(marker_path)[1]
+    try:
+        pins[marker_path] = recovery_generation(marker_path)[1]
+    except FileNotFoundError:
+        raise InvalidRotation("missing active WAL enrollment") from None
     require(pins[marker_path][2] == 64, "missing active WAL enrollment")
     # The authenticated mode is invariant under rewrap. A missing index can
     # select the UNLOGGED verifier but cannot establish the mode on its own.
@@ -198,3 +202,80 @@ def authenticate_controls(binary, path, owner, ring, envelope_digest, controls):
             digest,
             envelope_digest,
         )
+
+
+def control_inventory(envelope, controls):
+    """Keep each authenticated control linked to its physical wrapping envelope."""
+    directory = Path(envelope["path"]).parent
+    for kind, (source, digest) in controls.items():
+        yield dict(
+            ref=envelope["ref"] + "/" + str(source.relative_to(directory)),
+            format="directory_manifest_artifact",
+            path=str(source),
+            sha256=digest,
+            owner=envelope["owner"],
+            recovery_profile=envelope["recovery_profile"],
+            envelope=envelope["path"],
+            envelope_sha256=envelope["sha256"],
+            kind=kind,
+            manifest_id=0,
+            sequence=0,
+        )
+
+
+def check_store_controls(store, kind, key, members, receipts):
+    if kind not in ("wal_protection", "unlogged_protection"):
+        raise ValueError("invalid voter storage mode")
+    expected = {store / "wal.protection": kind}
+    if kind == "wal_protection":
+        expected[store / "wal/index"] = "wal_current"
+    elif store.name == "api-transaction-sessions" or store / "wal/index" in members:
+        raise ValueError("unexpected unlogged voter store")
+    for path, control in expected.items():
+        if path not in members:
+            raise ValueError("missing voter WAL control")
+        item = members[path]
+        row = receipts[item["ref"]]
+        if (
+            item["format"] != "directory_manifest_artifact"
+            or item["kind"] != control
+            or "lsm_scope" in item
+            or item["envelope"] != key["path"]
+            or item["envelope_sha256"] != key["sha256"]
+            or item["owner"] != key["owner"]
+            or row["object_id"] != receipts[key["ref"]]["object_id"]
+            or row["wrapping_key_id"] != receipts[key["ref"]]["wrapping_key_id"]
+            or item.get("recovery_profile") != key.get("recovery_profile")
+        ):
+            raise ValueError("voter control differs from approved store")
+    return members[store / "wal.protection"]["sha256"]
+
+
+def check_metadata_controls(base, items, receipts):
+    """Require an authenticated marker and WAL head for each covered metadata key."""
+    keys = [
+        item
+        for item in items
+        if item["format"] == "directory_key"
+        and metadata_role(item["owner"]) is not None
+    ]
+    if not keys:
+        return
+    stores = {Path(os.path.abspath(base / key["path"])).parent for key in keys}
+    controls = {}
+    for item in items:
+        if item["format"] != "directory_manifest_artifact" or item["kind"] not in (
+            "wal_protection",
+            "wal_current",
+        ):
+            continue
+        path = Path(os.path.abspath(base / item["path"]))
+        store = path.parent if item["kind"] == "wal_protection" else path.parent.parent
+        if store not in stores:
+            continue
+        if path in controls:
+            raise ValueError("duplicate metadata WAL control")
+        controls[path] = item
+    for key in keys:
+        store = Path(os.path.abspath(base / key["path"])).parent
+        check_store_controls(store, "wal_protection", key, controls, receipts)

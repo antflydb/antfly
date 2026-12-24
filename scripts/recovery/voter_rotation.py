@@ -21,6 +21,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .envelope_rotation import check_store_controls
 from .evidence import (
     frozen_checkpoint,
     mutable_table_primary,
@@ -192,32 +193,6 @@ def _audit_envelope(key, row, owner, receipt, reference):
         raise ValueError("voter rotation differs from audited envelope")
 
 
-def _controls(store, mode, key, members, receipts):
-    kind = mode["kind"]
-    if kind not in ("wal_protection", "unlogged_protection"):
-        raise ValueError("invalid voter storage mode")
-    expected = {store / "wal.protection": kind}
-    if kind == "wal_protection":
-        expected[store / "wal/index"] = "wal_current"
-    elif store.name == "api-transaction-sessions" or store / "wal/index" in members:
-        raise ValueError("unexpected unlogged voter store")
-    for path, control in expected.items():
-        item = members[path]
-        row = receipts[item["ref"]]
-        if (
-            item["format"] != "directory_manifest_artifact"
-            or item["kind"] != control
-            or "lsm_scope" in item
-            or item["envelope"] != key["path"]
-            or item["envelope_sha256"] != key["sha256"]
-            or item["owner"] != key["owner"]
-            or row["object_id"] != receipts[key["ref"]]["object_id"]
-            or row["wrapping_key_id"] != receipts[key["ref"]]["wrapping_key_id"]
-            or (control == kind and item["sha256"] != mode["sha256"])
-        ):
-            raise ValueError("voter control differs from approved store")
-
-
 @dataclass(frozen=True)
 class RotatedVoter:
     predecessor: str
@@ -334,6 +309,7 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             "rings",
             "payload_generation_sha256",
             "mount_sha256",
+            "wal_protection",
             "stores",
         }
         or type(plan["version"]) is not int
@@ -348,7 +324,12 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
         or final.get("plan_sha256") != pin["plan_sha256"]
         or any(
             not isinstance(rows, dict) or rows.keys() != roles
-            for rows in (plan["rings"], plan["stores"], final["stores"])
+            for rows in (
+                plan["rings"],
+                plan["stores"],
+                final["stores"],
+                plan["wal_protection"],
+            )
         )
     ):
         raise ValueError("invalid metadata rotation plan or completion")
@@ -388,6 +369,14 @@ def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, finger
             successor=new,
         )
         _audit_envelope(key, row, target.owner, after, new)
+        marker = plan["wal_protection"][target.role]
+        if not isinstance(marker, str) or not DIGEST.fullmatch(marker):
+            raise ValueError("invalid metadata WAL protection pin")
+        if (
+            check_store_controls(store, "wal_protection", key, members, receipts)
+            != marker
+        ):
+            raise ValueError("voter control differs from approved store")
         if row["object_id"] in stores or path in keys:
             raise ValueError("duplicate metadata store")
         keys.add(path)
@@ -495,7 +484,11 @@ def reconcile(entry, copies, report, read, *, bindings=None):
                 roots.add(str(store))
             elif mode["kind"] != plan["storage_modes"][str(Path(name).parent)]["kind"]:
                 raise ValueError("inconsistent voter table and journal modes")
-            _controls(store, mode, key, members, receipts)
+            if (
+                check_store_controls(store, mode["kind"], key, members, receipts)
+                != mode["sha256"]
+            ):
+                raise ValueError("voter control differs from approved store")
         # Sealed copies can share a store ID with their source. Verify
         # their exact bytes and owner separately, never as live recovery.
         history_keys = set()
@@ -538,7 +531,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
         (
             metadata_group is not None
             and (
-                len(members) != len(keys)
+                len(members) != 3 * len(keys)
                 or (metadata_group[1] is not None and len(rotations) != 3)
             )
         )

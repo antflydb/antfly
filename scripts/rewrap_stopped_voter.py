@@ -31,6 +31,7 @@ from recovery.authority import pin_executable
 from recovery.envelope_rotation import (
     InvalidRotation,
     authenticate_controls,
+    control_inventory,
     storage_controls,
     read_ring,
     require,
@@ -240,22 +241,7 @@ def primary_inventory(args, root, selected, entries, snapshots, controls, retain
         # markers. Replay the other authenticated controls for mutable stores.
         mode = controls.get(directory, {})
         if directory.name != "change_journal" and "wal_current" in mode:
-            for kind, (source, digest) in mode.items():
-                copies.append(
-                    dict(
-                        ref=row["ref"] + "/" + str(source.relative_to(directory)),
-                        format="directory_manifest_artifact",
-                        path=str(source),
-                        sha256=digest,
-                        owner=owner,
-                        recovery_profile=profile,
-                        envelope=row["path"],
-                        envelope_sha256=row["sha256"],
-                        kind=kind,
-                        manifest_id=0,
-                        sequence=0,
-                    )
-                )
+            copies.extend(control_inventory(row, mode))
 
     for directory, owner in selected.items():
         receipt = entries[str(directory.relative_to(root))]

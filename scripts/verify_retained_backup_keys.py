@@ -103,6 +103,7 @@ from recovery.key_dependency import (
 )
 from recovery.native import native_report
 from recovery.quepaxa import native_ready_cut
+from recovery.envelope_rotation import check_metadata_controls
 from recovery.retained_bindings import (
     RETIREMENT_CIPHERS,
     RAFT_DIRECTORY_SCANS,
@@ -1645,7 +1646,13 @@ def check_secondary_coverage(root, generations, copies, results, inventory_dir):
 
 
 def reconcile_directory_envelopes(
-    snapshots, copies, results, inventory_dir, *, siblings=None
+    snapshots,
+    copies,
+    results,
+    inventory_dir,
+    *,
+    siblings=None,
+    require_metadata_controls=False,
 ):
     declared = {}
     for copy, result in zip(copies, results, strict=True):
@@ -1744,6 +1751,14 @@ def reconcile_directory_envelopes(
                 )
         if report.get("status") == "unverified":
             continue
+        if require_metadata_controls:
+            try:
+                check_metadata_controls(inventory_dir, members, by_ref)
+            except (ValueError, KeyError, TypeError):
+                report.update(
+                    status="unverified", reason="incomplete_metadata_wal_controls"
+                )
+                continue
         try:
             check_secondary_coverage(
                 root, generations, members, receipts, inventory_dir
@@ -2022,6 +2037,7 @@ def main(argv=None):
                 results,
                 args.inventory.parent,
                 siblings=siblings,
+                require_metadata_controls=args.require_key_descriptors,
             )
 
     # Exhaustive root walks can outlive an input keyring, signature or

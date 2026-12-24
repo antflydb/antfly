@@ -9543,17 +9543,25 @@ def _rotate_stopped_metadata(
                 )
         candidate = json.loads(subprocess.check_output(command, timeout=15))
         rows = candidate["copies"]
-        assert {Path(row["path"]) for row in rows} == {
+        envelopes = [row for row in rows if row["format"] == "directory_key"]
+        assert len(rows) == 3 * len(envelopes)
+        assert {Path(row["path"]) for row in envelopes} == {
             path
             for path in receipts
             if any(path.is_relative_to(root) for root in audited)
         }
         for row in rows:
-            receipt = receipts[Path(row["path"])]
-            assert row["sha256"] == receipt["sha256"]
+            receipt = receipts[Path(row.get("envelope", row["path"]))]
+            assert row.get("envelope_sha256", row["sha256"]) == receipt["sha256"]
+            assert file_sha256(Path(row["path"])).hex() == row["sha256"]
             assert row["recovery_profile"] == receipt["wrapping_key_id"]
             assert row["owner"] == receipt["key_dependency"]["member"]
-        candidate["copies"] = [row for row in rows if row["ref"] != omit]
+        candidate["copies"] = [
+            row
+            for row in rows
+            if omit is None
+            or (row["ref"] != omit and not row["ref"].startswith(omit + "/"))
+        ]
         manifest.write_text(json.dumps(candidate))
         result = subprocess.run(
             [
@@ -9589,7 +9597,7 @@ def _rotate_stopped_metadata(
             manifest, [*roots.values(), retained], full, ["WAL", "METADATA"], expected
         )
         resources = dependencies["scopes"][0]["resources"]
-        assert len(resources) == len(receipts)
+        assert len(resources) == 3 * len(receipts)
         # Each catalog envelope occupies one resource even when a copy shares
         # its owner and store ID with a live voter.
         indexed = {}
@@ -9607,7 +9615,11 @@ def _rotate_stopped_metadata(
         }
         assert {
             item["ref"] for item in full["copies"] if item["status"] == "requires_key"
-        } == {retained_ref + role for role in pending}
+        } == {
+            retained_ref + role + suffix
+            for role in pending
+            for suffix in ("", "/wal.protection", "/wal/index")
+        }
         assert [
             (row["status"], row["envelope_count"])
             for row in full["directory_envelope_coverage"]
@@ -9626,6 +9638,10 @@ def _rotate_stopped_metadata(
         partial = audit(2, omit=retained_ref + target.role)
         missing = partial["directory_envelope_coverage"][-1]
         assert missing["unlisted_envelopes"] == [f"{target.path}/directory.key"]
+        for control in ("wal.protection", "wal/index"):
+            partial = audit(2, omit=f"{retained_ref}{target.role}/{control}")
+            missing = partial["directory_envelope_coverage"][-1]
+            assert missing["reason"] == "incomplete_metadata_wal_controls", missing
     check_dependencies()
 
     command, planned = plan_rotation(issuer, retained, work / "retained-plan.json")
@@ -9658,7 +9674,11 @@ def _rotate_stopped_metadata(
         env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
     # Preflight the exact directories that will be promoted. Both copies
     # share the same catalog owner and physical store IDs after rewrap.
-    rows = json.loads(manifest.read_bytes())["copies"]
+    rows = [
+        row
+        for row in json.loads(manifest.read_bytes())["copies"]
+        if row["format"] == "directory_key"
+    ]
     paths = {row["ref"]: Path(row["path"]) for row in rows}
     owners = {row["ref"]: row["owner"] for row in rows}
 

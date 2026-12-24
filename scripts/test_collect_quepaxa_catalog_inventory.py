@@ -31,6 +31,9 @@ def replica(tmp_path, node):
         path.mkdir(parents=True)
         (path / "directory.key").write_bytes(f"{node}/{part}".encode())
         (path / "data").write_bytes(b"retained")
+        (path / "wal.protection").write_bytes(bytes(64))
+        (path / "wal").mkdir()
+        (path / "wal/index").write_bytes(bytes(68))
     return str(node), root, "wal-new", "metadata-new"
 
 
@@ -39,7 +42,8 @@ def test_pins_retained_and_live_copies_of_the_same_owner(tmp_path):
     retained = shutil.copytree(voter[1], tmp_path.resolve() / "retained")
     old = ("1", retained, "wal-old", "metadata-old")
     result = collector.collect(SCOPE, [1], [voter], [old])
-    rows = result["copies"]
+    rows = [row for row in result["copies"] if row["format"] == "directory_key"]
+    assert len(result["copies"]) == 3 * len(rows)
     assert len(rows) == len({row["ref"] for row in rows}) == 4
     assert [row["recovery_profile"] for row in rows] == [
         "wal-new",
@@ -126,6 +130,8 @@ def test_agent_inventory_uses_bound_application_and_distinct_incarnation(tmp_pat
         [("1", retained, "wal-old", "metadata-old")],
         agent_group=901,
     )["copies"]
+    assert len(copies) == 24
+    copies = [row for row in copies if row["format"] == "directory_key"]
     assert len(copies) == 8
     assert all("/agent-901/" in row["ref"] for row in copies)
     for row, node in zip(copies, (1, 1, 2, 2, 3, 3, 1, 1), strict=True):
@@ -212,6 +218,29 @@ def test_removed_member_requires_separate_retained_pair(tmp_path, agent_group):
     with pytest.raises(ValueError, match="unexpected retained"):
         collect([], [retired])
     rows = collect([1], [retired])
-    assert len(rows) == 8
+    assert len(rows) == 24
     assert all(row["owner"].endswith("/1/1") for row in rows[-2:])
     assert all(row["ref"].startswith("retained-0/node-1/") for row in rows[-2:])
+
+
+@pytest.mark.parametrize("role", ["wal", "metadata/metadata-apply-store"])
+@pytest.mark.parametrize("member", ["wal.protection", "wal/index"])
+def test_retained_metadata_needs_both_wal_controls(tmp_path, role, member):
+    voter = replica(tmp_path, 1)
+    retained = shutil.copytree(voter[1], tmp_path.resolve() / "retained")
+    old = ("1", retained, "wal-old", "metadata-old")
+    rows = collector.collect(SCOPE, [1], [voter], [old])["copies"]
+    controls = {
+        row["path"]: row
+        for row in rows
+        if row["format"] == "directory_manifest_artifact"
+    }
+    assert len(controls) == 8
+    path = retained / role / member
+    row = controls[str(path)]
+    assert row["envelope"] == str(retained / role / "directory.key")
+    assert row["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert row["recovery_profile"] == ("wal-old" if role == "wal" else "metadata-old")
+    path.unlink()
+    with pytest.raises(ValueError, match="WAL"):
+        collector.collect(SCOPE, [1], [voter], [old])

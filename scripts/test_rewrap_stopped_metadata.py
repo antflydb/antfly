@@ -15,6 +15,7 @@
 
 import hashlib
 import json
+from pathlib import Path
 import shutil
 import sys
 
@@ -40,9 +41,9 @@ def voter(tmp_path, monkeypatch):
         directory.mkdir(parents=True)
         (directory / "directory.key").write_bytes(target.role.encode())
         (directory / "payload").write_bytes(b"data")
-        (directory / "wal.protection").write_bytes(bytes(64))
+        (directory / "wal.protection").write_bytes(bytes([i + 1]) * 64)
         (directory / "wal").mkdir()
-        (directory / "wal/index").write_bytes(bytes(68))
+        (directory / "wal/index").write_bytes(bytes([i + 1]) * 68)
         command.append("--" + target.role)
         for j in (0, 1):
             name = f"{target.role}-{j}"
@@ -184,6 +185,7 @@ def rotated_catalog(voter):
             dict(
                 path=str(root / target.path / "directory.key"),
                 ref=role,
+                recovery_profile="live",
                 format="directory_key",
                 owner=owner,
                 sha256=row["sha256"],
@@ -192,12 +194,34 @@ def rotated_catalog(voter):
         rows.append(
             dict(
                 ref=role,
+                recovery_profile="live",
                 object_id=row["store_id"],
                 wrapping_key_id=key,
                 key_dependency=row["key_dependency"],
             )
         )
         member["stores"][role] = key
+    from recovery.envelope_rotation import control_inventory, storage_controls
+
+    for envelope, receipt in zip(copies[:], rows[:], strict=True):
+        directory = Path(envelope["path"]).parent
+        for item in control_inventory(
+            dict(envelope, recovery_profile="live"),
+            storage_controls(directory, {}, require_logged=True),
+        ):
+            copies.append(item)
+            control = dict(
+                receipt,
+                ref=item["ref"],
+                kind=item["kind"],
+                manifest_id=0,
+                sequence=0,
+                envelope_sha256=item["envelope_sha256"],
+                manifest_cipher_counts={"aes256-gcm": 0},
+            )
+            if item["kind"] == "wal_current":
+                control["wal_control_hex"] = Path(item["path"]).read_bytes().hex()
+            rows.append(control)
     pin = dict(root=str(root), plan="plan", completion="completion")
     docs = {"plan": json.dumps(plan).encode()}
     final["plan_sha256"] = pin["plan_sha256"] = hashlib.sha256(docs["plan"]).hexdigest()
@@ -217,6 +241,9 @@ def rotated_catalog(voter):
         "payload",
         "group",
         "missing",
+        "marker",
+        "current_key",
+        "current_owner",
         "swapped",
         "node",
     ],
@@ -243,6 +270,12 @@ def test_fleet_matches_both_successors_to_cold_member(rotated_catalog, fault):
         final["agent_group"] = 901
     elif fault == "missing":
         del member["stores"]["wal"]
+    elif fault == "marker":
+        copies[2]["sha256"] = "f" * 64
+    elif fault == "current_key":
+        rows[3]["wrapping_key_id"] = "metadata-1"
+    elif fault == "current_owner":
+        copies[3]["owner"] = copies[1]["owner"]
     elif fault == "swapped":
         member["stores"] = {"metadata": "wal-1", "wal": "metadata-1"}
     elif fault == "node":
@@ -292,11 +325,13 @@ def test_manifest_needs_independent_cold_receipts_for_each_predecessor(
     opened = {}
     for copy, row in zip(copies, rows, strict=True):
         row.update(
-            format="directory_key",
+            format=copy["format"],
             expected_sha256=copy["sha256"],
             envelope_cipher="aes256-gcm",
             status="verified_other_key",
         )
+        if copy["format"] != "directory_key":
+            continue
         opened[row["ref"]] = dict(
             store_id=row["object_id"],
             envelope_sha256=copy["sha256"],
@@ -367,8 +402,10 @@ def test_manifest_needs_independent_cold_receipts_for_each_predecessor(
     verified = check()
     assert verified["status"] == evidence.CLEAR, verified
     resources = verified["dependency_manifest"]["scopes"][0]["resources"]
-    assert len(resources) == 2
+    assert len(resources) == 6
     for row in resources:
+        if row["resource"]["format"] != "directory_key":
+            continue
         assert row["voter_recovery"]["rotation_plan_sha256"] == pin["plan_sha256"]
     recovery["verify_mounted_files"] = True
     mounted = check()
@@ -426,3 +463,63 @@ def test_both_metadata_controls_required_before_any_write(
         rotate.run(command)
     with pytest.raises(ValueError):
         rotate.run([*approved, "--advance"])
+
+
+@pytest.mark.parametrize("kind", ["wal_current", "wal_protection"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "duplicate",
+        "different-profile",
+        "other-envelope",
+        "different-store",
+    ],
+)
+def test_strict_metadata_inventory_replays_control_coverage_without_rotation(
+    rotated_catalog, kind, fault
+):
+    import verify_key_retirement_evidence as evidence
+
+    root, copies, rows, _, _, _, _ = rotated_catalog
+    target = next(i for i, item in enumerate(copies) if item.get("kind") == kind)
+    for copy, row in zip(copies, rows, strict=True):
+        row.update(
+            format=copy["format"],
+            expected_sha256=copy["sha256"],
+            envelope_cipher="aes256-gcm",
+            status="verified_other_key",
+        )
+    if fault == "missing":
+        del copies[target], rows[target]
+    elif fault == "duplicate":
+        copies.append(dict(copies[target], ref="duplicate"))
+        rows.append(dict(rows[target], ref="duplicate"))
+    elif fault == "different-profile":
+        copies[target]["recovery_profile"] = rows[target]["recovery_profile"] = (
+            "another"
+        )
+    elif fault == "other-envelope":
+        copies[target]["envelope"] = copies[1]["path"]
+    elif fault == "different-store":
+        rows[target]["object_id"] = rows[1]["object_id"]
+    raw = json.dumps(dict(version=1, copies=copies)).encode()
+    entry = dict(
+        audit=evidence.LOCAL,
+        scope={},
+        inventory=root.parent / "inventory",
+        inventory_sha256=hashlib.sha256(raw).hexdigest(),
+        key_dependency_version=1,
+    )
+    report = dict(
+        copies=rows,
+        directory_envelope_coverage=[
+            dict(path=str(root), status="verified", envelope_count=2)
+        ],
+    )
+    if fault:
+        with pytest.raises(ValueError):
+            evidence.match_inventory(entry, report, raw)
+    else:
+        evidence.match_inventory(entry, report, raw)

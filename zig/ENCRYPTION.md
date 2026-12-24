@@ -13145,7 +13145,9 @@ the retained WAL clears only the WAL dependency. Rewrapping the retained
 projection clears the remaining dependency. All other retained files must
 match their original hashes. At each stage the fleet verifier must agree
 with the local decision, bind the plan, inventory and audit digests and
-index each of the eight envelopes separately under its observed key.
+index each of the eight envelopes and its two WAL controls separately
+under the observed key. The strict audit also rejects omissions of each
+retained marker and current index in turn.
 The voter preflight accepts both complete copies and rejects combining
 a retained projection with a live WAL. During promotion the test can
 retry pgwire startup for up to ten seconds only on an explicit retryable
@@ -13269,7 +13271,9 @@ The local TLS drill with stripped Debug CLI `ba371f7ed1e8`, HAProxy
 3.5.0 and OpenSSL 3.5.9 read a durable job from the two surviving
 agent voters after stopping its worker. It then stopped the other
 voters and retained a copy of the worker disk. The catalog and agent
-drills each authenticated six live envelopes and two retained envelopes.
+drills each authenticated six live envelopes, two retained envelopes and
+sixteen WAL controls across those four disks. Each cold restart checked
+the mounted directory identities against the offline rotation evidence.
 They checked the retirement decision after each retained key change and
 confirmed that all four disks kept identical payload bytes across rewrap.
 The agent quorum recovered the same job with the retained worker disk,
@@ -13277,9 +13281,13 @@ one survivor and only the successor WAL and projection keys. The scan
 found no raw or base64-embedded query marker on the stopped disks.
 These were offline rotations on disposable local replicas.
 
-The collector derives the expected owners, hashes the two envelopes per
-root and rechecks file generations across the supplied trees. The verifier
-authenticates the envelopes. Compare the candidate inventory with the
+The collector derives the expected owners and hashes both envelopes per
+root along with their WAL markers and current indexes. It rechecks file
+generations across the supplied trees. Strict retirement audits and fleet
+plans with version 1 key descriptors require both controls under the same
+owner, recovery profile and physical envelope. Rewrap preserves the
+authenticated marker. Collect fresh evidence after restart because the
+current WAL index can advance. Compare the candidate inventory with the
 independent retention register before pinning it for fleet reconciliation.
 Neither step discovers an omitted volume or proves recovery of its payload.
 Record data-voter histories and external backups separately.
