@@ -40303,7 +40303,10 @@ pub const DB = struct {
         // Only the exact current Raft command can wait for local admission.
         // An obsolete epoch or digest still receives its durable rejection
         // above. Leave the apply receipt untouched for the progress driver.
-        if (local_plan_pending) return error.StorageOwnerAdmissionPending;
+        if (local_plan_pending) {
+            if (types.write_stall_trace.enabled()) std.log.info("ordered artifact admission waiting on catalog plan mode={s} epoch={d}", .{ @tagName(command.mode), command.authority_epoch });
+            return error.StorageOwnerAdmissionPending;
+        }
         if (command.execution_identity != null and ordered_value.value.command.binding.effect_protocol < publication.executionIdentityEffectProtocol(command.producer_scope_key, command.mutations.len)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held, &replication_mutation);
         if (command.mode != .publish) {
             var txn = try self.core.store.beginWriteTxn();
@@ -40488,9 +40491,13 @@ pub const DB = struct {
         // Preparation authenticates the vector against the ordered catalog.
         // The local counter and replay target also require the matching
         // consumer. Never advance the receipt past an uninstalled generation.
-        if (command.producer_kind == .index and opts.replication_applied_lsn_marker == null and
-            self.core.index_manager.coverageGenerationForIndex(command.producer_name) != command.producer_generation)
-            return error.StorageOwnerAdmissionPending;
+        if (command.producer_kind == .index and opts.replication_applied_lsn_marker == null) {
+            const installed = self.core.index_manager.coverageGenerationForIndex(command.producer_name);
+            if (installed != command.producer_generation) {
+                if (types.write_stall_trace.enabled()) std.log.info("ordered artifact admission waiting on coverage generation installed={any} expected={any}", .{ installed, command.producer_generation });
+                return error.StorageOwnerAdmissionPending;
+            }
+        }
         var batch_ctx = self.batchContext();
         const replay = prepared_replay orelse return error.ArtifactCatalogCorrupt;
         const sequence = self.core.store.reserveNextReplaySequence(1);

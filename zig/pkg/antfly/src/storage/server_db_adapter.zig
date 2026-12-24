@@ -40,7 +40,12 @@ pub fn applyOrdered(
     req: types.BatchRequest,
     identity: types.OrderedApplyReceipt,
 ) anyerror!void {
-    return applyOrderedInternal(owner, req, identity) catch |err| return normalizeOrderedApplyError(err);
+    return applyOrderedInternal(owner, req, identity) catch |err| {
+        // The owner control worker must distinguish a missing publication
+        // plan from ordinary writer contention across the storage ABI.
+        if (err == error.StorageOwnerAdmissionPending and types.appliesArtifactPublication(req)) return err;
+        return normalizeOrderedApplyError(err);
+    };
 }
 
 fn applyOrderedInternal(owner: anytype, req: types.BatchRequest, identity: types.OrderedApplyReceipt) anyerror!void {

@@ -3264,6 +3264,30 @@ class StorageKeyPolicy(unittest.TestCase):
                     assignments[path.relative_to(lite).as_posix()] = count
         self.assertEqual(assignments, {})
 
+    def test_ordered_publication_distinguishes_writer_contention_from_plan_refresh(
+        self,
+    ):
+        root = ROOT / "antfly/src"
+        apply = function_flow(
+            (root / "storage/server_db_adapter.zig").read_text(), "applyOrdered"
+        )
+        dispatch = function_flow(
+            (root / "api/kernel_owner_source.zig").read_text(), "applyPreparedRowEntry"
+        )
+        self.assertIn(
+            "if(err==error.StorageOwnerAdmissionPendingandtypes.appliesArtifactPublication(req))returnerr;",
+            apply[: apply.index("returnnormalizeOrderedApplyError(err)")],
+        )
+        self.assertIn(
+            "constpublication_pending=err==error.StorageOwnerAdmissionPendinganddb_types.appliesArtifactPublication(req);",
+            dispatch,
+        )
+        self.assertEqual(dispatch.count("requestApplyCatalogRefresh("), 1)
+        self.assertIn(
+            "if(publication_pending)returnerror.RaftApplyWriterUnavailable;",
+            dispatch[dispatch.index("requestApplyCatalogRefresh(") :],
+        )
+
     def test_complete_image_admission_cannot_use_metadata_only_scans(self):
         storage = ROOT / "antfly-embedded/src/storage"
         identity = (storage / "db/doc_identity.zig").read_text()

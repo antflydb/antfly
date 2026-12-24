@@ -4190,12 +4190,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             // A follower may be replaying a census against a serving
             // catalog that predates the ordered producer. Refresh on the
             // control worker, outside the Raft progress thread.
-            const publication_pending = err == error.RaftApplyWriterUnavailable and
-                (req.artifact_publication != null or
-                    (req.artifact_publication_transport != null and req.artifact_publication_transport.?.action == .finalize));
+            const publication_pending = err == error.StorageOwnerAdmissionPending and db_types.appliesArtifactPublication(req);
             if (publication_pending or (err == error.StorageReadTemporarilyUnavailable and req.commit_requires == .direct_enrichments and req.prepared_enrichments_json != null)) {
                 lease.entry.apply_handoff_until_ns.store(0, .release);
                 self.requestApplyCatalogRefresh(group_id, table_name, descriptor, .{ .term = raft_term, .index = raft_index });
+                if (publication_pending) return error.RaftApplyWriterUnavailable;
             } else if (terminal_failure) |classify| {
                 if (classify(err, req)) lease.entry.apply_handoff_until_ns.store(0, .release);
             }

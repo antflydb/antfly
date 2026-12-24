@@ -6367,7 +6367,10 @@ sending inputs to the generator.
 Descendants can inherit exact row evidence from a live filter query
 when the producer captured every match and bound each source-row image.
 For ordered filters, the resolver counts distinct matches through the
-last page and compares that count to the number of rows retained. An
+last page and compares that count to the number of rows retained.
+Primary scans use the previous key to discard duplicates and increment
+a counter for matches before heap eviction. Offset readers keep a key
+set because they can return the same key on nonadjacent pages. An
 ordered result at its limit can qualify only if every match survived.
 The membership digest binds the limit and rows in result order. The
 publication fingerprint includes the bound query identity and evidence
@@ -6384,6 +6387,13 @@ winners and a third lower-priority match, the filtered reader could no
 longer retrieve the artifact. Other cases checked unordered queries,
 graph withholding and source identity after portable restore. Focused
 storage tests exercised both ordered and unordered restore bindings.
+
+During Raft apply, a missing publication plan or index generation
+requests a serving catalog refresh on the owner control worker.
+Ordinary writer contention preserves the handoff for retry. Both
+conditions leave the entry pending until the owner can apply it.
+The local three-shard graph and ranked-search grant test exercised
+directory storage, encrypted Raft and encrypted APFS.
 
 The owner checks the recorded member count and digest before
 extending the proof. Point projections and dependency reports also

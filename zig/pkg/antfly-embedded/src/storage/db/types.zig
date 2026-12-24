@@ -5711,6 +5711,11 @@ pub const ExternalTransactionResolution = struct {
     resolved_participant: ?[]const u8 = null,
 };
 
+pub fn appliesArtifactPublication(req: BatchRequest) bool {
+    return req.artifact_publication != null or
+        (req.artifact_publication_transport != null and req.artifact_publication_transport.?.action == .finalize);
+}
+
 pub fn canBindContextArtifactOutput(req: BatchRequest) bool {
     if (req.artifact_publication) |publication| {
         return publication.mode == .publish and publication.producer_kind == .enrichment and publication.execution_identity != null;
