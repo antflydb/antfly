@@ -1441,7 +1441,7 @@ pub const RaftTableApplyStateMachine = struct {
                 @import("statement_route.zig").changesRoute(entry.data)) return false;
         }
         if (!workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
-        const payload = try @import("../replication/application.zig").encodeCommittedEntries(self.alloc, entries);
+        const payload = try antfly.raft.state_machine.encodeCommittedEntries(self.alloc, entries);
         workers.submit(group, last.term, last.index, .{ .projection = .{
             .alloc = self.alloc,
             .store = store,

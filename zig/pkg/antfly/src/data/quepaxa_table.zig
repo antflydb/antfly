@@ -1915,19 +1915,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (id == 0) return error.InvalidRequestIdentity;
                 const rows = action.mutation.rows;
                 if (rows.sync_level != .write or read.participant != null or action.mutation.decision != null) return error.IdentifiedBatchUnsupported;
-                const canonical = try @import("raft_batch.zig").encodeIdentifiedRows(alloc, read.table, rows);
-                defer alloc.free(canonical);
-                break :blk .{ .id = id, .digest = request_identity.digest(canonical) };
+                break :blk .{ .key = .{ .command = id }, .digest = try identifiedFingerprint(alloc, read.table, rows, id) };
             } else null;
             if (identity) |request| {
-                if (try self.peer.committedRequest(alloc, request.id)) |original| {
-                    defer original.content.deinit(alloc);
+                if (try self.peer.committedRequest(alloc, request.key.id())) |original| {
                     if (original.index > prefix.cut.index) return error.PrefixChanged;
                     var replay_admission = try self.admitStatement(alloc, read, &action.mutation.rows, target);
                     defer replay_admission.deinit();
-                    if (!std.meta.eql(try request_identity.fromAdmitted(original.content.bytes()), @as(?request_identity.Digest, request.digest)))
-                        return error.RequestConflict;
-                    const outcome = self.peer.commandResult(original.index, request.id, original.content.bytes(), self.sink) catch
+                    try requireOrdinaryRequest(original, request.digest);
+                    const outcome = self.peer.commandResultByDigest(original.index, original.value, self.sink) catch
                         return error.RaftBatchWriteOutcomeUnknown;
                     _ = try outcome.requireSuccess();
                     return original.index;
@@ -1952,7 +1948,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (bytes.len > commands.max_bytes) return error.InvalidReplicatedBatch;
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
-            const id = if (identity) |request| request.id else random.int(u128) | 1;
+            const id = if (identity) |request| request.key.id() else random.int(u128) | 1;
             return self.chooseStatement(alloc, read, if (action == .mutation) &action.mutation.rows else null, target, quorum, prefix, id, bytes, random);
         }
 
@@ -2008,8 +2004,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (mutation != null) {
                 var routing = try catalog.authoritativeTableRoutingSnapshot(alloc, source.catalog, read.table, deadline) orelse return error.TopologyChanged;
                 defer routing.deinit(alloc);
-                try self.checkRouting(alloc, read.table, read.fence, &routing, rows, false, false);
-                var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation) orelse return error.InvalidTimelineOwner;
+                _ = try self.checkRouting(read.table, read.fence, &routing, rows, null, false);
+                var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, true) orelse return error.InvalidTimelineOwner;
                 defer verified.deinit(alloc);
                 var checked = target;
                 checked.descriptor = verified.view();
@@ -2926,8 +2922,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const remaining = quorum.clock.deadline_ns.? -| quorum.clock.nowNs();
             if (remaining == 0) return error.DeadlineExceeded;
             const deadline = @import("antfly_platform").time.monotonicNs() +| remaining;
-            const until = owner.catalog.budget(null).nowNs() +| remaining;
-            var budget = quorum.clock;
+            // The quorum uses the peer's awake clock. Legacy catalog
+            // callbacks accept only an absolute deadline in their own clock.
+            const until = owner.catalog.deadlineFrom(quorum.clock) orelse return error.DeadlineExceeded;
+            var budget = owner.catalog.budget(until);
             budget.cancellation = quorum.cancellation;
             var fence = try runtime.DataServer.captureShardWriteFence(a, owner.catalog, group, table, budget);
             if (fence.statement_timeline == null) return error.TopologyChanged;

@@ -2657,6 +2657,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             // the history required by the successor.
             second_replica.follower.stop();
             const planned_digest: [32]u8 = @splat(42);
+            const archived_index = second_replica.log.compacted_snapshot.?.index;
             const seal_index = try second_replica.peer.reconfigurePlanned(&second_cfg.members, planned_digest, entropy.interface(), 32);
             const seal_cut = (try second_replica.log.handoffInfo(a)).anchor;
             try std.testing.expectEqual(seal_index, seal_cut.index);
@@ -2671,7 +2672,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
                 const archive = (try Archive.open(a, std.testing.io, root, live, config.node, catalog_identity, peer_config, options.executor)) orelse return error.MissingHistoryArchive;
                 defer archive.deinit(a);
                 try std.testing.expectEqual(seal_cut, (try archive.log.handoffInfo(a)).anchor);
-                try std.testing.expectEqual(@as(u64, 4), archive.log.compacted_snapshot.?.index);
+                try std.testing.expectEqual(archived_index, archive.log.compacted_snapshot.?.index);
             }
             second_replica.deinit();
             second_serving = false;
@@ -2685,7 +2686,7 @@ fn runQuePaxaRoutedRestart(protocol_only: bool) !void {
             const archive = (try Archive.open(a, io, cold_root, cold, config.node, catalog_identity, peer_config, options.executor)) orelse return error.MissingHistoryArchive;
             defer archive.deinit(a);
             try std.testing.expectEqual(seal_cut, (try archive.log.handoffInfo(a)).anchor);
-            try std.testing.expectEqual(@as(u64, 4), archive.log.compacted_snapshot.?.index);
+            try std.testing.expectEqual(archived_index, archive.log.compacted_snapshot.?.index);
             try std.testing.expectError(error.ConfigurationSealed, archive.log.readUpperBound());
             try archive.reclaimOriginalRecoveryFiles(a, options.root);
             try archive.reclaimOriginalRecoveryFiles(a, options.root);
@@ -5142,6 +5143,11 @@ const QuePaxaWorkHandoff = struct {
             return .{ .enabled = true, .replicated_metadata = true, .interval_ms = 25 };
         }
 
+        fn maySchedule(_: *anyopaque, _: []const u8) bool {
+            // Keep the legacy path observable so the test catches misrouting.
+            return true;
+        }
+
         fn unavailable(ptr: *anyopaque, _: u64, _: []const u8) !?*source.Source.Scope {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             _ = self.legacy_calls.fetchAdd(1, .monotonic);
@@ -5170,7 +5176,7 @@ const QuePaxaWorkHandoff = struct {
             self.callbacks = recovery.vtable.*;
             self.callbacks.options = options;
             recovery.vtable = &self.callbacks;
-            recovery.scope_port = .{ .ptr = self, .open = unavailable };
+            recovery.scope_port = .{ .ptr = self, .open = unavailable, .may_schedule = maySchedule };
             _ = voter.bound.owner.withTransactionRecoverySource(recovery);
             _ = voter.bound.owner.withTimelineRecovery(.{ .ptr = self, .submit = submit });
         }
@@ -5255,8 +5261,8 @@ const QuePaxaWorkHandoff = struct {
             defer first.deinit();
             first.server.kernel_owner_source = voters[0].bound.owner;
             defer first.server.kernel_owner_source = null;
-            const writer = first.server.localRaftBatcher();
-            const forwarded = first.server.routedRaftBatchWriter();
+            const writer = first.server.replicatedBatcher();
+            const forwarded = first.server.routedBatchWriter();
             const hop = app.public_api.internal_batch_forwarding.Context{ .remaining_ms = 5000, .forwards_remaining = 0, .campaign_allowed = false };
             for (groups, 0..) |g, i| {
                 const fence = reads[i].fence;
@@ -5347,7 +5353,7 @@ const QuePaxaWorkHandoff = struct {
         }
         if (expire) return;
         stage = "remote purge";
-        const cleanup_writer = cold.server.routedRaftBatchWriter();
+        const cleanup_writer = cold.server.routedBatchWriter();
         const cleanup_hop = app.public_api.internal_batch_forwarding.Context{ .remaining_ms = 5000, .forwards_remaining = 0, .campaign_allowed = false };
         const cleanup = app.db.types.BatchRequest{ .sync_level = .write, .transaction = .{ .cleanup = .{ .txn_id = txn, .cutoff_timestamp = terminal.retry_cut, .retained_cutoff_timestamp = terminal.retry_cut } } };
         try std.testing.expectError(error.ShardWorkChanged, cleanup_writer.write(a, .transaction, groups[1], binding.table, cleanup, cleanup_hop, .{}));
@@ -5773,7 +5779,7 @@ const QuePaxaWorkHandoff = struct {
             const prior_owner = server.kernel_owner_source;
             server.kernel_owner_source = request.owner;
             defer server.kernel_owner_source = prior_owner;
-            const writer = server.localRaftBatcher();
+            const writer = server.replicatedBatcher();
             var canceled = std.atomic.Value(bool).init(true);
             const routed = batch("{\"count\":4}", &write);
             try std.testing.expectError(error.Canceled, writer.batchGroupRoutedWithCancellation(a, request.fence, binding.table, routed, .fromAtomic(&canceled)));
@@ -5781,7 +5787,7 @@ const QuePaxaWorkHandoff = struct {
             try writer.batchGroupRoutedWithCancellation(a, request.fence, binding.table, routed, .none);
             try voters[1].expectRow(io, "{\"count\":4}");
             const identified = batch("{\"count\":5}", &write);
-            for (0..2) |_| try writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, 4552);
+            for (0..2) |_| try writer.batchGroupIdentified(a, request.fence, binding.table, identified, .none, .{ .group = group, .id = 4552 });
             try voters[1].expectRow(io, "{\"count\":5}");
             try std.testing.expectEqual(closed + 2, try voters[1].replica.appliedIndex());
             const active_cut = try successor.observeStatement(request);
