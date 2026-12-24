@@ -19,6 +19,7 @@ from passage_memory_cycles import (
     SCRATCH_FIELDS,
     check_capacity,
     check_order,
+    exact_matches,
     pressure_counts,
     scratch_coverage,
     scratch_environment,
@@ -221,6 +222,14 @@ class MemoryCycles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reserve"):
                 check_capacity(capacity << 30, threshold << 30)
             check_capacity(capacity << 30, (threshold << 30) + 1)
+
+    def test_geometry_requires_a_complete_exhaustive_reference(self):
+        truth = ["memory_truth [0,1,2,3,4,5,6,7,8,9]"]
+        self.assertEqual(exact_matches(truth, [[1, 0, 13, None]], 14), [2])
+        with self.assertRaisesRegex(ValueError, "missing"):
+            exact_matches(truth, [[0], [1]], 14)
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            exact_matches(["memory_truth [0,1,1,3,4,5,6,7,8,9]"], [[0]], 14)
 
     def test_pressure_arms_isolate_admission_and_geometry(self):
         inherited = {
