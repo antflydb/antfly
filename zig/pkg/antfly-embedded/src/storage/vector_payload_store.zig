@@ -861,6 +861,9 @@ pub const Store = struct {
         indexed: bool,
         started: bool = false,
         primary_done: bool = false,
+        // The reader retains its allocator until deinit. Keep this receipt
+        // local to the attempt and at a stable address for the whole lease.
+        ann_tracker: ?resources.BudgetedAllocator.FailureTrackingAllocator = null,
         ann: ?native.Opened,
         ann_reader: usize = 0,
         ann_row: usize = 0,
@@ -3107,11 +3110,36 @@ pub const Store = struct {
             else => return err,
         } else null;
         const indexed = if (owner_epoch_raw) |raw| raw.len == 8 and std.mem.readInt(u64, raw[0..8], .little) == epoch else false;
+        // Avoid opening the ANN WAL when the mark alone cannot fit. The
+        // second admission below accounts for the actual retained reader.
+        const workspace = if (self.budget != null) try self.markWorkspaceBytes() else 0;
+        var tracker: ?resources.BudgetedAllocator.FailureTrackingAllocator = null;
+        if (background) if (self.budget) |budget| {
+            if (budget.availableAllocationBytesThreadSafe() < workspace) {
+                // Let the budget reclaim idle buffers before deferring. Do
+                // not pin workspace while the reader acquires its own lease.
+                const preflight = budget.reserveScratch(workspace) catch return error.CollectionWorkspaceUnavailable;
+                preflight.release();
+            }
+            if (self.alloc.ptr == @as(*anyopaque, @ptrCast(budget))) tracker = .{ .owner = budget };
+        };
         var cursor = try txn.openCursor();
         errdefer cursor.close();
+        const setup_alloc = if (tracker) |*t| t.allocator() else self.alloc;
+        const marking = setup_alloc.create(Marking) catch |err| {
+            if (tracker) |t| if (t.last_failure == .admission) return error.CollectionWorkspaceUnavailable;
+            return err;
+        };
+        errdefer self.alloc.destroy(marking);
+        marking.ann_tracker = tracker;
+        const reader_alloc = if (marking.ann_tracker) |*t| t.allocator() else self.alloc;
         var ann: ?native.Opened = if (self.ann_reference_root) |root|
-            native.Store.openReadOnlyWithBlocks(self.alloc, self.opened.store.storage, root) catch |err| switch (err) {
+            native.Store.openReadOnlyWithBlocks(reader_alloc, self.opened.store.storage, root) catch |err| switch (err) {
                 error.FileNotFound, error.MissingVectorBlockManifest => null,
+                error.OutOfMemory => {
+                    if (marking.ann_tracker) |t| if (t.last_failure == .admission) return error.CollectionWorkspaceUnavailable;
+                    return err;
+                },
                 else => return err,
             }
         else
@@ -3124,7 +3152,7 @@ pub const Store = struct {
         // slice limit even with an empty source WAL. Retry after the ANN WAL
         // checkpoints or other leases release, without pinning this attempt.
         const mark_scratch = if (self.budget) |budget|
-            budget.reserveScratch(try self.markWorkspaceBytes()) catch return error.CollectionWorkspaceUnavailable
+            budget.reserveScratch(workspace - @sizeOf(Marking)) catch return error.CollectionWorkspaceUnavailable
         else
             null;
         defer if (mark_scratch) |reservation| reservation.release();
@@ -3146,8 +3174,8 @@ pub const Store = struct {
             null;
         errdefer if (segment_stats) |stats| self.alloc.free(stats);
         if (segment_stats) |stats| @memset(stats, .{});
-        const marking = try self.alloc.create(Marking);
         marking.* = .{
+            .ann_tracker = tracker,
             .background_hint = background,
             .source = source_snapshot,
             .segment_stats = segment_stats,
@@ -6292,6 +6320,17 @@ test "source vector payloads mark workspace admission releases snapshots and res
         const before_live = budget.live_bytes;
         const used = manager.sliceStats(.dense_source_payload_state).used_bytes;
         const workspace = try source.markWorkspaceBytes();
+        // A second index can fill the shared slice before the background
+        // collector has even opened the ANN lease. Leave no spare credit.
+        {
+            var pin = try manager.reserve(.dense_source_payload_state, limit - used);
+            defer pin.release();
+            const deferred = source.stats.collection_deferrals;
+            try std.testing.expect(!try source.collectBackgroundStepDeferredMark(&raw, 4096));
+            try std.testing.expectEqual(deferred + 1, source.stats.collection_deferrals);
+            try std.testing.expect(source.marking == null and source.collection == null);
+            try std.testing.expectEqual(before_live, budget.live_bytes);
+        }
         var held = try manager.reserve(.dense_source_payload_state, limit - used - workspace / 2);
         defer held.release();
         const generation = source.currentGeneration();
@@ -6305,18 +6344,32 @@ test "source vector payloads mark workspace admission releases snapshots and res
             try std.testing.expectEqual(before_live, budget.live_bytes);
             const denial = budget.allocationFailureThreadSafe().?;
             try std.testing.expect(denial.cause == .admission);
-            try std.testing.expectEqual(workspace, denial.requested_bytes);
+            try std.testing.expectEqual(workspace - @sizeOf(Store.Marking), denial.requested_bytes);
         }
         try std.testing.expect(source.stats.collection_deferrals >= 3);
         held.release();
         // Backing allocation failure remains an error, even after a prior
         // admission denial; a stale receipt must not swallow real OOMs.
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-        {
-            budget.backing = failing.allocator();
-            defer budget.backing = alloc;
-            try std.testing.expectError(error.OutOfMemory, source.collectStepDeferredMark(&raw, 4096));
+        for (0..2) |fail_index| {
+            for ([_]bool{ false, true }) |background| {
+                var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+                budget.backing = failing.allocator();
+                defer budget.backing = alloc;
+                try std.testing.expectError(error.OutOfMemory, if (background)
+                    source.collectBackgroundStepDeferredMark(&raw, 4096)
+                else
+                    source.collectStepDeferredMark(&raw, 4096));
+                try std.testing.expect(source.marking == null and source.collection == null);
+                try std.testing.expectEqual(before_live, budget.live_bytes);
+            }
         }
+        // The background ANN reader must outlive setup and release every
+        // allocation through the same budget when its lease is cancelled.
+        try std.testing.expect(!try source.startMarkingWithPolicyLocked(&raw, true));
+        try std.testing.expect(source.marking.?.ann_tracker != null);
+        try std.testing.expect(source.marking.?.ann != null);
+        source.cancelMarking();
+        try std.testing.expectEqual(before_live, budget.live_bytes);
         // Admission can change between the cut and copy planning. Reject the
         // new plan before allocation, release its leases, and retry cleanly.
         source.bitmap_marking = true;
