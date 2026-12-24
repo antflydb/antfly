@@ -1537,29 +1537,48 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
                 restart_read_snapshot=statement.startswith("SELECT "),
             )
 
-        def rewrite(statement):
-            def admit():
+        def post_to_owner(statement, *, admin=False):
+            # Discovery cannot reserve a worker. A non-owner can refuse
+            # before the SQL handler checks credentials. Only that explicit
+            # refusal permits another POST, even for the anonymous probe.
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
                 owner = owner_index()
-                if owner is None:
-                    return None
-                origin = cluster.metadata_public_urls[owner]
-                response = session.post(
-                    origin + "/sql", json={"statement": statement}, timeout=20
-                )
-                if response.status_code == 503 and _is_metadata_not_leader_response(
-                    response
-                ):
-                    return None
-                assert response.ok, (
-                    f"{statement}: {response.status_code} {response.text}\n"
-                    f"{cluster.debug_logs()}"
-                )
-                result = response.json()
-                assert result["command_tag"] == "DDL PENDING", result
-                return result["ddl_receipt"]["restore_job_id"]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if owner is not None:
+                    url = (
+                        cluster.metadata_admin_urls[owner] + "/db/v1"
+                        if admin
+                        else cluster.metadata_public_urls[owner]
+                    )
+                    response = session.post(
+                        url + "/sql",
+                        json={"statement": statement},
+                        timeout=min(10 if admin else 20, remaining),
+                    )
+                    if (
+                        response.status_code != 503
+                        or not _is_metadata_not_leader_response(response)
+                    ):
+                        return response
+                cluster.assert_processes_alive()
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+            pytest.fail(
+                f"SQL worker unavailable for {statement}\n{cluster.debug_logs()}"
+            )
 
-            job_id = wait_until(admit, timeout_s=45)
-            assert job_id, cluster.debug_logs()
+        def rewrite(statement):
+            response = post_to_owner(statement)
+            assert response.ok, (
+                f"{statement}: {response.status_code} {response.text}\n"
+                f"{cluster.debug_logs()}"
+            )
+            result = response.json()
+            assert result["command_tag"] == "DDL PENDING", result
+            job_id = result["ddl_receipt"]["restore_job_id"]
+            assert job_id, result
             return job_id
 
         def job_succeeded(job_id):
@@ -1598,16 +1617,8 @@ def test_distributed_sql_schema_rewrite_survives_cold_majority(
                 cluster.wait_for_group_leader(group)
         sql(writer, f"INSERT INTO {name} VALUES (1,'original','remove me')")
 
-        owner = wait_until(
-            owner_index, timeout_s=45, ready_when=lambda i: i is not None
-        )
-        assert owner is not None, cluster.debug_logs()
         rename = f"ALTER TABLE {name} RENAME COLUMN title TO headline"
-        anonymous = session.post(
-            cluster.metadata_admin_urls[owner] + "/db/v1/sql",
-            json={"statement": rename},
-            timeout=10,
-        )
+        anonymous = post_to_owner(rename, admin=True)
         assert anonymous.status_code in (401, 403), anonymous.text
 
         rename_job = rewrite(rename)
