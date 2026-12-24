@@ -411,6 +411,40 @@ reopen the store. Retry interrupted commands with the same replacement
 recipient. Cold-open the root and all named tables with only the new key
 before retiring the old key, and reconcile retained copies separately.
 
+### Verify a QuePaxa handoff
+
+Before replacing a voter, record both ordered physical assignments and
+the root IDs from approved inventory. After activation, capture the
+authenticated system catalog responses from every metadata voter. Query
+`quepaxa_successor_plan` and `quepaxa_successor_ready_cut` for the same
+`group` and `predecessor_epoch`. Repeat the second query with
+`active: true`. Save one JSON object keyed by decimal metadata voter ID.
+Each value contains the three response objects under `plan`, `ready` and
+`active` respectively. Preserve integer precision, including 128-bit root
+incarnations. Pin the file digest in trusted recovery records.
+
+For example, verify the transition from epoch 7 for group 42 and
+application 91. Supply the catalog incarnation and the 32-character
+root IDs from inventory in disk byte order. Use the digest saved at
+capture time.
+
+```sh
+python3 scripts/verify_quepaxa_activation.py observations.json \
+  --sha256 "$observations_sha256" --incarnation "$incarnation" \
+  --metadata-voters 1 2 3 --shard 42 91 7 \
+  --predecessor 4 "$root4" --predecessor 5 "$root5" --predecessor 6 "$root6" \
+  --successor 4 "$root4" --successor 5 "$root5" --successor 7 "$root7" \
+  > ready-cut.json
+```
+
+Use the output only on exit code zero. The verifier recomputes the
+ordered plan digest, compares both voter sets by physical root and
+requires every ready and active cut to agree. The engine verifies
+successor signatures during activation. The offline check trusts the
+authenticated capture and its independent digest. It cannot establish
+who collected the responses. Keep the original receipt with the
+retention record and compare it again after cold recovery.
+
 For a closed, immutable QuePaxa predecessor archive, verify the sealed
 history before and after changing the WAL wrapping key. Supply the SHA-256
 of the exact `archive.v1.json` bytes from a trusted retention record and the
@@ -443,6 +477,9 @@ Record `node` (predecessor voter ID), `voters` (3 or 5), `compacted`
 original ready-cut JSON object including the successor plan digest).
 Keep `sha256` on the parent entry bound to the envelope. Rewrap changes
 that digest while preserving the manifest pin and catalog cut.
+The disk collector rejects contradictory applications, voter counts or
+cuts for a single catalog, group and predecessor epoch. Voters may have
+different manifests and compaction states.
 
 For a manifest with either `snapshot` or `handoff`, include `transfer_scope`
 (32 lowercase hex digits) and `snapshot_index` in `quepaxa_history`. Pin

@@ -155,3 +155,159 @@ def test_collect_single_archive(archive, pin, fault, monkeypatch):
     assert entry["sha256"] == hashlib.sha256(b"envelope").hexdigest()
     assert entry["quepaxa_history"] == pin
     assert entry["path"] == str(archive / ARCHIVE / "wal/directory.key")
+
+
+@pytest.mark.parametrize("reservation", ["ordinary", "fk", "restore"])
+def test_catalog_activation_binds_physical_assignments(
+    pin, reservation, tmp_path, capsys
+):
+    from copy import deepcopy
+    from recovery.quepaxa import (
+        CATALOG_GROUP,
+        Shard,
+        require_activation,
+        successor_digest,
+    )
+
+    def member(n):
+        return dict(
+            node_id=n,
+            store_id=n + 10,
+            root_incarnation=2**100 + n,
+            root_public_key=[n] * 32,
+        )
+
+    plan = dict(
+        metadata_incarnation="a" * 32,
+        metadata_group=CATALOG_GROUP,
+        table_id=9,
+        group=42,
+        application=91,
+        predecessor_epoch=7,
+        predecessor=[member(n) for n in (4, 5, 6)],
+        successor=[member(n) for n in (4, 5, 7)],
+    )
+    proof = dict(plan_id=[1] * 16, plan_digest=[2] * 32)
+    if reservation == "fk":
+        plan["fk_reservation"] = dict(proof, child_table_id=9, range_id=8)
+    if reservation == "restore":
+        plan.update(restore_reservation=proof, restore_scope_digest=[3] * 32)
+    ready = pin["ready"]
+    ready["plan_digest"] = list(successor_digest(plan))
+    active = deepcopy(ready)
+    active["cut"]["hash"] = chr(2) * 32
+    expected = dict(
+        incarnation="a" * 32,
+        shard=Shard(42, 91, 7),
+        predecessor={n: 2**100 + n for n in (4, 5, 6)},
+        successor={n: 2**100 + n for n in (4, 5, 7)},
+    )
+    assert require_activation(plan, ready, active, **expected) == ready
+    from verify_quepaxa_activation import main
+
+    records = {str(v): dict(plan=plan, ready=ready, active=active) for v in (1, 2, 3)}
+    path = tmp_path / "observations.json"
+    args = [
+        str(path),
+        "--incarnation",
+        "a" * 32,
+        "--metadata-voters",
+        "1",
+        "2",
+        "3",
+        "--shard",
+        "42",
+        "91",
+        "7",
+    ]
+    for role in ("predecessor", "successor"):
+        for node, root in expected[role].items():
+            args.extend(["--" + role, str(node), root.to_bytes(16, "little").hex()])
+
+    def invoke(digest=None):
+        raw = json.dumps(records).encode()
+        path.write_bytes(raw)
+        main(args + ["--sha256", digest or hashlib.sha256(raw).hexdigest()])
+
+    invoke()
+    assert json.loads(capsys.readouterr().out) == ready
+    with pytest.raises(SystemExit):
+        invoke("0" * 64)
+    records["3"] = deepcopy(records["3"])
+    for label in ("ready", "active"):
+        records["3"][label]["cut"]["index"] += 1
+    with pytest.raises(SystemExit):
+        invoke()
+    del records["3"]
+    with pytest.raises(SystemExit):
+        invoke()
+    assert not capsys.readouterr().out
+    for change in (
+        dict(unknown=True),
+        dict(successor=[member(4), member(5), dict(member(7), store_id=14)]),
+        dict(
+            successor=[member(4), member(5), dict(member(7), root_public_key=[6] * 32)]
+        ),
+        dict(predecessor_epoch=6),
+        dict(application=90),
+        dict(successor=list(reversed(plan["successor"]))),
+        dict(predecessor=plan["predecessor"][:-1]),
+        dict(metadata_incarnation="b" * 32),
+        dict(table_id=10),
+    ):
+        with pytest.raises(ValueError):
+            require_activation(plan | change, ready, active, **expected)
+    if reservation != "ordinary":
+        proof_key = reservation + "_reservation"
+        altered = dict(plan[proof_key], plan_digest=[4] * 32)
+        with pytest.raises(ValueError):
+            require_activation(plan | {proof_key: altered}, ready, active, **expected)
+    for role in ("predecessor", "successor"):
+        changed = expected[role] | {4: 17}
+        with pytest.raises(ValueError, match="physical roster"):
+            require_activation(plan, ready, active, **(expected | {role: changed}))
+    for invalid in (
+        None,
+        dict(active, predecessor_epoch=6),
+        dict(active, cut=dict(index=28, hash=[2] * 32)),
+        dict(active, cut=dict(index=True, hash=[2] * 32)),
+    ):
+        with pytest.raises(ValueError):
+            require_activation(plan, ready, invalid, **expected)
+
+
+@pytest.mark.parametrize("fault", ["application", "voters", "plan", "index", "hash"])
+def test_local_inventory_reconciles_sealed_voters(pin, fault):
+    from recovery.quepaxa_inventory import validate_collection
+    from copy import deepcopy
+
+    def voter(node):
+        history = deepcopy(pin)
+        history.update(node=node, manifest_sha256=str(node) * 64)
+        return dict(
+            ref=f"voter-{node}",
+            format="directory_key",
+            path=f"/disk-{node}/{ARCHIVE}/wal/directory.key",
+            owner=f"quepaxa-history-archive/{SCOPE}/91/42/7/{node}",
+            sha256=str(node) * 64,
+            recovery_profile="previous",
+            quepaxa_history=history,
+        )
+
+    first, second = voter(4), voter(5)
+    copies = dict(version=1, copies=[first, second])
+    history = second["quepaxa_history"]
+    history.update(compacted=True, transfer_scope="ad" * 16, snapshot_index=20)
+    validate_collection(copies)
+    if fault == "application":
+        second["owner"] = second["owner"].replace("/91/", "/92/")
+    elif fault == "voters":
+        history["voters"] = 5
+    elif fault == "plan":
+        history["ready"]["plan_digest"] = [5] * 32
+    elif fault == "index":
+        history["ready"]["cut"]["index"] += 1
+    else:
+        history["ready"]["cut"]["hash"] = [7] * 32
+    with pytest.raises(ValueError, match="conflicting QuePaxa predecessor cuts"):
+        validate_collection(copies)

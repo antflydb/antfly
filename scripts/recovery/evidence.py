@@ -74,13 +74,21 @@ def validate_data_root(root, generations, cache, root_id, *_profiles):
     if generation is None or generation[2] != 32:
         raise ValueError("missing or invalid data root checkpoint")
     raw, _ = pin_inventory_file(path, generation, cache)
+    if data_root_id(raw).hex() != root_id:
+        raise ValueError("data root checkpoint disagrees with enrollment")
+
+
+def data_root_id(raw):
+    """Decode a checked root identity in its on-disk byte order."""
     if (
-        raw[:8] != b"AFROOTI1"
+        len(raw) != 32
+        or raw[:8] != b"AFROOTI1"
         or int.from_bytes(raw[8:12], "little") != 1
-        or raw[12:28].hex() != root_id
+        or not any(raw[12:28])
         or zlib.crc32(raw[:28]) != int.from_bytes(raw[28:], "little")
     ):
         raise ValueError("data root checkpoint disagrees with enrollment")
+    return raw[12:28]
 
 
 def inherited_journal_marker(envelope):

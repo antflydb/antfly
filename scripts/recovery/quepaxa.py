@@ -17,6 +17,7 @@
 """Active QuePaxa data directory identities shared by recovery and rotation."""
 
 from dataclasses import dataclass
+import hashlib
 import re
 
 from .replica_directories import (
@@ -118,3 +119,199 @@ def data_directories(node, incarnation_hex, root, shards):
     if not groups or len(targets) != data_store_count(len(groups)):
         raise ValueError("incomplete QuePaxa directory inventory")
     return targets
+
+
+def require_ready_cut(ready):
+    if (
+        not isinstance(ready, dict)
+        or ready.keys() != {"group", "predecessor_epoch", "plan_digest", "cut"}
+        or not isinstance(ready["cut"], dict)
+        or ready["cut"].keys() != {"index", "hash"}
+    ):
+        raise ValueError("invalid QuePaxa ready cut")
+    for value in (
+        ready["group"],
+        ready["predecessor_epoch"],
+        ready["cut"]["index"],
+    ):
+        if type(value) is not int or not 0 < value < 2**64:
+            raise ValueError("invalid QuePaxa history identity")
+    for digest in (ready["plan_digest"], ready["cut"]["hash"]):
+        if (
+            not isinstance(digest, list)
+            or len(digest) != 32
+            or any(type(v) is not int or not 0 <= v <= 255 for v in digest)
+            or not any(digest)
+        ):
+            raise ValueError("invalid QuePaxa history digest")
+
+
+def successor_digest(plan):
+    """Reproduce Plan.digest from metadata/quepaxa_successor_plan.zig for catalog reads."""
+    digest = hashlib.sha256(b"antfly-quepaxa-data-successor-plan-v1")
+
+    def integer(value, size=8):
+        if not _positive(value, size * 8):
+            raise ValueError("invalid QuePaxa plan integer")
+        digest.update(value.to_bytes(size, "big"))
+
+    def octets(value, size=32):
+        if isinstance(value, str):
+            value = list(value.encode())
+        if (
+            not isinstance(value, list)
+            or len(value) != size
+            or any(type(b) is not int or not 0 <= b <= 255 for b in value)
+            or not any(value)
+        ):
+            raise ValueError("invalid QuePaxa plan bytes")
+        raw = bytes(value)
+        digest.update(raw)
+        return raw
+
+    scalar_fields = (
+        "metadata_group",
+        "table_id",
+        "group",
+        "application",
+        "predecessor_epoch",
+    )
+    if (
+        plan.keys()
+        - set(scalar_fields)
+        - {
+            "metadata_incarnation",
+            "predecessor",
+            "successor",
+            "fk_reservation",
+            "restore_reservation",
+            "restore_scope_digest",
+        }
+    ):
+        raise ValueError("unknown QuePaxa plan field")
+    octets(plan["metadata_incarnation"])
+    for key in scalar_fields:
+        integer(plan[key])
+    identities = {}
+    for role in ("predecessor", "successor"):
+        members = plan[role]
+        integer(len(members), 1)
+        stores = set()
+        for member in members:
+            if not isinstance(member, dict) or member.keys() != {
+                "node_id",
+                "store_id",
+                "root_incarnation",
+                "root_public_key",
+            }:
+                raise ValueError("invalid QuePaxa plan member")
+            integer(member["node_id"])
+            integer(member["store_id"])
+            integer(member["root_incarnation"], 16)
+            public = octets(member["root_public_key"])
+            store = member["store_id"]
+            if store in stores:
+                raise ValueError("duplicate QuePaxa store")
+            stores.add(store)
+            physical = member["root_incarnation"]
+            identity = (member["node_id"], store, physical, public)
+            for key in (physical, public):
+                if identities.setdefault(key, identity) != identity:
+                    raise ValueError("inconsistent QuePaxa physical identity")
+    proposal = plan.get("fk_reservation")
+    restore = plan.get("restore_reservation")
+    if (restore is None) != (plan.get("restore_scope_digest") is None):
+        raise ValueError("missing or unexpected QuePaxa restore scope")
+    if proposal is not None:
+        if (
+            not isinstance(proposal, dict)
+            or proposal.keys()
+            != {"plan_id", "plan_digest", "child_table_id", "range_id"}
+            or restore is not None
+            or proposal["child_table_id"] != plan["table_id"]
+        ):
+            raise ValueError("inconsistent QuePaxa placement reservation")
+        digest.update(b"initial-fk")
+        octets(proposal["plan_id"], 16)
+        octets(proposal["plan_digest"])
+        integer(proposal["child_table_id"])
+        integer(proposal["range_id"])
+    if restore is not None:
+        if not isinstance(restore, dict) or restore.keys() != {
+            "plan_id",
+            "plan_digest",
+        }:
+            raise ValueError("invalid QuePaxa restore reservation")
+        digest.update(b"restore")
+        octets(restore["plan_id"], 16)
+        octets(restore["plan_digest"])
+        octets(plan["restore_scope_digest"])
+    return digest.digest()
+
+
+def require_activation(
+    plan, ready, active, *, incarnation, shard, predecessor, successor
+):
+    """Bind trusted catalog responses to preflight root incarnations and the applied WAL."""
+
+    def normalized(receipt):
+        # Zig serializes a fixed byte array as a string when it is valid UTF-8.
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("cut"), dict):
+            raise ValueError("invalid QuePaxa catalog receipt")
+        result = dict(receipt)
+        result["cut"] = dict(result["cut"])
+        for row, key in ((result, "plan_digest"), (result["cut"], "hash")):
+            if isinstance(row[key], str):
+                row[key] = list(row[key].encode())
+        require_ready_cut(result)
+        return result
+
+    try:
+        cut = normalized(ready)
+        if (
+            not isinstance(plan, dict)
+            or cut != normalized(active)
+            or plan["metadata_incarnation"] != incarnation
+            or plan["metadata_group"] != CATALOG_GROUP
+            or plan["group"] != shard.group
+            or cut["group"] != shard.group
+            or plan["application"] != shard.application
+            or plan["predecessor_epoch"] != shard.epoch
+            or cut["predecessor_epoch"] != shard.epoch
+            or shard.epoch == (1 << 64) - 1
+            or successor_digest(plan) != bytes(cut["plan_digest"])
+        ):
+            raise ValueError("QuePaxa activation disagrees with approved handoff")
+        for role, expected in (("predecessor", predecessor), ("successor", successor)):
+            members = plan[role]
+            if (
+                not isinstance(members, list)
+                or len(members) != len(expected)
+                or len(set(expected.values())) != len(expected)
+                or {m["node_id"]: m["root_incarnation"] for m in members} != expected
+            ):
+                raise ValueError("QuePaxa physical roster mismatch")
+        return cut
+    except (TypeError, KeyError, OverflowError) as exc:
+        raise ValueError("invalid QuePaxa activation record") from exc
+
+
+def reconcile_activation(records, voters, **placement):
+    if (
+        not voters
+        or any(type(v) is not int or not 0 < v < 2**64 for v in voters)
+        or len(set(voters)) != len(voters)
+        or not isinstance(records, dict)
+        or records.keys() != {str(v) for v in voters}
+    ):
+        raise ValueError("expected exactly the approved metadata voters")
+    agreed = None
+    for voter in voters:
+        item = records[str(voter)]
+        if not isinstance(item, dict) or item.keys() != {"plan", "ready", "active"}:
+            raise ValueError("expected plan, ready and active catalog responses")
+        cut = require_activation(**item, **placement)
+        if agreed is not None and agreed != cut:
+            raise ValueError("metadata voters disagree on QuePaxa activation")
+        agreed = cut
+    return agreed

@@ -22,6 +22,7 @@ import stat
 from pathlib import Path
 
 from recovery.replica_directories import table_owners
+from recovery.quepaxa import require_ready_cut
 from recovery.archives import managed_table_inventory
 from recovery.evidence import (
     canonical_json_sha256,
@@ -145,35 +146,15 @@ def require_history_pin(copy):
     ):
         raise ValueError("invalid QuePaxa history pin")
     ready = pin["ready"]
-    if (
-        not isinstance(ready, dict)
-        or ready.keys() != {"group", "predecessor_epoch", "plan_digest", "cut"}
-        or not isinstance(ready["cut"], dict)
-        or ready["cut"].keys() != {"index", "hash"}
-    ):
-        raise ValueError("invalid QuePaxa ready cut")
-    for value in (
-        ready["group"],
-        ready["predecessor_epoch"],
-        ready["cut"]["index"],
-        pin["node"],
-    ):
-        if type(value) is not int or not 0 < value < 2**64:
-            raise ValueError("invalid QuePaxa history identity")
+    require_ready_cut(ready)
+    if type(pin["node"]) is not int or not 0 < pin["node"] < 2**64:
+        raise ValueError("invalid QuePaxa history identity")
     if "snapshot_index" in pin and (
         not valid_transfer_scope(pin["transfer_scope"])
         or type(pin["snapshot_index"]) is not int
         or not 0 < pin["snapshot_index"] <= ready["cut"]["index"]
     ):
         raise ValueError("invalid QuePaxa transfer pin")
-    for digest in (ready["plan_digest"], ready["cut"]["hash"]):
-        if (
-            not isinstance(digest, list)
-            or len(digest) != 32
-            or any(type(v) is not int or not 0 <= v <= 255 for v in digest)
-            or not any(digest)
-        ):
-            raise ValueError("invalid QuePaxa history digest")
     # Match replica_wal.directoryOwner exactly. Fleet reconciliation uses
     # the catalog incarnation and application even for separately rewrapped WALs.
     owner = copy["owner"].split("/")
@@ -191,6 +172,16 @@ def require_history_pin(copy):
         ]
     ):
         raise ValueError("QuePaxa history pin differs from directory owner")
+
+
+def predecessor_binding(item):
+    """Every archive for one catalog, group and epoch must share a sealed cut."""
+    _, catalog, application, group, epoch, _ = item["owner"].split("/")
+    history = item["quepaxa_history"]
+    return (
+        ("quepaxa_predecessor", catalog, group, epoch),
+        (application, history["voters"], history["ready"]),
+    )
 
 
 def match_history_pin(copy, row):

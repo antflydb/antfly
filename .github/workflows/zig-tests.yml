@@ -447,6 +447,7 @@ jobs:
             scripts/bench/directory_primary_encryption.py \
             scripts/test_key_dependency.py \
             scripts/collect_quepaxa_catalog_inventory.py \
+            scripts/verify_quepaxa_activation.py \
             scripts/collect_quepaxa_data_inventory.py \
             scripts/test_collect_quepaxa_catalog_inventory.py \
             scripts/test_collect_quepaxa_data_inventory.py \

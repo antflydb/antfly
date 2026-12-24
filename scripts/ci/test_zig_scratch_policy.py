@@ -1023,6 +1023,33 @@ class HybridProofPolicy(unittest.TestCase):
             function_flow(source, "verifyRaw"),
         )
 
+    def test_quepaxa_activation_requires_distinct_successor_signers(self):
+        source = (ROOT / "antfly/src/metadata/quepaxa_successor_plan.zig").read_text()
+        readiness = source.split("pub const Readiness = struct {", 1)[1]
+        verify = function_flow(readiness, "verify")
+        # Catalog readers get a cut, not the full receipt list. Keep the
+        # quorum and uniqueness checks on the engine's publication path.
+        self.assertIn(
+            "if(!std.meta.eql(self.ready,tryReadyCut.init(plan,self.ready.cut)))"
+            "returnerror.InvalidSuccessorReadiness;",
+            verify,
+        )
+        self.assertIn(
+            "if(self.receipts.len<=plan.successor.len/2)"
+            "returnerror.IncompleteSuccessorReadiness;",
+            verify,
+        )
+        self.assertIn(
+            "for(self.receipts)|*receipt|{"
+            "constindex=for(plan.successor,0..)|member,index|{"
+            "if(receipt.node_id==member.node_id)breakindex;"
+            "}elsereturnerror.InvalidSuccessorReadiness;"
+            "if(seen[index])returnerror.InvalidSuccessorReadiness;"
+            "seen[index]=true;"
+            "tryreceipt.verify(self.ready,plan.successor[index]);",
+            verify,
+        )
+
     def test_consensus_placement_checks_enrollment_before_mutation(self):
         store = (ROOT / "antfly/src/metadata/storage/apply_store.zig").read_text()
         # Carried public keys demonstrate possession. Their authority comes

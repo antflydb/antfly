@@ -79,9 +79,12 @@ with pytest.MonkeyPatch.context() as patch:
     import collect_raft_snapshot_inventory as raft_inventory
     import collect_quepaxa_data_inventory as quepaxa_inventory
     from collect_vector_inventory import ReplicaIndexes
-    from recovery.evidence import canonical_json_sha256
+    from recovery.evidence import canonical_json_sha256, data_root_id
     from recovery.retained_inventory import directory_envelope_members
-    from recovery.quepaxa import Shard as QuePaxaShard
+    from recovery.quepaxa import (
+        Shard as QuePaxaShard,
+        reconcile_activation,
+    )
     from recovery.replica_roster import (
         LiveReplicaOwners,
         VoterReportsPending,
@@ -2357,6 +2360,67 @@ class ThreeByThreeBackupCluster:
                     resolve_api_url=current_api_url,
                 )
 
+    def _admin_catalog(self, voter, query):
+        body = json.dumps(query).encode()
+        return requests.post(
+            f"{voter}/internal/v1/system-catalog",
+            data=body,
+            headers={
+                **internal_service_headers(),
+                **setting_authority_header(body, "admin"),
+                "Content-Type": "application/json",
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=6,
+        )
+
+    def _replacement_roots(self, nodes):
+        roots = {}
+        for node in nodes:
+            replica = self._data_volume(node) / f"data-{node}-replicas"
+            raw = (replica / "root_identity.checkpoint").read_bytes()
+            roots[node] = int.from_bytes(data_root_id(raw), "little")
+        return roots
+
+    def _assert_activation(self, group, original, successors, roots):
+        query = {"group": group, "predecessor_epoch": 1}
+
+        def read(voter, operation, **options):
+            def fetch():
+                response = self._admin_catalog(voter, {operation: query | options})
+                if response.status_code == 503:
+                    return None
+                return _check_response(response)
+
+            value = wait_until(fetch, timeout_s=15)
+            assert value, (voter, operation, options)
+            return value
+
+        applications = set()
+        for node in successors:
+            root = self._data_volume(node) / f"data-{node}-replicas"
+            wal = root / QuePaxaShard.wal_path(group, node, 2)
+            applications.add(_quepaxa_application(wal, group))
+        (application,) = applications
+        records = {}
+        for node, voter in enumerate(self.metadata_admin_urls, 1):
+            records[str(node)] = dict(
+                plan=read(voter, "quepaxa_successor_plan"),
+                ready=read(voter, "quepaxa_successor_ready_cut"),
+                active=read(voter, "quepaxa_successor_ready_cut", active=True),
+            )
+        assert self._replacement_roots(successors) == {n: roots[n] for n in successors}
+        return reconcile_activation(
+            records,
+            [1, 2, 3],
+            incarnation=self.catalog_incarnation,
+            shard=QuePaxaShard(group, application, 1),
+            predecessor={node: roots[node] for node in original},
+            successor={node: roots[node] for node in successors},
+        )
+
     def _enroll_quepaxa_root(self, proof: dict) -> None:
         identity = proof["identity"]
         identity["root_incarnation"] = int(identity["root_incarnation"])
@@ -2365,22 +2429,7 @@ class ThreeByThreeBackupCluster:
             identity["pq_key_id"] = list(bytes.fromhex(identity["pq_key_id"]))
         proof["signature"] = list(bytes.fromhex(proof["signature"]))
 
-        def call(voter, query):
-            body = json.dumps(query).encode()
-            return requests.post(
-                f"{voter}/internal/v1/system-catalog",
-                data=body,
-                headers={
-                    **internal_service_headers(),
-                    **setting_authority_header(body, "admin"),
-                    "Content-Type": "application/json",
-                    "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
-                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-                },
-                timeout=6,
-            )
-
+        call = self._admin_catalog
         voter = self.metadata_admin_urls[0]
         deadline = time.monotonic() + 20
         while True:
@@ -7254,6 +7303,8 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         _reopen_before_volume_loss(cluster, outgoing)
         assert check(original, docs) == chunks
         assert provider.stats() == cut
+    if cluster.backend == "quepaxa":
+        roots = cluster._replacement_roots(original | successors)
     coordinator = (
         1
         if cluster.backend == "quepaxa"
@@ -7333,6 +7384,8 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             f"expected {successors}, observed {observed}, shutdown={status.text[:600]}\n"
             f"{cluster.debug_logs()}"
         )
+    if cluster.backend == "quepaxa":
+        activation = cluster._assert_activation(group, original, successors, roots)
     assert check(successors, docs) == chunks
     assert provider.stats() == cut
     for proc in cluster.data_procs:
@@ -7486,6 +7539,11 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
             lost_scope,
             rolling=(table, topology, docs | fresh, admitted, verify_replacement),
         )
+        if cluster.backend == "quepaxa":
+            assert (
+                cluster._assert_activation(group, original, successors, roots)
+                == activation
+            )
     return cut
 
 
@@ -9799,6 +9857,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                 int(marker.parent.name.removeprefix("group-"))
                 for marker in replica.glob("group-*/table-directory-key.enrolled")
             } - epochs.keys()
+            roots = cluster._replacement_roots(original | successors)
             url = f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{outgoing}/shutdown"
             response = requests.put(
                 url,
@@ -9852,6 +9911,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
 
             assert wait_until(admitted, timeout_s=90), cluster.debug_logs()
 
+            activation = cluster._assert_activation(group, original, successors, roots)
             live_pins = {}
 
             def inspect():
@@ -9935,6 +9995,10 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     metadata=False, index=cluster.data_node_ids.index(third)
                 )
                 assert wait_until(admitted, timeout_s=45), cluster.debug_logs()
+                assert (
+                    cluster._assert_activation(group, original, successors, roots)
+                    == activation
+                )
                 db.execute("BEGIN")
                 assert (
                     db.execute(

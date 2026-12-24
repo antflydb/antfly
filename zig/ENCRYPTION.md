@@ -18488,6 +18488,17 @@ Synthetic Raft and QuePaxa receipts cover a restart during joint consensus
 and a handoff completed between restarts. The stable snapshot adapter
 cannot supply a missing observation of the outgoing configuration.
 
+QuePaxa replacement uses a sealed predecessor and an activated successor
+epoch. The [activation verifier](../docs/reference/backup-preflight.md#verify-a-quepaxa-handoff)
+checks the engine's ordered plan digest against the ready and active cuts
+on every declared metadata voter. Local replacement drills pin the physical
+roots before the handoff, check the application in every successor cursor
+and compare the receipt again after restart. The engine owns signature
+verification. The offline tool requires trusted catalog observations.
+Keep the sealed archives in the dependency inventory even after activation.
+These checks cover a single epoch transition and do not qualify a hosted
+rollout or prove deletion of a lost disk.
+
 Require operator evidence of replacement-only recovery on every voter and a
 second round of direct reads after the final restart. Pin each voter's
 exact successor key set with `voter_recovery.rolling[cluster].keyrings`

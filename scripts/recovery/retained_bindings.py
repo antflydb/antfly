@@ -45,7 +45,12 @@ from .key_dependency import (
     raft_transfer_roles,
     raft_wrapper_cipher_fields,
 )
-from .retained_inventory import ARTIFACT_ROOTS, LAKE_CACHE_FORMAT, RAFT_COHORT_IDS
+from .retained_inventory import (
+    ARTIFACT_ROOTS,
+    LAKE_CACHE_FORMAT,
+    RAFT_COHORT_IDS,
+    predecessor_binding,
+)
 
 RETIREMENT_CIPHERS = ARCHIVE_CIPHERS
 
@@ -233,13 +238,8 @@ def history_bindings(item, row):
     if "quepaxa_history" in item:
         owner = item["owner"]
         history = item["quepaxa_history"]
-        _, catalog, application, group, epoch, _ = owner.split("/")
-        # Voters seal a common cut. Their compaction and transfer evidence
-        # can vary by manifest, but must agree across mirrors of that manifest.
-        yield (
-            ("quepaxa_predecessor", catalog, group, epoch),
-            (application, history["voters"], history["ready"]),
-        )
+        group = owner.split("/")[3]
+        yield predecessor_binding(item)
         package = quepaxa_package_digest(row)
         yield (
             ("quepaxa_manifest", history["manifest_sha256"]),

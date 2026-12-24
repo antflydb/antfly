@@ -26,6 +26,7 @@ from recovery.replica_roster import ReplicaRoster
 from recovery.retained_inventory import (
     directory_envelope_members,
     retained_table_envelopes,
+    predecessor_binding,
     inventory,
 )
 
@@ -131,10 +132,21 @@ def collect_replicas(
                 indexes.extend(copies, generations, primaries, envelopes=copies[start:])
     roster.finish()
     manifest = {"version": 1, "copies": copies}
-    inventory(json.dumps(manifest))
+    validate_collection(manifest)
     for root, snapshot in roots.items():
         if directory_envelope_members(root, track_payloads=True) != snapshot:
             raise ValueError("QuePaxa replica changed during collection")
     if indexes is not None:
         indexes.finish()
     return manifest
+
+
+def validate_collection(manifest):
+    """Reject divergent catalog pins before publishing a new disk inventory."""
+    inventory(json.dumps(manifest))
+    predecessors = {}
+    for copy in manifest["copies"]:
+        if "quepaxa_history" in copy:
+            key, cut = predecessor_binding(copy)
+            if predecessors.setdefault(key, cut) != cut:
+                raise ValueError("conflicting QuePaxa predecessor cuts")
