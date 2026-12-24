@@ -23,6 +23,7 @@ import sys
 import subprocess
 
 from collect_vector_inventory import ReplicaIndexes
+from recovery import replica_envelopes
 from recovery.evidence import validate_data_root, unique_fields
 from recovery.quepaxa import Shard, data_directories
 from recovery.quepaxa_history import history_targets
@@ -43,6 +44,7 @@ def collect(
     keyring_profiles=None,
     retained_wals=(),
     retained_checkpoints=(),
+    replica_envelopes_pin=None,
 ):
     """Use either a shared placement or an exhaustive per-disk placement list."""
     shards = tuple(shards)
@@ -100,6 +102,7 @@ def collect(
             antfly, keyring_profiles, retained_wals, retained_checkpoints
         ),
         retired_members=retired_members,
+        replica_envelopes_pin=replica_envelopes_pin,
     )
 
 
@@ -141,6 +144,7 @@ def main():
             metavar=("NODE", "ROOT", "ROOT_ID", "WAL", "DATA", "PRIMARY"),
         )
     ReplicaIndexes.add_arguments(parser)
+    replica_envelopes.add_arguments(parser)
     args = parser.parse_args()
     try:
         result = collect(
@@ -157,6 +161,7 @@ def main():
                 (path, Shard(*map(int, fields))) for path, *fields in args.disk_shard
             ],
             retired_members=args.retired_members,
+            replica_envelopes_pin=args.replica_envelopes,
             histories=[
                 (
                     root,

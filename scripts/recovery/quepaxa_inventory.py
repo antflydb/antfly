@@ -24,6 +24,7 @@ from recovery.envelope_rotation import standalone_control_inventory
 from recovery.quepaxa_history import HistoryDirectory, history_fields
 from recovery.replica_directories import Directory
 from recovery.replica_roster import ReplicaRoster
+from recovery.replica_envelopes import EnvelopeRegister
 from recovery.retained_inventory import (
     directory_envelope_members,
     retained_table_envelopes,
@@ -43,11 +44,13 @@ def collect_replicas(
     validate_root=None,
     indexes=None,
     retired_members=(),
+    replica_envelopes_pin=None,
 ):
     """Collect the exact directory set for live and explicitly retired QuePaxa voters."""
     if not re.fullmatch(r"[0-9a-f]{32}", incarnation):
         raise ValueError("expected the 32-character catalog incarnation")
     scope = incarnation.encode().hex()
+    register = EnvelopeRegister.load(replica_envelopes_pin)
     roster = ReplicaRoster(members, retired_members)
     roots = {}
     copies = []
@@ -133,6 +136,8 @@ def collect_replicas(
                 copies.extend(standalone_control_inventory(copies[-1]))
             if indexes is not None:
                 indexes.extend(copies, generations, primaries, envelopes=copies[start:])
+            if register is not None:
+                register.disk(copies[start:], retained=kind == "retained")
     roster.finish()
     manifest = {"version": 1, "copies": copies}
     validate_collection(manifest)
@@ -141,6 +146,8 @@ def collect_replicas(
             raise ValueError("QuePaxa replica changed during collection")
     if indexes is not None:
         indexes.finish()
+    if register is not None:
+        register.finish()
     return manifest
 
 

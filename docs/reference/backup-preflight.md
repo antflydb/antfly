@@ -1191,8 +1191,52 @@ Add a separate `--retained` entry for each additional disk image. Use
 `--table` for every disk if collecting its table. The collector rejects
 missing or duplicate live voters, missing retired members, and mixed
 groups or live transfer scopes. Without `--members`, collection checks only the
-supplied disks. Verify the candidate inventory against the independently
-recorded disk list and keyrings before retiring a key.
+supplied disks.
+
+#### Verify every registered replica envelope
+
+A voter roster can account for a retired voter even when one of its two
+disk images is missing. To check every image, pass
+`--replica-envelopes "$register" "$register_sha256"` to the Raft snapshot,
+QuePaxa data or QuePaxa catalog collector. For Raft, also pass `--members`.
+Use a register approved independently of the collection run. Record each
+absolute `directory.key` path at its recovery mount, its exact owner and
+the SHA-256 digest of the envelope bytes at enrollment, rewrap or archival.
+For example, two copies of a WAL can have identical bytes and distinct uses.
+
+```json
+{
+  "version": 1,
+  "envelopes": {
+    "/live/group-17/node-5/raft-log/state-wal/directory.key": {
+      "owner": "antfly/data-raft/wal/v1/afafafafafafafafafafafafafafafaf/17/5",
+      "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "use": "live"
+    },
+    "/archive/group-17/node-5/raft-log/state-wal/directory.key": {
+      "owner": "antfly/data-raft/wal/v1/afafafafafafafafafafafafafafafaf/17/5",
+      "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "use": "retained"
+    }
+  }
+}
+```
+
+Include all enrolled stores in the scope. Use `retained` for historical
+disk images, frozen table generations and sealed QuePaxa history even
+when stored alongside an active replica. Keep the register outside the
+scanned directories. Pin the SHA-256 of its exact JSON bytes.
+
+For independent fleet verification, set `replica_envelopes` to the
+register path and `replica_envelopes_sha256` to the approved digest in
+the corresponding local scope of a version 3 or later retirement plan.
+The verifier checks every surviving directory envelope against the register
+and checks its use against `voter_recovery.retained_directories`. A plan
+without voter recovery can register only retained copies. Keep destruction
+receipts for removed copies separately. A mismatch prevents clearance and
+manifest publication. When the register is omitted, the verifier cannot
+prove coverage of images absent from both the inventory and its audit.
+Continue to verify each directory root, keyring and provider inventory.
 
 The collector includes the primary envelope, source maintenance controls,
 vector blocks, HBC segments and committed WALs. It authenticates each

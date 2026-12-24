@@ -11861,7 +11861,12 @@ live membership. Raft and QuePaxa roster checks allow retained images
 of the same voter to share a root identity. A different voter claiming
 that identity invalidates the inventory. Verify each disk with
 `--directory-envelope-root`.
-Reconcile the physical disk list independently before retirement.
+The [replica envelope register](../docs/reference/backup-preflight.md#verify-every-registered-replica-envelope)
+adds an independent check for multiple images of one voter. The Raft,
+QuePaxa data and catalog collectors compare absolute paths, owners,
+envelope digests and use. The fleet verifier repeats the check against
+its pinned inventory and recovery plan. The register remains optional.
+Without it, reconcile the physical disk list independently before retirement.
 
 ```sh
 python3.12 scripts/collect_raft_snapshot_inventory.py \
@@ -14252,6 +14257,11 @@ rotations. A retry of a completed lifecycle step rechecks the current file
 and refuses stale success if the successor changed or a reclaimed file
 returned. Cancelled candidates have a separate signed catalog record.
 A candidate still on disk counts against both wrapping keys until cleanup.
+A retry after interrupted cancellation rechecks the source and authenticates
+the original cancellation intent before cleanup. Repeating retirement
+verification without `--reclaim` rechecks the predecessor and preserves
+the existing verified checkpoint. Neither retry replaces the original
+receipt to indicate new approval.
 
 Managed Lite requires a confirmed enrollment receipt for each active file.
 Creation reservations remain pending until confirmation. Restore verifies

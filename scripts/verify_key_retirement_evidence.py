@@ -28,6 +28,9 @@ plan to combine their recovery with backup drills.
 For local inventories with destroyed copies, include destruction_records and
 destruction_records_sha256 on the version 3 scope. Preserve each receipt at
 the location specified in the independently pinned destruction registry.
+To reconcile individual disk images on a version 3 or later local scope, pin
+replica_envelopes and replica_envelopes_sha256. Include every surviving
+directory.key in the independent register, including historical copies.
 For stopped-voter rotation, use a dedicated local scope with voter_rotations,
 key_dependency_version 1 and fleet-wide require_audit_pins. Pin both the
 approved plan and final completion document for every rotated voter.
@@ -122,6 +125,7 @@ from recovery.manifest_trust import match_trust, policy_binding
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.replica_roster import LiveReplicaOwners
+from recovery.replica_envelopes import EnvelopeRegister
 from recovery.replica_directories import live_table_root
 from recovery.envelope_rotation import (
     VOTER_CONTROL_FAMILIES,
@@ -438,6 +442,20 @@ def read_plan(raw, base):
             ):
                 raise ValueError("invalid or missing retirement audit digest")
             expected = expected | {"report_sha256"}
+        if "replica_envelopes" in entry or "replica_envelopes_sha256" in entry:
+            register = entry.get("replica_envelopes")
+            digest = entry.get("replica_envelopes_sha256")
+            if (
+                plan["version"] < 3
+                or entry.get("audit") != LOCAL
+                or not isinstance(register, str)
+                or not register.strip()
+                or not isinstance(digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", digest)
+            ):
+                raise ValueError("invalid local replica envelope register or digest")
+            entry["replica_envelopes"] = (base / register).absolute()
+            expected = expected | {"replica_envelopes", "replica_envelopes_sha256"}
         if "voter_rotations" in entry:
             if (
                 plan["version"] < 3
@@ -2280,6 +2298,8 @@ class EvidenceRoster:
         # from as-yet unverified reports.
         if "destruction_records" in scope:
             yield scope["destruction_records"]
+        if "replica_envelopes" in scope:
+            yield scope["replica_envelopes"]
         for rotation in scope.get("voter_rotations", ()):
             yield rotation["plan"]
             yield rotation["completion"]
@@ -3097,7 +3117,11 @@ def reconcile(
             ):
                 raise ValueError("native retirement requires a pinned inventory")
             if "inventory" in entry:
-                rotation_members = [] if "voter_rotations" in entry else None
+                replica_members = (
+                    []
+                    if "voter_rotations" in entry or "replica_envelopes" in entry
+                    else None
+                )
                 bindings = match_inventory(
                     entry,
                     report,
@@ -3105,7 +3129,7 @@ def reconcile(
                     fleet.directory_paths
                     if fleet is not None and entry["audit"] == LOCAL
                     else None,
-                    rotation_members=rotation_members,
+                    rotation_members=replica_members,
                     snapshot_paths=fleet.snapshot_paths if collect_mounts else None,
                     directory_owners=fleet.directory_owners
                     if "voter_recovery" in recoveries
@@ -3123,17 +3147,29 @@ def reconcile(
                     observed[identity] = sources
                     roster.observe_supplements(entry, sources)
                     match_destruction_records(entry, report, sources, result, roster)
-                    if rotation_members is not None:
+                    if "replica_envelopes" in entry:
+                        register = EnvelopeRegister(
+                            roster.observations(entry["replica_envelopes"]),
+                            entry["replica_envelopes_sha256"],
+                        )
+                        register.audit(
+                            replica_members, entry, recoveries.get("voter_recovery")
+                        )
+                        result["replica_envelopes_sha256"] = entry[
+                            "replica_envelopes_sha256"
+                        ]
+                    if "voter_rotations" in entry:
                         result["voter_rotations"], fleet.rotated_voters = (
                             voter_rotation.reconcile(
                                 entry,
-                                rotation_members,
+                                replica_members,
                                 report,
                                 lambda path: roster.read(path, sources),
                                 bindings=fleet.rotation_bindings,
                             )
                         )
-                        rotation_members.clear()
+                    if replica_members is not None:
+                        replica_members.clear()
                     if "managed_directories" in entry:
                         result["managed_generations"] = managed.reconcile(
                             entry["managed_directories"],
@@ -3386,6 +3422,11 @@ def reconcile(
                     "inventory_sha256": results[identity]["inventory_sha256"],
                     "report_sha256": results[identity]["report_sha256"],
                     "resources": scan.resources,
+                    **(
+                        {"replica_envelopes_sha256": entry["replica_envelopes_sha256"]}
+                        if "replica_envelopes" in entry
+                        else {}
+                    ),
                     **(
                         {"voter_rotations": results[identity]["voter_rotations"]}
                         if "voter_rotations" in entry

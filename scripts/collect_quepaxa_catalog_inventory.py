@@ -20,12 +20,20 @@ import argparse
 import json
 import sys
 
+from recovery import replica_envelopes
 from recovery.quepaxa import catalog_targets
 from recovery.quepaxa_inventory import collect_replicas
 
 
 def collect(
-    incarnation, members, voters, retained=(), *, agent_group=None, retired_members=()
+    incarnation,
+    members,
+    voters,
+    retained=(),
+    *,
+    agent_group=None,
+    retired_members=(),
+    replica_envelopes_pin=None,
 ):
     """Bind every live voter and separately supplied historical disk to trusted owners."""
 
@@ -43,7 +51,13 @@ def collect(
             yield label, target, profiles[target.role]
 
     return collect_replicas(
-        incarnation, members, voters, retained, targets, retired_members=retired_members
+        incarnation,
+        members,
+        voters,
+        retained,
+        targets,
+        retired_members=retired_members,
+        replica_envelopes_pin=replica_envelopes_pin,
     )
 
 
@@ -66,6 +80,7 @@ def main():
             default=[],
             metavar=("NODE", "REPLICA_ROOT", "WAL_PROFILE", "METADATA_PROFILE"),
         )
+    replica_envelopes.add_arguments(parser)
     args = parser.parse_args()
     try:
         result = collect(
@@ -75,6 +90,7 @@ def main():
             args.retained,
             agent_group=args.agent_group,
             retired_members=args.retired_members,
+            replica_envelopes_pin=args.replica_envelopes,
         )
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))

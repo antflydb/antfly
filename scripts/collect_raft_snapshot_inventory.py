@@ -23,6 +23,7 @@ import sys
 import subprocess
 
 from collect_vector_inventory import ReplicaIndexes
+from recovery import replica_envelopes
 from recovery.envelope_rotation import standalone_control_inventory
 from recovery.evidence import (
     pin_inventory_file as _pin,
@@ -150,9 +151,11 @@ def collect(
     keyring_profiles=None,
     retained_wals=(),
     retained_checkpoints=(),
+    replica_envelopes_pin=None,
 ):
     """Collect envelopes and all live and retained snapshots under the supplied node roots."""
-    if members is None and (retired_members or retained):
+    register = replica_envelopes.EnvelopeRegister.load(replica_envelopes_pin)
+    if members is None and (retired_members or retained or register):
         raise ValueError("retained disks require an independent --members roster")
     roster = ReplicaRoster(members, retired_members) if members is not None else None
     group = None
@@ -181,7 +184,7 @@ def collect(
                 roster.record(int(parts[3]), retained=archived, root_id=parts[1])
             if root in roots:
                 raise ValueError("duplicate voter root")
-            roots[root] = (owner, scope, directory_envelope_members(root))
+            roots[root] = (owner, scope, directory_envelope_members(root), archived)
 
     if roster is not None:
         roster.finish()
@@ -203,7 +206,10 @@ def collect(
     inputs = []
     copies = []
     cache = {}
-    for position, (root, (owner, scope, snapshot)) in enumerate(roots.items()):
+    for position, (root, (owner, scope, snapshot, archived)) in enumerate(
+        roots.items()
+    ):
+        start = len(copies)
         envelopes, required, generations, files = snapshot
         envelope = root / "raft-log/state-wal/directory.key"
         if envelopes != {envelope} or not required <= envelopes:
@@ -272,9 +278,12 @@ def collect(
                 copies,
             )
 
+        if register is not None:
+            register.disk(copies[start:], retained=archived)
+
     manifest = {"version": 1, "copies": copies}
     inventory(json.dumps(manifest))
-    for root, (_, _, snapshot) in roots.items():
+    for root, (_, _, snapshot, _) in roots.items():
         if directory_envelope_members(root) != snapshot:
             raise ValueError("voter layout changed during collection")
     for group_path, snapshot in table_groups.items():
@@ -291,6 +300,8 @@ def collect(
     if any(path.is_symlink() for path, _ in inputs) or not current_generations(inputs):
         raise ValueError("Raft enrollment changed during collection")
     indexes.finish()
+    if register is not None:
+        register.finish()
     return manifest
 
 
@@ -343,12 +354,14 @@ def main():
         help="include both apply stores and transaction sessions for every voter",
     )
     ReplicaIndexes.add_arguments(parser)
+    replica_envelopes.add_arguments(parser)
     args = parser.parse_args()
     try:
         result = collect(
             args.voter,
             members=args.members,
             retired_members=args.retired_members,
+            replica_envelopes_pin=args.replica_envelopes,
             retained=args.retained,
             tables=args.table,
             voter_profiles=args.voter_profiles,

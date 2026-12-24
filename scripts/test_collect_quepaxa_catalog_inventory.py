@@ -301,3 +301,52 @@ def test_metadata_rejects_truncated_or_plaintext_seek_controls(tmp_path, name):
     (voter[1] / "wal/wal" / name).write_bytes(b"x")
     with pytest.raises(ValueError):
         collector.collect(SCOPE, [1], [voter], [])
+
+
+@pytest.mark.parametrize("agent_group", [None, 123])
+def test_catalog_register_rejects_live_retained_swap(tmp_path, agent_group):
+    import json
+    from recovery.quepaxa import catalog_targets
+
+    current = replica(tmp_path, 1)
+    old = replica(tmp_path / "old", 1)
+    rows = {}
+    for entry, use in ((current, "live"), (old, "retained")):
+        for target in catalog_targets(1, SCOPE.encode().hex(), agent_group=agent_group):
+            path = entry[1] / target.path / "directory.key"
+            rows[str(path)] = dict(
+                owner=target.owner,
+                use=use,
+                sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+    peers = []
+    if agent_group:
+        for node in (2, 3):
+            peer = replica(tmp_path, node)
+            peers.append(peer)
+            for target in catalog_targets(
+                node, SCOPE.encode().hex(), agent_group=agent_group
+            ):
+                path = peer[1] / target.path / "directory.key"
+                rows[str(path)] = dict(
+                    owner=target.owner,
+                    use="live",
+                    sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                )
+    register = tmp_path / "register.json"
+    register.write_text(json.dumps(dict(version=1, envelopes=rows)))
+    pin = register, hashlib.sha256(register.read_bytes()).hexdigest()
+
+    def check(live, retained):
+        return collector.collect(
+            SCOPE,
+            [1, 2, 3] if agent_group else [1],
+            [live, *peers],
+            [retained],
+            agent_group=agent_group,
+            replica_envelopes_pin=pin,
+        )
+
+    assert check(current, old)
+    with pytest.raises(ValueError, match="independent registration"):
+        check(old, current)

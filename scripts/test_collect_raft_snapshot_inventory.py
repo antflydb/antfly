@@ -504,3 +504,90 @@ def test_unlogged_raft_table_has_one_marker_per_store(tmp_path, monkeypatch):
     assert {row["path"] for row in copies if row.get("kind") == "wal_current"} == {
         str(live[0] / "raft-log/state-wal/wal/index")
     }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "omitted",
+        "unexpected",
+        "wrong_use",
+        "wrong_owner",
+        "wrong_bytes",
+        "changed_register",
+        "digest",
+        "alias",
+        "duplicate",
+    ],
+)
+def test_raft_register_counts_every_disk_image(tmp_path, monkeypatch, capsys, fault):
+    import hashlib
+
+    live, first, second = [
+        voter(tmp_path / name, 4) for name in ("live", "first", "second")
+    ]
+    rows = {
+        str(root / "raft-log/state-wal/directory.key"): dict(
+            owner=owner,
+            sha256=hashlib.sha256(b"fixture").hexdigest(),
+            use="live" if root == live[0] else "retained",
+        )
+        for root, owner, _ in (live, first, second)
+    }
+    name = str(second[0] / "raft-log/state-wal/directory.key")
+    if fault == "unexpected":
+        rows.pop(name)
+    elif fault == "wrong_use":
+        rows[name]["use"] = "live"
+    elif fault == "wrong_owner":
+        rows[name]["owner"] = first[1].replace("af" * 16, "bc" * 16)
+    elif fault == "wrong_bytes":
+        rows[name]["sha256"] = "cd" * 32
+    elif fault == "alias":
+        rows[name.replace("/raft-log/", "/./raft-log/")] = rows.pop(name)
+    register = tmp_path / "register.json"
+    raw = json.dumps(dict(version=1, envelopes=rows)).encode()
+    if fault == "duplicate":
+        raw = raw.replace(b'"version": 1', b'"version": 1, "version": 1')
+    register.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    if fault == "digest":
+        register.write_bytes(raw + b" ")
+    if fault == "changed_register":
+        pin = collector._pin
+
+        def replace(*args):
+            register.write_bytes(raw)
+            return pin(*args)
+
+        monkeypatch.setattr(collector, "_pin", replace)
+    argv = [
+        "collect",
+        "--members",
+        "4",
+        "--replica-envelopes",
+        str(register),
+        digest,
+        "--voter",
+        *map(str, live),
+        "--retained",
+        *map(str, first),
+    ]
+    if fault != "omitted":
+        argv.extend(["--retained", *map(str, second)])
+    monkeypatch.setattr("sys.argv", argv)
+    if fault:
+        with pytest.raises(SystemExit) as err:
+            collector.main()
+        assert err.value.code == 2
+        output = capsys.readouterr()
+        assert not output.out and (
+            "envelope" in output.err or "repeated JSON" in output.err
+        )
+    else:
+        collector.main()
+        copies = inventory(capsys.readouterr().out)
+        assert {
+            row["path"] for row in copies if row["format"] == "directory_key"
+        } == rows.keys()

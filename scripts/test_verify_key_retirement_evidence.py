@@ -14630,3 +14630,122 @@ def test_stable_placement_pin_binds_physical_owners_and_receipts(
         assert reconcile(rotation_progress=True)["status"] == evidence.PROGRESS
         with pytest.raises(ValueError, match="changed"):
             reconcile(rotation_progress=True, resume_from=checkpoint)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "missing_image",
+        "missing_live",
+        "swapped",
+        "owner",
+        "digest",
+        "envelope",
+        "changed_during_replay",
+        "absent",
+        "invalid_version",
+    ],
+)
+def test_retirement_checks_independent_replica_envelopes(
+    voter_plan, change, monkeypatch
+):
+    plan, reports, _, path, publish, now = voter_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    register = path.parent / "replica-envelopes.json"
+    old = str(path.parent / "directory.key")
+    rows = {old: dict(owner="node", sha256="cc" * 32, use="retained")}
+    for n in (1, 2, 3):
+        rows[str(path.parent / f"replica/{n}/directory.key")] = dict(
+            owner=f"node-{n}", sha256=f"{n:02x}" * 32, use="live"
+        )
+    if change == "missing_image":
+        rows[str(path.parent / "older/directory.key")] = rows[old]
+    elif change == "missing_live":
+        del rows[str(path.parent / "replica/2/directory.key")]
+    elif change == "swapped":
+        rows[old]["use"] = "live"
+    elif change == "owner":
+        rows[old]["owner"] = "another"
+    elif change == "envelope":
+        rows[old]["sha256"] = "de" * 32
+    raw = json.dumps(
+        dict(version=True if change == "invalid_version" else 1, envelopes=rows)
+    ).encode()
+    register.write_bytes(raw)
+    scope.update(
+        replica_envelopes=register.name,
+        replica_envelopes_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    if change == "digest":
+        register.write_bytes(raw + b" ")
+    elif change == "absent":
+        register.unlink()
+    elif change == "changed_during_replay":
+        finish = evidence.EnvelopeRegister.finish
+
+        def replace(self):
+            finish(self)
+            register.write_bytes(raw + b" ")
+
+        monkeypatch.setattr(evidence.EnvelopeRegister, "finish", replace)
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if change:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR
+        assert (
+            manifest_scopes(result)["local"]["replica_envelopes_sha256"]
+            == scope["replica_envelopes_sha256"]
+        )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "live",
+        "missing_digest",
+        "missing_register",
+        "second_copy",
+        "wrong_provider",
+    ],
+)
+def test_retained_only_replica_register(inventories, tmp_path, fault):
+    plan, reports, write, now = inventories
+    scope = next(
+        s
+        for s in plan["scopes"]
+        if s["id"] == ("s3" if fault == "wrong_provider" else "local")
+    )
+    rows = {
+        str(tmp_path / "directory.key"): dict(
+            owner="node",
+            sha256="cc" * 32,
+            use="live" if fault == "live" else "retained",
+        )
+    }
+    if fault == "second_copy":
+        rows[str(tmp_path / "archived" / "directory.key")] = next(iter(rows.values()))
+        reports["local"]["copies"][0].update(
+            wrapping_key_id="old", status="requires_key"
+        )
+        reports["local"]["status"] = evidence.DEPENDENCY
+    register = tmp_path / "register.json"
+    register.write_text(json.dumps(dict(version=1, envelopes=rows)))
+    if fault != "missing_register":
+        scope["replica_envelopes"] = register.name
+    if fault != "missing_digest":
+        scope["replica_envelopes_sha256"] = hashlib.sha256(
+            register.read_bytes()
+        ).hexdigest()
+    if fault in ("missing_digest", "missing_register", "wrong_provider"):
+        with pytest.raises(ValueError, match="replica envelope register"):
+            evidence.reconcile(write(), lambda: now)
+        return
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == (evidence.UNVERIFIED if fault else evidence.CLEAR)
+    if fault == "second_copy":
+        assert any(row["dependencies"] for row in result["fleet"]["keys"])
+        assert "dependency_manifest" not in result

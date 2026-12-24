@@ -437,3 +437,37 @@ def test_retained_controls_are_bound_to_the_retained_copy(
         assert item["owner"] == key["owner"]
         assert item["recovery_profile"] == profile
         assert item["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_data_register_checks_each_projection_and_historical_copy(tmp_path):
+    from recovery.quepaxa import data_directories
+
+    live = replica(tmp_path, 4)
+    old = replica(tmp_path / "retained", 4)
+    rows = {}
+    for entry, use in ((live, "live"), (old, "retained")):
+        for target in data_directories(4, SCOPE.encode().hex(), ROOT, SHARDS):
+            path = entry[1] / target.path / "directory.key"
+            rows[str(path)] = dict(
+                use=use,
+                owner=target.owner,
+                sha256=hashlib.sha256(target.path.encode()).hexdigest(),
+            )
+    path = tmp_path / "register.json"
+    path.write_text(json.dumps(dict(version=1, envelopes=rows)))
+    pin = (path, hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def read(retained):
+        return collector.collect(
+            SCOPE, [4], SHARDS, [live], retained, replica_envelopes_pin=pin
+        )
+
+    assert (
+        len([row for row in read([old])["copies"] if row["format"] == "directory_key"])
+        == 20
+    )
+    with pytest.raises(ValueError, match="missing from inventory"):
+        read([])
+    (old[1] / "data-apply-store/directory.key").write_bytes(b"replacement")
+    with pytest.raises(ValueError, match="independent registration"):
+        read([old])
