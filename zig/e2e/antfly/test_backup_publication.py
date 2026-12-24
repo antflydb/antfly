@@ -249,7 +249,18 @@ def test_distributed_s3_publication_after_cold_catalog(
         cluster.restart_cold_majority(metadata=True)
         recovered.set()
         gateway = cluster.data_api_urls[1]
-        successor = submit(gateway, "next")
+        # Maintenance may still hold the repository lease. Only this exact
+        # pre-execution refusal permits resubmission through the new gateway.
+        deadline = time.monotonic() + 10
+        while True:
+            successor = submit(gateway, "next")
+            if (
+                successor.status_code != 409
+                or successor.text != "backup repository is busy; retry later"
+            ):
+                break
+            assert time.monotonic() < deadline, cluster.debug_logs()
+            time.sleep(0.25)
         assert backups._check_response(successor)["status"] == "completed"
         assert observed == [("*", decision[0][1])]
         listing = session.get(f"{gateway}/backups", params=repository, timeout=30)
