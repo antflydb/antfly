@@ -100,6 +100,34 @@ func (e reviewEvent) verificationFor(artifact string) bool {
 		strings.TrimSpace(e.Reviewer) != "" && e.At != "" && e.Row != "" && e.Row != "0"
 }
 
+// A page and its correction may be republished in later generations. Only
+// the original, authenticated decision can explain a native correction receipt.
+func (e reviewEvent) explains(r *correctionReceipt, b *pageVerification, text string) bool {
+	if r == nil || b == nil || e.Action != "correct" || !e.verificationFor(correctedUnits) {
+		return false
+	}
+	generation, err := strconv.ParseUint(b.Generation, 10, 64)
+	prior := e.Verification
+	return err == nil && r.valid() && r.Generation < generation &&
+		r.Event == b.Correction && e.Event == r.Event && e.Transcript == text &&
+		prior.Text == r.Text && prior.Generation == strconv.FormatUint(r.Generation, 10) &&
+		prior.Fingerprint == b.Fingerprint && prior.PDF == b.PDF && prior.Page == b.Page && prior.First == b.First
+}
+
+// Reprocessing may have advanced the publication without this edit. Never
+// silently transfer an old decision to the newer text or strand the editor.
+func (e reviewEvent) correctionState(b *pageVerification) (pending, displaced bool) {
+	if b == nil || b.Artifact != correctedUnits || e.Action != "correct" || e.Verification == nil || e.Event == b.Correction {
+		return false, false
+	}
+	prior, err := strconv.ParseUint(e.Verification.Generation, 10, 64)
+	current, currentErr := strconv.ParseUint(b.Generation, 10, 64)
+	if err != nil || currentErr != nil || prior == 0 || current <= prior {
+		return true, false
+	}
+	return false, true
+}
+
 func (e reviewEvent) matches(candidate *pageVerification) bool {
 	return e.Action == "verify" && e.Verification != nil && candidate != nil && *e.Verification == *candidate && e.Acknowledge == (candidate.Change != "")
 }
@@ -190,6 +218,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		}
 		if e == nil {
 			binding.withProof(snapshot, proof)
+			view.correction = proof.Correction
 			if refs.secondary != nil {
 				view.Primary, view.Secondary = refs.primary.pages[n-1], refs.secondary.pages[n-1]
 			}
@@ -210,7 +239,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		return nil, "", err
 	}
 	var after ocrSnapshot
-	if json.Unmarshal(latest, &after) != nil || after.Generation != snapshot.Generation || after.Raw != snapshot.Raw || after.ID != id || after.URL != doc.URL || after.Name != artifact {
+	if json.Unmarshal(latest, &after) != nil || after.Fingerprint != snapshot.Fingerprint || after.Generation != snapshot.Generation || after.Raw != snapshot.Raw || after.ID != id || after.URL != doc.URL || after.Name != artifact {
 		return nil, "", errors.New("candidate changed during review")
 	}
 	if _, err := after.inventory(); err != nil {
@@ -278,14 +307,11 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 	}
 	if r := proof.Correction; r != nil {
 		var corrected reviewEvent
-		v, err := lookupReview(ctx, client, tableURL, ledger, scope+"event:"+r.Event, &corrected)
+		v, err := lookup(ledger, scope+"event:"+r.Event, &corrected)
 		if err != nil {
 			return err
 		}
-		if v == "0" || !valid(corrected) || !corrected.verificationFor(correctedUnits) || corrected.Action != "correct" ||
-			corrected.Event != r.Event || corrected.Transcript != text || corrected.Verification.Text != r.Text ||
-			corrected.Verification.Generation != strconv.FormatUint(r.Generation, 10) || r.Generation >= c.snapshot.Generation ||
-			corrected.Verification.Fingerprint != binding.Fingerprint || corrected.Verification.PDF != binding.PDF || corrected.Verification.Page != page || corrected.Verification.First != first {
+		if v == "0" || !valid(corrected) || !corrected.explains(r, binding, text) {
 			return errors.New("correction does not match authenticated decision")
 		}
 	}
@@ -299,7 +325,7 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 	if v == "0" || !valid(head) || !head.verificationFor(c.snapshot.Name) || !head.matches(binding) {
 		return errors.New("missing, stale or revoked whole-page verification")
 	}
-	v, err = lookupReview(ctx, client, tableURL, ledger, scope+"event:"+head.Event, &event)
+	v, err = lookup(ledger, scope+"event:"+head.Event, &event)
 	if err != nil {
 		return err
 	}
@@ -328,6 +354,7 @@ func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) e
 // Keep witnesses out of the public row and of the journal key. The event
 // binds both texts by digest. Only the authenticated preview returns them.
 type reviewComparison struct {
+	correction      *correctionReceipt
 	Primary         string `json:"v1"`
 	Secondary       string `json:"v2"`
 	MissingFragment bool   `json:"missing_fragment"`

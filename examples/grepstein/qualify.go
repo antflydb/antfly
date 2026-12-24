@@ -675,7 +675,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	}
 	var receipts verificationChecks
 	var review literalReview
-	if export == nil && profile.Evidence == pdfPageEvidence && reviewPipeline(strings.TrimPrefix(unitsArtifact, "document_units_")) && strings.HasPrefix(unitsArtifact, "document_units_") {
+	if (export == nil || unitsArtifact == correctedUnits) && profile.Evidence == pdfPageEvidence && reviewPipeline(strings.TrimPrefix(unitsArtifact, "document_units_")) && strings.HasPrefix(unitsArtifact, "document_units_") {
 		review = func(n int, text, reason string, proof reviewProof) error {
 			return receipts.check(ctx, client, tableURL, record.ID, version, raw, int(first), int(last), n, text, reason, proof)
 		}

@@ -230,9 +230,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					return 0, fmt.Errorf("%s: missing visual provenance on page %d", id, units+1)
 				}
 			}
+			var row datasetUnit
 			if export != nil {
 				p := unit.Provenance
-				row := datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: text, Model: p.Model, Revision: p.Revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
+				row = datasetUnit{ID: id, Ordinal: units + 1, Generation: export.generation, Text: text, Model: p.Model, Revision: p.Revision, Quality: p.Quality.Status, Verified: p.Quality.Verified}
 				if visual {
 					row.Generated = true
 					row.CaptionMethod = p.Method
@@ -256,8 +257,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 					row.Timing = string(raw)
 				}
-				if err := export.enc.Encode(row); err != nil {
-					return 0, err
+				if profile.Evidence != pdfPageEvidence {
+					if err := export.enc.Encode(row); err != nil {
+						return 0, err
+					}
 				}
 			}
 			if profile.Evidence == pdfPageEvidence {
@@ -356,6 +359,16 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 					if err := review(units+1, text, reason, proof); err != nil {
 						return 0, fmt.Errorf("%w: %w", blocked, err)
+					}
+				}
+				if export != nil {
+					// Only the private decision can clear a preserved-v3 flag.
+					// Keep machine quality separate and omit all journal data.
+					if unitsArtifact == correctedUnits {
+						row.Verified = reason != ""
+					}
+					if err := export.enc.Encode(row); err != nil {
+						return 0, err
 					}
 				}
 				units++
