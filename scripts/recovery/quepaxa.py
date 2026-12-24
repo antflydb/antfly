@@ -68,6 +68,32 @@ class Shard:
         )
 
 
+class DataLineage:
+    """Register serving placements first, then compare stopped and sealed copies."""
+
+    def __init__(self):
+        self.applications = {}
+        self.live_epochs = {}
+
+    def live(self, catalog, group, application, epoch):
+        key = catalog, group
+        if (
+            self.applications.setdefault(key, application) != application
+            or self.live_epochs.setdefault(key, epoch) != epoch
+        ):
+            raise ValueError("inconsistent live QuePaxa placements")
+
+    def retained(self, catalog, group, application, epoch, *, sealed=False):
+        # An outage copy may still share the live epoch. A seal requires a
+        # successor. Retired-only groups must agree on the application too.
+        key = catalog, group
+        current = self.live_epochs.get(key)
+        if self.applications.setdefault(key, application) != application or (
+            current is not None and (epoch > current or (sealed and epoch == current))
+        ):
+            raise ValueError("inconsistent retained QuePaxa placement")
+
+
 def _validate_voter(node, incarnation_hex):
     if not _positive(node, 64) or not re.fullmatch(r"[0-9a-f]{64}", incarnation_hex):
         raise ValueError("invalid QuePaxa voter identity")

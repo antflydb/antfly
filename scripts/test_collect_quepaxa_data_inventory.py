@@ -333,11 +333,75 @@ def test_missing_history_wal_does_not_erase_dependency(tmp_path):
         collector.collect(SCOPE, [4], SHARDS, [voter])
 
 
+def test_retired_only_group_binds_application_across_historical_copies(tmp_path):
+    live = replica(tmp_path, 4)
+    shutil.rmtree(live[1] / "group-12")
+    shutil.rmtree(live[1] / "data-apply-groups/group-12")
+    old = replica(tmp_path, 7, "07" * 16)
+    image = replica(tmp_path / "image", 7, "07" * 16)
+    placements = [
+        (live[1], SHARDS[1]),
+        (old[1], SHARDS[0]),
+        (old[1], SHARDS[1]),
+        (image[1], SHARDS[1]),
+    ]
+
+    def collect(app):
+        return collector.collect(
+            SCOPE,
+            [4],
+            [],
+            [live],
+            [old, image],
+            retired_members=[7],
+            disk_shards=[*placements, (image[1], Shard(12, app, 2))],
+        )
+
+    owner = SHARDS[0].wal_owner(7, SCOPE.encode().hex())
+    rows = collect(91)["copies"]
+    assert (
+        sum(row["format"] == "directory_key" and row["owner"] == owner for row in rows)
+        == 2
+    )
+    with pytest.raises(ValueError, match="retained QuePaxa placement"):
+        collect(99)
+
+
+@pytest.mark.parametrize("application,epoch", [(91, 3), (99, 1)])
+def test_retained_placement_must_match_active_lineage(tmp_path, application, epoch):
+    live = replica(tmp_path, 4)
+    old = replica(tmp_path, 7, "07" * 16)
+    retained = Shard(12, application, epoch)
+    (old[1] / "group-12/node-7-quepaxa-epoch-2").rename(
+        (old[1] / Shard.wal_path(12, 7, epoch)).parent
+    )
+    with pytest.raises(ValueError, match="retained QuePaxa placement"):
+        collector.collect(
+            SCOPE,
+            [4],
+            [],
+            [live],
+            [old],
+            retired_members=[7],
+            disk_shards=[
+                (live[1], SHARDS[0]),
+                (live[1], SHARDS[1]),
+                (old[1], retained),
+                (old[1], SHARDS[1]),
+            ],
+        )
+
+
 @pytest.mark.parametrize(
-    "fault", [None, "active", "wrong_application", "missing", "duplicate"]
+    "fault", [None, "active", "wrong_application", "missing", "duplicate", "same_epoch"]
 )
 def test_drained_replica_requires_matching_sealed_wal(tmp_path, fault):
     live = replica(tmp_path, 4)
+    successor = 2 if fault in ("same_epoch", "active") else 3
+    if successor != 2:
+        (live[1] / "group-12/node-4-quepaxa-epoch-2").rename(
+            (live[1] / Shard.wal_path(12, 4, successor)).parent
+        )
     retired = replica(tmp_path, 7, "07" * 16)
     disk = retired[1]
     predecessor = disk / "group-12/node-7-quepaxa-epoch-2"
@@ -367,9 +431,15 @@ def test_drained_replica_requires_matching_sealed_wal(tmp_path, fault):
         return collector.collect(
             SCOPE,
             [4, 7] if active else [4],
-            SHARDS,
+            [],
             [live, retired] if active else [live],
             [] if active else [retired],
+            disk_shards=[
+                (live[1], Shard(12, 91, successor)),
+                (live[1], SHARDS[1]),
+                (disk, SHARDS[0]),
+                (disk, SHARDS[1]),
+            ],
             retired_members=[] if active else [7],
             histories=[] if fault == "missing" else [(disk, app, "archive", pin)],
         )

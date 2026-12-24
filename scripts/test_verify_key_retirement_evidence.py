@@ -13719,6 +13719,40 @@ def test_named_voter_requires_unique_planned_node(voter_plan, node):
 
 
 @pytest.mark.parametrize(
+    "application,epoch,other_catalog,accepted",
+    [
+        (10, 1, False, True),
+        (10, 2, False, True),
+        (10, 3, False, False),
+        (11, 1, False, False),
+        (0, 1, False, False),
+        (11, 3, True, True),
+    ],
+)
+def test_fleet_matches_retained_wal_to_live_lineage(
+    voter_plan, application, epoch, other_catalog, accepted
+):
+    plan, _, _, _, publish, now = voter_plan
+    catalog = "61" * 32
+    _bind_live_owners(
+        voter_plan,
+        {f"live-{n}": f"quepaxa-wal/{catalog}/10/17/2/{n}" for n in (1, 2, 3)},
+    )
+    if other_catalog:
+        catalog = "62" * 32
+    _add_offline_scope(
+        voter_plan, owner=f"quepaxa-wal/{catalog}/{application}/17/{epoch}/4"
+    )
+    plan["voter_recovery"]["retained_directories"]["offline"] = ["live-1"]
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == (evidence.CLEAR if accepted else evidence.UNVERIFIED), (
+        result
+    )
+    if not accepted:
+        assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize(
     "change",
     ["incarnation", "application", "overflow", "zero_epoch", "version", "alias"],
 )

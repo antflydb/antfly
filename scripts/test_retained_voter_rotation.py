@@ -46,6 +46,8 @@ voter = test_rewrap_stopped_voter.voter
         "alias",
         "missing_journal",
         "missing_primary",
+        "orphan_image",
+        "other_import",
         "missing_controls",
         "changed_control",
         "removed_control",
@@ -82,7 +84,12 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
     pins = plan["retained_wal_controls"] = {}
     group = "group-51"
     frozen = group + "/table-db.frozen-import-" + "a" * 64
-    image = frozen + ".generation-images/" + "b" * 64
+    image_parent = (
+        group + "/table-db.frozen-import-" + "d" * 64
+        if fault == "other_import"
+        else frozen
+    )
+    image = image_parent + ".generation-images/" + "b" * 64
     archive = group + "/table-db/frozen-archive-" + "c" * 64
     archive = {
         "unknown_group": archive.replace(group, "group-50"),
@@ -96,6 +103,8 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
         backend = "quepaxa" if backend == "raft" else "raft"
     owners = table_owners(backend, plan["root_id"], 51, frozen=True)
     for name in (frozen, frozen + "/change_journal", image, archive):
+        if fault == "orphan_image" and name in (frozen, frozen + "/change_journal"):
+            continue
         journal = name.endswith("/change_journal")
         if (fault == "missing_journal" and journal) or (
             fault == "missing_primary" and name == frozen
@@ -158,7 +167,8 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
         del plan["retained_wal_controls"]
     elif fault == "changed_control":
         pins[frozen]["wal_current"] = "f" * 64
-    roots.append(str(voter.root / frozen))
+    if fault != "orphan_image":
+        roots.append(str(voter.root / frozen))
     if fault != "missing_root":
         roots.append(str(voter.root / image))
     if fault == "missing_envelope":

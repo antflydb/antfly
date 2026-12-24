@@ -175,6 +175,13 @@ def _retained_owners(plan):
                 raise ValueError("incomplete frozen voter pair")
         elif journal or not frozen_checkpoint(primary):
             raise ValueError("unexpected retained voter role")
+        elif primary.parent.name.endswith(".generation-images"):
+            # Match the stopped-voter walk: an image belongs to one frozen
+            # import, whose primary and change journal have separate keys.
+            # Installed frozen-archive copies instead live under table-db.
+            source = primary.parent.with_suffix("")
+            if str(source) not in retained:
+                raise ValueError("retained generation image lacks its frozen import")
         if group not in frozen:
             frozen[group] = table_owners(
                 plan["backend"], plan["root_id"], group, frozen=True

@@ -2170,6 +2170,10 @@ def match_voter_recovery(
     for entry, _, scan in reports.values():
         if entry["audit"] == LOCAL:
             owners.check_predecessors(scan.envelope_bindings)
+    for scope, refs in retained.items():
+        scan = reports[scope][2]
+        for ref in refs:
+            owners.check_retained_wal(scan.directory_owners[ref])
     result = {
         "status": PROGRESS if progress else "verified",
         "voter_count": len(planned),

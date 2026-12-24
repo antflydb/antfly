@@ -25,7 +25,7 @@ import subprocess
 from collect_vector_inventory import ReplicaIndexes
 from recovery import replica_envelopes
 from recovery.evidence import validate_data_root, unique_fields
-from recovery.quepaxa import Shard, data_directories
+from recovery.quepaxa import DataLineage, Shard, data_directories
 from recovery.quepaxa_history import history_targets
 from recovery.quepaxa_inventory import collect_replicas
 
@@ -59,22 +59,33 @@ def collect(
         raise ValueError("expected placements for exactly the declared disks")
     # Historical copies can precede a membership change. Live replicas of
     # one group must agree on both the application and the active epoch.
-    live = {}
+    lineage = DataLineage()
     for _, path, *_ in voters:
         for shard in shards or placements[Path(path).absolute()]:
-            if live.setdefault(shard.group, shard) != shard:
-                raise ValueError("inconsistent live QuePaxa placements")
+            lineage.live(incarnation, shard.group, shard.application, shard.epoch)
+    for _, path, *_ in retained:
+        for shard in shards or placements[Path(path).absolute()]:
+            lineage.retained(incarnation, shard.group, shard.application, shard.epoch)
     archives = {}
     for path, application, profile, pin in histories:
         root = Path(path).absolute()
         if root not in disks:
             raise ValueError("history references an undeclared disk")
         archives.setdefault(root, []).append((application, profile, pin))
-    retained_roots = {Path(entry[1]).absolute() for entry in retained}
 
     def targets(node, scope, root, root_id, wal, data, primary):
         profiles = {"wal": wal, "data": data, "primary": primary}
-        history = list(history_targets(node, scope, archives.get(root, ())))
+        pins = archives.get(root, ())
+        history = list(history_targets(node, scope, pins))
+        for application, _, pin in pins:
+            ready = pin["ready"]
+            lineage.retained(
+                incarnation,
+                ready["group"],
+                application,
+                ready["predecessor_epoch"],
+                sealed=True,
+            )
         # A drained voter replaces its original WAL with a sealed archive.
         # An outage leaves that WAL intact. Require exact owner agreement
         # and account for every envelope in either case.
@@ -83,10 +94,6 @@ def collect(
             node, scope, root_id, shards or placements[root]
         ):
             if target.role == "wal" and target.owner in sealed:
-                if root not in retained_roots:
-                    raise ValueError(
-                        "active QuePaxa WAL cannot be a sealed predecessor"
-                    )
                 continue
             yield target.path, target, profiles[target.role]
         yield from history

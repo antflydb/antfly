@@ -639,6 +639,12 @@ After a cold restart, the recovered QuePaxa WAL must use the same
 application and a later epoch than every sealed predecessor for that
 group. A stopped disk captured during cutover may still contain the old
 WAL. Keep it in the retained inventory until separately retired.
+The QuePaxa data collector and the fleet voter recovery verifier compare
+each retained data WAL with the serving placement for the same catalog
+incarnation and group. An unsealed outage copy can share the live epoch
+or come from an earlier epoch. A newer copy or a different application
+blocks clearance. Groups present only on retained disks must still agree
+on the application.
 
 For a manifest with either `snapshot` or `handoff`, include `transfer_scope`
 (32 lowercase hex digits) and `snapshot_index` in `quepaxa_history`. Pin

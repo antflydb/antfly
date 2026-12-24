@@ -28,6 +28,7 @@ from .quepaxa import (
     CATALOG_APP,
     CATALOG_GROUP,
     CATALOG_STORES,
+    DataLineage,
     Shard,
     metadata_role,
 )
@@ -637,13 +638,36 @@ def _retained_table_role(directory):
     return None
 
 
+def _quepaxa_owner(owner):
+    parts = owner.split("/")
+    # Match replica_protection.QuePaxa.encode, including arbitrary
+    # agent groups and the opaque ordered log with application zero.
+    if (
+        len(parts) != 6
+        or not re.fullmatch(r"[0-9a-f]{64}", parts[1])
+        or not all(
+            re.fullmatch(r"0|[1-9][0-9]{0,19}", part) and int(part) < 2**64
+            for part in parts[2:]
+        )
+    ):
+        raise ValueError("invalid QuePaxa directory owner")
+    incarnation = parts[1]
+    application, group, epoch, node = map(int, parts[2:])
+    if not group or not epoch or not node:
+        raise ValueError("invalid QuePaxa consensus identity")
+    role = parts[0].removeprefix("quepaxa-")
+    if group == CATALOG_GROUP and application != CATALOG_APP:
+        raise ValueError("invalid QuePaxa catalog application")
+    return incarnation, application, group, epoch, node, role
+
+
 class LiveReplicaOwners:
     """Join the approved rollout to the pinned directory owners across scopes."""
 
     def __init__(self):
         self.roles = set()
         self.groups = {}
-        self._catalog_groups = {}
+        self._lineage = DataLineage()
         self.roots = set()
         self.replica_directories = set()
         self.backends = {}
@@ -730,9 +754,16 @@ class LiveReplicaOwners:
             if not isinstance(key, tuple) or key[0] != "quepaxa_predecessor":
                 continue
             _, catalog, group, epoch = key
-            live = self._catalog_groups.get((catalog, int(group)))
-            if live is not None and (live[0] != int(value[0]) or live[1] <= int(epoch)):
-                raise ValueError("live QuePaxa group disagrees with sealed history")
+            self._lineage.retained(
+                catalog, int(group), int(value[0]), int(epoch), sealed=True
+            )
+
+    def check_retained_wal(self, owner):
+        if not owner.startswith("quepaxa-wal/"):
+            return
+        catalog, application, group, epoch, _, _ = _quepaxa_owner(owner)
+        if group < 2**63 and application != AGENT_APP:
+            self._lineage.retained(catalog, group, application, epoch)
 
     def _bind_backend(self, cluster, group, backend):
         if self.backends.setdefault((cluster, group), backend) != backend:
@@ -968,36 +999,14 @@ class LiveReplicaOwners:
             group, node = int(raft[2]), int(raft[3])
             role = "wal"
         elif owner.startswith(("quepaxa-wal/", "quepaxa-metadata/")):
-            parts = owner.split("/")
-            # Match replica_protection.QuePaxa.encode, including arbitrary
-            # agent groups and the opaque ordered log with application zero.
-            if (
-                len(parts) != 6
-                or not re.fullmatch(r"[0-9a-f]{64}", parts[1])
-                or not all(
-                    re.fullmatch(r"0|[1-9][0-9]{0,19}", part) and int(part) < 2**64
-                    for part in parts[2:]
-                )
-            ):
-                raise ValueError("invalid QuePaxa directory owner")
-            incarnation = parts[1]
-            application, group, epoch, node = map(int, parts[2:])
-            if not group or not epoch or not node:
-                raise ValueError("invalid QuePaxa consensus identity")
-            role = parts[0].removeprefix("quepaxa-")
-            if group == CATALOG_GROUP and application != CATALOG_APP:
-                raise ValueError("invalid QuePaxa catalog application")
+            incarnation, application, group, epoch, node, role = _quepaxa_owner(owner)
             # Agent groups have their own incarnation. Compare live members
             # within a group, and bind each projection to its local WAL epoch.
             config = (incarnation, application, epoch)
             if self.groups.setdefault((cluster, group), config) != config:
                 raise ValueError("mixed live QuePaxa group configurations")
             if group < 2**63 and application != AGENT_APP:
-                live = self._catalog_groups.setdefault(
-                    (incarnation, group), (application, epoch)
-                )
-                if live != (application, epoch):
-                    raise ValueError("mixed live QuePaxa catalog placements")
+                self._lineage.live(incarnation, group, application, epoch)
         else:
             if owner.startswith("antfly/data-raft/wal/"):
                 raise ValueError("unsupported Raft WAL owner version")
