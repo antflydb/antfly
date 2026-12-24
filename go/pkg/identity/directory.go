@@ -650,9 +650,13 @@ func decodePatch(r *http.Request) ([]operation, error) {
 
 func memberOp(o operation) (op string, members []Member, clear bool, err error) {
 	op = strings.ToLower(o.Op)
-	if op == "remove" && strings.HasPrefix(o.Path, "members[value eq ") && strings.HasSuffix(o.Path, "]") {
-		id, e := strconv.Unquote(o.Path[len("members[value eq ") : len(o.Path)-1])
-		if e != nil {
+	if path, filter, found := strings.Cut(strings.TrimSpace(o.Path), "["); op == "remove" && found {
+		expression, closed := strings.CutSuffix(filter, "]")
+		if !closed || !strings.EqualFold(path, "members") {
+			return "", nil, false, ErrInvalid
+		}
+		field, id, present, e := equalityFilter(expression, true)
+		if e != nil || !present || !strings.EqualFold(field, "value") || id == "" {
 			return "", nil, false, ErrInvalid
 		}
 		return op, []Member{{Value: id}}, false, nil

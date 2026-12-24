@@ -38,6 +38,12 @@ func ValidateLogin(id *oidc.IDToken, nonce, clientID, access string) error {
 // EqualityFilter decodes a single SCIM equality expression. Each resource
 // handler decides which attributes are searchable.
 func EqualityFilter(expression string) (string, string, bool, error) {
+	return equalityFilter(expression, false)
+}
+
+// Filtered membership paths require a JSON string for the opaque member ID.
+// Top-level filters also accept unquoted literals such as active eq true.
+func equalityFilter(expression string, requireString bool) (string, string, bool, error) {
 	expression = strings.TrimSpace(expression)
 	if expression == "" {
 		return "", "", false, nil
@@ -65,7 +71,7 @@ func EqualityFilter(expression string) (string, string, bool, error) {
 		}
 		return attribute, value, true, nil
 	}
-	if strings.IndexFunc(expression, unicode.IsSpace) >= 0 || strings.Contains(expression, "\"") {
+	if requireString || strings.IndexFunc(expression, unicode.IsSpace) >= 0 || strings.Contains(expression, "\"") {
 		return "", "", false, invalid
 	}
 	return attribute, expression, true, nil

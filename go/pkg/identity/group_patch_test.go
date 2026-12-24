@@ -48,6 +48,34 @@ func TestSCIMDuplicateRosterWriteIsAtomic(t *testing.T) {
 	}
 }
 
+func TestSCIMMemberPathUsesCaseInsensitiveFilterAndExactID(t *testing.T) {
+	d, request := scimFixture(t)
+	uid := request("POST", "Users", `{"externalId":"u","userName":"alice"}`, 201)["id"].(string)
+	gid := request("POST", "Groups", fmt.Sprintf(`{"externalId":"g","displayName":"Readers","members":[{"value":%q}]}`, uid), 201)["id"].(string)
+	for _, path := range []string{`members[display eq "a"]`, `members[value ne "a"]`, `members[value eq a]`, `members[value eq ""]`, `members[value eq "a"`, `members[value eq "a" or value eq "b"]`} {
+		w := patchGroup(t, d, gid, "", fmt.Sprintf(`{"op":"remove","path":%q}`, path))
+		if w.Code != 400 {
+			t.Fatalf("invalid path %q returned %d", path, w.Code)
+		}
+	}
+	raw, err := json.Marshal(fmt.Sprintf(`MeMbers[VaLuE  EQ  %q]`, uid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := patchGroup(t, d, gid, "", fmt.Sprintf(`{"op":"REMOVE","path":%s}`, raw))
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	group, _, err := d.Read(t.Context(), Groups, gid)
+	if err != nil || len(group.Members) != 0 {
+		t.Fatal(group, err)
+	}
+	delta, _, err := membershipDelta([]operation{{"remove", `members[VALUE EQ "AbC\/x  Y"]`, nil}})
+	if err != nil || !slices.Equal(delta.Remove, []string{"AbC/x  Y"}) {
+		t.Fatal(delta, err)
+	}
+}
+
 func TestLegacyDuplicateMembersRemoved(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "directory")
 	g := Resource{ID: "g", External: "eng", Display: "Eng", Members: []Member{{"a"}, {"b"}, {"a"}, {"b"}}}

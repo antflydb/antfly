@@ -2268,7 +2268,12 @@ pub const TableVisibility = enum {
 pub const AuthenticatedIdentity = struct {
     pub fn oauthCurrent(self: *const AuthenticatedIdentity) bool {
         const o = self.oauth_policy orelse return true;
-        return @import("antfly_platform").time.realtimeNs() / std.time.ns_per_s < o.expires and o.manager.authorization_revision.load(.acquire) == o.revision and (if (o.binding) |binding| binding.current() else true);
+        // A managed read may wait for Raft. Check the local policy and
+        // expiration again after the wait, without holding the manager lock.
+        const clock = @import("antfly_platform").time;
+        if (clock.realtimeNs() / std.time.ns_per_s >= o.expires or o.manager.authorization_revision.load(.acquire) != o.revision) return false;
+        const binding = o.binding orelse return true;
+        return binding.current() and o.manager.authorization_revision.load(.acquire) == o.revision and clock.realtimeNs() / std.time.ns_per_s < o.expires;
     }
     const Destination = struct {
         provider: stored_destination_authorization.External,
@@ -10162,62 +10167,26 @@ pub const ApiHttpServer = struct {
             error.StaleAuthorization => error.StaleAuthorization,
             else => error.Unauthorized,
         };
-        var lease = try manager.acquireSnapshotLease();
-        defer lease.release();
-        const revision = manager.authorization_revision.load(.acquire);
-        var roles: std.ArrayList([]const u8) = .empty;
-        var permissions: std.ArrayList(usermgr.Permission) = .empty;
-        defer {
-            for (permissions.items) |*perm| perm.deinit(manager.alloc);
-        }
-        var filters: std.ArrayList(usermgr.RowFilterEntry) = .empty;
-        defer {
-            for (filters.items) |*f| f.deinit(manager.alloc);
-        }
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        for (verified.roles) |role| {
-            if (!(try seen.getOrPut(a, role)).found_existing) try roles.append(a, role);
-            const parents = try manager.getRolesForSubject(role);
-            defer freeOwnedStrings(manager.alloc, parents);
-            for (parents) |parent| {
-                if (!std.mem.startsWith(u8, parent, "role:") and !std.mem.startsWith(u8, parent, "group:")) return error.Unauthorized;
-                const name = try a.dupe(u8, parent);
-                if (!(try seen.getOrPut(a, name)).found_existing) try roles.append(a, name);
-            }
-            const grants = try manager.getPermissionsForSubject(role);
-            permissions.appendSlice(a, grants) catch |err| {
-                freePermissions(manager.alloc, grants);
-                return err;
-            };
-            manager.alloc.free(grants);
-        }
-        // Include every inherited filter, even when several restrict one table.
-        for (roles.items) |role| {
-            if (manager.users.contains(role)) return error.Unauthorized;
+        const graph = try manager.acquireMappedPolicy(verified.username, verified.roles);
+        defer graph.release();
+        var policy = try graph.resolve(a, verified.roles);
+        for (policy.roles) |role| {
             for (verifier.role_index.tableGrants(role)) |grant| {
-                try permissions.ensureUnusedCapacity(a, 1);
-                permissions.appendAssumeCapacity(try usermgr.Permission.initOwned(manager.alloc, .table, grant.table, switch (grant.operation) {
+                try policy.permissions.append(a, try usermgr.Permission.initOwned(a, .table, grant.table, switch (grant.operation) {
                     .read => .read,
                     .write => .write,
                 }));
             }
-            const entries = try manager.listSubjectRowFilters(role);
-            filters.appendSlice(a, entries) catch |err| {
-                freeRowFilters(manager.alloc, entries);
-                return err;
-            };
-            manager.alloc.free(entries);
         }
-        if (permissions.items.len == 0) return error.Unauthorized;
-        if (manager.users.contains(verified.username)) return error.Unauthorized;
-        var identity = try cloneAuthenticatedIdentity(self.alloc, verified.username, verified.credential, permissions.items, filters.items, verified.metadata, roles.items);
-        identity.oauth_policy = .{ .binding = binding, .manager = manager, .revision = revision, .expires = verified.expires };
+        if (policy.permissions.items.len == 0) return error.Unauthorized;
+        var identity = try cloneAuthenticatedIdentity(self.alloc, verified.username, verified.credential, policy.permissions.items, policy.filters, verified.metadata, policy.roles);
+        identity.oauth_policy = .{ .binding = binding, .manager = manager, .revision = graph.revision, .expires = verified.expires };
         if (!identity.oauthCurrent()) {
             identity.deinit(self.alloc);
             return error.Unauthorized;
         }
         _ = verifier.cache.accepted.fetchAdd(1, .monotonic);
-        return .{ .identity = identity, .expires = verified.expires, .revision = revision };
+        return .{ .identity = identity, .expires = verified.expires, .revision = graph.revision };
     }
 
     fn authenticateCredential(self: *ApiHttpServer, request: AuthenticatedRequest) !AuthenticatedIdentity {

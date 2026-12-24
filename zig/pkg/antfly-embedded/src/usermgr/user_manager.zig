@@ -530,11 +530,15 @@ pub const UserManager = struct {
     // Local to this manager. Publish under the same lock as every credential
     // or policy write, including a multi-step write that fails partway through.
     authorization_revision: std.atomic.Value(u64) = .init(1),
+    mapped_policy: ?*MappedPolicy = null,
     lifecycle_hook: ?AuthLifecycleHook = null,
 
     fn finishAuthorizationWrite(self: *UserManager, io: std.Io) void {
+        const retired = self.mapped_policy;
+        self.mapped_policy = null;
         _ = self.authorization_revision.fetchAdd(1, .release);
         self.mutation_mutex.unlock(io);
+        if (retired) |graph| graph.release();
     }
 
     pub fn setLifecycleHook(self: *UserManager, hook: ?AuthLifecycleHook) void {
@@ -627,6 +631,7 @@ pub const UserManager = struct {
     }
 
     pub fn deinit(self: *UserManager) void {
+        if (self.mapped_policy) |graph| graph.release();
         self.enforcer.deinit();
         var it = self.users.iterator();
         while (it.next()) |entry| {
@@ -759,6 +764,122 @@ pub const UserManager = struct {
         const key = try self.alloc.dupe(u8, username);
         errdefer self.alloc.free(key);
         if (try self.user_instances.fetchPut(self.alloc, key, instance_id) != null) self.alloc.free(key);
+    }
+
+    // One immutable graph per published local policy. Keep the cache's
+    // reference separate from in-flight readers, which can outlive a write.
+    // All strings are owned by the graph, never by the mutable enforcer.
+    pub const MappedPolicy = struct {
+        const Name = []const u8;
+        const Node = struct {
+            parents: std.ArrayList(Name) = .empty,
+            permissions: std.ArrayList(Permission) = .empty,
+            filters: std.ArrayList(RowFilterEntry) = .empty,
+            invalid: bool = false,
+        };
+
+        refs: std.atomic.Value(usize) = .init(1),
+        arena: std.heap.ArenaAllocator,
+        subjects: std.StringHashMapUnmanaged(Node) = .empty,
+        revision: u64,
+
+        fn roleName(name: Name) bool {
+            return std.mem.startsWith(u8, name, "role:") or std.mem.startsWith(u8, name, "group:");
+        }
+
+        fn build(manager: *UserManager, revision: u64) !*MappedPolicy {
+            const graph = try manager.alloc.create(MappedPolicy);
+            graph.* = .{ .arena = .init(manager.alloc), .revision = revision };
+            errdefer graph.release();
+            const a = graph.arena.allocator();
+            for (manager.enforcer.policies.items) |rule| {
+                const fields = rule.fields;
+                if (fields.len == 0 or !roleName(fields[0])) continue;
+                const entry = try graph.subjects.getOrPut(a, fields[0]);
+                if (!entry.found_existing) {
+                    entry.key_ptr.* = try a.dupe(u8, fields[0]);
+                    entry.value_ptr.* = .{};
+                }
+                const node = entry.value_ptr;
+                if (std.mem.eql(u8, rule.ptype, "g") and fields.len >= 2) {
+                    // An invalid edge rejects only traversals that reach it.
+                    // Roots are checked against local users at acquisition.
+                    if (!roleName(fields[1]) or manager.users.contains(fields[1])) {
+                        node.invalid = true;
+                        continue;
+                    }
+                    try node.parents.append(a, try a.dupe(u8, fields[1]));
+                } else if (std.mem.eql(u8, rule.ptype, "p") and fields.len >= 4) {
+                    const resource = ResourceType.fromSlice(fields[1]) catch {
+                        node.invalid = true;
+                        continue;
+                    };
+                    const action = PermissionType.fromSlice(fields[3]) catch {
+                        node.invalid = true;
+                        continue;
+                    };
+                    try node.permissions.append(a, try Permission.initOwned(a, resource, fields[2], action));
+                } else if (std.mem.eql(u8, rule.ptype, "p2") and fields.len >= 3) {
+                    try node.filters.append(a, try RowFilterEntry.initOwned(a, fields[1], fields[2]));
+                }
+            }
+            return graph;
+        }
+
+        pub fn release(self: *MappedPolicy) void {
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            const alloc = self.arena.child_allocator;
+            self.arena.deinit();
+            alloc.destroy(self);
+        }
+
+        pub const Resolution = struct {
+            roles: []const Name,
+            permissions: std.ArrayList(Permission),
+            filters: []const RowFilterEntry,
+        };
+
+        // Scratch slices borrow graph and root strings until the caller
+        // clones the admitted identity. Visit shared ancestors only once,
+        // retaining the original breadth-first order for each mapped root.
+        pub fn resolve(self: *const MappedPolicy, a: Allocator, roots: []const Name) !Resolution {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var roles: std.ArrayList(Name) = .empty;
+            var permissions: std.ArrayList(Permission) = .empty;
+            var filters: std.ArrayList(RowFilterEntry) = .empty;
+            try seen.ensureTotalCapacity(a, @intCast(roots.len));
+            try roles.ensureTotalCapacity(a, roots.len);
+            for (roots) |root| {
+                if ((try seen.getOrPut(a, root)).found_existing) continue;
+                var next = roles.items.len;
+                try roles.append(a, root);
+                while (next < roles.items.len) : (next += 1) {
+                    const node = self.subjects.getPtr(roles.items[next]) orelse continue;
+                    if (node.invalid) return error.Unauthorized;
+                    try permissions.appendSlice(a, node.permissions.items);
+                    try filters.appendSlice(a, node.filters.items);
+                    for (node.parents.items) |parent| {
+                        if (!(try seen.getOrPut(a, parent)).found_existing) try roles.append(a, parent);
+                    }
+                }
+            }
+            return .{ .roles = roles.items, .permissions = permissions, .filters = filters.items };
+        }
+    };
+
+    pub fn acquireMappedPolicy(self: *UserManager, username: []const u8, roots: []const []const u8) !*MappedPolicy {
+        var lease = try self.acquireSnapshotLease();
+        defer lease.release();
+        if (self.users.contains(username)) return error.Unauthorized;
+        for (roots) |root| {
+            if (!MappedPolicy.roleName(root) or self.users.contains(root)) return error.Unauthorized;
+        }
+        const revision = self.authorization_revision.load(.acquire);
+        if (self.mapped_policy == null) self.mapped_policy = try MappedPolicy.build(self, revision);
+        const graph = self.mapped_policy.?;
+        std.debug.assert(graph.revision == revision);
+        _ = graph.refs.fetchAdd(1, .monotonic);
+        return graph;
     }
 
     /// Scoped authority snapshot. Readers that need credentials and policies
@@ -2665,6 +2786,56 @@ test "usermgr permissions and row filters mirror go semantics" {
 
     try manager.removePermissionFromUser("bob", "docs", .table);
     try std.testing.expect(!(try manager.enforce("bob", .table, "docs", .read)));
+}
+
+test "usermgr mapped policy snapshots traverse shared roles once and survive concurrent writes" {
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var adapter = casbin.MemoryAdapter.init(a);
+    defer adapter.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, adapter.iface()));
+    defer manager.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    try manager.addRoleToSubject("role:a", "group:shared");
+    try manager.addRoleToSubject("role:b", "group:shared");
+    try manager.addRoleToSubject("group:shared", "role:a");
+    try manager.addRoleToSubject("role:other", "local-user");
+    try manager.addPermissionToSubject("group:shared", try Permission.initOwned(scratch, .table, "docs", .read));
+    try manager.setSubjectRowFilter("group:shared", "docs", "{\"tenant\":1}");
+    try manager.setSubjectRowFilter("role:b", "docs", "{\"region\":2}");
+    const roots = &[_][]const u8{ "role:a", "role:b", "role:a" };
+    const old = try manager.acquireMappedPolicy("oauth:subject", roots);
+    defer old.release();
+    const same = try manager.acquireMappedPolicy("oauth:subject", roots);
+    defer same.release();
+    try std.testing.expect(old == same);
+    try std.testing.expectError(error.Unauthorized, old.resolve(scratch, &.{"role:other"}));
+    try std.testing.expectError(error.Unauthorized, manager.acquireMappedPolicy("oauth:subject", &.{"local-user"}));
+    // The reader owns a reference, not the mutation mutex or live policy
+    // strings. Removing the edges and filter must not change this snapshot.
+    try manager.removeRoleFromSubject("role:a", "group:shared");
+    try manager.removeRoleFromSubject("role:b", "group:shared");
+    try manager.setSubjectRowFilter("group:shared", "docs", "{\"tenant\":3}");
+    const current = try manager.acquireMappedPolicy("oauth:subject", roots);
+    defer current.release();
+    try std.testing.expect(old.revision != current.revision);
+    try std.testing.expectEqual(manager.authorization_revision.load(.acquire), current.revision);
+    const original = try old.resolve(scratch, roots);
+    try std.testing.expectEqual(3, original.roles.len);
+    try std.testing.expectEqualStrings("group:shared", original.roles[1]);
+    try std.testing.expectEqual(1, original.permissions.items.len);
+    try std.testing.expectEqualStrings("docs", original.permissions.items[0].resource);
+    try std.testing.expectEqual(2, original.filters.len);
+    try std.testing.expectEqualStrings("{\"tenant\":1}", original.filters[0].filter);
+    const next = try current.resolve(scratch, roots);
+    try std.testing.expectEqual(2, next.roles.len);
+    try std.testing.expectEqual(0, next.permissions.items.len);
+    try std.testing.expectEqual(1, next.filters.len);
+    try std.testing.expectEqualStrings("{\"region\":2}", next.filters[0].filter);
 }
 
 test "usermgr roles inherit permissions and row filters" {
