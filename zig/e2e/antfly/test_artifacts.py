@@ -117,6 +117,18 @@ def _semantic_embedding_producer(*, model: str, endpoint: str) -> dict:
     }
 
 
+def _artifact_poll_get(api, cluster, path, observation):
+    """One GET within the caller's deadline. A missed poll is never progress."""
+    try:
+        return api._request("GET", path)
+    except (requests.ConnectionError, requests.Timeout) as exc:
+        if cluster is None:
+            raise
+        cluster.assert_processes_alive()
+        observation["transport_error"] = str(exc)
+        return None
+
+
 def _manifest_ready(api, table_name: str, doc_key: str) -> dict | None:
     try:
         manifest = api.get(
@@ -3412,7 +3424,16 @@ def _assert_artifact_chunk_embeddings(
 
     def complete_publication():
         nonlocal high_water, last_advance
-        detail = stateful_api.get_index(table_name, index_name)
+        response = _artifact_poll_get(
+            stateful_api,
+            cluster,
+            f"/tables/{table_name}/indexes/{index_name}",
+            last_observation,
+        )
+        if response is None:
+            return None
+        response.raise_for_status()
+        detail = response.json()
         last_observation["detail"] = detail
         status = detail.get("status", {})
         if cluster is not None:
@@ -3961,21 +3982,16 @@ def _assert_repair_clears_debt(stateful_api, cluster=None):
     stateful_api.batch_write(table, inserts={"broken": document}, sync_level="write")
     artifact_path = _document_artifact_path(table, "broken", DOCUMENT_UNITS_ARTIFACT)
 
-    last_manifest = None
+    last_manifest = {}
 
     def failed_manifest():
-        nonlocal last_manifest
-        try:
-            response = stateful_api._request("GET", artifact_path + "?detail=raw")
-        except (requests.ConnectionError, requests.Timeout) as exc:
-            # A failed gateway GET supplies no evidence about the worker's
-            # fetch. Only the persisted manifest can prove ConnectionRefused.
-            if cluster is None:
-                raise
-            cluster.assert_processes_alive()
-            last_manifest = {"transport_error": str(exc)}
+        # Only a persisted manifest can prove the worker's ConnectionRefused.
+        response = _artifact_poll_get(
+            stateful_api, cluster, artifact_path + "?detail=raw", last_manifest
+        )
+        if response is None:
             return None
-        last_manifest = {"status": response.status_code, "body": response.text[:12000]}
+        last_manifest.update(status=response.status_code, body=response.text[:12000])
         assert response.status_code in (200, 404, 503), response.text
         if response.status_code != 200:
             return None
