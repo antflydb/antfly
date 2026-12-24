@@ -1594,6 +1594,32 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+On December 24 the stripped Debug build with the bounded Raft checkpoint
+change passed the [history pressure workload](../../e2e/antfly/test_changefeed_cluster.py)
+on both engines. Each run wrote 29 documents of 9 MiB, verified rejection
+of the expired changefeed cursor, killed all three data voters and checked
+all 29 ordinal fields through another gateway with read-index consistency.
+A lost write reply requires reconciliation by reading the marker. The
+fixture never resubmits an ambiguous write.
+
+The [Raft WAL](../../pkg/antfly/src/raft/storage/wal_replica_state.zig)
+keeps durable deltas when the retained entries exceed the 63 MiB budget
+for a routine fold. This avoids a single checkpoint mutation larger than
+the LSM commit limit, including at shutdown. Recovery may have to replay
+more deltas until snapshot compaction advances the retained prefix.
+Required snapshot publication still uses its own admission checks.
+
+The [tenant outage workload](../../e2e/antfly/test_tenant_failover.py)
+orders results by cosine similarity. Its QuePaxa fixture uses
+[replicated ranked SQL activation](../../../docs/design/tenant-placement-controller.md#replicated-ranked-sql-activation)
+before taking the catalog and data owners offline. Without activation the
+live compatibility check needs every catalog voter and refuses ranked
+reads during the outage. Three activated runs passed with maximum gaps
+between successful probes of 1.54, 1.42 and 1.36 seconds respectively
+(rounded up to hundredths). Each surviving ingress checked both an
+authorized read and a denied one. The fixture checks the activation
+epoch again after rejoin. These are local correctness runs.
+
 The [December 21 indexed restore build](../../bench/consensus/README.md#indexed-restore-follow-up-on-macos-arm64-december-21)
 passed 16 matched performance trials, both rolling restarts from
 `21bcb8676e` and nine [backup and recovery cases](../../e2e/antfly/test_backup_restore.py).
