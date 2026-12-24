@@ -1500,6 +1500,12 @@ transfer and each run footer in one pass. It does not replay the inner
 tables or independently decrypt every sorted-run page. Regenerate old
 receipts before running a cipher audit.
 
+When any live Raft WAL has snapshots, pin the deployment's
+`raft_snapshot_transfer_scopes` in its local scope before planning rolling
+recovery. Include all snapshots in that WAL's own inventory. A separate
+audit cannot add a snapshot to a physical voter tree that omitted it.
+An outer-only audit cannot authorize a rolling restart.
+
 Rolling recovery binds each ordinary snapshot under the live WAL's sibling
 `snapshots/` tree to that voter, including names below `retained/`. The
 `voter_key_index` records the WAL reference plus the snapshot's
@@ -1507,7 +1513,11 @@ Rolling recovery binds each ordinary snapshot under the live WAL's sibling
 identifies the outer key. Each inner role remains visible even when several
 roles share a key. Before stopping any voter, the verifier checks every
 voter's approved keyring against its own inventory. Detached copies still
-count toward retirement but add no local restart requirement.
+count toward retirement but add no local restart requirement. The final
+rolling dependency manifest includes the same `voter_key_index` as the
+completed checkpoint. Use the scope ID and reference to look up each
+resource. A snapshot entry records a key requirement. Installation of
+a specific snapshot requires separate evidence.
 
 For a retained managed Raft snapshot file, run
 `antfly storage verify-raft-cohort-snapshot SNAPSHOT OWNER WAL_KEYRING TRANSFER_KEYRING GROUP TERM INDEX DONOR COHORT SCOPE`.

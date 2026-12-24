@@ -805,6 +805,34 @@ def directory_envelope_members(
     return envelopes, required, generations, snapshot_files
 
 
+class RaftSnapshotIndex:
+    """Join declared snapshot locations to WAL coverage across local audits."""
+
+    def __init__(self):
+        self.by_wal = {}
+        self.locations = {}
+
+    def register(self, base, item):
+        if item["format"] != "raft_snapshot":
+            return
+        path = Path(os.path.abspath(base / item["path"]))
+        directory = (
+            path.parent.parent if path.parent.name == "retained" else path.parent
+        )
+        if directory.name == "snapshots":
+            self.locations.setdefault(directory, set()).add(item["ref"])
+
+    def validate(self, scope, paths, base, locations):
+        for ref, path in paths.items():
+            envelope = base / path
+            if envelope.parts[-3:] != ("raft-log", "state-wal", "directory.key"):
+                continue
+            directory = envelope.parents[2] / "snapshots"
+            expected = {(scope, row["ref"]) for row in self.by_wal.get(ref, ())}
+            if locations.get(directory, set()) != expected:
+                raise ValueError("Raft snapshot outside its voter WAL audit")
+
+
 def raft_snapshot_members(root, copies, inventory_dir, *, by_wal=None):
     """Bind physical snapshot paths to the ordinary voter WAL owner."""
     root = Path(os.path.abspath(root))

@@ -2900,7 +2900,10 @@ def test_rolling_restart_binds_frozen_keys_without_rotation_plan(
     )
 
 
-@pytest.mark.parametrize("directory", ["active", "retained", "nested", "detached"])
+@pytest.mark.parametrize(
+    "directory",
+    ["active", "retained", "nested", "detached", "split_scope", "outer_only"],
+)
 def test_rolling_restart_requires_raft_snapshot_keys(
     voter_plan, rolling_plan, tmp_path, directory
 ):
@@ -2961,6 +2964,33 @@ def test_rolling_restart_requires_raft_snapshot_keys(
                 envelope_count=1,
             )
         )
+    if directory == "split_scope":
+        # A second inventory claims an additional snapshot in the first
+        # inventory's empty voter tree. Both reports are independently pinned.
+        local["directory_envelope_coverage"][0]["raft_snapshot_refs"] = []
+        offline = _add_offline_scope(voter_plan)
+        recovery["retained_directories"]["offline"] = ["live-1"]
+        other = next(s for s in plan["scopes"] if s["id"] == "offline")
+        other_file = tmp_path / other["inventory"]
+        other_items = json.loads(other_file.read_bytes())
+        other_items["copies"].append(items["copies"].pop())
+        offline["copies"].append(local["copies"].pop())
+        other_file.write_text(json.dumps(other_items))
+        other["inventory_sha256"] = offline["inventory_sha256"] = hashlib.sha256(
+            other_file.read_bytes()
+        ).hexdigest()
+        inventory.write_text(json.dumps(items))
+    if directory == "outer_only":
+        del items["copies"][-1]["transfer_scope"]
+        for field in (
+            "transfer_scope",
+            "payload_key_id",
+            "primary_key_id",
+            "frozen_key_id",
+            "witness_key_id",
+        ):
+            del local["copies"][-1][field]
+        inventory.write_text(json.dumps(items))
     _bind_live_owners(voter_plan, {})
     plan["require_audit_pins"] = True
     publish(document)
@@ -2970,9 +3000,32 @@ def test_rolling_restart_requires_raft_snapshot_keys(
         ).hexdigest()
     receipts, final = document["voters"], document["final"]
     document.update(voters=[], final={})
+    if directory in ("split_scope", "outer_only"):
+        reason = (
+            "Raft snapshot outside its voter WAL audit"
+            if directory == "split_scope"
+            else "rolling Raft snapshots require pinned transfer scopes"
+        )
+        pin["keyrings"]["1"] = ["new", "snapshot", "native", "witness", "payload"]
+        blocked = reconcile(rotation_progress=True)
+        assert blocked["failures"] == [dict(check="voter_recovery", reason=reason)]
+        assert "clusters" not in blocked
+        document.update(voters=receipts, final=final)
+        assert "dependency_manifest" not in reconcile(dependency_manifest=True)
+        return
     keys = ["new"]
     if directory != "detached":
         keys += ["snapshot", "native", "payload", "witness"]
+        pin["keyrings"]["1"] = keys
+        unpinned = reconcile(rotation_progress=True)
+        assert unpinned["status"] == evidence.UNVERIFIED
+        assert unpinned["failures"] == [
+            dict(
+                check="voter_recovery",
+                reason="rolling Raft snapshots require pinned transfer scopes",
+            )
+        ]
+        scope["raft_snapshot_transfer_scopes"] = [identity["transfer_scope"]]
         for missing in keys[1:]:
             pin["keyrings"]["1"] = [key for key in keys if key != missing]
             blocked = reconcile(rotation_progress=True)
@@ -3006,6 +3059,8 @@ def test_rolling_restart_requires_raft_snapshot_keys(
     document.update(voters=receipts, final=final)
     result = reconcile(dependency_manifest=True)
     assert result["status"] == evidence.CLEAR, result
+    assert result["dependency_manifest"]["voter_key_index"] == index
+    assert "voter_key_index" not in result["fleet"]["voter_recovery"]["rolling"]
 
 
 def test_retained_only_scope_requires_its_own_inventory_accounting(voter_plan):

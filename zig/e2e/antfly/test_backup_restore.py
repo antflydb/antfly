@@ -15529,6 +15529,10 @@ def _roll_audited_voters(
     assert result.returncode == 0, (result.stderr, result.stdout[:1500])
     verified = json.loads(result.stdout)
     assert verified["fleet"]["voter_recovery"]["store_count"] == 18
+    assert (
+        verified["dependency_manifest"]["voter_key_index"]
+        == json.loads(checkpoint.read_bytes())["voter_key_index"]
+    )
     (manifest,) = verified["dependency_manifest"]["scopes"]
     assert sum("voter_recovery" in item for item in manifest["resources"]) == 18
 

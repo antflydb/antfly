@@ -148,7 +148,10 @@ store keys in scope without counting it toward a majority.
 A four-voter fixture covers
 checkpoint resume and final reconciliation. Live membership changes
 during rotation still require operational qualification.
-The checkpoint's `voter_key_index` maps wrapping keys to audited stores
+The checkpoint and the final rolling dependency manifest share the same
+`voter_key_index`. The verifier reconstructs this index from the audits
+even when final verification runs without a prior checkpoint. It maps
+wrapping keys to audited stores
 and restart positions, including voters still awaiting recovery. Rows with
 `retained: true` identify historical copies under a live group on that
 voter's disk. Use both the scope ID and reference to identify each copy.
@@ -12072,7 +12075,11 @@ covers live snapshots, set `raft_snapshot_transfer_scopes` to the
 nonempty list of expected deployment scopes. Pin these independently
 of the audit output. The verifier requires an exact match and rejects
 WAL-only reports even if the inventory also omitted the transfer checks.
-Without this pin, an entirely WAL-only plan checks only outer keys.
+Rolling voter recovery requires the pin whenever the live WAL has a
+snapshot. The WAL audit must account for every snapshot in its physical
+tree, including retained links. An additional inventory cannot supply
+an omitted file. Standalone historical audits without this pin can
+still check outer keys alone.
 Keep the original keys until all dependent cuts have expired or been replaced and the
 replacement has passed a recovery drill. WAL rewrap preserves the
 transfer ciphertext. These checks do not qualify payload cipher

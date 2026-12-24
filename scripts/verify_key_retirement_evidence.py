@@ -149,6 +149,7 @@ from recovery.retained_inventory import (
     match_history_pin,
     native_primary_owner_groups,
     raft_snapshot_members,
+    RaftSnapshotIndex,
 )
 from recovery.retained_inventory import (
     inventory as local_inventory,
@@ -752,7 +753,7 @@ class FleetEvidence:
         self.unresolved = []
         self.envelope_bindings = []
         self.directory_paths = {}
-        self.raft_packages = {}
+        self.raft_packages = RaftSnapshotIndex()
         self.directory_owners = {}
         self.rotated_voters = {}
         self.rotation_bindings = voter_rotation.RotationBindings()
@@ -1668,6 +1669,8 @@ def match_local_inventory(
         if destroyed:
             continue
         match_local_artifact(item, row)
+        if raft_packages is not None:
+            raft_packages.register(inventory_dir, item)
         if item["format"] == "native_repository":
             bindings.append(policy_binding(match_trust(item, row)))
         # Register repository members once from the full root audit below,
@@ -1800,7 +1803,7 @@ def match_local_inventory(
                 raise ValueError("Raft snapshot coverage differs from inventory")
         if packages_by_wal:
             for wal, refs in packages_by_wal.items():
-                raft_packages[wal] = [copies[ref] for ref in sorted(refs)]
+                raft_packages.by_wal[wal] = [copies[ref] for ref in sorted(refs)]
     if any(
         item["format"] == "native_repository" for item in expected
     ) and not report.get("repository_coverage"):
@@ -2085,6 +2088,7 @@ def match_voter_recovery(
     remaining, indexes = {}, {}
     owners = LiveReplicaOwners()
     planned_by_scope = {}
+    snapshot_locations = {}
     for member in planned.values():
         planned_by_scope.setdefault(member["scope_id"], []).append(member)
     for scope, (entry, report, scan) in reports.items():
@@ -2104,6 +2108,17 @@ def match_voter_recovery(
         )
         remaining[scope] = set(scan.directory_paths)
         indexes[scope] = audited_directory_stores(entry, report, scan)
+        for directory, refs in scan.raft_packages.locations.items():
+            snapshot_locations.setdefault(directory, set()).update(
+                (scope, ref) for ref in refs
+            )
+    # An additional audit must not silently expand the snapshot set under
+    # another scope's WAL, including an offline disk with an empty set.
+    for scope in indexes:
+        entry, _, scan = reports[scope]
+        scan.raft_packages.validate(
+            scope, scan.directory_paths, entry["inventory"].parent, snapshot_locations
+        )
     retained_count = 0
     for scope, refs in retained.items():
         selected = string_set(refs)
@@ -2168,7 +2183,13 @@ def match_voter_recovery(
                     transfer_keys.setdefault(identity, set()).update(
                         snapshot_keys.values()
                     )
-                if packages := scan.raft_packages.get(ref):
+                if packages := scan.raft_packages.by_wal.get(ref):
+                    # match_inventory checks exact scope coverage against the
+                    # operator pin. An outer-only audit cannot plan a restart.
+                    if not entry.get("raft_snapshot_transfer_scopes"):
+                        raise ValueError(
+                            "rolling Raft snapshots require pinned transfer scopes"
+                        )
                     uses = list(raft_snapshot_uses(packages))
                     raft_packages[scope, ref] = uses
                     transfer_keys.setdefault(identity, set()).update(
@@ -2239,7 +2260,11 @@ def match_voter_recovery(
             record_steps=record_steps,
         )
         owners.check_catalog_membership(recovery["rolling"])
-        if progress or record_steps:
+        if (
+            progress
+            or record_steps
+            or any(scan.receipts is not None for _, _, scan in reports.values())
+        ):
             result["rolling"]["voter_key_index"] = voter_key_index(
                 recovery["rolling"],
                 planned,
@@ -3497,6 +3522,12 @@ def reconcile(
         if "snapshot_scopes" in recoveries.get("standby_recovery", {}):
             manifest["standby_copies"] = fleet_result["standby_recovery"]["copies"]
         manifest["key_index"] = key_reference_index(manifest["scopes"])
+        if "rolling" in recoveries.get("voter_recovery", {}):
+            rolling = fleet_result["voter_recovery"]["rolling"]
+            # The resume check consumes this same independently rebuilt index.
+            manifest["voter_key_index"] = rolling["voter_key_index"]
+            if resume_from is None:
+                del rolling["voter_key_index"]
         if fleet_ciphers:
             manifest["archive_cipher_index"] = archive_cipher_index(manifest["scopes"])
 
