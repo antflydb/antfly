@@ -1102,6 +1102,18 @@ No historical Debug sample is attributed to these causes.
   including a local QuePaxa voter beside a remote Raft peer. Both bulk
   and scalar selection preserve the local voter while serving and
   exclude it after retirement begins.
+- [x] **Integrated main check, 1552 at `86e202a781`.** The topology
+  ladder passed all 35 cases with no skips, including ordered storage
+  isolation, Raft and mounted activation, crash recovery, owner change,
+  restore and ten Raft split cases. The four-shard handoff fixture
+  completed 80 reads over 960 rows and 20 batches. On its slowest exact
+  statement (31 ms), acquisition took 10 ms and the fold took 11.803 ms
+  wall and 18.676 ms of summed worker CPU. No worker used the submitting
+  thread and the maximum individual start delay was 150 µs. This verifies
+  trace delivery only. It does not qualify full-scale latency or mounted
+  split handoff. The Python comparison and statement helpers passed 58
+  checks separately.
+
 - [ ] **Explain long worker start delays.** Compare wave age
   (`max_dispatch_us`) with the longest individual submission call
   (`max_submit_us`) and delay from each submission to its worker start
