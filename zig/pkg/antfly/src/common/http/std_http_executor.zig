@@ -1300,6 +1300,9 @@ test "resolved std http executor preserves delivery provenance across opaque exc
     defer std.testing.allocator.free(uri);
 
     var executor = StdHttpExecutor.init(std.testing.allocator, .{
+        // Match the QuePaxa peer path with room for one controlled
+        // request and its network task, including post-send failures.
+        .io_concurrent_limit = 2,
         .resolve_before_connect = true,
     });
     defer executor.deinit();
@@ -1729,7 +1732,12 @@ test "distributed SQL resolved RPCs overlap with independent deadlines and cance
     defer std.testing.allocator.free(base);
     const slow_uri = try std.fmt.allocPrint(std.testing.allocator, "{s}/slow", .{std.mem.trimEnd(u8, base, "/")});
     defer std.testing.allocator.free(slow_uri);
-    var executor = StdHttpExecutor.init(std.testing.allocator, .{ .resolve_before_connect = true, .connect_timeout_ms = 2000 });
+    var executor = StdHttpExecutor.init(std.testing.allocator, .{
+        .resolve_before_connect = true,
+        .connect_timeout_ms = 2000,
+        // Each RPC owns one controlled request and one network task.
+        .io_concurrent_limit = 4,
+    });
     defer executor.deinit();
     const Job = struct {
         executor: common.RequestExecutor,

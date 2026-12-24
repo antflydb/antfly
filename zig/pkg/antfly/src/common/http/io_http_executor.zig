@@ -279,10 +279,13 @@ test "I/O HTTP executor rejects an already-cancelled request without transport w
 }
 
 test "I/O HTTP executor preserves not-sent proof when concurrency admission fails" {
-    // One task permits the watchdog but rejects the network task. Neither
-    // partial task admission nor its cancellation may lose not-sent proof.
+    // Occupy the only worker. A buffered request uses its caller for the
+    // deadline and needs one free worker to reach the network.
     var runtime = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
     defer runtime.deinit();
+    var blocked: std.Io.Event = .unset;
+    var busy = try runtime.io().concurrent(std.Io.Event.wait, .{ &blocked, runtime.io() });
+    defer busy.cancel(runtime.io()) catch {};
     var executor = IoHttpExecutor.init(std.testing.allocator, runtime.io(), .{});
     defer executor.deinit();
     var tracker: common.RequestDeliveryTracker = .{};
