@@ -79,7 +79,14 @@ def run(argv=None):
     for command in (step, verify):
         command.add_argument("--plan", required=True, type=Path)
         command.add_argument("--checkpoint", required=True, type=Path)
-    step.add_argument(
+    precondition = step.add_mutually_exclusive_group()
+    precondition.add_argument(
+        "--expect-progress",
+        type=Path,
+        metavar="FILE",
+        help="require the exact JSON progress saved from --dry-run before advancing",
+    )
+    precondition.add_argument(
         "--dry-run",
         action="store_true",
         help="preview the plan or authenticate its saved progress without opening the store",
@@ -176,6 +183,20 @@ def run(argv=None):
             dry_run=True,
             checkpoint_pin=pin,
             check_current=check,
+            **flags,
+        )
+    if args.command == "advance" and args.expect_progress is not None:
+        pins = pin_file(args.expect_progress)
+        observed.extend(pins)
+        expected = read_document(pins)
+        if not isinstance(expected, dict):
+            raise ValueError("expected a lifecycle preview object")
+        check()
+        flags["checkpoint_pin"] = lifecycle.pin_for_open(
+            plan,
+            args.checkpoint,
+            operator_secret=secret,
+            expected_progress=expected,
             **flags,
         )
     return lifecycle.advance_offline(

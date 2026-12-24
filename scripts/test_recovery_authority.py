@@ -645,3 +645,28 @@ def test_cli_rechecks_private_staging(tmp_path, monkeypatch, when):
     with pytest.raises(drills.VerificationError, match="scratch directory changed"):
         cli("backup", "verify")
     assert len(calls) == int(when == "during")
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_cli_fences_newly_acquired_inputs(tmp_path, monkeypatch, when):
+    binary = tmp_path / "antfly"
+    binary.touch()
+    observed = []
+    cli = drills.recovery_cli(
+        SimpleNamespace(antfly=binary, timeout_seconds=5), tmp_path, observed
+    )
+    archive = tmp_path / "retained.afe"
+    archive.write_bytes(b"first")
+    observed.append(drills.recovery_generation(archive))
+    calls = []
+
+    def invoke(*args, **kwargs):
+        calls.append(args)
+        archive.write_bytes(b"changed")
+
+    monkeypatch.setattr(drills.subprocess, "run", invoke)
+    if when == "before":
+        archive.write_bytes(b"changed")
+    with pytest.raises(drills.VerificationError, match="recovery inputs changed"):
+        cli("backup", "verify")
+    assert len(calls) == int(when == "during")

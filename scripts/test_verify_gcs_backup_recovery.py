@@ -836,9 +836,8 @@ def test_recover_pinned_generation_with_packaged_antfly(
             == 2
         )
         failed = json.loads(capsys.readouterr().out)
-        assert (
-            failed["reason"] == "Antfly could not restore the retained archive to Lite"
-        )
+        # The coordinator detects the replacement before launching Lite.
+        assert failed["reason"] == "recovery inputs changed during verification"
         assert "lite_restore" not in failed and "archive" not in failed
         assert not list((tmp_path / "scratch").iterdir())
 

@@ -822,8 +822,24 @@ def _require_verifiable_phase(kind, phase):
     )
 
 
+def require_expected_progress(progress, expected):
+    """Match a complete dry-run result without JSON key order or numeric coercion."""
+    _require(
+        canonical_json_sha256(progress) == canonical_json_sha256(expected),
+        "lifecycle progress differs from approved preview",
+    )
+
+
 def pin_for_open(
-    plan, checkpoint, *, operator_secret, store, phase=None, cancel=False, reclaim=False
+    plan,
+    checkpoint,
+    *,
+    operator_secret,
+    store,
+    phase=None,
+    cancel=False,
+    reclaim=False,
+    expected_progress=None,
 ):
     """Authenticate existing progress before opening a store for resume or verification."""
     kind = _validate(plan)
@@ -844,6 +860,11 @@ def pin_for_open(
         cursor = LockedCheckpoint(
             path, directory, operator_secret, _initial(plan, kind, store)
         )
+        if expected_progress is not None:
+            # Match the entire preview, including plan, store and row cursor.
+            # A planned receipt may already exist after a lost first reply.
+            # The returned pin keeps this cut fixed until advance takes its lock.
+            require_expected_progress(cursor.state, expected_progress)
         if phase is not None:
             _require(
                 cursor.state["phase"] == phase, "unexpected lifecycle checkpoint phase"

@@ -28,6 +28,7 @@ from recovery.aws import aws, bounded_request
 from verify_aws_storage_encryption import (
     VerificationError,
     archive_ciphers,
+    backup_recovery_points,
     main,
     recovery_cli,
     verify_kms_tls,
@@ -701,6 +702,33 @@ class AwsEncryptionTest(unittest.TestCase):
             )
             self.assertEqual((status, report), (2, {"status": "unverified"}))
             self.assertFalse(calls)
+
+    def test_composite_point_listings_must_reach_a_root(self):
+        base = "arn:aws:backup:us-west-2:123456789012:"
+        a, b = (base + "recovery-point:" + name for name in ("a", "b"))
+        points = [
+            dict(
+                RecoveryPointArn=child,
+                ParentRecoveryPointArn=parent,
+                IsParent=True,
+                IsEncrypted=True,
+                EncryptionKeyType="AWS_OWNED_KMS_KEY",
+                Status="COMPLETED",
+            )
+            for child, parent in ((a, b), (b, a))
+        ]
+
+        def request(*args):
+            if "--by-parent-recovery-point-arn" in args:
+                return {
+                    "RecoveryPoints": [
+                        p for p in points if p["ParentRecoveryPointArn"] == args[-1]
+                    ]
+                }
+            return {"RecoveryPoints": points}
+
+        with self.assertRaisesRegex(VerificationError, "cyclic"):
+            backup_recovery_points(request, "owned", base + "backup-vault:owned")
 
     def test_backup_vault_retirement_includes_composite_and_air_gapped_keys(self):
         account, region = "123456789012", "us-west-2"
@@ -1831,8 +1859,8 @@ class AwsEncryptionTest(unittest.TestCase):
                     mounted.symlink_to(file_keyring)
                     argv[argv.index("--file-keyring") + 1] = str(mounted)
 
-                def recovery_command(args, work):
-                    antfly = recovery_cli(args, work)
+                def recovery_command(args, work, observed):
+                    antfly = recovery_cli(args, work, observed)
 
                     def run_command(*command):
                         nonlocal document_read

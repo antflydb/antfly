@@ -1152,6 +1152,92 @@ def test_reconcile_recovery_point_keys(inventories, tmp_path, arn, conflicts):
     ]
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "cycle",
+        "orphan",
+        "missing_child",
+        "unmarked_parent",
+        "partial",
+        "unencrypted_key",
+        "unknown_state",
+        "access",
+        "different_children",
+        "different_parent",
+    ],
+)
+def test_reconcile_composite_backup_membership(inventories, tmp_path, fault):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "vaults")
+    report = reports["vaults"]
+    vault = report["vaults"][0]
+    vault["vault_type"] = "BACKUP_VAULT"
+    root = vault["recovery_points"][0]
+    arn = root["recovery_point_arn"]
+    root.update(
+        parent_recovery_point_arn=None, is_parent=True, encrypted=True, status="PARTIAL"
+    )
+    middle = dict(root, recovery_point_arn=arn + "2", parent_recovery_point_arn=arn)
+    leaf = dict(
+        middle,
+        recovery_point_arn=arn + "3",
+        parent_recovery_point_arn=arn + "2",
+        is_parent=False,
+        status="COMPLETED",
+    )
+    vault["recovery_points"].extend([middle, leaf])
+    mirror = deepcopy(vault)
+    mirror["vault_arn"] += "-mirror"
+    report["vaults"].append(mirror)
+    if fault == "cycle":
+        root["parent_recovery_point_arn"] = arn + "2"
+    elif fault == "orphan":
+        root["parent_recovery_point_arn"] = arn + "missing"
+    elif fault == "missing_child":
+        leaf["is_parent"] = True
+    elif fault == "unmarked_parent":
+        middle["is_parent"] = False
+    elif fault == "partial":
+        del middle["encrypted"]
+    elif fault == "unencrypted_key":
+        leaf["encrypted"] = False
+    elif fault == "unknown_state":
+        leaf["status"] = "CREATING"
+    elif fault == "access":
+        vault["vault_type"] = "RESTORE_ACCESS_BACKUP_VAULT"
+    elif fault == "different_children":
+        leaf["recovery_point_arn"] += "-other"
+    elif fault == "different_parent":
+        # Both trees are independently valid and use exactly the same keys.
+        root["recovery_point_arn"] += "-other"
+        middle["parent_recovery_point_arn"] = root["recovery_point_arn"]
+    path = tmp_path / scope["inventory"]
+    inventory = json.loads(path.read_bytes())
+    inventory["vaults"] = [
+        dict(
+            vault_arn=v["vault_arn"],
+            kms_key_arn=v["kms_key_arn"],
+            recovery_points=[
+                {key: p[key] for key in ("recovery_point_arn", "kms_key_arn")}
+                for p in v["recovery_points"]
+            ],
+        )
+        for v in report["vaults"]
+    ]
+    raw = json.dumps(inventory).encode()
+    path.write_bytes(raw)
+    scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+        raw
+    ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    expected = evidence.UNVERIFIED if fault else evidence.CLEAR
+    assert result["status"] == expected, result
+    assert all(row["status"] == expected for row in result["fleet"]["keys"])
+    assert ("dependency_manifest" in result) == (fault is None)
+
+
 @pytest.mark.parametrize("provider", ["s3", "gcs"])
 @pytest.mark.parametrize("same_bucket", [True, False])
 def test_disjoint_prefixes_reconcile_bucket_defaults(

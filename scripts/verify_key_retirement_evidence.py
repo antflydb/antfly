@@ -195,6 +195,8 @@ from recovery.evidence import VerificationError
 from recovery.aws_inventory import (
     S3_KMS_ALGORITHMS,
     backup_vault_inventory,
+    backup_point_bindings,
+    validate_backup_vault_report,
     s3_retirement_inventory,
     s3_version_ref,
 )
@@ -853,6 +855,9 @@ def retained_bindings(entry, report, scan):
                 for point in vault["recovery_points"]
             )
         )
+        if entry["audit"] == VAULTS:
+            for vault in report["vaults"]:
+                yield from backup_point_bindings(vault)
         for source in sources:
             for identity in snapshot_identities(report, source):
                 yield identity, source["kms_key_arn"]
@@ -1271,6 +1276,7 @@ def cloud_status(mode, report, keys, ciphers, fleet):
             source = vault["source_vault_arn"]
             points = evidence_rows(vault["recovery_points"])
             string_set([point["recovery_point_arn"] for point in points])
+            validate_backup_vault_report(vault, points)
             if source is not None and (
                 not isinstance(source, str)
                 or not source

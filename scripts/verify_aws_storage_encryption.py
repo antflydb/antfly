@@ -32,6 +32,8 @@ from recovery.aws_inventory import (
     S3_KMS_ALGORITHMS,
     BACKUP_VAULT_ARN,
     RECOVERY_POINT_ARN,
+    POINT_STATES,
+    validate_backup_points,
     backup_vault_inventory,
     s3_retirement_inventory,
     s3_version_ref,
@@ -431,8 +433,7 @@ def backup_recovery_points(request, name, vault_arn):
                     and (parent == arn or not RECOVERY_POINT_ARN.fullmatch(parent))
                 )
                 or type(is_parent) is not bool
-                or status
-                not in ("COMPLETED", "AVAILABLE", "PARTIAL", "EXPIRED", "STOPPED")
+                or status not in POINT_STATES
             ):
                 raise VerificationError("invalid or changing AWS Backup recovery point")
             points[arn] = {
@@ -468,12 +469,7 @@ def backup_recovery_points(request, name, vault_arn):
             if child["is_parent"]:
                 pending.append(arn)
         verified_parents.add(parent)
-    if any(
-        point["parent_recovery_point_arn"] is not None
-        and point["parent_recovery_point_arn"] not in verified_parents
-        for point in points.values()
-    ):
-        raise VerificationError("recovery point is missing its composite parent")
+    validate_backup_points(points)
     return points
 
 

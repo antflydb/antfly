@@ -97,14 +97,15 @@ def restore_snapshot(args, source, work, authority):
     generation = private_download(target, args.archive_size)
     if not current_generations(authority):
         raise VerificationError("snapshot keyring changed during acquisition")
-    cli = recovery_cli(args, work)
+    observed = (*authority, generation)
+    cli = recovery_cli(args, work, observed)
     check_lite_document(
         cli,
         target,
         keyring,
         args.document_key,
         args.document_sha256,
-        (*authority, generation),
+        observed,
     )
     proof = inspect_destination(cli, target, keyring)
     if proof["sha256"] != args.archive_sha256 or not current_generations([generation]):

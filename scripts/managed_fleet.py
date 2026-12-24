@@ -248,7 +248,14 @@ def run(argv=None):
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--operator-secret-file", type=Path, required=True)
-    parser.add_argument("--dry-run", action="store_true")
+    precondition = parser.add_mutually_exclusive_group()
+    precondition.add_argument("--dry-run", action="store_true")
+    precondition.add_argument(
+        "--expect-progress",
+        type=Path,
+        metavar="FILE",
+        help="require the exact fleet and member progress saved from --dry-run",
+    )
     parser.add_argument(
         "--expect-plan-sha256", help="approved plan_sha256 from --dry-run"
     )
@@ -288,6 +295,13 @@ def run(argv=None):
     if args.expect_plan_sha256 is not None and binding != args.expect_plan_sha256:
         raise ValueError("fleet inputs differ from approved plan")
 
+    # Approval is per invocation. A new page needs a new preview, while
+    # the plan digest in the durable coordinator record remains unchanged.
+    if args.expect_progress is not None:
+        pins = pin_file(args.expect_progress)
+        observed.extend(pins)
+        approved_progress = read_document(pins)
+
     def check():
         if not current_generations(observed):
             raise ValueError("fleet authority changed during rollout")
@@ -321,6 +335,29 @@ def run(argv=None):
         )
         progress = checkpoint.state
 
+        def preview(receipts):
+            return dict(
+                progress,
+                kind=kind,
+                count=len(members),
+                table=members[0].plan["table"],
+                targets=[
+                    dict(
+                        store=canonical_json_sha256(m.store.identity),
+                        plan_sha256=canonical_json_sha256(m.plan),
+                        checkpoint=str(m.checkpoint.relative_to(state)),
+                        progress=None
+                        if receipt is None
+                        else {
+                            key: receipt[key]
+                            for key in ("phase", "rows", "file_id", "cancelled_version")
+                            if key in receipt
+                        },
+                    )
+                    for m, receipt in zip(members, receipts, strict=True)
+                ],
+            )
+
         def check_initial():
             check()
             checkpoint.check_initial_staging()
@@ -352,6 +389,15 @@ def run(argv=None):
         }:
             raise ValueError("verify all fleet members before reclaim")
         child = state / "members"
+        if (
+            args.expect_progress is not None
+            and progress["phase"] == "planned"
+            and not child.exists()
+        ):
+            # Reject a stale approval before creating any coordinator state.
+            lifecycle.require_expected_progress(
+                preview([None] * len(members)), approved_progress
+            )
         if not args.dry_run and progress is initial:
             checkpoint.save(progress, before_publish=check_initial)
         if not child.exists() and progress["phase"] == "planned" and not args.dry_run:
@@ -424,27 +470,11 @@ def run(argv=None):
                 raise ValueError("cannot cancel published member")
 
         if args.dry_run:
-            return dict(
-                progress,
-                kind=kind,
-                count=len(members),
-                table=members[0].plan["table"],
-                targets=[
-                    dict(
-                        store=canonical_json_sha256(m.store.identity),
-                        plan_sha256=canonical_json_sha256(m.plan),
-                        checkpoint=str(m.checkpoint.relative_to(state)),
-                        progress=None
-                        if receipt is None
-                        else {
-                            key: receipt[key]
-                            for key in ("phase", "rows", "file_id")
-                            if key in receipt
-                        },
-                    )
-                    for m, receipt in zip(members, receipts, strict=True)
-                ],
-            )
+            return preview(receipts)
+        if args.expect_progress is not None:
+            # A lost reply may advance a member ahead of fleet.json.
+            lifecycle.require_expected_progress(preview(receipts), approved_progress)
+            check_roster()
 
         def publish(phase, cursor, step=None):
             check_roster()

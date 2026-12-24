@@ -73,7 +73,7 @@ def pin_recovery_cli(args):
     return args.cli_pins
 
 
-def recovery_cli(args, work):
+def recovery_cli(args, work, observed=()):
     deadline = recovery_deadline(args)
     # Direct callers start their own command sequence. A prepared provider
     # drill must instead retain the generation selected before acquisition.
@@ -86,6 +86,10 @@ def recovery_cli(args, work):
             raise VerificationError("private recovery scratch directory changed")
         if not current_generations(pins):
             raise VerificationError("Antfly recovery executable changed")
+        # The archive and cold destination join the same list after acquisition.
+        # Recheck them across each command, including final inspection.
+        if not current_generations(observed):
+            raise VerificationError("recovery inputs changed during verification")
 
     def antfly(*command):
         confirm()
@@ -238,7 +242,7 @@ def authenticate_download(args, antfly, archive, archive_keyring, observed):
 
 def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, observed):
     """Authenticate, restore and inventory a downloaded version in private scratch."""
-    antfly = recovery_cli(args, work)
+    antfly = recovery_cli(args, work, observed)
     protection = authenticate_download(args, antfly, archive, archive_keyring, observed)
     archive_report = lite_archive_evidence(protection)
     destination = work / "recovered.aflite"
@@ -490,7 +494,7 @@ def restore_managed_archive(
     }
     deadline = recovery_deadline(args)
     protection = authenticate_download(
-        args, recovery_cli(args, work), archive, archive_keyring, observed
+        args, recovery_cli(args, work, observed), archive, archive_keyring, observed
     )
     suites = archive_ciphers(protection)
     if protection.get("payload_format") != "managed_embedded" or suites is None:

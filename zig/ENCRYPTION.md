@@ -95,7 +95,10 @@ to a hard-coded path. Verify the mount separately.
 
 Keep the recovery CLI installed at the same path throughout each audit.
 Local, GCS and S3 archive drills check the executable path and its resolved
-target before and after CLI calls. Retained-copy and artifact-root audits
+target before and after CLI calls. They also recheck the acquired archive,
+keyrings and other pinned inputs across each recovery command. After Lite
+restore, the destination joins those checks for the unkeyed rejection,
+authorized lookup and final inspection. Retained-copy and artifact-root audits
 resolve a bare executable name on PATH once, use the resolved file and
 recheck both paths before accepting the report. If an upgrade or a mount
 change invalidates a run, repeat it with a stable installation. These file
@@ -14278,6 +14281,17 @@ on each call. Include each `directory.key` file in the same scope's local
 inventory. Reconciliation matches those envelope bytes to the audit before
 counting the named table generations.
 
+For one guarded advance, save the JSON from a successful `--dry-run` in a
+separate file outside the store and state directory. Run the same command
+with `--expect-progress FILE` in place of `--dry-run`. This works for
+single-store `advance` and the fleet command. It compares the full preview
+against authenticated progress before opening a store. A changed member
+receipt invalidates a fleet preview even when a lost reply left the fleet
+cursor unchanged. Use a fresh preview for each page. The comparison covers
+durable progress. Native work interrupted before the receipt was written
+still relies on operation IDs and recovery checks. Keep cancellation and
+reclaim flags explicit.
+
 Managed lifecycle checkpoints bind the directory path and owner plus
 the device and inode of the root and its `embedded` directory. Rotation,
 recovery and retirement also bind the existing `embedded/tables` directory.
@@ -19615,7 +19629,11 @@ volumes and owned snapshots, including associated snapshot keys and the
 default EBS key. Recycle Bin resources block that audit until their keys
 can be accounted for. The AWS Backup vault audit checks separately
 configured vault keys and retained recovery-point keys, including children
-of composite backups. Restore-access views record their source vault for
+of composite backups. Provider and fleet checks require every observed
+parent to have children and every child to reach a root in its vault.
+Mirrors must agree on parentage, child sets and encryption status.
+Compact inventories without topology observations cover key references
+only. Restore-access views record their source vault for
 a separate audit in the owning account. The S3 check can verify the recovery workload's IAM role ID,
 and the TLS evidence can verify the exact version requested. For a
 single-table portable AFE archive, `s3-restore` also authenticates the

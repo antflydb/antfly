@@ -34,6 +34,81 @@ BACKUP_VAULT_ARN = re.compile(
 RECOVERY_POINT_ARN = re.compile(r"arn:[^:\s]+:[^:\s]+:[^:\s]*:[^:\s]*:[^\s]+")
 
 
+POINT_FIELDS = {"parent_recovery_point_arn", "is_parent", "status", "encrypted"}
+POINT_STATES = ("COMPLETED", "AVAILABLE", "PARTIAL", "EXPIRED", "STOPPED")
+
+
+def validate_backup_points(points):
+    """A composite recovery point and all descendants must form a rooted tree."""
+    parents = set()
+    for arn, point in points.items():
+        if not POINT_FIELDS <= point.keys():
+            raise VerificationError("incomplete AWS Backup recovery point observations")
+        parent = point["parent_recovery_point_arn"]
+        if (
+            not RECOVERY_POINT_ARN.fullmatch(arn)
+            or point["status"] not in POINT_STATES
+            or type(point["encrypted"]) is not bool
+            or (not point["encrypted"] and point["kms_key_arn"] is not None)
+        ):
+            raise VerificationError("invalid AWS Backup recovery point observations")
+        if parent is not None:
+            if not isinstance(parent, str) or parent not in points:
+                raise VerificationError(
+                    "recovery point is missing its composite parent"
+                )
+            parents.add(parent)
+
+    # Finish each chain once. A parent can itself be a child and a cycle
+    # can satisfy every individual parent listing without having a root.
+    verified = set()
+    for arn, point in points.items():
+        if point["is_parent"] is not (arn in parents):
+            raise VerificationError("inconsistent composite recovery point membership")
+        chain = set()
+        while arn is not None and arn not in verified:
+            if arn in chain:
+                raise VerificationError("cyclic composite recovery point membership")
+            chain.add(arn)
+            arn = points[arn]["parent_recovery_point_arn"]
+        verified.update(chain)
+
+
+def validate_backup_vault_report(vault, points):
+    # Compact inventory-only reports have no topology observations. Once
+    # supplied, require the full set for every point in this vault.
+    if "vault_type" not in vault and all(POINT_FIELDS.isdisjoint(p) for p in points):
+        return
+    if "vault_type" in vault:
+        kind = vault["vault_type"]
+        if vault["source_vault_arn"] is not None:
+            if kind != "RESTORE_ACCESS_BACKUP_VAULT":
+                raise VerificationError("unexpected restore-access vault type")
+        elif kind not in ("BACKUP_VAULT", "LOGICALLY_AIR_GAPPED_BACKUP_VAULT"):
+            raise VerificationError("unexpected owned vault type")
+    validate_backup_points({p["recovery_point_arn"]: p for p in points})
+
+
+def backup_point_bindings(vault):
+    """Compare both sides of each shared parent-child relationship across audits."""
+    points = vault["recovery_points"]
+    children = {}
+    for point in points:
+        parent = point.get("parent_recovery_point_arn")
+        if parent is not None:
+            children.setdefault(parent, set()).add(point["recovery_point_arn"])
+    for point in points:
+        arn = point["recovery_point_arn"]
+        yield (
+            ("backup_membership", arn),
+            (
+                point.get("parent_recovery_point_arn"),
+                frozenset(children.get(arn, ())),
+                point.get("encrypted"),
+            ),
+        )
+
+
 def backup_vault_inventory(raw, account, region):
     document = json.loads(raw, object_pairs_hook=unique_fields)
     if (

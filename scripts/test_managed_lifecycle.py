@@ -2872,6 +2872,10 @@ def test_managed_verify_rechecks_receipt_without_progress(
     (tmp_path / "old_tables").rename(tables)
     before = checkpoint.stat()
     assert managed_lifecycle.run(preview) == state
+    approval = tmp_path / "approval"
+    approval.write_text(json.dumps(initial))
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        managed_lifecycle.run([*resume, "--expect-progress", str(approval)])
     af.open.assert_not_called()
     assert managed_lifecycle.run(args) == state
     if kind == "recover" or phase == "verified":
@@ -3303,3 +3307,129 @@ def test_offline_resume_rechecks_receipt_after_authority_scan(
             check_current=check,
         )
     assert calls == previous
+
+
+def test_advance_requires_approved_cursor_before_reopening_store(tmp_path, monkeypatch):
+    import managed_lifecycle
+
+    directory = tmp_path / "db"
+    (directory / "embedded/tables").mkdir(parents=True)
+    secret = tmp_path / "secret"
+    secret.write_bytes(secrets.token_bytes(32))
+    secret.chmod(0o600)
+    options = tmp_path / "options"
+    options.write_text(json.dumps(dict(file_keyring="ring", field_keyring="ring")))
+    (tmp_path / "ring").write_text("{}")
+    plan = tmp_path / "plan"
+    plan.write_text(json.dumps(rotation()))
+    checkpoint = tmp_path / "checkpoint"
+    approval = tmp_path / "approved.json"
+    command = [
+        "--directory",
+        str(directory),
+        "--operator-secret-file",
+        str(secret),
+        "--options",
+        str(options),
+        "advance",
+        "--plan",
+        str(plan),
+        "--checkpoint",
+        str(checkpoint),
+    ]
+    guarded = [*command, "--expect-progress", str(approval)]
+    af = Mock()
+    db = Mock()
+    af.open.return_value = nullcontext(db)
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    page = db.protected_table.return_value.rekey_field
+    page.side_effect = [
+        dict(
+            rows_copied=rows,
+            cancelled=False,
+            complete=False,
+            file_id=rotation()["expected_file_id"],
+        )
+        for rows in (2, 4)
+    ]
+
+    # A stale preview must fail before the first side effect, even with no
+    # checkpoint on disk. Compare canonical JSON, including numeric types.
+    preview = managed_lifecycle.run([*command, "--dry-run"])
+    for change in (
+        None,
+        dict(store="00" * 32),
+        dict(plan_sha256="00" * 32),
+        dict(version=True),
+    ):
+        approval.write_text(
+            json.dumps(None if change is None else dict(preview, **change))
+        )
+        with pytest.raises(ValueError, match="preview"):
+            managed_lifecycle.run(guarded)
+    af.open.assert_not_called()
+    assert not checkpoint.exists()
+
+    for rows in (2, 4):
+        approval.write_text(json.dumps(preview, indent=2, sort_keys=True))
+        result = managed_lifecycle.run(guarded)
+        assert result["phase"] == "copying" and result["rows"] == rows
+        # The first retry carries an old phase. The second has the right
+        # phase but an older row cursor. Neither can start another page.
+        with pytest.raises(ValueError, match="differs from approved preview"):
+            managed_lifecycle.run(guarded)
+        preview = managed_lifecycle.run([*command, "--dry-run"])
+        assert preview == result
+    assert page.call_count == af.open.call_count == 2
+
+    approval.write_text(json.dumps(preview))
+
+    def change_approval(*args, **kwargs):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(approval.read_bytes())
+        replacement.replace(approval)
+        return nullcontext(db)
+
+    af.open.side_effect = change_approval
+    with pytest.raises(ValueError, match="authority changed"):
+        managed_lifecycle.run(guarded)
+    assert page.call_count == 2
+    assert managed_lifecycle.run([*command, "--dry-run"]) == preview
+
+
+def test_fleet_approval_checks_member_ahead_of_coordinator(tmp_path, monkeypatch):
+    import managed_fleet
+
+    call, _, state = mock_fleet(tmp_path)
+    approval = tmp_path / "approval"
+    guarded = ("--expect-progress", str(approval))
+    current = state / "members/0.json"
+    initial = call("--dry-run")
+    approval.write_text(json.dumps(dict(initial, cursor=1)))
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        call(*guarded)
+    assert not list(state.iterdir())
+
+    def copy_page(**kwargs):
+        rows = (step.call_count + 1) * 2
+        fleet_receipt(tmp_path, "left", current, phase="copying", rows=rows)
+        kwargs["checkpoint_pin"].generation = managed_fleet.lifecycle.CheckpointPin(
+            current
+        ).generation
+        return {"phase": "copying", "rows": rows}
+
+    step = Mock(side_effect=copy_page)
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    approval.write_text(json.dumps(initial))
+    assert call(*guarded)["pending_rows"] == 4
+    approval.write_text(json.dumps(call("--dry-run")))
+    prior = (state / "fleet.json").read_bytes()
+    # Native progress committed and the member receipt landed before the
+    # coordinator reply was lost. Its plan and cursor remain unchanged.
+    fleet_receipt(tmp_path, "left", current, phase="copying", rows=5)
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        call(*guarded)
+    step.assert_called_once()
+    assert (state / "fleet.json").read_bytes() == prior
+    approval.write_text(json.dumps(call("--dry-run")))
+    assert call(*guarded)["pending_rows"] == 6
