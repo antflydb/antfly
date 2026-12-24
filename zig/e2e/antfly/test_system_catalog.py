@@ -348,7 +348,8 @@ def test_sql_cast_requires_all_voters_without_quorum_activation(
         cluster.assert_processes_alive()
 
 
-@pytest.mark.parametrize(
+# Both workloads resolve SQL routines while one catalog voter stays offline.
+_cold_routine_backends = pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
         pytest.param({"backend": "raft"}, id="raft"),
@@ -356,6 +357,9 @@ def test_sql_cast_requires_all_voters_without_quorum_activation(
     ],
     indirect=True,
 )
+
+
+@_cold_routine_backends
 def test_distributed_sql_type_catalog_survives_cold_majority(
     three_by_three_backup_cluster,
 ):
@@ -958,7 +962,7 @@ def sql_extension_store(tmp_path, monkeypatch):
     return publish_update
 
 
-@both_replication_backends
+@_cold_routine_backends
 def test_distributed_sql_extension_package_lifecycle(
     sql_extension_store, three_by_three_backup_cluster
 ):
