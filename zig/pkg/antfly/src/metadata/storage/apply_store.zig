@@ -14082,6 +14082,34 @@ pub const TransitionCommand = union(enum) {
     apply_extension_lifecycle: ExtensionLifecycleDelta,
     apply_extension_lifecycle_v2: ExtensionLifecycleDelta,
 
+    /// Classify the envelope identically during admission, catalog proposal
+    /// and durable apply, even if a delayed step will be a semantic no-op.
+    pub fn requiresMountedSplitDecoder(self: TransitionCommand, allocator: std.mem.Allocator) !bool {
+        const Split = statement_activation.Split;
+        switch (self) {
+            .advance_statement_split => |step| {
+                if (std.mem.startsWith(u8, step.freeze, "SSF2")) return true;
+                if (step.retirement.len == 0) return false;
+                var arena = std.heap.ArenaAllocator.init(allocator);
+                defer arena.deinit();
+                const retirement = try statement_activation.decode(arena.allocator(), Split.Retirement, step.retirement);
+                if (retirement.prior.usesQuePaxa()) return true;
+                for (retirement.acknowledgments) |ack| if (ack.quepaxa != null) return true;
+            },
+            .decide_statement_split => |bytes| return std.mem.startsWith(u8, bytes, "SSD2"),
+            .publish_statement_split => |bytes| {
+                var arena = std.heap.ArenaAllocator.init(allocator);
+                defer arena.deinit();
+                const publication = try statement_activation.decode(arena.allocator(), Split.Publication, bytes);
+                for (publication.owners) |owner| {
+                    if (owner.mounted.quepaxa != null or owner.ack.quepaxa != null) return true;
+                }
+            },
+            else => {},
+        }
+        return false;
+    }
+
     pub fn deinit(self: *TransitionCommand, alloc: std.mem.Allocator) void {
         switch (self.*) {
             .apply_schema_validation, .reserve_quepaxa_successor, .record_quepaxa_successor_readiness, .activate_quepaxa_successor => |bytes| alloc.free(bytes),
@@ -15884,6 +15912,10 @@ test "metadata raft apply store statement frontier retains split capability on d
     var store = try ApplyStore.init(a, .{ .root_dir = root });
     defer store.deinit();
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = incarnation });
+    const stale = TransitionCommand{ .publish_statement_split = "{" };
+    try std.testing.expectError(error.InvalidTableTransitionFence, stale.requiresMountedSplitDecoder(a));
+    try store.applyStandaloneCommand(group, stale);
+    try std.testing.expect(!(try store.statementProtocol(group, .{})).requires_mounted_split);
     var activation = topology_protocol.Activation{ .incarnation = incarnation, .version = topology_protocol.current_version, .member_count = 3, .membership_fingerprint = @splat(7), .statement_split_v5 = true };
     // Save a valid numeric-only cut for the very same voter set.
     var numeric = activation;
@@ -15895,6 +15927,7 @@ test "metadata raft apply store statement frontier retains split capability on d
     defer a.free(snapshot);
     for (0..3) |i| {
         activation.statement_split_v5 = i == 0;
+        activation.mounted_split_v1 = i == 0;
         if (i == 2) activation.membership_fingerprint[0] ^= 1;
         const encoded = try std.json.Stringify.valueAlloc(a, activation, .{});
         defer a.free(encoded);
@@ -15902,8 +15935,36 @@ test "metadata raft apply store statement frontier retains split capability on d
         if (i == 1) {
             try std.testing.expectError(error.InvalidMetadataSnapshot, ApplyStore.installSnapshotFromRaft(&store, a, group, 10, snapshot));
         }
-        try std.testing.expectEqual(i != 2, (try store.topologyActivation(group)).?.statement_split_v5);
+        const actual = (try store.topologyActivation(group)).?;
+        try std.testing.expectEqual(i != 2, actual.statement_split_v5);
+        try std.testing.expectEqual(i != 2, actual.supportsMountedSplit());
     }
+    var txn = try store.store.beginWriteTxn();
+    defer txn.abort();
+    var buf: [160]u8 = undefined;
+    const key = try metadataIncarnationKeyForGroup(&buf, group);
+    var record = try ApplyStore.requireSplitDecoderTxn(&txn, group);
+    record.statement_split_steps = true;
+    record.statement_split_retirement = true;
+    record.statement_split_freeze = true;
+    record.mounted_timeline = true;
+    record.mounted_split = true;
+    try std.testing.expectError(error.InvalidMetadataIncarnation, writeMetadataIncarnationRecordTxn(&txn, group, record));
+    record.statement_split_parents = true;
+    record.mounted_split = false;
+    try writeMetadataIncarnationRecordTxn(&txn, group, record);
+    const previous = try txn.get(key);
+    const previous_len = previous.len;
+    try std.testing.expectEqual(255, (try decodeMetadataIncarnationRecord(previous)).decoderFloor());
+    record.mounted_split = true;
+    try writeMetadataIncarnationRecordTxn(&txn, group, record);
+    const encoded = try a.dupe(u8, try txn.get(key));
+    defer a.free(encoded);
+    try std.testing.expectEqual(previous_len + 1, encoded.len);
+    try std.testing.expectEqual(511, (try decodeMetadataIncarnationRecord(encoded)).decoderFloor());
+    try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(encoded[0..previous_len]));
+    encoded[encoded.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidMetadataIncarnation, decodeMetadataIncarnationRecord(encoded));
 }
 
 test "metadata raft apply store statement frontier overwrites checkpoint while a reader is pinned" {
@@ -36874,6 +36935,7 @@ pub const ApplyStore = struct {
             .requires_split = if (identity) |id| id.statement_split else false,
             .requires_mounted = if (identity) |id| id.mounted_timeline else false,
             .requires_parents = if (identity) |id| id.statement_split_parents else false,
+            .requires_mounted_split = if (identity) |id| id.mounted_split else false,
         };
         if (identity == null and checkpoint == null) {
             if (requireEmptyProjectionTxn(&txn, group)) |_| {
@@ -41733,13 +41795,14 @@ pub const ApplyStore = struct {
                 if (row.value.len > topology_protocol.max_activation_bytes) return error.InvalidMetadataSnapshot;
                 var decoded = std.json.parseFromSlice(topology_protocol.Activation, alloc, row.value, .{}) catch return error.InvalidMetadataSnapshot;
                 defer decoded.deinit();
+                if (decoded.value.mounted_split_v1 and !decoded.value.supportsMountedSplit()) return error.InvalidMetadataSnapshot;
                 break decoded.value;
             }
         } else null;
         const incoming_floor = for (rows) |row| {
             if (std.mem.eql(u8, row.key, floor_key))
                 break (decodeMetadataIncarnationRecord(row.value) catch return error.InvalidMetadataSnapshot).decoderFloor();
-        } else @as(u8, 0);
+        } else @as(u16, 0);
 
         var placement_buf: [256]u8 = undefined;
         const placement_key = try agentPlacementKey(&placement_buf, group_id);
@@ -44833,6 +44896,25 @@ pub const ApplyStore = struct {
 
     fn applyTransitionCommandRawTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, command: TransitionCommand) !void {
         try validateTransitionCommandDataGroupIds(command);
+        // Older logs can contain stale, malformed retirement or publication
+        // payloads. Preserve the handler's committed no-op semantics. New
+        // proposals still require valid payloads before admission.
+        const requires_mounted = command.requiresMountedSplitDecoder(self.alloc) catch |err| switch (err) {
+            error.InvalidTableTransitionFence => false,
+            else => return err,
+        };
+        if (requires_mounted) {
+            var identity = try requireSplitDecoderTxn(txn, group_id);
+            if (!identity.mounted_split) {
+                identity.statement_split_steps = true;
+                identity.statement_split_retirement = true;
+                identity.statement_split_freeze = true;
+                identity.mounted_timeline = true;
+                identity.statement_split_parents = true;
+                identity.mounted_split = true;
+                try writeMetadataIncarnationRecordTxn(txn, group_id, identity);
+            }
+        }
         switch (command) {
             .apply_restore_staging => |bytes| try self.applyRestoreStagingTxn(txn, group_id, bytes),
             .reserve_sql_catalog_restore => |bytes| try self.applySqlCatalogRestoreReservationTxn(txn, group_id, bytes, null),
@@ -44856,6 +44938,7 @@ pub const ApplyStore = struct {
                 var parsed = try std.json.parseFromSlice(topology_protocol.Activation, self.alloc, bytes, .{});
                 defer parsed.deinit();
                 var activation = parsed.value;
+                if (activation.mounted_split_v1 and !activation.supportsMountedSplit()) return error.InvalidMetadataTransitionEncoding;
                 if (activation.version == 0 or activation.version > topology_protocol.current_version or activation.member_count == 0) return error.InvalidMetadataTransitionEncoding;
                 var key_buf: [160]u8 = undefined;
                 const incarnation_bytes = try txn.get(try metadataIncarnationKeyForGroup(&key_buf, group_id));
@@ -44875,7 +44958,10 @@ pub const ApplyStore = struct {
                             .incarnation = current.value.incarnation,
                             .member_count = current.value.member_count,
                             .membership_fingerprint = current.value.membership_fingerprint,
-                        })) activation.statement_split_v5 = true;
+                        })) {
+                            activation.statement_split_v5 = true;
+                            activation.mounted_split_v1 = activation.mounted_split_v1 or current.value.supportsMountedSplit();
+                        }
                     }
                 }
                 if (try relation_reconciliation.readSourceRevision(txn, group_id) != 0 and activation.version < topology_protocol.relation_reconciliation_version) return;
@@ -44887,7 +44973,7 @@ pub const ApplyStore = struct {
                     const state = try relation_reconciliation.State.decode(job_bytes);
                     if (state.coverage == .constraint_names and activation.version < topology_protocol.constraint_occupancy_version) return;
                 }
-                if (activation.statement_split_v5 and !parsed.value.statement_split_v5) {
+                if (activation.statement_split_v5 != parsed.value.statement_split_v5 or activation.mounted_split_v1 != parsed.value.mounted_split_v1) {
                     const merged = try std.json.Stringify.valueAlloc(self.alloc, activation, .{});
                     defer self.alloc.free(merged);
                     try txn.put(try topologyActivationKeyForGroup(&key_buf, group_id), merged);
@@ -61074,7 +61160,8 @@ pub const FrontierAdmission = struct {
         if ((status.requires_timeline and !api.timeline_decoder_ready) or
             (status.requires_split and !api.statement_split_decoder_ready) or
             (status.requires_mounted and !api.mounted_timeline_decoder_ready) or
-            (status.requires_parents and !api.statement_parents_decoder_ready))
+            (status.requires_parents and !api.statement_parents_decoder_ready) or
+            (status.requires_mounted_split and !api.mounted_split_decoder_ready))
             return error.TableTopologyProtocolUpgradeRequired;
         self.recordProtocol(status);
         self.group_id = group;
@@ -61421,6 +61508,7 @@ const metadata_incarnation_extension_split_version: u16 = 7;
 const metadata_incarnation_extension_freeze_version: u16 = 10;
 const metadata_incarnation_extension_mounted_version: u16 = 11;
 const metadata_incarnation_extension_parents_version: u16 = 12;
+const metadata_incarnation_extension_mounted_split_version: u16 = 13;
 const metadata_incarnation_extension_retirement_version: u16 = 9;
 const metadata_incarnation_extension_steps_version: u16 = 8;
 const metadata_incarnation_extension_timeline_version: u16 = 6;
@@ -61432,6 +61520,7 @@ const MetadataIncarnationRecord = struct {
     statement_split_freeze: bool = false,
     mounted_timeline: bool = false,
     statement_split_parents: bool = false,
+    mounted_split: bool = false,
     statement_timeline: bool = false,
 
     incarnation: metadata_incarnation.MetadataClusterIncarnation,
@@ -61440,8 +61529,8 @@ const MetadataIncarnationRecord = struct {
     relational_topology_protocol_activated_version: u16 = 0,
     schema_reader_floor: metadata_table_manager.SchemaReaderFloor = .{},
 
-    fn decoderFloor(self: @This()) u8 {
-        return if (self.statement_split_parents) 255 else if (self.mounted_timeline) 127 else if (self.statement_split_freeze) 63 else if (self.statement_split_retirement) 31 else if (self.statement_split_steps) 15 else if (self.statement_split) 7 else if (self.statement_timeline) 3 else if (self.statement_frontier) 1 else 0;
+    fn decoderFloor(self: @This()) u16 {
+        return if (self.mounted_split) 511 else if (self.statement_split_parents) 255 else if (self.mounted_timeline) 127 else if (self.statement_split_freeze) 63 else if (self.statement_split_retirement) 31 else if (self.statement_split_steps) 15 else if (self.statement_split) 7 else if (self.statement_timeline) 3 else if (self.statement_frontier) 1 else 0;
     }
 };
 
@@ -61740,7 +61829,8 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
     var pos: usize = incarnation_len + metadata_incarnation_extension_magic.len;
     const extension_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
-    const parents = extension_version == metadata_incarnation_extension_parents_version;
+    const mounted_split = extension_version == metadata_incarnation_extension_mounted_split_version;
+    const parents = mounted_split or extension_version == metadata_incarnation_extension_parents_version;
     const mounted = parents or extension_version == metadata_incarnation_extension_mounted_version;
     const freeze = mounted or extension_version == metadata_incarnation_extension_freeze_version;
     const retirement = freeze or extension_version == metadata_incarnation_extension_retirement_version;
@@ -61760,10 +61850,12 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
         @sizeOf(u16)
     else
         0;
-    const expected_len = incarnation_len + minimum_extension_len + trailing_len + @as(usize, @intFromBool(frontier));
+    const expected_len = incarnation_len + minimum_extension_len + trailing_len + @as(usize, @intFromBool(frontier)) + @as(usize, @intFromBool(mounted_split));
     if (encoded.len != expected_len) return error.InvalidMetadataIncarnation;
     // A version-bit change on an old schema record cannot activate the feature.
-    if (frontier and encoded[expected_len - 1] != @as(u8, if (parents) 255 else if (mounted) 127 else if (freeze) 63 else if (retirement) 31 else if (steps) 15 else if (split_decision) 7 else if (timeline) 3 else 1)) return error.InvalidMetadataIncarnation;
+    if (mounted_split) {
+        if (std.mem.readInt(u16, encoded[expected_len - 2 ..][0..2], .little) != 511) return error.InvalidMetadataIncarnation;
+    } else if (frontier and encoded[expected_len - 1] != @as(u8, if (parents) 255 else if (mounted) 127 else if (freeze) 63 else if (retirement) 31 else if (steps) 15 else if (split_decision) 7 else if (timeline) 3 else 1)) return error.InvalidMetadataIncarnation;
     const runtime_status_record_version = std.mem.readInt(u16, encoded[pos..][0..@sizeOf(u16)], .little);
     pos += @sizeOf(u16);
     if (runtime_status_record_version != 0 and
@@ -61799,6 +61891,7 @@ fn decodeMetadataIncarnationRecord(encoded: []const u8) !MetadataIncarnationReco
         .statement_split_freeze = freeze,
         .mounted_timeline = mounted,
         .statement_split_parents = parents,
+        .mounted_split = mounted_split,
         .statement_timeline = timeline,
         .runtime_status_record_version = runtime_status_record_version,
         .dense_native_storage_protocol_activated_version = dense_native_storage_protocol_activated_version,
@@ -61818,14 +61911,14 @@ fn writeMetadataIncarnationRecordTxn(
     const incarnation_len = @sizeOf(metadata_incarnation.MetadataClusterIncarnation);
     const encoded_len = incarnation_len + metadata_incarnation_extension_magic.len +
         @sizeOf(u16) + @sizeOf(u16) + @sizeOf(u16) + @sizeOf(u16) + 2 * @sizeOf(u32);
-    var encoded: [encoded_len + 1]u8 = undefined;
+    var encoded: [encoded_len + 2]u8 = undefined;
     @memcpy(encoded[0..incarnation_len], &record.incarnation);
     var pos: usize = incarnation_len;
     @memcpy(encoded[pos..][0..metadata_incarnation_extension_magic.len], metadata_incarnation_extension_magic);
     pos += metadata_incarnation_extension_magic.len;
     const has_topology_floor = record.relational_topology_protocol_activated_version != 0;
     const has_reader_floor = record.statement_frontier or record.schema_reader_floor.active();
-    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.statement_split_parents) metadata_incarnation_extension_parents_version else if (record.mounted_timeline) metadata_incarnation_extension_mounted_version else if (record.statement_split_freeze) metadata_incarnation_extension_freeze_version else if (record.statement_split_retirement) metadata_incarnation_extension_retirement_version else if (record.statement_split_steps) metadata_incarnation_extension_steps_version else if (record.statement_split) metadata_incarnation_extension_split_version else if (record.statement_timeline) metadata_incarnation_extension_timeline_version else if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
+    std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], if (record.mounted_split) metadata_incarnation_extension_mounted_split_version else if (record.statement_split_parents) metadata_incarnation_extension_parents_version else if (record.mounted_timeline) metadata_incarnation_extension_mounted_version else if (record.statement_split_freeze) metadata_incarnation_extension_freeze_version else if (record.statement_split_retirement) metadata_incarnation_extension_retirement_version else if (record.statement_split_steps) metadata_incarnation_extension_steps_version else if (record.statement_split) metadata_incarnation_extension_split_version else if (record.statement_timeline) metadata_incarnation_extension_timeline_version else if (record.statement_frontier) metadata_incarnation_extension_frontier_version else if (has_reader_floor) metadata_incarnation_extension_schema_reader_version else if (has_topology_floor) metadata_incarnation_extension_relational_topology_version else metadata_incarnation_extension_version, .little);
     pos += @sizeOf(u16);
     std.mem.writeInt(u16, encoded[pos..][0..@sizeOf(u16)], record.runtime_status_record_version, .little);
     pos += @sizeOf(u16);
@@ -61846,6 +61939,7 @@ fn writeMetadataIncarnationRecordTxn(
         std.mem.writeInt(u32, encoded[pos..][0..4], record.schema_reader_floor.encoding_version, .little);
         pos += 4;
     }
+    if (record.mounted_split and !record.statement_split_parents) return error.InvalidMetadataIncarnation;
     if (record.statement_split_parents and !record.mounted_timeline) return error.InvalidMetadataIncarnation;
     if (record.mounted_timeline and !record.statement_split_freeze) return error.InvalidMetadataIncarnation;
     if (record.statement_split_freeze and !record.statement_split_retirement) return error.InvalidMetadataIncarnation;
@@ -61853,8 +61947,11 @@ fn writeMetadataIncarnationRecordTxn(
     if (record.statement_split_steps and !record.statement_split) return error.InvalidMetadataIncarnation;
     if (record.statement_split and !record.statement_timeline) return error.InvalidMetadataIncarnation;
     if (record.statement_timeline and !record.statement_frontier) return error.InvalidMetadataIncarnation;
-    if (record.statement_frontier) {
-        encoded[pos] = record.decoderFloor();
+    if (record.mounted_split) {
+        std.mem.writeInt(u16, encoded[pos..][0..2], record.decoderFloor(), .little);
+        pos += 2;
+    } else if (record.statement_frontier) {
+        encoded[pos] = @intCast(record.decoderFloor());
         pos += 1;
     }
     try txn.put(key, encoded[0..pos]);
@@ -68969,6 +69066,7 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        if (std.mem.startsWith(u8, row.value, "SSF2") and !authority.?.mounted_split) return error.InvalidMetadataSnapshot;
         const request = statement_activation.Split.Freeze.read(a, row.value) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidMetadataSnapshot,
@@ -68993,6 +69091,7 @@ fn validateSnapshotForInstall(alloc: std.mem.Allocator, group_id: u64, rows: any
         if (!(authority orelse return error.InvalidMetadataSnapshot).statement_split) return error.InvalidMetadataSnapshot;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
+        if (std.mem.startsWith(u8, row.value, "SSD2") and !authority.?.mounted_split) return error.InvalidMetadataSnapshot;
         const cut = statement_activation.Split.Decision.read(arena.allocator(), row.value) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidMetadataSnapshot,

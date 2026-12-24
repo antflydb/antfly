@@ -5404,7 +5404,7 @@ fn topologyActivationAdmission(service: anytype, bytes: []const u8, readiness: T
     var parsed = try std.json.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, bytes, .{});
     defer parsed.deinit();
     const activation = parsed.value;
-    if (activation.statement_split_v5) return error.TableTopologyProtocolUpgradeRequired;
+    if (activation.statement_split_v5 or activation.mounted_split_v1) return error.TableTopologyProtocolUpgradeRequired;
     if (readiness.metadata_incarnation == null or activation.version != readiness.required_version or
         !std.meta.eql(activation.incarnation, readiness.metadata_incarnation.?) or
         activation.member_count != readiness.protected_member_count or
@@ -5447,6 +5447,23 @@ fn requireStatementDecoder(decoders: *metadata_api.StatementDecoders, command: s
     }
 }
 
+// Only a single recovery command may rely on an already committed
+// split capability. Numeric or Raft-only readiness never certifies an
+// SSF2/SSD2 cover, even if the metadata membership did not change.
+fn mayReuseSplitActivation(decoders: metadata_api.StatementDecoders, completing: bool, durable: metadata_topology_protocol.Activation) bool {
+    return completing and decoders.split and !decoders.frontier and !decoders.mounted and
+        !decoders.parents and durable.statement_split_v5 and (!decoders.mounted_split or durable.supportsMountedSplit());
+}
+
+fn requireCommandDecoders(a: std.mem.Allocator, decoders: *metadata_api.StatementDecoders, command: metadata_storage.TransitionCommand) !void {
+    requireStatementDecoder(decoders, std.meta.activeTag(command));
+    if (command == .advance_statement_split and command.advance_statement_split.previous == null) {
+        if (command.advance_statement_split.parents.len == 0) return error.InvalidTableTransitionFence;
+        decoders.parents = true;
+    }
+    if (try command.requiresMountedSplitDecoder(a)) decoders.mounted_split = true;
+}
+
 test "statement split decisions require both timeline and exact membership after election" {
     const a = std.testing.allocator;
     const Activation = metadata_topology_protocol.Activation;
@@ -5472,6 +5489,41 @@ test "statement split decisions require both timeline and exact membership after
     changed = named;
     changed.incarnation[0] = '2';
     try std.testing.expect(!parsed.value.satisfies(changed));
+}
+
+test "mixed metadata batches preserve every named decoder across mounted split recovery" {
+    const a = std.testing.allocator;
+    var freeze = metadata_storage.TransitionCommand{ .advance_statement_split = .{
+        .activation = @splat(1),
+        .generation = 4,
+        .previous = .replay_deltas,
+        .record = .{ .transition_id = 1, .attempt_epoch = 1, .source_group_id = 2, .destination_group_id = 3, .phase = .cutover_pending },
+        .freeze = "SSF1",
+    } };
+    // Classification only. Full framing and signatures are checked by apply.
+    var legacy = metadata_api.StatementDecoders{};
+    try requireCommandDecoders(a, &legacy, freeze);
+    try requireCommandDecoders(a, &legacy, .{ .decide_statement_split = "SSD1" });
+    try std.testing.expect(!legacy.mounted_split);
+    const v5 = metadata_topology_protocol.Activation{ .version = metadata_topology_protocol.current_version, .incarnation = @splat(1), .member_count = 3, .membership_fingerprint = @splat(7), .statement_split_v5 = true };
+    var mixed = v5;
+    mixed.mounted_split_v1 = true;
+    try std.testing.expect(mayReuseSplitActivation(legacy, true, v5));
+    try std.testing.expect(!mayReuseSplitActivation(legacy, false, v5));
+    try std.testing.expect(!v5.satisfies(mixed));
+    try std.testing.expect(mixed.satisfies(v5));
+    freeze.advance_statement_split.freeze = "SSF2";
+    for ([_]metadata_storage.TransitionCommand{ freeze, .{ .decide_statement_split = "SSD2" } }) |command| {
+        var need = metadata_api.StatementDecoders{};
+        try requireCommandDecoders(a, &need, command);
+        try requireCommandDecoders(a, &need, .{ .decide_statement_split = "SSD1" });
+        try std.testing.expect(need.mounted_split and need.split and need.timeline);
+        try std.testing.expect(!mayReuseSplitActivation(need, true, v5));
+        try std.testing.expect(!mayReuseSplitActivation(need, false, mixed));
+        try std.testing.expect(mayReuseSplitActivation(need, true, mixed));
+        need.frontier = true;
+        try std.testing.expect(!mayReuseSplitActivation(need, true, mixed));
+    }
 }
 
 test "mixed metadata batches preserve every named decoder requirement for a split" {
@@ -5505,7 +5557,7 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         if (raw.len > metadata_topology_protocol.max_activation_bytes) return error.InvalidMetadataTransitionEncoding;
         var activation = try std.json.parseFromSlice(metadata_topology_protocol.Activation, service.alloc, raw, .{});
         defer activation.deinit();
-        if (activation.value.statement_split_v5) return error.TableTopologyProtocolUpgradeRequired;
+        if (activation.value.statement_split_v5 or activation.value.mounted_split_v1) return error.TableTopologyProtocolUpgradeRequired;
     };
     for (commands) |command| {
         try metadata_storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
@@ -5524,12 +5576,10 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         if (metadata_storage.raft_apply_store.apply_contract.transitionMutatesRelationSource(command)) required_version = @max(required_version, source_floor);
     }
     var decoders: metadata_api.StatementDecoders = .{};
-    for (commands) |command| {
-        requireStatementDecoder(&decoders, std.meta.activeTag(command));
-        if (command == .advance_statement_split and command.advance_statement_split.previous == null) {
-            if (command.advance_statement_split.parents.len == 0) return error.InvalidTableTransitionFence;
-            decoders.parents = true;
-        }
+    for (commands) |command| try requireCommandDecoders(service.alloc, &decoders, command);
+    if (decoders.mounted_split) {
+        if (!metadata_api.mounted_split_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
+        required_version = @max(required_version, metadata_topology_protocol.quepaxa_mounted_split_version);
     }
     if (decoders.parents and !metadata_api.statement_parents_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
     if (decoders.timeline and !metadata_api.timeline_decoder_ready) return error.TableTopologyProtocolUpgradeRequired;
@@ -12603,7 +12653,7 @@ pub const MetadataHttpService = struct {
         } };
         const encoded = try freeze.encode(a);
         try driver.checkpoint();
-        _ = try self.statementSplitReadiness(term, prior, driver.request, false);
+        _ = try self.statementSplitReadiness(term, freeze, driver.request, false);
         var pending = row;
         pending.phase = .cutover_pending;
         try self.advanceStatementSplit(term, .{ .activation = activation, .generation = captured.generation, .previous = .replay_deltas, .record = pending, .freeze = encoded }, context);
@@ -12794,11 +12844,13 @@ pub const MetadataHttpService = struct {
 
     // A freeze already needs recovery if its metadata leader dies. Persist
     // the exact protected roster before any owner may seal. Thereafter a
-    // survivor can finish or roll back under the same durable decoder floor.
-    fn statementSplitReadiness(self: *MetadataHttpService, term: u64, prior: TimelineActivation.Intent, request: api_operation.RequestContext, recovering: bool) !TableTopologyProtocolReadiness {
+    // survivor can finish under the exact named decoder floor for the cover.
+    fn statementSplitReadiness(self: *MetadataHttpService, term: u64, freeze: TimelineActivation.Split.Freeze, request: api_operation.RequestContext, recovering: bool) !TableTopologyProtocolReadiness {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const group = self.metadata_group_id;
-        var admission = try self.probeTopologyDecoders(request, metadata_topology_protocol.durable_activation_version, false, true, .{ .timeline = true, .split = true }, recovering);
+        const prior = freeze.prior;
+        const mounted_split = prior.usesQuePaxa() or freeze.split.destination.quepaxa != null;
+        var admission = try self.probeTopologyDecoders(request, metadata_topology_protocol.durable_activation_version, false, true, .{ .timeline = true, .split = true, .mounted_split = mounted_split }, recovering);
         if (admission.term != term) return error.NotLeader;
         const durable = try store.topologyActivation(group) orelse return error.TableTopologyProtocolUpgradeRequired;
         if (!durable.satisfies(.{
@@ -12807,6 +12859,7 @@ pub const MetadataHttpService = struct {
             .member_count = admission.protected_member_count,
             .membership_fingerprint = admission.protected_membership_fingerprint,
             .statement_split_v5 = true,
+            .mounted_split_v1 = mounted_split,
         })) return error.TableTopologyProtocolUpgradeRequired;
         // Activation can itself raise the numeric schema floor.
         // Carry the version actually committed for this exact roster.
@@ -12839,7 +12892,7 @@ pub const MetadataHttpService = struct {
             const expected = try decision.freezeRequest().encode(self.alloc);
             defer self.alloc.free(expected);
             if (!std.mem.eql(u8, frozen, expected)) return error.InvalidTableTransitionFence;
-            const admission = try self.statementSplitReadiness(term, decision.prior, request, true);
+            const admission = try self.statementSplitReadiness(term, decision.freezeRequest(), request, true);
             const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .decide_statement_split = encoded }, term, .{ .readiness = admission, .source_mutation = false }, null, request, true, null);
             try self.waitForTransitionAppliedWithContext(receipt, request);
             const committed = try store.decidedStatementSplit(self.alloc, group, decision.prior.table, budget) orelse return error.InvalidTableTransitionFence;
@@ -14435,9 +14488,9 @@ pub const MetadataHttpService = struct {
 
     fn probeTopologyDecoders(self: *MetadataHttpService, request: api_operation.RequestContext, minimum_version: u16, comptime cached_only: bool, comptime commit_activation: bool, decoders: metadata_api.StatementDecoders, completing_split: bool) !TableTopologyProtocolReadiness {
         const named = decoders.required();
-        // A split proof covers its timeline prerequisite. It never
-        // authorizes a mixed command requiring the legacy frontier codec.
-        const split_only = decoders.split and !decoders.frontier and !decoders.mounted and !decoders.parents;
+        // A mounted proof includes V5 and all timeline prerequisites.
+        // Never let a split proof authorize a separate named command.
+        const activate_split_v5 = decoders.split and !decoders.frontier and !decoders.mounted and !decoders.parents;
         var zig017_return_error: ?anyerror = null;
         (request.ensureActive() catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -14445,7 +14498,8 @@ pub const MetadataHttpService = struct {
         });
         const schema_floor = try schemaReaderDecoderFloor(self);
         const relation_floor = try relationSourceDecoderFloor(self);
-        const required_version = @max(minimum_version, schema_floor, relation_floor);
+        const split_floor: u16 = if (decoders.mounted_split) metadata_topology_protocol.quepaxa_mounted_split_version else 0;
+        const required_version = @max(minimum_version, schema_floor, relation_floor, split_floor);
         var diagnostic_stage: ReadinessFailureDiagnostic.Stage = .requirement;
         var diagnostic_member: ?u64 = null;
         var diagnostic_version: ?u16 = null;
@@ -14509,10 +14563,11 @@ pub const MetadataHttpService = struct {
             zig017_return_error = zig017_err;
             return zig017_err;
         });
-        if (cached_only and required_node_ids.len == 1 and required_node_ids[0] == local_node_id) return expected_readiness;
+        if (cached_only and !named and required_node_ids.len == 1 and required_node_ids[0] == local_node_id) return expected_readiness;
 
         const required_activation: metadata_topology_protocol.Activation = .{
-            .statement_split_v5 = split_only,
+            .statement_split_v5 = activate_split_v5,
+            .mounted_split_v1 = activate_split_v5 and decoders.mounted_split,
             .version = required_version,
             .incarnation = incarnation,
             .member_count = expected_readiness.protected_member_count,
@@ -14525,7 +14580,7 @@ pub const MetadataHttpService = struct {
             })) |activation| {
                 // A frozen split can finish or retire on a surviving
                 // majority. New work still verifies live decoder support.
-                if ((!named or (completing_split and split_only)) and activation.satisfies(required_activation)) return expected_readiness;
+                if ((!named or mayReuseSplitActivation(decoders, completing_split, activation)) and activation.satisfies(required_activation)) return expected_readiness;
             }
         }
 
@@ -14637,6 +14692,7 @@ pub const MetadataHttpService = struct {
                     .statement_split_decoder = metadata_api.statement_split_decoder_ready,
                     .mounted_timeline_decoder = metadata_api.mounted_timeline_decoder_ready,
                     .statement_parents_decoder = metadata_api.statement_parents_decoder_ready,
+                    .mounted_split_decoder = metadata_api.mounted_split_decoder_ready,
                     .metadata_group_id = self.metadata_group_id,
                     .table_topology_protocol_version = metadata_topology_protocol.current_version,
                     .metadata_incarnation = incarnation,
@@ -14749,7 +14805,7 @@ pub const MetadataHttpService = struct {
                 });
                 var activation_readiness = expected_readiness;
                 activation_readiness.required_version = activation.version;
-                if (split_only) {
+                if (activate_split_v5) {
                     // Both the numeric floor and the named header were
                     // checked on this exact roster above. Revalidate it at
                     // append under the same lock as numeric admission.
@@ -14769,7 +14825,7 @@ pub const MetadataHttpService = struct {
                 return zig017_err;
             });
         }
-        coordinator.cached = .{
+        if (!named) coordinator.cached = .{
             .completion_epoch = completion_epoch,
             .readiness = expected_readiness,
         };
@@ -23638,6 +23694,27 @@ test "statement recovery selects mounted commands from the entire durable cover"
     const recovered = try activation.decode(a, activation.Intent, bytes);
     try std.testing.expect(!Driver.mayNominate(recovered, false));
     try std.testing.expect(Driver.mayNominate(recovered, true));
+    const publication = activation.Split.Publication{
+        .table = plan.table,
+        .decision = @splat(1),
+        .owners = &.{.{ .mounted = routes[1], .ack = .{ .term = 0, .index = 8, .signature = @splat(2) } }},
+    };
+    const retired = activation.Split.Retirement{ .prior = recovered, .acknowledgments = &.{} };
+    for ([_]metadata_storage.TransitionCommand{
+        .{ .publish_statement_split = try std.json.Stringify.valueAlloc(a, publication, .{}) },
+        .{ .advance_statement_split = .{
+            .activation = @splat(1),
+            .generation = 4,
+            .previous = .rolling_back,
+            .record = .{ .transition_id = 1, .attempt_epoch = 1, .source_group_id = 2, .destination_group_id = 3, .phase = .rolled_back },
+            .retirement = try std.json.Stringify.valueAlloc(a, retired, .{}),
+        } },
+    }) |command| {
+        var need = metadata_api.StatementDecoders{};
+        try requireCommandDecoders(a, &need, command);
+        try std.testing.expect(need.mounted_split);
+        try std.testing.expect(need.timeline and need.split);
+    }
     const prepare = Driver.timelineCommand(recovered, .prepare, bytes);
     const activate = Driver.timelineCommand(recovered, .activate, "ack");
     try std.testing.expectEqualStrings(bytes, prepare.prepare_mounted_timeline);

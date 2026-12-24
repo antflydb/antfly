@@ -5929,7 +5929,7 @@ test "shard state snapshot recovers the installed statement route after owner re
         var txn = try source.beginReadTxn();
         defer txn.abort();
         try std.testing.expectEqualDeep(route.logical_digest, (try statementDrainTxn(&txn, 91)).?);
-        try writeNativeSnapshotPrefixTxn(&txn, a, 91, &output.writer, 1, null);
+        try writeNativeSnapshotPrefixTxn(&txn, a, 91, &output.writer, 1, null, null);
         try output.writer.writeAll("x");
         const pending = try GroupStateSnapshotStream.init(output.written());
         try validateGroupStateSnapshotStream(a, 91, pending);
@@ -5956,7 +5956,7 @@ test "shard state snapshot recovers the installed statement route after owner re
         var txn = try source.beginReadTxn();
         defer txn.abort();
         const native = "native checkpoint";
-        try writeNativeSnapshotPrefixTxn(&txn, a, 91, &output.writer, native.len, null);
+        try writeNativeSnapshotPrefixTxn(&txn, a, 91, &output.writer, native.len, null, null);
         try output.writer.writeAll(native);
     }
     const snapshot = output.written();
@@ -6141,7 +6141,7 @@ test "shard state snapshot recovers the installed statement route after owner re
             fn check(txn: *docstore.DocStore.Txn, allocator: std.mem.Allocator) !void {
                 var data: std.Io.Writer.Allocating = .init(allocator);
                 defer data.deinit();
-                try writeNativeSnapshotPrefixTxn(txn, allocator, 91, &data.writer, 1, null);
+                try writeNativeSnapshotPrefixTxn(txn, allocator, 91, &data.writer, 1, null, null);
                 try data.writer.writeAll("x");
                 const checkpoint = try GroupStateSnapshotStream.init(data.written());
                 try std.testing.expectEqualStrings("doc:m", checkpoint.byte_range.end);
@@ -6184,7 +6184,7 @@ test "shard state snapshot recovers the installed statement route after owner re
             }
             var data: std.Io.Writer.Allocating = .init(a);
             defer data.deinit();
-            try writeNativeSnapshotPrefixTxn(&frozen, a, 91, &data.writer, 1, null);
+            try writeNativeSnapshotPrefixTxn(&frozen, a, 91, &data.writer, 1, null, null);
             try data.writer.writeAll("x");
             const incoming_split = try GroupStateSnapshotStream.init(data.written());
             const head = try statementHeadTxn(&frozen, 91);
@@ -6355,7 +6355,7 @@ test "shard state snapshot recovers the installed statement route after owner re
                     // same prior route and freeze. The new head has no seal.
                     var advanced: std.Io.Writer.Allocating = .init(a);
                     defer advanced.deinit();
-                    try writeNativeSnapshotPrefixTxn(&raw_read, a, 91, &advanced.writer, 1, null);
+                    try writeNativeSnapshotPrefixTxn(&raw_read, a, 91, &advanced.writer, 1, null, null);
                     try advanced.writer.writeAll("x");
                     const replacement_stream = try GroupStateSnapshotStream.init(advanced.written());
                     try validateGroupStateSnapshotStream(a, 91, replacement_stream);

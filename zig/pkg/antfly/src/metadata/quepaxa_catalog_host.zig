@@ -60,7 +60,9 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = if (@import("api.zig").statement_parents_decoder_ready)
+    pub const decoder_version = if (@import("api.zig").mounted_split_decoder_ready)
+        topology_protocol.quepaxa_mounted_split_version
+    else if (@import("api.zig").statement_parents_decoder_ready)
         topology_protocol.quepaxa_statement_parents_version
     else if (@import("api.zig").mounted_timeline_decoder_ready)
         topology_protocol.quepaxa_statement_activation_version

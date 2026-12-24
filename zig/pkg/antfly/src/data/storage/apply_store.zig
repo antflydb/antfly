@@ -4925,7 +4925,7 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
             const prepared = (try reopened.prepareSnapshotHandle(91, 35)).?;
             defer prepared.destroy();
             const checkpoint = "native checkpoint";
-            try shard_state_store.writeNativeSnapshotPrefixTxn(&prepared.txn, alloc, 91, &output.writer, checkpoint.len, null);
+            try shard_state_store.writeNativeSnapshotPrefixTxn(&prepared.txn, alloc, 91, &output.writer, checkpoint.len, null, null);
             try output.writer.writeAll(checkpoint);
         }
         const compacted = output.written();

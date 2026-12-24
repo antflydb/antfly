@@ -452,6 +452,7 @@ pub const StatementProtocolObservation = struct {
     requires_split: bool = false,
     requires_mounted: bool = false,
     requires_parents: bool = false,
+    requires_mounted_split: bool = false,
 };
 
 pub const ActivationCandidate = struct { id: u64, target: system_catalog.Target };

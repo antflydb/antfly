@@ -1404,6 +1404,47 @@ test "QuePaxa HTTP retirement retry fences delayed failures and requires every d
     try std.testing.expectEqualStrings("", (try store.getTable(tmp, group, table.table_id)).?.relational_retirement_json);
 }
 
+test "QuePaxa HTTP mounted split requires distinct enrollment and recovers with a quorum" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const version = antfly.metadata.topology_protocol.quepaxa_mounted_split_version;
+    const group = 55;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, @splat('4'));
+    defer cluster.deinit();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+    defer a.free(path);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const owner = try mounted.claimWork(0);
+    const Set = struct {
+        fn decoder(peer: *fixture.Group, value: u16) void {
+            peer.mutex.lockUncancelable(peer.io);
+            defer peer.mutex.unlock(peer.io);
+            peer.config.decoder_version = value;
+        }
+    };
+    for (cluster.peers[0..2]) |*peer| Set.decoder(peer, version);
+    Set.decoder(&cluster.peers[2], version - 1);
+
+    const command = antfly.metadata.TransitionCommand{ .decide_statement_split = "SSD2" };
+    // Exercise enrollment only. The state machine validates a full decision.
+    try mounted.ensureStatementReady(owner, .{ .decide_statement_split = "SSD1" });
+    const before = try mounted.readCut();
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.ensureStatementReady(owner, command));
+    try std.testing.expectEqualDeep(before, try mounted.readCut());
+    Set.decoder(&cluster.peers[2], version);
+    try mounted.ensureStatementReady(owner, command);
+    const enrolled = try mounted.readCut();
+    try std.testing.expect(enrolled.index > before.index);
+    cluster.stop(2);
+    try mounted.ensureStatementReady(owner, command);
+    try std.testing.expectEqualDeep(enrolled, try mounted.readCut());
+}
+
 test "QuePaxa HTTP fenced FK decoder activation uses all voters and survives a voter outage" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

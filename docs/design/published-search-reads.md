@@ -8,6 +8,50 @@ together and independently qualify the release branch. Check a release gate only
 pass, with commands and revisions in the evidence below. Historical
 results apply only to the tested revision. **Activation is disabled.**
 
+### Fresh distributed cutover
+
+The release targets fresh Raft and QuePaxa clusters. There are no known
+deployed distributed tables to convert. Earlier migration runs below are
+historical qualification evidence. Online conversion of legacy distributed
+tables and rolling upgrades from experimental protocol versions are out of
+scope. Preserve existing Lite data and ordinary single-request reads.
+
+- [ ] Persist the requirement for native visibility at distributed table
+  creation. A table waiting for its initial owners must never serve through
+  legacy routing. Admit the first write only with a complete native cover.
+- [ ] Resume interrupted creation and transaction decisions from durable
+  state after leader or voter loss. No catalog scan to migrate existing
+  tables. Remove migration-only options and compatibility probes after
+  separating them from recovery checks.
+- [ ] Start clean Raft and QuePaxa clusters with default settings. Verify
+  the first single-shard write and multi-shard transaction, split rollback
+  and completion, failover and cold reopen. Repeat #2164 during writes.
+- [ ] Open an existing Lite database and verify unchanged writes, search,
+  permissions and recovery without distributed configuration.
+
+### Admission and execution targets
+
+- [ ] Ordinary published reads choose a common logical instant from
+  completed storage windows. Require no synchronous ReadIndex, quorum,
+  transaction cleanup or publication-history lookup on this path.
+  Check route, owner incarnation and authorization at delivery. Preserve
+  stronger barriers for explicit linearizable operations. A minimum
+  revision may wait within its caller's deadline.
+- [ ] After a durable shared commit decision, acknowledge the transaction
+  with its minimum revision. Resolve prepared participants asynchronously
+  under a bounded, independently scheduled recovery budget. Verify a lost
+  acknowledgement followed by coordinator replacement and read-your-writes.
+- [ ] Exercise per-shard overload with independent consensus, reader,
+  foreground write, recovery, replay, flush and compaction budgets.
+  Block one shard and require progress on healthy siblings. Use exact
+  temporal corrections for inserts, updates and deletes at the pinned cut.
+- [ ] On an uncontended host, run the optimized 120,000-document,
+  16-shard workload. Target p99 below 20 ms for acquisition, 50 ms for
+  materialized histograms, 200 ms for exact histograms and 250 ms for
+  cross-shard commits. Record CPU and wall time separately. These are
+  targets, not measurements. Reject any mixed batch, wrong bucket,
+  unauthorized result, avoidable timeout or avoidable 503.
+
 Use the same three acceptance tests across every engine and operator.
 Keep the existing statement transaction as the single owner of readers.
 
@@ -19,8 +63,7 @@ Keep the existing statement transaction as the single owner of readers.
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
-  intermittent split refusal before automatic migration. Keep automatic mounted
-  nomination disabled until split handoff works for that owner type.
+  intermittent split refusal before the default distributed cutover.
 - [ ] **Release branch.** Backport only after the main gates pass.
   Repeat the same correctness, performance and resource tests on v0.3.x.
 - [ ] **Applications.** After native qualification, verify the five
@@ -31,7 +74,7 @@ Keep the existing statement transaction as the single owner of readers.
 
 - [ ] **Controlled performance comparison before default activation.**
   Require unmodified upstream, the same candidate with its timeline off,
-  and the candidate with automatic migration. Use one host, one compiler,
+  and the candidate with native visibility at creation. Use one host, one compiler,
   identical workload and fresh data per run. Reject incomplete runs and
   report correctness separately from latency. Investigate any material
   p99 or throughput regression before activation. See the procedure below.
@@ -54,8 +97,8 @@ Keep the existing statement transaction as the single owner of readers.
 - [ ] **Production configuration parity.** Verify ordered WAL apply
   without a test environment switch in the candidate rollout. Require
   independent mounted split and handoff qualification before enabling
-  automatic QuePaxa migration. Recovery must remain available for
-  prepared tables when new nominations are disabled.
+  default QuePaxa creation. Recovery must remain available for
+  prepared tables after a leader change.
 - [ ] **Independent QuePaxa progress and timeline parity on main.**
   Park a real checkpoint apply for ten seconds. Require a sibling write
   and quorum read to complete before release, with no premature cursor
@@ -690,6 +733,26 @@ nomination disabled until the following cases pass together.
   `antfly-statement-frontier-worker-test`, `raft-mounted-batch-writer-test`
   and `quepaxa-mounted-table-test` with `-Dstatement-mounted-migration=true
   -Dstatement-terminal-trace=true -Dstatement-timeline=migrate -Dstrip=true -j1`.
+- [ ] Qualify the ordered successor at `968a8aefa0` after merging
+  upstream OCR. Keep upstream retained-literal version 104. Require
+  data protocol 105 for the mounted baseline, 106 for work transfers
+  and 107 for a mixed successor. These numbers supersede earlier
+  experimental assignments. Require fresh voter evidence before
+  submission and an exact executed command after compaction. A later
+  native route cannot certify the earlier install.
+- [x] Run 1574 on merged main `6f02228292` plus metadata and snapshot
+  repairs passed 178/178 build steps. Ran `antfly-data-storage-test`,
+  `antfly-statement-frontier-test`, `antfly-statement-frontier-worker-test`,
+  `raft-mounted-batch-writer-test`, `quepaxa-mounted-table-test`,
+  `antfly-statement-admission-test` and `quepaxa-metadata-http-test`
+  with the flags recorded in 1570. A three-voter test required complete
+  enrollment and recovered the enrolled capability after one voter
+  stopped. This measures decoder recovery, not live mixed split recovery.
+- [ ] Verify mixed metadata admission across election and cold open.
+  Require explicit mounted split support on the protected roster in
+  addition to V5 and topology version 319. Retain the decoder requirement
+  after compaction in incarnation extension 13. Reject an older snapshot,
+  truncated marker or changed roster. Keep all-Raft V5 recovery working.
 - [ ] Force cold residency, verify remote grants against real metadata
   and exercise lost chosen replies. Recover the original ordered install
   prefix after compaction and remount. Keep mounted reservations and

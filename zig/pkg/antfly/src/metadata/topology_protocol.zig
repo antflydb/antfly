@@ -482,7 +482,9 @@ pub const entry_catalog_revision_version: u16 = tenant_writer_version + 1;
 pub const quepaxa_statement_activation_version: u16 = entry_catalog_revision_version + 1;
 /// Parent-bound split admission uses a distinct catalog log tag.
 pub const quepaxa_statement_parents_version: u16 = quepaxa_statement_activation_version + 1;
-pub const current_version: u16 = quepaxa_statement_parents_version;
+/// Mounted split reservations bind QuePaxa parents and successor receipts (SSD2/SSF2).
+pub const quepaxa_mounted_split_version: u16 = quepaxa_statement_parents_version + 1;
+pub const current_version: u16 = quepaxa_mounted_split_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;
@@ -688,6 +690,8 @@ pub const Activation = struct {
     // Independent of the numeric protocol. Only an all-member V5
     // observation may set this bit. Legacy snapshots carry no such proof.
     statement_split_v5: bool = false,
+    // Numeric upgrades and V5-only rosters cannot authorize mounted splits.
+    mounted_split_v1: bool = false,
 
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
@@ -699,15 +703,59 @@ pub const Activation = struct {
             try writer.objectField("statement_split_v5");
             try writer.write(true);
         }
+        if (self.mounted_split_v1) {
+            try writer.objectField("mounted_split_v1");
+            try writer.write(true);
+        }
         try writer.endObject();
     }
 
+    pub fn supportsMountedSplit(self: @This()) bool {
+        return self.mounted_split_v1 and self.statement_split_v5 and self.version >= quepaxa_mounted_split_version;
+    }
+
     pub fn satisfies(self: @This(), required: @This()) bool {
-        return (!required.statement_split_v5 or self.statement_split_v5) and self.version >= required.version and self.member_count == required.member_count and
+        return (!required.mounted_split_v1 or self.supportsMountedSplit()) and
+            (!required.statement_split_v5 or self.statement_split_v5) and
+            self.version >= required.version and self.member_count == required.member_count and
             std.meta.eql(self.incarnation, required.incarnation) and
             std.meta.eql(self.membership_fingerprint, required.membership_fingerprint);
     }
 };
+
+test "metadata raft apply store statement frontier mounted split requires named proof for the exact V5 roster" {
+    const a = std.testing.allocator;
+    const v5 = Activation{
+        .version = quepaxa_mounted_split_version,
+        .incarnation = "0123456789abcdef0123456789abcdef".*,
+        .member_count = 3,
+        .membership_fingerprint = @splat(7),
+        .statement_split_v5 = true,
+    };
+    var mounted = v5;
+    mounted.mounted_split_v1 = true;
+    for ([_]Activation{ v5, mounted }) |activation| {
+        const bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
+        defer a.free(bytes);
+        try std.testing.expectEqual(activation.mounted_split_v1, std.mem.indexOf(u8, bytes, "mounted_split_v1") != null);
+        const parsed = try std.json.parseFromSlice(Activation, a, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.satisfies(v5));
+        try std.testing.expectEqual(activation.mounted_split_v1, parsed.value.satisfies(mounted));
+    }
+    var other = mounted;
+    other.membership_fingerprint[0] ^= 1;
+    try std.testing.expect(!other.satisfies(mounted));
+    other = mounted;
+    other.incarnation[0] = 'a';
+    try std.testing.expect(!other.satisfies(mounted));
+    other = mounted;
+    other.statement_split_v5 = false;
+    try std.testing.expect(!other.supportsMountedSplit());
+    other = mounted;
+    other.version = quepaxa_statement_parents_version;
+    try std.testing.expect(!other.supportsMountedSplit());
+}
 
 /// Resumable report generations and bounded retired-page collection.
 pub const store_report_baseline_version: u16 = 10;
