@@ -4110,18 +4110,100 @@ class ScratchPolicy(unittest.TestCase):
             [("requireAvailable", "check"), ("compactStep", "check")],
         )
 
+    def test_repair_checkpoints_inherit_the_mounted_owner(self):
+        db = ROOT / "antfly-embedded/src/storage/db"
+        opening = function_flow(
+            (db / "core.zig").read_text(), "openCoreResourcesFromPrimaryStore"
+        )
+        self.assertIn("owned_primary_store_owner.storageMount().indexes()", opening)
+        self.assertEqual(opening.count(".parent=repair_parent"), 2)
+        repair = (db / "derived/index_repair_state.zig").read_text()
+        write = function_flow(repair, "writeUnlockedAt")
+        seal = write.index("frame.seal(")
+        for publish in (
+            "sink.appendSlice(encoded)",
+            "writer.interface.writeAll(encoded)",
+        ):
+            self.assertLess(seal, write.index(publish))
+        self.assertIn(
+            "decodeCheckpoint(alloc,location.parent,raw)",
+            function_flow(repair, "loadUnlockedAt"),
+        )
+        audit = function_flow(
+            (db / "native_backup.zig").read_text(), "inspectProjectionCiphers"
+        )
+        self.assertIn("repair_checkpoint.decodeCheckpoint(alloc,parent,raw)", audit)
+
     def test_private_index_runs_have_no_raw_io_fallback(self):
         embedded = ROOT / "antfly-embedded/src"
         methods = WRITERS | {"readPositionalAll", "setLength"}
         methods.update({"fileForTest", "openFile", "openFileAbsolute", "readFileAlloc"})
-        # Keep new top-level index helpers and graph operators in scope.
-        # The test runner writes its own event log outside the storage API.
-        paths = set(embedded.glob("*.zig")) - {embedded / "test_runner.zig"}
-        paths.add(embedded / "storage/artifact_spool.zig")
-        for name in ("section", "sparse", "search", "graph"):
-            directory = embedded / name
-            self.assertTrue(directory.is_dir())
-            paths.update(directory.rglob("*.zig"))
+        methods.update({"createFilePortable", "openFilePortable"})
+        # Include new operator packages by default. Storage implementations,
+        # service adapters and SQL have separate I/O owners.
+        owned = {
+            "api",
+            "bench",
+            "capi",
+            "chatgpt",
+            "cmd",
+            "common",
+            "serverless",
+            "sql",
+            "storage",
+        }
+        paths = {
+            p
+            for p in embedded.rglob("*.zig")
+            if p.relative_to(embedded).parts[0] not in owned
+            and p != embedded / "test_runner.zig"
+        }
+        storage = embedded / "storage"
+        paths.add(storage / "artifact_spool.zig")
+        for root, owners in (
+            (
+                storage,
+                {
+                    "db",
+                    "lite",
+                    "lsm",
+                    "lsm_backend",
+                    "persistent_sim_fixtures",
+                    "wal_sim_fixtures",
+                },
+            ),
+            (storage / "db", {"catalog"}),
+        ):
+            for directory in root.iterdir():
+                if directory.is_dir() and directory.name not in owners:
+                    paths.update(directory.rglob("*.zig"))
+        reviewed = {
+            "inference/managed_embedder.zig": [("expectHeader", "writeFile")] * 2
+            + [("testBedrockCredentialTrafficBypassesModelQuota", "writeFile")],
+            "inference/providers/bedrock.zig": [("serve", "writeFile")],
+            "system_catalog/selinux_linux.zig": [("init", "readFileAlloc")],
+            "storage/db/algebraic/ownership_test.zig": [("scanFile", "readFileAlloc")],
+            "storage/db/relational/schema_change/rewrite_staging_test.zig": [
+                ("runRewrite", "openFile")
+            ],
+            "storage/db/relational/rows/frozen_image.zig": [
+                ("inspect", "readFileAlloc")
+            ],
+            "storage/db/derived/index_repair_state.zig": [
+                ("loadUnlockedAt", "readFileAlloc")
+            ]
+            * 2
+            + [("writeUnlockedAt", "createFilePortable")],
+            "storage/db/derived/index_generation_manifest.zig": [
+                ("writeReadyForPhysicalFormatWithStorage", "writeFileAbsolute"),
+                ("writeReadyForPhysicalFormatWithStorage", "createFilePortable"),
+                ("loadWithStorage", "readFileAlloc"),
+                ("readLocalManifestAlloc", "readFileAlloc"),
+            ],
+        }
+        self.assertTrue(
+            reviewed.keys() <= {p.relative_to(embedded).as_posix() for p in paths}
+        )
         for path in sorted(paths):
             with self.subTest(path=path.relative_to(embedded)):
                 # Zig struct fields are public. Also flag extracting the backing
@@ -4131,7 +4213,7 @@ class ScratchPolicy(unittest.TestCase):
                     checked = methods | {"file", "key"}
                 # SegmentData uses mmap as a union tag for an already
                 # mapped segment. Account for each reference individually.
-                expected = []
+                expected = reviewed.get(path.relative_to(embedded).as_posix(), [])
                 if path == embedded / "index.zig":
                     expected = [
                         (function, "mmap")

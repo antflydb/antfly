@@ -13986,6 +13986,30 @@ submitted the write immediately after both catalog requests succeeded
 without waiting for local index files. Both backends passed. This case
 allows an admission race but does not force a particular interleaving.
 
+### Repair checkpoint protection
+
+The [index repair checkpoint](pkg/antfly-embedded/src/storage/db/derived/index_repair_state.zig)
+stores replica identities, candidate paths, resume keys and replay pins.
+An enrolled directory derives its checkpoint key from the mounted primary
+under `antfly/directory/index-repair/v1`. The native filesystem and
+storage adapter receive the same AES-256-GCM frame. The 16 MiB payload
+limit excludes framing overhead. An enrolled directory rejects an unsealed
+checkpoint. Released plaintext roots continue to read their checksummed
+payload before migration.
+
+Native backup inspection authenticates a retained repair checkpoint with
+the captured directory key. Restore requires an empty intent list and
+writes a new encrypted replica identity before opening the staged root.
+The checkpoint shares the primary envelope and needs no independent KMS
+lookup. A snapshot retained across rewrap still needs its captured key.
+
+The stripped Debug CLI `434bbf6c965f` passed the encrypted APFS vector
+backfill and cold restart drills on Raft and QuePaxa. The stopped-voter
+checks inspect repair checkpoint headers and require a checkpoint for
+durable repair shadows. Separate native tests authenticate the complete
+frame, reject modified or unsealed state, and check replica rebinding
+after primary-only and full-text restore.
+
 The [stopped-replica verifier](../scripts/recovery/encrypted_indexes.py)
 and inventory collector derive each posting file's index name from
 `indexes/<name>/posting-segments` inside the primary. This includes

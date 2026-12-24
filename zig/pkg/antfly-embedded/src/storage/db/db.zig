@@ -31412,18 +31412,28 @@ pub const DB = struct {
         // but a quiesced fast-path snapshot is required to carry no entries.
         // Rebind that empty state before any staged open so two restored roots
         // never share repair authority.
+        var generation_key: ?lsm_backend_mod.WalProtection = null;
+        defer if (generation_key) |*key| key.deinit();
+        if (opts.primary_backend == .lsm) {
+            if (opts.primary_backend.lsm.directory_key) |managed| {
+                generation_key = try restoredGenerationKey(alloc, io, path, managed);
+            }
+        }
         const repair_path = try index_repair_state.checkpointPathAlloc(alloc, path);
         defer alloc.free(repair_path);
-        if (index_repair_state.load(alloc, repair_path)) |repair_state_value| {
+        var repair_location = index_repair_state.Location.nativeWithIo(repair_path, io);
+        repair_location.parent = if (generation_key) |*key| key else null;
+        if (index_repair_state.loadAt(alloc, repair_location)) |repair_state_value| {
             var repair_state = repair_state_value;
             defer repair_state.deinit(alloc);
             if (repair_state.entries.items.len != 0)
                 return error.NativeBackupRepairStateNotQuiescent;
-            var rebound = try index_repair_state.resetForRootGeneration(
+            var rebound = try index_repair_state.resetForRootGenerationWithIntentsAt(
                 alloc,
-                repair_path,
+                repair_location,
                 repair_state.identity,
                 opts.lsm_root_generation,
+                &.{},
             );
             rebound.deinit(alloc);
         } else |err| switch (err) {
@@ -31437,8 +31447,6 @@ pub const DB = struct {
         // generation and publish the same incompatible v2 pointer used by an
         // online migration. This is an O(index-count) rename/publication step;
         // restoring native data must never manufacture a corpus-wide rebuild.
-        var generation_key: ?lsm_backend_mod.WalProtection = null;
-        defer if (generation_key) |*key| key.deinit();
         for (native_generation.value().projections) |projection| {
             if (native_generation.projectionInvalid(projection.name) or
                 !std.mem.eql(u8, projection.kind, @tagName(types.IndexKind.dense_vector)) or
@@ -31447,11 +31455,6 @@ pub const DB = struct {
                     projection.backend_id,
                     index_manager_mod.IndexManager.dense_native_backup_backend_id,
                 )) continue;
-            if (generation_key == null and opts.primary_backend == .lsm) {
-                if (opts.primary_backend.lsm.directory_key) |managed| {
-                    generation_key = try restoredGenerationKey(alloc, io, path, managed);
-                }
-            }
             try index_manager_mod.IndexManager.publishRestoredNativePhysicalGeneration(
                 alloc,
                 path,
@@ -109019,6 +109022,7 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool, suite: @import("
     var segment_digest: [32]u8 = undefined;
     const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
     const managed_version = checkpoint.managed_aes_version;
+    var original_replica: u128 = undefined;
     {
         var db = try DB.open(a, source.path(), options);
         defer db.close();
@@ -109026,7 +109030,17 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool, suite: @import("
         const invoice = if (include_text) "{\"note\":\"classifiedinvoiceterm\"}" else "{\"private\":1729}";
         try db.batch(.{ .writes = &.{.{ .key = "invoice", .value = invoice }} });
         if (include_text) try db.runUntilIdle();
+        const repair_location = try db.indexRepairStateLocation();
+        try std.testing.expect(repair_location.parent != null);
+        var repair = try index_repair_state.loadOrCreateAt(a, repair_location, db.core.root_generation);
+        defer repair.deinit(a);
+        original_replica = repair.identity.replica_id;
         _ = try db.snapshotNative("managed");
+        const captured_repair_path = try index_repair_state.checkpointPathAlloc(a, snapshot);
+        defer a.free(captured_repair_path);
+        const captured_repair = try native_backup.readFileAlloc(a, io, captured_repair_path, index_repair_state.max_sealed_bytes);
+        defer a.free(captured_repair);
+        try std.testing.expectEqual(checkpoint.directory_aes_version, checkpoint.version(captured_repair));
         if (include_text) {
             const inventory_path = try std.fs.path.join(a, &.{ snapshot, native_backup.manifest_file_name });
             defer a.free(inventory_path);
@@ -109122,6 +109136,10 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool, suite: @import("
     {
         var recovered = try DB.open(a, target.path(), options);
         defer recovered.close();
+        var repair = try recovered.loadIndexRepairState(a);
+        defer repair.deinit(a);
+        try std.testing.expect(repair.identity.replica_id != original_replica);
+        try std.testing.expectEqual(@as(usize, 0), repair.entries.items.len);
         const row = (try recovered.get(a, "invoice")) orelse return error.TestUnexpectedResult;
         defer a.free(row);
         if (include_text) {

@@ -41,7 +41,8 @@ const protected_format_version: u32 = 7;
 pub const manifest_file_name = "native-generation.json";
 const indexes_directory_name = "indexes";
 const applied_checkpoint_file_name = "derived_apply.checkpoint";
-const repair_checkpoint_file_name = "index_repair.checkpoint";
+const repair_checkpoint = @import("derived/index_repair_state.zig");
+const repair_checkpoint_file_name = repair_checkpoint.file_name;
 pub const primary_lsm_directory_name = "primary-lsm";
 pub const max_manifest_bytes: usize = 16 * 1024 * 1024;
 const max_artifacts: usize = 1_000_000;
@@ -1633,6 +1634,20 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
     };
     for (snapshot.artifacts) |artifact| {
         try ensureActive(cancellation);
+        if (std.mem.eql(u8, artifact.path, repair_checkpoint_file_name)) {
+            if (artifact.role != .metadata or artifact.size_bytes > repair_checkpoint.max_sealed_bytes)
+                return error.InvalidNativeBackupManifest;
+            var source = try tree.open(artifact.path);
+            defer source.close();
+            if (source.len() != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+            const raw = try alloc.alloc(u8, @intCast(artifact.size_bytes));
+            defer alloc.free(raw);
+            try source.readInto(0, raw);
+            var state = try repair_checkpoint.decodeCheckpoint(alloc, parent, raw);
+            defer state.deinit(alloc);
+            if (state.entries.items.len != 0) return error.NativeBackupRepairStateNotQuiescent;
+            continue;
+        }
         if (artifact.role == .shared_acceleration and
             std.mem.eql(u8, artifact.path, "indexes/vector-blocks/CURRENT"))
         {
@@ -2581,6 +2596,36 @@ test "native generated pin cleanup removes hardlinks despite pending cancellatio
     const original = try readFileAlloc(alloc, io, source, 64);
     defer alloc.free(original);
     try std.testing.expectEqualStrings("immutable", original);
+}
+
+test "backup preflight authenticates the native repair checkpoint" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var parent = DirectoryProtection.initForDirectory(io, &@as([32]u8, @splat(8)), @splat(4));
+    defer parent.deinit();
+    const path = try repair_checkpoint.checkpointPathAlloc(a, root);
+    defer a.free(path);
+    var location = repair_checkpoint.Location.nativeWithIo(path, io);
+    location.parent = &parent;
+    var initial = try repair_checkpoint.loadOrCreateAt(a, location, 1);
+    defer initial.deinit(a);
+    const bytes = try tmp.dir.readFileAlloc(io, repair_checkpoint_file_name, a, .limited(repair_checkpoint.max_sealed_bytes));
+    defer a.free(bytes);
+    const snapshot: Manifest = .{
+        .format_version = format_version,
+        .capture_target_sequence = 7,
+        .artifacts = &.{.{ .path = repair_checkpoint_file_name, .install_path = repair_checkpoint_file_name, .role = .metadata, .projection_name = "", .size_bytes = bytes.len, .sha256 = &@as([64]u8, @splat('0')) }},
+        .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_aes_version },
+        .projections = &.{},
+    };
+    _ = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
+    bytes[bytes.len - 1] ^= 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = repair_checkpoint_file_name, .data = bytes });
+    try std.testing.expectError(error.AuthenticationFailed, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
 }
 
 test "backup preflight binds both graph checkpoints to their index and direction" {

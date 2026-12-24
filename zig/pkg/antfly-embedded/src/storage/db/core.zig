@@ -416,6 +416,7 @@ pub const OpenedPrimaryStore = struct {
 };
 
 pub const IndexRepairCheckpoint = struct {
+    parent: ?*const lsm_backend_mod.WalProtection,
     lock_key: []u8,
     path: []u8,
     storage: ?lsm_backend_mod.Storage = null,
@@ -431,6 +432,7 @@ pub const IndexRepairCheckpoint = struct {
     pub fn location(self: *const @This()) index_repair_state.Location {
         return .{
             .lock_key = self.lock_key,
+            .parent = self.parent,
             .path = self.path,
             .storage = self.storage,
             .io = self.io,
@@ -3649,11 +3651,16 @@ pub fn openCoreResourcesFromPrimaryStore(
     // Progress v2 lives entirely in the primary KV store, for every backend
     // kind; there is no longer an external checkpoint-sidecar file to
     // locate.
+    const repair_parent = switch (owned_primary_store_owner.storageMount().indexes()) {
+        .directory => |parent| parent,
+        .plaintext, .scratch_only => null,
+    };
     const index_repair_checkpoint = if (index_repair_checkpoint_storage) |storage| checkpoint_blk: {
         const checkpoint_path = try index_repair_state.checkpointPathAlloc(alloc, index_base_path);
         errdefer alloc.free(checkpoint_path);
         const lock_key = try storage.rootIdentityAlloc(alloc, checkpoint_path);
         break :checkpoint_blk IndexRepairCheckpoint{
+            .parent = repair_parent,
             .lock_key = lock_key,
             .path = checkpoint_path,
             .storage = storage,
@@ -3663,6 +3670,7 @@ pub fn openCoreResourcesFromPrimaryStore(
             const checkpoint_path = try index_repair_state.checkpointPathAlloc(alloc, path);
             errdefer alloc.free(checkpoint_path);
             break :checkpoint_blk IndexRepairCheckpoint{
+                .parent = repair_parent,
                 .lock_key = try alloc.dupe(u8, checkpoint_path),
                 .path = checkpoint_path,
             };

@@ -195,6 +195,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "db repair activation",
             "storage.db.derived.index_repair_state",
+            "db managed directory native checkpoint",
+            "protected directory text native backup",
             "db dense shadow activation rejects surplus candidate coverage",
             "db paused dense repair resumes its durable candidate after restart",
             "db dense repair durably yields and resumes",

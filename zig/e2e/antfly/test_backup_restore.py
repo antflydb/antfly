@@ -4806,6 +4806,21 @@ def _restart_index_voters(
         primary, owner = _table_directory_stores(
             root, group, identity, cluster.backend
         )[0]
+        # Readers can omit a repair checkpoint until the first repair.
+        # Every durable shadow must have its own root's replay state.
+        repair = primary / "index_repair.checkpoint"
+        if any(primary.glob(".repair-shadow-*")):
+            assert repair.is_file(), repair
+        for path in (repair, repair.with_name(repair.name + ".tmp-index-repair")):
+            if path.exists():
+                with path.open("rb") as stream:
+                    prefix = stream.read(8)
+                # A killed writer may have published only part of the header
+                # to staging. The final checkpoint must have the full frame.
+                if path == repair:
+                    assert prefix == b"AFDMCK04", path
+                else:
+                    assert b"AFDMCK04".startswith(prefix), path
         result = verify(cluster.cli_binary, primary, owner, ring, *additional_postings)
         if audit_vectors:
             unbound.update(result)
