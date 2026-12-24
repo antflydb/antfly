@@ -25,7 +25,11 @@ import {
 import type { BetterAuthPlugin, DBAdapter, DBTransactionAdapter } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
 
-import { clearSessionReferences, otherSessionLogout } from "./enterprise-sessions.js";
+import {
+  clearSessionReferences,
+  installSessionLogout,
+  otherSessionLogout,
+} from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
 type Roles = Readonly<Record<string, readonly string[]>>;
@@ -204,6 +208,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   }
 
   let db: DBAdapter | undefined;
+  let credentialModels: string[] = [];
   function database(): DBAdapter {
     if (!db) throw new Error("Install the Antfly enterprise plugin first");
     return db;
@@ -515,7 +520,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   }
   async function clearSessions(tx: Database, userId: string) {
     tx = underlying.get(tx) ?? tx;
-    for (const table of ["session", "oauthAccessToken", "oauthRefreshToken"]) {
+    for (const table of credentialModels) {
       await tx.deleteMany({ model: table, where: [field("userId", userId)] });
     }
   }
@@ -779,6 +784,15 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         );
       }
       db = ctx.adapter;
+      // Only OAuth is optional. Schema or storage errors on a configured
+      // model must abort the entire cleanup and projection transaction.
+      credentialModels = [
+        "session",
+        ...["oauthAccessToken", "oauthRefreshToken"].filter((model) =>
+          Object.hasOwn(ctx.tables, model)
+        ),
+      ];
+      installSessionLogout(ctx);
       return {
         context: {
           adapter: withSessionLifecycle(ctx),

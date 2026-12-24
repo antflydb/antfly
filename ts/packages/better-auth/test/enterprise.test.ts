@@ -566,7 +566,10 @@ const storageModes = [
   { secondary: true, preserve: true },
 ];
 
-async function sessionFixture({ secondary, preserve }: (typeof storageModes)[number]) {
+async function sessionFixture(
+  { secondary, preserve }: (typeof storageModes)[number],
+  oauth = false
+) {
   const database = new DatabaseSync(":memory:");
   const cache = new Map<string, string>();
   onTestFinished(() => database.close());
@@ -583,6 +586,7 @@ async function sessionFixture({ secondary, preserve }: (typeof storageModes)[num
   };
   let generation = 1;
   const revoked: string[] = [];
+  const disabled: string[] = [];
   const owners = new Map<string, string>();
   const bridge = antflyEnterprise({
     origin: "https://native.example",
@@ -603,8 +607,9 @@ async function sessionFixture({ secondary, preserve }: (typeof storageModes)[num
           ? ((await req.json()) as { subject: string; change: { op: string; id: string } })
           : undefined;
       if (body?.change) {
-        expect(body.change.op).toBe("revoke_credentials");
-        revoked.push(body.change.id);
+        if (body.change.op === "deactivate_user") disabled.push(body.change.id);
+        else if (body.change.op === "revoke_credentials") revoked.push(body.change.id);
+        else expect(body.change.op).toBe("replace_roles");
         const revision = String(++generation);
         await state.pauseResponse?.();
         return Response.json({ revision, id: body.change.id });
@@ -646,6 +651,22 @@ async function sessionFixture({ secondary, preserve }: (typeof storageModes)[num
         }),
       },
       bridge.plugin,
+      ...(oauth
+        ? [
+            jwt({
+              jwks: { keyPairConfig: { alg: "RS256" } },
+              jwt: { issuer, audience, expirationTime: "5m" },
+            }),
+            oauthProvider({
+              loginPage: "/login",
+              consentPage: "/consent",
+              resources: [audience],
+              scopes: ["database"],
+              accessTokenExpiresIn: 300,
+              customAccessTokenClaims: bridge.customAccessTokenClaims,
+            }),
+          ]
+        : []),
       testUtils(),
     ],
     databaseHooks: {
@@ -713,6 +734,7 @@ async function sessionFixture({ secondary, preserve }: (typeof storageModes)[num
     state,
     owners,
     revoked,
+    disabled,
     bridge,
     auth,
     ctx,
@@ -722,6 +744,195 @@ async function sessionFixture({ secondary, preserve }: (typeof storageModes)[num
     options,
   };
 }
+
+it.each(
+  storageModes
+)("runs account-wide hooks through the last page with secondary=$secondary preserve=$preserve", async (mode) => {
+  const { auth, ctx, api, state, first, cache, database, revoked } = await sessionFixture(mode);
+  const headers = await ctx.test.getAuthHeaders({ userId: first });
+  const password = secret();
+  await auth.api.setPassword({ headers, body: { newPassword: password } });
+  for (let i = 0; i < 130; i++) await api.createSession(first);
+  const rows = database
+    .prepare("SELECT token FROM session ORDER BY id")
+    .all()
+    .map((row) => String(row.token));
+  expect(rows).toHaveLength(131);
+  state.pluginVeto = rows[118] ?? "";
+  state.userVeto = rows[127] ?? "";
+  const vetoes = [state.pluginVeto, state.userVeto];
+  const selected = rows.filter((token) => !vetoes.includes(token));
+  const deletes: string[] = [];
+  state.onDelete = (key) => deletes.push(key);
+  await expect(
+    runWithTransaction(ctx.adapter, async () => {
+      await api.deleteUserSessions(first);
+      expect(state.ended).toEqual([]);
+      expect(deletes).toEqual([]);
+      throw new Error("cancel");
+    })
+  ).rejects.toThrow("cancel");
+  expect(revoked).toHaveLength(0);
+  state.before.length = 0;
+  await auth.api.changePassword({
+    headers,
+    body: { currentPassword: password, newPassword: secret(), revokeOtherSessions: true },
+  });
+  expect(state.before).toEqual(rows);
+  expect(state.ended).toEqual(selected);
+  expect(revoked).toHaveLength(1);
+  if (mode.secondary) {
+    expect(deletes.sort()).toEqual([...selected].sort());
+    expect(vetoes.every((token) => cache.has(token))).toBe(true);
+  }
+  state.before.length = state.ended.length = 0;
+  state.pluginVeto = state.userVeto = "";
+  const current = await ctx.test.getAuthHeaders({ userId: first });
+  for (let i = 0; i < 110; i++) await api.createSession(first);
+  await auth.api.revokeSessions({ headers: current });
+  expect(state.before).toHaveLength(114);
+  expect(state.ended).toEqual(state.before);
+  expect(revoked).toHaveLength(2);
+}, 30000);
+
+it.each([
+  false,
+  true,
+])("evicts each committed key once for direct, transactional and multi-user logout with preserve=%s", async (preserve) => {
+  const { api, first, provision, cache, ctx, state, revoked } = await sessionFixture({
+    secondary: true,
+    preserve,
+  });
+  const second = await provision("second");
+  const deletes: string[] = [];
+  state.onDelete = (key) => deletes.push(key);
+  for (const operation of ["direct", "transaction", "tokens"]) {
+    const tokens = [];
+    for (let i = 0; i < 131; i++) tokens.push((await api.createSession(first)).token);
+    const expected = [...tokens, `active-sessions-${first}`];
+    deletes.length = state.ended.length = state.before.length = 0;
+    if (operation === "tokens") {
+      const other = await api.createSession(second);
+      expected.push(other.token, `active-sessions-${second}`);
+      tokens.push(other.token);
+      await api.deleteSessions([...tokens, other.token]);
+    } else if (operation === "direct") await api.deleteUserSessions(first);
+    else
+      await runWithTransaction(ctx.adapter, async () => {
+        await api.deleteUserSessions(first);
+        expect(deletes).toEqual([]);
+      });
+    expect(state.before.sort()).toEqual(tokens.sort());
+    expect(state.ended.sort()).toEqual(tokens);
+    expect(deletes.sort()).toEqual(expected.sort());
+    expect(expected.some((key) => cache.has(key))).toBe(false);
+  }
+  expect(revoked).toHaveLength(4);
+}, 30000);
+
+it("supports explicit credential cleanup and account deletion without OAuth tables", async () => {
+  const { api, first, provision, bridge, revoked, disabled, state, owners } = await sessionFixture({
+    secondary: false,
+    preserve: false,
+  });
+  const session = await api.createSession(first);
+  await bridge.revoke(first);
+  expect(await api.findSession(session.token)).toBeNull();
+  expect(revoked).toEqual([owners.get(first)]);
+  const second = await provision("offboarding");
+  const next = await api.createSession(second);
+  await bridge.deactivate(second);
+  expect(await api.findSession(next.token)).toBeNull();
+  expect(disabled).toEqual([owners.get(second)]);
+  for (let i = 0; i < 106; i++) await api.createSession(first);
+  state.userVeto = (await api.createSession(first)).token;
+  await expect(api.deleteUser(first)).rejects.toThrow("session policy");
+  expect(state.ended).toEqual([]);
+  expect(await api.findUserById(first)).toBeTruthy();
+  state.userVeto = "";
+  await api.deleteUser(first);
+  expect(await api.findUserById(first)).toBeNull();
+  expect(state.ended).toHaveLength(107);
+  expect(disabled).toEqual([owners.get(second), owners.get(first)]);
+});
+
+it("rolls back explicit revocation when a configured OAuth store fails", async () => {
+  const { api, first, database, bridge, revoked } = await sessionFixture(
+    { secondary: false, preserve: false },
+    true
+  );
+  const session = await api.createSession(first);
+  database.exec("DROP TABLE oauthAccessToken");
+  await expect(bridge.revoke(first)).rejects.toThrow();
+  expect(await api.findSession(session.token)).toBeTruthy();
+  expect(await bridge.flush(first)).toBe(0);
+  expect(revoked).toHaveLength(0);
+});
+
+it.each([
+  false,
+  true,
+])("batches real OAuth provider planning without changing grant decisions with preserve=%s", async (preserve) => {
+  const { auth, ctx, api, first, database, state } = await sessionFixture(
+    { secondary: true, preserve },
+    true
+  );
+  const headers = await ctx.test.getAuthHeaders({ userId: first });
+  const selected = await api.createSession(first);
+  const kept = await api.createSession(first);
+  state.userVeto = kept.token;
+  database.exec(`INSERT INTO oauthClient (id, clientId, redirectUris) VALUES ('test','app','[]')`);
+  function grant(
+    model: "oauthAccessToken" | "oauthRefreshToken",
+    id: string,
+    session: string,
+    offline = false
+  ) {
+    database
+      .prepare(`INSERT INTO "${model}" (id,token,clientId,userId,sessionId,createdAt,expiresAt,scopes)
+       VALUES (?,?,'app',?,?,datetime('now'),datetime('now','+1 hour'),?)`)
+      .run(
+        id,
+        secret(),
+        first,
+        session,
+        JSON.stringify(offline ? ["offline_access"] : ["database"])
+      );
+  }
+  for (let i = 0; i < 255; i++) {
+    const session = await api.createSession(first);
+    if (i % 10 === 0) grant("oauthAccessToken", `other-${i}`, session.id);
+  }
+  // One session alone spans two pages of grants.
+  for (let i = 0; i < 260; i++) grant("oauthAccessToken", String(i), selected.id);
+  grant("oauthAccessToken", "veto", kept.id);
+  grant("oauthRefreshToken", "ordinary", selected.id);
+  grant("oauthRefreshToken", "offline", selected.id, true);
+  grant("oauthRefreshToken", "veto", kept.id);
+  const prepare = database.prepare.bind(database);
+  let reads = 0,
+    tokens = 0,
+    clients = 0;
+  database.prepare = (sql) => {
+    if (/select/i.test(sql)) {
+      reads++;
+      if (/oauth(Access|Refresh)Token/i.test(sql)) tokens++;
+      if (/oauthClient/i.test(sql)) clients++;
+    }
+    return prepare(sql);
+  };
+  await auth.api.revokeOtherSessions({ headers });
+  expect(reads).toBeLessThanOrEqual(23);
+  expect(tokens).toBe(7);
+  expect(clients).toBe(3);
+  expect(state.ended).toHaveLength(256);
+  expect(prepare("SELECT id FROM oauthAccessToken WHERE revoked IS NULL").all()).toEqual([
+    { id: "veto" },
+  ]);
+  expect(
+    prepare("SELECT id FROM oauthRefreshToken WHERE revoked IS NULL ORDER BY id").all()
+  ).toEqual([{ id: "offline" }, { id: "veto" }]);
+}, 30000);
 
 it.each(
   storageModes
@@ -969,6 +1180,28 @@ it.each(
   expect(state.cacheGets).toBe(mode.preserve ? 2 : 0);
   expect(references()).toHaveLength(mode.secondary ? 1 : 0);
 }, 30000);
+
+it.each([
+  false,
+  true,
+])("recovers direct token cleanup after a cache failure with preserve=%s", async (preserve) => {
+  const { api, first, cache, state, revoked } = await sessionFixture({ secondary: true, preserve });
+  const { token } = await api.createSession(first);
+  const index = `active-sessions-${first}`;
+  state.onDelete = (key) => {
+    if (key !== token) return;
+    state.onDelete = undefined;
+    throw new Error("interrupted");
+  };
+  await api.deleteSession(token);
+  expect(cache.has(token)).toBe(true);
+  expect(cache.has(index)).toBe(true);
+  await api.deleteSessions([token]);
+  expect(cache.has(token)).toBe(false);
+  expect(cache.has(index)).toBe(false);
+  expect(revoked).toHaveLength(1);
+  expect(state.ended).toEqual([token]);
+});
 
 it.each([
   false,
