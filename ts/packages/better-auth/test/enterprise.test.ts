@@ -24,7 +24,7 @@ import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
 import { testUtils } from "better-auth/plugins";
 import { jwt } from "better-auth/plugins/jwt";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { antflyEnterprise } from "../src/enterprise.js";
 
 const role = "b".repeat(32);
@@ -560,20 +560,28 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
   }
 }, 30000);
 
-it.each([
+const storageModes = [
   { secondary: false, preserve: false },
   { secondary: true, preserve: false },
   { secondary: true, preserve: true },
-])("delivers one revocation per account with secondary=$secondary preserve=$preserve", async ({
-  secondary,
-  preserve,
-}) => {
+];
+
+async function sessionFixture({ secondary, preserve }: (typeof storageModes)[number]) {
   const database = new DatabaseSync(":memory:");
   const cache = new Map<string, string>();
-  let unavailable = false;
+  onTestFinished(() => database.close());
+  const state = {
+    unavailable: false,
+    nativeReads: 0,
+    pauseResponse: undefined as (() => Promise<void>) | undefined,
+    pluginVeto: "",
+    userVeto: "",
+    before: [] as string[],
+    ended: [] as string[],
+    cacheGets: 0,
+    onDelete: undefined as ((key: string) => void) | undefined,
+  };
   let generation = 1;
-  let nativeReads = 0;
-  let pauseResponse: (() => Promise<void>) | undefined;
   const revoked: string[] = [];
   const owners = new Map<string, string>();
   const bridge = antflyEnterprise({
@@ -587,7 +595,7 @@ it.each([
     sessionToken: secret(),
     scim: { token: secret(), connectionId: "directory", groups: { engineering: [role] } },
     fetch: async (input, init) => {
-      if (unavailable) return Response.json({}, { status: 503 });
+      if (state.unavailable) return Response.json({}, { status: 503 });
       const req = new Request(input, init);
       const url = new URL(req.url);
       const body =
@@ -598,10 +606,10 @@ it.each([
         expect(body.change.op).toBe("revoke_credentials");
         revoked.push(body.change.id);
         const revision = String(++generation);
-        await pauseResponse?.();
+        await state.pauseResponse?.();
         return Response.json({ revision, id: body.change.id });
       }
-      nativeReads++;
+      state.nativeReads++;
       const subject = url.searchParams.get("value") ?? body?.subject ?? "";
       const user = { id: owners.get(subject), identity: { issuer, subject }, active: true };
       return Response.json(
@@ -619,11 +627,46 @@ it.each([
     database,
     secret: secret(),
     baseURL: issuer,
-    plugins: [bridge.plugin, testUtils()],
+    plugins: [
+      {
+        id: "session-policy",
+        init: () => ({
+          options: {
+            databaseHooks: {
+              session: {
+                delete: {
+                  before: async ({ token }: { token: string }) => {
+                    state.before.push(token);
+                    if (token === state.pluginVeto) return false as const;
+                  },
+                },
+              },
+            },
+          },
+        }),
+      },
+      bridge.plugin,
+      testUtils(),
+    ],
+    databaseHooks: {
+      session: {
+        delete: {
+          before: async ({ token }: { token: string }) => {
+            if (token === state.userVeto) return false as const;
+          },
+          after: async ({ token }: { token: string }) => {
+            state.ended.push(token);
+          },
+        },
+      },
+    },
     ...(secondary
       ? {
           secondaryStorage: {
-            get: async (key: string) => cache.get(key) ?? null,
+            get: async (key: string) => {
+              state.cacheGets++;
+              return cache.get(key) ?? null;
+            },
             getAndDelete: (key: string) => {
               const value = cache.get(key);
               cache.delete(key);
@@ -638,6 +681,7 @@ it.each([
               cache.set(key, value);
             },
             delete: async (key: string) => {
+              state.onDelete?.(key);
               cache.delete(key);
             },
           },
@@ -645,162 +689,349 @@ it.each([
         }
       : {}),
   };
-  try {
-    await (await getMigrations(options)).runMigrations();
-    const auth = betterAuth(options);
-    const ctx = await auth.$context;
-    const api = ctx.internalAdapter;
-    async function provision(name: string) {
-      const user = await api.createUser(
-        {
-          name,
-          email: `${name}@example.test`,
-          emailVerified: true,
-        },
-        { method: "admin" }
-      );
-      owners.set(user.id, randomBytes(16).toString("hex"));
-      return user.id;
-    }
-    const first = await provision("first");
-    const second = await provision("second");
-    const session = await api.createSession(first);
-    // Sliding expiration is a renewal, and must leave credentials intact.
-    await ctx.adapter.updateMany({
-      model: "session",
-      where: [
-        { field: "token", value: session.token },
-        { field: "expiresAt", operator: "gt", value: new Date() },
-      ],
-      update: { expiresAt: new Date(Date.now() + 3_600_000) },
-    });
-    expect(revoked).toEqual([]);
-    const prepare = database.prepare.bind(database);
-    let reads = 0;
-    database.prepare = (sql) => {
-      if (/select/i.test(sql) && /antflyIdentityProjection/i.test(sql)) reads++;
-      return prepare(sql);
-    };
-    await expect(
-      runWithTransaction(ctx.adapter, async () => {
-        await api.deleteSession(session.token);
-        expect(revoked).toEqual([]);
-        throw Error("rollback");
-      })
-    ).rejects.toThrow("rollback");
-    expect(await bridge.flush(first)).toBe(0);
-    expect(prepare("SELECT COUNT(*) n FROM session WHERE token = ?").get(session.token)?.n).toBe(1);
-    reads = 0;
-    await api.deleteSession(session.token);
-    const singleReads = reads;
-    expect(singleReads).toBeLessThanOrEqual(3);
-    expect(revoked).toEqual([owners.get(first)]);
-    expect(prepare("SELECT COUNT(*) n FROM session WHERE token = ?").get(session.token)?.n).toBe(
-      preserve ? 1 : 0
+  await (await getMigrations(options)).runMigrations();
+  const auth = betterAuth(options);
+  const ctx = await auth.$context;
+  const api = ctx.internalAdapter;
+  async function provision(name: string) {
+    const user = await api.createUser(
+      {
+        name,
+        email: `${name}@example.test`,
+        emailVerified: true,
+      },
+      { method: "admin" }
     );
-    await api.deleteSession(session.token);
-    expect(revoked).toHaveLength(1);
-
-    for (let i = 0; i < 50; i++) await api.createSession(first);
-    reads = 0;
-    await api.deleteUserSessions(first);
-    expect(reads).toBe(singleReads);
-    expect(revoked).toHaveLength(2);
-    const tokens: string[] = [];
-    for (let i = 0; i < 257; i++) tokens.push((await api.createSession(first)).token);
-    tokens.push((await api.createSession(second)).token);
-    reads = 0;
-    await runWithTransaction(ctx.adapter, async () => {
-      await api.deleteSessions(tokens);
-      expect(revoked).toHaveLength(2);
-    });
-    expect(reads).toBeLessThanOrEqual(4);
-    expect(revoked.slice(2).sort()).toEqual([...owners.values()].sort());
-    await api.deleteSessions(tokens);
-    expect(revoked).toHaveLength(4);
-    const retry = await api.createSession(first);
-    unavailable = true;
-    await api.deleteSession(retry.token);
-    unavailable = false;
-    expect(await bridge.flush(first)).toBe(1);
-    expect(revoked.slice(4)).toEqual([owners.get(first)]);
-    const last = await api.createSession(first);
-    await ctx.adapter.transaction(async (tx) => {
-      await tx.delete({ model: "session", where: [{ field: "token", value: last.token }] });
-      expect(revoked).toHaveLength(5);
-    });
-    expect(revoked.slice(5)).toEqual([owners.get(first)]);
-    // The public endpoint fans out deleteSession calls. Even a multi-page
-    // selection should stage and resolve the account just once.
-    const headers = await ctx.test.getAuthHeaders({ userId: first });
-    const otherSessions = secondary ? 257 : 50;
-    for (let i = 0; i < otherSessions; i++) await api.createSession(first);
-    reads = 0;
-    nativeReads = 0;
-    expect((await auth.api.revokeOtherSessions({ headers })).status).toBe(true);
-    expect(reads).toBe(singleReads);
-    expect(nativeReads).toBe(2);
-    expect(revoked.slice(6)).toEqual([owners.get(first)]);
-    expect((await api.listSessions(first)).filter((s) => s.expiresAt > new Date())).toHaveLength(1);
-
-    // An unavailable native catalog cannot interrupt Better Auth's cache
-    // eviction. Retrying the committed intent must leave newer logins alone.
-    const previous = await api.createSession(first);
-    unavailable = true;
-    expect((await auth.api.revokeSessions({ headers })).status).toBe(true);
-    expect(await api.findSession(previous.token)).toBeNull();
-    expect(cache.has(previous.token)).toBe(false);
-    const fresh = await api.createSession(first);
-    unavailable = false;
-    expect(await bridge.flush(first)).toBe(1);
-    expect(await api.findSession(fresh.token)).toBeTruthy();
-    expect(revoked.slice(7)).toEqual([owners.get(first)]);
-    unavailable = true;
-    await runWithTransaction(ctx.adapter, async () => {
-      await api.deleteUserSessions(first);
-    });
-    expect(await api.findSession(fresh.token)).toBeNull();
-    unavailable = false;
-    expect(await bridge.flush(first)).toBe(1);
-    expect(revoked.slice(8)).toEqual([owners.get(first)]);
-
-    // The first request has committed and Antfly has advanced its generation.
-    // A worker observes that advance before the original response arrives.
-    // A subsequent logout must still deliver its own revocation.
-    const current = await ctx.test.getAuthHeaders({ userId: first });
-    await api.createSession(first);
-    let release!: () => void;
-    const delayed = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const committed = new Promise<void>((resolve) => {
-      pauseResponse = () => {
-        pauseResponse = undefined;
-        resolve();
-        return delayed;
-      };
-    });
-    const earlier = auth.api.revokeOtherSessions({ headers: current });
-    try {
-      await committed;
-      expect(await bridge.flush(first)).toBe(1);
-      const newer = await api.createSession(first);
-      expect((await auth.api.revokeOtherSessions({ headers: current })).status).toBe(true);
-      expect(await api.findSession(newer.token)).toBeNull();
-      expect(revoked.slice(9)).toEqual([owners.get(first), owners.get(first)]);
-    } finally {
-      release();
-      await earlier;
-    }
-    expect(await bridge.flush(first)).toBe(0);
-    if (preserve) {
-      await expect(
-        betterAuth({ ...options, session: { storeSessionInDatabase: false } }).$context
-      ).rejects.toThrow("session.storeSessionInDatabase");
-    }
-  } finally {
-    database.close();
+    owners.set(user.id, randomBytes(16).toString("hex"));
+    return user.id;
   }
+  const first = await provision("first");
+
+  return {
+    database,
+    cache,
+    state,
+    owners,
+    revoked,
+    bridge,
+    auth,
+    ctx,
+    api,
+    first,
+    provision,
+    options,
+  };
+}
+
+it.each(
+  storageModes
+)("delivers one revocation per account with secondary=$secondary preserve=$preserve", async ({
+  secondary,
+  preserve,
+}) => {
+  const {
+    database,
+    cache,
+    state,
+    owners,
+    revoked,
+    bridge,
+    auth,
+    ctx,
+    api,
+    first,
+    provision,
+    options,
+  } = await sessionFixture({ secondary, preserve });
+  const second = await provision("second");
+  const session = await api.createSession(first);
+  // Sliding expiration is a renewal, and must leave credentials intact.
+  await ctx.adapter.updateMany({
+    model: "session",
+    where: [
+      { field: "token", value: session.token },
+      { field: "expiresAt", operator: "gt", value: new Date() },
+    ],
+    update: { expiresAt: new Date(Date.now() + 3_600_000) },
+  });
+  expect(revoked).toEqual([]);
+  const prepare = database.prepare.bind(database);
+  let reads = 0;
+  database.prepare = (sql) => {
+    if (/select/i.test(sql) && /antflyIdentityProjection/i.test(sql)) reads++;
+    return prepare(sql);
+  };
+  await expect(
+    runWithTransaction(ctx.adapter, async () => {
+      await api.deleteSession(session.token);
+      expect(revoked).toEqual([]);
+      throw Error("rollback");
+    })
+  ).rejects.toThrow("rollback");
+  expect(await bridge.flush(first)).toBe(0);
+  expect(prepare("SELECT COUNT(*) n FROM session WHERE token = ?").get(session.token)?.n).toBe(1);
+  reads = 0;
+  await api.deleteSession(session.token);
+  const singleReads = reads;
+  expect(singleReads).toBeLessThanOrEqual(3);
+  expect(revoked).toEqual([owners.get(first)]);
+  expect(prepare("SELECT COUNT(*) n FROM session WHERE token = ?").get(session.token)?.n).toBe(
+    preserve ? 1 : 0
+  );
+  await api.deleteSession(session.token);
+  expect(revoked).toHaveLength(1);
+
+  for (let i = 0; i < 50; i++) await api.createSession(first);
+  reads = 0;
+  await api.deleteUserSessions(first);
+  expect(reads).toBe(singleReads);
+  expect(revoked).toHaveLength(2);
+  const tokens: string[] = [];
+  for (let i = 0; i < 257; i++) tokens.push((await api.createSession(first)).token);
+  tokens.push((await api.createSession(second)).token);
+  reads = 0;
+  await runWithTransaction(ctx.adapter, async () => {
+    await api.deleteSessions(tokens);
+    expect(revoked).toHaveLength(2);
+  });
+  expect(reads).toBeLessThanOrEqual(4);
+  expect(revoked.slice(2).sort()).toEqual([...owners.values()].sort());
+  if (secondary) {
+    expect(cache.has(`active-sessions-${first}`)).toBe(false);
+    expect(cache.has(`active-sessions-${second}`)).toBe(false);
+  }
+  await api.deleteSessions(tokens);
+  expect(revoked).toHaveLength(4);
+  const retry = await api.createSession(first);
+  state.unavailable = true;
+  await api.deleteSession(retry.token);
+  state.unavailable = false;
+  expect(await bridge.flush(first)).toBe(1);
+  expect(revoked.slice(4)).toEqual([owners.get(first)]);
+  const last = await api.createSession(first);
+  await ctx.adapter.transaction(async (tx) => {
+    await tx.delete({ model: "session", where: [{ field: "token", value: last.token }] });
+    expect(revoked).toHaveLength(5);
+  });
+  expect(revoked.slice(5)).toEqual([owners.get(first)]);
+  // The public endpoint fans out deleteSession calls. Even a multi-page
+  // selection should stage and resolve the account just once.
+  const headers = await ctx.test.getAuthHeaders({ userId: first });
+  const otherSessions = secondary ? 257 : 50;
+  for (let i = 0; i < otherSessions; i++) await api.createSession(first);
+  reads = 0;
+  state.nativeReads = 0;
+  expect((await auth.api.revokeOtherSessions({ headers })).status).toBe(true);
+  expect(reads).toBe(singleReads);
+  expect(state.nativeReads).toBe(2);
+  expect(revoked.slice(6)).toEqual([owners.get(first)]);
+  expect((await api.listSessions(first)).filter((s) => s.expiresAt > new Date())).toHaveLength(1);
+
+  // An unavailable native catalog cannot interrupt Better Auth's cache
+  // eviction. Retrying the committed intent must leave newer logins alone.
+  const previous = await api.createSession(first);
+  state.unavailable = true;
+  expect((await auth.api.revokeSessions({ headers })).status).toBe(true);
+  expect(await api.findSession(previous.token)).toBeNull();
+  expect(cache.has(previous.token)).toBe(false);
+  const fresh = await api.createSession(first);
+  state.unavailable = false;
+  expect(await bridge.flush(first)).toBe(1);
+  expect(await api.findSession(fresh.token)).toBeTruthy();
+  expect(revoked.slice(7)).toEqual([owners.get(first)]);
+  state.unavailable = true;
+  await runWithTransaction(ctx.adapter, async () => {
+    await api.deleteUserSessions(first);
+  });
+  expect(await api.findSession(fresh.token)).toBeNull();
+  state.unavailable = false;
+  expect(await bridge.flush(first)).toBe(1);
+  expect(revoked.slice(8)).toEqual([owners.get(first)]);
+
+  // The first request has committed and Antfly has advanced its generation.
+  // A worker observes that advance before the original response arrives.
+  // A subsequent logout must still deliver its own revocation.
+  const current = await ctx.test.getAuthHeaders({ userId: first });
+  await api.createSession(first);
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const committed = new Promise<void>((resolve) => {
+    state.pauseResponse = () => {
+      state.pauseResponse = undefined;
+      resolve();
+      return delayed;
+    };
+  });
+  const earlier = auth.api.revokeOtherSessions({ headers: current });
+  try {
+    await committed;
+    expect(await bridge.flush(first)).toBe(1);
+    const newer = await api.createSession(first);
+    expect((await auth.api.revokeOtherSessions({ headers: current })).status).toBe(true);
+    expect(await api.findSession(newer.token)).toBeNull();
+    expect(revoked.slice(9)).toEqual([owners.get(first), owners.get(first)]);
+  } finally {
+    release();
+    await earlier;
+  }
+  expect(await bridge.flush(first)).toBe(0);
+  if (preserve) {
+    await expect(
+      betterAuth({ ...options, session: { storeSessionInDatabase: false } }).$context
+    ).rejects.toThrow("session.storeSessionInDatabase");
+  }
+}, 30000);
+
+it.each(
+  storageModes
+)("honors individual logout hooks and compacts committed sessions with secondary=$secondary preserve=$preserve", async (mode) => {
+  const { auth, ctx, api, state, first, cache, database, revoked, bridge } =
+    await sessionFixture(mode);
+  const headers = await ctx.test.getAuthHeaders({ userId: first });
+  const [current] = await api.listSessions(first);
+  const index = `active-sessions-${first}`;
+  function references() {
+    return JSON.parse(cache.get(index) ?? "[]") as { token: string; expiresAt: number }[];
+  }
+  state.pluginVeto = (await api.createSession(first)).token;
+  const selected = [];
+  for (let i = 0; i < 105; i++) selected.push((await api.createSession(first)).token);
+  state.userVeto = (await api.createSession(first)).token;
+  const kept = [current?.token, state.pluginVeto, state.userVeto];
+  const before = cache.get(index);
+  const mutation = mode.preserve ? "UPDATE OF expiresAt" : "DELETE";
+  // Fail after the first hundred writes so even the earlier batch must roll back.
+  database.exec(`CREATE TABLE deleted_session (token TEXT);
+    CREATE TRIGGER reject_logout BEFORE ${mutation} ON session BEGIN
+      INSERT INTO deleted_session VALUES (OLD.token);
+      SELECT RAISE(ABORT, 'cancelled') WHERE (SELECT COUNT(*) FROM deleted_session) > 100;
+    END`);
+  await expect(auth.api.revokeOtherSessions({ headers })).rejects.toThrow();
+  database.exec("DROP TRIGGER reject_logout");
+  expect(state.ended).toEqual([]);
+  expect(cache.get(index)).toBe(before);
+  expect(selected.every((token) => cache.has(token) === mode.secondary)).toBe(true);
+  expect(revoked).toEqual([]);
+  expect(await bridge.flush(first)).toBe(0);
+  state.before.length = 0;
+  // Simulate another login registering a session during post-commit cleanup.
+  state.onDelete = () => {
+    state.onDelete = undefined;
+    cache.set(
+      index,
+      JSON.stringify([...references(), { token: "new-login", expiresAt: Date.now() + 60000 }])
+    );
+  };
+  const prepare = database.prepare.bind(database);
+  let writes = 0;
+  let reads = 0;
+  database.prepare = (sql) => {
+    if (/\bfrom "session"/i.test(sql) && /select/i.test(sql)) reads++;
+    if (/^(delete from|update) "session"/i.test(sql)) writes++;
+    return prepare(sql);
+  };
+  state.cacheGets = 0;
+  expect((await auth.api.revokeOtherSessions({ headers })).status).toBe(true);
+  expect(state.cacheGets).toBeLessThanOrEqual(5);
+  expect(writes).toBe(2);
+  expect(reads).toBeLessThanOrEqual(5);
+  expect(state.before.sort()).toEqual([...selected, state.pluginVeto, state.userVeto].sort());
+  expect(state.ended.sort()).toEqual(selected.sort());
+  expect(revoked).toHaveLength(1);
+  if (mode.secondary) {
+    expect(
+      references()
+        .map((ref) => ref.token)
+        .sort()
+    ).toEqual([...kept, "new-login"].sort());
+    expect(selected.some((token) => cache.has(token))).toBe(false);
+    cache.set(index, JSON.stringify(references().filter((ref) => ref.token !== "new-login")));
+  }
+  expect(
+    (await api.listSessions(first))
+      .filter((s) => s.expiresAt > new Date())
+      .map((s) => s.token)
+      .sort()
+  ).toEqual(kept.sort());
+  // No approved rows means no further native delivery or cache mutations.
+  expect((await auth.api.revokeOtherSessions({ headers })).status).toBe(true);
+  expect(revoked).toHaveLength(1);
+  expect(state.ended).toHaveLength(selected.length);
+  state.userVeto = state.pluginVeto = "";
+  for (let i = 0; i < 4; i++) {
+    await api.createSession(first);
+    await auth.api.revokeOtherSessions({ headers });
+  }
+  state.cacheGets = 0;
+  expect((await api.listSessions(first)).filter((s) => s.expiresAt > new Date())).toHaveLength(1);
+  expect(state.cacheGets).toBe(mode.preserve ? 2 : 0);
+  expect(references()).toHaveLength(mode.secondary ? 1 : 0);
+}, 30000);
+
+it.each([
+  false,
+  true,
+])("retries an interrupted cache eviction without repeating revocation with preserve=%s", async (preserve) => {
+  const { auth, ctx, api, state, first, cache, revoked } = await sessionFixture({
+    secondary: true,
+    preserve,
+  });
+  const headers = await ctx.test.getAuthHeaders({ userId: first });
+  const { token } = await api.createSession(first);
+  const other = await api.createSession(first);
+  state.onDelete = (key) => {
+    if (key !== token) return;
+    state.onDelete = undefined;
+    throw new Error("unavailable");
+  };
+  await auth.api.revokeOtherSessions({ headers });
+  expect(cache.has(other.token)).toBe(false);
+  expect(cache.has(token)).toBe(true);
+  expect(revoked).toHaveLength(1);
+  await auth.api.revokeOtherSessions({ headers });
+  expect(cache.has(token)).toBe(false);
+  expect(revoked).toHaveLength(1);
+  expect(state.ended.sort()).toEqual([token, other.token].sort());
+});
+
+it.each(
+  storageModes
+)("finishes session cleanup before native delivery with secondary=$secondary preserve=$preserve", async (mode) => {
+  const { auth, ctx, api, state, first, cache, revoked } = await sessionFixture(mode);
+  const observed: boolean[] = [];
+  async function watch() {
+    const { token } = await api.createSession(first);
+    state.pauseResponse = async () => {
+      observed.push(
+        state.ended.includes(token) && !cache.has(token) && !(await api.findSession(token))
+      );
+    };
+  }
+  await watch();
+  await runWithTransaction(ctx.adapter, async () => {
+    await api.deleteUserSessions(first);
+    expect(revoked).toHaveLength(0);
+  });
+  expect(observed).toEqual([true]);
+  const headers = await ctx.test.getAuthHeaders({ userId: first });
+  await watch();
+  const currentPassword = secret();
+  await auth.api.setPassword({ headers, body: { newPassword: currentPassword } });
+  await auth.api.changePassword({
+    headers,
+    body: { currentPassword, newPassword: secret(), revokeOtherSessions: true },
+  });
+  expect(observed).toEqual([true, true]);
+  expect((await api.listSessions(first)).filter((s) => s.expiresAt > new Date())).toHaveLength(1);
+  // A direct admin call has no ambient transaction or endpoint hooks.
+  const standalone = await api.createSession(first);
+  state.pauseResponse = async () => {
+    observed.push(!cache.has(standalone.token) && !(await api.findSession(standalone.token)));
+  };
+  await api.deleteUserSessions(first);
+  expect(observed).toEqual([true, true, true]);
 }, 30000);
 
 it("backfills pending projections when upgrading an existing database", async () => {

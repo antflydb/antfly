@@ -17,68 +17,15 @@ import { randomUUID } from "node:crypto";
 import type { AuthContext } from "@better-auth/core";
 import {
   defineRequestState,
-  getCurrentAdapter,
+  getCurrentDBAdapterAsyncLocalStorage,
   hasRequestState,
   queueAfterTransactionHook,
-  runWithTransaction,
+  tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import type { BetterAuthPlugin, DBAdapter, DBTransactionAdapter } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
 
-function otherSessionLogout({ adapter, internalAdapter, secondaryStorage, options }: AuthContext) {
-  // The database-backed listSessions can stop at the adapter's
-  // first 100 rows. In preserved mode the cache is authoritative
-  // and Better Auth enumerates the entire active session list.
-  async function listSessions(userId: string) {
-    if (secondaryStorage && options.session?.preserveSessionInDatabase) {
-      return internalAdapter.listSessions(userId);
-    }
-    const current = await getCurrentAdapter(adapter);
-    const now = new Date();
-    type Session = { id: string; token: string; expiresAt: Date };
-    const sessions: Session[] = [];
-    let after: string | undefined;
-    for (;;) {
-      const page: Session[] = await current.findMany<Session>({
-        model: "session",
-        where: [
-          { field: "userId", value: userId },
-          { field: "expiresAt", operator: "gt", value: now },
-          ...(after ? [{ field: "id", operator: "gt" as const, value: after }] : []),
-        ],
-        select: ["id", "token", "expiresAt"],
-        limit: 256,
-        sortBy: { field: "id", direction: "asc" },
-      });
-      sessions.push(...page);
-      if (page.length < 256) return sessions;
-      after = page[page.length - 1]?.id;
-    }
-  }
-
-  // Better Auth dispatches the selected tokens via Promise.all. Coalesce
-  // only concurrent deletes from this request. Keep the endpoint's session
-  // exclusion and Better Auth's own hooks and secondary storage handling.
-  let wave: { tokens: string[]; done: Promise<void> } | undefined;
-  function deleteSession(token: string) {
-    if (!wave) {
-      const tokens: string[] = [];
-      const done = Promise.resolve().then(async () => {
-        wave = undefined;
-        await runWithTransaction(adapter, async () => {
-          // Bound the parameter list and Better Auth's hook prefetch.
-          for (let i = 0; i < tokens.length; i += 100) {
-            await internalAdapter.deleteSessions(tokens.slice(i, i + 100));
-          }
-        });
-      });
-      wave = { tokens, done };
-    }
-    wave.tokens.push(token);
-    return wave.done;
-  }
-  return { listSessions, deleteSession };
-}
+import { clearSessionReferences, otherSessionLogout } from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
 type Roles = Readonly<Record<string, readonly string[]>>;
@@ -584,10 +531,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   // affected owners in the same transaction as the mutation. Better Auth's
   // delete.after runs once per selected row, including preserved sessions.
   const underlying = new WeakMap<Database, Database>();
-  // The public bulk routes finish Better Auth's own lifecycle (including
-  // secondary-storage eviction) before doing remote work. Only committed
-  // owners are collected. An interrupted request leaves a durable intent.
-  const logout = defineRequestState(() => ({ owners: undefined as Set<string> | undefined }));
+  // Better Auth copies the endpoint context between middleware and handlers.
+  // A shared Set survives those copies and is isolated from nested API calls.
+  function deliveries(context?: object) {
+    return (context as { antflySessionDeliveries?: Set<string> } | undefined)
+      ?.antflySessionDeliveries;
+  }
 
   async function deliverCommitted(users: Set<string>, reportPending: () => void) {
     if (!users.size) return;
@@ -606,31 +555,60 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     });
   }
 
-  function withSessionLifecycle(
-    adapter: DBAdapter,
-    preserve: boolean,
-    reportPending: () => void
-  ): DBAdapter {
+  function withSessionLifecycle(ctx: AuthContext): DBAdapter {
+    const { adapter, secondaryStorage: cache } = ctx;
+    const preserve = !!ctx.options.session?.preserveSessionInDatabase;
+    const reportPending = () =>
+      ctx.logger.error("Antfly session delivery pending, retry via maintain()");
     type Bulk = Parameters<DBAdapter["deleteMany"]>[0];
-    type Run = <T>(
-      work: (tx: DBTransactionAdapter, users: Set<string>) => Promise<T>
-    ) => Promise<T>;
+    type Attempt = {
+      users: Set<string>;
+      hooks?: Array<() => Promise<void>>;
+      evictions?: Map<string, Set<string>>;
+    };
+    type Run = <T>(work: (tx: DBTransactionAdapter, attempt: Attempt) => Promise<T>) => Promise<T>;
 
-    // The adapter may retry the callback. Publish only the successful
-    // attempt, and only once the outer database transaction has committed.
-    const transaction: Run = async (work) => {
-      const { result, users } = await adapter.transaction(async (tx) => {
-        const users = new Set<string>();
-        return { result: await work(tx, users), users };
+    function standalone(attempt: Attempt) {
+      return !attempt.hooks && !deliveries(tryGetCurrentAuthEndpointContext()?.context);
+    }
+
+    function evict(attempt: Attempt, user: string, token: string) {
+      attempt.evictions ??= new Map();
+      const evictions = attempt.evictions;
+      const tokens = evictions.get(user) ?? new Set<string>();
+      tokens.add(token);
+      evictions.set(user, tokens);
+    }
+
+    // Better Auth drains its callbacks *after* adapter.transaction returns.
+    // Capture the active queue during a write, then append our callback only
+    // once the successful attempt has finished registering application hooks.
+    async function transaction<T>(
+      work: (tx: DBTransactionAdapter, attempt: Attempt) => Promise<T>
+    ) {
+      const { result, attempt } = await adapter.transaction(async (tx) => {
+        const attempt: Attempt = { users: new Set() };
+        return { result: await work(tx, attempt), attempt };
       });
+      const { users, hooks, evictions } = attempt;
+      if (cache && evictions) {
+        for (const [user, tokens] of evictions) {
+          try {
+            await clearSessionReferences(cache, user, tokens);
+          } catch {
+            ctx.logger.error("Failed to evict committed Better Auth sessions");
+          }
+        }
+      }
       if (users.size) {
-        const owners = (await hasRequestState()) && (await logout.get()).owners;
+        const owners = deliveries(tryGetCurrentAuthEndpointContext()?.context);
         if (owners) {
-          for (const owner of users) owners.add(owner);
-        } else await deliverCommitted(users, reportPending);
+          for (const user of users) owners.add(user);
+        } else if (hooks) hooks.push(() => deliverCommitted(users, reportPending));
+        else await deliverCommitted(users, reportPending);
       }
       return result;
-    };
+    }
 
     function wrap(base: DBTransactionAdapter, run: Run): DBTransactionAdapter {
       async function changed(
@@ -645,7 +623,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       }
 
       function mutateMany(input: Bulk, expiresAt?: Date) {
-        return run(async (tx, users) => {
+        return run(async (tx, attempt) => {
+          const { users } = attempt;
+          // Bare adapter calls have neither an endpoint after hook nor a
+          // transaction callback queue. Capture the exact deleted rows so
+          // delivery cannot get ahead of Better Auth's later cache cleanup.
+          const bare = cache && standalone(attempt);
           const apply = (where: Bulk["where"]) =>
             expiresAt
               ? tx.updateMany({ model: "session", where, update: { expiresAt } })
@@ -660,6 +643,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           );
           if (
             input.model === "session" &&
+            !bare &&
             typeof owner?.value === "string" &&
             input.where.every((f) => f.connector !== "OR")
           ) {
@@ -668,18 +652,26 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             return count;
           }
 
+          // Better Auth's token-based deleteSessions does not maintain the
+          // per-user index. Collect the tokens alongside the owner IDs in
+          // the same query, including for multi-user transactions.
+          const capture = cache && input.model === "session";
           // Guard the selected IDs against concurrent changes. Use keyset
           // pagination for preserved rows: the new expiry may still satisfy
           // Better Auth's earlier live-session cutoff.
           let count = 0;
           let after: string | undefined;
           for (;;) {
-            const rows = await tx.findMany<{ id: string; userId: string }>({
+            const rows = await tx.findMany<{ id: string; userId: string; token: string }>({
               model: input.model,
               where: after
                 ? [...input.where, { field: "id", operator: "gt", value: after }]
                 : input.where,
-              select: input.model === "session" ? ["id", "userId"] : ["id"],
+              select: capture
+                ? ["id", "userId", "token"]
+                : input.model === "session"
+                  ? ["id", "userId"]
+                  : ["id"],
               limit: 256,
               sortBy: { field: "id", direction: "asc" },
             });
@@ -689,6 +681,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
               { field: "id", operator: "in", value: rows.map((r) => r.id) },
             ]);
             if (affected !== rows.length) throw conflict;
+            if (capture) for (const row of rows) evict(attempt, row.userId, row.token);
             count += affected;
             if (input.model === "user") {
               for (const row of rows) await changed(tx, users, row.id, true);
@@ -706,11 +699,15 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         ...base,
         async delete(input) {
           if (input.model !== "user" && input.model !== "session") return base.delete(input);
-          await run(async (tx, users) => {
-            const deleted = await tx.consumeOne<{ id: string; userId: string }>(input);
+          await run(async (tx, attempt) => {
+            const deleted = await tx.consumeOne<{ id: string; userId: string; token: string }>(
+              input
+            );
             if (!deleted) return;
             const user = input.model === "user";
-            await changed(tx, users, user ? deleted.id : deleted.userId, user);
+            if (!user && cache && standalone(attempt))
+              evict(attempt, deleted.userId, deleted.token);
+            await changed(tx, attempt.users, user ? deleted.id : deleted.userId, user);
           });
         },
         deleteMany(input) {
@@ -737,7 +734,18 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     }
     const wrapped: DBAdapter = {
       ...wrap(adapter, transaction),
-      transaction: (fn) => transaction((tx, users) => fn(wrap(tx, (work) => work(tx, users)))),
+      transaction: (fn) =>
+        transaction((tx, attempt) => {
+          const scoped = wrap(tx, async (work) => {
+            if (!attempt.hooks) {
+              const scope = (await getCurrentDBAdapterAsyncLocalStorage()).getStore();
+              if (scope?.isTransactionActive && scope.adapter === scoped)
+                attempt.hooks = scope.pendingHooks;
+            }
+            return work(tx, attempt);
+          });
+          return fn(scoped);
+        }),
     };
     underlying.set(wrapped, adapter);
     return wrapped;
@@ -773,32 +781,31 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       db = ctx.adapter;
       return {
         context: {
-          adapter: withSessionLifecycle(db, !!ctx.options.session?.preserveSessionInDatabase, () =>
-            ctx.logger.error("Antfly session delivery pending, retry via maintain()")
-          ),
+          adapter: withSessionLifecycle(ctx),
         },
       };
     },
     hooks: {
       before: [
         {
-          matcher: (ctx) =>
-            ctx.path === "/revoke-sessions" || ctx.path === "/revoke-other-sessions",
-          handler: createAuthMiddleware(async (ctx) => {
-            (await logout.get()).owners = new Set();
-            if (ctx.path !== "/revoke-other-sessions") return;
-            return { context: { context: { internalAdapter: otherSessionLogout(ctx.context) } } };
-          }),
+          matcher: () => true,
+          handler: createAuthMiddleware(async (ctx) => ({
+            context: {
+              context: {
+                antflySessionDeliveries: new Set<string>(),
+                ...(ctx.path === "/revoke-other-sessions"
+                  ? { internalAdapter: otherSessionLogout(ctx.context) }
+                  : {}),
+              },
+            },
+          })),
         },
       ],
       after: [
         {
-          matcher: (ctx) =>
-            ctx.path === "/revoke-sessions" || ctx.path === "/revoke-other-sessions",
+          matcher: (ctx) => !!deliveries(ctx.context)?.size,
           handler: createAuthMiddleware(async (ctx) => {
-            const state = await logout.get();
-            const owners = state.owners;
-            state.owners = undefined;
+            const owners = deliveries(ctx.context);
             if (owners)
               await deliverCommitted(owners, () =>
                 ctx.context.logger.error("Antfly session delivery pending, retry via maintain()")
