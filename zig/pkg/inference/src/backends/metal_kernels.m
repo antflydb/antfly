@@ -5760,6 +5760,12 @@ static bool antfly_metal_encoder_timing_enabled(void) {
     return cached == 1 && !antfly_metal_encoder_timing_failed;
 }
 
+static bool antfly_metal_encoder_timing_scopes_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_ENCODER_TIMING_SCOPES")) ? 1 : 0;
+    return cached == 1 && antfly_metal_encoder_timing_enabled();
+}
+
 static int antfly_metal_encoder_timing_compare(const void *lhs_ptr, const void *rhs_ptr) {
     const antfly_metal_encoder_timing_entry *lhs = lhs_ptr;
     const antfly_metal_encoder_timing_entry *rhs = rhs_ptr;
@@ -28170,6 +28176,17 @@ int antfly_metal_decode_runtime_begin_planned_compute_scope(antfly_metal_decode_
             } else {
                 antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
             }
+        }
+
+        // The encoder trace times encoders, and coalesced planned scopes
+        // share one. ANTFLY_METAL_TRACE_ENCODER_TIMING_SCOPES=1 gives every
+        // planned scope its own encoder so the table names kernels; the
+        // frame's result is unchanged and its total grows by the encoder
+        // boundaries, which the table's frame total shows.
+        if (runtime->active_planned_compute_encoder != nil && !runtime->embedding_workspace_bounded &&
+            antfly_metal_encoder_timing_scopes_enabled())
+        {
+            antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
         }
 
         if (runtime->active_planned_compute_encoder != nil) {
