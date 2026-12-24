@@ -509,13 +509,15 @@ def test_pdf_transcript_edit_republishes_without_reader(
     from hashlib import sha256
 
     server = pdf_ocr_e2e_server
-    server.whole_page_text = "AB12345678"
+    server.whole_page_text = "![text](10,10,990,990) AB12345678"
     table = f"pdf_quality_{time.time_ns()}"
     artifact = _document_units_asset_enrichment()
     artifact["producer_json"]["config"]["ocr"] = {
         "mode": "auto",
         "content_aware": True,
-        "corrections_field": "page_edit",
+        "prompt": "grounding",
+        "recovery_model": "antflydb/Florence-2-large@" + "b" * 40,
+        "recovery_render": {"dpi": 120, "max_dimension": 2048},
         "render": {"dpi": 72},
         "reader": {
             "provider": "antfly",
@@ -537,7 +539,7 @@ def test_pdf_transcript_edit_republishes_without_reader(
             "other_text": index,
         },
     )
-    pdf = _region_window_pdf(1, footer=server.whole_page_text)
+    pdf = _region_window_pdf(1, footer="AB12345678")
     data = base64.b64encode(pdf).decode()
     stateful_api.batch_write(
         table,
@@ -582,31 +584,72 @@ def test_pdf_transcript_edit_republishes_without_reader(
     generation = published()["generation"]
     reads = server.stats()["png_requests"]
     assert reads and old["provenance"]["ocr_attempted"]
+    assert old["provenance"]["extraction_status"] != "failed_ocr", old
+    source_path = f"/tables/{table}/documents/pdf"
+    source = stateful_api._request("GET", source_path)
+    version = source.headers["X-Antfly-Version"]
+    journal = table + "_journal"
+    stateful_api.create_table(journal)
     edit = {
-        "artifact": DOCUMENT_UNITS_ARTIFACT,
-        "generation": str(generation),
-        "page": 1,
         "pdf_sha256": sha256(pdf).hexdigest(),
         "text_sha256": sha256(old["text"].encode()).hexdigest(),
         "event": "a" * 64,
         "text": "reviewedlabel\n" + old["text"],
     }
-    stateful_api.post(
-        f"/tables/{table}/batch",
+    guard = {
+        "generation": generation,
+        "source_fingerprint": published()["source_fingerprint"],
+    }
+    seed = {"repair": guard, "units": [{"page_number": 1, "transcript": edit}]}
+    transform = {
+        "key": "pdf",
+        "upsert": False,
+        "operations": [
+            {
+                "op": "$set",
+                "path": f"_artifacts.{DOCUMENT_UNITS_ARTIFACT}",
+                "value": {"value": seed},
+            }
+        ],
+    }
+    batch = f"/tables/{table}/batch"
+
+    def rejected():
+        result = stateful_api._request(
+            "POST",
+            batch,
+            {"transforms": [transform], "sync_level": "write"},
+        )
+        assert not result.ok or result.json().get("errors"), result.text[:300]
+
+    rejected()
+    transform["expected_version"] = version
+    prior_hash = edit["text_sha256"]
+    edit["text_sha256"] = "b" * 64
+    rejected()
+    edit["text_sha256"] = prior_hash
+    del transform["expected_version"]
+    result = stateful_api.post(
+        "/transactions/commit",
         {
-            "transforms": [
-                {
-                    "key": "pdf",
-                    "upsert": False,
-                    "operations": [{"op": "$set", "path": "page_edit", "value": edit}],
-                }
-            ],
+            "tables": {
+                table: {"transforms": [transform]},
+                journal: {"inserts": {"event": {"id": edit["event"]}}},
+            },
             "sync_level": "write",
+            "read_set": [
+                {"table": table, "key": "pdf", "version": version},
+                {"table": journal, "key": "event", "version": "0"},
+            ],
         },
     )
+    assert result["status"] == "committed", result
+    assert stateful_api.get(f"/tables/{journal}/documents/event")["id"] == edit["event"]
+    transform["expected_version"] = version
+    rejected()
     assert wait_until(
         lambda: published().get("generation") == generation + 1, timeout_s=60
-    ), published()
+    ), stateful_api.debug_logs()[-4000:]
     assert wait_until(lambda: page()["text"] == edit["text"], timeout_s=30)
     proof = page()["provenance"]
     assert proof["method"] == "reviewed_transcript"
@@ -618,6 +661,36 @@ def test_pdf_transcript_edit_republishes_without_reader(
         "text_sha256": edit["text_sha256"],
     }
     assert server.stats()["png_requests"] == reads
+    after = stateful_api._request("GET", source_path)
+    assert after.headers["X-Antfly-Version"] == version
+
+    def searchable():
+        response = stateful_api.post(
+            f"/tables/{table}/query",
+            {
+                "full_text_index": "primary_text",
+                "full_text_search": {"field": "text", "match": "reviewedlabel"},
+                "limit": 2,
+            },
+        )
+        return bool(response["responses"][0]["hits"]["hits"])
+
+    assert wait_until(searchable, timeout_s=30)
+    # A rerun under the same producer cannot replace the reviewer with a
+    # fresh reader guess. The changed reader must not even be invoked.
+    server.whole_page_text = "![text](10,10,990,990) wrong AB12345678"
+    endpoint = _table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT) + "/reprocess"
+    result = stateful_api.post(endpoint, {"selection": "all", "exact_key": "pdf"})
+    assert result["reprocessed"] == 1, result
+    assert wait_until(
+        lambda: published().get("generation") == generation + 2, timeout_s=60
+    ), stateful_api.debug_logs()[-4000:]
+    assert page()["text"] == edit["text"]
+    assert page()["provenance"]["ocr_output_quality"] == proof["ocr_output_quality"]
+    assert server.stats()["png_requests"] == reads
+    assert wait_until(searchable, timeout_s=30)
+    assert after.json() == source.json()
+    rejected()
 
 
 def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):

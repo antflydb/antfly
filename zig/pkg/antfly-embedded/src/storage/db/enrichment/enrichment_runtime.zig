@@ -317,6 +317,16 @@ const ExtractionReceiptFence = struct {
     }
 };
 
+const PageRepairFence = struct {
+    key: []const u8,
+    revision: ?@import("../artifact_seed_chunks.zig").RepairRevision,
+
+    fn validate(self: @This(), txn: anytype) !void {
+        const stored = txn.get(self.key) catch |err| if (err == error.NotFound) null else return err;
+        if (!std.meta.eql(try @import("../artifact_seed_chunks.zig").repairRevision(stored), self.revision)) return error.EnrichmentSourceChanged;
+    }
+};
+
 pub const GeneratedSourceGuard = struct {
     /// The chunk writer validates the logical row (including relational
     /// materialization), producer generation and optional upstream together.
@@ -326,6 +336,7 @@ pub const GeneratedSourceGuard = struct {
     expected_digest: ?[32]u8,
     document_key: ?[]const u8 = null,
     source_sequence: u64 = 0,
+    page_repair: ?PageRepairFence = null,
     extraction: ?ExtractionReceiptFence = null,
     extraction_catalog: ?[32]u8 = null,
     embedding: ?struct {
@@ -358,6 +369,7 @@ fn validateGeneratedSourceAfterCatalog(alloc: Allocator, txn: anytype, guard: Ge
 
 fn validateGeneratedSourceRecord(alloc: Allocator, txn: anytype, guard: GeneratedSourceGuard) !void {
     if (guard.extraction) |receipt| try receipt.validate(txn);
+    if (guard.page_repair) |repair| try repair.validate(txn);
     if (guard.document_key) |doc_key| if (guard.source_sequence != 0) {
         if (try @import("../doc_identity.zig").lookupOrdinalTxn(alloc, txn, doc_key)) |ordinal| {
             const state = (try @import("../doc_identity.zig").lookupStateTxn(txn, ordinal)) orelse return error.InvalidDocIdentity;
@@ -889,6 +901,7 @@ const GeneratedReplayWindow = struct {
         for (self.source_guards.items) |guard| if (guard.document_key) |key| self.alloc.free(@constCast(key));
         for (self.source_guards.items) |guard| if (guard.embedding) |value| self.alloc.free(value.name);
         for (self.source_guards.items) |guard| if (guard.extraction) |value| self.alloc.free(value.key);
+        for (self.source_guards.items) |guard| if (guard.page_repair) |value| self.alloc.free(value.key);
         self.source_guards.deinit(self.alloc);
 
         for (self.artifact_promotions.items) |promotion| {
@@ -14339,9 +14352,6 @@ const SharedPdfWindowScheduler = struct {
         applyDocumentExtractionRuntimePolicy(&consumer.config);
         try document_extraction_mod.applyExecutionPolicy(alloc, &consumer.config, request.execution_json);
         try document_extraction_mod.applySourceMetadataFromJson(alloc, &consumer.config, raw);
-        // A pending source correction must reach the ordered owner before
-        // speculative reuse can mark this producer complete.
-        if (consumer.config.corrections_field.len != 0 and std.mem.indexOf(u8, raw, consumer.config.corrections_field) != null) return;
         if (!document_extraction_mod.ocrEnabledForRoute(consumer.config, "pdf")) return;
         // Custom dispatch may select a non-PDF extractor even for PDF bytes.
         if ((consumer.config.routes.len != 0 or consumer.config.route_preset != .mixed_files) and !document_extraction_mod.captionOnlyPdf(consumer.config)) return;
@@ -22315,6 +22325,7 @@ const ExtractionReuse = struct {
     header: *const extraction_completion.ManifestHeader,
     complete: bool,
     accepted_sequence: u64,
+    page_repair: PageRepairFence,
     window: *GeneratedReplayWindow,
     scope: *FailureScope,
 
@@ -22326,6 +22337,7 @@ const ExtractionReuse = struct {
             .key = try reprocess_intent.receiptKeyAlloc(runtime.alloc, request.doc_key, requestArtifactName(request)),
             .sequence = self.accepted_sequence,
         };
+        guard.page_repair = self.page_repair;
         return guard;
     }
 
@@ -22680,6 +22692,17 @@ fn processDocumentExtractionAsset(
     try document_extraction_mod.applyExecutionPolicy(runtime.alloc, &config, request.execution_json);
     try document_extraction_mod.applySourceMetadataFromJson(runtime.alloc, &config, raw_doc);
 
+    // Capture the repair acceptance before reading the manifest/receipt. Any
+    // later repair then invalidates both success and failure publication.
+    const records = @import("../artifact_seed_chunks.zig");
+    const repair_key = try records.repairKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
+    defer runtime.alloc.free(repair_key);
+    var probe = AllocatedStoreReader{ .runtime = runtime, .alloc = runtime.alloc, .max_bytes = records.repair_probe_bytes };
+    const header = readAllocWithRetry(&probe, repair_key, AllocatedStoreReader.read) catch |err| if (err == error.NotFound) null else return err;
+    defer if (header) |bytes| runtime.alloc.free(bytes);
+    const repair_revision = try records.repairRevision(header);
+    const repair_bound = (try records.repairSeed(header, source_url, config_json)) != null;
+
     const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
     defer runtime.alloc.free(state_key);
     const existing_state = try storeGetOptionalAllocWithRetry(runtime, state_key);
@@ -22705,12 +22728,10 @@ fn processDocumentExtractionAsset(
     const reprocess = try runtimeDocumentExtractionReprocess(runtime, request.doc_key, artifact_name, request.producer_json, published);
     if (reprocess.sequence != 0 and request.reprocess_generation != 0 and reprocess.sequence != request.reprocess_generation)
         return error.EnrichmentSourceChanged;
-    const edit = try @import("pdf_transcript.zig").Edit.pending(runtime.alloc, raw_doc, config.corrections_field, artifact_name, from_generation);
-    defer if (edit) |parsed| parsed.deinit();
-    if (edit != null and (published.pdf_sha256 == null or !published.complete() or published.failed_ocr != 0 or
-        edit.?.value.page > prior.unit_count or !prior.matches(request.doc_key, artifact_name, prior.source_fingerprint) or
-        !std.mem.eql(u8, prior.source_url, source_url) or reprocess.only_incomplete)) return error.OcrEvidenceRegression;
-    const force_reprocess = reprocess.pending or edit != null;
+    const pending_repair = repair_bound and try records.repairPending(header.?, from_generation, reprocess.sequence);
+    const force_reprocess = reprocess.pending or pending_repair;
+    if (pending_repair and (!reprocess.pending or reprocess.only_incomplete or published.pdf_sha256 == null or !published.complete() or published.failed_ocr != 0 or
+        !prior.matches(request.doc_key, artifact_name, prior.source_fingerprint) or !std.mem.eql(u8, prior.source_url, source_url))) return error.OcrEvidenceRegression;
     // Incomplete-only repair must never replace a partial publication with a
     // failure manifest, or implicitly turn a recipe change into a full rerun.
     if (reprocess.review_only and (!published.complete() or published.review_pages == 0 or published.pdf_sha256 == null or (published.retained_ocr orelse 0) < published.review_pages)) return error.OcrResumeRequiresFullReprocess;
@@ -22722,7 +22743,7 @@ fn processDocumentExtractionAsset(
         published.generation != 0 and prior.unit_count != 0 and
         std.mem.eql(u8, prior.route_type orelse "", "pdf") and std.mem.eql(u8, prior.source_url, source_url);
     const retry_literal = reprocess.retryLiteralPages(config, published);
-    const protect_ocr = edit != null or retry_literal or reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
+    const protect_ocr = pending_repair or retry_literal or reprocess.digest_only or (reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0);
 
     // A prior owner may have crashed after spilling finalized units. Scavenge
     // under the current lease epoch before either fingerprint fast path so an
@@ -22750,6 +22771,7 @@ fn processDocumentExtractionAsset(
         .manifest = existing_manifest,
         .header = prior,
         .complete = published.complete(),
+        .page_repair = .{ .key = repair_key, .revision = repair_revision },
         .accepted_sequence = if (reprocess.sequence != 0) reprocess.sequence else request.reprocess_generation,
         .window = window,
         .scope = scope,
@@ -22896,6 +22918,19 @@ fn processDocumentExtractionAsset(
     const same_pdf = published.matchesPdf(&pdf_sha256);
     if (protect_ocr and !same_pdf) return error.OcrResumeRequiresFullReprocess;
     const source_is_pdf = document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded.content_type, downloaded.data);
+    const read_repairs = pending_repair or (repair_bound and preserve_publication and same_pdf);
+    const repair_record = if (read_repairs) try storeGetOptionalWithAllocator(runtime, collection_alloc, repair_key, false) else null;
+    defer if (repair_record) |bytes| collection_alloc.free(bytes);
+    if (read_repairs and !std.meta.eql(try records.repairRevision(repair_record), repair_revision)) return error.EnrichmentSourceChanged;
+    const repair_json = try records.repairSeed(repair_record, source_url, config_json);
+    const edit = if (repair_json) |json| try std.json.parseFromSlice(std.json.Value, collection_alloc, json, .{ .parse_numbers = false }) else null;
+    defer if (edit) |parsed| parsed.deinit();
+    const change = if (pending_repair) try records.transcript((edit orelse return error.OcrEvidenceRegression).value, true) else null;
+    if (pending_repair) {
+        const guard = try records.extractionRepair(edit.?.value) orelse return error.OcrEvidenceRegression;
+        if (!source_is_pdf or guard.generation != from_generation or !std.mem.eql(u8, guard.source_fingerprint, source_fingerprint) or
+            change.?.page > prior.unit_count or !std.mem.eql(u8, change.?.pdf_sha256, &pdf_sha256)) return error.OcrEvidenceRegression;
+    }
     // Any remote asset producer (PDF/image OCR, audio transcription, or a
     // future document transform) can exceed the ordinary lease TTL. Keep the
     // current tenure alive through materialization and publication;
@@ -23038,20 +23073,20 @@ fn processDocumentExtractionAsset(
 
     var previous_state = RuntimeDocumentExtractionPreviousState{};
     defer previous_state.deinit(runtime.alloc);
-    const resume_pdf = (edit != null or reprocess.only_incomplete) and source_is_pdf and same_pdf and existing_state != null and existing_manifest != null and
+    const resume_pdf = (pending_repair or reprocess.only_incomplete) and source_is_pdf and same_pdf and existing_state != null and existing_manifest != null and
         try documentExtractionStateMatches(runtime.alloc, existing_state.?, source_fingerprint) and
         (if (reprocess.digest_only)
             try extraction_completion.canRepairPageDigests(collection_alloc, existing_manifest.?, request.doc_key, artifact_name, source_url, source_fingerprint, &pdf_sha256)
         else
             try extraction_completion.canResumePdf(collection_alloc, existing_manifest.?, source_fingerprint));
-    const compare_pdf = edit == null and preserve_publication and same_pdf;
+    const compare_pdf = !pending_repair and preserve_publication and same_pdf;
     if (compare_pdf and (!source_is_pdf or published.pdf_sha256 == null or existing_state == null or
         !std.mem.eql(u8, prior._parent_doc_key, request.doc_key) or !std.mem.eql(u8, prior._artifact_name, artifact_name) or
         !try documentExtractionStateMatches(collection_alloc, existing_state.?, prior.source_fingerprint))) return error.OcrEvidenceRegression;
     if (resume_pdf or compare_pdf) previous_state = try loadRuntimeDocumentExtractionPreviousState(runtime, request.doc_key, artifact_name, existing_state.?);
     if (compare_pdf and (previous_state.recovered_from_store_scan or previous_state.unit_descriptors.len != prior.unit_count)) return error.OcrEvidenceRegression;
     if (protect_ocr and !resume_pdf) return error.OcrResumeRequiresFullReprocess;
-    if ((retry_literal or edit != null) and (previous_state.unit_descriptors.len != prior.unit_count or
+    if ((retry_literal or pending_repair) and (previous_state.unit_descriptors.len != prior.unit_count or
         !prior.matches(request.doc_key, artifact_name, source_fingerprint) or
         (prior.source_url.len != 0 and !std.mem.eql(u8, prior.source_url, source_url)))) return error.OcrResumeRequiresFullReprocess;
     if (reprocess.digest_only and previous_state.unit_descriptors.len != published.digest_pages) return error.OcrResumeRequiresFullReprocess;
@@ -23059,19 +23094,19 @@ fn processDocumentExtractionAsset(
         return error.OcrResumeRequiresFullReprocess;
     // The initial backfill is itself an incomplete-only job. Its missing
     // pages and regenerated failures need the same baseline as a full run.
-    var reference = if (edit == null and source_is_pdf and config.preserve_from.len != 0 and !reprocess.digest_only and !reprocess.review_only)
+    var reference = if (!pending_repair and source_is_pdf and config.preserve_from.len != 0 and !reprocess.digest_only and !reprocess.review_only)
         try LiteralReference.load(runtime, collection_alloc, request.doc_key, artifact_name, config.preserve_from, source_url, pdf_sha256)
     else
         null;
     defer if (reference) |*ref| ref.deinit(collection_alloc);
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
-        .correction = if (edit) |parsed| parsed.value else null,
+        .correction = change,
         .literal_reference = if (reference) |*ref| ref else null,
         .review_selection_version = published.review_selection_version,
         .remaining_review = if (reprocess.review_only) published.quality.selected(reprocess.review_mask) else 0,
         .review_mask = reprocess.review_mask,
         .review_only = reprocess.review_only,
-        .digest_only = reprocess.digest_only or edit != null,
+        .digest_only = reprocess.digest_only or pending_repair,
         .fresh_pdf_sha256 = if (source_is_pdf) pdf_sha256 else null,
         .expected_resumed = if (protect_ocr) published.retained_ocr.? else 0,
         .resume_recovery = resume_pdf and !reprocess.review_only and try extraction_completion.reusableHeader(collection_alloc, prior, existing_manifest.?, source_fingerprint, request.execution_json),
@@ -23099,6 +23134,18 @@ fn processDocumentExtractionAsset(
         .prepared_pdf_session = prepared_pdf_source,
     };
     defer collect_ctx.deinit();
+    defer collect_ctx.reviewed_pages.deinit(collection_alloc);
+    if (compare_pdf) if (edit) |parsed| {
+        const guard = try records.extractionRepair(parsed.value) orelse return error.OcrEvidenceRegression;
+        if (std.mem.eql(u8, guard.source_fingerprint, source_fingerprint)) {
+            const pages = parsed.value.object.get("units") orelse return error.OcrEvidenceRegression;
+            if (pages != .array) return error.OcrEvidenceRegression;
+            for (pages.array.items) |page| {
+                const reviewed = try records.storedTranscript(page, guard.generation);
+                try collect_ctx.reviewed_pages.put(collection_alloc, reviewed.page, reviewed);
+            }
+        }
+    };
     var prepared_marking = document_extraction_mod.UnconfiguredGeneratedTextSink{ .alloc = document_extraction_alloc, .config = &extraction_config, .inner = collect_ctx.sink() };
     const inspection_budget_ms = runtime.syncWaitTimeoutMs();
     const inspection_started_ns = if (source_is_pdf) platform_time.monotonicNs() else 0;
@@ -26086,7 +26133,12 @@ fn recoverTruncatedPdfPage(
     // Planning can narrow a full-page retry to a photograph or identify
     // a missing label after the band planner abstains. Apply both limits
     // to the final route before sizing the invocation or sending a crop.
-    const detail_recipe = try detailRecipeAlloc(work, config, route.*);
+    // A quality retry can become a localized plain read. Bound these small
+    // crops too, preserving the plain prompt and the full budget for tables.
+    const detail_recipe = if (localized != null)
+        try document_extraction_mod.alternateReaderAlloc(work, config, true, true)
+    else
+        try detailRecipeAlloc(work, config, route.*);
     defer if (detail_recipe) |owned| work.free(owned);
     if (detail_recipe) |limited| req.config_json = limited;
     req.source_parts_json = window.planned_parts_json[0];
@@ -31103,6 +31155,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
     reconciled_failed_pages: u64 = 0,
     resumed: u64 = 0,
     resume_units: []const DocumentExtractionUnitDescriptor = &.{},
+    // The seed record owns the strings. Only reviewed pages need an
+    // extra lookup before a full rerun. Machine pages still batch normally.
+    reviewed_pages: std.AutoHashMapUnmanaged(u32, @import("pdf_transcript.zig").Edit) = .empty,
     comparison_units: []const DocumentExtractionUnitDescriptor = &.{},
     compared: usize = 0,
     runtime: *EnrichmentRuntime,
@@ -31184,6 +31239,16 @@ const RuntimeDocumentExtractionCollectContext = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         if (self.config.ocr_mode == .visual_descriptions and (self.review_only or !std.mem.startsWith(u8, unit.method, "visual_"))) return error.InvalidDocumentExtractionConfig;
         const generated_kind = runtimeGeneratedTextKind(self.config, self.info.route_type, unit.*);
+        if (self.reviewed_pages.get(unit.page_number orelse 0)) |change| {
+            const index = change.page - 1;
+            if (index >= self.comparison_units.len) return error.OcrEvidenceRegression;
+            var saved = try self.previousPage(self.comparison_units[index], unit, true) orelse return error.OcrEvidenceRegression;
+            defer saved.deinit();
+            if (!try change.alreadyApplied(self.alloc, saved.unit) or
+                !std.meta.eql(saved.unit.page_bbox, unit.page_bbox) or
+                !document_extraction_mod.sameRotation(saved.unit.page_rotation, unit.page_rotation)) return error.OcrEvidenceRegression;
+            return self.acceptUnit(&saved.unit, null);
+        }
         // Reconcile against the previous page inventory even if the native
         // classifier no longer selects any pages. New classification alone
         // cannot establish that a failed read succeeded.
@@ -31304,7 +31369,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
             if (q.reviewReason(saved.unit, self.review_selection_version)) |reason| if (reason.matches(self.review_mask)) {
                 if (self.remaining_review == 0) return error.OcrResumeRequiresFullReprocess;
                 self.remaining_review -= 1;
-                try self.reviewPage(unit.*, &saved.unit);
+                if (std.mem.eql(u8, saved.unit.method, "reviewed_transcript")) {
+                    try self.acceptUnit(&saved.unit, null);
+                } else try self.reviewPage(unit.*, &saved.unit);
                 return true;
             };
         }
@@ -33295,6 +33362,7 @@ fn runtimeDocumentExtractionWindowBytes(window: *const GeneratedReplayWindow) us
         if (guard.document_key) |key| total = addUsizeSaturating(total, key.len);
         if (guard.embedding) |value| total = addUsizeSaturating(total, value.name.len);
         if (guard.extraction) |value| total = addUsizeSaturating(total, value.key.len);
+        if (guard.page_repair) |value| total = addUsizeSaturating(total, value.key.len);
     }
     for (window.artifact_promotions.items) |promotion| {
         total = addUsizeSaturating(total, promotion.staged_key.len);
@@ -39568,6 +39636,7 @@ fn freeGeneratedSourceGuards(alloc: Allocator, guards: []const GeneratedSourceGu
         if (guard.document_key) |key| alloc.free(@constCast(key));
         if (guard.embedding) |value| alloc.free(value.name);
         if (guard.extraction) |value| alloc.free(value.key);
+        if (guard.page_repair) |value| alloc.free(value.key);
     }
     if (guards.len > 0) alloc.free(guards);
 }
@@ -39588,12 +39657,16 @@ fn appendGeneratedSourceGuard(
 }
 
 fn appendExtractionSourceGuard(runtime: *EnrichmentRuntime, window: *GeneratedReplayWindow, guard: GeneratedSourceGuard) !void {
+    var repair = guard.page_repair;
+    if (repair) |*value| value.key = try runtime.alloc.dupe(u8, value.key);
+    errdefer if (repair) |value| runtime.alloc.free(value.key);
     var receipt = guard.extraction;
     if (receipt) |*value| value.key = try runtime.alloc.dupe(u8, value.key);
     errdefer if (receipt) |value| runtime.alloc.free(value.key);
     try appendGeneratedSourceGuard(runtime, window, guard.key, guard.expected_digest, guard.document_key, guard.source_sequence);
     window.source_guards.items[window.source_guards.items.len - 1].extraction = receipt;
     window.source_guards.items[window.source_guards.items.len - 1].extraction_catalog = guard.extraction_catalog;
+    window.source_guards.items[window.source_guards.items.len - 1].page_repair = repair;
 }
 
 fn captureEmbeddingSourceGuard(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, source_key: []const u8, digest: ?[32]u8) !GeneratedSourceGuard {
@@ -47835,10 +47908,15 @@ fn initRuntimeStore(alloc: Allocator, store: anytype) !RuntimeStoreHandle {
 const AllocatedStoreReader = struct {
     runtime: *EnrichmentRuntime,
     alloc: Allocator,
+    max_bytes: usize = std.math.maxInt(usize),
 
     pub fn read(self: *@This(), key: []const u8) ![]u8 {
-        if (active_recovery_source) |source| if (source.runtime == self.runtime)
-            return source.view.get_owned(source.view.ptr, self.alloc, key);
+        if (active_recovery_source) |source| if (source.runtime == self.runtime) {
+            const bytes = try source.view.get_owned(source.view.ptr, self.alloc, key);
+            if (bytes.len <= self.max_bytes) return bytes;
+            defer self.alloc.free(bytes);
+            return self.alloc.dupe(u8, bytes[0..self.max_bytes]);
+        };
         // This read returns one owned value and needs no transaction-wide
         // snapshot. A short point lease avoids retaining a full read view
         // while copying the source value for the caller.
@@ -47846,7 +47924,8 @@ const AllocatedStoreReader = struct {
         defer txn.abort();
         // The lease ends after the owned copy. Ordinary probe gets already
         // copy values, which would duplicate large source documents twice.
-        return self.alloc.dupe(u8, try txn.getLeased(key));
+        const bytes = try txn.getLeased(key);
+        return self.alloc.dupe(u8, bytes[0..@min(bytes.len, self.max_bytes)]);
     }
 
     fn readDocument(self: *@This(), key: []const u8) ![]u8 {

@@ -27340,6 +27340,8 @@ pub const DB = struct {
         row_policy_lease: ?*const row_policy_gate_mod.Gate.Lease,
     ) !void {
         var req = incoming_req;
+        const records = @import("artifact_seed_chunks.zig");
+        const repair = try records.request(req);
         var packet = if (req.prepared_enrichments_json) |json|
             try std.json.parseFromSlice(execution_resources.PreparedEnrichments, preparation_alloc, json, .{ .allocate = .alloc_always })
         else
@@ -27716,6 +27718,17 @@ pub const DB = struct {
             }
         }
         try self.validateTransformReadSnapshot(transform_snapshot);
+        // Freeze all three native records before the participant votes.
+        // Resolution and crash recovery must never repeat seed admission.
+        if (repair) |op| {
+            const effects = try records.prepare(graph_alloc, self.core, op, effective_ops.writes);
+            req.prepared_enrichments_json = try std.json.Stringify.valueAlloc(graph_alloc, try records.buildPacket(graph_alloc, self.core, &effects, op, effective_ops.writes[0].key), .{});
+            if (intents.items.len != 1) return error.InvalidBatchRequest;
+            for (effects) |effect| {
+                intents.items[0].retained_artifact_bytes += 16 + effect.key.len + effect.value.len;
+                intents.items[0].retained_artifact_keys += 1;
+            }
+        }
         try self.failIfIdentityOrdinalExhaustedForNewUpserts(identity_upsert_keys.items);
         const index_spans = try self.collectIndexSpanReservations(preparation_alloc, intents.items, prepared_schema_view);
         defer if (index_spans.len != 0) preparation_alloc.free(index_spans);

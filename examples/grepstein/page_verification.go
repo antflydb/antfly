@@ -45,10 +45,11 @@ type reviewProof struct {
 	Correction *correctionReceipt `json:"-"`
 }
 type pageVerification struct {
-	Comparison string `json:"comparison_sha256,omitempty"`
-	Change     string `json:"change,omitempty"`
-	Correction string `json:"correction_event,omitempty"`
-	PDF        string `json:"pdf_sha256,omitempty"`
+	Fingerprint string `json:"source_fingerprint,omitempty"`
+	Comparison  string `json:"comparison_sha256,omitempty"`
+	Change      string `json:"change,omitempty"`
+	Correction  string `json:"correction_event,omitempty"`
+	PDF         string `json:"pdf_sha256,omitempty"`
 
 	Artifact   string `json:"artifact"`
 	Generation string `json:"generation"`
@@ -66,6 +67,7 @@ func (b *pageVerification) withProof(s ocrSnapshot, proof reviewProof) {
 	if s.Name != correctedUnits {
 		return
 	}
+	b.Fingerprint = s.Fingerprint
 	b.Comparison, b.Change, b.PDF = proof.Comparison, proof.Change, s.pinnedPDFDigest()
 	if proof.Correction != nil {
 		b.Correction = proof.Correction.Event
@@ -283,13 +285,16 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 		if v == "0" || !valid(corrected) || !corrected.verificationFor(correctedUnits) || corrected.Action != "correct" ||
 			corrected.Event != r.Event || corrected.Transcript != text || corrected.Verification.Text != r.Text ||
 			corrected.Verification.Generation != strconv.FormatUint(r.Generation, 10) || r.Generation >= c.snapshot.Generation ||
-			corrected.Verification.PDF != binding.PDF || corrected.Verification.Page != page || corrected.Verification.First != first {
+			corrected.Verification.Fingerprint != binding.Fingerprint || corrected.Verification.PDF != binding.PDF || corrected.Verification.Page != page || corrected.Verification.First != first {
 			return errors.New("correction does not match authenticated decision")
 		}
 	}
 	v, err := lookup(ledger, verificationKey(scope, key, c.snapshot.Name), &head)
 	if err != nil {
 		return err
+	}
+	if v != "0" && valid(head) && head.Action == "correct" && head.Verification != nil && head.Verification.Generation == binding.Generation {
+		return errors.New("transcript correction awaiting publication")
 	}
 	if v == "0" || !valid(head) || !head.verificationFor(c.snapshot.Name) || !head.matches(binding) {
 		return errors.New("missing, stale or revoked whole-page verification")
@@ -328,33 +333,31 @@ type reviewComparison struct {
 	MissingFragment bool   `json:"missing_fragment"`
 }
 
-// A source can hold a single outstanding edit per producer. Check this
-// even for an otherwise clean window that has no journal lookups.
-func correctionPending(doc map[string]any, generation uint64) bool {
-	raw := doc[correctionField]
-	if raw == nil {
-		return false
-	}
-	edit, ok := raw.(map[string]any)
-	if !ok || edit["artifact"] != correctedUnits {
-		return true
-	}
-	n, _ := edit["generation"].(string)
-	gen, err := strconv.ParseUint(n, 10, 64)
-	return err != nil || gen == 0 || gen >= generation
+// Submit the same artifact repair envelope as native page reviews. Keep
+// the observed generation as an exact u64, including values above 2^53.
+type transcriptPage struct {
+	Page       int            `json:"page_number"`
+	Transcript transcriptEdit `json:"transcript"`
+}
+
+type transcriptSeed struct {
+	Value struct {
+		Repair struct {
+			Generation  uint64 `json:"generation"`
+			Fingerprint string `json:"source_fingerprint"`
+		} `json:"repair"`
+		Units []transcriptPage `json:"units"`
+	} `json:"value"`
 }
 
 type transcriptEdit struct {
-	Artifact   string `json:"artifact"`
-	Generation string `json:"generation"`
-	Page       int    `json:"page"`
-	PDF        string `json:"pdf_sha256"`
-	Prior      string `json:"text_sha256"`
-	Event      string `json:"event"`
-	Text       string `json:"text"`
+	PDF   string `json:"pdf_sha256"`
+	Prior string `json:"text_sha256"`
+	Event string `json:"event"`
+	Text  string `json:"text"`
 }
 
-func (e reviewEvent) replacement(original string, fragments reviewEvent) (*transcriptEdit, error) {
+func (e reviewEvent) replacement(original string, fragments reviewEvent) (*transcriptSeed, error) {
 	b := e.Verification
 	if b == nil || b.Artifact != correctedUnits || !reviewDigest.MatchString(b.Comparison) ||
 		!reviewDigest.MatchString(b.PDF) || !reviewDigest.MatchString(e.Event) ||
@@ -392,5 +395,12 @@ func (e reviewEvent) replacement(original string, fragments reviewEvent) (*trans
 	if id := stamp(original); id != "" && stamp(e.Transcript) != id {
 		return nil, errors.New("stamp mismatch")
 	}
-	return &transcriptEdit{b.Artifact, b.Generation, n, b.PDF, b.Text, e.Event, e.Transcript}, nil
+	gen, err := strconv.ParseUint(b.Generation, 10, 64)
+	if err != nil || gen == 0 || b.Fingerprint == "" {
+		return nil, errors.New("missing artifact repair binding")
+	}
+	var seed transcriptSeed
+	seed.Value.Repair.Generation, seed.Value.Repair.Fingerprint = gen, b.Fingerprint
+	seed.Value.Units = []transcriptPage{{n, transcriptEdit{b.PDF, b.Text, e.Event, e.Transcript}}}
+	return &seed, nil
 }

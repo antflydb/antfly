@@ -360,12 +360,12 @@ func runMigration(args []string, output io.Writer) error {
 				return fmt.Errorf("--preserve-from requires --grounding and a different literal pipeline")
 			}
 		}
-		corrections := ""
+		detail := false
 		if p.units == correctedUnits {
 			if reference != originalPipeline {
 				return fmt.Errorf("v3_preserved requires --grounding --preserve-from v1")
 			}
-			corrections = correctionField
+			detail = true
 		}
 		primary, alternate := *reader, *recovery
 		if p.visual() {
@@ -374,7 +374,7 @@ func runMigration(args []string, output io.Writer) error {
 				primary = ""
 			}
 		}
-		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate, ContentAware: *contentAware, Grounding: *grounding, DetectorModel: *detector, PreserveFrom: reference.units, CorrectionsField: corrections})
+		indexes, e := corpusIndexes("", "", *inference, primary, false, false, corpusIndexOptions{InferenceSecret: *secret, SourceConnection: *connection, RecoveryModel: alternate, ContentAware: *contentAware, Grounding: *grounding, DetectorModel: *detector, PreserveFrom: reference.units, RecoveryDetail: detail})
 		if e != nil {
 			return e
 		}

@@ -313,7 +313,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				return
 			}
 		}
-		pending := candidate != nil && artifact == correctedUnits && doc.Edit != nil && doc.Edit.Generation == candidate.Generation
+		pending := candidate != nil && artifact == correctedUnits && head.Action == "correct" && head.Event != candidate.Correction
 		if r.Method == "GET" {
 			response := map[string]any{"version": doc.Version, "row_version": version, "decision": head}
 			if candidate != nil {
@@ -366,7 +366,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 				http.Error(w, "Revoke verification first and include the full literal page, published fragments and original stamp.", 400)
 				return
 			}
-			op := map[string]any{"op": "$set", "path": correctionField, "value": correction}
+			op := map[string]any{"op": "$set", "path": "_artifacts." + candidate.Artifact, "value": correction}
 			tables[table] = map[string]any{"transforms": []any{map[string]any{"key": id, "upsert": false, "operations": []any{op}}}}
 		case "verify", "revoke":
 			if head.matches(candidate) != (cmd.Action == "revoke") {
@@ -436,10 +436,9 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 }
 
 type reviewSource struct {
-	Edit     *transcriptEdit `json:"ocr_correction_v3_preserved"`
-	URL      string          `json:"url"`
-	Version  string          `json:"version"`
-	Mime     string          `json:"mime_type"`
+	URL      string `json:"url"`
+	Version  string `json:"version"`
+	Mime     string `json:"mime_type"`
 	Metadata struct {
 		First int `json:"page_start"`
 		Last  int `json:"page_end"`
@@ -602,7 +601,7 @@ func lookupReview(ctx context.Context, client *http.Client, tableURL, base, key 
 	var h http.Header
 	target := base + "/documents/" + url.PathEscape(key)
 	if base == tableURL {
-		target += "?fields=version,metadata,mime_type,url," + correctionField
+		target += "?fields=version,metadata,mime_type,url"
 	}
 	raw, e := corpusRequestHeaders(ctx, client, "GET", target, nil, nil, &h)
 	var apiErr *corpusHTTPError

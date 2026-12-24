@@ -341,22 +341,46 @@ An interrupted alternate keeps its primary and continuation slot. When
 a terminal crop error would discard eligible frozen text, retain that
 reading and the failed recovery receipt and require review.
 
-A pinned content-aware producer can opt in to a trusted source field with
-`ocr.corrections_field`. Choose an application-owned, non-indexed, top-level
-field, restricted to trusted writers. The database accepts a single command
-for the current generation of the physical artifact. For example,
+Localized label reads use at most 1,024 output tokens, including a crop
+selected after routing a full-page retry. Keep the original prompt mode.
+Full-page retries retain the configured budget for dense text and tables.
+
+### Whole-page transcript repair
+
+Read the current PDF manifest, unit and source row version. For a pinned
+content-aware reader using `recovery_render` or `preserve_from`,
+submit a seed-only transform with the observed row
+version in the batch predicate or the transaction read set. Use the same
+transaction to append the authenticated decision to a private journal.
+The public unit carries only an opaque event digest. For example, the
+operation for a repair of the second page is
 
 ```json
 {
-  "artifact": "pages_v3",
-  "generation": "17",
-  "page": 2,
-  "pdf_sha256": "<digest of the pinned PDF>",
-  "text_sha256": "<digest of the exact prior UTF-8 transcript>",
-  "event": "<digest of the authenticated journal event>",
-  "text": "<complete literal page>"
+  "op": "$set",
+  "path": "_artifacts.pages_v3",
+  "value": {
+    "value": {
+      "repair": {"generation": 17, "source_fingerprint": "<manifest fingerprint>"},
+      "units": [{
+        "page_number": 2,
+        "transcript": {
+          "pdf_sha256": "<digest of the pinned PDF>",
+          "text_sha256": "<digest of the exact prior UTF-8 transcript>",
+          "event": "<digest of the authenticated journal event>",
+          "text": "<complete literal page>"
+        }
+      }]
+    }
+  }
 }
 ```
+
+Submit one page per transaction with `sync_level: write`. The repair
+record and reprocess receipt share an acceptance sequence. The source
+row and its version stay unchanged. Wait for publication of the new
+generation and check the event, page digest, literal text and downstream
+index before verification. A pending refresh blocks cutover.
 
 The page is one-based within the source window. Use lowercase SHA-256
 hex digests and at most 65,536 UTF-8 bytes of text. A stale command cannot

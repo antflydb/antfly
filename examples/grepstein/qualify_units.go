@@ -281,7 +281,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						var receipt struct {
 							Correction correctionReceipt `json:"correction"`
 						}
-						if p.Status != "completed" || p.OCRUsed == nil || *p.OCRUsed || p.Tasks.OCR != "partial" || reason != "reviewed_transcript" ||
+						if p.Status != "completed" || p.OCRUsed == nil || *p.OCRUsed || p.Tasks.OCR != "partial" || p.Attempted == nil || !*p.Attempted || incompleteLiteral(*p.Attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons) != "reviewed_transcript" ||
 							json.Unmarshal([]byte(p.Receipt), &receipt) != nil || !receipt.Correction.valid() {
 							return 0, fmt.Errorf("%s: invalid published correction", id)
 						}

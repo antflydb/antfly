@@ -402,7 +402,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 null;
             defer if (decoded_prepared) |*packet| packet.deinit();
             var req = incoming_req;
-            if (decoded_prepared) |packet| {
+            const records = @import("artifact_seed_chunks.zig");
+            const repair_op = try records.request(req);
+            const repair_packet = if (decoded_prepared) |packet| packet.value.version == records.repair_packet_version else false;
+            if (repair_packet) {
+                if (opts.transaction_resolution == null or req.writes.len != 1 or req.deletes.len != 0) return error.InvalidBatchRequest;
+                req.commit_requires = null;
+            }
+            const repair_only = repair_packet or repair_op != null;
+            if (!repair_packet) if (decoded_prepared) |packet| {
                 if (req.commit_requires != .direct_enrichments) return error.InvalidBatchRequest;
                 if (opts.transaction_resolution == null) {
                     req.writes = packet.value.writes;
@@ -411,7 +419,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     req.graph_writes = packet.value.graph_writes;
                     req.graph_deletes = packet.value.graph_deletes;
                 }
-            }
+            };
 
             if (comptime @import("../engine_selection.zig").enabled) {
                 prepared_row_allocator.captureIoDomain();
@@ -503,6 +511,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 &transform_snapshot,
             );
             defer effective_ops.deinit(preparation_alloc);
+            if (repair_only and (effective_ops.writes.len != 1 or (req.sync_level != .write and req.sync_level != .propose))) return error.InvalidBatchRequest;
             if (req.commit_requires == .direct_enrichments)
                 _ = try @import("commit_requirements.zig").sourceBudget(effective_ops.writes, effective_ops.deletes);
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.resolve_transforms_ns, resolve_transforms_start_ns);
@@ -2018,7 +2027,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         const stored_hash = try relational_store.rowSemanticHash(existing);
                         break :blk std.mem.eql(u8, &expected_hash, &stored_hash);
                     } else storedDocumentValuesEqual(S.ownerField(self, "alloc").*, existing, entry.value);
-                    if (unchanged_derived_targets_serviceable and
+                    if (!repair_only and unchanged_derived_targets_serviceable and
                         values_equal and
                         extracted_write.dense_embeddings.len == 0 and
                         extracted_write.sparse_embeddings.len == 0 and
@@ -2125,7 +2134,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
             }
 
-            try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, write_buffers.timestamp_writes.items);
+            if (repair_only) {
+                const primary_key = try encodeStoreLookupKeyAlloc(self, preparation_alloc, effective_req.writes[0].key);
+                defer preparation_alloc.free(primary_key);
+                var kept: usize = 0;
+                for (write_buffers.store_writes.items) |pair| {
+                    if (std.mem.eql(u8, pair.key, primary_key)) continue;
+                    write_buffers.store_writes.items[kept] = pair;
+                    kept += 1;
+                }
+                write_buffers.store_writes.shrinkRetainingCapacity(kept);
+            } else try write_buffers.store_writes.appendSlice(S.ownerField(self, "alloc").*, write_buffers.timestamp_writes.items);
             // Scoped restore artifacts share the normal presence, source-index,
             // target-cardinality and journal transaction; extra control writes are
             // appended too late in the pipeline for those derived invariants.
@@ -2393,7 +2412,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Producer admission is independent of the replay representation.
             // A write/propose gate commits prepared effects with the usual thin
             // journal instead of constructing a vector-bearing derived batch.
-            const prepare_generated = !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments;
+            const prepare_generated = repair_only or !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments;
 
             var precomputed_generated: PrecomputedGeneratedBatch = .{};
             defer precomputed_generated.deinit(preparation_alloc);
@@ -2425,7 +2444,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             if (prepare_generated) {
                 const precompute_generated_start_ns = monotonicTimeNs();
-                if (use_preprepared_rows and preparation.generated != null) {
+                if (repair_op) |op| {
+                    var arena = std.heap.ArenaAllocator.init(preparation_alloc);
+                    defer arena.deinit();
+                    const a = arena.allocator();
+                    const core = S.ownerField(self, "core").*;
+                    const effects = try records.prepare(a, core, op, effective_req.writes);
+                    const packet = try records.buildPacket(a, core, &effects, op, effective_req.writes[0].key);
+                    precomputed_generated = try restorePreparedEnrichments(preparation_alloc, packet);
+                } else if (use_preprepared_rows and preparation.generated != null) {
                     precomputed_generated = preparation.generated.?;
                     preparation.generated = null;
                 } else if (use_preprepared_document_generated) {
@@ -2667,8 +2694,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 S.ownerField(self, "core").*.reserveDerivedAppendSequence();
             var staged_reprocess_sequence: u64 = 0;
-            if (opts.force_generated_artifact_names.len != 0) {
+            if (opts.force_generated_artifact_names.len != 0 or repair_only) {
                 for (precomputed_generated.artifact_writes) |write| {
+                    if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), sequence);
                     if (!internal_keys.isAssetReprocessReceiptKey(write.key)) continue;
                     try @import("artifact_reprocess_intent.zig").stampReceipt(@constCast(write.value), sequence);
                     staged_reprocess_sequence = sequence;

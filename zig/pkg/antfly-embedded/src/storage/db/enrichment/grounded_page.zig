@@ -327,7 +327,35 @@ pub const Detail = struct {
     code128: ?[]const u8 = null,
     corroborated: bool = false,
 };
-pub const Candidate = struct { box: PixelBox, text: []const u8, detail: ?Detail = null };
+pub const Candidate = struct {
+    box: PixelBox,
+    text: []const u8,
+    detail: ?Detail = null,
+
+    // Old readers decode candidates strictly. Keep legacy bytes and their
+    // fingerprints unchanged unless the producer opted into detail.
+    pub fn jsonStringify(self: @This(), w: *std.json.Stringify) std.json.Stringify.Error!void {
+        if (self.detail) |detail| return w.write(.{ .box = self.box, .text = self.text, .detail = detail });
+        return w.write(.{ .box = self.box, .text = self.text });
+    }
+};
+
+test "content aware OCR preserves legacy review bytes until detail is requested" {
+    const a = std.testing.allocator;
+    const old = .{ .box = @as(PixelBox, .{ 1, 2, 3, 4 }), .text = @as([]const u8, "label") };
+    const original = try std.json.Stringify.valueAlloc(a, old, .{});
+    defer a.free(original);
+    var c: Candidate = .{ .box = old.box, .text = old.text };
+    const plain = try std.json.Stringify.valueAlloc(a, c, .{});
+    defer a.free(plain);
+    try std.testing.expectEqualStrings(original, plain);
+    c.detail = .{ .width = 12, .height = 10, .dpi = 240, .rotation_ccw = 90 };
+    const enhanced = try std.json.Stringify.valueAlloc(a, c, .{});
+    defer a.free(enhanced);
+    const decoded = try std.json.parseFromSlice(Candidate, a, enhanced, .{});
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(u16, 90), decoded.value.detail.?.rotation_ccw);
+}
 pub fn plan(a: std.mem.Allocator, unit: document.Unit, w: u32, h: u32, limit: u8) !?recovery.Plan {
     return planForRecovery(a, unit, w, h, limit, null, 0);
 }

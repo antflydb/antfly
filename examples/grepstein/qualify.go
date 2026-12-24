@@ -491,8 +491,17 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 		return q, fmt.Errorf("%s: invalid PDF page inventory", record.ID)
 	}
 	sourceURL := tableURL + "/documents/" + url.PathEscape(record.ID) + "?fields=url,version"
+	validWindow := func(doc map[string]any) bool {
+		if unitsArtifact != correctedUnits {
+			return true
+		}
+		m, _ := doc["metadata"].(map[string]any)
+		a, _ := corpusMetadataNumber(m["page_start"])
+		b, _ := corpusMetadataNumber(m["page_end"])
+		return a == first && b == last
+	}
 	if unitsArtifact == correctedUnits {
-		sourceURL += "," + correctionField
+		sourceURL += ",metadata.page_start,metadata.page_end"
 	}
 	current, err := corpusRequestWithContext(ctx, client, "GET", sourceURL, nil)
 	if err != nil {
@@ -505,7 +514,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if nested, ok := doc["_source"].(map[string]any); ok {
 		doc = nested
 	}
-	if doc["url"] != source || doc["version"] != version {
+	if !validWindow(doc) || doc["url"] != source || doc["version"] != version {
 		return q, fmt.Errorf("%s: current source differs from the sealed publication", record.ID)
 	}
 	raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/documents/"+url.PathEscape(record.ID)+"/artifacts/"+unitsArtifact+"?detail=raw", nil)
@@ -537,9 +546,6 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 			hint = fmt.Sprintf(" (error=%q)", artifact.LastError)
 		}
 		return q, fmt.Errorf("%s: extraction generation %d failed%s", record.ID, artifact.Generation, hint)
-	}
-	if unitsArtifact == correctedUnits && correctionPending(doc, artifact.Generation) {
-		return q, fmt.Errorf("%s: transcript correction awaiting publication", record.ID)
 	}
 	if artifact.Source != source || artifact.Generation == 0 || artifact.Units == nil || *artifact.Units < 1 || (profile.Evidence == pdfPageEvidence && *artifact.Units != int(last-first+1)) {
 		return q, fmt.Errorf("%s: artifact source/generation/unit inventory is incomplete or changed", record.ID)
@@ -696,7 +702,7 @@ func scanRecord(ctx context.Context, client *http.Client, tableURL string, recor
 	if nested, ok := finalDoc["_source"].(map[string]any); ok {
 		finalDoc = nested
 	}
-	if (unitsArtifact == correctedUnits && correctionPending(finalDoc, artifact.Generation)) || finalDoc["url"] != source || finalDoc["version"] != version {
+	if !validWindow(finalDoc) || finalDoc["url"] != source || finalDoc["version"] != version {
 		return q, fmt.Errorf("%s: source changed during native unit qualification", record.ID)
 	}
 	if profile.Evidence == pdfPageEvidence {

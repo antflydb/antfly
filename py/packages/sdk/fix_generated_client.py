@@ -50,7 +50,6 @@ KEYWORD_ONLY_FIELDS = {
         "detector",
         "preserve_from",
         "recovery_render",
-        "corrections_field",
     ),
 }
 
