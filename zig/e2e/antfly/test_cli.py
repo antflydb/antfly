@@ -169,6 +169,84 @@ def parse_json(output: str) -> dict | list:
     return json.loads(output.strip())
 
 
+def test_released_store_root_proof_status_only(tmp_path):
+    # Public artifact from v0.3.10 internal store-root proof on the RFC 8032
+    # section 7.1 test identity, with root incarnation (456 << 64) + 123.
+    # Darwin arm64 writer SHA-256
+    # 158465942293243ffb8e78b093313173a743cef13df03c75cc919c3be7ae3276
+    identity = {
+        "metadata_incarnation": "0123456789abcdef0123456789abcdef",
+        "node_id": 7,
+        "store_id": 8,
+        "root_incarnation": "8411715297611555537019",
+        "public_key": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    }
+    proof = {
+        "identity": identity,
+        "signature": (
+            "d29161dbfc9a1934b93f9cf937342de81e7d52055b2dd922701e20bd85c1e81d"
+            "a0266a2530942af414b1b5f2aaa41ed26827fa040900a3ce16bf94c418e6ea05"
+        ),
+    }
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            calls.append((self.path, json.loads(body)))
+            response = json.dumps(identity).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    def invoke(action, artifact):
+        path = tmp_path / "proof.json"
+        path.write_text(json.dumps(artifact))
+        return subprocess.run(
+            [
+                binary,
+                "--no-agent",
+                "--output",
+                "json",
+                "internal",
+                "store-root",
+                action,
+                "--file",
+                path,
+            ],
+            env={"ANTFLY_URL": f"http://127.0.0.1:{server.server_port}"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            result = invoke("status", proof)
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout) == identity
+            # Verify the signature locally before contacting metadata. A valid
+            # historical signature never authorizes a fresh classical write.
+            for action, artifact in (
+                ("status", dict(proof, signature="00" + proof["signature"][2:])),
+                ("status", dict(proof, identity=dict(identity, store_id=9))),
+                ("status", dict(proof, identity=dict(identity, pq_key_id="02" * 32))),
+                ("enroll", proof),
+            ):
+                rejected = invoke(action, artifact)
+                assert rejected.returncode > 0, rejected.stdout
+                assert "InvalidStoreRootEnrollment" in rejected.stderr
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+    assert calls == [("/db/v1/store-roots/enrollment-status", identity)]
+
+
 def test_backup_cli_explicit_deadline_extends_response_wait():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     calls = []
