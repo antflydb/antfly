@@ -18495,7 +18495,14 @@ on every declared metadata voter. Local replacement drills pin the physical
 roots before the handoff, check the application in every successor cursor
 and compare the receipt again after restart. The engine owns signature
 verification. The offline tool requires trusted catalog observations.
-Keep the sealed archives in the dependency inventory even after activation.
+The frozen replacement drill pins published predecessor manifests before
+stopping the data voters. It then replays those encrypted WALs against
+the catalog cut and checks the fleet dependency manifest for each WAL
+and each retained transfer package. The fleet verifier checks application
+continuity and increasing seal indexes across retained epochs. A recovered
+live WAL for that catalog and group must have advanced past every sealed
+epoch. Keep the sealed archives in the dependency inventory even after
+activation.
 These checks cover a single epoch transition and do not qualify a hosted
 rollout or prove deletion of a lost disk.
 

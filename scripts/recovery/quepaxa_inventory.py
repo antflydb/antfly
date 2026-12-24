@@ -27,6 +27,7 @@ from recovery.retained_inventory import (
     directory_envelope_members,
     retained_table_envelopes,
     predecessor_binding,
+    predecessor_conflicts,
     inventory,
 )
 
@@ -150,3 +151,5 @@ def validate_collection(manifest):
             key, cut = predecessor_binding(copy)
             if predecessors.setdefault(key, cut) != cut:
                 raise ValueError("conflicting QuePaxa predecessor cuts")
+    if any(predecessor_conflicts(predecessors)):
+        raise ValueError("inconsistent QuePaxa predecessor sequence")

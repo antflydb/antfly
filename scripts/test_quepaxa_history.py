@@ -276,7 +276,9 @@ def test_catalog_activation_binds_physical_assignments(
             require_activation(plan, ready, invalid, **expected)
 
 
-@pytest.mark.parametrize("fault", ["application", "voters", "plan", "index", "hash"])
+@pytest.mark.parametrize(
+    "fault", ["application", "voters", "plan", "index", "hash", "epoch_gap"]
+)
 def test_local_inventory_reconciles_sealed_voters(pin, fault):
     from recovery.quepaxa_inventory import validate_collection
     from copy import deepcopy
@@ -299,6 +301,19 @@ def test_local_inventory_reconciles_sealed_voters(pin, fault):
     history = second["quepaxa_history"]
     history.update(compacted=True, transfer_scope="ad" * 16, snapshot_index=20)
     validate_collection(copies)
+    if fault == "epoch_gap":
+        second["owner"] = second["owner"].replace("/42/7/", "/42/11/")
+        second["path"] = second["path"].replace("/42-7/", "/42-11/")
+        history["ready"].update(predecessor_epoch=11, plan_digest=[5] * 32)
+        history["ready"]["cut"].update(index=31, hash=[8] * 32)
+        copies["copies"].reverse()
+        validate_collection(copies)
+        history["ready"]["cut"]["index"] -= 1
+        with pytest.raises(
+            ValueError, match="inconsistent QuePaxa predecessor sequence"
+        ):
+            validate_collection(copies)
+        return
     if fault == "application":
         second["owner"] = second["owner"].replace("/91/", "/92/")
     elif fault == "voters":

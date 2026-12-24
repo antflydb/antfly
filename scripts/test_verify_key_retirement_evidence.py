@@ -4569,11 +4569,43 @@ def test_backup_receipt_required_for_each_local_payload_format(fmt):
         check()
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "wrong_cut", "voter"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing",
+        "wrong_cut",
+        "voter",
+        "sealed",
+        "behind",
+        "application",
+        "zero_app",
+        "other_catalog",
+        "successor",
+    ],
+)
 def test_retained_history_needs_exact_replay_and_cannot_stand_for_voter(
     voter_plan, fault
 ):
     plan, reports, receipts, path, publish, now = voter_plan
+    if fault in (
+        "sealed",
+        "behind",
+        "application",
+        "zero_app",
+        "other_catalog",
+        "successor",
+    ):
+        epoch = {"sealed": 7, "behind": 6, "other_catalog": 1}.get(fault, 8)
+        app = {"application": 3, "zero_app": 0}.get(fault, 2)
+        catalog = ("ab" if fault == "other_catalog" else "ce") * 32
+        _bind_live_owners(
+            voter_plan,
+            {
+                f"live-{node}": f"quepaxa-wal/{catalog}/{app}/42/{epoch}/{node}"
+                for node in range(1, 4)
+            },
+        )
     scope = next(s for s in plan["scopes"] if s["id"] == "local")
     inventory = path.parent / scope["inventory"]
     documents = json.loads(inventory.read_bytes())
@@ -4610,7 +4642,8 @@ def test_retained_history_needs_exact_replay_and_cannot_stand_for_voter(
     if fault == "wrong_cut":
         pin["ready"]["cut"]["index"] += 1
     result = evidence.reconcile(publish(), lambda: now)
-    assert result["status"] == ("unverified" if fault else "verified_clear")
+    valid = fault in (None, "other_catalog", "successor")
+    assert result["status"] == ("verified_clear" if valid else "unverified")
 
 
 @pytest.mark.parametrize(
@@ -4624,6 +4657,10 @@ def test_retained_history_needs_exact_replay_and_cannot_stand_for_voter(
         "node",
         "compaction",
         "catalog",
+        "next_epoch",
+        "reversed_index",
+        "missing_slots",
+        "changed_app",
         "package",
     ],
 )
@@ -4666,7 +4703,7 @@ def test_quepaxa_archives_reconcile_predecessor_across_scopes(
             path=f"{name}/wal/directory.key",
             sha256=row["expected_sha256"],
             quepaxa_history=history,
-            owner=f"quepaxa-history-archive/{catalog}/{application}/42/7/{history['node']}",
+            owner=f"quepaxa-history-archive/{catalog}/{application}/42/{history['ready']['predecessor_epoch']}/{history['node']}",
         )
         raw = json.dumps(dict(version=1, copies=[item])).encode()
         (tmp_path / scope["inventory"]).write_bytes(raw)
@@ -4681,6 +4718,22 @@ def test_quepaxa_archives_reconcile_predecessor_across_scopes(
     pin(remote, second)
     # The same immutable archive can be rewrapped without changing its manifest.
     assert evidence.reconcile(write(), lambda: now)["status"] == evidence.CLEAR
+    if change in ("next_epoch", "reversed_index", "missing_slots", "changed_app"):
+        second["manifest_sha256"] = "dc" * 32
+        copy["object_id"] = "ed" * 16
+        second["ready"].update(predecessor_epoch=10, plan_digest=[23] * 32)
+        second["ready"]["cut"].update(
+            index={"reversed_index": 32, "missing_slots": 35}.get(change, 36),
+            hash=[29] * 32,
+        )
+        pin(remote, second, application=3 if change == "changed_app" else 2)
+        result = evidence.reconcile(write(), lambda: now)
+        if change == "next_epoch":
+            assert result["status"] == evidence.CLEAR
+        else:
+            assert result["status"] == evidence.UNVERIFIED
+            assert set(result["fleet"]["unverified_scopes"]) == {"local", "remote"}
+        return
     if change == "package":
         from test_verify_retained_backup_keys import history_transfer
 

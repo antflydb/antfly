@@ -19,6 +19,7 @@ import json
 import os
 import re
 import stat
+from itertools import pairwise
 from pathlib import Path
 
 from recovery.replica_directories import table_owners
@@ -182,6 +183,28 @@ def predecessor_binding(item):
         ("quepaxa_predecessor", catalog, group, epoch),
         (application, history["voters"], history["ready"]),
     )
+
+
+def predecessor_conflicts(bindings):
+    """Match catalog successor sequencing even when retention skips epochs."""
+    groups = {}
+    for key, value in bindings.items():
+        if isinstance(key, tuple) and key[0] == "quepaxa_predecessor":
+            _, catalog, group, epoch = key
+            application, _, ready = value
+            groups.setdefault((catalog, group), []).append(
+                (int(epoch), application, ready["cut"]["index"], key)
+            )
+    for cuts in groups.values():
+        if len(cuts) < 2:
+            continue
+        cuts.sort()
+        # The application stays fixed. A new seal consumes at least one
+        # slot per epoch, even for epochs whose files have expired.
+        for prior, current in pairwise(cuts):
+            if prior[1] != current[1] or current[2] - prior[2] < current[0] - prior[0]:
+                yield from (item[3] for item in cuts)
+                break
 
 
 def match_history_pin(copy, row):

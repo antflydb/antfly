@@ -102,6 +102,7 @@ from recovery.key_dependency import (
     RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
 )
 from recovery.native import native_report
+from recovery.quepaxa import native_ready_cut
 from recovery.retained_bindings import (
     RETIREMENT_CIPHERS,
     RAFT_DIRECTORY_SCANS,
@@ -1350,6 +1351,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
                 field: replay[field]
                 for field in ("manifest_sha256", "ready", "node", "voters", "compacted")
             }
+            actual["ready"] = native_ready_cut(actual["ready"])
             transfer = replay.get("transfer")
             if "snapshot_index" in history:
                 if not isinstance(transfer, dict):

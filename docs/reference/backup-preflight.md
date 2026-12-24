@@ -481,6 +481,16 @@ The disk collector rejects contradictory applications, voter counts or
 cuts for a single catalog, group and predecessor epoch. Voters may have
 different manifests and compaction states.
 
+Across retained epochs of a group in the same catalog incarnation,
+the application stays fixed and every seal advances the log by at least
+one slot. Gaps are allowed. For example, if epoch 7 ends at index 33,
+epoch 10 must end at index 36 or later. The local and fleet verifiers
+check this ordering even when the archives are on different disks.
+After a cold restart, the recovered QuePaxa WAL must use the same
+application and a later epoch than every sealed predecessor for that
+group. A stopped disk captured during cutover may still contain the old
+WAL. Keep it in the retained inventory until separately retired.
+
 For a manifest with either `snapshot` or `handoff`, include `transfer_scope`
 (32 lowercase hex digits) and `snapshot_index` in `quepaxa_history`. Pin
 the index from that manifest entry. It may precede the final catalog cut.
@@ -512,6 +522,7 @@ For a given catalog
 incarnation, group and predecessor epoch, all archived voters must agree
 on the application ID, voter count, successor plan digest, cut index and
 cut hash. Voters can have different manifests and compaction states.
+
 Copies of one manifest must agree on the owner, including the node ID,
 and on compaction and transfer evidence. An envelope must have the
 same owner and wrapping key wherever it appears, including inside a

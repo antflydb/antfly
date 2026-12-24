@@ -128,6 +128,7 @@ from recovery.retained_dependencies import (
     validate_root_evidence,
 )
 from recovery.retained_inventory import (
+    predecessor_conflicts,
     ARTIFACT_ROOTS,
     LAKE_CACHE_FORMAT,
     live_table_root,
@@ -1044,6 +1045,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
         for digest, binding in retained_bindings(*scope):
             if bindings.setdefault(digest, binding) != binding:
                 conflicts.add(digest)
+    conflicts.update(predecessor_conflicts(bindings))
     if conflicts:
         for scope_id, scope in reports.items():
             if any(digest in conflicts for digest, _ in retained_bindings(*scope)):
@@ -2095,6 +2097,11 @@ def match_voter_recovery(
         raise ValueError(
             "directory envelope missing from voter roster or retained directories"
         )
+    # Only the recovered roster asserts serving state. A stopped disk
+    # collected during cutover can still hold its old WAL.
+    for entry, _, scan in reports.values():
+        if entry["audit"] == LOCAL:
+            owners.check_predecessors(scan.envelope_bindings)
     result = {
         "status": PROGRESS if progress else "verified",
         "voter_count": len(planned),

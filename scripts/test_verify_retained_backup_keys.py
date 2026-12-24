@@ -4160,6 +4160,8 @@ def sealed_history(tmp_path):
         "application",
         "application_overflow",
         "extra",
+        "last_epoch",
+        "system_group",
         "epoch",
         "voters",
         "compacted",
@@ -4177,6 +4179,12 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
         del copy["quepaxa_history"]
     elif fault == "hash":
         pin["ready"]["cut"]["hash"][0] = True
+    elif fault == "last_epoch":
+        pin["ready"]["predecessor_epoch"] = 2**64 - 1
+        copy["owner"] = copy["owner"].replace("/42/7/", f"/42/{2**64 - 1}/")
+    elif fault == "system_group":
+        pin["ready"]["group"] = 2**63
+        copy["owner"] = copy["owner"].replace("/42/7/", f"/{2**63}/7/")
     elif fault == "epoch":
         pin["ready"]["predecessor_epoch"] = 8
     elif fault == "owner":
@@ -4209,6 +4217,8 @@ def test_invalid_history_pin_rejected(sealed_history, fault):
     "change",
     [
         "rewrap",
+        "later_epoch",
+        "stale_index",
         "peer",
         "plan",
         "cut",
@@ -4231,6 +4241,12 @@ def test_local_history_reconciles_verified_copies(
     if peer:
         pin.update(node=2, manifest_sha256="bc" * 32)
         second["owner"] = first["owner"][:-1] + "2"
+    if change in ("later_epoch", "stale_index"):
+        second["owner"] = second["owner"].replace("/42/7/", "/42/8/")
+        pin["ready"]["predecessor_epoch"] += 1
+        pin["ready"]["plan_digest"][0] += 1
+        if change == "later_epoch":
+            pin["ready"]["cut"]["index"] += 1
     if change == "plan":
         pin["ready"]["plan_digest"][0] += 1
     elif change == "cut":
@@ -4268,7 +4284,7 @@ def test_local_history_reconciles_verified_copies(
     assert report["copies"][0]["status"] == (
         "requires_key" if retiring == "old" else "verified_other_key"
     )
-    if change in ("rewrap", "peer"):
+    if change in ("rewrap", "peer", "later_epoch"):
         if retiring == "old":
             assert code == 1 and report["status"] == "retirement_dependency"
         else:
@@ -4335,6 +4351,8 @@ def test_unpinned_handoff_blocks_retirement(sealed_history, monkeypatch):
     [
         None,
         "changed",
+        "utf8",
+        "wrong_utf8",
         "wrong_plan",
         "wrong_node",
         "wrong_envelope",
@@ -4412,6 +4430,12 @@ def test_history_needs_replay_and_stable_journal(
             raise subprocess.CalledProcessError(1, command)
         if fault == "changed":
             (wal / "run.tbl").write_bytes(b"changed journal")
+        if fault in ("utf8", "wrong_utf8"):
+            ready = replay["ready"]
+            ready["plan_digest"] = bytes(ready["plan_digest"]).decode()
+            ready["cut"]["hash"] = bytes(ready["cut"]["hash"]).decode()
+            if fault == "wrong_utf8":
+                ready["cut"]["hash"] = "x" * 32
         if fault == "wrong_plan":
             replay["ready"]["plan_digest"][0] ^= 1
         if fault == "wrong_node":
@@ -4423,7 +4447,7 @@ def test_history_needs_replay_and_stable_journal(
     monkeypatch.setattr(retention, "native_report", native)
     sources = {}
     result = retention.verify(copy, args, sources)
-    if fault:
+    if fault not in (None, "utf8"):
         assert result["status"] == "unverified"
         assert not sources
         return

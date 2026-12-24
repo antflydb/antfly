@@ -81,6 +81,7 @@ with pytest.MonkeyPatch.context() as patch:
     from collect_vector_inventory import ReplicaIndexes
     from recovery.evidence import canonical_json_sha256, data_root_id
     from recovery.retained_inventory import directory_envelope_members
+    from recovery.quepaxa_history import collect_archive
     from recovery.quepaxa import (
         Shard as QuePaxaShard,
         reconcile_activation,
@@ -160,6 +161,90 @@ def _quepaxa_application(wal, group):
     application = int.from_bytes(cursor[12:20], "little")
     assert application, wal
     return application
+
+
+def _pin_quepaxa_archives(cluster, nodes, ready):
+    scope = cluster.catalog_incarnation.encode().hex()
+    name = f"{ready['group']}-{ready['predecessor_epoch']}"
+    pins = {}
+    for node in nodes:
+        root = cluster._data_volume(node) / f"data-{node}-replicas"
+        path = root / "quepaxa-history-archives" / scope / name / "archive.v1.json"
+        if path.is_file():
+            pins[node] = (root, path, file_sha256(path).hex())
+    return pins
+
+
+def _audit_quepaxa_archives(cluster, nodes, ready, pins, ring):
+    """Replay the sealed predecessor against the independently observed activation."""
+    scope = cluster.catalog_incarnation.encode().hex()
+    copies, archives = [], []
+    packages = set()
+    for node, (root, path, digest) in pins.items():
+        manifest = json.loads(path.read_bytes())
+        config = manifest["config"]
+        assert set(config["members"]) == nodes
+        assert config["node"] == node
+        pin = dict(
+            node=node,
+            voters=len(nodes),
+            ready=ready,
+            manifest_sha256=digest,
+            compacted="snapshot" in manifest,
+        )
+        package = manifest.get("snapshot") or manifest.get("handoff")
+        if package:
+            pin.update(
+                snapshot_index=package["index"],
+                transfer_scope=cluster.process_env[
+                    "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
+                ],
+            )
+        inventory = collect_archive(
+            root, node, scope, config["application"], pin, ref=f"sealed-{node}"
+        )
+        copies.extend(inventory["copies"])
+        archives.append(path.parent)
+        if package:
+            packages.add(f"sealed-{node}")
+
+    base = cluster.root / "sealed-history.json"
+    base.write_text(json.dumps(dict(version=1, copies=copies)))
+    retiring = ["WAL", "DATA_SNAPSHOT"]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+            base,
+            "--antfly",
+            cluster.cli_binary,
+            "--directory-keyring",
+            ring,
+            "--require-key-descriptors",
+            *[arg for key in retiring for arg in ("--retiring-key", key)],
+            *[arg for root in archives for arg in ("--directory-envelope-root", root)],
+        ],
+        env=cluster.process_env,
+        capture_output=True,
+        timeout=90,
+    )
+    assert result.returncode == 1, (result.stderr[:512], result.stdout[:1024])
+    report = json.loads(result.stdout)
+    expected = {copy["ref"]: copy["quepaxa_history"] for copy in copies}
+    for row in report["copies"]:
+        assert row["status"] == "requires_key"
+        assert row["quepaxa_history"] == expected[row["ref"]]
+        assert ("quepaxa_transfer" in row) == (row["ref"] in packages)
+    dependencies = _check_voter_fleet(base, archives, report, retiring, 1)
+    resources = dependencies["scopes"][0]["resources"]
+    for key, refs in (("WAL", set(expected)), ("DATA_SNAPSHOT", packages)):
+        assert {
+            resources[row["resource_index"]]["resource"]["ref"]
+            for entry in dependencies["key_index"]
+            if entry["key_reference"] == key
+            for row in entry["resources"]
+        } == refs
 
 
 def _placed_raft_groups(cluster):
@@ -9912,9 +9997,17 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
             assert wait_until(admitted, timeout_s=90), cluster.debug_logs()
 
             activation = cluster._assert_activation(group, original, successors, roots)
+            sealed = wait_until(
+                lambda: _pin_quepaxa_archives(cluster, original, activation),
+                timeout_s=10,
+            )
+            assert sealed, cluster.debug_logs()
             live_pins = {}
 
             def inspect():
+                _audit_quepaxa_archives(
+                    cluster, original, activation, sealed, rings["WAL"]
+                )
                 for node in cluster.data_node_ids:
                     _assert_markers_absent(
                         cluster.root / f"data-{node}-replicas",

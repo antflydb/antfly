@@ -372,6 +372,7 @@ class LiveReplicaOwners:
     def __init__(self):
         self.roles = set()
         self.groups = {}
+        self._catalog_groups = {}
         self.roots = set()
         self.replica_directories = set()
         self.backends = {}
@@ -419,6 +420,16 @@ class LiveReplicaOwners:
             owner = directories[sibling]
             if owner is None or owner[0] != scope or owner[1] not in member["stores"]:
                 raise ValueError("live voter directory missing from member recovery")
+
+    def check_predecessors(self, bindings):
+        """A sealed predecessor cannot still be serving after cold recovery."""
+        for key, value in bindings:
+            if not isinstance(key, tuple) or key[0] != "quepaxa_predecessor":
+                continue
+            _, catalog, group, epoch = key
+            live = self._catalog_groups.get((catalog, int(group)))
+            if live is not None and (live[0] != int(value[0]) or live[1] <= int(epoch)):
+                raise ValueError("live QuePaxa group disagrees with sealed history")
 
     def _bind_backend(self, cluster, group, backend):
         if self.backends.setdefault((cluster, group), backend) != backend:
@@ -644,6 +655,12 @@ class LiveReplicaOwners:
             config = (incarnation, application, epoch)
             if self.groups.setdefault((cluster, group), config) != config:
                 raise ValueError("mixed live QuePaxa group configurations")
+            if group < 2**63:
+                live = self._catalog_groups.setdefault(
+                    (incarnation, group), (application, epoch)
+                )
+                if live != (application, epoch):
+                    raise ValueError("mixed live QuePaxa catalog placements")
         else:
             if owner.startswith("antfly/data-raft/wal/"):
                 raise ValueError("unsupported Raft WAL owner version")

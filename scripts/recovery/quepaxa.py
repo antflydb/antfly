@@ -136,6 +136,8 @@ def require_ready_cut(ready):
     ):
         if type(value) is not int or not 0 < value < 2**64:
             raise ValueError("invalid QuePaxa history identity")
+    if ready["group"] >= 2**63 or ready["predecessor_epoch"] == 2**64 - 1:
+        raise ValueError("invalid QuePaxa successor identity")
     for digest in (ready["plan_digest"], ready["cut"]["hash"]):
         if (
             not isinstance(digest, list)
@@ -249,28 +251,29 @@ def successor_digest(plan):
     return digest.digest()
 
 
+def native_ready_cut(receipt):
+    # Zig serializes a fixed byte array as a string when it is valid UTF-8.
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("cut"), dict):
+        raise ValueError("invalid native QuePaxa receipt")
+    result = dict(receipt)
+    result["cut"] = dict(result["cut"])
+    for row, key in ((result, "plan_digest"), (result["cut"], "hash")):
+        if isinstance(row.get(key), str):
+            row[key] = list(row[key].encode())
+    require_ready_cut(result)
+    return result
+
+
 def require_activation(
     plan, ready, active, *, incarnation, shard, predecessor, successor
 ):
     """Bind trusted catalog responses to preflight root incarnations and the applied WAL."""
 
-    def normalized(receipt):
-        # Zig serializes a fixed byte array as a string when it is valid UTF-8.
-        if not isinstance(receipt, dict) or not isinstance(receipt.get("cut"), dict):
-            raise ValueError("invalid QuePaxa catalog receipt")
-        result = dict(receipt)
-        result["cut"] = dict(result["cut"])
-        for row, key in ((result, "plan_digest"), (result["cut"], "hash")):
-            if isinstance(row[key], str):
-                row[key] = list(row[key].encode())
-        require_ready_cut(result)
-        return result
-
     try:
-        cut = normalized(ready)
+        cut = native_ready_cut(ready)
         if (
             not isinstance(plan, dict)
-            or cut != normalized(active)
+            or cut != native_ready_cut(active)
             or plan["metadata_incarnation"] != incarnation
             or plan["metadata_group"] != CATALOG_GROUP
             or plan["group"] != shard.group
@@ -278,7 +281,6 @@ def require_activation(
             or plan["application"] != shard.application
             or plan["predecessor_epoch"] != shard.epoch
             or cut["predecessor_epoch"] != shard.epoch
-            or shard.epoch == (1 << 64) - 1
             or successor_digest(plan) != bytes(cut["plan_digest"])
         ):
             raise ValueError("QuePaxa activation disagrees with approved handoff")

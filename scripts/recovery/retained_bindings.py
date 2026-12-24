@@ -50,6 +50,7 @@ from .retained_inventory import (
     LAKE_CACHE_FORMAT,
     RAFT_COHORT_IDS,
     predecessor_binding,
+    predecessor_conflicts,
 )
 
 RETIREMENT_CIPHERS = ARCHIVE_CIPHERS
@@ -458,6 +459,8 @@ def retention_conflict(copies, results):
         for identity, binding in local_copy_bindings(row):
             if seen.setdefault(identity, binding) != binding:
                 return "conflicting_retained_evidence"
+    if any(predecessor_conflicts(seen)):
+        return "conflicting_directory_evidence"
     return None
 
 
