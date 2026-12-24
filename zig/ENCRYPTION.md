@@ -12892,8 +12892,16 @@ The fleet manifest must include each historical envelope under the
 targeted primary key and block retirement. For the returning Raft voter
 this includes the pre-existing frozen import, its journal and the new
 archive. The Raft install tests require a new snapshot in the affected
-group as well as process-wide compaction progress. These are local
-single-disk dependency checks. A fleet retirement decision also requires
+group as well as process-wide compaction progress.
+
+Each case also makes an isolated copy of the stopped voter on the same
+encrypted volume. It discards the first rewrap response, resumes from
+the disk, verifies the new live envelopes and compares the historical
+envelope digests against the originals. A second inventory resolves the
+two profiles separately. The fleet verifier must report every remaining
+predecessor dependency and withhold retirement without cold recovery
+evidence. The original voter restarts with its original keyring. These
+are local single-disk checks. A fleet retirement decision also requires
 independent coverage of every voter and retained copy.
 
 QuePaxa metadata sessions use the [replicated session adapter](pkg/antfly/src/metadata/quepaxa_sessions.zig).

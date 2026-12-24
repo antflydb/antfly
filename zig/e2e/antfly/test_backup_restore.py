@@ -294,6 +294,63 @@ def _check_frozen_roster(
         replica,
     ) == dict.fromkeys(live, node)
 
+    # Exercise actual envelope replacement on an isolated copy on the same
+    # encrypted volume. The source voter still needs its original ring.
+    held = {
+        str(path.relative_to(replica)): file_sha256(path / "directory.key").hex()
+        for path in retained
+        if path.name != "table-db"
+        and not (path.name == "change_journal" and path.parent.name == "table-db")
+    }
+    if held:
+        with tempfile.TemporaryDirectory(dir=replica.parent) as work:
+            copy = shutil.copytree(replica, Path(work) / replica.name)
+            successor = Path(work) / "next.json"
+            successor.touch(mode=0o600)
+            successor.write_text(
+                json.dumps(
+                    {
+                        "active": "next",
+                        "keys": [{"id": "next", "key": secrets.token_hex(32)}],
+                    }
+                )
+            )
+            ring = Path(
+                cluster.process_env[f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING"]
+            )
+            _, invoke = _rewrap_stopped_groups(
+                cluster,
+                copy,
+                sorted(set(epochs or [group]) | set(historical_groups)),
+                ring,
+                successor,
+                held=held,
+            )
+            rows = json.loads(
+                invoke(
+                    "--inventory-profile", "rotated", "--retained-profile", "history"
+                )
+            )["copies"]
+            assert {
+                str(Path(row["path"]).parent.relative_to(copy)): row["sha256"]
+                for row in rows
+                if row["format"] == "directory_key"
+                and row["recovery_profile"] == "history"
+            } == held
+            roots = [
+                Path(row["path"]).parent
+                for row in rows
+                if row["format"] == "directory_key"
+                and Path(row["path"]).parent.name != "change_journal"
+                and not Path(row["path"]).parent.name.startswith("frozen-archive-")
+            ]
+            rotated, audit = _audit_rotated_copies(
+                cluster, rows, roots, successor, "PRIMARY", history=ring
+            )
+            # A stopped copy proves the remaining dependency but cannot
+            # supply live cold recovery evidence for predecessor retirement.
+            _check_voter_fleet(rotated, roots, audit, ["PRIMARY"], 2, rotated=True)
+
 
 def _session_directory(replica, identity):
     assert identity.startswith(b"AFROOTI1") and len(identity) == 32
@@ -7346,7 +7403,7 @@ def _rewrap_replacement_primary(cluster, group, node, ring, successor):
     return _rewrap_stopped_groups(cluster, root, (group,), ring, successor)
 
 
-def _rewrap_stopped_groups(cluster, root, groups, ring, successor):
+def _rewrap_stopped_groups(cluster, root, groups, ring, successor, *, held=None):
     root = root.resolve(strict=True)
     key_id = json.loads(successor.read_text())["active"]
     identity = (root / "root_identity.checkpoint").read_bytes()
@@ -7370,14 +7427,27 @@ def _rewrap_stopped_groups(cluster, root, groups, ring, successor):
         successor,
     ]
 
+    if held:
+        command.extend(["--retained-keyring", ring])
+
     def invoke(*args):
         result = subprocess.run([*command, *args], capture_output=True, timeout=60)
-        assert result.returncode == 0, result.stderr
+        if result.returncode:
+            raise AssertionError(
+                (
+                    result.stderr,
+                    [str(p.relative_to(root)) for p in root.glob("group-*/table-db*")],
+                )
+            )
         return result.stdout
 
     plan.write_bytes(invoke())
     approved = json.loads(plan.read_bytes())
     assert approved["version"] == 2
+    if held:
+        assert {
+            name: row["sha256"] for name, row in approved["retained_stores"].items()
+        } == held
     before = approved["stores"]
     assert approved["storage_modes"] == {
         name: {
@@ -7440,14 +7510,17 @@ def _assert_graph_and_text_inventory(copies):
 
 
 def _audit_rotated_copies(
-    cluster, copies, roots, successor, key_id, *, predecessor=False
+    cluster, copies, roots, successor, key_id, *, predecessor=False, history=None
 ):
     manifest = cluster.root / (
         "predecessor.json" if predecessor else "rotated-primaries.json"
     )
     manifest.write_text(json.dumps(dict(version=1, copies=copies)))
     profiles = cluster.root / "rotated-primary-profiles.json"
-    profiles.write_text(json.dumps({"rotated": {"keyring": str(successor)}}))
+    mappings = {"rotated": {"keyring": str(successor)}}
+    if history:
+        mappings["history"] = {"keyring": str(history)}
+    profiles.write_text(json.dumps(mappings))
     result = subprocess.run(
         [
             sys.executable,
@@ -7471,10 +7544,12 @@ def _audit_rotated_copies(
         result.stdout[:1024],
     )
     report = json.loads(result.stdout)
-    assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
-        (row["ref"] for row in copies),
-        "verified_other_key" if predecessor else "requires_key",
-    )
+    assert {row["ref"]: row["status"] for row in report["copies"]} == {
+        row["ref"]: "verified_other_key"
+        if predecessor or (history and row["recovery_profile"] != "history")
+        else "requires_key"
+        for row in copies
+    }
     return manifest, report
 
 
@@ -8806,6 +8881,11 @@ def _check_voter_fleet(
         )
         assert blocked["fleet"]["unverified_scopes"] == []
         assert "cold voter recovery" in blocked["fleet"]["voter_recovery"]["reason"]
+        assert {
+            dependency["ref"]
+            for key in blocked["fleet"]["keys"]
+            for dependency in key["dependencies"]
+        } == {row["ref"] for row in report["copies"] if row["status"] == "requires_key"}
         return plan
     dependencies = json.loads(fleet.stdout)["dependency_manifest"]
     assert dependencies["plan_sha256"] == hashlib.sha256(plan.read_bytes()).hexdigest()
