@@ -13822,127 +13822,137 @@ pub const DB = struct {
             try @import("../source_pin_state.zig").requireNoPrepared(&source_read, source_namespace);
         }
         if (req.relational_index_maintenance != null and (req.restore_staging != null or req.relational_topology != null)) return error.InvalidBatchRequest;
-        if (req.restore_staging) |control| {
-            if (req.transaction != null or req.relational_topology != null or (req.deletes.len != 0 and control != .rewrite_page) or req.transforms.len != 0 or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or req.integrity.len != 0 or req.integrity_commands.len != 0 or req.relational_activation != null or req.relational_retirement != null or req.predicates.len != 0 or req.relational_repair or req.split_checkpoint != null or req.split_replication != null or req.split_transition != null or req.merge_source_transition != null or req.merge_checkpoint != null or req.merge_replication != null or req.merge_artifacts.len != 0) return error.InvalidRestoreStagingCommand;
-            switch (control) {
-                .begin => |scope| {
-                    if (req.writes.len != 0) return error.InvalidRestoreStagingCommand;
-                    _ = scope;
-                    if (comptime builtin.os.tag == .freestanding) {
-                        return error.UnsupportedPlatform;
-                    } else {
-                        return self.applyRestoreStagingControl(req, opts);
-                    }
-                },
-                .finish => |finish| {
-                    if (req.writes.len != 0) return error.InvalidRestoreStagingCommand;
-                    _ = finish;
-                    if (comptime builtin.os.tag == .freestanding) {
-                        return error.UnsupportedPlatform;
-                    } else {
-                        return self.applyRestoreStagingControl(req, opts);
-                    }
-                },
-                .install_generation_admissions => |install| {
-                    if (req.writes.len != 0 or req.deletes.len != 0) return error.InvalidRestoreStagingCommand;
-                    try install.validate();
-                    return self.applyRestoreStagingControl(req, opts);
-                },
-                .install_native_empty => |install| {
-                    if (req.writes.len != 0 or req.deletes.len != 0 or opts.ordered_apply_receipt != null or opts.replication_applied_lsn_marker != null) return error.InvalidRestoreStagingCommand;
-                    try install.validate();
-                    _ = try self.installNativeEmptyTarget(install);
-                    return;
-                },
-                .import_page, .rewrite_page => |page| {
-                    if (req.writes.len +| req.deletes.len > 128 or page.timestamps.len != req.writes.len or page.next.len > 8 * 1024 * 1024) return error.InvalidRestoreStagingCommand;
-                    if (page.artifacts.len > (if (page.source_generation_proof_page) @as(usize, 1024) else 128) or
-                        @as(u8, @intFromBool(page.artifact_page)) + @as(u8, @intFromBool(page.projection_page)) + @as(u8, @intFromBool(page.source_generation_proof_page)) > 1 or
-                        ((page.artifact_page or page.projection_page or page.source_generation_proof_page) and (control != .import_page or req.writes.len != 0 or req.deletes.len != 0)) or
-                        (!page.artifact_page and !page.projection_page and !page.source_generation_proof_page and page.artifacts.len != 0)) return error.InvalidRestoreStagingCommand;
-                    var timestamps: std.StringHashMapUnmanaged(u64) = .empty;
-                    defer timestamps.deinit(self.alloc);
-                    var ttl_sources: std.StringHashMapUnmanaged(i128) = .empty;
-                    defer ttl_sources.deinit(self.alloc);
-                    if (page.document_timestamps != null and (relationalColumns(self) != null or page.artifact_page or page.projection_page or page.source_generation_proof_page)) return error.InvalidRestoreStagingCommand;
-                    var input_bytes: usize = 0;
-                    var previous_artifact: ?[]const u8 = null;
-                    for (page.artifacts) |artifact| {
-                        if (page.source_generation_proof_page) {
-                            const portable = @import("../portable_backup.zig");
-                            const accepted = @import("relational/integrity/generation_admission.zig");
-                            if (!std.mem.startsWith(u8, artifact.key, portable.source_generation_admission_prefix) or
-                                artifact.key.len != portable.source_generation_admission_prefix.len + 32) return error.InvalidRestoreStagingCommand;
-                            const decoded = accepted.Scope.decode(artifact.value) catch return error.InvalidRestoreStagingCommand;
-                            if (decoded.phase != .active) return error.InvalidRestoreStagingCommand;
-                            const key = try accepted.scopeKey(decoded.child_table_name, decoded.constraint_name);
-                            if (!std.mem.eql(u8, artifact.key[portable.source_generation_admission_prefix.len..], key[accepted.prefix.len..]))
-                                return error.InvalidRestoreStagingCommand;
-                        } else if (!(if (page.projection_page) isMergeArtifactKey(artifact.key) else isRestoreArtifactKey(artifact.key))) return error.InvalidRestoreStagingCommand;
-                        if (previous_artifact) |previous| if (std.mem.order(u8, previous, artifact.key) != .lt) return error.InvalidRestoreStagingCommand;
-                        previous_artifact = artifact.key;
-                        if (!page.source_generation_proof_page) {
-                            const owner = (try internal_keys.decodeDocumentComponentAlloc(self.alloc, artifact.key)) orelse return error.InvalidRestoreStagingCommand;
-                            defer self.alloc.free(owner);
-                            if (!self.core.byteRange().contains(owner)) return error.KeyOutOfRange;
-                        }
-                        input_bytes = std.math.add(usize, input_bytes, artifact.key.len +| artifact.value.len) catch return error.TransactionTooLarge;
-                        if (input_bytes > 16 * 1024 * 1024) return error.TransactionTooLarge;
-                    }
-                    const population_version: ?u64 = if (page.population != null) population: {
-                        var progress = try @import("restore_staging.zig").Progress.decode(self.alloc, page.next);
-                        defer progress.deinit();
-                        break :population (progress.value.scope.population orelse return error.InvalidRestoreStagingCommand).write_version;
-                    } else null;
-                    for (page.timestamps, req.writes) |timestamp, row| {
-                        if (population_version) |version| if (timestamp.timestamp != version) return error.InvalidRestoreStagingCommand;
-                        if (!std.mem.eql(u8, timestamp.key, row.key)) return error.InvalidRestoreStagingCommand;
-                        if (page.document_timestamps != null) {
-                            if (timestamp.ttl_source_ns) |source| {
-                                try ttl_sources.put(self.alloc, timestamp.key, source);
-                            } else if (timestamp.timestamp != 0) return error.InvalidRestoreStagingCommand;
-                        } else if (timestamp.timestamp == 0 or timestamp.ttl_source_ns != null) return error.InvalidRestoreStagingCommand;
-                        input_bytes = std.math.add(usize, input_bytes, row.key.len +| row.value.len) catch return error.TransactionTooLarge;
-                        if (input_bytes > 16 * 1024 * 1024) return error.TransactionTooLarge;
-                        const entry = try timestamps.getOrPut(self.alloc, timestamp.key);
-                        if (entry.found_existing) return error.InvalidRestoreStagingCommand;
-                        entry.value_ptr.* = timestamp.timestamp;
-                    }
-                    for (req.deletes) |key| {
-                        input_bytes = std.math.add(usize, input_bytes, key.len) catch return error.TransactionTooLarge;
-                        if (input_bytes > 16 * 1024 * 1024) return error.TransactionTooLarge;
-                        const entry = try timestamps.getOrPut(self.alloc, key);
-                        if (entry.found_existing) return error.InvalidRestoreStagingCommand;
-                        entry.value_ptr.* = 0;
-                    }
-                    var apply_req = req;
-                    apply_req.restore_staging = null;
-                    apply_req.sync_level = if (page.artifact_page or page.source_generation_proof_page) .write else .full_index;
-                    var apply_opts = opts;
-                    apply_opts.wait_for_sync_level = !page.artifact_page and !page.source_generation_proof_page;
-                    apply_opts.restore_staging = .{ .expected = page.expected, .next = page.next, .scope = page.scope, .rewrite = control == .rewrite_page, .source_effects = page.source_effects, .artifact_page = page.artifact_page, .projection_page = page.projection_page, .source_generation_proof_page = page.source_generation_proof_page, .population = page.population };
-                    apply_opts.restore_timestamps = &timestamps;
-                    apply_opts.restore_ttl_sources = if (page.document_timestamps != null) &ttl_sources else null;
-                    apply_opts.restore_document_version_floor = if (page.document_timestamps) |metadata| metadata.version_floor else 0;
-                    apply_opts.restore_replication_request = req;
-                    apply_opts.restore_artifacts = page.artifacts;
-                    const extra = try self.alloc.alloc(docstore_mod.KVPair, opts.extra_store_writes.len + 1 + @intFromBool(page.artifacts.len != 0 and !page.source_generation_proof_page));
-                    defer self.alloc.free(extra);
-                    @memcpy(extra[0..opts.extra_store_writes.len], opts.extra_store_writes);
-                    extra[opts.extra_store_writes.len] = .{ .key = @import("restore_staging.zig").key, .value = page.next };
-                    if (page.artifacts.len != 0 and !page.source_generation_proof_page) {
-                        self.core.artifact_cleanup_maybe.store(true, .release);
-                        extra[extra.len - 1] = .{ .key = internal_keys.artifact_presence_key[0..], .value = "1" };
-                    }
-                    apply_opts.extra_store_writes = extra;
-                    return self.batchInternal(apply_req, profile, apply_opts);
-                },
-            }
-        }
+        if (req.restore_staging != null) return self.commitRestoreStaging(req, profile, opts);
         if (req.relational_generation_gc != null) return self.applyGenerationGcBatch(req, opts);
         if (req.relational_topology != null or req.split_transition != null) {
             return self.applyRelationalTopologyBatch(req, opts);
         }
+        return self.commitPreparedRequest(req, profile, opts, &policy_opts);
+    }
+
+    // Applying a restored page re-enters admission as an ordinary write. Keep
+    // the restore-only temporaries off that nested write's stack, and keep the
+    // schema and policy leases in the caller alive across both operations.
+    noinline fn commitRestoreStaging(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions) anyerror!void {
+        const control = req.restore_staging.?;
+        if (req.transaction != null or req.relational_topology != null or (req.deletes.len != 0 and control != .rewrite_page) or req.transforms.len != 0 or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or req.integrity.len != 0 or req.integrity_commands.len != 0 or req.relational_activation != null or req.relational_retirement != null or req.predicates.len != 0 or req.relational_repair or req.split_checkpoint != null or req.split_replication != null or req.split_transition != null or req.merge_source_transition != null or req.merge_checkpoint != null or req.merge_replication != null or req.merge_artifacts.len != 0) return error.InvalidRestoreStagingCommand;
+        switch (control) {
+            .begin => |scope| {
+                if (req.writes.len != 0) return error.InvalidRestoreStagingCommand;
+                _ = scope;
+                if (comptime builtin.os.tag == .freestanding) {
+                    return error.UnsupportedPlatform;
+                } else {
+                    return self.applyRestoreStagingControl(req, opts);
+                }
+            },
+            .finish => |finish| {
+                if (req.writes.len != 0) return error.InvalidRestoreStagingCommand;
+                _ = finish;
+                if (comptime builtin.os.tag == .freestanding) {
+                    return error.UnsupportedPlatform;
+                } else {
+                    return self.applyRestoreStagingControl(req, opts);
+                }
+            },
+            .install_generation_admissions => |install| {
+                if (req.writes.len != 0 or req.deletes.len != 0) return error.InvalidRestoreStagingCommand;
+                try install.validate();
+                return self.applyRestoreStagingControl(req, opts);
+            },
+            .install_native_empty => |install| {
+                if (req.writes.len != 0 or req.deletes.len != 0 or opts.ordered_apply_receipt != null or opts.replication_applied_lsn_marker != null) return error.InvalidRestoreStagingCommand;
+                try install.validate();
+                _ = try self.installNativeEmptyTarget(install);
+                return;
+            },
+            .import_page, .rewrite_page => |page| {
+                if (req.writes.len +| req.deletes.len > 128 or page.timestamps.len != req.writes.len or page.next.len > 8 * 1024 * 1024) return error.InvalidRestoreStagingCommand;
+                if (page.artifacts.len > (if (page.source_generation_proof_page) @as(usize, 1024) else 128) or
+                    @as(u8, @intFromBool(page.artifact_page)) + @as(u8, @intFromBool(page.projection_page)) + @as(u8, @intFromBool(page.source_generation_proof_page)) > 1 or
+                    ((page.artifact_page or page.projection_page or page.source_generation_proof_page) and (control != .import_page or req.writes.len != 0 or req.deletes.len != 0)) or
+                    (!page.artifact_page and !page.projection_page and !page.source_generation_proof_page and page.artifacts.len != 0)) return error.InvalidRestoreStagingCommand;
+                var timestamps: std.StringHashMapUnmanaged(u64) = .empty;
+                defer timestamps.deinit(self.alloc);
+                var ttl_sources: std.StringHashMapUnmanaged(i128) = .empty;
+                defer ttl_sources.deinit(self.alloc);
+                if (page.document_timestamps != null and (relationalColumns(self) != null or page.artifact_page or page.projection_page or page.source_generation_proof_page)) return error.InvalidRestoreStagingCommand;
+                var input_bytes: usize = 0;
+                var previous_artifact: ?[]const u8 = null;
+                for (page.artifacts) |artifact| {
+                    if (page.source_generation_proof_page) {
+                        const portable = @import("../portable_backup.zig");
+                        const accepted = @import("relational/integrity/generation_admission.zig");
+                        if (!std.mem.startsWith(u8, artifact.key, portable.source_generation_admission_prefix) or
+                            artifact.key.len != portable.source_generation_admission_prefix.len + 32) return error.InvalidRestoreStagingCommand;
+                        const decoded = accepted.Scope.decode(artifact.value) catch return error.InvalidRestoreStagingCommand;
+                        if (decoded.phase != .active) return error.InvalidRestoreStagingCommand;
+                        const key = try accepted.scopeKey(decoded.child_table_name, decoded.constraint_name);
+                        if (!std.mem.eql(u8, artifact.key[portable.source_generation_admission_prefix.len..], key[accepted.prefix.len..]))
+                            return error.InvalidRestoreStagingCommand;
+                    } else if (!(if (page.projection_page) isMergeArtifactKey(artifact.key) else isRestoreArtifactKey(artifact.key))) return error.InvalidRestoreStagingCommand;
+                    if (previous_artifact) |previous| if (std.mem.order(u8, previous, artifact.key) != .lt) return error.InvalidRestoreStagingCommand;
+                    previous_artifact = artifact.key;
+                    if (!page.source_generation_proof_page) {
+                        const owner = (try internal_keys.decodeDocumentComponentAlloc(self.alloc, artifact.key)) orelse return error.InvalidRestoreStagingCommand;
+                        defer self.alloc.free(owner);
+                        if (!self.core.byteRange().contains(owner)) return error.KeyOutOfRange;
+                    }
+                    input_bytes = std.math.add(usize, input_bytes, artifact.key.len +| artifact.value.len) catch return error.TransactionTooLarge;
+                    if (input_bytes > 16 * 1024 * 1024) return error.TransactionTooLarge;
+                }
+                const population_version: ?u64 = if (page.population != null) population: {
+                    var progress = try @import("restore_staging.zig").Progress.decode(self.alloc, page.next);
+                    defer progress.deinit();
+                    break :population (progress.value.scope.population orelse return error.InvalidRestoreStagingCommand).write_version;
+                } else null;
+                for (page.timestamps, req.writes) |timestamp, row| {
+                    if (population_version) |version| if (timestamp.timestamp != version) return error.InvalidRestoreStagingCommand;
+                    if (!std.mem.eql(u8, timestamp.key, row.key)) return error.InvalidRestoreStagingCommand;
+                    if (page.document_timestamps != null) {
+                        if (timestamp.ttl_source_ns) |source| {
+                            try ttl_sources.put(self.alloc, timestamp.key, source);
+                        } else if (timestamp.timestamp != 0) return error.InvalidRestoreStagingCommand;
+                    } else if (timestamp.timestamp == 0 or timestamp.ttl_source_ns != null) return error.InvalidRestoreStagingCommand;
+                    input_bytes = std.math.add(usize, input_bytes, row.key.len +| row.value.len) catch return error.TransactionTooLarge;
+                    if (input_bytes > 16 * 1024 * 1024) return error.TransactionTooLarge;
+                    const entry = try timestamps.getOrPut(self.alloc, timestamp.key);
+                    if (entry.found_existing) return error.InvalidRestoreStagingCommand;
+                    entry.value_ptr.* = timestamp.timestamp;
+                }
+                for (req.deletes) |key| {
+                    input_bytes = std.math.add(usize, input_bytes, key.len) catch return error.TransactionTooLarge;
+                    if (input_bytes > 16 * 1024 * 1024) return error.TransactionTooLarge;
+                    const entry = try timestamps.getOrPut(self.alloc, key);
+                    if (entry.found_existing) return error.InvalidRestoreStagingCommand;
+                    entry.value_ptr.* = 0;
+                }
+                var apply_req = req;
+                apply_req.restore_staging = null;
+                apply_req.sync_level = if (page.artifact_page or page.source_generation_proof_page) .write else .full_index;
+                var apply_opts = opts;
+                apply_opts.wait_for_sync_level = !page.artifact_page and !page.source_generation_proof_page;
+                apply_opts.restore_staging = .{ .expected = page.expected, .next = page.next, .scope = page.scope, .rewrite = control == .rewrite_page, .source_effects = page.source_effects, .artifact_page = page.artifact_page, .projection_page = page.projection_page, .source_generation_proof_page = page.source_generation_proof_page, .population = page.population };
+                apply_opts.restore_timestamps = &timestamps;
+                apply_opts.restore_ttl_sources = if (page.document_timestamps != null) &ttl_sources else null;
+                apply_opts.restore_document_version_floor = if (page.document_timestamps) |metadata| metadata.version_floor else 0;
+                apply_opts.restore_replication_request = req;
+                apply_opts.restore_artifacts = page.artifacts;
+                const extra = try self.alloc.alloc(docstore_mod.KVPair, opts.extra_store_writes.len + 1 + @intFromBool(page.artifacts.len != 0 and !page.source_generation_proof_page));
+                defer self.alloc.free(extra);
+                @memcpy(extra[0..opts.extra_store_writes.len], opts.extra_store_writes);
+                extra[opts.extra_store_writes.len] = .{ .key = @import("restore_staging.zig").key, .value = page.next };
+                if (page.artifacts.len != 0 and !page.source_generation_proof_page) {
+                    self.core.artifact_cleanup_maybe.store(true, .release);
+                    extra[extra.len - 1] = .{ .key = internal_keys.artifact_presence_key[0..], .value = "1" };
+                }
+                apply_opts.extra_store_writes = extra;
+                return self.batchInternal(apply_req, profile, apply_opts);
+            },
+        }
+    }
+
+    noinline fn commitPreparedRequest(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions, policy_opts: *const BatchExecutionOptions) anyerror!void {
         // One budget spans transforms, provider memoization, optimistic retries
         // and commit-side consumption. No request-owned allocation may outlive
         // this context, including generated results moved into derived batches.
