@@ -30,6 +30,7 @@ import pytest
 import requests
 from conftest import finish_create_table
 from test_hourly_statement import (
+    failure_category,
     acquisition_profile,
     activated_read,
     admission_wait_counts,
@@ -72,46 +73,6 @@ def require_disk_headroom(root):
     free = shutil.disk_usage(root).free
     assert free >= 20 << 30, f"Insufficient fixture disk headroom ({free} bytes)"
     return free
-
-
-def failure_category(response):
-    """Only return known public error codes, including for non-JSON routes."""
-    if response is None:
-        return None
-    body = response.content
-    if not body or len(body) > 16384:
-        return "unknown"
-    plain = {
-        b"write unavailable": "write_unavailable",
-        b"storage read temporarily unavailable": "storage_read_unavailable",
-        b"request deadline exceeded": "deadline_exceeded",
-        b"statement participant unavailable": "participant_unavailable",
-    }
-    if body.strip() in plain:
-        return plain[body.strip()]
-    try:
-        payload = json.loads(body)
-    except (ValueError, RecursionError):
-        return "unknown"
-    code = payload.get("code") if isinstance(payload, dict) else None
-    if code in (
-        "query_timeout",
-        "transaction_precommit_aborted",
-        "transaction_precommit_read_unavailable",
-        "transaction_outcome_unknown",
-        "write_outcome_unknown",
-        "index_rebuilding",
-        "storage_read_temporarily_unavailable",
-        "capacity_unavailable",
-        "read_requires_primary",
-        "standby_read_unavailable",
-        "distributed_query_unavailable",
-        "doc_identity_unavailable",
-        "metric_not_ready",
-        "metric_stale",
-    ):
-        return code
-    return "unknown"
 
 
 def admission_evidence(path):
@@ -363,6 +324,12 @@ def test_comparison_counts_internal_scheduling_failures_without_log_payloads(tmp
         ),
         (b"request deadline exceeded", "deadline_exceeded"),
         (b'{"code":"distributed_query_unavailable"}', "distributed_query_unavailable"),
+        (
+            b'{"responses":[{"status":503,"code":"capacity_unavailable"}]}',
+            "capacity_unavailable",
+        ),
+        (b'{"responses":[{"status":200,"code":"capacity_unavailable"}]}', "unknown"),
+        (b'{"responses":[{},{"status":503,"code":"capacity_unavailable"}]}', "unknown"),
         (b'{"code":["private"]}', "unknown"),
         (b'{"code":"private"}', "unknown"),
         (b"write unavailable private", "unknown"),

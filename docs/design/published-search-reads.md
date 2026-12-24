@@ -1008,6 +1008,16 @@ inside the timed folds. The largest mixed sample was 54.809 ms. The
 fold consumed about four CPU milliseconds per wall millisecond across
 the parallel workers. The workload does not include distributed commit
 ordering or an algebraic index. Host load exceeded the release gate.
+The phase summary also reports the sample with maximum wall time,
+its own process CPU, fold CPU, effective worker cores and commit count.
+In 1500 the slowest mixed fold took 54.809 ms, used 147.422 ms of worker
+CPU and overlapped 282 commits. In 1501 the corresponding sample took
+39.884 ms, used 146.253 ms of worker CPU and overlapped 280 commits.
+The slowest single-owner samples used 161.255 and 161.100 ms of worker
+CPU over 161.566 and 161.161 ms of wall time. This meets the local
+low-hundreds-of-milliseconds target in these samples. The distributed
+qualification must measure admission and execution on the same host.
+
 The earlier 21.321 s Debug outlier lacks per-query CPU measurements
 and cannot be attributed to a specific wait from these runs.
 
@@ -1068,6 +1078,15 @@ and policy lookup. This is insufficient to assign causality to the 504.
   completed without a client error. The medium fixture measured acquisition
   p99 of 316 ms, execution p99 of 444 ms and release p99 of 1 ms. These
   timings under load are correctness diagnostics only.
+- [x] After merging upstream 6a34fe71ac at cbcb4c0b6e, run 1517
+  passed 240 component tests across 15 suites. Run 1518 passed 142
+  small reads before medium returned `capacity_unavailable` under
+  disk pressure. After reclaiming space, run 1519 passed medium and
+  retired all 35 decisions. The tagged test completed 173 reads over
+  ten replacements.
+- [ ] Classify the 1519 QuePaxa disjoint prepare HTTP 503. That run
+  did not record the response category. Disk pressure remains a
+  hypothesis. Require continuous valid reads during orphan resolution.
 - [ ] Rerun comparison, prolonged resource qualification, split and
   replacement checks after integrating upstream main.
 

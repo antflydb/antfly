@@ -227,6 +227,54 @@ def test_pending_rotation_observes_rows_and_replay_without_resubmitting():
     assert (api.writes, api.lookups, api.checks) == (1, 3, 2)
 
 
+def failure_category(response):
+    """Only return known public error codes, including for non-JSON routes."""
+    if response is None:
+        return None
+    body = response.content
+    if not body or len(body) > 16384:
+        return "unknown"
+    plain = {
+        b"write unavailable": "write_unavailable",
+        b"storage read temporarily unavailable": "storage_read_unavailable",
+        b"request deadline exceeded": "deadline_exceeded",
+        b"statement participant unavailable": "participant_unavailable",
+    }
+    if body.strip() in plain:
+        return plain[body.strip()]
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return "unknown"
+    # The single-query wrapper can return HTTP 200 with a failed child.
+    # Never attribute another query's error to the measured statement.
+    if isinstance(payload, dict) and "code" not in payload:
+        children = payload.get("responses")
+        if isinstance(children, list) and len(children) == 1:
+            child = children[0]
+            if isinstance(child, dict) and child.get("status") in (503, 504):
+                payload = child
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if code in (
+        "query_timeout",
+        "transaction_precommit_aborted",
+        "transaction_precommit_read_unavailable",
+        "transaction_outcome_unknown",
+        "write_outcome_unknown",
+        "index_rebuilding",
+        "storage_read_temporarily_unavailable",
+        "capacity_unavailable",
+        "read_requires_primary",
+        "standby_read_unavailable",
+        "distributed_query_unavailable",
+        "doc_identity_unavailable",
+        "metric_not_ready",
+        "metric_stale",
+    ):
+        return code
+    return "unknown"
+
+
 def activated_read(response, shards):
     """Only a pending migration may delay the first qualified statement."""
     if response.status_code == 503:

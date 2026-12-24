@@ -17,6 +17,7 @@
 
 import os
 import re
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +28,7 @@ import test_backup_restore as backup
 import test_hourly_split as split
 from helpers import wait_until
 from test_hourly_failover import activation_errors, hourly_fixture
-from test_hourly_statement import activated_read, histogram_errors
+from test_hourly_statement import activated_read, failure_category, histogram_errors
 
 owner_link_fault = split.owner_link_fault
 split_cluster = split.split_cluster
@@ -259,7 +260,15 @@ def exercise_participant_loss(
 
         def verify(node, hour):
             response = session.post(urls[node] + "/query", json=query, timeout=30)
-            assert activated_read(response, len(groups)) == "active"
+            state = activated_read(response, len(groups))
+            assert state == "active", {
+                "state": state,
+                "category": failure_category(response),
+                "node": node,
+                "elapsed_ms": int(response.elapsed.total_seconds() * 1000),
+                "free_bytes": shutil.disk_usage(cluster.data_log_paths[0].parent).free,
+                "admission": activation_errors(cluster),
+            }
             body = response.json()
             result = body.get("responses", [body])[0]
             assert {int(row["group_id"]) for row in result["shard_reads"]} == groups

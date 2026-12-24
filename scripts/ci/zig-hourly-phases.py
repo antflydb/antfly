@@ -52,10 +52,17 @@ def summarize(log):
 
     print(
         "phase shards n wall_median_ms wall_max_ms process_median_ms fold_median_ms commits"
+        " slowest_sample slowest_process_ms slowest_fold_ms slowest_fold_cores slowest_commits"
     )
     for (phase, shards), series in samples.items():
         rows = series[1:]
         wall = [r["wall_ns"] for r in rows]
+        if min(wall) <= 0:
+            raise ValueError(f"Invalid elapsed time for {(phase, shards)}")
+        # Keep CPU and commit counts attached to the same wall-clock outlier.
+        # Process CPU includes the writer. Only fold CPU measures scan workers.
+        slow = max(rows, key=lambda r: r["wall_ns"])
+        folded = phase != "local_acquire"
         print(
             phase,
             shards,
@@ -67,6 +74,11 @@ def summarize(log):
             if phase != "local_acquire"
             else "-",
             sum(r["commits"] for r in rows),
+            slow["sample"],
+            f"{slow['process_cpu_ns'] / 1e6:.3f}",
+            f"{slow['fold_cpu_ns'] / 1e6:.3f}" if folded else "-",
+            f"{slow['fold_cpu_ns'] / slow['wall_ns']:.2f}" if folded else "-",
+            slow["commits"],
         )
 
 
