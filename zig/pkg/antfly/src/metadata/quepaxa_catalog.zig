@@ -16,6 +16,7 @@
 //! Ordered catalog commands and reads for a dedicated metadata group.
 const std = @import("std");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
+const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const storage = @import("storage/mod.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const replicated = @import("../common/replicated_write.zig");
@@ -136,9 +137,9 @@ pub fn isProofDecoder(version: u16) bool {
         ProofPolicy.logical_capture.version(),
         ProofPolicy.logical_collection.version(),
         ProofPolicy.fk_generation.version(),
-        topology_protocol.replication_receipts_mldsa87_version,
-        topology_protocol.replication_bootstrap_mldsa87_version,
-        topology_protocol.initial_child_mldsa87_version,
+        GroupFloor.replication_receipts.version(),
+        GroupFloor.replication_bootstrap.version(),
+        GroupFloor.initial_child.version(),
         ProofPolicy.native_initial_child.version(),
         topology_protocol.lost_initial_child_version,
         topology_protocol.remote_parent_loss_version,

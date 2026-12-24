@@ -175,7 +175,11 @@ pub const Request = struct {
     }
 
     pub fn decodeBindingSignature(self: *const Request) !signing.PqSignature {
-        const encoded = &(self.sql_binding_mldsa87 orelse return error.InvalidSqlRelationPersistence);
+        return decodeDetachedBindingSignature(&self.sql_binding_mldsa87);
+    }
+
+    pub fn decodeDetachedBindingSignature(signature: *const ?detached.EncodedSignature) !signing.PqSignature {
+        const encoded = &(signature.* orelse return error.InvalidSqlRelationPersistence);
         return detached.decodeSignature(encoded) catch return error.InvalidSqlRelationPersistence;
     }
 

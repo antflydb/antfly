@@ -32,13 +32,13 @@ import requests
 import conftest as harness
 from helpers import wait_until
 from recovery_files import embedded_markers
+from process_lifecycle import metadata_quorum_leader_id
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
     _assert_group_local_rows,
     _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
     _lookup_doc_from_url,
-    _metadata_quorum_leader_id,
     _seed_cluster_docs_when_writable,
     _rotate_stopped_metadata,
 )
@@ -517,7 +517,7 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                 )
                 response.raise_for_status()
                 statuses.append(response.json())
-            return _metadata_quorum_leader_id(statuses, cluster_size=len(node_ids))
+            return metadata_quorum_leader_id(statuses, cluster_size=len(node_ids))
 
         def wait_for_quorum(remaining):
             deadline = time.monotonic() + 20

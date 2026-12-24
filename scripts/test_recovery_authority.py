@@ -142,6 +142,7 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
         managed_recovery_profiles=profiles,
         inventory=inventory,
         bucket_key_arn=key,
+        region="us-west-2",
         antfly=tmp_path / "antfly",
         scratch_dir=tmp_path,
         recovery_role_id="reader",

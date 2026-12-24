@@ -29,7 +29,11 @@ const metadata_snapshot = @import("quepaxa_snapshot.zig");
 /// Both normal enrollment and offline voter replacement must resolve
 /// the owner from the destination replica, including its node ID.
 pub fn openProjection(a: std.mem.Allocator, projection: []const u8, cfg: anytype, context: ?*anyopaque, pending: bool) !storage.ApplyStore {
-    var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection };
+    return openProjectionMode(a, projection, cfg, context, pending, false);
+}
+
+pub fn openProjectionMode(a: std.mem.Allocator, projection: []const u8, cfg: anytype, context: ?*anyopaque, pending: bool, read_only: bool) !storage.ApplyStore {
+    var store_cfg: storage.ApplyStoreConfig = .{ .root_dir = projection, .read_only = read_only };
     if (@hasField(storage.ApplyStoreConfig, "context")) store_cfg.context = context;
     var projection_owner: [192]u8 = undefined;
     if (try wal.keyringPath("ANTFLY_QUEPAXA_METADATA_KEYRING")) |keyring_path| {
@@ -492,9 +496,9 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             {
                 const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
                 defer file.close(io);
-                var owner: [128]u8 = undefined;
-                const prefix: []const u8 = if (try metadata_snapshot.protection(&owner, cfg) != null) "AFRSPAY\x00" else "";
-                if (!try donor.history.transfer.downloadVoterSnapshotWithPrefix(self.a, io, file, donor.history.upper, prefix)) return error.ApplicationSnapshotUnavailable;
+                var transfer = donor.history.transfer;
+                if (try metadata_snapshot.requiredPrefix(cfg)) |prefix| transfer.required_snapshot_prefix = prefix;
+                if (!try transfer.downloadVoterSnapshot(self.a, io, file, donor.history.upper)) return error.ApplicationSnapshotUnavailable;
                 try file.sync(io);
             }
             var image = try self.loadCatalogCheckpoint(dir, generation, key);
@@ -578,9 +582,9 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             const file = try dir.createFile(io, voter_wal.snapshot_name, .{ .read = true, .exclusive = true });
             defer file.close(io);
             if (donor) |source| {
-                var owner: [128]u8 = undefined;
-                const prefix: []const u8 = if (try metadata_snapshot.protection(&owner, cfg) != null) "AFRSPAY\x00" else "";
-                if (!try source.history.transfer.downloadVoterSnapshotWithPrefix(self.a, io, file, source.history.upper, prefix)) return error.ApplicationSnapshotUnavailable;
+                var transfer = source.history.transfer;
+                if (try metadata_snapshot.requiredPrefix(cfg)) |prefix| transfer.required_snapshot_prefix = prefix;
+                if (!try transfer.downloadVoterSnapshot(self.a, io, file, source.history.upper)) return error.ApplicationSnapshotUnavailable;
             } else {
                 const captured = try metadata_snapshot.pinSnapshot(&self.voter.catalog);
                 defer captured.deinit();

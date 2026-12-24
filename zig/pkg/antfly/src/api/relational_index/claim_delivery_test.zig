@@ -385,10 +385,23 @@ test "relational index publication maximum typed delivery footprint fits its tra
             .{ .raft = .{ .term = 1, .index = 1 } };
         var parts: [complete.max_parts]complete.Part = undefined;
         for (&parts) |*part| part.* = widestJson(complete.Part, .{ .index = 0, .rows = 1, .row_mask = @splat(0), .inventory_xor = @splat(1), .target = .{ .outcome = .{ .binding = binding, .claims_digest = @splat(1), .position = position, .duplicate = false, .claims_added = 1 }, .proof = proof } });
-        const signed = widestJson(complete.Signed, .{ .data = .{ .source = binding, .header = .{ .bytes = @splat(0) }, .routes_digest = @splat(1), .parts = .{ .items = &parts } }, .proof = proof });
+        const signature: [publication.SignedClaimDelivery.signature_bytes]u8 = @splat('A');
+        for (&parts) |*part| part.target.claim_mldsa87 = &signature;
+        const targets: complete.Targets = .{ .items = &.{.{ .index = 0, .signed = parts[0].target }} };
+        const subset: complete.Parts = .{ .items = parts[0..1] };
+        inline for (.{ targets, subset }) |value| {
+            const wire = try std.json.Stringify.valueAlloc(std.testing.allocator, value, .{});
+            defer std.testing.allocator.free(wire);
+            inline for (.{ std.json.AllocWhen.alloc_always, std.json.AllocWhen.alloc_if_needed }) |mode| {
+                try std.testing.expectError(error.ValueTooLong, std.json.parseFromSlice(@TypeOf(value), std.testing.allocator, wire, .{ .allocate = mode, .max_value_len = 128 }));
+            }
+            var parsed = try std.json.parseFromSlice(@TypeOf(value), std.testing.allocator, wire, .{ .allocate = .alloc_always });
+            defer parsed.deinit();
+        }
+        const signed = widestJson(complete.Signed, .{ .closure_mldsa87 = &signature, .data = .{ .source = binding, .header = .{ .bytes = @splat(0) }, .routes_digest = @splat(1), .parts = .{ .items = &parts } }, .proof = proof });
         const bytes = try std.json.Stringify.valueAlloc(a, signed, .{});
         defer a.free(bytes);
-        const consumed = widestJson(journal.Consumed, .{ .metadata_incarnation = @splat(1), .binding_digest = @splat(1), .ordinal = 1, .batch_digest = @splat(1), .decision_digest = @splat(1), .rows = 1, .position = position, .proof = proof });
+        const consumed = widestJson(journal.Consumed, .{ .consumption_mldsa87 = &signature, .metadata_incarnation = @splat(1), .binding_digest = @splat(1), .ordinal = 1, .batch_digest = @splat(1), .decision_digest = @splat(1), .rows = 1, .position = position, .proof = proof });
         const accepted = try std.json.Stringify.valueAlloc(a, journal.Request{ .signed = signed, .consumed = consumed }, .{});
         defer a.free(accepted);
         const completed = try std.json.Stringify.valueAlloc(a, journal.CompletionRequest{ .query = .{ .table_id = 1, .group_id = 1, .id = @splat(1) }, .consumed = consumed }, .{});

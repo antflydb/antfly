@@ -1201,17 +1201,12 @@ fn prepareHostDeps(
         if (!storage_only and effective_metadata_builder == null) {
             const owned_store = try alloc.create(metadata_storage.RaftApplyStore);
             errdefer alloc.destroy(owned_store);
-            owned_store.* = if (comptime linked_storage)
-                try metadata_storage.RaftApplyStore.init(alloc, .{
-                    .root_dir = replica_root_dir,
-                    .no_sync = replica_apply_store_no_sync,
-                    .context = data_apply_storage_context,
-                })
-            else
-                try metadata_storage.RaftApplyStore.init(alloc, .{
-                    .root_dir = replica_root_dir,
-                    .no_sync = replica_apply_store_no_sync,
-                });
+            var options: metadata_storage.RaftApplyStoreConfig = .{
+                .root_dir = replica_root_dir,
+                .no_sync = replica_apply_store_no_sync,
+            };
+            if (comptime linked_storage) options.context = data_apply_storage_context;
+            owned_store.* = try @import("../metadata/raft_protection.zig").openProjection(alloc, options, wal_replica_state_cfg);
             prepared.owned_metadata_store = owned_store;
             effective_metadata_builder = owned_store.snapshotBuilder();
         }

@@ -11278,6 +11278,14 @@ Authenticate the identity and position of encrypted records or archive chunks so
 
 For upgrades, gate new formats on reader support across replicas, backup tools and restore targets. Record migration progress durably, support interrupted rewrites, and report coverage until preexisting runs, indexes and snapshots have been accounted for. Track retained plaintext backups separately. A missing key or unreadable format must fail closed before publishing a restored table or falling back to plaintext writes. Offline inspection should distinguish an encrypted input needing a key from a corrupt archive and report only metadata safe to disclose. [Backup inspection contract](../docs/reference/backup-preflight.md)
 
+### Raft metadata storage
+
+Set `ANTFLY_RAFT_METADATA_KEYRING` before provisioning a fresh WAL-backed
+metadata voter. The catalog journal and applied database use distinct
+group- and node-scoped owners. The journal also protects its local snapshot
+payloads. See [metadata voter storage](../docs/operations/metadata-storage.md)
+for paired recovery and the separate QuePaxa settings.
+
 ### QuePaxa replica storage
 
 Set `ANTFLY_QUEPAXA_WAL_KEYRING` to the path of a private wrapping keyring

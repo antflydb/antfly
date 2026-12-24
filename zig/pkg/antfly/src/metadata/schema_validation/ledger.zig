@@ -954,6 +954,7 @@ pub fn readRootEpoch(txn: anytype, head: barriers.Head, owner: barriers.Owner, e
         .native_recovery => null,
     };
     try result.validate(head, retained);
+    try result.request.verifyReplayEnrollment(txn, lookup.group);
     switch (result.request.proposal) {
         inline .audited, .audited_native => |audit| try @import("retained.zig").verifyAuditedEpoch(txn, lookup.group, audit),
         else => {},
@@ -1237,6 +1238,7 @@ pub fn prepareRootAdoption(txn: anytype, request: roots.Request, context: anytyp
         .native_recovery => null,
     };
     try request.requireDestination(head, owner, retained);
+    try request.verifyReplayEnrollment(txn, request.lookup.group);
     if (owner.root_epoch == 0) {
         var buffer: [192]u8 = undefined;
         const key = try storageKey(request.lookup, .preparation, owner.ordinal, .ready).encode(&buffer);
@@ -2660,11 +2662,24 @@ test "schema validation publication QuePaxa bootstrap binds the assignment and r
         .generation = 4,
         .decision = 79,
     };
+    const signing = local.storage_db_root_signing_identity;
+    const enrollment = @import("../store_root_enrollment.zig");
+    const seed: [32]u8 = @splat(27);
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const pq: signing.PqIdentity = .{ .seed = seed, .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
+    var enrolled = signer;
+    enrolled.pq_key_id = pq.key_id;
+    var address: [192]u8 = undefined;
+    const group = reads.Lookup.fromHead(prepared.head).group;
+    const encoded = try std.json.Stringify.valueAlloc(a, enrolled, .{});
+    defer a.free(encoded);
+    try write.put(try enrollment.key(&address, group, enrolled.store_id, enrolled.root_incarnation), encoded);
+    try write.put(try enrollment.pqKey(&address, group, enrolled.store_id, enrolled.root_incarnation), &public);
     const original: reads.ReplayControl = .{ .head = prepared.head, .owner = owner };
     var destination = preparations[0].value;
     destination.physical_root_incarnation = 87;
     var replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
-    const first = try original.prepareQuePaxaAdoption(.{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) }, work, root);
+    const first = try original.prepareQuePaxaAdoption(.{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) }, work, root, &pq);
     var forged = first;
     work.generation -= 1;
     forged.lineage.quepaxa_replay.work = work.encode();
@@ -2678,10 +2693,10 @@ test "schema validation publication QuePaxa bootstrap binds the assignment and r
     replacement = try evidence.SignedPreparation.sign(destination, signer, 4, .{ .raft = 42 }, 6, completed_prefix, root);
     const control: reads.ReplayControl = .{ .head = head, .owner = adopted };
     const proposal: @FieldType(roots.Request, "proposal") = .{ .bootstrap = try @import("bootstrap.zig").CertifiedPreparation.signQuePaxa(replacement, root) };
-    const stale = try control.prepareQuePaxaAdoption(proposal, work, root);
+    const stale = try control.prepareQuePaxaAdoption(proposal, work, root, &pq);
     try std.testing.expectError(error.GenerationPublicationChanged, prepareRootAdoption(&write, stale, &context));
     work.generation = 5;
-    const second = try control.prepareQuePaxaAdoption(proposal, work, root);
+    const second = try control.prepareQuePaxaAdoption(proposal, work, root, &pq);
     _ = try adoptRoot(&write, second, &context);
     try write.commit();
 

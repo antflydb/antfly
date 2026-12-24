@@ -566,3 +566,23 @@ def test_rotation_rejects_misbound_or_lost_artifacts(fault):
         rows.append(live)
     with pytest.raises(ValueError):
         runner.rotation_summary(before, after)
+
+
+@pytest.mark.parametrize("protected", (True, False))
+def test_receipt_header_requires_the_enrolled_format(tmp_path, protected):
+    from hosted_catalog_recovery import snapshot_receipt_bytes
+
+    path = tmp_path / "quepaxa-compaction-snapshot.v1"
+    for magic in (b"AFQASNP2", b"AFQASNP3", b"AFQASNP4"):
+        header = bytearray(88)
+        header[:8] = magic
+        header[24:32] = (300).to_bytes(8, "big")
+        header[80:88] = (300).to_bytes(8, "big")
+        path.write_bytes(header)
+        if magic == (b"AFQASNP4" if protected else b"AFQASNP3"):
+            assert snapshot_receipt_bytes(path, protected=protected) == (300, 76800)
+        else:
+            with pytest.raises(AssertionError):
+                snapshot_receipt_bytes(path, protected=protected)
+        if magic == b"AFQASNP2":
+            assert snapshot_receipt_bytes(path, predecessor=True) == (300, 76800)

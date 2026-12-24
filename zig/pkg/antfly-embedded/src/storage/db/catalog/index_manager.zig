@@ -24419,11 +24419,15 @@ pub const IndexManager = struct {
                 // Bound fanout without forcing a merge-policy walk after every
                 // page. Larger policy batches reduce incremental merge/write
                 // amplification while the target generation is unpublished.
-                try manager.finalizeTextBatchMutations(text_entry, .{
-                    .compact_text = false,
-                    .compact_text_segment_threshold = if (manager.text_main_backend == .native_catalog) null else text_backfill_compact_segment_threshold,
-                    .defer_text_compaction = manager.text_main_backend == .native_catalog,
-                }, stats);
+                if (manager.text_main_backend == .native_catalog) {
+                    try manager.finalizeTextBatchMutations(text_entry, .{
+                        .compact_text = false,
+                        .compact_text_segment_threshold = null,
+                        .defer_text_compaction = true,
+                    }, stats);
+                } else if (stats.touched() and (stats.deleted_any or text_entry.persistent.snapshot().segments.len >= text_backfill_compact_segment_threshold)) {
+                    try manager.compactTextBackfill(&text_entry.persistent);
+                }
                 try rebuild.updateWithIo(manager.checkpointIo(), last_doc_key);
                 for (docs_buf.items) |doc| {
                     manager.alloc.free(@constCast(doc.key));

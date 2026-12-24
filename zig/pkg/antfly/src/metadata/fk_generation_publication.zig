@@ -37,7 +37,9 @@ fn writeCoverageFields(value: anytype, writer: anytype) !void {
         const include = if (comptime std.mem.eql(u8, field, "parent_boot_loss")) value.parent_boot_loss != null else if (comptime std.mem.eql(u8, field, "remote_parent_loss")) value.remote_parent_loss else if (comptime std.mem.eql(u8, field, "lost_native_boot")) value.lost_native_boot != null else if (comptime std.mem.eql(u8, field, "document_source")) value.document_source else if (comptime std.mem.eql(u8, field, "sql_drop_control")) value.sql_drop_control else if (comptime std.mem.eql(u8, field, "catalog_coverage")) value.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field, "historical_reference_coverage")) value.historical_reference_coverage else if (comptime std.mem.eql(u8, field, "reference_coverage_ready")) value.reference_coverage_ready else if (comptime std.mem.eql(u8, field, "request_mldsa87")) value.request_mldsa87 else if (comptime std.mem.eql(u8, field, "native_owner")) value.native_owner != null else if (comptime std.mem.eql(u8, field, "native_loss_reset")) value.native_loss_reset != null else if (comptime std.mem.eql(u8, field, "native_child_adoption")) value.native_child_adoption != null else if (comptime std.mem.eql(u8, field, "native_child_adoption_mldsa87")) value.native_child_adoption_mldsa87 != null else true;
         if (include) {
             try writer.objectField(field);
-            try writer.write(@field(value, field));
+            if (comptime std.mem.eql(u8, field, "native_child_adoption_mldsa87")) {
+                try writer.write(@as([]const u8, &value.native_child_adoption_mldsa87.?));
+            } else try writer.write(@field(value, field));
         }
     }
     try writer.endObject();

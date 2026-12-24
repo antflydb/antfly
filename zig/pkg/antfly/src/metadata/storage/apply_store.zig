@@ -27224,6 +27224,15 @@ pub const ApplyStore = struct {
             if (try stagingGet(txn, try fk_generation_publication.initialKey(&key, group, table_id))) |raw| {
                 const initial = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, raw, .{ .allocate = .alloc_always });
                 if (std.mem.eql(u8, &initial.plan.id, &scope.plan_id)) {
+                    if (std.meta.eql(scope, hidden_fk.scopeFor(initial.plan.id, initial.plan_digest))) {
+                        if (query.initial_fk_replacement != null or initial.native_initialized != null or initial.effectiveNativeChildBinding() != null) return null;
+                        _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.native_initial_child.version());
+                        const expected = try hidden_fk.validateJob(a, txn, group, table_id, scope, .initialize, initial);
+                        const native = expected.table.sql_persistence.?;
+                        if (native.owner_node_id != boot.node_id or native.owner_store_id != boot.identity.store_id) return error.SqlRelationOwnerChanged;
+                        try requireNativeTableStorageShape(a, expected.table);
+                        return .{ .metadata_group_id = group, .boot_generation = boot.generation, .table_id = table_id, .shard_id = metadata_table_manager.rangeDocIdentityShardId(expected.range), .range_id = metadata_table_manager.rangeDocIdentityRangeId(expected.range), .descriptor_fingerprint = try native.fingerprint(), .schema_digest = expected.schema_digest };
+                    }
                     if (!std.mem.eql(u8, &initial.plan_digest, &scope.plan_digest) or initial.plan.child.table_id != table_id)
                         return error.SqlRelationOwnerChanged;
                     if (query.initial_fk_replacement == null and initial.native_initialized != null) return null;
@@ -27297,6 +27306,13 @@ pub const ApplyStore = struct {
             if (try stagingGet(txn, try fk_generation_publication.initialKey(&key, group, table))) |raw| {
                 const initial = try std.json.parseFromSliceLeaky(fk_generation_publication.InitialPublication, a, raw, .{ .allocate = .alloc_always });
                 if (std.mem.eql(u8, &initial.plan.id, &scope.plan_id)) {
+                    if (std.meta.eql(scope, hidden_fk.scopeFor(initial.plan.id, initial.plan_digest))) {
+                        const initialized = initial.native_initialized orelse return null;
+                        const reservation = try hidden_fk.validateJob(a, txn, group, table, scope, .recover, initial);
+                        try reservation.requireBinding(group, initialized);
+                        try initialized.verifyRetainedPq(txn, group);
+                        break :hidden initialized;
+                    }
                     if (initial.plan.child.table_id != table or !std.mem.eql(u8, &initial.plan_digest, &scope.plan_digest))
                         return error.SqlRelationOwnerChanged;
                     if (initial.phase == .canceling or initial.phase == .canceled) return null;
@@ -27308,12 +27324,6 @@ pub const ApplyStore = struct {
                         } else return error.InvalidGenerationPublication;
                         try requireHiddenInitialChildReservationTxn(txn, group, initial, range);
                         break :hidden binding;
-                    }
-                    if (initial.native_initialized) |initialized| {
-                        const reservation = try hidden_fk.validateJob(a, txn, group, table, scope, .recover, initial);
-                        try reservation.requireBinding(group, initialized);
-                        try initialized.verifyRetainedPq(txn, group);
-                        break :hidden initialized;
                     }
                     return null;
                 }
@@ -32326,7 +32336,7 @@ pub const ApplyStore = struct {
         const previous = try stagingGet(txn, floor);
         if (previous) |raw| if (!std.mem.eql(u8, raw, &.{2})) return error.InvalidSqlRelationPersistence;
         if (proof.version == 1 and encoded == null and previous == null and !ProofPolicy.sql_binding.active(activation.version)) return;
-        const raw = try @import("../detached_proof.zig").decodeSignature(&(encoded orelse return error.InvalidSqlRelationPersistence));
+        const raw = try sql_relation_boot_wire.Request.decodeDetachedBindingSignature(&encoded);
         const verifier = try self.requiredOwnerVerifierTxn(txn, group, proof.identity, .sql_binding);
         try proof.verifyPq(verifier, &raw);
         const key = try proof.proofKey(&buf);
@@ -51496,7 +51506,7 @@ pub const ApplyStore = struct {
         if (plan.metadata_group != metadata_group or plan.group != group or plan.predecessor_epoch != epoch or
             !std.meta.eql(proof.plan_id, id) or !try metadataIncarnationMatchesTxn(txn, metadata_group, plan.metadata_incarnation)) return false;
         for (plan.successor) |member| {
-            if (member.node_id == node) return try self.successorPlacementVersionsTxn(txn, metadata_group, plan) != null;
+            if (member.node_id == node) return try self.successorPlacementVersionsTxn(txn, metadata_group, plan, .reserved) != null;
         }
         return false;
     }
@@ -74743,7 +74753,7 @@ fn validateNativeRestartSnapshot(alloc: std.mem.Allocator, group_id: u64, values
 fn validateNativePrimaryBirthSnapshotTable(
     alloc: std.mem.Allocator,
     group: u64,
-    row: docstore.OwnedKVPair,
+    row: anytype,
     values: *const std.StringHashMapUnmanaged([]const u8),
 ) !struct { rows: usize, version: u16 } {
     var parsed = try std.json.parseFromSlice(native_birth.Header, alloc, row.value, .{});
@@ -100714,6 +100724,14 @@ test "SQL native initial foreign-key boot admission binds the unpublished reserv
     const unpublished_checkpoint = try store.snapshotBuilder().buildSnapshot(a, group);
     ack.child_receipt = try child_receipt.signNative(binding, root);
     const ack_bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
+    try std.testing.expect(!@import("../schema_reader_wire.zig").requiresNativeInitialChild(ack_bytes));
+    {
+        var with_proofs = ack;
+        with_proofs.child_receipt.?.native_attestation.?.sql_binding_mldsa87 = @splat('A');
+        const hybrid_bytes = try std.json.Stringify.valueAlloc(a, with_proofs, .{});
+        try std.testing.expect(@import("../schema_reader_wire.zig").requiresNativeInitialChild(hybrid_bytes));
+        try std.testing.expect(std.mem.indexOf(u8, hybrid_bytes, "\"sql_binding_mldsa87\":\"AAA") != null);
+    }
     {
         var older = try store.store.beginWriteTxn();
         defer older.abort();

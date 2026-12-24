@@ -607,6 +607,7 @@ class HybridProofPolicy(unittest.TestCase):
                     "antfly/src/pgwire/server.zig": 1,
                     # Fixture builders outside Zig test blocks.
                     "antfly/src/data/fk_retirement_worker.zig": 1,
+                    "antfly/src/metadata/agent_authority_test.zig": 1,
                     "antfly/src/metadata/consensus_proof_fixture.zig": 1,
                     "antfly/src/metadata/fk_initial_retirement_ack.zig": 2,
                     "antfly/src/raft/transport/managed_cohort.zig": 1,
@@ -659,7 +660,7 @@ class HybridProofPolicy(unittest.TestCase):
                     "testRetainedCancellation",
                 ),
                 ("metadata/storage/apply_store.zig", "runOwnerAcks"),
-                ("metadata/storage/apply_store.zig", "waitForApplied"),
+                ("metadata/storage/apply_store.zig", "publish"),
             ],
         )
 
@@ -675,6 +676,7 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertCountEqual(
             observed,
             [
+                ("api/relational_fk_generation_publication.zig", "validate", "root"),
                 ("data/managed_row_log.zig", "verifyPinned", "ed25519"),
                 ("metadata/fk_initial_retirement_auth.zig", "verifyRoot", "root"),
                 ("metadata/fk_initial_retirement_wire.zig", "verify", "root"),
@@ -1601,7 +1603,7 @@ class HybridProofPolicy(unittest.TestCase):
                 ("sql/relation_lifecycle/attestation.zig", "verifyPq", "verifyRaw"),
                 (
                     "sql/relation_lifecycle/boot_wire.zig",
-                    "decodeBindingSignature",
+                    "decodeDetachedBindingSignature",
                     "decodeSignature",
                 ),
             ],
@@ -2139,6 +2141,39 @@ class HybridProofPolicy(unittest.TestCase):
             "tryself.negotiatedRootVerifierTxn(txn,metadata_group_id,identity,.initial_fk_retirement)"
             "elsetryself.initialFkRetirementAckVerifierTxn(txn,metadata_group_id,identity)",
             function_flow(store, ack),
+        )
+
+    def test_native_child_bootstrap_authenticates_both_enrolled_proofs(self):
+        root = ROOT / "antfly/src"
+        runtime = (root / "data/runtime.zig").read_text()
+        produce = function_flow(runtime, "signedInitialChildBootstrap")
+        self.assertLess(
+            produce.index("binding.signHybrid(root,pq)"),
+            produce.index("InitialChildReceipt.fromNativeBootstrap("),
+        )
+        self.assertIn("fk.countersignNative(&receipt,pq)", produce)
+
+        store = (root / "metadata/storage/apply_store.zig").read_text()
+        apply = function_flow(store, "applyFkInitialCreateTxn")
+        self.assertLess(
+            apply.index(
+                "requiredOwnerVerifierTxn(txn,group_id,native.binding.identity,"
+            ),
+            apply.index("contract.verifyNativePq(receipt,verifier)"),
+        )
+        self.assertIn("native.binding,native.sql_binding_mldsa87)", apply)
+        self.assertIn("proof,command.native_child_adoption_mldsa87)", apply)
+        stage = function_flow(store, "stageNativeChildBindingTxn")
+        self.assertIn("!ProofPolicy.sql_binding.active(activation.version)", stage)
+        self.assertLess(
+            stage.index(
+                "requiredOwnerVerifierTxn(txn,group,proof.identity,.sql_binding)"
+            ),
+            stage.index("proof.verifyPq(verifier,&raw)"),
+        )
+        self.assertLess(
+            stage.index("proof.verifyPq(verifier,&raw)"),
+            stage.index("txn.put(key,&raw)"),
         )
 
     def test_raft_source_publishes_only_a_complete_signature_pair(self):
@@ -2900,6 +2935,119 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         for method in ("bind", "bindPolicy"):
             flow = function_flow(journal, method)
             self.assertLess(flow.index("validateUnbound("), flow.index("install("))
+
+    def test_paired_agent_backup_is_sealed_before_publication_and_admission(self):
+        src = ROOT / "antfly/src/metadata"
+        backup = (src / "agent_backup.zig").read_text()
+        self.assertIn(
+            "ANTFLY_AGENT_BACKUP_KEYRING", function_flow(backup, "backupKeys")
+        )
+        export = function_flow(backup[backup.index("pub const Cut =") :], "write")
+        self.assertIn("archive.Sealer.init(", export)
+        self.assertIn("initHasher(&sealed.interface,startTag(key)", export)
+        self.assertLess(
+            export.index("sealed.finish()"), export.index("destination.link(")
+        )
+        self.assertNotIn("file_writer.interface.writeAll(", export)
+        restore = function_flow(backup[backup.index("const OpenedBackup =") :], "open")
+        self.assertIn("archive.Opener.init(", restore)
+        self.assertLess(
+            restore.index("opener.nextFrame()"), restore.index("returnimage")
+        )
+        self.assertNotIn("createFile", restore)
+        self.assertIn("std.crypto.secureZero(u8,self.payload)", backup.replace(" ", ""))
+        for filename in ("runtime.zig", "quepaxa_jobs.zig"):
+            source = (src / filename).read_text()
+            self.assertIn("backup.Package.openFile(", source)
+            self.assertNotIn("backup.Package.open(", source)
+        for method in ("stageFreshVoter", "admitFreshVoter"):
+            self.assertIn(
+                "image:*constPackage.FileImage", function_flow(backup, method)
+            )
+
+    def test_raft_catalog_protection_follows_live_and_recovery_opens(self):
+        src = ROOT / "antfly/src"
+        metadata = src / "metadata"
+        policy = (metadata / "raft_protection.zig").read_text()
+        journal = function_flow(policy, "journal")
+        self.assertIn("ANTFLY_RAFT_METADATA_KEYRING", journal)
+        self.assertIn(".create_if_missing=provision", journal)
+        projection = function_flow(policy, "openProjection")
+        self.assertIn(".keyring_path=keys.keyring_path", projection)
+        self.assertIn(".create_if_missing=keys.create_if_missing", projection)
+
+        runtime = (metadata / "runtime.zig").read_text()
+        start = function_flow(
+            runtime[runtime.index("pub const Server = struct") :], "init"
+        )
+        self.assertIn(
+            "catalog_protection.journal(&result.factory.catalog_owner,", start
+        )
+        self.assertIn("cfg.replica_state_backend!=.wal", start)
+        self.assertIn(".wal_replica_state=catalog_wal", start)
+        host = function_flow(
+            (src / "raft/managed_host.zig").read_text(), "prepareHostDeps"
+        )
+        self.assertIn(".openProjection(alloc,options,wal_replica_state_cfg)", host)
+        self.assertNotIn("metadata_storage.RaftApplyStore.init(", host)
+
+        backup = (metadata / "agent_backup.zig").read_text()
+        for method, group, provision in (
+            ("stageFreshVoter", "expected.metadata_group,node", "true"),
+            ("admitFreshVoter", "expected.metadata_group,node", "false"),
+            ("restore", "self.group,self.node", "false"),
+        ):
+            with self.subTest(method=method):
+                flow = function_flow(backup, method)
+                self.assertIn(
+                    f"catalog_protection.journal(&owner,{group},{provision})", flow
+                )
+                self.assertIn("WalReplicaState.init(a,layout,state)", flow)
+                self.assertIn("catalog_protection.openProjection(a,", flow)
+                self.assertNotIn("ApplyStore.init(", flow)
+                if method != "restore":
+                    self.assertNotIn("Wal.open(", flow)
+                    self.assertIn("replica_wal.zig", flow)
+                    self.assertIn("quepaxa_replica_host.zig", flow)
+
+    def test_protected_snapshot_staging_checks_format_before_writes(self):
+        src = ROOT / "antfly/src"
+        catalog = (src / "metadata/quepaxa_replica_host.zig").read_text()
+        for name in ("installLiveDonor", "writeCatalogGeneration"):
+            flow = function_flow(catalog, name)
+            self.assertLess(
+                flow.index("metadata_snapshot.requiredPrefix(cfg)"),
+                flow.index("transfer.required_snapshot_prefix=prefix"),
+            )
+            self.assertLess(
+                flow.index("transfer.required_snapshot_prefix=prefix"),
+                flow.index("transfer.downloadVoterSnapshot("),
+            )
+        snapshot = (src / "metadata/quepaxa_snapshot.zig").read_text()
+        prefix = function_flow(snapshot, "requiredPrefix")
+        self.assertIn("protection(&owner,cfg)", prefix)
+        # Plaintext AFRSPAY files have the same magic. Require the complete
+        # encrypted format prefix from the writer, including its version.
+        self.assertIn("&protected.protected_prefix", prefix)
+        replica = (src / "data/quepaxa_replica.zig").read_text()
+        for name in ("prepareSnapshotCatchUp", "openReplica"):
+            flow = function_flow(replica, name)
+            self.assertIn("snapshot_transfer_configured", flow)
+            self.assertIn(
+                "required_snapshot_prefix=Snapshot.protected_native_magic", flow
+            )
+        client = (src / "quepaxa/handoff_client.zig").read_text()
+        for name in ("downloadApplicationSnapshotWith", "downloadChunks"):
+            flow = function_flow(client, name)
+            self.assertLess(
+                flow.index("self.requireSnapshotPrefix("),
+                flow.index("file.writePositionalAll("),
+            )
+        chunks = function_flow(client, "downloadChunks")
+        self.assertLess(
+            chunks.index("file.readPositionalAll(io,header"),
+            chunks.index("file.writePositionalAll("),
+        )
 
     def test_catalog_rebuild_inherits_replica_protection(self):
         src = ROOT / "antfly/src/metadata"

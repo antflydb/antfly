@@ -491,6 +491,9 @@ pub fn Replica(comptime voters: usize) type {
             }
             if (std.mem.allEqual(u64, &learners, 0)) return error.WrongReplicaPlacement;
             try context.ensureActive();
+            const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (projection.snapshot_transfer_configured and try projection.raftBatchProtocolVersionForRequest(cfg.group) < table.protected_snapshot_decoder_version)
+                _ = try self.prepareProtectedCompaction(context);
             const entropy: std.Random.IoSource = .{ .io = io };
             const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
             defer pin.deinit();
@@ -705,7 +708,9 @@ pub fn Replica(comptime voters: usize) type {
             const io = self.genesis.io;
             const root = self.genesis.dir;
             try context.ensureActive();
-            const donor = (try self.peer.voterSnapshotDonor(a, donor_node, context)) orelse return null;
+            var donor = (try self.peer.voterSnapshotDonor(a, donor_node, context)) orelse return null;
+            const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (projection.snapshot_transfer_configured) donor.history.transfer.required_snapshot_prefix = Snapshot.protected_native_magic;
             {
                 try self.peer.mutex.lock(io);
                 defer self.peer.mutex.unlock(io);
@@ -953,7 +958,16 @@ pub fn Replica(comptime voters: usize) type {
             self.registration = try self.host.mountReplica(router, &self.mount);
         }
 
-        fn openReplica(host: *table.TableHost, options: Options, successor: ?Successor) !*Self {
+        fn openReplica(host: *table.TableHost, options: Options, incoming: ?Successor) !*Self {
+            var successor = incoming;
+            if (comptime linked_storage) if (options.projection.snapshot_transfer_configured) {
+                if (successor) |*input| {
+                    if (input.predecessor) |*donor| donor.required_snapshot_prefix = Snapshot.protected_native_magic;
+                    if (input.application_snapshot) |image| {
+                        if (!std.mem.startsWith(u8, image.bytes, Snapshot.protected_native_magic)) return error.InvalidApplicationSnapshot;
+                    }
+                }
+            };
             const a = host.alloc;
             const io = host.io;
             var binding = options.binding;
@@ -1475,6 +1489,7 @@ pub fn Replica(comptime voters: usize) type {
                 error.InvalidApplicationSnapshot, error.SnapshotTooLarge => return null,
                 else => return err,
             };
+            if (donor.required_snapshot_prefix != null and !image.protected_native) return null;
             const anchor = snapshotAnchor(image.cut, config, input.cut, compacted_through) catch return null;
             if (!(donor.confirmsSealedPrefix(self.alloc, anchor.index, config.application, anchor.hash) catch |err| switch (err) {
                 error.HandoffUnavailable => false,

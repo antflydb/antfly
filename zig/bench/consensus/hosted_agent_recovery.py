@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -434,7 +435,19 @@ def exercise(binary, root):
 
 def exercise_paired_backup(binary, root, *, fresh_openssl=None):
     backup = root / "agent-backup.bin"
+    keyring = root / "agent-backup-keys.json"
+    with os.fdopen(
+        os.open(keyring, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
+    ) as out:
+        json.dump(
+            {
+                "active": "agent",
+                "keys": [{"id": "agent", "key": secrets.token_hex(32)}],
+            },
+            out,
+        )
     with MetadataCluster(binary, root) as host:
+        host.credentials["ANTFLY_AGENT_BACKUP_KEYRING"] = str(keyring)
         for node in (1, 2, 3):
             host.start(node, "provision", 0 if node == 2 else None)
         for node in (1, 2, 3):
@@ -446,10 +459,25 @@ def exercise_paired_backup(binary, root, *, fresh_openssl=None):
         host.start(3, "recover", write_agent_backup=backup)
         host.wait_for(3, f"paired agent backup written path={backup}")
         with backup.open("rb") as artifact:
-            header = artifact.read(96)
-            if len(header) != 96 or header[:8] not in (b"AFAGBKP3", b"AFAGBKP5"):
-                raise AssertionError("unexpected paired backup format")
-            catalog_cut = int.from_bytes(header[88:96], "big")
+            if artifact.read(8) != b"ANTFLYE\n":
+                raise AssertionError("expected an encrypted paired backup")
+        # The operator gets the cut from the successful export. The artifact
+        # hides the source grant, including the catalog and agent identities.
+        cut = re.search(
+            r"paired agent backup cut index=(\d+) metadata_group=(\d+) "
+            r"metadata_incarnation=([0-9a-f]{32}) agent_group=(\d+) "
+            r"agent_incarnation=([0-9a-f]{32})",
+            host.logs[3].read_text(errors="replace"),
+        )
+        if cut is None:
+            raise AssertionError("paired backup did not report its catalog cut")
+        catalog_cut = int(cut[1])
+        grant = {
+            "metadata_group": int(cut[2]),
+            "metadata_incarnation": cut[3],
+            "agent_group": int(cut[4]),
+            "agent_incarnation": cut[5],
+        }
         if backup.stat().st_mode & 0o077:
             raise AssertionError("paired backup is accessible to other users")
 
@@ -483,7 +511,7 @@ def exercise_paired_backup(binary, root, *, fresh_openssl=None):
         if fresh_openssl is not None:
             for node in (2, 3):
                 host.stop(node)
-            admit_replacements(host, backup, header, fresh_openssl)
+            admit_replacements(host, backup, grant, fresh_openssl)
             for node in (2, 3):
                 host.wait_for(node, "agent placement verified")
                 recovered = host.check_read(node, job_path, 200, origin)
@@ -497,30 +525,24 @@ def exercise_paired_backup(binary, root, *, fresh_openssl=None):
                 host.check_read(node, fresh_path, 200, fresh)
 
 
-def admit_replacements(host, backup, header, openssl):
+def admit_replacements(host, backup, grant, openssl):
     # This fixture controls every original voter and stops them before signing.
     if host.processes:
         raise AssertionError("an original voter can still serve")
     signer = host.root / "fencer.pem"
     subprocess.run(
-        [openssl, "genpkey", "-algorithm", "ED25519", "-out", signer], check=True
+        [openssl, "genpkey", "-algorithm", "ML-DSA-87", "-out", signer], check=True
     )
     public = subprocess.check_output(
         [openssl, "pkey", "-in", signer, "-pubout", "-outform", "DER"]
     )
-    spki = bytes.fromhex("302a300506032b6570032100")
-    if len(public) != len(spki) + 32 or not public.startswith(spki):
-        raise AssertionError("expected an Ed25519 public key")
+    spki = bytes.fromhex("30820a32300b060960864801650304031303820a2100")
+    if len(public) != len(spki) + 2592 or not public.startswith(spki):
+        raise AssertionError("expected an ML-DSA-87 public key")
     env = {
         **os.environ,
         **host.credentials,
         "ANTFLY_AGENT_RECOVERY_AUTHORITY_KEY": public[len(spki) :].hex(),
-    }
-    grant = {
-        "metadata_group": int.from_bytes(header[8:16], "big"),
-        "metadata_incarnation": header[16:48].decode("ascii"),
-        "agent_group": int.from_bytes(header[48:56], "big"),
-        "agent_incarnation": header[56:88].decode("ascii"),
     }
     admitted_signature = None
     for node in (2, 3):
@@ -549,7 +571,7 @@ def admit_replacements(host, backup, header, openssl):
             )
         )
         challenge_file = fresh / "catalog" / "antfly-agent-backup-stage.v1"
-        if len(challenge) != 80 or challenge_file.read_bytes() != challenge:
+        if len(challenge) != 112 or challenge_file.read_bytes() != challenge:
             raise AssertionError("operator challenge differs from staged bytes")
         if admitted_signature is None:
             host.start(node, "recover", fresh_agent_root=fresh)
@@ -570,6 +592,8 @@ def admit_replacements(host, backup, header, openssl):
                 "pkeyutl",
                 "-sign",
                 "-rawin",
+                "-pkeyopt",
+                "context-string:antfly/agent-backup-admission/mldsa87/v1",
                 "-inkey",
                 signer,
                 "-in",
@@ -684,7 +708,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--fresh-backup-openssl",
         type=Path,
-        help="also recover onto new disks with offline admissions signed by this OpenSSL 3 executable",
+        help="also recover onto new disks with offline admissions signed by this OpenSSL 3.5+ executable",
     )
     parser.add_argument(
         "--previous-binary",

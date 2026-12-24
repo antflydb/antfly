@@ -16,6 +16,7 @@
 //! Metadata routing and table lifecycle backed by the hosted QuePaxa catalog.
 const std = @import("std");
 const ProofPolicy = @import("hybrid_proof.zig").Policy;
+const GroupFloor = @import("hybrid_proof.zig").GroupFloor;
 const platform_time = @import("antfly_platform").time;
 const api = @import("api.zig");
 const AdminSnapshotSource = @import("admin_snapshot_source.zig");
@@ -655,9 +656,9 @@ fn AdapterFor(comptime Group: type) type {
                 const proof_command = switch (command) {
                     .ack_relational_index_publication, .complete_relational_index_source, .accept_relational_index_delivery => required == ProofPolicy.index_publication.version(),
                     .apply_schema_validation => required == ProofPolicy.schema_validation.version() or required == topology_protocol.fenced_schema_validation_version,
-                    .apply_fk_initial_create => required == topology_protocol.initial_child_mldsa87_version,
+                    .apply_fk_initial_create => required == GroupFloor.initial_child.version(),
                     .apply_fk_generation_publication => required == ProofPolicy.fk_generation.version(),
-                    .apply_sql_prepared_transaction => required == ProofPolicy.logical_capture.version() or required == topology_protocol.replication_bootstrap_mldsa87_version or required == topology_protocol.replication_receipts_mldsa87_version,
+                    .apply_sql_prepared_transaction => required == ProofPolicy.logical_capture.version() or required == GroupFloor.replication_bootstrap.version() or required == GroupFloor.replication_receipts.version(),
                     .apply_system_catalog => required == ProofPolicy.logical_collection.version(),
                     else => false,
                 };

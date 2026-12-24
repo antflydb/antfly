@@ -2091,19 +2091,19 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             // A competing worker can move the cursor between preparation
             // and submission. Re-prepare from the current owner on retry.
-            const request_id = random.int(u128) | 1;
+            const nonce = random.int(u64);
             quorum.write_position = .{ .group = binding.target.shard_id, .slot = predecessor +| 1 };
-            const index = quorum.run(.row, Peer.submitAfter, .{ self.peer, predecessor, request_id, encoded, random, self.max_rounds }) catch |err| switch (err) {
+            const index = quorum.run(.row, Peer.submitSlotBoundAfter, .{ self.peer, predecessor, nonce, encoded, random, self.max_rounds }) catch |err| switch (err) {
                 error.PrefixChanged => return error.RestoreStagingProgressChanged,
-                error.RaftBatchWriteOutcomeUnknown => return reconcileRestoreResult(self.peer, self.sink, predecessor +| 1, request_id, encoded, context),
+                error.RaftBatchWriteOutcomeUnknown => return reconcileRestoreResult(self.peer, self.sink, predecessor +| 1, nonce, encoded, context),
                 else => return err,
             };
             // The page is committed. A busy writer can retry the same slot
             // locally while the caller's deadline still permits it.
             var applying = self.restoreConsensusWait(context);
             applying.write_position = .{ .group = binding.target.shard_id, .slot = index };
-            return applying.run(.row, finishRestoreMutation, .{ self.peer, self.sink, index, request_id, encoded, self.max_entries }) catch |err| switch (err) {
-                error.RaftBatchWriteOutcomeUnknown => return reconcileRestoreResult(self.peer, self.sink, index, request_id, encoded, context),
+            return applying.run(.row, finishRestoreMutation, .{ self.peer, self.sink, index, nonce, encoded, self.max_entries }) catch |err| switch (err) {
+                error.RaftBatchWriteOutcomeUnknown => return reconcileRestoreResult(self.peer, self.sink, index, nonce, encoded, context),
                 else => return err,
             };
         }
@@ -4324,9 +4324,9 @@ test "QuePaxa orders scoped restore controls after retryable read barrier failur
 // ConsensusWait joins the peer task before returning. If the wait raced
 // durable application, accept only the exact command's checkpointed result.
 // An absent, busy, mismatched or unreadable receipt leaves the outcome unknown.
-fn reconcileRestoreResult(peer: anytype, sink: anytype, index: u64, request_id: u128, encoded: []const u8, context: operation.RequestContext) anyerror!u64 {
+fn reconcileRestoreResult(peer: anytype, sink: anytype, index: u64, nonce: u64, encoded: []const u8, context: operation.RequestContext) anyerror!u64 {
     context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
-    const result = peer.tryCommandResult(index, request_id, encoded, sink) catch return error.RaftBatchWriteOutcomeUnknown;
+    const result = peer.trySlotBoundCommandResult(index, nonce, encoded, sink) catch return error.RaftBatchWriteOutcomeUnknown;
     if (result.applied_index != index) return error.RaftBatchWriteOutcomeUnknown;
     return result.requireSuccess();
 }
@@ -4336,7 +4336,7 @@ test "QuePaxa orders scoped restore controls only with exact late receipts" {
         failure: ?anyerror = null,
         result: @import("../common/replicated_write.zig").CommandResult = .{ .applied_index = 17 },
 
-        fn tryCommandResult(self: *@This(), index: u64, id: u128, bytes: []const u8, _: void) !@TypeOf(self.result) {
+        fn trySlotBoundCommandResult(self: *@This(), index: u64, id: u64, bytes: []const u8, _: void) !@TypeOf(self.result) {
             if (self.failure) |err| return err;
             if (index != 17 or id != 42 or !std.mem.eql(u8, bytes, "page")) return error.WrongApplicationResult;
             return self.result;
@@ -4357,7 +4357,7 @@ test "QuePaxa orders scoped restore controls only with exact late receipts" {
     }
 }
 
-fn finishRestoreMutation(peer: anytype, sink: anytype, index: u64, request_id: u128, encoded: []const u8, max_entries: usize) anyerror!u64 {
+fn finishRestoreMutation(peer: anytype, sink: anytype, index: u64, nonce: u64, encoded: []const u8, max_entries: usize) anyerror!u64 {
     while (true) {
         peer.applyThrough(index, sink, max_entries) catch |err| switch (err) {
             error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
@@ -4368,7 +4368,7 @@ fn finishRestoreMutation(peer: anytype, sink: anytype, index: u64, request_id: u
         };
         break;
     }
-    const result = try peer.commandResult(index, request_id, encoded, sink);
+    const result = try peer.slotBoundCommandResult(index, nonce, encoded, sink);
     _ = try result.requireSuccess();
     return index;
 }
@@ -4390,9 +4390,9 @@ test "QuePaxa resumes committed restore pages after writer contention" {
             }
         }
 
-        fn commandResult(self: *@This(), index: u64, request_id: u128, encoded: []const u8, _: void) !@import("../common/replicated_write.zig").CommandResult {
+        fn slotBoundCommandResult(self: *@This(), index: u64, nonce: u64, encoded: []const u8, _: void) !@import("../common/replicated_write.zig").CommandResult {
             try std.testing.expectEqual(@as(usize, 3), self.attempts);
-            try std.testing.expectEqual(@as(u128, 42), request_id);
+            try std.testing.expectEqual(@as(u64, 42), nonce);
             try std.testing.expectEqualStrings("committed page", encoded);
             return .{ .applied_index = index, .rejection = self.rejection };
         }

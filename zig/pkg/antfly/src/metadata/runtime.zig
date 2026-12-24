@@ -140,9 +140,7 @@ fn metadataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     };
 }
 
-fn metadataWalReplicaStateConfig() antfly.raft.storage.WalReplicaStateConfig {
-    return .{};
-}
+const catalog_protection = @import("raft_protection.zig");
 
 const agent_voter = @import("agent_voter_host.zig");
 const AgentHost = agent_voter.Host(3);
@@ -193,6 +191,7 @@ const CliConfig = struct {
 };
 
 const Factory = struct {
+    catalog_owner: catalog_protection.Owner = undefined,
     alloc: std.mem.Allocator,
     store: *raft_engine.core.MemoryStorage,
     metadata_group_id: u64,
@@ -709,6 +708,8 @@ pub const Server = struct {
             break :blk try AgentHost.open(alloc, v.io, v.profile, cfg.local_node_id, cfg.metadata_cluster_peers, path, v.key, cfg.storage_context);
         } else null;
         errdefer if (result.agent_host) |v| v.deinit();
+        const catalog_wal = try catalog_protection.journal(&result.factory.catalog_owner, cfg.metadata_group_id, cfg.local_node_id, true);
+        if (catalog_wal.wal.directory_keyring != null and cfg.replica_state_backend != .wal) return error.InvalidConfiguration;
         result.server = try antfly.metadata_server.MetadataServer.init(alloc, .{
             .online_merge_enabled = cfg.online_merge_enabled,
             .http = .{
@@ -730,7 +731,7 @@ pub const Server = struct {
                         },
                     },
                 },
-                .wal_replica_state = metadataWalReplicaStateConfig(),
+                .wal_replica_state = catalog_wal,
             },
             .admin_listener = .{
                 .bind_host = result.admin_bind_host,
@@ -801,7 +802,10 @@ pub const Server = struct {
                 else => return err,
             };
             defer cut.deinit();
-            return cut.write(self.alloc, peer.io, dir, name, peer.config.key, limit, request);
+            try cut.write(self.alloc, peer.io, dir, name, peer.config.key, limit, request);
+            const grant = cut.catalog.grant;
+            std.log.info("paired agent backup cut index={d} metadata_group={d} metadata_incarnation={s} agent_group={d} agent_incarnation={s}", .{ cut.catalog.index, grant.metadata_group, &grant.metadata_incarnation, grant.agent_group, &grant.agent_incarnation });
+            return;
         }
         return error.AgentBackupCatalogChanged;
     }
@@ -1687,30 +1691,30 @@ fn runAgentRecovery(
     defer parsed.deinit();
     const plan = parsed.value;
     const key = try loadQuePaxaPeerKey(alloc, secret_store);
-    var encoded = try backup.MappedBackup.open(io, plan.backup, backup.max_package_bytes);
-    defer encoded.deinit();
+    var image = try backup.Package.openFile(alloc, io, plan.backup, plan.grant, key, backup.max_package_bytes);
+    defer image.deinit();
+    const configured = try resolveMetadataRuntimeSecretValue(alloc, secret_store, "antfly.agent_recovery.authority_key") orelse
+        return error.MissingAgentRecoveryAuthorityKey;
+    defer alloc.free(configured);
+    var authority: backup.AdmissionAuthority = undefined;
+    const key_hex = std.mem.trim(u8, configured, " \t\r\n");
+    if (key_hex.len != authority.len * 2) return error.InvalidAgentRecoveryAuthorityKey;
+    _ = std.fmt.hexToBytes(&authority, key_hex) catch return error.InvalidAgentRecoveryAuthorityKey;
     switch (action) {
         .stage => {
-            try backup.stageFreshVoter(alloc, io, encoded.mapping.memory, plan.grant, key, plan.root, plan.node);
+            try backup.stageFreshVoter(alloc, io, &image, plan.root, plan.node, @import("antfly_local_sources").storage_db_root_signing_identity.pqKeyId(&authority));
             const challenge = try backup.admissionChallenge(io, plan.root);
             const hex = std.fmt.bytesToHex(challenge, .lower);
             try std.Io.File.stdout().writeStreamingAll(io, &(hex ++ "\n".*));
         },
         .admit => {
-            const configured = try resolveMetadataRuntimeSecretValue(alloc, secret_store, "antfly.agent_recovery.authority_key") orelse
-                return error.MissingAgentRecoveryAuthorityKey;
-            defer alloc.free(configured);
-            var authority: [32]u8 = undefined;
-            const key_hex = std.mem.trim(u8, configured, " \t\r\n");
-            if (key_hex.len != authority.len * 2) return error.InvalidAgentRecoveryAuthorityKey;
-            _ = std.fmt.hexToBytes(&authority, key_hex) catch return error.InvalidAgentRecoveryAuthorityKey;
-            const signature_text = try cwd.readFileAlloc(io, signature_path.?, alloc, .limited(256));
+            const signature_text = try cwd.readFileAlloc(io, signature_path.?, alloc, .limited(2 * @sizeOf(backup.AdmissionSignature) + 2));
             defer alloc.free(signature_text);
             const signature_hex = std.mem.trim(u8, signature_text, " \t\r\n");
-            var signature: [64]u8 = undefined;
+            var signature: backup.AdmissionSignature = undefined;
             if (signature_hex.len != signature.len * 2) return error.InvalidAgentRecoverySignature;
             _ = std.fmt.hexToBytes(&signature, signature_hex) catch return error.InvalidAgentRecoverySignature;
-            try backup.admitFreshVoter(alloc, io, encoded.mapping.memory, plan.grant, key, plan.root, plan.node, authority, signature);
+            try backup.admitFreshVoter(alloc, io, &image, plan.root, plan.node, authority, signature);
         },
     }
 }
@@ -2520,7 +2524,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --write-agent-backup <file>    Write a paired catalog and agent backup after quorum startup
         \\  --stage-agent-recovery <file>  Rebuild one paired-backup voter from a recovery plan
         \\  --admit-agent-recovery <file>  Admit the staged voter using a signed fence receipt
-        \\  --agent-recovery-signature <file>  Hex Ed25519 signature for staged admission
+        \\  --agent-recovery-signature <file>  Hex ML-DSA-87 signature for staged admission
         \\  --check-tenant-upgrade <name>  Check tenant-v1, quepaxa-recovery-v1 or quepaxa-ranked-sql-v1 offline
         \\  --quepaxa-rebuild <file>       Rebuild one offline catalog voter from both locked survivors and exit
         \\  --quepaxa-catalog <file>       Run a three-voter QuePaxa metadata catalog using a replica profile

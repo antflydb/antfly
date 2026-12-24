@@ -3283,6 +3283,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const native = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
         if (native.kind != .unlogged or boot.phase != .ready or
             descriptor.initial_child_bootstrap_json.len == 0 or descriptor.restore_bootstrap_json.len != 0 or
+            descriptor.restore != null or descriptor.native_reset_source != null or
             descriptor.schema_json.len != 0 or descriptor.indexes_json.len != 0 or
             (replacement == null and !std.mem.eql(u8, &native.generation_instance, &boot.instance)))
             return error.InvalidInitialChildPublication;
@@ -3461,7 +3462,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (!no_ack_observed.registration_current or no_ack_observed.record == null or
             no_ack_observed.record.?.generation != boot.generation or
             !std.mem.eql(u8, &no_ack_observed.record.?.instance, &boot.instance)) return error.SqlRelationOwnerChanged;
-        if (descriptor.initial_child_bootstrap_json.len != 0) {
+        if (provision == null and descriptor.initial_child_bootstrap_json.len != 0) {
+            // Direct provisioning validates the bootstrap and raw plan scope
+            // in provisionNativeInitialChildAtRoot. Private lifecycle jobs
+            // instead bind the domain-separated scope to the empty image.
             // Only a live uninitialized reservation may create this image.
             // A missing or superseded private job must never authorize a
             // fresh root even when this process still owns the SQL boot.
@@ -3551,7 +3555,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// Reopen the exact durably initialized image through a binding-only
     /// control capability. Failed flush/close remains counted in this registry;
     /// no publication can mistake a missing initialized root for an empty one.
-    pub fn adoptedRelationBindingForDescriptorAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, metadata_group: u64, group: u64, table_name: []const u8, path: []const u8, descriptor: descriptor_contract.Descriptor, before: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, origin: enum { catalog, local_provision, unclean_hidden_fk }, context: request_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding {
+    pub fn adoptedRelationBindingForDescriptorAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, metadata_group: u64, group: u64, table_name: []const u8, path: []const u8, descriptor: descriptor_contract.Descriptor, before: @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding, boot: @import("../metadata/sql/relation_lifecycle/boots.zig").Record, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, origin: enum { catalog, local_provision, unclean_hidden_fk, recover_hidden_fk }, context: request_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding {
         const P = @import("antfly_local_sources").common_topology_records.RelationPersistence;
         try context.ensureActive();
         try self.beginNativeInitialization(group, table_name);
@@ -3562,7 +3566,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         const actual = try self.nativeExecutionInstance();
         const lifetime = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
         const hidden_fk = descriptor.initial_child_bootstrap_json.len != 0;
-        if ((if (hidden_fk) boot.phase != .ready else boot.phase != .recovering) or
+        const ready_required = hidden_fk and origin != .recover_hidden_fk;
+        if ((if (ready_required) boot.phase != .ready else boot.phase != .recovering) or
             boot.unclean_restart != (origin == .unclean_hidden_fk) or lifetime.kind != .unlogged or
             metadata_group != before.metadata_group_id or !before.binding.descriptor.eql(lifetime) or
             !std.mem.eql(u8, &actual, &boot.instance) or !std.mem.eql(u8, &try before.identity.digest(), &try boot.identity.digest()) or
@@ -3573,16 +3578,25 @@ pub const ProvisionedKernelOwnerSource = struct {
         var guard: P.CleanAdoption = .{ .before = lifetime, .metadata_group_id = metadata_group, .boot_generation = boot.generation, .table_id = before.binding.table_id, .shard_id = before.binding.shard_id, .range_id = before.binding.range_id, .physical_root_incarnation = before.binding.physical_root_incarnation };
         if (hidden_fk) {
             const attestation = @import("../metadata/sql/relation_lifecycle/attestation.zig");
-            const bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
-            defer bootstrap.deinit();
-            const scope: attestation.CreationScope = .{ .plan_id = bootstrap.value.plan_id, .plan_digest = bootstrap.value.plan_digest };
+            // The boot recovery feed owns a private reservation. It cannot
+            // adopt a ready-phase provision receipt for the same plan.
+            const scope: attestation.CreationScope = if (origin == .recover_hidden_fk)
+                try initialChildCreationScope(alloc, descriptor)
+            else direct: {
+                const bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
+                defer bootstrap.deinit();
+                break :direct .{ .plan_id = bootstrap.value.plan_id, .plan_digest = bootstrap.value.plan_digest };
+            };
             if (!std.meta.eql(before.creation_scope, @as(?attestation.CreationScope, scope)))
                 return error.InitialChildPublicationChanged;
             const observed = try self.catalog.sqlRelationBindingForRequest(alloc, .{ .node = boot.node_id, .binding_table = descriptor.identity.table_id, .creation_scope = scope }, normalized);
-            const current_boot = try observed.requireReady();
+            const current_boot = if (origin == .recover_hidden_fk)
+                try self.requireCurrentNativeBoot(lifetime, observed)
+            else
+                try observed.requireReady();
             if (!std.meta.eql(boot, current_boot)) return error.SqlRelationOwnerChanged;
             switch (origin) {
-                .catalog, .unclean_hidden_fk => {
+                .catalog, .unclean_hidden_fk, .recover_hidden_fk => {
                     const current_binding = observed.initialized orelse return error.SqlRelationRecoveryIncomplete;
                     if (!std.mem.eql(u8, &try before.digest(), &try current_binding.digest()))
                         return error.SqlRelationOwnerChanged;
@@ -20422,6 +20436,30 @@ test "native initial FK provisions an empty physical owner before signing its bi
     var crossed_descriptor = descriptor;
     crossed_descriptor.initial_child_bootstrap_json = crossed_json;
     try std.testing.expectError(error.InitialChildPublicationChanged, restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, crossed_descriptor, provisioned, next_boot, root, .catalog, .{}));
+    {
+        // A private recovery query must reach its own durable reservation,
+        // never accept a direct receipt or an old registration.
+        const saved = fixture;
+        defer fixture = saved;
+        var recovering = next_boot;
+        recovering.phase = .recovering;
+        fixture.expected = try ProvisionedKernelOwnerSource.initialChildCreationScope(a, descriptor);
+        var private = provisioned;
+        private.creation_scope = fixture.expected;
+        private = try attestation.SignedBinding.sign(private, root);
+        try std.testing.expectError(error.SqlRelationOwnerChanged, restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, descriptor, private, recovering, root, .catalog, .{}));
+        try std.testing.expectError(error.InitialChildPublicationChanged, restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, descriptor, provisioned, recovering, root, .recover_hidden_fk, .{}));
+        try std.testing.expectError(error.SqlRelationOwnerChanged, restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, descriptor, private, recovering, root, .recover_hidden_fk, .{}));
+        fixture.observation.record = recovering;
+        fixture.observation.registration_current = false;
+        try std.testing.expectError(error.SqlRelationOwnerChanged, restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, descriptor, private, recovering, root, .recover_hidden_fk, .{}));
+        fixture.observation.registration_current = true;
+        try std.testing.expectError(error.SqlRelationRecoveryIncomplete, restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, descriptor, private, recovering, root, .recover_hidden_fk, .{}));
+        recovering.unclean_restart = true;
+        fixture.observation.record = recovering;
+        fixture.observation.initialized = private;
+        try std.testing.expectError(error.SqlRelationOwnerChanged, restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, descriptor, private, recovering, root, .recover_hidden_fk, .{}));
+    }
     const adopted = restarted.adoptedRelationBindingForDescriptorAtRoot(a, 1, group, table, path, descriptor, unacknowledged, next_boot, root, .local_provision, .{}) catch |err| {
         std.debug.print("hidden native FK adoption failed: {s}\n", .{@errorName(err)});
         return err;

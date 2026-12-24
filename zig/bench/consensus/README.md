@@ -3405,7 +3405,9 @@ python3 bench/consensus/hosted_agent_recovery.py zig-out/bin/antfly-metadata --p
 
 The rolling test starts three previous-build processes and upgrades them one at a time on their original disks. It temporarily stops the third voter so that the previous writer must commit with the candidate follower, then the candidate writer must commit with the previous follower. After the last upgrade, the candidate cancels a job and the controller kills all three processes. The previous executable reopens the two non-writers, transfers ownership and accepts another job. The test checks every acknowledged job and the exact terminal cancellation on the cold majority. The returning candidate reads those rows and refuses both mutations under its stale nomination.
 
-Start a metadata voter with its usual `--quepaxa-agents` profile and `--write-agent-backup /path/to/agent-backup.bin` to export one authenticated catalog and job backup after both quorums are available. The destination directory must exist, and each export uses a new filename. To recover missing projections, set `recover_paired_projections_from_backup` to the backup path in the agent profile and use `"mode": "recover"`. Recovery verifies both retained WALs and reapplies commits after the backup.
+Configure a separate backup keyring through `ANTFLY_AGENT_BACKUP_KEYRING` for export, recovery, staging and admission. Preserve the original peer key too. See [paired backup storage](../../../docs/operations/metadata-storage.md#encrypt-paired-backups) for recovery memory and key requirements.
+
+Start a metadata voter with its usual `--quepaxa-agents` profile and `--write-agent-backup /path/to/agent-backup.bin` to export one encrypted catalog and job backup after both quorums are available. Record the catalog cut and source grant from the export log. The destination directory must exist, and each export uses a new filename. To recover missing projections, set `recover_paired_projections_from_backup` to the backup path in the agent profile and use `"mode": "recover"`. Recovery verifies both retained WALs and reapplies commits after the backup.
 
 New backup files also carry the job voter roster and the committed QuePaxa commands through the job snapshot cut. Readers verify that those commands reproduce the authenticated prefix hash. When the Raft catalog has the same stable roster at the capture cut, the backup certifies that roster for both groups. Earlier backup formats remain readable for recovery with retained WALs.
 
@@ -3433,13 +3435,13 @@ Use a backup that certifies the same stable voter roster for both groups. Prepar
 }
 ```
 
-Supply the backup authentication key through `ANTFLY_QUEPAXA_PEER_KEY` or the `antfly.quepaxa.peer_key` secret. Stage each voter offline.
+Supply the backup authentication key through `ANTFLY_QUEPAXA_PEER_KEY` or the `antfly.quepaxa.peer_key` secret. Configure the trusted fencing authority’s 2,592-byte ML-DSA-87 public key as hex through `ANTFLY_AGENT_RECOVERY_AUTHORITY_KEY` or the `antfly.agent_recovery.authority_key` secret before staging. Set the [destination journal and projection keyrings](../../../docs/operations/metadata-storage.md) for both groups. Stage each voter offline.
 
 ```sh
 antfly-metadata --stage-agent-recovery recovery-voter-2.json
 ```
 
-The command prints a hex challenge and also stores the raw 80-byte challenge at `<root>/catalog/antfly-agent-backup-stage.v1`. After permanently fencing the prior deployment, have the trusted fencing authority sign those raw bytes with Ed25519. Save the signature as 128 hex characters. Configure the trusted authority's 32-byte public key in hex through `ANTFLY_AGENT_RECOVERY_AUTHORITY_KEY` or the `antfly.agent_recovery.authority_key` secret. Admit each voter with its own signed receipt.
+The stage command prints a hex challenge and stores the 112 raw bytes at `<root>/catalog/antfly-agent-backup-stage.v1`. The challenge binds the authority fingerprint, backup digest, voter ID and a fresh nonce. After permanently fencing the prior deployment, have the authority sign these raw bytes with ML-DSA-87 using the context `antfly/agent-backup-admission/mldsa87/v1`. Save the resulting 4,627-byte signature as 9,254 hex characters. Admit each voter with its own signed receipt.
 
 ```sh
 antfly-metadata --admit-agent-recovery recovery-voter-2.json --agent-recovery-signature recovery-voter-2.sig

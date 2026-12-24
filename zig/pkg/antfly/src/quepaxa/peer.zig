@@ -1296,8 +1296,8 @@ pub fn Peer(comptime Log: type) type {
 
         /// A timed-out caller may still have a completed application receipt.
         /// Do not queue behind an active apply or attempt to advance the log.
-        pub fn tryCommandResult(self: *Self, index: u64, request_id: u128, bytes: []const u8, sink: anytype) !replicated.CommandResult {
-            const value = Log.digest(request_id, bytes);
+        pub fn trySlotBoundCommandResult(self: *Self, index: u64, nonce: u64, bytes: []const u8, sink: anytype) !replicated.CommandResult {
+            const value = Log.slotBoundDigest(Log.slotBoundRequest(index, nonce), bytes);
             if (!self.mutex.tryLock()) return error.ReadUnavailable;
             defer self.mutex.unlock(self.io);
             return self.commandResultLocked(index, value, sink);

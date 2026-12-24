@@ -20,6 +20,11 @@ const std = @import("std");
 const A = std.mem.Allocator;
 const protected = @import("../raft/storage/snapshot_payload_encryption.zig");
 
+pub fn requiredPrefix(cfg: anytype) !?[]const u8 {
+    var owner: [128]u8 = undefined;
+    return if (try protection(&owner, cfg) != null) &protected.protected_prefix else null;
+}
+
 /// A sealed generation is copied verbatim by any voter in this incarnation.
 /// Its envelope is scoped to the catalog, and the inner authenticated cut
 /// independently binds the committed prefix used to admit a transfer.

@@ -473,13 +473,21 @@ def increment_cutover_counter(key):
     }
 
 
-def snapshot_receipt_bytes(path):
+def snapshot_receipt_bytes(path, *, protected=False, predecessor=False):
     with path.open("rb") as file:
         header = file.read(88)
-    assert len(header) == 88 and header[:8] == b"AFQASNP4", (path, header[:8])
+    assert len(header) == 88, path
+    magic = header[:8]
+    expected = b"AFQASNP4" if protected else b"AFQASNP3"
+    assert magic == expected or (
+        predecessor and not protected and magic == b"AFQASNP2"
+    ), (path, magic)
     packed = int.from_bytes(header[80:88], "big")
     original = int.from_bytes(header[24:32], "big") * 256
-    assert original > 64 * 1024 and 0 < packed < original, (path, packed, original)
+    if predecessor:
+        assert 0 < packed <= original, (path, packed, original)
+    else:
+        assert original > 64 * 1024 and 0 < packed < original, (path, packed, original)
     return packed, original
 
 
@@ -8522,8 +8530,8 @@ def assert_initial_placement(
                 generation = selector.read_bytes()
                 assert generation[:4] in (b"QWG1", b"QWG3"), generation
                 image = replica / f"quepaxa-wal-{generation[4:20].hex()}"
-                assert (
-                    snapshot_receipt_bytes(image / "quepaxa-compaction-snapshot.v1") > 0
+                snapshot_receipt_bytes(
+                    image / "quepaxa-compaction-snapshot.v1", predecessor=True
                 )
                 assert not (image / "wal" / "wal.protection").exists()
                 print(
@@ -9703,22 +9711,6 @@ def assert_initial_placement(
                 flush=True,
             )
 
-        def assert_original_receipt(writer):
-            status, body = json_request(
-                writer + batch_path, "POST", batch, headers=write_headers
-            )
-            assert status == 201 and json.loads(body)["status"] == "committed", (
-                status,
-                body,
-            )
-            status, body = json_request(
-                writer + batch_path,
-                "POST",
-                {"deletes": ["first"], "sync_level": "write"},
-                headers=write_headers,
-            )
-            assert status == 409 and b"already used" in body, (status, body)
-
         def epoch_checkpoint(voter):
             root = cluster.root / f"data-{voter}"
             paths = [
@@ -10510,7 +10502,9 @@ def assert_initial_placement(
             )
         if bootstrap_compacted:
             inherited_image = assert_compacted_checkpoint(witness)
-            snapshot_receipt_bytes(inherited_image)
+            snapshot_receipt_bytes(
+                inherited_image, protected=bool(verify_encrypted_replacement)
+            )
             assert_original_receipt(current_stores[witness]["api_url"])
             print(
                 "A fresh voter bootstrapped from the only online compacted donor",

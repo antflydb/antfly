@@ -25,6 +25,13 @@ const File = std.Io.File;
 pub const Config = crypto.Config;
 pub const version = 3;
 const magic = "AFRSPAY\x00";
+/// Versions one and two share the magic but carry plaintext payloads.
+pub const protected_prefix = blk: {
+    var prefix: [12]u8 = undefined;
+    prefix[0..8].* = magic.*;
+    std.mem.writeInt(u32, prefix[8..12], version, .little);
+    break :blk prefix;
+};
 const authenticated_prefix = 84;
 const sealed_receipt_size = 64 + crypto.Cipher.overhead;
 const fixed = authenticated_prefix + sealed_receipt_size;
@@ -52,8 +59,7 @@ pub const Header = struct {
 
     fn encode(self: Header) [fixed]u8 {
         var raw: [fixed]u8 = undefined;
-        raw[0..8].* = magic.*;
-        std.mem.writeInt(u32, raw[8..12], version, .little);
+        raw[0..12].* = protected_prefix;
         std.mem.writeInt(u32, raw[12..16], @intCast(self.bodyOffset()), .little);
         std.mem.writeInt(u64, raw[16..24], self.receipt.identity.index, .little);
         std.mem.writeInt(u64, raw[24..32], self.receipt.identity.term, .little);

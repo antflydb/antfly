@@ -30,7 +30,7 @@ pub const Snapshot = struct {
     const magic = "AFQASNP1";
     const native_magic = "AFQASNP2";
     const packed_native_magic = "AFQASNP3";
-    const protected_native_magic = "AFQASNP4";
+    pub const protected_native_magic = "AFQASNP4";
     pub const header_len = 88;
     const tag_len = 32;
 
@@ -428,12 +428,14 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
 
         const bytes = try Snapshot.sealNative(a, cut, artifact, receipts, key, incarnation, limit);
         defer a.free(bytes);
-        try std.testing.expectEqualSlices(u8, format.headerMagic(), bytes[0..8]);
+        try std.testing.expectEqualSlices(u8, if (format == .native) "AFQASNP3" else "AFQASNP4", bytes[0..8]);
         const package = try Snapshot.open(bytes, key, incarnation, limit);
         try std.testing.expectEqualDeep(cut, package.cut);
         try std.testing.expectEqualSlices(u8, image, package.images.native);
         try std.testing.expectEqualSlices(u8, manifest, package.images.native_manifest.?);
         try std.testing.expectEqualSlices(u8, receipt_bytes, package.results);
+        try std.testing.expectEqual(ReceiptEncoding.outcomes, package.results_encoding);
+        try std.testing.expectEqual(format == .protected_native, package.images.protected_native);
 
         const file = try tmp.dir.createFile(io, "package", .{ .read = true });
         defer file.close(io);
@@ -441,6 +443,8 @@ test "QuePaxa packages protected native snapshots without downgrading the image"
         const stored = try Snapshot.openNativeFile(io, file, key, incarnation, limit);
         try std.testing.expectEqualDeep(cut, stored.cut);
         try std.testing.expectEqual(package.tag, stored.tag);
+        try std.testing.expectEqual(ReceiptEncoding.outcomes, stored.results_encoding);
+        try std.testing.expectEqual(package.images.protected_native, stored.protected_native);
         try std.testing.expectEqualSlices(u8, receipt_bytes, bytes[stored.results_offset..][0..stored.results_len]);
         if (format == .native) continue;
         try std.testing.expect(std.mem.indexOf(u8, bytes, plaintext) == null);

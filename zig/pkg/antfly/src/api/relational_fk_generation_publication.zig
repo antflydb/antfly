@@ -191,6 +191,21 @@ pub const InitialChildReceipt = struct {
         binding: native_binding.SignedBinding,
         sql_binding_mldsa87: ?detached.EncodedSignature = null,
         signature: [64]u8 = @splat(0),
+
+        // A present field activates the hybrid SQL binding decoder. Preserve
+        // the original two-field representation for historical receipts.
+        pub fn jsonStringify(self: *const @This(), writer: anytype) !void {
+            try writer.beginObject();
+            try writer.objectField("binding");
+            try writer.write(self.binding);
+            if (self.sql_binding_mldsa87) |*encoded| {
+                try writer.objectField("sql_binding_mldsa87");
+                try writer.write(@as([]const u8, encoded));
+            }
+            try writer.objectField("signature");
+            try writer.write(self.signature);
+            try writer.endObject();
+        }
     };
 
     native_attestation: ?NativeAttestation = null,

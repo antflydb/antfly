@@ -105,6 +105,15 @@ pub fn Client(comptime Log: type) type {
         max_bytes: usize,
         timeout_ms: u32,
         context: operation.RequestContext = .{},
+        /// Reject plaintext packages before staging any bytes for a protected
+        /// replica. The complete snapshot still requires authentication.
+        required_snapshot_prefix: ?[]const u8 = null,
+
+        fn requireSnapshotPrefix(self: *const Self, bytes: []const u8) !void {
+            if (self.required_snapshot_prefix) |required| {
+                if (required.len == 0 or required.len > 12 or !std.mem.startsWith(u8, bytes, required)) return error.InvalidApplicationSnapshot;
+            }
+        }
 
         const Result = struct { response: http.HttpResponse, message: Wire.Message };
         fn call(self: *const Self, a: std.mem.Allocator, index: u64, message: Wire.Message) !Result {
@@ -206,7 +215,7 @@ pub fn Client(comptime Log: type) type {
 
         fn downloadApplicationSnapshotWith(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64, progress: ?SnapshotResume) !bool {
             if (self.max_bytes >= Wire.handoff_chunk_request_max_size) {
-                if (self.downloadChunks(a, io, file, terminal, .handoff_snapshot_chunk, progress, "")) |downloaded| return downloaded else |err| switch (err) {
+                if (self.downloadChunks(a, io, file, terminal, .handoff_snapshot_chunk, progress)) |downloaded| return downloaded else |err| switch (err) {
                     error.HandoffSnapshotUnsupported => {},
                     else => return err,
                 }
@@ -215,6 +224,7 @@ pub fn Client(comptime Log: type) type {
             var image = (try self.applicationSnapshot(a, terminal)) orelse return false;
             defer image.deinit(a);
             if (image.bytes.len > Wire.max_inline_handoff_snapshot_bytes) return false;
+            try self.requireSnapshotPrefix(image.bytes);
             try file.writePositionalAll(io, image.bytes, 0);
             return true;
         }
@@ -239,12 +249,8 @@ pub fn Client(comptime Log: type) type {
         }
 
         pub fn downloadVoterSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64) !bool {
-            return self.downloadVoterSnapshotWithPrefix(a, io, file, index, "");
-        }
-
-        pub fn downloadVoterSnapshotWithPrefix(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64, prefix: []const u8) !bool {
             if (self.max_bytes < Wire.handoff_chunk_request_max_size) return false;
-            return self.downloadChunks(a, io, file, index, .voter_snapshot_chunk, null, prefix) catch |err| switch (err) {
+            return self.downloadChunks(a, io, file, index, .voter_snapshot_chunk, null) catch |err| switch (err) {
                 error.HandoffSnapshotUnsupported => false,
                 else => return err,
             };
@@ -254,7 +260,7 @@ pub fn Client(comptime Log: type) type {
             if (self.max_bytes < Wire.handoff_chunk_request_max_size) return false;
             var learner = self.*;
             learner.key = Wire.learnerKey(self.key, plan);
-            return learner.downloadChunks(a, io, file, index, .learner_snapshot_chunk, progress, "");
+            return learner.downloadChunks(a, io, file, index, .learner_snapshot_chunk, progress);
         }
 
         pub fn confirmsSealedPrefix(self: *const Self, a: std.mem.Allocator, index: u64, application: u64, prefix: [32]u8) !bool {
@@ -264,7 +270,7 @@ pub fn Client(comptime Log: type) type {
             return bound.application == application and std.meta.eql(bound.incarnation, self.expected_incarnation) and std.meta.eql(bound.hash, prefix);
         }
 
-        fn downloadChunks(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64, comptime kind: @typeInfo(Wire.Message).@"union".tag_type.?, progress: ?SnapshotResume, prefix: []const u8) !bool {
+        fn downloadChunks(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, terminal: u64, comptime kind: @typeInfo(Wire.Message).@"union".tag_type.?, progress: ?SnapshotResume) !bool {
             var chunk: Wire.SnapshotChunk = .{
                 .offset = 0,
                 .max_total = Wire.max_handoff_snapshot_bytes,
@@ -279,6 +285,20 @@ pub fn Client(comptime Log: type) type {
                         chunk.offset = state.offset;
                         chunk.max_total = state.total;
                         chunk.image_id = state.image_id;
+                    }
+                }
+                // Enrollment may have changed since the last synced marker.
+                // Never resume a plaintext spool under a protected policy.
+                if (chunk.offset != 0 and self.required_snapshot_prefix != null) {
+                    var header: [12]u8 = undefined;
+                    const required = self.required_snapshot_prefix.?;
+                    if (required.len == 0 or required.len > header.len or chunk.offset < required.len or
+                        try file.readPositionalAll(io, header[0..required.len], 0) != required.len or
+                        !std.mem.eql(u8, header[0..required.len], required))
+                    {
+                        try spool_state.clear(io);
+                        try file.setLength(io, 0);
+                        return error.InvalidApplicationSnapshot;
                     }
                 }
                 // Bytes written after the last synced marker may be partial.
@@ -340,7 +360,7 @@ pub fn Client(comptime Log: type) type {
                 if (chunk.offset == 0) {
                     // Reject an unprotected donor before writing the staging file.
                     // The recipient verifies the complete envelope before use.
-                    if (!std.mem.startsWith(u8, piece.bytes, prefix)) return error.InvalidApplicationSnapshot;
+                    try self.requireSnapshotPrefix(piece.bytes);
                     chunk.image_id = piece.image_id;
                     total = piece.total;
                 } else if (total != piece.total) return error.InvalidApplicationSnapshot;
@@ -746,6 +766,26 @@ test "QuePaxa learner resumes interrupted copy only for the same plan and cut" {
         .max_bytes = Donor.frame_limit,
         .timeout_ms = 5000,
     };
+    {
+        var protected = client;
+        protected.required_snapshot_prefix = "AFRSPAY\x00\x03\x00\x00\x00";
+        try std.testing.expectError(error.InvalidApplicationSnapshot, protected.requireSnapshotPrefix("AFRSPAY\x00\x02\x00\x00\x00"));
+        try std.testing.expectError(error.InvalidApplicationSnapshot, protected.requireSnapshotPrefix("AFRSPAY\x00"));
+        try protected.requireSnapshotPrefix("AFRSPAY\x00\x03\x00\x00\x00");
+        protected.required_snapshot_prefix = "AFQASNP4";
+        const file = try tmp.dir.createFile(io, "protected", .{ .read = true });
+        defer file.close(io);
+        const marker = SnapshotResume.learner(tmp.dir, "protected-marker", Donor.plan, 11);
+        try std.testing.expectError(error.InvalidApplicationSnapshot, protected.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, marker));
+        try std.testing.expectEqual(@as(u64, 0), try file.length(io));
+        try std.testing.expect(try marker.load(io) == null);
+        try file.writePositionalAll(io, Donor.image[0..16], 0);
+        try marker.save(io, file, .{ .image_id = Donor.image, .total = Donor.image.len, .offset = 16 });
+        try std.testing.expectError(error.InvalidApplicationSnapshot, protected.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, marker));
+        try std.testing.expectEqual(@as(u64, 0), try file.length(io));
+        try std.testing.expect(try marker.load(io) == null);
+        donor.calls = 0;
+    }
     const progress = SnapshotResume.learner(tmp.dir, "marker", Donor.plan, 11);
     {
         const file = try tmp.dir.createFile(io, "partial", .{ .read = true });

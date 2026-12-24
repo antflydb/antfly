@@ -2,6 +2,7 @@
   "mldsa87_context": {
     "activation_approval": "antfly/managed-raft/activation-approval/mldsa87/v1",
     "activation_request": "antfly/managed-raft/activation-request/mldsa87/v1",
+    "agent_backup_admission": "antfly/agent-backup-admission/mldsa87/v1",
     "binding": "antfly/sql-relation-native-durable-binding/mldsa87/v1",
     "boot": "antfly/sql-relation-boot/mldsa87/v1",
     "cancellation": "antfly/managed-table/rotation-cancellation/v2/mldsa87/v1",
@@ -35,6 +36,7 @@
     "native_retirement_drain": "antfly/native-primary-retirement/drain/v1",
     "native_retirement_support": "antfly/native-primary-retirement/support/v1",
     "offer": "antfly/managed-table/file-reservation-offer/mldsa87/v1",
+    "quepaxa_schema_replay": "antfly/schema-validation-quepaxa-replay-assignment/mldsa87/v1",
     "quepaxa_split_cutover": "antfly/quepaxa-split-cutover/mldsa87/v1",
     "quepaxa_successor_readiness": "antfly/quepaxa-successor-readiness/mldsa87/v1",
     "raft_capability_request": "antfly/raft/checkpoint-capability-request/v2/ml-dsa-87",

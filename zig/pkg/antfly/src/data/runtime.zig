@@ -12004,7 +12004,7 @@ pub const DataServer = struct {
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
             var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
             defer std.crypto.secureZero(u8, &root.seed);
-            const adopted = try source.adoptedRelationBindingForDescriptorAtRoot(a, metadata_group, hidden.group, child.name, path, descriptor, before, boot, root, context);
+            const adopted = try source.adoptedRelationBindingForDescriptorAtRoot(a, metadata_group, hidden.group, child.name, path, descriptor, before, boot, root, .recover_hidden_fk, context);
             _ = try self.submitNativeRelationBoot(a, source, .{ .metadata_group_id = metadata_group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .adopted = adopted } }, root, context);
             return;
         }
@@ -12799,8 +12799,10 @@ pub const DataServer = struct {
                     }, input, signer, root, context);
                     if (prepared.value.physical_root_incarnation != discovered.state.physical_root_incarnation or
                         prepared.proof.root_generation != discovered.root_generation) return error.SchemaValidationRuntimeRecoveryRequired;
-                    const certified = try @import("../metadata/schema_validation/bootstrap.zig").CertifiedPreparation.signQuePaxa(prepared, root);
-                    break :adoption try control.prepareQuePaxaAdoption(.{ .bootstrap = certified }, replay_work.?, root);
+                    var certified = try @import("../metadata/schema_validation/bootstrap.zig").CertifiedPreparation.signQuePaxa(prepared, root);
+                    var pq = try self.signSchemaReplayReceipt(a, &certified, root, context);
+                    defer std.crypto.secureZero(u8, &pq.seed);
+                    break :adoption try control.prepareQuePaxaAdoption(.{ .bootstrap = certified }, replay_work.?, root, &pq);
                 }
                 const scope = try self.schemaRecoveryRaftScope(control.owner.binding, discovered.root_generation, discovered.state.physical_root_incarnation, lookup.metadata_incarnation, root, context);
                 const certified = try source.attestSchemaBootstrapAtRoot(group, table, .{
@@ -12837,9 +12839,11 @@ pub const DataServer = struct {
             }
             if (quepaxa) |host| {
                 const signer = try self.schemaQuePaxaSigner(host, group, table, table_id, lookup.metadata_incarnation, root);
-                const observed = try source.attestQuePaxaSchemaOwnerAtRoot(group, table, header.binding, signer, root, context);
+                var observed = try source.attestQuePaxaSchemaOwnerAtRoot(group, table, header.binding, signer, root, context);
                 if (observed.rooted.root_generation != discovered.root_generation) return error.SchemaValidationRuntimeRecoveryRequired;
-                break :adoption try control.prepareQuePaxaAdoption(.{ .audited = .{ .destination = audited.result.complete, .observation = observed } }, replay_work.?, root);
+                var pq = try self.signSchemaReplayReceipt(a, &observed, root, context);
+                defer std.crypto.secureZero(u8, &pq.seed);
+                break :adoption try control.prepareQuePaxaAdoption(.{ .audited = .{ .destination = audited.result.complete, .observation = observed } }, replay_work.?, root, &pq);
             }
             const scope = try self.schemaRecoveryRaftScope(header.binding, discovered.root_generation, discovered.state.physical_root_incarnation, lookup.metadata_incarnation, root, context);
             var session = try source.acquireRaftSchemaOwnerSession(group, table, header.binding, context);
@@ -37565,6 +37569,20 @@ pub const DataServer = struct {
         return receipt;
     }
 
+    // The replay proof commits to the completed hybrid receipt. Pin one
+    // enrolled key across both signatures and never expose elevated authority.
+    fn signSchemaReplayReceipt(self: *DataServer, a: std.mem.Allocator, receipt: anytype, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity {
+        if (!context.schema_validation_authority) return error.Forbidden;
+        var lookup = context;
+        lookup.setting_admin = true;
+        const identity = receipt.proof.identity;
+        var pq = try self.ownerReceiptSigner(a, identity, .{ .schema_signing = identity }, lookup);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        try receipt.countersign(root, &pq);
+        try context.ensureActive();
+        return pq;
+    }
+
     fn countersignSchemaReceipt(self: *DataServer, a: std.mem.Allocator, receipt: anytype, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, context: antfly.public_api.operation.RequestContext) !void {
         if (!context.schema_validation_authority) return error.Forbidden;
         // Only look up the identity from our own locally issued attestation.
@@ -40588,7 +40606,10 @@ pub const DataServer = struct {
             .parent = if (parent) |cut| .{ .index = cut.index, .hash = cut.hash } else null,
         };
         const peer = host.peerConfigFor(Replica);
+        const apply = self.data_raft_apply orelse return error.BackendRuntimeUnavailable;
+        const projection = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         const donor: Replica.HandoffClient = .{
+            .required_snapshot_prefix = if (linked_storage and projection.snapshot_transfer_configured) @import("../quepaxa/application_snapshot.zig").Snapshot.protected_native_magic else null,
             .group = group,
             .epoch = plan.predecessor_epoch,
             .donor = donor_member.node_id,
@@ -40633,8 +40654,6 @@ pub const DataServer = struct {
             try old.applySealedCut(ready, request);
         }
         const table_host = try host.bind(registration.node_id, catalog);
-        const apply = self.data_raft_apply orelse return error.BackendRuntimeUnavailable;
-        const projection = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         try fs_paths.createDirPathPortable(host.io, group_dir);
         var staging_admission = try projection.beginStagedGroup(group);
         defer staging_admission.deinit();
