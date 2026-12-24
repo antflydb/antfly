@@ -41102,6 +41102,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                         }
                     }
                 }
+                // The standalone tail below waits on command buffers of its
+                // own, and its input is not computed until the frame runs.
+                return null;
             }
         }
         return metal_runtime.decoderRuntimeApplyRmsNormLinearArgmax(self.provider_impl, .{

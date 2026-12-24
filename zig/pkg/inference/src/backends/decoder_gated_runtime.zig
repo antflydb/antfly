@@ -6784,27 +6784,36 @@ fn forwardPrefillPreparedTail(
     errdefer cb.free(last_hidden);
     cb.free(final_hidden);
     owns_final_hidden = false;
+    var greedy_token_id: ?i64 = null;
+    const suppressed = gpt_config.suppressTokenIds();
+    const greedy_tail: ?ops.DecoderRuntimeApplyRmsNormLinearArgmaxRequest = if (options.prefer_greedy_token and (gpt_config.final_logit_softcapping <= 0 or suppressed.len == 0)) .{
+        .input = last_hidden,
+        .norm_slot = finalNormSlot(configured_layer_count),
+        .linear_slot = finalLmHeadSlot(configured_layer_count),
+        .hidden_size = gpt_config.hidden_size,
+        .eps = gpt_config.norm_eps,
+        .out_dim = gpt_config.vocab_size,
+        .suppress_token_ids = suppressed,
+    } else null;
     const frame_finish_started_at = monotonicNowNs();
+    // A frame planned with its tail takes the first token's norm, LM-head and
+    // argmax into the prefill's own command buffer and completes it. Asked
+    // after the frame instead, the tail costs command buffers of its own with
+    // the device idle between them.
+    if (decoder_frame_active) if (greedy_tail) |*tail| {
+        if (try cb.decoderRuntimeApplyRmsNormLinearArgmax(tail)) |token_id| {
+            greedy_token_id = @intCast(token_id);
+            decoder_frame_active = false;
+        }
+    };
     try completeDecoderRuntimeFrame(cb, &decoder_frame_active);
     const frame_finish_finished_at = monotonicNowNs();
     if (frame_finish_finished_at > frame_finish_started_at) {
         timing_stats.prefill_frame_finish_nanos += frame_finish_finished_at - frame_finish_started_at;
     }
-    var greedy_token_id: ?i64 = null;
-    const suppressed = gpt_config.suppressTokenIds();
-    if (options.prefer_greedy_token and (gpt_config.final_logit_softcapping <= 0 or suppressed.len == 0)) {
-        if (try cb.decoderRuntimeApplyRmsNormLinearArgmax(&.{
-            .input = last_hidden,
-            .norm_slot = finalNormSlot(configured_layer_count),
-            .linear_slot = finalLmHeadSlot(configured_layer_count),
-            .hidden_size = gpt_config.hidden_size,
-            .eps = gpt_config.norm_eps,
-            .out_dim = gpt_config.vocab_size,
-            .suppress_token_ids = suppressed,
-        })) |token_id| {
-            greedy_token_id = @intCast(token_id);
-        }
-    }
+    if (greedy_token_id == null) if (greedy_tail) |*tail| {
+        if (try cb.decoderRuntimeApplyRmsNormLinearArgmax(tail)) |token_id| greedy_token_id = @intCast(token_id);
+    };
     return .{
         .final_hidden = last_hidden,
         .final_norm_slot = finalNormSlot(configured_layer_count),
