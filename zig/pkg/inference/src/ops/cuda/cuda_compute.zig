@@ -5218,6 +5218,12 @@ pub const CudaCompute = struct {
     /// pack. `ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES=0` restores both copies
     /// and the vendor GEMM.
     q4_0_i8_tiles: bool = true,
+    /// A4B packets below this many rows keep the Q4_0 tensor-core kernel
+    /// and its pack (787 MiB): on 16 short prompts it follows llama.cpp for
+    /// 64 tokens on 10 where the tiles do on 6, at 87 against 75 ms for 35
+    /// tokens. `ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS=2` takes the
+    /// tiles everywhere and builds no pack.
+    q4_0_i8_tiles_a4b_min_rows: usize = 128,
     /// Short Q4_0 tensor-core packets decode the GGUF blocks in registers
     /// (`tryQ4_0K16Tiles`) instead of staging them a tile at a time.
     q4_0_k16_tiles: bool = true,
@@ -7438,7 +7444,8 @@ pub const CudaCompute = struct {
             .q4_route_census_enabled = cudaQ4RouteCensusEnabled(),
             .bf16_mirror_row_selector = Bf16MirrorRowSelector.resolve(),
             .q4_0_k16_tiles = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_K16_TILES", true),
-            .q4_0_i8_tiles = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q4_0_I8_TILES", true),
+            .q4_0_i8_tiles = @import("../../execution/gemma4_native_plan.zig").quantizedProjections(),
+            .q4_0_i8_tiles_a4b_min_rows = @max(@as(usize, 2), platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_A4B_Q4_0_I8_TILES_MIN_ROWS") orelse 128),
             .ple_gate_tensor_core_min_rows = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PLE_GATE_TENSOR_CORE_MIN_ROWS") orelse 128,
             .cublaslt_bf16_tuning_profile = cublaslt_bf16_tuning_profile,
             .sm89_q4_0_ggml_q8_1_gate = sm89_q4_0_ggml_q8_1_gate,
@@ -9104,7 +9111,7 @@ pub const CudaCompute = struct {
             if (!isQ4_0TcHmmaShape(in_dim, out_dim)) return null;
             // The int8 activation tiles take every multi-row packet of a
             // weight in their contract, from the same resident bytes.
-            if (q4_0I8TilesModel(self) and dense_q4_0_i8_tiles_mod.accepts(2, in_dim, out_dim, raw_device)) return null;
+            if (q4_0I8TilesModel(self) and q4_0I8TilesMinRows(self) == 2 and dense_q4_0_i8_tiles_mod.accepts(2, in_dim, out_dim, raw_device)) return null;
             // The raw-layout kernel consumes the original resident bytes.
             // Keep the packed compatibility route when its optional symbol is absent.
             if (self.gemma4.raw_q4_prefill) return null;
@@ -25362,11 +25369,15 @@ fn q4_0I8TilesModel(self: *const CudaCompute) bool {
         (self.gemma4.native_plan != null or self.gemma4.a4b_inference != null);
 }
 
+fn q4_0I8TilesMinRows(self: *const CudaCompute) usize {
+    return if (self.gemma4.a4b_inference != null) self.q4_0_i8_tiles_a4b_min_rows else 2;
+}
+
 /// A decode cohort keeps its singleton quantized kernels; every other
 /// packet of two or more rows over a Q4_0 weight in the tiles' contract
 /// takes them.
 fn q4_0I8TilesEligible(self: *const CudaCompute, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) bool {
-    if (!q4_0I8TilesModel(self) or rows < 2 or self.cooperative_decode_rows != 0 or self.kernels.attention_match_repeat) return false;
+    if (!q4_0I8TilesModel(self) or rows < q4_0I8TilesMinRows(self) or self.cooperative_decode_rows != 0 or self.kernels.attention_match_repeat) return false;
     if (!isKnownQuant(weight, .Q4_0) or weight.elem_count != (std.math.mul(usize, in_dim, out_dim) catch return false)) return false;
     return dense_q4_0_i8_tiles_mod.accepts(rows, in_dim, out_dim, weight.buffer);
 }
