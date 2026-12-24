@@ -397,6 +397,7 @@ pub const VTable = struct {
     waitForCurrentSyncLevelWithCancellation: *const fn (self: *DB, sync_level: types.SyncLevel, cancellation: types.CancellationToken) Outcome(void),
     refreshGraphMetric: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8) Outcome(types.GraphMetricStatus),
     rebuildGraphMetric: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8) Outcome(types.GraphMetricStatus),
+    applyGraphMetricControl: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8, control: types.GraphMetricControl) Outcome(types.GraphMetricStatus),
     pauseGraphMetricMaintenance: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8) Outcome(types.GraphMetricStatus),
     resumeGraphMetricMaintenance: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8) Outcome(types.GraphMetricStatus),
     ensureGraphMetricPlannedBuild: *const fn (self: *DB, alloc: std.mem.Allocator, index_name: []const u8, metric_name: []const u8, target_generation: u64) Outcome(types.GraphMetricStatus),

@@ -233,7 +233,7 @@ pub const Dispatch = struct { next_template: u32, complete: bool };
 
 const retry_round_key = "\x00\x00__artifact_publication__:retry-round";
 
-fn retryRoundState(txn: anytype, authority: publication.Authority) !?struct { number: u64, started_ns: u64 } {
+pub fn retryRoundState(txn: anytype, authority: publication.Authority) !?struct { number: u64, started_ns: u64 } {
     const raw = txn.get(retry_round_key) catch |err| if (err == error.NotFound) return null else return err;
     if (raw.len != 84 or !std.mem.eql(u8, raw[0..4], "ARR2")) return error.ArtifactCatalogCorrupt;
     var digest: [32]u8 = undefined;

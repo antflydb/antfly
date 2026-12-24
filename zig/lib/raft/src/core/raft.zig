@@ -175,6 +175,9 @@ pub const Raft = struct {
     snapshot_in_progress: bool = false,
     next_snapshot_attempt_generation: u64 = 1,
     uncommitted_size: usize = 0,
+    // The election no-op commits the inherited prefix, including entries
+    // acknowledged by the previous leader before its commit reached us.
+    leader_start_index: types.Index = 0,
     read_sequence: u64 = 0,
     pending_reads: std.ArrayListUnmanaged(PendingRead) = .empty,
     read_states: std.ArrayListUnmanaged(types.ReadState) = .empty,
@@ -605,7 +608,8 @@ pub const Raft = struct {
             }
             return;
         }
-        if (self.cfg.read_only_option == .lease_based) {
+        const established = self.log.committed >= self.leader_start_index;
+        if (established and self.cfg.read_only_option == .lease_based) {
             if (requester == self.cfg.id) {
                 try self.enqueueReadState(self.log.committed, rctx);
             } else {
@@ -625,21 +629,25 @@ pub const Raft = struct {
             .term = self.hard_state.current_term,
             .sequence = self.read_sequence,
         };
-        var pending = PendingRead{
-            .index = self.log.committed,
-            .requester = requester,
-            .context = try self.alloc.dupe(u8, rctx),
-            .read_context = read_context,
-            .acks = try self.alloc.alloc(bool, self.peers.len),
+        // Before the first commit even a valid lease cannot establish the
+        // previous term's committed prefix. Queue those reads for a fresh
+        // quorum heartbeat once the election entry has committed.
+        try self.pending_reads.ensureUnusedCapacity(self.alloc, 1);
+        const context = try self.alloc.dupe(u8, rctx);
+        const acks = self.alloc.alloc(bool, self.peers.len) catch |err| {
+            self.alloc.free(context);
+            return err;
         };
-        errdefer pending.deinit(self.alloc);
-        @memset(pending.acks, false);
-        if (peerIndex(self.peers, self.cfg.id)) |self_idx| pending.acks[self_idx] = true;
-
-        try self.pending_reads.append(self.alloc, pending);
-        var encoded_context: [encoded_read_context_len]u8 = undefined;
-        encodeReadContext(&encoded_context, read_context);
-        try self.bcastHeartbeatWithContext(&encoded_context);
+        @memset(acks, false);
+        if (peerIndex(self.peers, self.cfg.id)) |self_idx| acks[self_idx] = true;
+        self.pending_reads.appendAssumeCapacity(.{
+            .index = @max(self.log.committed, self.leader_start_index),
+            .requester = requester,
+            .context = context,
+            .read_context = read_context,
+            .acks = acks,
+        });
+        if (established) try self.bcastHeartbeat();
     }
 
     pub fn proposeConfChange(self: *Raft, conf_change: types.ConfChange) !void {
@@ -1007,7 +1015,11 @@ pub const Raft = struct {
         }
 
         self.trace(.become_leader, null);
-        _ = try self.appendLocalEntry(&.{});
+        self.leader_start_index = self.appendLocalEntry(&.{}) catch |err| {
+            // Never expose an old term's read floor after a failed election append.
+            self.becomeFollower(self.hard_state.current_term, null);
+            return err;
+        };
         _ = self.maybeCommit();
         try self.bcastAppend();
     }
@@ -1146,8 +1158,10 @@ pub const Raft = struct {
         self.progress[idx].match_index = msg.log_index;
         self.progress[idx].next_index = if (was_probe) msg.log_index + 1 else @max(self.progress[idx].next_index, msg.log_index + 1);
         self.progress[idx].probe_sent = false;
+        const waiting_reads = self.pending_reads.items.len != 0 and self.log.committed < self.leader_start_index;
         if (self.maybeCommit()) {
             try self.bcastAppend();
+            if (waiting_reads) try self.bcastHeartbeat();
         } else if (was_probe or self.progress[idx].next_index <= self.log.lastIndex()) {
             try self.sendAppend(msg.from);
         }
@@ -1424,7 +1438,7 @@ pub const Raft = struct {
     }
 
     fn bcastHeartbeat(self: *Raft) !void {
-        if (self.pending_reads.items.len > 0) {
+        if (self.pending_reads.items.len > 0 and self.log.committed >= self.leader_start_index) {
             var encoded_context: [encoded_read_context_len]u8 = undefined;
             encodeReadContext(&encoded_context, self.pending_reads.items[self.pending_reads.items.len - 1].read_context);
             try self.bcastHeartbeatWithContext(&encoded_context);
@@ -1943,6 +1957,7 @@ pub const Raft = struct {
     }
 
     fn handleReadAck(self: *Raft, from: types.NodeId, context: []const u8) !void {
+        if (self.log.committed < self.leader_start_index) return;
         const read_context = decodeReadContext(context) orelse return;
         if (read_context.term != self.hard_state.current_term) return;
         for (self.pending_reads.items, 0..) |*pending_read, i| {

@@ -90,9 +90,26 @@ const Status = struct { catalog: []const u8, progress: ?[]const u8, owner: [32]u
 fn readStatus(alloc: Allocator, reader: reads.TableReadSource, table: []const u8, start: []const u8, control: Control, include_catalog: bool) !std.json.Parsed(Status) {
     try control.ensureActive();
     const request_json = if (include_catalog) "{\"kind\":\"retirement\",\"mode\":\"status\"}" else "{\"kind\":\"retirement\",\"mode\":\"status\",\"include_catalog\":false}";
-    var response = (try reader.lookup(alloc, table, start, .{ .relational_integrity_jobs_json = request_json, .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation }, .read_index)) orelse return error.IntegrityCatalogUnavailable;
+    var response = (try reader.lookup(alloc, table, start, .{ .relational_integrity_jobs_json = request_json, .execution_deadline_ns = control.deadline_ns, .execution_io = control.deadline_io, .cancellation = control.cancellation }, .read_index)) orelse return error.IntegrityCatalogUnavailable;
     defer response.deinit(alloc);
     return std.json.parseFromSlice(Status, alloc, response.json, .{ .allocate = .alloc_always });
+}
+
+// Only admission may refresh this read. Background progress checks have
+// their own per-tick read budget and must yield to the next tick.
+fn admissionStatus(alloc: Allocator, reader: reads.TableReadSource, table: []const u8, start: []const u8, control: Control) !std.json.Parsed(Status) {
+    const time = @import("antfly_platform").time;
+    for (0..4) |attempt| {
+        return readStatus(alloc, reader, table, start, control, true) catch |err| {
+            if (err != error.StorageBusy and err != error.GenerationTransitionActive and planner.preparationError(err) != error.IntegrityCatalogUnavailable) return err;
+            if (attempt == 3) return err;
+            const delay_ms = @as(u32, 10) << @intCast(attempt);
+            if (try control.remainingTimeoutMs()) |remaining| if (remaining <= delay_ms) return err;
+            time.sleepNs(delay_ms * std.time.ns_per_ms);
+            continue;
+        };
+    }
+    unreachable;
 }
 
 pub const Replacement = struct {
@@ -140,7 +157,7 @@ pub fn beginControlled(alloc: Allocator, reader: reads.TableReadSource, tables: 
         }
     }.less);
     if (owners.items.len == 0 or owners.items.len > 4096) return error.TopologyChanged;
-    const first = try readStatus(owned, reader, table.name, owners.items[0].start, control, true);
+    const first = try admissionStatus(owned, reader, table.name, owners.items[0].start, control);
     const catalog = try catalog_mod.decode(owned, first.value.catalog);
     if (!std.mem.eql(u8, &catalog.incarnation, &(try catalog_mod.incarnationFromTableId(table.table_id))) or target_runtime.version != std.math.add(u32, catalog.schema_version, 1) catch return error.PreparedGenerationChanged) return error.PreparedGenerationChanged;
     for (definitions) |definition| {
@@ -302,6 +319,8 @@ fn setFailure(alloc: Allocator, table: records.TableRecord, failure: []const u8)
     errdefer arena.deinit();
     var job = try metadata.parse(arena.allocator(), table.relational_retirement_json);
     if (failure.len == 0 and job.value.failure.len == 0) return error.InvalidConstraintRetirement;
+    if (failure.len == 0)
+        job.value.retry_generation = std.math.add(u64, job.value.retry_generation, 1) catch return error.InvalidConstraintRetirement;
     job.value.failure = failure;
     var replacement = table;
     replacement.relational_retirement_json = try std.json.Stringify.valueAlloc(arena.allocator(), job.value, .{});
@@ -646,9 +665,14 @@ fn testRetirementDrain(pressure: RetirementPressure) !void {
             const before = (try db.core.getStoreValue(alloc, native.key)).?;
             defer alloc.free(before);
             // A paused job does no storage work. Administrative retry only
-            // clears the diagnostic, retaining its exact owner continuation.
+            // changes the attempt, retaining its exact owner continuation.
             try std.testing.expect(try runPage(alloc, reader, writer, &tables, tables[0], "") == null);
             const update = try retry(alloc, tables[0]);
+            var resumed = try metadata.parse(alloc, update.table.relational_retirement_json);
+            defer resumed.deinit();
+            try std.testing.expectEqual(state.value.retry_generation + 1, resumed.value.retry_generation);
+            try std.testing.expectEqual(state.value.verified_owners, resumed.value.verified_owners);
+            try std.testing.expect(!try metadata.transitionAllowed(alloc, update.table, tables[0]));
             try std.testing.expect(try metadata.transitionAllowed(alloc, tables[0], update.table));
             tables[0] = update.table;
             try owned_updates.append(alloc, update);
@@ -692,4 +716,51 @@ fn testRetirementDrain(pressure: RetirementPressure) !void {
     defer completed.deinit();
     try std.testing.expectEqualStrings("", completed.table.relational_retirement_json);
     try std.testing.expect(try metadata.transitionAllowed(alloc, migrated, completed.table));
+}
+
+test "distributed txn retirement retries only transient admission reads under one deadline" {
+    const types = @import("antfly_local_sources").storage_db_types;
+    const Consistency = @import("../raft/read_gate.zig").ReadConsistency;
+    const Fixture = struct {
+        calls: usize = 0,
+        deadline: u64,
+        failure: anyerror = error.StorageBusy,
+        fail_until: usize = 1,
+
+        fn lookup(ptr: *anyopaque, a: Allocator, _: []const u8, key: []const u8, options: types.LookupOptions, consistency: Consistency) !?reads.LookupResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqual(.read_index, consistency);
+            try std.testing.expectEqualStrings("owner", key);
+            try std.testing.expectEqual(self.deadline, options.execution_deadline_ns.?);
+            if (self.calls <= self.fail_until) return self.failure;
+            const value: Status = .{ .catalog = "catalog", .progress = null, .owner = @splat(0), .range_start = "owner", .range_end = "" };
+            return .{ .json = try std.json.Stringify.valueAlloc(a, value, .{}), .version = 0 };
+        }
+        fn scan(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8, _: types.ScanOptions, _: Consistency) !?reads.ScanResponse {
+            return error.UnexpectedCall;
+        }
+        fn query(_: *anyopaque, _: Allocator, _: []const u8, _: types.SearchRequest, _: Consistency) !?@import("antfly_local_sources").api_query_response.QueryResponse {
+            return error.UnexpectedCall;
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{ .deadline = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s };
+    const reader: reads.TableReadSource = .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .scan = Fixture.scan, .query = Fixture.query } };
+    const control: Control = .{ .deadline_ns = fixture.deadline };
+    var result = try admissionStatus(a, reader, "rows", "owner", control);
+    defer result.deinit();
+    try std.testing.expectEqualStrings("catalog", result.value.catalog);
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    fixture.calls = 0;
+    fixture.failure = error.PreparedGenerationChanged;
+    try std.testing.expectError(error.PreparedGenerationChanged, admissionStatus(a, reader, "rows", "owner", control));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture.calls = 0;
+    fixture.failure = error.GroupLeaderUnavailable;
+    fixture.fail_until = 10;
+    try std.testing.expectError(error.GroupLeaderUnavailable, admissionStatus(a, reader, "rows", "owner", control));
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
+    try std.testing.expectError(error.DeadlineExceeded, admissionStatus(a, reader, "rows", "owner", .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
 }

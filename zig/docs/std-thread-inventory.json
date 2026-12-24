@@ -813,31 +813,31 @@
       "source": "const thread = try std.Thread.spawn(.{}, ReplicationThread.run, .{&replication_thread});"
     },
     {
-      "file": "zig/pkg/antfly/src/data/storage/raft_apply_store.zig",
+      "file": "zig/pkg/antfly/src/data/storage/apply_store.zig",
       "line": 3098,
       "category": "test/helper",
       "source": "const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});"
     },
     {
-      "file": "zig/pkg/antfly/src/data/storage/raft_apply_store.zig",
+      "file": "zig/pkg/antfly/src/data/storage/apply_store.zig",
       "line": 3159,
       "category": "test/helper",
       "source": "const first_thread = try std.Thread.spawn(.{}, Worker.run, .{&first});"
     },
     {
-      "file": "zig/pkg/antfly/src/data/storage/raft_apply_store.zig",
+      "file": "zig/pkg/antfly/src/data/storage/apply_store.zig",
       "line": 3160,
       "category": "test/helper",
       "source": "const second_thread = try std.Thread.spawn(.{}, Worker.run, .{&second});"
     },
     {
-      "file": "zig/pkg/antfly/src/data/storage/raft_apply_store.zig",
+      "file": "zig/pkg/antfly/src/data/storage/apply_store.zig",
       "line": 4282,
       "category": "test/helper",
       "source": "var install_thread = try std.Thread.spawn(.{}, InstallContext.run, .{&install_ctx});"
     },
     {
-      "file": "zig/pkg/antfly/src/data/storage/raft_apply_store.zig",
+      "file": "zig/pkg/antfly/src/data/storage/apply_store.zig",
       "line": 4307,
       "category": "test/helper",
       "source": "var read_thread = try std.Thread.spawn(.{}, ReadContext.run, .{&read_ctx});"
@@ -1023,13 +1023,13 @@
       "source": "var internal_thread = std.Thread.spawn("
     },
     {
-      "file": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+      "file": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
       "line": 12892,
       "category": "test/helper",
       "source": "var dispatch_thread = try std.Thread.spawn(.{}, Dispatch.run, .{&dispatch});"
     },
     {
-      "file": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+      "file": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
       "line": 12905,
       "category": "test/helper",
       "source": "var detach_thread = try std.Thread.spawn(.{}, Detach.run, .{&detach});"

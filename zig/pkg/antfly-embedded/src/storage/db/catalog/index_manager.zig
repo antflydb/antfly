@@ -8484,6 +8484,23 @@ pub const IndexManager = struct {
         return self.failed_index_loads.count() > 0;
     }
 
+    /// An isolated restore cannot publish a partially loaded catalog. Only
+    /// capacity failures are safe to defer without operator intervention.
+    pub fn requireRestoreIndexLoads(self: *IndexManager) !void {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        if (self.failed_index_loads.count() == 0) return;
+        var failures = self.failed_index_loads.valueIterator();
+        while (failures.next()) |failure| {
+            if (!std.mem.eql(u8, failure.err_name, @errorName(error.ResourceBudgetExceeded)) and
+                !std.mem.eql(u8, failure.err_name, @errorName(error.CapacityUnavailable)) and
+                !std.mem.eql(u8, failure.err_name, @errorName(error.CapacityObservationStale)) and
+                !std.mem.eql(u8, failure.err_name, @errorName(error.NoSpaceLeft)))
+                return error.RestoreIndexAvailabilityIncomplete;
+        }
+        return error.ResourceBudgetExceeded;
+    }
+
     pub fn firstFailedIndexLoadName(self: *IndexManager, alloc: Allocator) !?[]u8 {
         self.catalog_mutex.lockShared();
         defer self.catalog_mutex.unlockShared();
@@ -10956,6 +10973,70 @@ pub const IndexManager = struct {
         catalog_owned = false;
         apply_owned = false;
         return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .seal = seal, .checkpoint = checkpoint };
+    }
+
+    pub const DenseProjectionGuard = struct {
+        alloc: Allocator,
+        apply_guard: ManagedIndexApplyGuard,
+        snapshot: *apply_state.ProjectionSnapshot,
+        admission_key: []u8,
+        index_name: []const u8,
+        root: u128,
+        generation: u64,
+        checkpoint: apply_state.ProjectionCheckpoint,
+
+        pub fn deinit(self: *@This()) void {
+            self.alloc.free(self.admission_key);
+            self.apply_guard.unlock();
+            self.* = undefined;
+        }
+
+        pub fn requireCurrent(self: *const @This(), txn: anytype) !void {
+            try self.snapshot.requireCurrent(txn);
+            if (self.apply_guard.manager.artifact_projection_root != self.root) return error.EnrichmentSourceChanged;
+            _ = txn.get(self.admission_key) catch |err| if (err == error.NotFound) return else return err;
+            return error.EnrichmentSourceChanged;
+        }
+    };
+
+    /// The replay sidecar and the physical, query-visible generation must
+    /// agree. Never grant a certificate from a mutable vector count alone.
+    /// Hold both leases through the evidence commit, as for full text.
+    pub fn tryValidateDenseProjection(self: *IndexManager, alloc: Allocator, snapshot: *apply_state.ProjectionSnapshot, index_name: []const u8, expected_generation: u64) !?DenseProjectionGuard {
+        if (self.artifact_projection_root == 0 or !self.catalog_mutex.tryLockShared()) return null;
+        var catalog_owned = true;
+        defer if (catalog_owned) self.catalog_mutex.unlockShared();
+        const entry = self.denseIndex(index_name) orelse return null;
+        if (coverageGenerationForConfig(entry.config) != expected_generation or entry.index.leann != null) return null;
+        if (self.repair_unavailable_indexes.get(index_name)) |slot| if (slot.retained()) return null;
+        if (!self.managed_admission_mutex.tryLock()) return null;
+        const pending = self.managed_admission_indexes.contains(index_name);
+        self.managed_admission_mutex.unlock();
+        if (pending or !entry.apply_mutex.tryLock()) return null;
+        var apply_owned = true;
+        defer if (apply_owned) entry.apply_mutex.unlock();
+        var checkpoint = snapshot.get(index_name) orelse return null;
+        if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(entry.config)) return null;
+        const physical = denseProjectionCheckpointMetadataForEntry(entry) orelse return null;
+        if (physical.status != .clean or physical.config_hash != checkpoint.config_hash or
+            physical.generation != checkpoint.generation or physical.applied_sequence < checkpoint.applied_sequence) return null;
+        if (entry.index.experimentalPostingWalAuthoritative()) {
+            const serving = entry.index.nativeServingSnapshot() orelse return null;
+            // Native posting WAL commits advance independently of the count
+            // sidecar. Its count describes only its own sequence.
+            if (serving.source_sequence != physical.applied_sequence) return null;
+            if (physical.applied_sequence > checkpoint.applied_sequence) checkpoint = physical;
+            if (checkpoint.published_count) |published| if (serving.active_count != published) return null;
+        } else if (!entry.hasValidatedServingCertificate(checkpoint)) return null;
+        const path = try std.fmt.allocPrint(alloc, "{s}/indexes/{s}", .{ self.base_path, index_name });
+        defer alloc.free(path);
+        var rebuilding = try self.rebuildState(.dense_vector, path, entry.config).loadWithIo(alloc, self.checkpointIo());
+        defer rebuilding.deinit(alloc);
+        if (rebuilding != .absent) return null;
+        const admission_key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, index_name);
+        catalog_owned = false;
+        apply_owned = false;
+        return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .root = self.artifact_projection_root, .generation = expected_generation, .checkpoint = checkpoint };
     }
 
     pub fn publishFullTextReplaySeal(self: *IndexManager, update: apply_state.AppliedSequenceUpdate) !void {
@@ -13684,18 +13765,33 @@ pub const IndexManager = struct {
         try self.addWithOptions(store, cfg, true, admission, old, prepared);
     }
 
-    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig) !void {
+    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig, opening_projection: bool) !bool {
         for (graph.edge_type_configs) |edge| {
             if (edge.topology == .dag) break;
-        } else return;
+        } else return false;
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
         var read = try runtime_store.store.beginRead();
         defer read.abort();
         if (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) |namespace| {
-            if (@import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
-                return;
+            const binding = @import("../artifact_publication.zig").LocalDagBinding;
+            const encoded = @import("../online_source_contract.zig").namespaceBytes(namespace);
+            if (binding.requireDeclaredForProducer(self.alloc, &read, encoded, cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
+                return false;
             } else |err| if (err != error.GraphConstraintNotReady) return err;
+            if (opening_projection) {
+                const raw = read.get(index_catalog_key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+                const configs = try deserializeCatalog(self.alloc, raw);
+                defer {
+                    for (configs) |*entry| entry.deinit(self.alloc);
+                    self.alloc.free(configs);
+                }
+                for (configs) |entry| {
+                    if (entry.kind == .graph and coverageGenerationForConfig(entry) == coverageGenerationForConfig(cfg) and
+                        std.mem.eql(u8, entry.name, cfg.name) and std.mem.eql(u8, entry.config_json, cfg.config_json))
+                        return binding.requirePublishedProjection(self.alloc, &read, encoded, cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+                }
+            }
         }
         // Hosted admission can wait for its metadata activation job. A native
         // owner without a certificate has no such job to retry.
@@ -13736,7 +13832,7 @@ pub const IndexManager = struct {
         errdefer self.truncateResolvers(resolver_checkpoint);
         var stored = try indexConfigWithCoverageGeneration(self.alloc, self.io, cfg);
         errdefer stored.deinit(self.alloc);
-        try self.requireGraphAdmission(store, stored, validated);
+        _ = try self.requireGraphAdmission(store, stored, validated, false);
         try self.stageGraphReplacementResolvers(old, stored, pending.value);
         const needs_producer_replay = validated.artifact_sources.len > 0 or for (self.resolvers.items[resolver_checkpoint..]) |resolver| {
             if (self.getEnrichmentByName(resolver.source_artifact) != null) break true;
@@ -15788,21 +15884,21 @@ pub const IndexManager = struct {
                 defer self.alloc.free(index_name);
                 const prefix = try denseIndexMetadataPrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .derived_coverage);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .derived_coverage, null);
             },
             .derived_coverage => {
                 const index_name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
                 defer self.alloc.free(index_name);
                 const prefix = try internal_keys.derivedCoverageOutcomePrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .finalization);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .finalization, null);
             },
             .graph_global_contenders => {
                 const index_name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
                 defer self.alloc.free(index_name);
                 const prefix = try internal_keys.graphGlobalEdgeContenderIndexPrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .dense_metadata);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .dense_metadata, raw);
             },
             .algebraic_canonical_facts => return try self.drainGeneratedArtifactCleanupAlgebraicPage(store, key, record, .canonical, .facts, .algebraic_canonical_tuples),
             .algebraic_canonical_tuples => return try self.drainGeneratedArtifactCleanupAlgebraicPage(store, key, record, .canonical, .tuples, .algebraic_canonical_dictionary),
@@ -15829,6 +15925,7 @@ pub const IndexManager = struct {
         defer if (upper_owned) |upper| self.alloc.free(upper);
         const graph_index_name = if (cleanup_graph) try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key) else null;
         defer if (graph_index_name) |name| self.alloc.free(name);
+        const authority_before_scan = if (graph_index_name) |name| try store.graphReclamationAuthorityBeforeScan(name, key) else null;
 
         const ScanState = struct {
             manager: *IndexManager,
@@ -15856,11 +15953,7 @@ pub const IndexManager = struct {
                 }
                 if (!should_delete) should_delete = cleanupRecordMatchesEmbedding(state.record, candidate);
                 if (!should_delete) if (state.graph_index_name) |index_name| {
-                    should_delete = internal_keys.matchesGraphEdgeIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphRetirementIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphAssetStateIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphEdgeContenderIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphGlobalEdgeContenderIndexName(candidate, index_name);
+                    should_delete = internal_keys.matchesGraphArtifactIndexName(candidate, index_name);
                 };
                 if (should_delete) try state.deletes.append(state.manager.alloc, try state.manager.alloc.dupe(u8, candidate));
 
@@ -15892,19 +15985,14 @@ pub const IndexManager = struct {
         try delete_keys.ensureTotalCapacity(self.alloc, state.deletes.items.len + 1);
         for (state.deletes.items) |delete_key| delete_keys.appendAssumeCapacity(delete_key);
 
-        if (state.stopped) {
-            const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(record.phase, record, state.last_key.?);
-            defer self.alloc.free(next_value);
-            const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-            try store.putBatch(&writes, delete_keys.items);
-            return .{ .found = true, .completed = false };
-        }
-
-        const next_phase: GeneratedArtifactCleanupPhase = if (cleanup_graph) .graph_global_contenders else .dense_metadata;
-        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, null);
+        const next_phase: GeneratedArtifactCleanupPhase = if (state.stopped) record.phase else if (cleanup_graph) .graph_global_contenders else .dense_metadata;
+        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, state.last_key);
         defer self.alloc.free(next_value);
-        const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-        try store.putBatch(&writes, delete_keys.items);
+        if (cleanup_graph) {
+            try store.reclaimGraphIndexPage(key, raw, authority_before_scan, next_value, delete_keys.items);
+        } else {
+            try store.putBatch(&.{.{ .key = key, .value = next_value }}, delete_keys.items);
+        }
         return .{ .found = true, .completed = false };
     }
 
@@ -15915,7 +16003,13 @@ pub const IndexManager = struct {
         record: GeneratedArtifactCleanupRecord,
         prefix: []const u8,
         next_phase: GeneratedArtifactCleanupPhase,
+        graph_tombstone: ?[]const u8,
     ) !GeneratedArtifactCleanupDrainResult {
+        const authority_before_scan = if (graph_tombstone != null) authority: {
+            const name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
+            defer self.alloc.free(name);
+            break :authority try store.graphReclamationAuthorityBeforeScan(name, key);
+        } else null;
         const rows = try store.scanPrefixPage(
             self.alloc,
             prefix,
@@ -15928,22 +16022,18 @@ pub const IndexManager = struct {
         defer self.alloc.free(delete_keys);
         for (rows, 0..) |row, i| delete_keys[i] = row.key;
 
-        if (rows.len == generated_artifact_cleanup_scan_limit) {
-            const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(record.phase, record, rows[rows.len - 1].key);
-            defer self.alloc.free(next_value);
-            const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-            try store.putBatch(&writes, delete_keys);
-            return .{ .found = true, .completed = false };
-        }
-
-        if (next_phase == .finalization) {
+        const cursor = if (rows.len == generated_artifact_cleanup_scan_limit) rows[rows.len - 1].key else null;
+        if (cursor == null and next_phase == .finalization) {
             if (delete_keys.len != 0) try store.putBatch(&.{}, delete_keys);
             return .{ .found = true, .completed = true };
         }
-        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, null);
+        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(if (cursor != null) record.phase else next_phase, record, cursor);
         defer self.alloc.free(next_value);
-        const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-        try store.putBatch(&writes, delete_keys);
+        if (graph_tombstone) |expected| {
+            try store.reclaimGraphIndexPage(key, expected, authority_before_scan, next_value, delete_keys);
+        } else {
+            try store.putBatch(&.{.{ .key = key, .value = next_value }}, delete_keys);
+        }
         return .{ .found = true, .completed = false };
     }
 
@@ -15995,7 +16085,7 @@ pub const IndexManager = struct {
         defer self.alloc.free(storage_namespace);
         const prefix = try self.algebraicCleanupPrefixAlloc(storage_namespace, family);
         defer self.alloc.free(prefix);
-        return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, next_phase);
+        return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, next_phase, null);
     }
 
     pub fn drainGeneratedArtifactCleanupOutboxPage(self: *IndexManager, store: anytype) !GeneratedArtifactCleanupDrainResult {
@@ -19060,7 +19150,18 @@ pub const IndexManager = struct {
         return true;
     }
 
-    /// Leader only: plans the next record of every replicated LEANN index.
+    pub fn needsReplicatedLeannPlan(self: *IndexManager) bool {
+        if (!self.leann_replication) return false;
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.dense_indexes.items) |*entry| {
+            const store = entry.index.leann orelse continue;
+            if (self.leann_range_pending.load(.acquire) or store.needsReplicatedPlan()) return true;
+        }
+        return false;
+    }
+
+    /// Owner only: plans the next record of every replicated LEANN index.
     /// Each index has at most one record in flight; it is re-planned if the
     /// proposal is lost or the log skips it.
     pub fn planLeannRecords(self: *IndexManager, alloc: Allocator) ![]LeannProposal {
@@ -24225,10 +24326,9 @@ pub const IndexManager = struct {
                 // Bound fanout without forcing a merge-policy walk after every
                 // page. Larger policy batches reduce incremental merge/write
                 // amplification while the target generation is unpublished.
-                try manager.finalizeTextBatchMutations(text_entry, .{
-                    .compact_text = false,
-                    .compact_text_segment_threshold = text_backfill_compact_segment_threshold,
-                }, stats);
+                if (stats.touched() and (stats.deleted_any or text_entry.persistent.snapshot().segments.len >= text_backfill_compact_segment_threshold)) {
+                    try manager.compactTextBackfill(&text_entry.persistent);
+                }
                 try rebuild.updateWithIo(manager.checkpointIo(), last_doc_key);
                 for (docs_buf.items) |doc| {
                     manager.alloc.free(@constCast(doc.key));
@@ -24382,7 +24482,7 @@ pub const IndexManager = struct {
             }
         }
 
-        if (flushed_batches > 0) try self.compactTextIndex(&entry.persistent, activeTextMergePolicy());
+        if (flushed_batches > 0) try self.compactTextBackfill(&entry.persistent);
         if (!saw_visible_doc or flushed_batches > 0) try rebuild_state.clearWithIo(self.checkpointIo());
         if (flushed_batches > 0) try entry.persistent.checkpointLsmWalAfterDurableBoundary();
     }
@@ -26649,7 +26749,7 @@ pub const IndexManager = struct {
                 var graph_cfg = try parseGraphConfig(self.alloc, cfg.config_json);
                 var graph_cfg_moved = false;
                 errdefer if (!graph_cfg_moved) graph_cfg.deinit(self.alloc);
-                try self.requireGraphAdmission(store, cfg, graph_cfg);
+                const sealed_donor = try self.requireGraphAdmission(store, cfg, graph_cfg, true);
                 // Fence legacy writers before backfill or any prepared source
                 // can publish the new private expiry accelerator namespace.
                 if (!read_only and graph_cfg.ttl_duration_ns != 0)
@@ -26760,7 +26860,7 @@ pub const IndexManager = struct {
                 }
 
                 if (graphEntryHasContributors(&entry) and !try entry.index.contributionOrderingReady()) {
-                    if (read_only) return error.GraphContributorMigrationRequired;
+                    if (read_only or sealed_donor) return error.GraphContributorMigrationRequired;
                     const ordering_started_ns = nowNs();
                     if (ordered_graph_generation) {
                         try entry.index.publishContributionOrderingReady();
@@ -26831,8 +26931,9 @@ pub const IndexManager = struct {
 
     /// The caller holds catalog_mutex from before opening txn through commit
     /// and publication of the returned reader/envelope stamp.
-    pub fn alignRowDerivedArtifactCatalogNoLock(self: *IndexManager, txn: anytype, expected: @import("../artifact_inventory.zig").Catalogs, configs: []const types.IndexConfig) !CatalogReaderStamp {
-        if (self.count() != configs.len or self.text_indexes.items.len + self.dense_indexes.items.len + self.sparse_indexes.items.len != configs.len or self.resolvers.items.len != 0 or self.failed_index_loads.count() != 0) return error.ArtifactCatalogDrift;
+    pub fn alignLoadedArtifactCatalogNoLock(self: *IndexManager, txn: anytype, expected: @import("../artifact_inventory.zig").Catalogs, configs: []const types.IndexConfig) !CatalogReaderStamp {
+        const supported_count = self.text_indexes.items.len + self.dense_indexes.items.len + self.sparse_indexes.items.len + self.graph_indexes.items.len;
+        if (self.count() != configs.len or supported_count != configs.len or self.resolvers.items.len != 0 or self.failed_index_loads.count() != 0) return error.ArtifactCatalogDrift;
         const desired_encoding: resolver_catalog.CatalogEncoding = if (expected.resolvers.len == 0)
             .{ .minimum_reader_version = 1, .projection_dictionary = false }
         else
@@ -26850,7 +26951,7 @@ pub const IndexManager = struct {
             error.NotFound => null,
             else => return err,
         };
-        // Row-only reconciliation does not own private graph reservations.
+        // Catalog alignment does not own private graph reservations.
         if (reservation != null) return error.ArtifactCatalogDrift;
         if (expected.resolvers.len == 0) {
             if (self.retired_resolvers.items.len != 0) return error.ArtifactCatalogDrift;
@@ -26883,7 +26984,7 @@ pub const IndexManager = struct {
         // Validate every generation before changing even the in-memory order.
         for (configs) |config| {
             var matched = false;
-            inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items }) |entries| {
+            inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items, self.graph_indexes.items }) |entries| {
                 for (entries) |entry| {
                     if (config.kind == entry.config.kind and std.mem.eql(u8, config.name, entry.config.name) and coverageGenerationForConfig(config) == coverageGenerationForConfig(entry.config) and std.mem.eql(u8, config.config_json, entry.config.config_json)) matched = true;
                 }
@@ -26891,7 +26992,7 @@ pub const IndexManager = struct {
             if (!matched) return error.ArtifactCatalogDrift;
         }
         if (reader_version != current_reader) try txn.put(resolver_catalog.minimum_reader_key, try resolver_catalog.readerVersionBytes(reader_version));
-        inline for (.{ &self.text_indexes, &self.dense_indexes, &self.sparse_indexes }, .{ types.IndexKind.full_text, types.IndexKind.dense_vector, types.IndexKind.sparse_vector }) |entries, kind| {
+        inline for (.{ &self.text_indexes, &self.dense_indexes, &self.sparse_indexes, &self.graph_indexes }, .{ types.IndexKind.full_text, types.IndexKind.dense_vector, types.IndexKind.sparse_vector, types.IndexKind.graph }) |entries, kind| {
             var i: usize = 0;
             for (configs) |config| {
                 if (config.kind != kind) continue;
@@ -27521,29 +27622,38 @@ pub const IndexManager = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        const namespace = try @import("../doc_identity.zig").loadNamespaceTxn(&txn);
+        var table: u128 = if (namespace) |value| value.table_id else 0;
+        if (table == 0) {
+            const raw = txn.get(@import("../group_source_mutations.zig").table_identity_key) catch |err| switch (err) {
+                error.NotFound => "",
+                else => return err,
+            };
+            if (raw.len == 48) table = std.mem.readInt(u128, raw[0..16], .big);
+        }
+        var removed_sources: u64 = 0;
         if (txn.get(enrichment_catalog_key)) |previous| {
             const old = try std.json.parseFromSliceLeaky([]enrichment_catalog.EnrichmentConfig, a, previous, .{});
-            const namespace = try @import("../doc_identity.zig").loadNamespaceTxn(&txn);
-            var table: u128 = if (namespace) |value| value.table_id else 0;
-            if (table == 0) {
-                const raw = txn.get(@import("../group_source_mutations.zig").table_identity_key) catch |err| switch (err) {
-                    error.NotFound => "",
-                    else => return err,
-                };
-                if (raw.len == 48) table = std.mem.readInt(u128, raw[0..16], .big);
-            }
-            if (table != 0) for (old) |cfg| {
+            for (old) |cfg| {
                 if (cfg.group_source_json.len == 0) continue;
                 const retained = for (self.enrichments.items) |current| {
                     if (std.mem.eql(u8, current.name, cfg.name) and std.mem.eql(u8, current.group_source_json, cfg.group_source_json)) break true;
                 } else false;
                 if (retained) continue;
+                removed_sources += 1;
+                if (table == 0) continue;
                 const groups = @import("../group_sources.zig");
                 const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
                 try @import("../group_source_baseline.zig").invalidate(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
-            };
+            }
         } else |err| if (err != error.NotFound) return err;
-        try @import("../group_source_retirement.zig").invalidate(a, &txn);
+        try @import("../group_source_retirement.zig").refreshCatalog(a, &txn, removed_sources);
+        if (table != 0) for (self.enrichments.items) |cfg| {
+            if (cfg.group_source_json.len == 0) continue;
+            const groups = @import("../group_sources.zig");
+            const source = try std.json.parseFromSliceLeaky(groups.Config, a, cfg.group_source_json, .{});
+            try @import("../group_source_baseline.zig").pinIncarnation(a, &txn, .{ .table_incarnation = table, .configuration = groups.definitionDigest(cfg.name, source) });
+        };
         try txn.put(enrichment_catalog_key, data);
         const resolvers = try self.serializeResolverDefinitionsForMutation(self.alloc);
         defer self.alloc.free(resolvers);
@@ -27615,6 +27725,17 @@ pub const IndexManager = struct {
     }
 
     const CatalogReaderStamp = struct { reader: u32, format: u32, projection_dictionary: bool };
+
+    /// Read the envelope staged by an ordered writer before it commits.
+    pub fn readCatalogReaderStamp(self: *IndexManager, txn: anytype) !CatalogReaderStamp {
+        const reader = try resolver_catalog.readMinimumReaderVersion(txn, resolver_catalog.supported_reader_version);
+        const data = txn.get(resolver_catalog_key) catch |err| switch (err) {
+            error.NotFound => return .{ .reader = reader, .format = 1, .projection_dictionary = false },
+            else => return err,
+        };
+        const encoding = try resolver_catalog.catalogEncoding(self.alloc, data);
+        return .{ .reader = @max(reader, encoding.minimum_reader_version), .format = encoding.minimum_reader_version, .projection_dictionary = encoding.projection_dictionary };
+    }
 
     /// Publish only after durability, while retaining the catalog publication fence.
     pub fn publishCatalogReaderStamp(self: *IndexManager, stamp: CatalogReaderStamp) void {
@@ -28446,12 +28567,50 @@ pub const IndexManager = struct {
         return false;
     }
 
+    fn compactTextBackfill(self: *IndexManager, index: *persistent_mod.PersistentIndex) !void {
+        try self.compactTextIndexWithAdmission(index, activeTextMergePolicy(), .backfill);
+    }
+
     fn compactTextIndex(self: *IndexManager, index: *persistent_mod.PersistentIndex, policy: merger_mod.MergePolicy) !void {
+        try self.compactTextIndexWithAdmission(index, policy, .strict);
+    }
+
+    fn compactTextIndexWithAdmission(self: *IndexManager, index: *persistent_mod.PersistentIndex, initial_policy: merger_mod.MergePolicy, admission: enum { strict, backfill }) !void {
+        var policy = initial_policy;
         while (true) {
             const snap = index.snapshot();
             const planned = (try text_index_maintenance.planPolicyMergeAlloc(self.alloc, snap, policy)) orelse return;
             defer self.alloc.free(planned);
-            var reservation = try self.reserveTextMergeBuffers(index, snap, planned, .strict);
+            var reservation = self.reserveTextMergeBuffers(index, snap, planned, .strict) catch |err| fallback: {
+                if (err != error.ResourceBudgetExceeded or admission == .strict) return err;
+                // No merge has started. Replan a smaller set under the same
+                // hard limit. Both backfill callers recheck pending work before
+                // publication, so a bounded tail can wait for the scheduler.
+                const width = @max(2, planned.len / 2);
+                if (planned.len > 2 and width < policy.max_merge_at_once) {
+                    policy.max_merge_at_once = @intCast(width);
+                    continue;
+                }
+                if (snap.segments.len <= text_backfill_compact_segment_threshold) return;
+
+                // Tier scoring can prefer two large, similarly sized segments
+                // and skip a much smaller input. Above the unpublished tail
+                // limit we need progress, so allow the same skewed pair as
+                // mandatory repair, still under strict synchronous admission.
+                if (planned.len != 2) return err;
+                const pair = smallestRepairPair(snap);
+                const left = @max(policy.floor_segment_size, snap.segments[pair[0]].data.len());
+                const right = @max(policy.floor_segment_size, snap.segments[pair[1]].data.len());
+                if (left > policy.max_segment_size or right > policy.max_segment_size - left) return err;
+                if (!std.mem.eql(usize, planned, &pair)) {
+                    @memcpy(planned, &pair);
+                    if (self.reserveTextMergeBuffers(index, snap, planned, .strict)) |smaller| {
+                        break :fallback smaller;
+                    } else |failure| if (failure != error.ResourceBudgetExceeded) return failure;
+                }
+                try self.streamBackfillPair(index, snap, pair);
+                continue;
+            };
             defer if (reservation) |*active| active.release();
 
             if (!try text_index_maintenance.applyPlannedMerge(
@@ -28464,6 +28623,37 @@ pub const IndexManager = struct {
                 "compact text index apply merge failed",
             )) return;
         }
+    }
+
+    // An unpublished backfill owns its inputs exclusively. A large term
+    // dictionary can exceed the synchronous estimate even for two inputs.
+    // Enforce the ordinary slice ceiling on live task allocations instead,
+    // including external reader costs during publication. No oversized grant.
+    fn streamBackfillPair(self: *IndexManager, index: *persistent_mod.PersistentIndex, snap: *index_mod.IndexSnapshot, pair: [2]usize) !void {
+        const manager = self.resource_manager orelse return error.ResourceBudgetExceeded;
+        if (!index.supportsFileBackedSegmentArtifacts()) return error.ResourceBudgetExceeded;
+        const limit = manager.sliceStats(.text_merge_buffers).hard_limit_bytes;
+        if (limit < 8 * 1024 * 1024) return error.ResourceBudgetExceeded;
+        const reservation = try manager.reserve(.text_merge_buffers, limit);
+        var task = try self.initTextMergeTask("backfill", index, snap, &pair, reservation);
+        defer task.deinit(self.alloc);
+        var result = try executeTextMergeTask(self.alloc, &task);
+        defer result.deinit(self.alloc);
+        const ids = [2]u64{ task.source[0].id, task.source[1].id };
+        if (result.segments.len != 0) return error.ResourceBudgetExceeded;
+        const external = estimateTextMergePublicationExternalBytes(index, &task, &result) catch |err| return task.deletion_state.allocationError(err);
+        const charge = try task.deletion_state.budget.chargeExternal(external);
+        defer task.deletion_state.budget.releaseExternal(charge);
+        const prepared = result.prepared_segments;
+        result.prepared_segments = &.{};
+        result.prepared_owner = null;
+        const applied = index.replaceSegmentsIfActiveManyPreparedWithDeletesAndScratch(
+            task.mergeAllocator(),
+            &ids,
+            prepared,
+            null,
+        ) catch |err| return task.deletion_state.allocationError(err);
+        if (!applied or index.snapshot().segments.len >= snap.segments.len) return error.ResourceBudgetExceeded;
     }
 
     pub fn beginTextMergeTask(self: *IndexManager) !?TextMergeTask {
@@ -28829,7 +29019,7 @@ pub const IndexManager = struct {
             retire_task = false;
             return error.TextMergePublicationLookupRequired;
         }
-        const publication_external_bytes = estimateTextMergePublicationExternalBytes(entry, task, result) catch |err| {
+        const publication_external_bytes = estimateTextMergePublicationExternalBytes(&entry.persistent, task, result) catch |err| {
             return task.deletion_state.allocationError(err);
         };
         const publication_external_charge = try task.deletion_state.budget.chargeExternal(publication_external_bytes);
@@ -29558,11 +29748,15 @@ pub const IndexManager = struct {
     }
 
     fn copyTextMergeTask(self: *IndexManager, index_name: []const u8, persistent: *persistent_mod.PersistentIndex, snap: *index_mod.IndexSnapshot, planned: []const usize) !TextMergeTask {
+        const reservation = try self.reserveTextMergeBuffers(persistent, snap, planned, .bounded_task);
+        return self.initTextMergeTask(index_name, persistent, snap, planned, reservation);
+    }
+
+    fn initTextMergeTask(self: *IndexManager, index_name: []const u8, persistent: *persistent_mod.PersistentIndex, snap: *index_mod.IndexSnapshot, planned: []const usize, reservation: ?resource_manager_mod.Reservation) !TextMergeTask {
+        var buffer_reservation = reservation;
+        errdefer if (buffer_reservation) |*held| held.release();
         const owned_index_name = try self.alloc.dupe(u8, index_name);
         errdefer self.alloc.free(owned_index_name);
-
-        var buffer_reservation = try self.reserveTextMergeBuffers(persistent, snap, planned, .bounded_task);
-        errdefer if (buffer_reservation) |*reservation| reservation.release();
 
         const deletion_state = try TextMergeDeletionState.create(self.alloc, &buffer_reservation, planned.len);
         deletion_state.preparation_io = self.checkpointIo();
@@ -29680,7 +29874,7 @@ pub const IndexManager = struct {
     }
 
     fn estimateTextMergePublicationExternalBytes(
-        entry: *TextIndex,
+        persistent: *persistent_mod.PersistentIndex,
         task: *const TextMergeTask,
         result: *const TextMergeResult,
     ) !u64 {
@@ -29697,7 +29891,7 @@ pub const IndexManager = struct {
             result.prepared_segments.len
         else
             result.segments.len;
-        const current = entry.persistent.snapshot();
+        const current = persistent.snapshot();
         if (task.source.len > current.segments.len) return error.InvalidSegment;
         const new_segment_count = try addTextMergeEstimate(
             @intCast(current.segments.len - task.source.len),
@@ -40977,10 +41171,26 @@ pub const TextArtifactConsumer = struct {
 
 /// Configurations reconstructible from the local committed document store.
 pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
-    if (config.kind != .full_text) return false;
-    const text = try parseTextConfig(alloc, config.config_json);
-    defer text.deinit(alloc);
-    return text.source_artifact_name == null and text.source_artifact_names.len == 0;
+    return switch (config.kind) {
+        .full_text => blk: {
+            const text = try parseTextConfig(alloc, config.config_json);
+            defer text.deinit(alloc);
+            break :blk text.source_artifact_name == null and text.source_artifact_names.len == 0;
+        },
+        .algebraic => blk: {
+            var parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const algebraic = parsed.value;
+            // A schema-derived path index can be rebuilt from committed rows.
+            // Materializations and adaptive changes have separate ownership.
+            break :blk algebraic.version == 2 and
+                algebraic.table.len != 0 and algebraic.capability_fingerprint.len != 0 and
+                algebraic.joins.len == 0 and algebraic.materializations.len == 0 and
+                algebraic.hll_cardinalities.len == 0 and
+                !algebraic.adaptive.lazy_materialization and !algebraic.adaptive.dematerialization;
+        },
+        else => false,
+    };
 }
 
 fn parseTextConfig(alloc: Allocator, raw: []const u8) !TextConfig {
@@ -49146,6 +49356,8 @@ test "named text generation retains validation epochs and rebuilds only from pro
                 try std.testing.expectEqual(@as(u32, 1), loaded.version);
             }
         };
+        // Keep every allocation site reproducible even when the host can
+        // grow some schema serialization buffers in place.
         try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Faults.run, .{ &store, entry.config, &entry.persistent });
     }
     // Provenance alone cannot stand in for a missing immutable layout.
@@ -51535,7 +51747,7 @@ test "generated artifact cleanup upgrades v2 debt without losing its cursor or o
     }
 }
 
-test "graph retirement durably removes edge artifacts and source state before same-name recreation" {
+test "graph retirement waits for ordered withdrawal before reclaiming artifacts and allowing recreation" {
     const alloc = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
     const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-artifact-remove-outbox");
@@ -51590,8 +51802,67 @@ test "graph retirement durably removes edge artifacts and source state before sa
         .{ .key = unrelated_global_contender_key, .value = "other-global-contender" },
     }, &.{});
 
+    const inventory = @import("../artifact_inventory.zig");
+    const ordered = struct {
+        fn install(a: std.mem.Allocator, s: *docstore_mod.DocStore, previous: ?inventory.Binding) !inventory.Binding {
+            const namespace: [24]u8 = @splat(1);
+            var txn = try s.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("../../source_authority.zig").bind(&txn, .raft, namespace);
+            var catalogs = try inventory.copyCatalogs(a, &txn);
+            defer catalogs.deinit(a);
+            const command = try inventory.desiredCommand(a, &txn, namespace, catalogs, .{
+                .ordered = previous,
+                .applied_index = 0,
+                .local = try inventory.local(&txn),
+                .ready = false,
+            }, 16);
+            try inventory.stageOrdered(a, &txn, command, command.binding.epoch);
+            try txn.commit();
+            return command.binding;
+        }
+    };
+    const active = try ordered.install(alloc, &store, null);
     try std.testing.expect(try manager.remove(&store, cfg.name));
     try std.testing.expectError(error.IndexArtifactCleanupPending, manager.addManaged(&store, cfg, null));
+    try std.testing.expectError(error.IndexArtifactCleanupPending, manager.drainGeneratedArtifactCleanupOutboxPage(&store));
+    try std.testing.expectError(error.RetainedEffectsFenceMismatch, store.delete(edge_key));
+    const withdrawn = try ordered.install(alloc, &store, active);
+    // A follower can receive the successor immediately after withdrawal,
+    // before its first retirement page. Reusing the name at that point
+    // would strand the tombstone under the new publication authority.
+    var successor = cfg;
+    successor.coverage_generation = removed_generation + 1;
+    const encoded = try catalogWithGraphDeclaration(alloc, "", successor);
+    defer alloc.free(encoded);
+    const next = next: {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        const command = try inventory.desiredCommand(alloc, &txn, @splat(1), .{ .indexes = encoded }, .{
+            .ordered = withdrawn,
+            .applied_index = withdrawn.epoch,
+            .local = try inventory.local(&txn),
+            .ready = false,
+        }, 16);
+        try std.testing.expect((try inventory.pendingGraphRetirement(alloc, &txn, command)) != null);
+        break :next command;
+    };
+    const retained = @import("../../retained_effects.zig");
+    const pin: [32]u8 = @splat(2);
+    try store.put(&internal_keys.identity_namespace_key, &@as(retained.Namespace, @splat(1)));
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try retained.admitWithArtifactCapabilities(&txn, @splat(1), 1, pin, retained.default_limit, true, true, true);
+        try txn.commit();
+    }
+    try std.testing.expectError(error.RetainedEffectsFenceMismatch, manager.drainGeneratedArtifactCleanupOutboxPage(&store));
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try retained.release(&txn, @splat(1), 1, pin);
+        try txn.commit();
+    }
     while (true) {
         var result = try manager.drainGeneratedArtifactCleanupOutboxPage(&store);
         defer result.deinit();
@@ -51616,6 +51887,11 @@ test "graph retirement durably removes edge artifacts and source state before sa
     const unrelated_global_contender = try store.get(alloc, unrelated_global_contender_key);
     defer alloc.free(unrelated_global_contender);
     try std.testing.expectEqualStrings("other-global-contender", unrelated_global_contender);
+    {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try std.testing.expect((try inventory.pendingGraphRetirement(alloc, &txn, next)) == null);
+    }
     try manager.addManaged(&store, cfg, null);
 }
 
@@ -51913,6 +52189,24 @@ test "remove status-only malformed dense config drops catalog entry" {
     try std.testing.expect(manager.loadFailure("bad_dense") == null);
     try std.testing.expectEqual(@as(usize, 0), manager.status_only_index_configs.len);
     try std.testing.expectEqual(@as(usize, 0), manager.index_load_states.count());
+}
+
+test "restore index load admission defers only capacity failures" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "restore-capacity");
+    defer cleanupIndexManagerDir(path);
+    var manager = try IndexManager.init(alloc, std.mem.span(path));
+    defer manager.deinit();
+    try manager.requireRestoreIndexLoads();
+    try manager.recordFailedIndexLoad(.{ .name = "budget", .kind = .full_text, .config_json = "{}" }, error.ResourceBudgetExceeded);
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.requireRestoreIndexLoads());
+    try manager.recordFailedIndexLoad(.{ .name = "full", .kind = .full_text, .config_json = "{}" }, error.CapacityUnavailable);
+    try manager.recordFailedIndexLoad(.{ .name = "stale", .kind = .full_text, .config_json = "{}" }, error.CapacityObservationStale);
+    try manager.recordFailedIndexLoad(.{ .name = "disk", .kind = .full_text, .config_json = "{}" }, error.NoSpaceLeft);
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.requireRestoreIndexLoads());
+    try manager.recordFailedIndexLoad(.{ .name = "invalid", .kind = .full_text, .config_json = "{}" }, error.InvalidIndexConfig);
+    try std.testing.expectError(error.RestoreIndexAvailabilityIncomplete, manager.requireRestoreIndexLoads());
 }
 
 test "failed index recovery queues partition actions and retain exact aggregates" {
@@ -55105,7 +55399,7 @@ test "heap-backed text merge reservation covers output and publication working s
         defer result.deinit(alloc);
         var output_bytes: u64 = 0;
         for (result.segments) |segment| output_bytes += segment.len;
-        const publication_bytes = try IndexManager.estimateTextMergePublicationExternalBytes(entry, &task, &result);
+        const publication_bytes = try IndexManager.estimateTextMergePublicationExternalBytes(&entry.persistent, &task, &result);
         try std.testing.expect(publication_bytes > output_bytes);
 
         // Leave one byte less than the complete publication envelope. This is
@@ -56922,6 +57216,154 @@ test "text merge resource manager accounts pending bytes and active buffers" {
     try std.testing.expect((try manager.beginTextMergeTask()) == null);
     resource_stats = resource_manager.snapshot();
     try std.testing.expect(resource_stats.slices[@backingInt(resource_manager_mod.Slice.text_merge_buffers)].hard_limit_rejections > 0);
+}
+
+test "restore index load admission streams a private merge within a smaller live budget" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.text_merge_buffers)] = .{
+        .soft_limit_bytes = 1,
+        .hard_limit_bytes = 8 * 1024 * 1024,
+    };
+    var resource_manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .resource_manager = &resource_manager,
+    });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const index = &manager.textIndexEntry("text").?.persistent;
+    const count = text_backfill_compact_segment_threshold + 1;
+    for (0..count) |i| {
+        var buf: [16]u8 = undefined;
+        _ = try manager.indexTextKernelDocuments("text", &.{.{
+            .id = try std.fmt.bufPrint(&buf, "row{d}", .{i}),
+            .stored_data = "{}",
+            .text_fields = &.{.{ .field_name = "body", .text = "restore" }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextIndex(index, activeTextMergePolicy()));
+    try manager.compactTextBackfill(index);
+    try std.testing.expectEqual(count - 1, index.snapshot().segments.len);
+    try std.testing.expectEqual(count, index.snapshot().liveDocCount());
+    var all = try resource_manager.reserve(.text_merge_buffers, 8 * 1024 * 1024);
+    all.release();
+}
+
+test "restore index load admission merges a smaller skewed pair under the same hard limit" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var resource_manager = resource_manager_mod.ResourceManager.init(.{});
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .resource_manager = &resource_manager,
+    });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const index = &manager.textIndexEntry("text").?.persistent;
+    var body = std.ArrayListUnmanaged(u8).empty;
+    defer body.deinit(alloc);
+    for (0..4096) |n| try body.print(alloc, "word{x} ", .{n});
+    const count = text_backfill_compact_segment_threshold + 1;
+    for (0..count) |i| {
+        var buf: [16]u8 = undefined;
+        _ = try manager.indexTextKernelDocuments("text", &.{.{
+            .id = try std.fmt.bufPrint(&buf, "row{d}", .{i}),
+            .stored_data = "{}",
+            .text_fields = &.{.{ .field_name = "body", .text = if (i == 0) "tiny" else body.items }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    const snap = index.snapshot();
+    try std.testing.expectEqual(count, snap.segments.len);
+    const smallest = IndexManager.smallestRepairPair(snap);
+    var probe = (try manager.reserveTextMergeBuffers(index, snap, &smallest, .strict)).?;
+    const required = probe.bytes;
+    probe.release();
+    const stats = resource_manager.sliceStats(.text_merge_buffers);
+    var pressure = try resource_manager.reserve(.text_merge_buffers, stats.hard_limit_bytes - required);
+    defer pressure.release();
+
+    // The tier policy excludes the tiny input to avoid rewriting an
+    // unbalanced pair. Even its narrowest preferred merge cannot fit.
+    var policy = activeTextMergePolicy();
+    policy.max_merge_at_once = 2;
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextIndex(index, policy));
+    try manager.compactTextBackfill(index);
+    try std.testing.expectEqual(count - 1, index.snapshot().segments.len);
+    try std.testing.expectEqual(count, index.snapshot().liveDocCount());
+}
+
+test "restore index load admission leaves bounded text compaction pending" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.text_merge_buffers)] = .{
+        .soft_limit_bytes = 1,
+        .hard_limit_bytes = 1024 * 1024,
+    };
+    var resource_manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+
+    var manager = try IndexManager.initWithOptions(alloc, path, .{
+        .resource_manager = &resource_manager,
+    });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "text", .kind = .full_text, .config_json = "{}" }});
+    const index = &manager.textIndexEntry("text").?.persistent;
+    for (0..text_backfill_compact_segment_threshold + 1) |i| {
+        if (i == text_backfill_compact_segment_threshold) {
+            try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextIndex(index, activeTextMergePolicy()));
+            try manager.compactTextBackfill(index);
+            try std.testing.expect(try manager.textIndexNeedsMerge(index, activeTextMergePolicy()));
+            try std.testing.expectEqual(i, index.snapshot().liveDocCount());
+        }
+        var buf: [16]u8 = undefined;
+        _ = try manager.indexTextKernelDocuments("text", &.{.{
+            .id = try std.fmt.bufPrint(&buf, "row{d}", .{i}),
+            .stored_data = "{}",
+            .text_fields = &.{.{ .field_name = "body", .text = "restore" }},
+            .doc_ordinal = @intCast(i + 1),
+        }});
+    }
+    try std.testing.expectError(error.ResourceBudgetExceeded, manager.compactTextBackfill(index));
 }
 
 test "text merge resource pressure defers background merges" {

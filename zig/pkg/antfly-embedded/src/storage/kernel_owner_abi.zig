@@ -88,11 +88,11 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 146 carries pre-compute artifact work authority across the owner ABI.
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
-// Version 149 carries cache occupancy and post-ingest trim counters.
-// Version 150 reports physical ownership of the serving vector WAL.
-// Version 151 includes dense map, residency, scratch and allocator counters.
-// Version 152 includes working memory and per-slice live demand.
-pub const abi_version: u32 = 153;
+// Version 149 carries source shard work authority through entity promotion.
+// Version 154 combines source shard work authority with the memory telemetry
+// from the performance branch through version 153, including cache occupancy,
+// serving WAL ownership, per-slice demand, pressure and allocation origins.
+pub const abi_version: u32 = 154;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -137,15 +137,17 @@ pub const WalOpenResult = extern struct {
 
 /// Values 0 and 1 retain the original reposition flag encoding. Older
 /// owners reject unknown modes before appending.
-pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, synced_pair = 3, synced_triple = 4, _ };
+pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, synced_pair = 3, synced_triple = 4, synced_entries = 5, _ };
+pub const wal_append_max_entries = 64;
 
 pub const WalAppendRequest = extern struct {
     version: u32 = abi_version,
     mode: WalAppendMode = .ordinary,
     _reserved0: [3]u8 = @splat(0),
-    // For grouped appends, this is the first frame length in bytes.
-    // A synced_triple prefixes the concatenated frames with a little-endian
-    // u64 containing the second frame length.
+    // Pair and triple use the first frame length. Triple prefixes the
+    // concatenated frames with the second frame length as a little-endian u64.
+    // Synced entries use the frame count and prefix the bytes with one
+    // little-endian u64 length per frame.
     expected_next_lsn: u64 = 1,
     data: BorrowedBytes = .{},
 };
@@ -857,6 +859,7 @@ pub const DataApplyProjectionKind = enum(u32) {
     verify_native_raft_return = 14,
     /// after_sequence=cut, after_key=approved import origin.
     verify_native_raft_import = 15,
+    observe_batch_admission = 16,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.
@@ -1134,6 +1137,8 @@ pub const EntitySinkConfig = extern struct {
     upsert_fn: ?EntityUpsertFn = null,
     upsert_batch_fn: ?EntityUpsertBatchFn = null,
     supports_curation_fn: ?EntitySupportsCurationFn = null,
+    acquire_work_fn: ?*const fn (?*anyopaque, u64, *ArtifactWorkToken) callconv(.c) Status = null,
+    upsert_owned_batch_fn: ?*const fn (?*anyopaque, u64, BorrowedBytes, BorrowedBytes, *const ArtifactWorkToken, ?[*]const EntityUpsert, u64) callconv(.c) Status = null,
 };
 
 pub const PromotionOwnerFn = *const fn (?*anyopaque, u64) callconv(.c) u8;
@@ -1229,8 +1234,8 @@ pub const ArtifactDispatchReceipt = extern struct {
     }
 };
 
-/// Opaque copy of the assignment observed by the server. An all-zero value
-/// signals a shard whose producer follows the existing Raft admission path.
+/// Opaque shard work authority captured by the host before production.
+/// An all-zero value signals that the host supplied no token.
 pub const ArtifactWorkToken = [104]u8;
 pub const ArtifactWorkHooks = extern struct {
     acquire: ?*const fn (?*anyopaque, u64, *ArtifactWorkToken) callconv(.c) Status = null,
@@ -1367,7 +1372,9 @@ pub const OpenRequest = extern struct {
     /// Set when a current descriptor names a graph that could not yet be installed.
     missing_graph_index_out: ?*u8 = null,
     catalog_mode: OwnerCatalogMode = .descriptor,
-    _restore_reserved: [3]u8 = @splat(0),
+    /// This shard derives LEANN graph changes from its ordered log.
+    replicated_leann: u8 = 0,
+    _restore_reserved: [2]u8 = @splat(0),
     target_observer: TargetObserver = .{},
     transaction_recovery: TransactionRecoveryConfig = .{},
     runtime_hooks: RuntimeHooksConfig = .{},
@@ -1744,7 +1751,7 @@ pub const HASeedOperation = enum(u32) {
 /// Private owner discovery is physical metadata, not public catalog routing.
 pub const HiddenRestoreRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { read_bootstrap = 0, capture_snapshot = 1, capture_public_snapshot = 2, read_initial_child = 3, cancel_initial_child_retirement = 4, inspect_native_root = 5, replace_native_empty = 6 },
+    operation: enum(u32) { read_bootstrap = 0, capture_snapshot = 1, capture_public_snapshot = 2, read_initial_child = 3, cancel_initial_child_retirement = 4, inspect_native_root = 5, replace_native_empty = 6, inspect_initial_child_retirement = 7 },
     context: ?*anyopaque = null,
     path: BorrowedBytes = .{},
     table_name: BorrowedBytes = .{},
@@ -3065,6 +3072,7 @@ pub extern fn antfly_storage_wal_open(
 ) callconv(.c) Status;
 
 pub extern fn antfly_storage_wal_close(wal: ?*anyopaque) callconv(.c) void;
+pub extern fn antfly_storage_wal_abandon(wal: ?*anyopaque) callconv(.c) void;
 
 /// Static append admission; does not reserve space or advance the WAL.
 pub extern fn antfly_storage_wal_admit_append_bytes(

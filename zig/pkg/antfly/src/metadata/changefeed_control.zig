@@ -399,6 +399,10 @@ pub const State = struct {
         };
     }
 
+    pub fn requiresPressureProof(self: State, mutation: Mutation) bool {
+        return mutation == .reset and mutation.reset == .quota and self.slot == null and self.phase != .enrolling;
+    }
+
     pub fn needsPressureProbe(self: State, now: u64) bool {
         if (self.slot != null or (self.phase != .streaming and self.phase != .bootstrap) or self.expiryDue(now)) return false;
         const definition = self.definition orelse return false;
@@ -2202,6 +2206,27 @@ pub fn readOnService(svc: anytype, a: A, id: Id, request: anytype) ![]u8 {
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     return store.getChangefeedControl(a, svc.metadata_group_id, id);
 }
+pub fn expireOnService(svc: anytype, store: anytype, a: A, id: Id, now: u64, request: anytype) !void {
+    try request.ensureActive();
+    const bytes = try store.getChangefeedControl(a, svc.metadata_group_id, id);
+    defer a.free(bytes);
+    var parsed = try parse(a, bytes);
+    defer parsed.deinit();
+    const state = parsed.value;
+    if (!state.expiryDue(now)) return;
+    if (!std.mem.eql(u8, &id, &state.id)) return error.ChangefeedCorrupt;
+    const definition = state.definition.?;
+    try mutateOnService(svc, a, .{
+        .id = id,
+        .authority = state.authority,
+        .owner = definition.owner,
+        .authorization = definition.authorization,
+        .expected_revision = state.revision,
+        .expected_epoch = state.epoch,
+        .mutation = .{ .expire = now },
+    }, request);
+}
+
 pub fn mutateOnService(svc: anytype, a: A, write: Write, request: anytype) !void {
     if (write.mutation == .finish_bootstrap) return error.InvalidChangefeed;
     if (comptime @hasDecl(@typeInfo(@TypeOf(svc)).pointer.child, "mutateChangefeedState")) return svc.mutateChangefeedState(a, write, request);
@@ -2223,7 +2248,10 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, request: anytype) !void
     if (predicted.revision == before.value.revision) return;
     const command = try encodeWrite(arena.allocator(), write);
     try request.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_changefeed_control = command });
+    const receipt = if (comptime @hasDecl(@TypeOf(svc.*), "proposeChangefeedControl"))
+        try svc.proposeChangefeedControl(a, before.value, write.mutation, command, request)
+    else
+        try svc.proposeTransitionCommandWithReceipt(.{ .apply_changefeed_control = command });
     svc.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
     const observed_bytes = try store.getChangefeedControl(a, svc.metadata_group_id, write.id);
     defer a.free(observed_bytes);

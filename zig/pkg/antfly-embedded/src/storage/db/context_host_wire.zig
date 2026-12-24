@@ -44,6 +44,10 @@ pub const Op = enum(u32) {
     /// Request: `{"table","envelope","after","limit"}`: the page after key
     /// `after` (exclusive; "" from the start). Response: page.
     scan = 10,
+    /// Response: the host's opaque owner authority for this plan.
+    begin_work = 11,
+    /// Request: an owner authority and the command planned under it.
+    propose_work = 12,
 };
 
 /// A group-local context read (lookup mode `context_read`), routed by key
