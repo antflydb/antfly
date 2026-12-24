@@ -657,9 +657,12 @@ def _require_verifiable_phase(kind, phase):
     )
 
 
-def pin_for_open(plan, checkpoint, *, operator_secret, store, phase=None):
+def pin_for_open(
+    plan, checkpoint, *, operator_secret, store, phase=None, cancel=False, reclaim=False
+):
     """Authenticate existing progress before opening a store for resume or verification."""
     kind = _validate(plan)
+    _require_action(kind, cancel, reclaim)
     if phase is not None:
         _require_verifiable_phase(kind, phase)
     _require(store, "missing lifecycle store binding")
@@ -679,10 +682,33 @@ def pin_for_open(plan, checkpoint, *, operator_secret, store, phase=None):
             _require(
                 cursor.state["phase"] == phase, "unexpected lifecycle checkpoint phase"
             )
+        else:
+            _require_resume_action(cursor.state["phase"], cancel, reclaim)
         pin.check()
         return pin
     finally:
         os.close(directory)
+
+
+def _require_action(kind, cancel, reclaim):
+    _require(
+        type(cancel) is bool and (not cancel or kind == "rotate"),
+        "invalid cancellation",
+    )
+    _require(
+        type(reclaim) is bool and (not reclaim or kind == "retire"), "invalid reclaim"
+    )
+
+
+def _require_resume_action(phase, cancel, reclaim):
+    if phase in {"complete", "cancelled"}:
+        return
+    if reclaim:
+        _require(phase in {"verified", "reclaiming"}, "verify before reclaim")
+    if phase == "reclaiming":
+        _require(reclaim, "explicit reclaim required to resume")
+    if phase == "cancelling":
+        _require(cancel, "explicit cancellation required to resume")
 
 
 def advance(
@@ -706,18 +732,17 @@ def advance(
     # by the durable intent, including across blocking native calls.
     plan = deepcopy(plan)
     kind = _validate(plan)
-    _require(
-        type(cancel) is bool and (not cancel or kind == "rotate"),
-        "invalid cancellation",
-    )
-    _require(
-        type(reclaim) is bool and (not reclaim or kind == "retire"), "invalid reclaim"
-    )
+    _require_action(kind, cancel, reclaim)
     if verify_phase is not None:
         _require(not (dry_run or reclaim or cancel), "invalid verification phase")
         _require_verifiable_phase(kind, verify_phase)
     initial = _initial(plan, kind, store)
-    if dry_run:
+    if dry_run and operator_secret is None:
+        # A plan-only preview is valid only before the first checkpoint.
+        pin = CheckpointPin(Path(checkpoint))
+        _require(pin.generation is None, "operator secret required for resume preview")
+        _require_resume_action(initial["phase"], cancel, reclaim)
+        pin.check()
         return initial
     _require(
         isinstance(operator_secret, bytes) and len(operator_secret) == 32,
@@ -726,8 +751,11 @@ def advance(
     path = Path(checkpoint)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        cursor = LockedCheckpoint(path, directory, operator_secret, initial)
+        lock = fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX
+        fcntl.flock(directory, lock | fcntl.LOCK_NB)
+        cursor = LockedCheckpoint(
+            path, directory, operator_secret, initial, dry_run=dry_run
+        )
         state = cursor.state
         if checkpoint_pin is not None:
             _require(
@@ -746,6 +774,11 @@ def advance(
             if check_current is not None:
                 check_current()
             cursor.check()
+
+        if dry_run:
+            _require_resume_action(state["phase"], cancel, reclaim)
+            check()
+            return state
 
         def save(progress):
             check()
@@ -806,14 +839,7 @@ def advance(
             else:
                 _historical(table, plan, state, operator_secret, False, save)
             return confirm_terminal()
-        if reclaim:
-            _require(
-                state["phase"] in {"verified", "reclaiming"}, "verify before reclaim"
-            )
-        if state["phase"] == "reclaiming":
-            _require(reclaim, "explicit reclaim required to resume")
-        if state["phase"] == "cancelling":
-            _require(cancel, "explicit cancellation required to resume")
+        _require_resume_action(state["phase"], cancel, reclaim)
         if cancel and state["phase"] != "cancelling":
             # Publication can commit before the final checkpoint reaches disk.
             # Pinning cancellation then would prevent a normal retry from

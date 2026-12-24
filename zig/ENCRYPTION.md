@@ -13579,8 +13579,13 @@ schema, before opening a table. Both `advance` and `verify` authenticate
 existing progress and check the plan digest, store, operation and phase
 before opening the database. They pin the checkpoint generation across
 open and recheck it under the lifecycle lock. A new operation can start
-with no checkpoint. The offline `advance --dry-run` only validates the
-plan and does not authenticate existing progress.
+with no checkpoint. With no checkpoint, `advance --dry-run` validates
+the plan without reading key material. When a checkpoint exists it loads
+the operator secret and authority files, authenticates the saved cursor
+under a shared lock and returns its actual phase. An interrupted cancellation
+or reclaim requires the same explicit action flag on preview and resume.
+Preview does not open the database or update progress. Use `verify` to check
+the receipt against live storage.
 A staged migration must preserve the file identity and row count. A rotation
 cannot move its copy cursor backwards. Invalid progress leaves the previous
 checkpoint available for retry.

@@ -56,6 +56,12 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
         rows_copied=2, cancelled=False, complete=False, file_id="bb" * 16
     )
     assert run()["rows"] == 2
+    before = path.stat()
+    assert run(dry_run=True)["rows"] == 2
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    table.rekey_field.assert_called_once()
+    with pytest.raises(ValueError, match="operator secret required"):
+        advance(None, plan, path, operator_secret=None, dry_run=True)
     assert not path.stat().st_mode & 0o077
     with pytest.raises(ValueError, match="plan changed"):
         advance(db, dict(plan, max_rows=1), path, operator_secret=secret)
@@ -74,6 +80,9 @@ def test_rotate_checkpoint_and_cancel(tmp_path):
         run(cancel=True)
     with pytest.raises(ValueError, match="explicit cancellation"):
         run()
+    with pytest.raises(ValueError, match="explicit cancellation"):
+        run(dry_run=True)
+    assert run(dry_run=True, cancel=True)["phase"] == "cancelling"
     table.rekey_field.return_value = dict(
         cancelled=True, file_id=plan["expected_file_id"]
     )
@@ -410,6 +419,19 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
             )
     assert step(verify)["phase"] == "complete"
     retire = dict(verify, operation="retire")
+
+    def preview_retirement(**flags):
+        return advance(
+            None,
+            retire,
+            tmp_path / "retire",
+            operator_secret=secret,
+            dry_run=True,
+            **flags,
+        )
+
+    with pytest.raises(ValueError, match="verify before reclaim"):
+        preview_retirement(reclaim=True)
     with pytest.raises(ValueError, match="verify before reclaim"):
         step(retire, reclaim=True)
     assert step(retire)["phase"] == "verified"
@@ -419,6 +441,9 @@ def test_embedded_lifecycle(tmp_path, monkeypatch):
             step(retire, reclaim=True)
     with pytest.raises(ValueError, match="explicit reclaim"):
         step(retire)
+    with pytest.raises(ValueError, match="explicit reclaim"):
+        preview_retirement()
+    assert preview_retirement(reclaim=True)["phase"] == "reclaiming"
     assert step(retire, reclaim=True)["phase"] == "complete"
     assert step(retire, reclaim=True)["phase"] == "complete"
     with pytest.raises(ValueError, match="missing predecessor"):
@@ -2357,8 +2382,9 @@ def test_managed_verify_rechecks_receipt_without_progress(
     with pytest.raises(ValueError, match="unexpected lifecycle checkpoint phase"):
         managed_lifecycle.run(args)
     resume = [*args[:6], "advance", *args[9:]]
+    preview = [*resume, "--dry-run"]
     checkpoint.write_text("{}")
-    for command in (args, resume):
+    for command in (args, resume, preview):
         with pytest.raises(ValueError, match="unauthenticated"):
             managed_lifecycle.run(command)
     for field in ("store", "plan_sha256"):
@@ -2371,13 +2397,15 @@ def test_managed_verify_rechecks_receipt_without_progress(
     tables = directory / ("embedded" if kind == "migrate" else "embedded/tables")
     tables.rename(tmp_path / "old_tables")
     tables.mkdir()
-    for command in (args, resume):
+    for command in (args, resume, preview):
         with pytest.raises(ValueError, match="lifecycle store changed"):
             managed_lifecycle.run(command)
     af.open.assert_not_called()
     tables.rmdir()
     (tmp_path / "old_tables").rename(tables)
     before = checkpoint.stat()
+    assert managed_lifecycle.run(preview) == state
+    af.open.assert_not_called()
     assert managed_lifecycle.run(args) == state
     if kind == "recover" or phase == "verified":
         table.verify_retired_file.assert_called_once()
@@ -2397,6 +2425,18 @@ def test_managed_verify_rechecks_receipt_without_progress(
     af.open.side_effect = swap
     with pytest.raises(ValueError, match="checkpoint changed before resume"):
         managed_lifecycle.run(args)
+
+    # A same-byte replacement while the preview reads its authority files
+    # must not be reported as the cursor observed at admission.
+    read_secret = managed_lifecycle.read_secret
+
+    def swap_on_read(path):
+        swap()
+        return read_secret(path)
+
+    monkeypatch.setattr(managed_lifecycle, "read_secret", swap_on_read)
+    with pytest.raises(ValueError, match="checkpoint changed before resume"):
+        managed_lifecycle.run(preview)
     table.rekey_field.assert_not_called()
     db.migrate_plaintext_table.assert_not_called()
     table.reclaim_retired_file.assert_not_called()

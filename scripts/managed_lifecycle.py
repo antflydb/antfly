@@ -79,7 +79,11 @@ def run(argv=None):
     for command in (step, verify):
         command.add_argument("--plan", required=True, type=Path)
         command.add_argument("--checkpoint", required=True, type=Path)
-    step.add_argument("--dry-run", action="store_true")
+    step.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview the plan or authenticate its saved progress without opening the store",
+    )
     action = step.add_mutually_exclusive_group()
     action.add_argument("--cancel", action="store_true")
     action.add_argument("--reclaim", action="store_true")
@@ -114,13 +118,21 @@ def run(argv=None):
             flags["verify_phase"] = args.phase
         else:
             flags.update(cancel=args.cancel, reclaim=args.reclaim)
-            preview = lifecycle.advance(
-                None, plan, args.checkpoint, operator_secret=None, dry_run=True, **flags
-            )
             if args.dry_run:
-                if not current_generations(plan_sources):
-                    raise ValueError("managed plan changed during preview")
-                return preview
+                pin = lifecycle.CheckpointPin(args.checkpoint)
+                if pin.generation is None:
+                    preview = lifecycle.advance(
+                        None,
+                        plan,
+                        args.checkpoint,
+                        operator_secret=None,
+                        dry_run=True,
+                        **flags,
+                    )
+                    if not current_generations(plan_sources):
+                        raise ValueError("managed plan changed during preview")
+                    pin.check()
+                    return preview
     options, operator, observed = managed_inputs(
         dict(options=args.options, operator_secret=args.operator_secret_file)
     )
@@ -155,14 +167,27 @@ def run(argv=None):
                 ordinary_tables=args.ordinary_table,
             )
         )
-    import antfly_embedded as af
-
     if args.checkpoint.resolve().is_relative_to(directory):
         raise ValueError("keep lifecycle checkpoints outside the store")
+    if args.command == "advance" and args.dry_run:
+        return lifecycle.advance(
+            None,
+            plan,
+            args.checkpoint,
+            operator_secret=secret,
+            dry_run=True,
+            checkpoint_pin=pin,
+            check_current=check,
+            **flags,
+        )
+    import antfly_embedded as af
+
     pin = lifecycle.pin_for_open(
         plan,
         args.checkpoint,
         phase=flags.get("verify_phase"),
+        cancel=flags.get("cancel", False),
+        reclaim=flags.get("reclaim", False),
         operator_secret=secret,
         store=flags["store"],
     )
