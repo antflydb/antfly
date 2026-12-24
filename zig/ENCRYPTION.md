@@ -11332,7 +11332,16 @@ populated three-shard vector search and for graph search on one shard,
 three shards and three populated shards. These runs exercised revocation,
 cold restart and stopped-voter storage checks. Two earlier graph runs on
 the same binary exceeded the 60-second readiness window for dense and
-sparse backfill respectively. Backfill reliability remains unqualified.
+sparse backfill respectively.
+
+For effect protocol 16 and later the catalog proposal also activates the
+publication authority. Producers discard a token superseded by a newer
+epoch. They can wait for a matching declaration while the local plan
+and catalog seal agree with each other and the ordered declaration
+still matches active authority. This wait grants no read or write access.
+With this change the populated graph case passed. The populated vector
+case exceeded its 60-second lexical readiness deadline once and passed
+on an isolated rerun. Backfill reliability remains unqualified.
 
 Set `ANTFLY_QUEPAXA_WAL_KEYRING` to the path of a private wrapping keyring
 on each metadata and data server before provisioning fresh QuePaxa replica
@@ -12429,6 +12438,33 @@ and retired history archives are encrypted when written. Archive WALs use
 the `quepaxa-history-archive/<incarnation>/<application>/<group>/<epoch>/<node>`
 wrapping scope. Archive publication verifies the archived cut and the
 original WAL before reclaiming the retired generation.
+
+For a stopped QuePaxa data voter, collect the WAL selected by
+`quepaxa-voter-wal.v1`. The inventory pins the selector, generation ID,
+snapshot and cut coordinates, transfer scope and snapshot file digest.
+Before its first local compaction, a successor may instead retain an
+authenticated predecessor snapshot beside its initial WAL. In that case
+the generation ID, selector hash and local cut fields are null. The
+snapshot index, hash, transfer scope and package digest remain required.
+The collector validates the group and application against the approved
+shard and requires a settled cursor at or beyond that snapshot.
+
+Install the Python `blake3` dependency from the E2E lockfile to validate
+selector checksums. Keep the peer key, data snapshot keyring and scope
+available to the verifier through the server environment.
+
+`antfly storage verify-quepaxa-compaction <voter-directory> <catalog-incarnation-hex> <application> <group> <epoch>`
+authenticates the selected snapshot and reports the wrapping keys for
+the payload, witness, primary and any frozen history. The retirement
+verifier compares those results with the inventory and checks the WAL
+envelope separately. The command alone does not establish WAL replay,
+quorum health or recovery of a replacement voter. Unaccounted transfer
+files block retirement. For compacted data voters,
+`scripts/rewrap_stopped_consensus.py` records the generation and authenticated
+transfer dependencies in the approved plan. Each invocation verifies them
+again before changing a WAL or apply-store envelope. Keep the transfer
+keyring outside the stopped root. Rewrapping a WAL leaves snapshot keys
+in use until the dependent copies are replaced or retired.
 
 When enrolling a verified plaintext native checkpoint, the storage receiver
 stages the primary and frozen history in separate private directories on the
@@ -13690,44 +13726,34 @@ majority advertising data capability 121 before the first seal. Capability
 batch version.
 
 The [pgwire replacement test](e2e/antfly/test_backup_restore.py)
-`test_quepaxa_encrypted_frozen_replacement` passed on a local encrypted
-APFS volume with stripped Debug CLIs `bc9a98aafedd` and `f6095b5e0a35`.
-A serializable reader
-saw the frozen row while a new reader saw its update. The test drained
-one voter, checked all three catalog views and successor admissions,
-then stopped the data processes. The incoming disk contained the replayed
-frozen import beside the primary. Each directory authenticated separately,
-and the historical image rejected the live owner. The incoming voter and
-one retained voter recovered the update without another client write.
-The cold-start check retries transient read failures for up to 45 seconds.
-It never retries a commit with an unknown outcome. It can wait up to 30
-seconds for a durable committed receipt matching that transaction ID.
-A missing, aborted or repair-required receipt fails the check. If an
-acknowledgement loses its exact catalog prefix, the recovery worker can
-reobserve the same sealed decision within the existing deadline.
+`test_quepaxa_encrypted_frozen_replacement` exercises a full-history donor
+and a donor compacted before the seal. A published restore requires a
+verified physical image on a new root in either case. The test compares
+the catalog restore origin on all three metadata voters and checks
+the archived predecessor's compaction state separately from the
+successor's installed snapshot. Earlier runs that replayed a frozen
+import into a sibling directory predate this placement rule.
 
-Stripped Debug CLI `52d48993609d` passed both recovery paths on encrypted
-APFS alongside QuePaxa session recovery and the Raft frozen generation test.
-Only a previously unadmitted spare outside the predecessor roster can
-prime an empty primary for sealed replay. Each restore successor must
-verify the published receipt after reaching the cut, including on resume.
-Existing voters must recover their original primary. Before the first
-restore proposal, a missing decoder advertisement can be retried within
-the consensus and caller deadlines. All voters must advertise support.
+The compacted case restarts each donor in turn. The native verifier
+must identify each selected generation and frozen key, and reject a
+different group or insufficient input budget. On the successor, the
+historical archive inside the primary must reject the live owner.
+The fleet inventory must still identify the transfer key. A cold
+majority containing the new voter and one retained voter must recover
+the updated row without a client write.
 
-With stripped Debug CLI `6abe72794353`, both replacement variants, metadata
-session recovery and Raft frozen history passed together. Four additional
-fresh replay fixtures recovered the live row with two voters. Metadata
-can still report three healthy voters after a crash. QuePaxa routing
-uses the shared endpoint backoff to prefer another readable voter after a
-connection failure. This only changes the order of admitted candidates.
-It cannot promote an unadmitted store or replace the quorum read barrier.
+The test never reissues a commit after an unknown outcome. It checks
+the transaction ID on a durable committed receipt from the current
+metadata worker. Missing confirmation after 30 seconds fails the run.
+A CREATE acknowledgement explicitly reporting a committed mutation
+allows a read-only schema probe before proceeding.
 
-The checkpoint variant forces compaction before the membership change.
-It restarts each original voter in turn and checks the selected WAL
-generation and its snapshot file before draining a voter. It requires
-the incoming replica to install the historical archive inside its primary.
-Replaying the import into a sibling directory cannot satisfy this case.
+Both donor variants passed together on disposable encrypted APFS
+volumes with the stripped Debug CLI built from the sources in
+`60e9b4b1cb`. Earlier runs included two unresolved SQL commit receipts
+and a lost CREATE acknowledgement. The paired pass demonstrates local
+recovery for these fixtures. It does not establish reliable SQL
+acknowledgement under load or hosted recovery.
 
 Every voter flushes the sealed frozen import when applying its final
 population page. Replay of an already committed final page repeats that

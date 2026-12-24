@@ -376,6 +376,7 @@ def _check_frozen_roster(
             "--directory-envelope-root",
             coverage,
         ],
+        env=cluster.process_env,
         capture_output=True,
         timeout=120,
     )
@@ -402,6 +403,18 @@ def _check_frozen_roster(
         if key["key_reference"] == "PRIMARY"
         for item in key["resources"]
     }
+    if backend == "quepaxa":
+        packages = {
+            item["ref"] for item in inventory["copies"] if "quepaxa_generation" in item
+        }
+        if packages:
+            transfers = {
+                resources[item["resource_index"]]["resource"]["ref"]
+                for key in manifest["key_index"]
+                if key["key_reference"] == "DATA_SNAPSHOT"
+                for item in key["resources"]
+            }
+            assert packages <= transfers
     _assert_replica_wal_controls(inventory["copies"], report)
     controls = _assert_wal_controls(
         inventory["copies"], {row["ref"]: row for row in report["copies"]}
@@ -11483,7 +11496,7 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-@pytest.mark.parametrize("compacted", [False, True], ids=["replay", "checkpoint"])
+@pytest.mark.parametrize("compacted", [False, True], ids=["full-history", "checkpoint"])
 def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
     """Require a fresh voter to recover a frozen import and its later update."""
     from encrypted_volumes import encrypted_image
@@ -11515,33 +11528,58 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     assert re.fullmatch("[0-9a-f]{32}", tx)
                     assert detail["retryable"] is False
                     owner = cluster.pgwire_ports.index(db.info.port)
-                    base = cluster.metadata_public_urls[owner]
+                    observations = {}
 
                     def committed():
+                        # The SQL session's metadata voter can lose its work
+                        # assignment while publication is finishing. Follow
+                        # the current assignment for read-only status probes.
+                        current = cluster.quepaxa_metadata_work_owner_once()
+                        observer = owner if current is None else current
+                        base = cluster.metadata_public_urls[observer]
                         response = requests.get(
                             f"{base}/transactions/{tx}/status", timeout=5
                         )
                         # A receipt can still be missing at the first poll.
                         # Absence never proves an abort or permits replay.
                         if response.status_code in (404, 503):
+                            observations[observer] = response.status_code
                             return False
                         receipt = _check_response(response)
                         assert receipt["transaction_id"] == tx
                         assert receipt["durable"] is True
                         state = receipt["disposition"]
+                        observations[observer] = state
                         if state in ("outcome_unknown", "committed_pending"):
                             return False
                         assert state == "committed", state
                         return True
 
-                    assert wait_until(committed, timeout_s=30), cluster.debug_logs()
+                    assert wait_until(committed, timeout_s=30), observations
 
             with cluster.connect() as db, cluster.connect() as older:
-                _create_quepaxa_relation(
-                    cluster,
-                    db,
-                    "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)",
-                )
+                try:
+                    _create_quepaxa_relation(
+                        cluster,
+                        db,
+                        "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)",
+                    )
+                except psycopg.errors.StatementCompletionUnknown as exc:
+                    # Only the explicit committed diagnostic permits moving
+                    # to a read probe. Never issue CREATE again.
+                    if (
+                        exc.diag.message_primary
+                        != "mutation committed but its acknowledgement could not be prepared; do not replay"
+                        or json.loads(exc.diag.message_detail or "{}").get("retryable")
+                        is not False
+                    ):
+                        raise
+                    assert (
+                        db.execute(
+                            "SELECT id, amount, note FROM frozen_transfer"
+                        ).fetchall()
+                        == []
+                    )
 
                 # CREATE can return while the data voters are still installing
                 # the catalog. Establish the empty baseline before either
@@ -11597,10 +11635,12 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     for node in sorted(original):
                         index = cluster.data_node_ids.index(node)
                         process = cluster.data_procs[index]
+                        root = cluster.root / f"data-{node}-replicas" / f"group-{group}"
+                        (cursor,) = root.rglob("quepaxa-applied.v1")
+                        application, _ = applied_checkpoint(cursor.read_bytes(), group)
                         process.kill()
                         process.wait(timeout=10)
                         cluster.restart_crashed_node(metadata=False, index=index)
-                        root = cluster.root / f"data-{node}-replicas" / f"group-{group}"
                         assert wait_until(
                             lambda: any(root.rglob("quepaxa-voter-wal.v1")),
                             timeout_s=60,
@@ -11613,6 +11653,42 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                             / "quepaxa-compaction-snapshot.v1"
                         )
                         assert image.stat().st_size > 0
+                        audit = [
+                            binary,
+                            "storage",
+                            "verify-quepaxa-compaction",
+                            selected.parent,
+                            cluster.catalog_incarnation.encode().hex(),
+                            str(application),
+                            str(group),
+                            "1",
+                        ]
+                        receipt = json.loads(
+                            subprocess.check_output(
+                                audit, env=cluster.process_env, timeout=30
+                            )
+                        )
+                        assert receipt["id"] == generation
+                        assert (
+                            receipt["transfer"]["transfer_scope"]
+                            == (
+                                cluster.process_env[
+                                    "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
+                                ]
+                            )
+                        )
+                        assert receipt["transfer"]["frozen_key_id"]
+                        for invalid in (
+                            audit[:-2] + [str(group + 1), "1"],
+                            audit + ["--max-input-bytes", "1"],
+                        ):
+                            rejected = subprocess.run(
+                                invalid,
+                                env=cluster.process_env,
+                                capture_output=True,
+                                timeout=30,
+                            )
+                            assert rejected.returncode != 0 and not rejected.stdout
 
             # The SQL catalog can place additional tables on this disk.
             # Every initial shard has three voters out of four. A group
@@ -11702,7 +11778,13 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
 
             assert wait_until(admitted, timeout_s=90), cluster.debug_logs()
 
-            activation = cluster._assert_activation(group, original, successors, roots)
+            handoff = cluster._activation_handoff(group, original, successors, roots, 1)
+            activation = reconcile_activation(
+                voters=[1, 2, 3], incarnation=cluster.catalog_incarnation, **handoff
+            )
+            for observation in handoff["records"].values():
+                origin = observation["plan"]["restore_origin"]
+                assert origin["target"]["shard_id"] == group
             sealed = wait_until(
                 lambda: _pin_quepaxa_archives(cluster, original, activation),
                 timeout_s=10,
@@ -11711,8 +11793,11 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
             live_pins = {}
 
             def inspect():
-                _audit_quepaxa_archives(
+                audited = _audit_quepaxa_archives(
                     cluster, [(original, activation, sealed)], rings["WAL"]
+                )
+                assert audited and all(
+                    pin["compacted"] == compacted for _, _, _, pin in audited
                 )
                 for node in cluster.data_node_ids:
                     _assert_markers_absent(
@@ -11726,14 +11811,13 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                 history = hashlib.sha256(
                     b"antfly/quepaxa/frozen-primary/v1\x00" + owner.encode()
                 ).hexdigest()
-                # An uncompacted predecessor replays the frozen import.
-                # A native checkpoint installs the archive inside the primary.
+                # Published restore targets require a verified physical image
+                # even when their donor still has its entire WAL.
                 replay = target / f"table-db.frozen-import-{scope}"
-                installed = primary / f"frozen-archive-{scope}"
-                (archive,) = [path for path in (replay, installed) if path.is_dir()]
-                assert (archive == installed) == compacted
-                if archive == replay:
-                    assert replay.with_name(replay.name + ".enrolled").is_file()
+                archive = primary / f"frozen-archive-{scope}"
+                assert archive.is_dir() and not replay.exists()
+                voter = (replica / QuePaxaShard.wal_path(group, incoming, 2)).parent
+                assert (voter / "quepaxa-compaction-snapshot.v1").is_file()
                 _verify_directory_key(
                     binary, primary, owner, rings["PRIMARY"], "PRIMARY"
                 )
@@ -11742,18 +11826,6 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                 )
                 _verify_directory_key(binary, archive, owner, rings["PRIMARY"], None)
                 retained = {archive: history}
-                if archive == replay:
-                    journal = hashlib.sha256(
-                        b"antfly/quepaxa/change-journal/v1\x00" + history.encode()
-                    ).hexdigest()
-                    _verify_directory_key(
-                        binary,
-                        archive / "change_journal",
-                        journal,
-                        rings["PRIMARY"],
-                        "PRIMARY",
-                    )
-                    retained[archive / "change_journal"] = journal
                 for old in historical_groups:
                     retained.update(_table_directory_stores(replica, old, identity))
                 live_pins.update(
