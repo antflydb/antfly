@@ -3791,13 +3791,14 @@ of an encoder, not only the first two kernels in its label), median of
 | A, shared-KV layer | 18 | 166 (196 on every sixth) | the same with `q4_0_linear` (q) and `head_rms_rope_split_f32_sg32` for the first three, no seed |
 | B | 42 | 69 | `q4_0_linear` (down), `rms_norm_add_1x`, `q4_0_activation_rhs_1x_reduce_out_f16` (per-layer input gate) |
 | C | 41 | 14 | `q4_0_linear_1x_reduce_in_f16_small`, `rms_norm_add_scale_1x` |
-| C of the last layer, with the head | 1 | 1,095 | the same two, then `rms_norm_rows_simd4_reduce`, `q4_0_linear` (the 262,144-row head), `argmax_logits_partials` and `_reduce`, `q6_k_argmax_seed` and `_refine` |
+| C of the last layer, with the head | 1 | 1,095 | the same two, then `rms_norm_rows_simd4_reduce`, `q4_0_linear` (the 262,144-row Q4_0 proxy of the head), `argmax_logits_partials` and `_reduce`, `q6_k_argmax_seed` and `_refine` |
 
 Totals a token: A 7.41 ms, B 2.89, C 0.59, the head 1.08, the per-layer
-input projection 0.20. The head is one dispatch of the `q4_0_linear`
-family, so that family's row in the first table is 796 MB of layers plus
-the head's 377 MB: 1,173 MB in 3.49 ms, 336 GB/s, the paired kernel's
-rate. An earlier reading of this table took the 41 us average of the C
+input projection 0.20. The head's row pass is one dispatch of the
+`q4_0_linear` family, so that family's row in the first table is 796 MB
+of layers plus the 377 MB proxy of the head: 1,173 MB in 3.49 ms, 336
+GB/s, the paired kernel's rate. The file's head is Q6_K, about 550 MB;
+the proxy and what it costs are under the next heading. An earlier reading of this table took the 41 us average of the C
 scopes for the per-layer input; 41 of them are 14 us and the last carries
 the head.
 
@@ -3821,9 +3822,10 @@ with `GGML_METAL_CONCURRENCY_DISABLE=1`, 11.46 with
 `GGML_METAL_FUSION_DISABLE=1`, 11.33 with
 `GGML_METAL_GRAPH_OPTIMIZE_DISABLE=1`. Its rows use the same schedule as
 ours (four rows a SIMD group, each thread half a block, two SIMD groups
-a threadgroup where ours has four) and it reads the same weights; its
-concurrent encoder overlaps the kernels that do not depend on each
-other. Serial, it is where we are.
+a threadgroup where ours has four) and it reads the same layer weights
+and the whole Q6_K head where we read its proxy; its concurrent encoder
+overlaps the kernels that do not depend on each other. Serial, it is
+where we are.
 
 Ruled out on the frame's device time (base 11.57 and 11.59): down rows
 at four rows and two SIMD groups 11.70, eight and two 11.79, eight and
@@ -3848,8 +3850,72 @@ has them. Which boundaries of a layer can go without changing a bit:
   attention stage into its reduce past one split of 32 keys, the gate
   into the projection of the per-layer input.
 
-The two foldable boundaries are about 0.26 ms, 2% of a token and level
-with llama.cpp, not the 3% ahead asked for.
+The two foldable boundaries are about 0.26 ms, 2% of a token: 11.3 ms
+against llama.cpp's 11.14 to 11.18, not ahead.
+
+### The greedy head's proxy
+
+The head is the file's Q6_K table, 262,144 rows. Greedy selection does
+not read it whole. At first use it derives a Q4_0 copy of every row (18
+bytes for 32 weights, 377 MB on E4B and 226 MB on E2B) and each row's
+residual norm against the Q6_K weights. A token is then a row pass over
+the proxy, an argmax, the proxy winner's exact Q6_K score as the limit,
+and a pass that keeps every row whose proxy score plus `|residual| |x|`
+(Cauchy-Schwarz, with an allowance for F32 rounding) reaches the limit
+and scores those exactly. The token is the exact argmax. The row pass is
+at the memory rate: 0.97 ms alone on E4B's width, of the head's 1.08.
+
+`ANTFLY_METAL_TRACE_Q6_SCREEN=1` prints how many rows each token
+rescored. E4B and E2B, the four prompts (short, 815, 3,482 tokens, an
+image) and two 512-token generations:
+
+| | tokens | median | p90 | p99 | max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| E4B, four prompts | 436 | 2 | 56 | 350 | 654 |
+| E4B, 512 tokens | 1,016 | 8 | 113 | 424 | 654 |
+| E2B, four prompts | 440 | 2 | 46 | 319 | 419 |
+| E2B, 512 tokens | 1,016 | 7 | 88 | 319 | 531 |
+
+A three-bit proxy (14 bytes for 32 weights: 293 MB on E4B, 84 MB less)
+was built in its place and dropped. Its row kernel holds the rate: alone
+on E4B's width, 0.77 ms a pass at 370 to 383 GB/s against the Q4_0
+kernel's 0.97 at 386 to 389. Its rows do not screen. These checkpoints
+were trained for Q4_0, so their Q6_K head is nearly on a Q4_0 grid: over
+1,500 rows of each head the Q4_0 proxy's residual is 5.0% of the row's
+norm, where a uniform 16-level quantizer would leave about 8%. Three
+bits leave 16.3%, 3.25 times the Q4_0 residual (2.9 to 3.7 from the
+10th to the 90th percentile), with levels -4..3 and the group's scale
+chosen among twelve clipped candidates by least residual; 3.7 times
+without the choice and 3.9 with eight levels around zero. The bound
+grows by the same factor, and the rows it can no longer exclude:
+
+| E4B | median | p90 | p99 | max | head, us |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q4_0 proxy, four prompts | 2 | 56 | 350 | 654 | 1,081 to 1,091 |
+| three-bit, four prompts | 332 | 116,374 | 231,750 | 240,466 | 1,187 |
+| three-bit, 512 tokens | 20,310 | 152,865 | 226,818 | 240,466 | |
+
+The head column is the short prompt in a Debug build with the head
+layers not streamed; E2B went from about 700 to 710 us to 836. Token ids were
+unchanged on every prompt with either proxy, as the bound requires.
+Widening the Q4_0 bound by a factor had predicted the cliff (head 1,075
+us at 2, 1,233 at 3, 1,610 at 3.5, 2,214 at 4); the error was taking
+three bits for a factor of 2.
+
+Two tests cover the pass that was untested: rows with the same proxy
+bytes one Q6_K level apart in both id orders, a pair the proxy ranks the
+wrong way round so that only the bound keeps the winner, and a best
+score under the absolute allowance, where all 262,144 rows are rescored;
+and that the derived state is the proxy, two floats a row and the
+limits.
+
+A4B's head is 11 Q6_K blocks wide (2,816), so the width check sends it
+to the full table (`q6_k_linear_1x_reduce_nbodd`). Bringing it under
+the same pass takes a seed and a refine kernel for an odd block count
+(they call the even-count scalar row), the width admitted (88 groups;
+the Q4_0 row kernel and the prepare kernel take any count), and the
+rounding allowance re-derived for 2,816 terms, which the comment bounds
+at 2,560. Its proxy would be 415 MB beside a 605 MB table. Not built.
 
 ### A4B's long request and E2B's image request by stage, 2026-12-24
 
@@ -4089,7 +4155,9 @@ A4B's footprint after the long phase and its peak (MB): 2,878 to 2,913 /
   image requests are still 3% and 1% behind llama.cpp there (its step
   is a chain of 583 dispatches at the weight rows' memory rate with
   about 2 ms of waiting between them; see Where an E4B decode step
-  spends its device time), E2B's image
+  spends its device time; a three-bit proxy for the greedy head was
+  built and dropped, and two kernel folds worth 0.26 ms are not built),
+  E2B's image
   request 1%, all on a device-bound decode step or host work around the
   vision tower. A4B's long request is 6% behind llama.cpp's fast state
   and 1.5% with the opt-in F32-tile K/V pair, which changes greedy ids
