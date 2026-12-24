@@ -160,6 +160,91 @@ const Census = struct {
     }
 };
 
+// At close there are no live requests left. Sample previously touched
+// virtual pages without reading or pinning them. A tag indicates historical
+// use, not current ownership. An unmapped address can have been reused.
+const PageHistory = struct {
+    const Owner = @import("../resource_manager.zig").LinkedAllocationProbe;
+    const bins = [_]usize{ 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 };
+    const ways = 4;
+    const slots = 32 * 1024;
+    const Site = struct {
+        lock: std.atomic.Mutex = .unlocked,
+        size: usize = 0,
+        ra: usize = 0,
+        tag: usize = 0,
+    };
+    words: []Site,
+    lost: Atomic = .init(0),
+
+    fn init() !PageHistory {
+        if (builtin.os.tag != .linux or @bitSizeOf(usize) < 64) return error.UnsupportedPlatform;
+        const words = try std.heap.page_allocator.alloc(Site, slots);
+        @memset(words, .{});
+        return .{ .words = words };
+    }
+
+    fn record(self: *PageHistory, ptr: [*]u8, n: usize, ra: usize) void {
+        if (n == 0 or n > 32768) return;
+        const page_size = std.heap.pageSize();
+        const end = (@intFromPtr(ptr) + n - 1) / page_size;
+        for (@intFromPtr(ptr) / page_size..end + 1) |page| {
+            // Sample one page in 64. Keep all tags for a sampled page in
+            // the same small bucket even if its requesting thread changes.
+            const hash = @as(u64, page) *% 0x9e3779b97f4a7c15;
+            if (hash >> 58 != 0) continue;
+            const bucket: usize = @intCast((hash >> 45) * ways);
+            var bin: usize = 0;
+            while (n > bins[bin]) bin += 1;
+            const tag = page * page_size + @as(usize, @backingInt(Owner.current)) * bins.len + bin;
+            for (self.words[bucket..][0..ways]) |*slot| {
+                while (!slot.lock.tryLock()) std.atomic.spinLoopHint();
+                defer slot.lock.unlock();
+                if (slot.tag != 0 and slot.tag / page_size != page) continue;
+                slot.tag = tag;
+                slot.ra = ra;
+                slot.size = n;
+                break;
+            } else _ = self.lost.fetchAdd(1, .monotonic);
+        }
+    }
+
+    fn report(self: *PageHistory) void {
+        if (comptime builtin.os.tag != .linux) return;
+        const page_size = std.heap.pageSize();
+        var seen: usize = 0;
+        var resident: [Owner.origins.len][bins.len]usize = @splat(@splat(0));
+        var sites: std.AutoHashMapUnmanaged([3]usize, usize) = .empty;
+        const allocator = std.heap.page_allocator;
+        defer sites.deinit(allocator);
+        for (self.words) |*slot| {
+            const tag = slot.tag;
+            if (tag == 0) continue;
+            seen += 1;
+            const label = tag % page_size;
+            var bit: u8 = 0;
+            if (std.os.linux.mincore(@ptrFromInt(tag - label), page_size, @ptrCast(&bit)) == 0 and bit & 1 != 0) {
+                resident[label / bins.len][label % bins.len] += 1;
+                const value = sites.getOrPut(allocator, .{ label / bins.len, slot.size, slot.ra }) catch @panic("out of memory");
+                if (!value.found_existing) value.value_ptr.* = 0;
+                value.value_ptr.* += 1;
+            }
+        }
+        var it = sites.iterator();
+        while (it.next()) |item| if (item.value_ptr.* >= 3) {
+            const origin, const size, const address = item.key_ptr.*;
+            std.debug.print("memory_history_site {s} {d} {x} {d}\n", .{ Owner.origins[origin], size, address, item.value_ptr.* });
+        };
+        std.debug.print("memory_history {f}\n", .{std.json.fmt(.{
+            .sampled_pages = seen,
+            .missed_tags = self.lost.load(.monotonic),
+            .bounds = bins,
+            .origins = Owner.origins,
+            .resident_pages = resident,
+        }, .{})});
+    }
+};
+
 // Fixture-only routing. Preserve the production allocator for the other
 // two size classes, including on workers that free a transferred buffer.
 const SizeClass = enum {
@@ -175,9 +260,11 @@ const SizeClass = enum {
 };
 
 const Counter = struct {
+    history: ?*PageHistory = null,
     census: ?*Census = null,
     backing: Allocator,
     selected: ?SizeClass = null,
+    exact_small_bytes: usize = 0,
     selected_allocator: ?Allocator = null,
 
     pages: ?*Counter = null,
@@ -185,13 +272,17 @@ const Counter = struct {
     blocks: Atomic = .init(0),
     peak: Atomic = .init(0),
 
+    fn matchesClass(self: *Counter, len: usize) bool {
+        if (self.exact_small_bytes != 0) return len == self.exact_small_bytes;
+        return self.selected == SizeClass.of(len);
+    }
+
     fn backend(self: *Counter, len: usize) Allocator {
-        return if (self.selected == SizeClass.of(len)) self.selected_allocator.? else self.backing;
+        return if (self.matchesClass(len)) self.selected_allocator.? else self.backing;
     }
 
     fn crossesClass(self: *Counter, old: usize, new: usize) bool {
-        const which = self.selected orelse return false;
-        return (SizeClass.of(old) == which) != (SizeClass.of(new) == which);
+        return self.matchesClass(old) != self.matchesClass(new);
     }
 
     fn allocator(self: *Counter) Allocator {
@@ -211,6 +302,7 @@ const Counter = struct {
         const result = self.backend(len).rawAlloc(len, alignment, ra) orelse return null;
         if (self.census) |ledger| ledger.lock();
         defer if (self.census) |ledger| ledger.mutex.unlock();
+        if (self.history) |history| history.record(result, len, ra);
         if (self.census) |ledger| ledger.record(result, len, ra);
         _ = self.blocks.fetchAdd(1, .monotonic);
         self.change(0, len);
@@ -225,6 +317,7 @@ const Counter = struct {
         // identifying the owner on every successful resize or remap.
         if (self.crossesClass(old, len)) return false;
         if (!self.backend(old).rawResize(memory, alignment, len, ra)) return false;
+        if (self.history) |history| history.record(memory.ptr, len, ra);
         if (self.census) |ledger| {
             ledger.observe(@intFromPtr(memory.ptr), len);
             ledger.items.getPtr(@intFromPtr(memory.ptr)).?.len = len;
@@ -240,6 +333,7 @@ const Counter = struct {
         const address = @intFromPtr(memory.ptr);
         if (self.crossesClass(old, len)) return null;
         const result = self.backend(old).rawRemap(memory, alignment, len, ra) orelse return null;
+        if (self.history) |history| history.record(result, len, ra);
         if (self.census) |ledger| ledger.record(result, len, ledger.remove(address, old));
         self.change(old, len);
         return result;
@@ -800,6 +894,8 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         3 => .large,
         else => return error.InvalidFixture,
     };
+    const exact = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_EXACT_SMALL") orelse 0;
+    if (exact > 32768 or (exact != 0 and selected != .small)) return error.InvalidFixture;
     if (buckets and selected != null) return error.InvalidFixture;
     var pages: Counter = .{ .backing = std.heap.page_allocator };
     var heap: std.heap.DebugAllocator(.{ .stack_trace_frames = 0, .safety = false }) = .{ .backing_allocator = pages.allocator() };
@@ -810,9 +906,13 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     var census: Census = .{};
     defer census.items.deinit(Census.allocator);
     defer census.history.deinit(Census.allocator);
+    var history: ?PageHistory = if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_HISTORY")) try PageHistory.init() else null;
+    defer if (history) |sampled| std.heap.page_allocator.free(sampled.words);
     var counter: Counter = .{
+        .history = if (history) |*sampled| sampled else null,
         .census = if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_SITES")) &census else null,
         .backing = if (buckets) heap.allocator() else platform.allocator.processAllocator(std.heap.page_allocator),
+        .exact_small_bytes = exact,
         .selected = selected,
         .selected_allocator = if (selected == .small) heap.allocator() else pages.allocator(),
         .pages = if (buckets or selected != null) &pages else null,
@@ -949,6 +1049,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     var final: Sample = .{ .phase = "closed", .cycle = cycles };
     try final.emit(&counter);
     try std.testing.expectEqual(0, final.live);
+    if (history) |*sampled| sampled.report();
     try std.testing.expectEqual(0, final.blocks);
     try std.testing.expectEqual(0, census.items.count());
     try std.testing.expectEqual(initial.catalogs, final.catalogs);

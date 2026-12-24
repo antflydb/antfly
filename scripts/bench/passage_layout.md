@@ -896,6 +896,18 @@ python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench
   --cases collect small_collect medium_collect large_collect
 ```
 
+On 64-bit Linux, add `--history` for a diagnostic run. The fixture
+samples approximately one virtual page in 64 touched by requests up to
+32 KiB. After all tracked allocations are freed, it checks residency
+without faulting pages in. The summary groups counts by the last
+recorded small allocation's scope and inclusive size bound. Addresses
+can be reused and multiple requests can share one page. Treat the counts
+as leads for follow-up experiments, never as exclusive or additive RSS
+charges. The standalone fixture also emits local code locations for
+symbolization with the same unstripped test binary. The Python summary
+omits them. Use `--cases collect small_collect --exact-small 120` to
+isolate a particular request size. Different callers can use that size.
+
 Check admission separately from the geometry of an independently rebuilt
 tree. For each revision, issue eight filtered queries in alternating
 control-first and treatment-first order. Reclaim evictable LSM entries

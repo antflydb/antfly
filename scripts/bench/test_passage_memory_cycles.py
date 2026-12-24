@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import unittest
 
 from passage_memory_cycles import (
@@ -20,6 +21,7 @@ from passage_memory_cycles import (
     check_capacity,
     check_order,
     exact_matches,
+    history_summary,
     paired_admission,
     pressure_counts,
     scratch_coverage,
@@ -223,6 +225,33 @@ class MemoryCycles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reserve"):
                 check_capacity(capacity << 30, threshold << 30)
             check_capacity(capacity << 30, (threshold << 30) + 1)
+
+    def test_page_history_is_aggregate_and_bounded(self):
+        row = {
+            "sampled_pages": 4,
+            "missed_tags": 2,
+            "bounds": [64 << n for n in range(10)],
+            "origins": [
+                "other",
+                "ingestion",
+                "dense_replay",
+                "text_replay",
+                "checkpoint",
+                "query",
+                "lsm_read",
+                "source",
+            ],
+            "resident_pages": [[0] * 10 for _ in range(8)],
+        }
+        row["resident_pages"][1][0] = 3
+        values = history_summary(
+            ["memory_history_site ignored", "memory_history " + json.dumps(row)]
+        )
+        self.assertEqual(3, values["resident_by_last_small_request"]["ingestion"][0])
+        for x in (True, -1, 5):
+            row["resident_pages"][1][0] = x
+            with self.assertRaises(ValueError):
+                history_summary(["memory_history " + json.dumps(row)])
 
     def test_paired_admission_requires_real_misses_on_the_same_tree(self):
         def pair(i, count):
