@@ -1318,6 +1318,34 @@ def test_multi_shard_kind_recovery_requires_owners_and_exact_range_order():
         qualify_report(report, None)
 
 
+def test_kind_write_shares_deadline_and_never_retries_unknown_outcome(monkeypatch):
+    import kind_encrypted_data as data
+    import hosted_catalog_recovery as hosted
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.shards = 3
+    drill.docs = {}
+    drill.table = "docs"
+    drill.api.cluster["4"] = {"orchestration_url": "http://localhost"}
+    calls = []
+    now = [10]
+    monkeypatch.setattr(data.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(data.time, "sleep", lambda _: None)
+
+    def respond(uri, method, body, *, headers, timeout):
+        calls.append(timeout)
+        if len(calls) == 1:
+            now[0] += 6
+            return 503, b"write unavailable", {}
+        raise TimeoutError("unknown outcome")
+
+    monkeypatch.setattr(hosted, "json_response", respond)
+    with pytest.raises(TimeoutError, match="unknown outcome"):
+        drill.write(4)
+    assert calls == [45, 39]
+    assert not drill.docs
+
+
 def test_kind_drill_checks_every_range_on_every_voter(monkeypatch):
     import kind_encrypted_data as data
 
@@ -1349,7 +1377,7 @@ def test_kind_drill_checks_every_range_on_every_voter(monkeypatch):
     monkeypatch.setattr(data, "request", request)
     drill.groups = drill.placement()
     assert drill.groups == (13, 9, 25)
-    monkeypatch.setattr(drill, "call", lambda *args: (201, b""))
+    monkeypatch.setattr(drill, "call", lambda *args, **kwargs: (201, b""))
     drill.write(4)
     for node in data.DATA:
         drill.check_rows(node, local=True)

@@ -203,7 +203,7 @@ class DataDrill(Drill):
             time.sleep(0.5)
         raise TimeoutError("waiting for live data store reports")
 
-    def call(self, node, suffix, body=None):
+    def call(self, node, suffix, body=None, *, write_deadline=None):
         password = self.api.credentials["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"]
         auth = base64.b64encode(f"admin:{password}".encode()).decode()
         return request(
@@ -214,6 +214,7 @@ class DataDrill(Drill):
             body,
             signed=False,
             headers={"Authorization": "Basic " + auth},
+            write_deadline=write_deadline,
         )
 
     def placement(self):
@@ -308,6 +309,9 @@ class DataDrill(Drill):
                 node,
                 "/batch",
                 {"inserts": inserts, "sync_level": "write"},
+                # A multi-shard commit can outlast the default read timeout.
+                # A lost response is ambiguous and must propagate to the caller.
+                write_deadline=deadline,
             )
             if status in (200, 201):
                 break

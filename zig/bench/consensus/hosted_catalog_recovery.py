@@ -106,7 +106,17 @@ def setting_grant(credentials, query, purpose):
     return f"v1:{expiry}:{mac}"
 
 
-def request(cluster, node, method, path, body=None, *, signed=True, headers=None):
+def request(
+    cluster,
+    node,
+    method,
+    path,
+    body=None,
+    *,
+    signed=True,
+    headers=None,
+    write_deadline=None,
+):
     uri = cluster.cluster[str(node)]["orchestration_url"] + path
     headers = {"Content-Type": "application/json", **(headers or {})}
     if signed:
@@ -115,8 +125,11 @@ def request(cluster, node, method, path, body=None, *, signed=True, headers=None
     # Retry only when the server proves this mutation had no effect.
     deadline = time.monotonic() + 10
     while True:
+        timeout = 8 if write_deadline is None else write_deadline - time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError("write deadline expired")
         status, payload, response_headers = json_response(
-            uri, method, body, headers=headers
+            uri, method, body, headers=headers, timeout=timeout
         )
         if (
             status != 503

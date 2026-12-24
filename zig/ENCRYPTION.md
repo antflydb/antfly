@@ -18209,6 +18209,18 @@ drill interrupted each voter after the first rewrap, recovered with the
 successor and checked WAL controls for all six catalog stores. Both
 reports passed offline replay with the binary and report digests.
 
+The same package passed the three-shard volume drill. It rotated 42 data
+and six catalog envelopes, verified 162 WAL control digests, reopened
+all three data voters in isolation, and recovered onto six replacement
+volumes. Each shard accepted a fresh write after recovery and another
+after volume restore. Offline replay returned `consistent` for report
+SHA-256 `acfc38249ab87273f7d97f70b1ea91063d6d2725e82861f9a09a060368ecc1ba`.
+
+Batch requests use the remaining 45-second write budget. Earlier runs
+hit the eight-second HTTP timeout on a three-shard write. A timed-out
+write terminates the drill because its outcome is unknown. Start a fresh
+fixture for a new attempt.
+
 The stripped Debug Linux arm64 binary with SHA-256 prefix
 `ac7a6f05c90b` passed the Lite drill on a three-node kind cluster with
 Kubernetes v1.37.0. The drill checked the binary digest against the build
