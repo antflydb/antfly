@@ -853,7 +853,7 @@ binary as follows.
 python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
   --cases collect --filtered --rows 49152 --cycles 3 --idle-ms 0 \
   --read-repeats 48 --isolate-lexical \
-  --scratch-arms pressured admission windows combined
+  --compare-geometry --scratch-arms pressured admission windows combined
 ```
 
 All four arms use phase scratch, an 8 MiB shared pool and a forced high
@@ -861,9 +861,16 @@ pressure signal inside the fixture. The second adds transient admission,
 the third adds adaptive replay windows and the fourth adds both. Report
 the number of bypassed scan blocks, first touches, second touches and
 smaller windows. Zero means that path was unexercised. The fixed repeat
-checks use the same unchanged index. The driver also checks dense ordering
-across independently built cases. Investigate any differences before
-attributing them to the storage policy.
+checks use the same unchanged index. By default, the driver requires the same
+order across cases. With `--compare-geometry`, the synthetic benchmark
+seeds the first 64 rows separately, holds each remaining replay batch
+until submission ends, and pins the HBC route so exhaustive search cannot
+masquerade as better clustering. Runs that actually used narrower
+windows form a separate group. Within each group, ordering
+must match across cases. After database close the benchmark computes
+exhaustive cosine neighbors for each synthetic revision. Compare
+`truth_top_ten_matches` and account for this extra work in process
+elapsed time. A single query per revision only screens for changes.
 
 The server reads actual pressure. All three new switches default off.
 

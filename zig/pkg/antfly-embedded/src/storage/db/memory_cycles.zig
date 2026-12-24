@@ -239,6 +239,36 @@ fn vector(id: usize, cycle: usize) [dims]f32 {
     return values;
 }
 
+// Independent exhaustive reference for the fixed synthetic query. The
+// query norm is a positive constant. Equal scores retain ascending row ID.
+fn exactTopTen(rows: usize, cycle: usize) [10]usize {
+    const query = vector(0, cycle);
+    var scores: [10]f64 = @splat(-std.math.inf(f64));
+    var ids: [10]usize = undefined;
+    for (0..rows) |id| {
+        const row = vector(id, cycle);
+        var dot: f64 = 0;
+        var norm: f64 = 0;
+        for (row, query) |x, y| {
+            dot += @as(f64, x) * y;
+            norm += @as(f64, x) * x;
+        }
+        const score = dot / @sqrt(norm);
+        var pos = @min(id, scores.len);
+        while (pos > 0 and scores[pos - 1] < score) : (pos -= 1) {
+            if (pos < scores.len) {
+                scores[pos] = scores[pos - 1];
+                ids[pos] = ids[pos - 1];
+            }
+        }
+        if (pos < scores.len) {
+            scores[pos] = score;
+            ids[pos] = id;
+        }
+    }
+    return ids;
+}
+
 // Only bind mallinfo2 where the target libc exports it. Its arena
 // reservation includes the free list. Large mmaps are a separate total.
 const have_mallinfo = builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu() and std.c.versionCheck(.{ .major = 2, .minor = 33, .patch = 0 });
@@ -454,10 +484,21 @@ const Fixture = struct {
     fn update(self: Fixture, db: anytype, cycle: usize) !void {
         var writes: [64]types.BatchWrite = undefined;
         var first: usize = 0;
+        // Pin the initial tree and outstanding sequence range for geometry
+        // comparisons. Otherwise worker scheduling can change the tree even
+        // between two runs of the same binary with the same input.
+        const controlled = self.dense and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH");
+        var held = false;
+        defer if (held) db.abortDenseAutoBulkIngestSession();
         while (first < self.rows) : (first += writes.len) {
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const a = arena.allocator();
+            if (controlled and first == (if (cycle == 0) writes.len else @as(usize, 0))) {
+                try db.waitForCurrentSyncLevel(.full_index);
+                try db.beginDenseAutoBulkIngestSession();
+                held = true;
+            }
             const batch = writes[0..@min(self.rows - first, writes.len)];
             for (batch, first..) |*w, id| {
                 const key = try std.fmt.allocPrint(a, "row-{d}", .{id});
@@ -472,6 +513,10 @@ const Fixture = struct {
                 }, .{ .emit_null_optional_fields = false }) };
             }
             try db.batch(.{ .writes = batch, .sync_level = .write });
+        }
+        if (held) {
+            held = false;
+            try db.finishDenseAutoBulkIngestSessionWithOptions(.{ .compact = false });
         }
     }
 
@@ -549,6 +594,19 @@ const Fixture = struct {
         const filtered = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED");
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
+        // The ordinary planner can legitimately switch between exhaustive
+        // search and HBC for a small filter. The geometry experiment must
+        // exercise the same ANN route on both sides of consolidation.
+        const execution = @import("query/search_exec.zig");
+        const previous_route = execution.passage_route;
+        const previous_selected = execution.passage_selected;
+        defer execution.passage_route = previous_route;
+        defer execution.passage_selected = previous_selected;
+        const geometry = filtered and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH");
+        if (geometry) {
+            execution.passage_route = "hbc";
+            execution.passage_selected = null;
+        }
         const start = platform.time.monotonicNs();
         var result = try db.search(if (filtered) arena.allocator() else a, .{
             .index_name = "vec",
@@ -561,6 +619,7 @@ const Fixture = struct {
         });
         defer result.deinit();
         const us = (platform.time.monotonicNs() - start) / std.time.ns_per_us;
+        if (geometry) try std.testing.expectEqualStrings("hbc", execution.passage_selected orelse return error.MissingRouteDecision);
         if (result.hits.len == 0) return error.NoDenseFixtureHits;
         try std.testing.expect(result.hits.len <= 10);
         var search: Search = .{ .us = us };
@@ -783,4 +842,10 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     try std.testing.expectEqual(initial.views, final.views);
     try std.testing.expectEqual(initial.references, final.references);
     try std.testing.expectEqual(initial.retired, final.retired);
+    // Keep exhaustive reference computation out of every measured phase.
+    if (dense and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH")) {
+        for (0..cycles) |cycle| {
+            std.debug.print("memory_truth {f}\n", .{std.json.fmt(exactTopTen(rows, cycle), .{})});
+        }
+    }
 }

@@ -236,6 +236,29 @@ def check_order(samples, baseline):
     return indexed
 
 
+def exact_matches(lines, order, rows):
+    """One query per revision. Report counts and never treat repeats as new queries."""
+    exact = [
+        json.loads(line.split("memory_truth ", 1)[1])
+        for line in lines
+        if "memory_truth [" in line
+    ]
+    if len(exact) != len(order):
+        raise ValueError("missing exhaustive reference")
+    counts = []
+    for top, hits in zip(exact, order, strict=True):
+        if (
+            not isinstance(top, list)
+            or len(top) != 10
+            or any(type(i) is not int or not 0 <= i < rows for i in top)
+            or len(set(top)) != 10
+            or top[0] != 0
+        ):
+            raise ValueError("invalid exhaustive reference")
+        counts.append(len(set(top).intersection(hits)))
+    return counts
+
+
 def site_totals(lines, cycles):
     expected = {0, cycles // 2 - 1, cycles - 1}
     totals = {}
@@ -370,6 +393,11 @@ def main():
         choices=SCRATCH_ARMS,
         help="Run the requested Linux policies in order, in separate processes. Requires --filtered. Always compare ordered hits.",
     )
+    parser.add_argument(
+        "--compare-geometry",
+        action="store_true",
+        help="Compare pressure arms by exhaustive top-ten overlap. Still require identical ordering within a construction policy. Includes truth generation in process elapsed time.",
+    )
     args = parser.parse_args()
     base = {k: v for k, v in os.environ.items() if not k.startswith(PREFIX)}
     if (args.isolate_lexical or args.lexical_arena) and not args.read_repeats:
@@ -383,7 +411,15 @@ def main():
         )
     if args.scratch_arms and not args.filtered:
         parser.error("--scratch-arms requires --filtered")
-    order = None
+    if args.compare_geometry and (
+        not args.scratch_arms
+        or not set(args.scratch_arms) <= set(PRESSURE_ARMS)
+        or args.check_order
+    ):
+        parser.error(
+            "--compare-geometry needs only pressure arms and cannot relax --check-order"
+        )
+    orders = {}
     cases = (
         (arm, name) for arm in (args.scratch_arms or [None]) for name in args.cases
     )
@@ -395,6 +431,8 @@ def main():
             READ_REPEATS=str(args.read_repeats),
             IDLE_MS=str(args.idle_ms),
         )
+        if args.compare_geometry:
+            config["TRUTH"] = "1"
         if args.filtered:
             if "NO_TEXT" in config or "NO_VECTOR" in config:
                 parser.error("--filtered requires both indexes")
@@ -444,7 +482,14 @@ def main():
             args.isolate_lexical,
         )
         if args.check_order or arm is not None:
-            order = check_order(samples, order)
+            geometry = args.compare_geometry and bool(
+                pressure_counts(samples)["smaller_windows"]
+            )
+            orders[geometry] = check_order(samples, orders.get(geometry))
+            if args.compare_geometry:
+                summary["truth_top_ten_matches"] = exact_matches(
+                    result.stdout.splitlines(), orders[geometry], args.rows
+                )
         if scratch := scratch_summary(samples):
             summary["scratch"] = scratch
             summary["filtered"] = args.filtered
