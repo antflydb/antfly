@@ -696,6 +696,7 @@ fi
         "missing_interruption",
         "false_interruption",
         "prepare_log_race",
+        "prepare_checkpoint_race",
         "interrupt_log_race",
         "resume_log_race",
         "resume_claim_race",
@@ -848,6 +849,8 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
             return ""
         obj = objects[args[1]]
         if args[1] == "pod":
+            if fault == "prepare_checkpoint_race" and "pinned" in events:
+                objects["configmap"]["metadata"]["uid"] = "substituted"
             step = obj["spec"]["initContainers"][0]["name"]
             code = {
                 "prepare-rotation": 0 if fault == "wrong_exit" else 77,
@@ -923,6 +926,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
             "mutable",
             "unrelated",
             "changed_before_delete",
+            "prepare_checkpoint_race",
             "wrong_digest",
         }:
             assert "delete" not in events

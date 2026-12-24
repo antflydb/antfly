@@ -226,6 +226,10 @@ class Rotation:
         if pod and pod["metadata"]["uid"] == prepared:
             self.check_manifest(pod, self.preparation)
             self.check_pod(pod, "prepare-rotation", 77)
+            # The checkpoint may have changed while the pod was read or
+            # the PVC was annotated. Preserve the original inventory logs
+            # until both live resources still agree on the same binding.
+            self.check_binding(binding)
             delete_resource(self.run, self.kube, "pods", self.name, prepared)
             boundary("deleted")
             pod = None
