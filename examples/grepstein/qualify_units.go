@@ -105,6 +105,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
 			if unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality")
+				// Only the authenticated preview needs raw evidence. Restrict
+				// the projection to the batch containing the requested page.
+				if len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize {
+					body["fields"] = append(body["fields"].([]string), "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json", "provenance.ocr_recovery")
+				}
 			}
 		}
 		if cursor != nil {
@@ -141,6 +146,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						Source    struct {
 							Text       *string `json:"text"`
 							Provenance struct {
+								reviewGeometry
 								Receipt string `json:"ocr_output_quality"`
 								Digest  string `json:"source_sha256"`
 								Tasks   struct {
@@ -290,6 +296,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						return 0, fmt.Errorf("%s: missing published correction", id)
 					}
 					if len(comparisons) > 0 && comparisons[0].secondary != nil {
+						if comparisons[0].previewPage == units+1 {
+							geometry := p.reviewGeometry
+							geometry.Method, geometry.Quality = p.Method, p.Receipt
+							proof.Suggestions, proof.Retained = geometry.reviewCandidates(), geometry.retainedReading()
+						}
 						change, binding, err := comparisons[0].assess(units+1, text)
 						if err != nil {
 							return 0, err

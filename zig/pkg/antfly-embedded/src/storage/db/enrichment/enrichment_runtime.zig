@@ -25614,9 +25614,9 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
             }
             var route = recoveryRoute(config, unit.*) orelse continue;
             const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
-            var calls: u8 = 0;
+            var progress: RecoveryProgress = .{};
             const outcome: RegionRecoveryOutcome = if (!config.pinned_ocr_reader) .unpinned_reader else if (!document_extraction_mod.validRecoveryGeometry(unit.*)) .unsupported_geometry else if (needsRecoveryReference(route, unit.*)) .missing_reference else outcome: {
-                break :outcome recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit, offset, &calls, &route) catch |err| {
+                break :outcome recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit, offset, &progress, &route) catch |err| {
                     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
                     const cause = if (err == error.OutOfMemory) cause: {
                         if (budgeted_allocator) |*budgeted| if (budgeted.denialGeneration() != denials)
@@ -25632,8 +25632,8 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
                     break :outcome .{ .failed = cause };
                 };
             };
+            const calls = if (progress.calls == 0) 0 else progress.calls + offset;
             if (calls != 0) {
-                calls += offset;
                 const model = if (config.ocr_recovery_model.len != 0) config.ocr_recovery_model else config.ocr_model;
                 unit.ocr_recovery = document_extraction_mod.Recovery.init(model, calls, route, switch (outcome) {
                     .failed => .failed,
@@ -25647,10 +25647,10 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
             // terminal barcode disagreement marker used by pageQuality.
             if (outcome != .recovered and !(outcome == .review_only and route == .photo)) {
                 const warning = unit.extraction_warning orelse "";
-                const annotated = try std.fmt.allocPrint(alloc, "{s}; region_recovery={s}; region_calls={d}", .{ warning, switch (outcome) {
+                const annotated = try std.fmt.allocPrint(alloc, "{s}; region_recovery={s}{s}; region_calls={d}", .{ warning, switch (outcome) {
                     .failed => |cause| if (cause == error.ReadOutputTruncated) "output_limit" else @errorName(cause),
                     else => @tagName(outcome),
-                }, calls });
+                }, progress.preflightMarker(outcome), calls });
                 if (unit.extraction_warning) |owned| alloc.free(owned);
                 unit.extraction_warning = annotated;
             }
@@ -25971,6 +25971,59 @@ test "content aware OCR limits the final photo and detector route only" {
 /// The original render wave has released its leases before recovery starts.
 /// Hold one admitted page, run its bounded crops serially, and commit the
 /// replacement only after the complete set corroborates the retained text.
+// A tightly cropped photograph can look like a figure to a reader that
+// transcribes the label with the surrounding page in view. Only retry an
+// inconclusive localized read. Never override an identifier disagreement,
+// retry a provider failure here, or publish the alternate as literal text.
+fn needsPageContext(localized: bool, result: RegionRecoveryOutcome, calls: u8, limit: u8) bool {
+    if (!localized or calls != 1 or limit < 2) return false;
+    return switch (result) {
+        .generated_description, .empty_band_result, .footer_echo, .unchanged_text => true,
+        else => false,
+    };
+}
+
+test "content aware OCR bounds contextual recovery to an inconclusive label crop" {
+    try std.testing.expect(needsPageContext(true, .generated_description, 1, 2));
+    try std.testing.expect(needsPageContext(true, .footer_echo, 1, 2));
+    try std.testing.expect(!needsPageContext(false, .generated_description, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .empty_band_result, 1, 1));
+    try std.testing.expect(!needsPageContext(true, .review_only, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .reference_mismatch, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .{ .failed = error.Timeout }, 1, 2));
+    try std.testing.expect(!needsPageContext(true, .footer_echo, 2, 4));
+}
+
+// Distinguish an interrupted invocation from a failure while preparing
+// the next view. A failed preflight has no new call to repeat. A retry
+// with zero calls keeps the previous receipt in reviewPage.
+const RecoveryProgress = struct {
+    calls: u8 = 0,
+    invoking: bool = false,
+
+    fn preflightMarker(self: @This(), outcome: RegionRecoveryOutcome) []const u8 {
+        if (self.invoking or self.calls == 0 or outcome != .failed or outcome.failed == error.RecoveryWindowElapsed) return "";
+        return "; region_preflight=true";
+    }
+};
+
+test "content aware OCR resumes after the last completed crop on preflight failure" {
+    var progress = RecoveryProgress{};
+    const failure: RegionRecoveryOutcome = .{ .failed = error.InferenceCapacityUnavailable };
+    try std.testing.expectEqualStrings("", progress.preflightMarker(failure));
+    progress.calls = 1;
+    const a = std.testing.allocator;
+    const warning = try std.fmt.allocPrint(a, "; region_recovery={s}{s}; region_calls={d}", .{ @errorName(failure.failed), progress.preflightMarker(failure), progress.calls });
+    defer a.free(warning);
+    try std.testing.expectEqual(@as(?u8, 1), retryRegion(warning, 1));
+    try std.testing.expectEqual(@as(?u8, null), retryRegion(warning, 2));
+    try std.testing.expectEqual(@as(?u8, null), retryRegion("; region_recovery=Timeout; region_preflight=true; region_calls=1x", 1));
+    try std.testing.expectEqual(@as(?u8, null), retryRegion("; region_recovery=BadRequest; region_preflight=true; region_calls=1", 1));
+    progress.invoking = true;
+    try std.testing.expectEqualStrings("", progress.preflightMarker(failure));
+    try std.testing.expectEqual(@as(?u8, 0), retryRegion("; region_recovery=InferenceCapacityUnavailable; region_calls=1", 1));
+}
+
 fn recoverTruncatedPdfPage(
     runtime: *EnrichmentRuntime,
     alloc: Allocator,
@@ -25985,8 +26038,40 @@ fn recoverTruncatedPdfPage(
     unit: *document_extraction_mod.Unit,
     limit: u8,
     offset: u8,
-    calls: *u8,
+    progress: *RecoveryProgress,
     route: *@FieldType(document_extraction_mod.Recovery, "route"),
+) !RegionRecoveryOutcome {
+    const contextual = route.* == .quality_retry and config.recovery_render != null and
+        plainReview(config, unit.*) and document_extraction_mod.footerIdentifier(unit.text);
+    var localized = false;
+    if (!contextual or offset == 0) {
+        const result = try readRecoveryView(runtime, alloc, work, producer, coordinator, config, base_policy, source_bytes, fingerprint, content_type, unit, limit, offset, progress, route, &localized);
+        if (!needsPageContext(localized, result, progress.calls, limit)) return result;
+    } else if (offset != 1 or limit < 2) return .unsupported_geometry;
+    // The crop lease and high-resolution raster are released before a
+    // second render. Retry a failed second slot directly at baseline scale.
+    var original = config;
+    original.recovery_render = null;
+    return readRecoveryView(runtime, alloc, work, producer, coordinator, original, base_policy, source_bytes, fingerprint, content_type, unit, 1, 0, progress, route, &localized);
+}
+
+fn readRecoveryView(
+    runtime: *EnrichmentRuntime,
+    alloc: Allocator,
+    work: Allocator,
+    producer: asset_producer_mod.Producer,
+    coordinator: *RuntimePdfOcrCoordinator,
+    config: document_extraction_mod.Config,
+    base_policy: GeneratedTextBatchPolicy,
+    source_bytes: []const u8,
+    fingerprint: []const u8,
+    content_type: []const u8,
+    unit: *document_extraction_mod.Unit,
+    limit: u8,
+    offset: u8,
+    progress: *RecoveryProgress,
+    route: *@FieldType(document_extraction_mod.Recovery, "route"),
+    used_localized: *bool,
 ) !RegionRecoveryOutcome {
     const recovery = @import("ocr_region_recovery.zig");
     const plain = route.* == .quality_retry and plainReview(config, unit.*);
@@ -26092,6 +26177,7 @@ fn recoverTruncatedPdfPage(
     if (enhanced and (original_w == 0 or original_h == 0 or @max(x_ratio, y_ratio) - @min(x_ratio, y_ratio) > @as(u64, original_w) + original_h + page.width + page.height)) return .unsupported_geometry;
     var detected: ?recovery.Plan = if (route.* == .detected) (try grounded_page.planForRecovery(work, unit.*, original_w, original_h, limit, config, offset)) orelse return .unsupported_geometry else null;
     const localized = if (enhanced and plain and document_extraction_mod.footerIdentifier(unit.text)) try recovery.detailForReview(page.bytes, page.width, page.height, stride, owner, true) else null;
+    used_localized.* = localized != null;
     const detail = if (!plain and route.* == .quality_retry and config.ocr_mode == .auto)
         try recovery.photoDetail(page.bytes, page.width, page.height, stride, owner)
     else
@@ -26237,7 +26323,8 @@ fn recoverTruncatedPdfPage(
         defer invocation.deinit();
         const invocation_alloc = invocation.allocator();
         retry_after_ms = null;
-        calls.* += 1;
+        progress.calls += 1;
+        progress.invoking = true;
         const result = produceRuntimeOcrCrop(runtime, crop_producer, invocation_alloc, req, if (borrowed) &raster[0] else null) catch |err| {
             const cause = invocation.mapError(err);
             return recoveryInvocationFailure(runtime, scoped, policy.retry_fingerprint, cropInvocationCause(cause, detail_deadline), true, retry_after_ms);
@@ -26246,6 +26333,7 @@ fn recoverTruncatedPdfPage(
             .value => |v| v,
             .item_error => |e| return recoveryInvocationFailure(runtime, scoped, policy.retry_fingerprint, cropInvocationCause(e.cause, detail_deadline), e.retryable, e.retry_after_ms orelse retry_after_ms),
         };
+        progress.invoking = false;
         defer invocation_alloc.free(value);
         const response_alloc = if (full_page) alloc else work;
         var output = parseStructuredReaderUnitTextOutputAlloc(response_alloc, value) catch |err| switch (err) {
@@ -26323,7 +26411,7 @@ fn recoverTruncatedPdfPage(
         const evidence_json = try std.json.Stringify.valueAlloc(work, .{ .bbox = plan.boxes[0].rasterBbox(), .width = page.width, .height = page.height, .crop_quad = quad, .code128 = if (barcode) |*id| id.slice() else null }, .{});
         defer work.free(evidence_json);
         const mismatch = if (barcode) |*id| !recovery.containsCode(text.items, id.slice()) else false;
-        const warning = try std.fmt.allocPrint(alloc, "{s};uncovered_text_regions;region_calls={d};rotation_ccw={d};photo_evidence={s}{s}", .{ unit.extraction_warning orelse "", calls.*, if (photo.?.sideways) @as(u16, 90) else 0, evidence_json, if (mismatch) ";barcode_disagreement" else "" });
+        const warning = try std.fmt.allocPrint(alloc, "{s};uncovered_text_regions;region_calls={d};rotation_ccw={d};photo_evidence={s}{s}", .{ unit.extraction_warning orelse "", progress.calls, if (photo.?.sideways) @as(u16, 90) else 0, evidence_json, if (mismatch) ";barcode_disagreement" else "" });
         // Publish coordinates and review evidence together. Allocation failure
         // or rejection must leave the prior page diagnostics intact.
         errdefer alloc.free(warning);

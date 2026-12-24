@@ -1453,6 +1453,7 @@ pub const RecoveryDiagnostic = struct {
     start: usize,
     cause: []const u8,
     calls: u8,
+    preflight: bool,
 
     pub fn terminalSkip(self: @This()) bool {
         if (self.calls != 0) return false;
@@ -1467,11 +1468,14 @@ pub const RecoveryDiagnostic = struct {
         const start = std.mem.lastIndexOf(u8, warning, prefix) orelse return null;
         const tail = warning[start + prefix.len ..];
         const mark = std.mem.indexOfScalar(u8, tail, ';') orelse return null;
+        const preflight = "; region_preflight=true";
+        const pending = std.mem.startsWith(u8, tail[mark..], preflight);
+        const count_at = if (pending) mark + preflight.len else mark;
         const separator = "; region_calls=";
-        if (mark == 0 or !std.mem.startsWith(u8, tail[mark..], separator)) return null;
-        const digits = tail[mark + separator.len ..];
+        if (mark == 0 or !std.mem.startsWith(u8, tail[count_at..], separator)) return null;
+        const digits = tail[count_at + separator.len ..];
         if (digits.len != 1 or !std.ascii.isDigit(digits[0])) return null;
-        return .{ .start = start, .cause = tail[0..mark], .calls = digits[0] - '0' };
+        return .{ .start = start, .cause = tail[0..mark], .calls = digits[0] - '0', .preflight = pending };
     }
 };
 
@@ -1484,7 +1488,7 @@ pub fn retryRegion(warning: []const u8, calls: u8) ?u8 {
     if (diagnostic.calls != calls) return null;
     if (std.mem.eql(u8, diagnostic.cause, "RecoveryWindowElapsed")) return calls;
     inline for (.{ error.Timeout, error.ReadRequestTimeout, error.ReadExecutionTimeout, error.ReadModelLoadTimeout, error.InferenceCapacityUnavailable, error.InferenceUpstreamRateLimited }) |err|
-        if (std.mem.eql(u8, diagnostic.cause, @errorName(err))) return calls - 1;
+        if (std.mem.eql(u8, diagnostic.cause, @errorName(err))) return if (diagnostic.preflight) calls else calls - 1;
     return null;
 }
 

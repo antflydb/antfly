@@ -175,7 +175,8 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
     if (url.includes("&pipeline=v3_preserved")) return reply({version:"fixture:1", row_version:"47", text:"Footer",
-      comparison:{v1:"Original text",v2:"Second reading"}, verification:{generation:"5",change:"secondary_literal_regression"},decision:{event:"previous"}});
+      comparison:{v1:"Original text",v2:"Second reading",retained_literal:{candidate_text:"Displaced text"},
+        review_evidence:{width:100,height:220,candidates:[{text:"<script>suggestion",box:[10,20,50,60],detail:{rotation_ccw:90,code128:"123",corroborated:false}}]}}, verification:{generation:"5",change:"secondary_literal_regression"},decision:{event:"previous"}});
     if (url.includes("&pipeline=v3")) return reply({version:"fixture:1", row_version:"42", text:"Whole <script> page",
       verification:{generation:"9007199254740993",reason:"partial_review"}, decision:{event:""}});
     return reply({version:"fixture:1", row_version:"42", decision:{event:"prior", action:"publish"}});
@@ -199,6 +200,9 @@ test("review controls bind a decision to its source and never send a reviewer id
   await reviewButton("Review full v3_preserved transcript").onclick();
   assert.ok(reviewButton("Original text"));
   assert.ok(reviewButton("Second reading"));
+  assert.ok(reviewButton("Displaced text"));
+  assert.ok(reviewButton("<script>suggestion"));
+  assert.ok(descendants(panel).some(el => el.textContent?.includes("rotated 90° counterclockwise · Code 128 123 (verify separately)")));
   const field = descendants(panel).find(el => el.tagName === "textarea" && el.value === "Footer");
   field.value = "Corrected page\nFooter";
   const before = f.calls.length;

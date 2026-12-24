@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -87,6 +88,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				t.Fatal("transcript must use ordinary read access")
 			}
 			var q struct {
+				Fields    []string
 				Hierarchy struct{ Children struct{ Artifact string } }
 			}
 			if json.NewDecoder(r.Body).Decode(&q) != nil {
@@ -104,6 +106,11 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				producer = "document_units_v1"
 			}
 			out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"pdf_text","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed_embedded_preferred","tasks":{"ocr":%q},"quality":{"status":"needs_review","reasons":[%q]}}}}]}}]}`, producer, literal, source, hash, task, reason))
+			if producer == correctedUnits && pending == nil && slices.Contains(q.Fields, "provenance.grounded_page_json") {
+				const frame = `{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":"OPEN","box":[0,0,500,900]}]}`
+				evidence := fmt.Sprintf(`"provenance":{"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q},`, frame, reviewHash([]byte("alternate")))
+				out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(evidence), 1))
+			}
 			if producer == correctedUnits && pending != nil && current > generation {
 				raw, _ := json.Marshal(map[string]any{"correction": correctionReceipt{pending.Event, generation, pending.Prior}})
 				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"reviewed_transcript","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed","tasks":{"ocr":"partial"},"quality":{"status":"needs_review","reasons":["reviewed_transcript"]},"ocr_output_quality":%q}}}]}}]}`, producer, text, source, hash, string(raw)))
@@ -166,10 +173,11 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	})}
 	h := reviewHandler(table, client)
 	type preview struct {
-		Binding  *pageVerification `json:"verification"`
-		Verified bool
-		Text     string
-		Decision reviewEvent
+		Comparison reviewComparison
+		Binding    *pageVerification `json:"verification"`
+		Verified   bool
+		Text       string
+		Decision   reviewEvent
 	}
 	request := func(path string, cmd *reviewCommand, code int) preview {
 		method := "GET"
@@ -210,6 +218,9 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			artifact, route = "document_units_v3", strings.TrimSuffix(route, "_preserved")
 		}()
 		p := request(route, nil, 200)
+		if s := p.Comparison.Suggestions; s == nil || len(s.Items) != 1 || s.Items[0].Text != "OPEN" || p.Text != text {
+			t.Fatal("authenticated preview lost recovery evidence or replaced literal text")
+		}
 		if p.Binding == nil || p.Binding.Change != "secondary_literal_regression" || p.Binding.PDF != hash || !reviewDigest.MatchString(p.Binding.Comparison) {
 			t.Fatalf("bad dual binding: %+v", p.Binding)
 		}

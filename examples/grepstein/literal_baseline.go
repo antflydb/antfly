@@ -123,7 +123,10 @@ func (ref *literalBaseline) verify(ctx context.Context, client *http.Client) err
 // The staged migration compares against both generations, even when the
 // alias points at only one. A proof includes BOTH manifest and page hashes.
 // No text or model output from a sibling is ever copied into the candidate.
-type comparisonSet struct{ primary, secondary *literalBaseline }
+type comparisonSet struct {
+	primary, secondary *literalBaseline
+	previewPage        int
+}
 
 func loadComparisons(ctx, manifestCtx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, name string, candidate []byte) (comparisonSet, error) {
 	var set comparisonSet

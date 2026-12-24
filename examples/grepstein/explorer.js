@@ -237,6 +237,25 @@ function reviewControls(side, original, page, version, pipeline) {
       verification.append(help);
       message.textContent = "";
       if (data.comparison) {
+        const evidence = data.comparison.review_evidence;
+        const displaced = data.comparison.retained_literal;
+        for (const [label, content] of [
+          ...(displaced ? [["Displaced reading", displaced.candidate_text]] : []),
+          ...(evidence?.candidates || []).map(item => {
+            const detail = item.detail;
+            const location = `box ${item.box.join(", ")} on ${evidence.width}×${evidence.height}`;
+            const angle = detail?.rotation_ccw ? ` · rotated ${detail.rotation_ccw}° counterclockwise` : "";
+            const barcode = detail?.code128 ? ` · Code 128 ${detail.code128} (${detail.corroborated ? "matches reading" : "verify separately"})` : "";
+            return [`Alternate reading · verify against the original · ${location}${angle}${barcode}`, item.text];
+          })
+        ]) {
+          const hint = document.createElement("details"), summary = document.createElement("summary"), value = document.createElement("pre");
+          summary.textContent = label;
+          value.style.whiteSpace = "pre-wrap";
+          value.textContent = content;
+          hint.append(summary, value);
+          verification.append(hint);
+        }
         for (const generation of ["v1", "v2"]) {
           const witness = document.createElement("details"), summary = document.createElement("summary"), value = document.createElement("pre");
           summary.textContent = "Compare with " + generation;

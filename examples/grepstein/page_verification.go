@@ -40,9 +40,11 @@ func (r correctionReceipt) valid() bool {
 }
 
 type reviewProof struct {
-	Comparison string             `json:"comparison_sha256,omitempty"`
-	Change     string             `json:"change,omitempty"`
-	Correction *correctionReceipt `json:"-"`
+	Suggestions *reviewCandidates
+	Retained    *retainedReading
+	Comparison  string             `json:"comparison_sha256,omitempty"`
+	Change      string             `json:"change,omitempty"`
+	Correction  *correctionReceipt `json:"-"`
 }
 type pageVerification struct {
 	Fingerprint string `json:"source_fingerprint,omitempty"`
@@ -171,6 +173,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 			return nil, "", err
 		}
 	}
+	refs.previewPage = page - first + 1
 	var binding *pageVerification
 	var literal string
 	_, err = walkLiteralPages(ctx, client, tableURL, id, doc.URL, snapshot.Count, corpusProfile{Evidence: pdfPageEvidence}, artifact, *m.Attempted, true, failures, nil, func(n int, text, reason string, proof reviewProof) error {
@@ -191,6 +194,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 		if e == nil {
 			binding.withProof(snapshot, proof)
 			if refs.secondary != nil {
+				view.Suggestions, view.Retained = proof.Suggestions, proof.Retained
 				view.Primary, view.Secondary = refs.primary.pages[n-1], refs.secondary.pages[n-1]
 			}
 		}
@@ -328,9 +332,11 @@ func (c *verificationChecks) recheck(ctx context.Context, client *http.Client) e
 // Keep witnesses out of the public row and of the journal key. The event
 // binds both texts by digest. Only the authenticated preview returns them.
 type reviewComparison struct {
-	Primary         string `json:"v1"`
-	Secondary       string `json:"v2"`
-	MissingFragment bool   `json:"missing_fragment"`
+	Suggestions     *reviewCandidates `json:"review_evidence,omitempty"`
+	Retained        *retainedReading  `json:"retained_literal,omitempty"`
+	Primary         string            `json:"v1"`
+	Secondary       string            `json:"v2"`
+	MissingFragment bool              `json:"missing_fragment"`
 }
 
 // Submit the same artifact repair envelope as native page reviews. Keep

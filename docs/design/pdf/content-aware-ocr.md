@@ -344,6 +344,12 @@ reading and the failed recovery receipt and require review.
 Localized label reads use at most 1,024 output tokens, including a crop
 selected after routing a full-page retry. Keep the original prompt mode.
 Full-page retries retain the configured budget for dense text and tables.
+When a localized label yields only a figure description, empty text or
+the existing footer and the budget permits two reads, release its raster
+and try the original full page once. A transient failure on the second
+read resumes at the second slot. A conflicting identifier or provider
+failure on the first read never triggers this fallback. The full-page
+suggestion remains private and requires review.
 
 ### Whole-page transcript repair
 
