@@ -209,6 +209,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
                 return err;
             };
             if (assigned != expected) return error.WrongLogSequence;
+            if (@hasDecl(Wal, "recordQuePaxaFrame")) for (frames) |frame| Wal.recordQuePaxaFrame(frame.len);
             self.last_lsn = last;
             return expected;
         }
@@ -232,6 +233,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
                 self.noteDiskFull(err, &.{frame});
                 return err;
             };
+            if (@hasDecl(Wal, "recordQuePaxaFrame")) Wal.recordQuePaxaFrame(frame.len);
             self.last_lsn = expected;
             return expected;
         }

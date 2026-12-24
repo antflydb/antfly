@@ -1392,7 +1392,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
         .name = "quepaxa-mounted-table",
         .root_module = data_consumer_module,
-        .filters = &.{ "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa coalesces passive cancellation", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa index owner controls require current shard work", "QuePaxa data voter resumes selected snapshot", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge rejects a receiver mutation from a previous worker", "QuePaxa online merge reopens a retained donor and fences release", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa graph receipt decoder activation survives a linked catalog restart", "QuePaxa scoped metadata voter publishes" },
+        .filters = &.{ "QuePaxa policy installs reject ordinary ingress", "QuePaxa coalesces document writes with uncustomized full-text indexes", "QuePaxa rechecks write coalescing after a catalog revision changes", "QuePaxa coalesces passive cancellation", "QuePaxa coalesces ordered counter transforms", "QuePaxa slot admission distinguishes", "QuePaxa holds a returned shard route until Raft publishes it", "QuePaxa orders scoped restore controls", "QuePaxa routed rows survive a linked owner restart", "QuePaxa scheduled followers share bounded executor capacity across shards", "QuePaxa shard work transfers between voters", "QuePaxa index owner controls require current shard work", "QuePaxa data voter resumes selected snapshot", "QuePaxa automatic compaction backs off", "packed receipt snapshots reconstruct original success and rejection outcomes", "QuePaxa sparse snapshot restores expired and retained outcomes against the compacted log", "QuePaxa streams and authenticates a native package above the legacy snapshot limit", "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes", "QuePaxa learner resumes interrupted copy only for the same plan and cut", "QuePaxa successor publishes a retained cross-shard commit after coordinator loss", "QuePaxa online merge rejects a receiver mutation from a previous worker", "QuePaxa online merge reopens a retained donor and fences release", "QuePaxa rewrite donor writes require both current work assignments", "QuePaxa split destination voters keep data private", "QuePaxa hosted split source uses fenced transition actions", "QuePaxa metadata history survives a linked owner restart", "QuePaxa graph receipt decoder activation survives a linked catalog restart", "QuePaxa scoped metadata voter publishes" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);
@@ -1556,6 +1556,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "restore worker routes table restores",
             "restore worker schema routing",
             "public api routes compile",
+            "operation names are ordinary table names until a separate suffix follows",
             "table repair job records bounded pass and continuation",
             "table repair job continues bounded passes across restart",
             "table repair job verifies earlier pending shards before success",
@@ -2534,6 +2535,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HBC recall",
     } ++ hot_standby_test_filters;
     const lib_unit_default_filters = [_][]const u8{
+        "context host caches catalog declarations",
         "external dense readiness requires complete artifact publication",
         "external embeddings index readiness does not require table doc coverage",
         "compiled CHECK",
@@ -2737,6 +2739,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "table contract preserves typed artifact-backed graph configuration",
         "table contract preserves graph metric configuration and rejects malformed nested values",
         "table contract rejects unknown fields in closed nested index objects",
+        "table contract preserves boolean hard separators in chunked indexes",
         "table contract treats nullable nested index fields as omitted",
         "table contract preserves artifact-backed public full text indexes",
         "table contract accepts the transcriber enrichment shorthand",
@@ -4343,6 +4346,30 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const antfly_test_step = b.step("antfly-test", "Run default Antfly unit, VOPR, integration, chaos, and recall checks");
 
     const unit_test_step = b.step("antfly-unit-test", "Run hermetic unit and focused integration test buckets without metadata chaos simulations");
+    // These dependency-free contracts span server and embedded modules.
+    // Zig does not discover tests through their production module aliases.
+    const tenant_step = b.step("antfly-tenant-placement-test", "Run tenant admission, partition, pool and search activity contracts");
+    {
+        const support = @import("../../../build_support/antfly/test_support.zig");
+        const roots = [_][]const u8{
+            "pkg/antfly-embedded/src/common/tenant_profile.zig",
+            "pkg/antfly-embedded/src/sql/tenant_partitions_scale_test.zig",
+            "pkg/antfly/src/api/sql/execution/tenant_pool.zig",
+            "pkg/antfly/src/api/sql/execution/tenant_search_activity.zig",
+        };
+        var shards: [roots.len]support.OwnerTests = undefined;
+        for (roots, &shards) |root, *shard| {
+            shard.* = .{
+                .artifact = b.addTest(.{
+                    .root_module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize }),
+                    .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+                }),
+                .filters = &.{},
+            };
+        }
+        support.addOwnerTestRuns(b, tenant_step, &shards, &.{});
+    }
+    unit_test_step.dependOn(tenant_step);
     unit_test_step.dependOn(&schema_submission_run.step);
     unit_test_step.dependOn(&index_candidate_run.step);
     unit_test_step.dependOn(&lifecycle_lock_run.step);
@@ -4894,6 +4921,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, cypher_status_protocol_tests).step);
 
     const lib_metadata_logic_default_filters = [_][]const u8{
+        "linearizable metadata read tracker",
+        "metadata service cancels read barriers",
+        "restore progress synchronization",
+        "table provisioner reads restore progress through shard owner adapter",
         "metadata reconciler",
         "transition state",
         "metadata server ",
@@ -4938,6 +4969,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "metadata linearizable snapshot detects concurrent projection changes",
         "coherent linearizable snapshot retries a torn capture and preserves request context",
         "metadata http client signs internal routes without leaking authority to public routes",
+        "metadata http client releases catalog retry scratch under the caller budget",
+        "metadata http client requires a unique recognized SQL snapshot version",
         "metadata http client fetches one bounded linearizable snapshot",
         "stamped definition replacement falls back to v0.2 text route",
         "definition replacement does not replay an ambiguous admitted request",

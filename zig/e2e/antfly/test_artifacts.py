@@ -916,7 +916,14 @@ def _assert_pdf_review_preview_and_preserve(
     assert quality["human_verified"] is False
 
 
-def test_managed_pdf_repair_only_reads_failed_page(stateful_api, pdf_ocr_e2e_server):
+@pytest.mark.parametrize(
+    ("retry_text", "preserved"),
+    [("CONTROL 2 restored", True), ("CONTROL", False)],
+    ids=["preserve-native-text", "lose-native-text"],
+)
+def test_managed_pdf_repair_only_reads_failed_page(
+    stateful_api, pdf_ocr_e2e_server, retry_text, preserved
+):
     server = pdf_ocr_e2e_server
     server.recovery_crop_text = "unused"
     server.truncating_widths = {202}
@@ -982,7 +989,10 @@ def test_managed_pdf_repair_only_reads_failed_page(stateful_api, pdf_ocr_e2e_ser
     assert before["ocr_failed_page_numbers"] == [2]
     initial = server.stats()["png_requests"]
     assert initial == 3
-    server.truncating_widths = {999}
+    # Only page two can succeed on retry. Its native fallback reads
+    # "CONTROL 2", so a replacement must preserve both tokens.
+    server.truncating_widths = {201, 203}
+    server.whole_page_text = retry_text
     job = stateful_api.post(
         f"{repair}/jobs",
         {
@@ -994,11 +1004,28 @@ def test_managed_pdf_repair_only_reads_failed_page(stateful_api, pdf_ocr_e2e_ser
         },
     )
     advance = f"{repair}/jobs/{job['job_id']}/advance"
-    assert wait_until(
-        lambda: stateful_api.post(advance, {})["phase"] == "succeeded",
+    finished = wait_until(
+        lambda: stateful_api.post(advance, {}),
+        ready_when=lambda job: (
+            job is not None and job["phase"] not in ("queued", "running")
+        ),
         timeout_s=60,
         interval_s=0.25,
     )
+    assert finished, server.stats()
+    assert server.stats()["png_requests"] == initial + 1
+    if not preserved:
+        assert finished["phase"] == "completed_with_failures", finished
+        assert {f["error_code"] for f in finished["remaining_failures"]} == {
+            "OcrEvidenceRegression"
+        }
+        assert debt() == {"primary_text", "other_text"}
+        retained = stateful_api.get(path)
+        assert retained["generation"] == before["generation"]
+        assert retained["ocr_failed_page_numbers"] == [2]
+        return
+
+    assert finished["phase"] == "succeeded", finished
     assert wait_until(lambda: not debt(), timeout_s=60, interval_s=0.25)
     after = stateful_api.get(path)
     assert after["generation"] == before["generation"] + 1
@@ -1006,7 +1033,6 @@ def test_managed_pdf_repair_only_reads_failed_page(stateful_api, pdf_ocr_e2e_ser
     assert after["reprocess"]["accepted_sequence"] > 0
     assert after["ocr_failed_page_numbers"] == []
     assert after["ocr_attempted_count"] == 3
-    assert server.stats()["png_requests"] == initial + 1
 
 
 @pytest.mark.parametrize(

@@ -42,6 +42,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -1313,6 +1314,9 @@ class StatefulAntflyServer:
         self.binary = binary
         self.host = host
         self.auth_enabled = auth_enabled
+        # Both roles must recognize prepared SQL and Cypher writes across
+        # restarts. Keep this test authority private to this cluster.
+        self._sql_preparation_secret = secrets.token_hex(32)
         self.metadata_admin_url: str | None = None
         self.metadata_proc: subprocess.Popen[str] | None = None
         self.data_proc: subprocess.Popen[str] | None = None
@@ -1377,6 +1381,21 @@ class StatefulAntflyServer:
             raise
 
     def _start_processes(self, *, truncate_logs: bool) -> None:
+        env = os.environ.copy()
+        # Preserve explicit configuration, including incomplete pairs so
+        # the runtime can reject them. Standalone provisions its own key.
+        if not any(
+            key in env
+            for key in (
+                "ANTFLY_SQL_PREPARATION_SECRET",
+                "ANTFLY_SQL_PREPARATION_ISSUER",
+                "ANTFLY_SQL_PREPARATION_AUTHORITY",
+                "ANTFLY_TRUSTED_PRINCIPAL_SECRET",
+                "ANTFLY_TRUSTED_PRINCIPAL_ISSUER",
+            )
+        ):
+            env["ANTFLY_SQL_PREPARATION_SECRET"] = self._sql_preparation_secret
+            env["ANTFLY_SQL_PREPARATION_ISSUER"] = "antfly-e2e-sql"
         if truncate_logs:
             self.metadata_log_file = self.metadata_log_path.open("w")
             self.data_log_file = self.data_log_path.open("w")
@@ -1393,6 +1412,7 @@ class StatefulAntflyServer:
             (self.metadata_port, self.metadata_admin_port),
             lambda: subprocess.Popen(
                 metadata_command,
+                env=env,
                 stdout=self.metadata_log_file,
                 stderr=subprocess.STDOUT,
                 cwd=self.root,
@@ -1427,11 +1447,11 @@ class StatefulAntflyServer:
                 data_command,
                 env=(
                     {
-                        **os.environ,
+                        **env,
                         "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
                     }
                     if self.auth_enabled
-                    else None
+                    else env
                 ),
                 stdout=self.data_log_file,
                 stderr=subprocess.STDOUT,

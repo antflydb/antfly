@@ -33,6 +33,7 @@ const asset_producer_mod = @import("enrichment/asset_producer.zig");
 const backend_types = @import("../backend_types.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
+const dense_counters = @import("dense_artifact_counters.zig");
 const change_journal_mod = @import("derived/change_journal.zig");
 const chunk_artifact_mod = @import("../../chunking/chunk.zig");
 const chunker_mod = if (builtin.os.tag == .freestanding or builtin.is_test or build_options.bench_minimal_deps)
@@ -109,6 +110,158 @@ const vectorindex_hbc_index = @import("antfly_vectorindex").hbc_index;
 
 fn requestContext(writes: anytype) ?@import("antfly_inference_execution_context").RequestContext {
     return if (@hasField(@TypeOf(writes.*), "context")) writes.context else null;
+}
+
+/// Applies the policy to a comparison: identical output is kept as is,
+/// a differing one is kept (`keep`, reported as conflict) or replaced.
+fn seedDecision(existing: ?artifact_seeds.Result, policy: artifact_seeds.ConflictPolicy) artifact_seeds.Result {
+    const found = existing orelse return .{ .outcome = .accepted };
+    if (found.outcome == .conflict and policy == .replace) return .{ .outcome = .replaced, .existing_origin = found.existing_origin };
+    return found;
+}
+
+const VectorSeed = union(enum) {
+    dense: []const f32,
+    sparse: artifact_seeds.SparseVector,
+};
+
+/// Only output for the same input can conflict. Allocation failure during
+/// ordered apply must never turn an identical vector into a replacement.
+fn compareStoredVector(read: anytype, key: []const u8, source_hash: ?u64, seed: VectorSeed) !?artifact_seeds.Result {
+    const codec = enrichment_artifact_codec;
+    const raw = read.getLeased(key) catch |err| if (err == error.NotFound) return null else return err;
+    const header = codec.decodeHeader(raw) catch return null;
+    const kind: codec.Kind = switch (seed) {
+        .dense => .dense_embedding,
+        .sparse => .sparse_embedding,
+    };
+    if (header.kind != kind) return null;
+    if (!header.flags.authored) {
+        const expected = source_hash orelse return null;
+        if (!header.flags.has_source_hash or header.source_hash != expected) return null;
+    }
+    const same = switch (seed) {
+        .dense => |vector| codec.denseEmbeddingEquals(raw, vector),
+        .sparse => |vector| codec.sparseEmbeddingEquals(raw, vector.indices, vector.values),
+    };
+    return .{
+        .outcome = if (same) .unchanged else .conflict,
+        .existing_origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated,
+    };
+}
+
+test "db artifact seed comparison borrows unaligned vectors and propagates read errors" {
+    const a = std.testing.allocator;
+    const codec = enrichment_artifact_codec;
+    const Probe = struct {
+        result: error{ OutOfMemory, NotFound }![]const u8,
+        fn getLeased(self: *@This(), _: []const u8) ![]const u8 {
+            return self.result;
+        }
+    };
+    var storage: [128]u8 align(4) = undefined;
+    var probe = Probe{ .result = error.OutOfMemory };
+    var values = [_]f32{ 1, -0.0, 2 };
+    const dense: VectorSeed = .{ .dense = &values };
+    try std.testing.expectError(error.OutOfMemory, compareStoredVector(&probe, "v", 42, dense));
+    probe.result = error.NotFound;
+    try std.testing.expect(try compareStoredVector(&probe, "v", 42, dense) == null);
+
+    const encoded = try codec.encodeProducedDenseEmbeddingAlloc(a, 42, true, &.{ 1, 0, 2 });
+    defer a.free(encoded);
+    @memcpy(storage[1..][0..encoded.len], encoded);
+    probe.result = storage[1..][0..encoded.len];
+    const match = seedDecision(try compareStoredVector(&probe, "v", 42, dense), .replace);
+    try std.testing.expectEqual(.unchanged, match.outcome);
+    try std.testing.expectEqual(.generated, match.existing_origin.?);
+    try std.testing.expect(try compareStoredVector(&probe, "v", 43, dense) == null);
+    values[2] = 4;
+    try std.testing.expectEqual(.replaced, seedDecision(try compareStoredVector(&probe, "v", 42, dense), .replace).outcome);
+    values[2] = 2;
+    const stub = try codec.encodeElidedDenseEmbeddingAlloc(a, try codec.decodeHeader(encoded), 3, 0);
+    defer a.free(stub);
+    probe.result = stub;
+    try std.testing.expectEqual(.conflict, seedDecision(try compareStoredVector(&probe, "v", 42, dense), .keep).outcome);
+
+    var indices = [_]u32{ 1, 3, 9 };
+    const sparse: VectorSeed = .{ .sparse = .{ .indices = &indices, .values = &values } };
+    const authored = try codec.encodeAuthoredSparseEmbeddingAlloc(a, &indices, &values);
+    defer a.free(authored);
+    @memcpy(storage[1..][0..authored.len], authored);
+    probe.result = storage[1..][0..authored.len];
+    const same = seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .replace);
+    try std.testing.expectEqual(.unchanged, same.outcome);
+    try std.testing.expectEqual(.external, same.existing_origin.?);
+    try std.testing.expect(try compareStoredVector(&probe, "v", 42, dense) == null);
+    indices[2] = 10;
+    try std.testing.expectEqual(.conflict, seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .keep).outcome);
+    indices[2] = 9;
+    values[2] = 3;
+    try std.testing.expectEqual(.replaced, seedDecision(try compareStoredVector(&probe, "v", 42, sparse), .replace).outcome);
+}
+
+/// Preparation can race a delete before the document revision is checked.
+/// Copy the output we compared directly into the packet while its probe
+/// lease is valid. A second lookup could return a different value or none.
+fn stageAssetSeed(
+    alloc: std.mem.Allocator,
+    read: anytype,
+    writes: *execution_resources.PreparedArtifactWrites,
+    state: docstore_mod.KVPair,
+    seed: docstore_mod.KVPair,
+    policy: artifact_seeds.ConflictPolicy,
+) !struct { decision: artifact_seeds.Result, value: []const u8 } {
+    const stored: ?[]const u8 = existing: {
+        const current = read.get(state.key) catch |err| if (err == error.NotFound) break :existing null else return err;
+        if (!std.mem.eql(u8, current, state.value)) break :existing null;
+        break :existing read.get(seed.key) catch |err| if (err == error.NotFound) null else return err;
+    };
+    // Asset rows have no origin. A matching state means the producer
+    // or an earlier seed accepted this output for the same input.
+    const decision = seedDecision(if (stored) |value| .{
+        .outcome = if (std.mem.eql(u8, value, seed.value)) .unchanged else .conflict,
+        .existing_origin = .generated,
+    } else null, policy);
+    const selected = if (decision.outcome == .replaced) seed.value else stored orelse seed.value;
+    try result_collectors.appendArtifact(alloc, writes, seed.key, selected);
+    return .{ .decision = decision, .value = writes.list.getLast().value };
+}
+
+test "db artifact seed preparation keeps the compared output when the next probe would miss" {
+    const Probe = struct {
+        value: [3]u8 = "old".*,
+        reads: usize = 0,
+
+        fn get(self: *@This(), key: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, key, "state")) return "current";
+            try std.testing.expectEqualStrings("asset", key);
+            self.reads += 1;
+            if (self.reads > 1) return error.NotFound;
+            return &self.value;
+        }
+    };
+    const a = std.testing.allocator;
+    const Case = struct { policy: artifact_seeds.ConflictPolicy, value: []const u8, outcome: artifact_seeds.Outcome };
+    for ([_]Case{
+        .{ .policy = .keep, .value = "old", .outcome = .unchanged },
+        .{ .policy = .keep, .value = "new", .outcome = .conflict },
+        .{ .policy = .replace, .value = "new", .outcome = .replaced },
+    }) |case| {
+        var probe = Probe{};
+        var writes = execution_resources.PreparedArtifactWrites{};
+        defer writes.deinit(a);
+        defer for (writes.items) |write| {
+            a.free(write.key);
+            a.free(write.value);
+        };
+        const result = try stageAssetSeed(a, &probe, &writes, .{ .key = "state", .value = "current" }, .{ .key = "asset", .value = case.value }, case.policy);
+        @memset(&probe.value, 0);
+        try std.testing.expectEqual(case.outcome, result.decision.outcome);
+        try std.testing.expectEqual(1, probe.reads);
+        try std.testing.expectEqual(1, writes.items.len);
+        try std.testing.expectEqualStrings(if (case.outcome == .replaced) "new" else "old", result.value);
+        try std.testing.expectEqualStrings(result.value, writes.items[0].value);
+    }
 }
 
 pub fn ImplementationFor(comptime S: type, comptime D: type) type {
@@ -225,172 +378,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             delta: i64 = 0,
         };
 
-        pub const DenseArtifactCounterCatalog = struct {
-            targets: std.ArrayListUnmanaged(DenseArtifactCounterTarget) = .empty,
-            by_artifact: std.HashMapUnmanaged(DenseArtifactTargetKey, std.ArrayListUnmanaged(usize), DenseArtifactTargetKeyContext, 80) = .empty,
-
-            pub fn deinit(self: *@This(), alloc: Allocator) void {
-                var values = self.by_artifact.valueIterator();
-                while (values.next()) |indices| indices.deinit(alloc);
-                self.by_artifact.deinit(alloc);
-                for (self.targets.items) |*target| target.deinit(alloc);
-                self.targets.deinit(alloc);
-                self.* = .{};
-            }
-
-            fn indexTarget(self: *const @This(), index_name: []const u8) ?usize {
-                for (self.targets.items, 0..) |target, i| {
-                    if (std.mem.eql(u8, target.index_name, index_name)) return i;
-                }
-                return null;
-            }
-
-            fn add(
-                self: *@This(),
-                alloc: Allocator,
-                index_name: []const u8,
-                artifact_name: []const u8,
-                dims: u32,
-            ) !void {
-                if (self.indexTarget(index_name)) |target_idx| {
-                    const target = &self.targets.items[target_idx];
-                    for (target.artifact_names.items) |configured| {
-                        if (std.mem.eql(u8, configured, artifact_name)) return;
-                    }
-                    const owned_name = try alloc.dupe(u8, artifact_name);
-                    errdefer alloc.free(owned_name);
-                    try target.artifact_names.append(alloc, owned_name);
-                    const key: DenseArtifactTargetKey = .{ .artifact_name = owned_name, .dims = dims };
-                    var entry = try self.by_artifact.getOrPut(alloc, key);
-                    if (!entry.found_existing) entry.value_ptr.* = .empty;
-                    try entry.value_ptr.append(alloc, target_idx);
-                    return;
-                }
-                var owned_index_name: ?[]u8 = try alloc.dupe(u8, index_name);
-                errdefer if (owned_index_name) |value| alloc.free(value);
-                var owned_artifact_name: ?[]u8 = try alloc.dupe(u8, artifact_name);
-                errdefer if (owned_artifact_name) |value| alloc.free(value);
-                var artifact_names = std.ArrayListUnmanaged([]u8).empty;
-                errdefer artifact_names.deinit(alloc);
-                try artifact_names.append(alloc, owned_artifact_name.?);
-                try self.targets.append(alloc, .{
-                    .index_name = owned_index_name.?,
-                    .artifact_names = artifact_names,
-                    .dims = dims,
-                });
-                artifact_names = .empty;
-                owned_index_name = null;
-                owned_artifact_name = null;
-                var keep_target = false;
-                errdefer if (!keep_target) {
-                    var removed = self.targets.pop().?;
-                    removed.deinit(alloc);
-                };
-
-                const target_idx = self.targets.items.len - 1;
-                const target = &self.targets.items[target_idx];
-                const key: DenseArtifactTargetKey = .{
-                    .artifact_name = target.artifact_names.items[0],
-                    .dims = target.dims,
-                };
-                var entry = try self.by_artifact.getOrPut(alloc, key);
-                if (!entry.found_existing) entry.value_ptr.* = .empty;
-                errdefer if (!entry.found_existing) {
-                    entry.value_ptr.deinit(alloc);
-                    _ = self.by_artifact.remove(key);
-                };
-                try entry.value_ptr.append(alloc, target_idx);
-                keep_target = true;
-            }
-
-            fn init(
-                alloc: Allocator,
-                index_manager: *const index_manager_mod.IndexManager,
-            ) !DenseArtifactCounterCatalog {
-                var catalog: DenseArtifactCounterCatalog = .{};
-                errdefer catalog.deinit(alloc);
-
-                for (index_manager.dense_indexes.items) |*entry| {
-                    const artifact_backed = entry.external or entry.chunk_name != null or entry.embedding_name != null or entry.embedding_names.len > 0;
-                    if (!artifact_backed) continue;
-                    if (entry.embedding_names.len > 0) {
-                        for (entry.embedding_names) |artifact_name| try catalog.add(alloc, entry.config.name, artifact_name, entry.dims);
-                    } else {
-                        try catalog.add(alloc, entry.config.name, denseArtifactNameForEntry(entry), entry.dims);
-                    }
-                }
-                for (index_manager.status_only_index_configs) |cfg| {
-                    if (cfg.kind != .dense_vector or catalog.indexTarget(cfg.name) != null) continue;
-                    const requires_coverage = index_manager_mod.denseConfigRequiresArtifactCoverage(alloc, cfg) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        // Invalid/unsupported quarantined configs are deliberately
-                        // isolated from healthy indexes. They cannot have a valid
-                        // counter target and must not make unrelated writes fail.
-                        else => continue,
-                    };
-                    if (!requires_coverage) continue;
-                    const artifact_names = index_manager_mod.denseConfigArtifactNamesAlloc(alloc, cfg) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => continue,
-                    };
-                    defer {
-                        for (artifact_names) |name| alloc.free(name);
-                        alloc.free(artifact_names);
-                    }
-                    const dims = index_manager_mod.denseConfigDimensions(alloc, cfg) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => continue,
-                    };
-                    for (artifact_names) |artifact_name| try catalog.add(alloc, cfg.name, artifact_name, dims);
-                }
-                return catalog;
-            }
-
-            fn targetsFor(
-                self: *const @This(),
-                artifact_name: []const u8,
-                dims: u32,
-            ) []const usize {
-                const indices = self.by_artifact.get(.{
-                    .artifact_name = artifact_name,
-                    .dims = dims,
-                }) orelse return &.{};
-                return indices.items;
-            }
-        };
-
-        pub const DenseArtifactCounterTarget = struct {
-            index_name: []u8,
-            artifact_names: std.ArrayListUnmanaged([]u8) = .empty,
-            dims: u32,
-
-            pub fn deinit(self: *@This(), alloc: Allocator) void {
-                alloc.free(self.index_name);
-                for (self.artifact_names.items) |name| alloc.free(name);
-                self.artifact_names.deinit(alloc);
-                self.* = undefined;
-            }
-        };
-
-        pub const DenseArtifactTargetKey = struct {
-            artifact_name: []const u8,
-            dims: u32,
-        };
-
-        pub const DenseArtifactTargetKeyContext = struct {
-            pub fn hash(_: @This(), key: DenseArtifactTargetKey) u64 {
-                var hasher = std.hash.Wyhash.init(0);
-                const artifact_name_len: u64 = @intCast(key.artifact_name.len);
-                hasher.update(std.mem.asBytes(&artifact_name_len));
-                hasher.update(key.artifact_name);
-                hasher.update(std.mem.asBytes(&key.dims));
-                return hasher.final();
-            }
-
-            pub fn eql(_: @This(), lhs: DenseArtifactTargetKey, rhs: DenseArtifactTargetKey) bool {
-                return lhs.dims == rhs.dims and std.mem.eql(u8, lhs.artifact_name, rhs.artifact_name);
-            }
-        };
+        pub const DenseArtifactCounterCatalog = dense_counters.DenseArtifactCounterCatalog;
+        pub const DenseArtifactCounterTarget = dense_counters.DenseArtifactCounterTarget;
+        pub const DenseArtifactTargetKey = dense_counters.DenseArtifactTargetKey;
+        pub const DenseArtifactTargetKeyContext = dense_counters.DenseArtifactTargetKeyContext;
 
         pub const FinalDenseArtifactMutation = union(enum) {
             deleted,
@@ -425,9 +416,25 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const value = try alloc.alloc(u8, dense_artifact_counter_bootstrap_encoded_len);
             errdefer alloc.free(value);
             encodeDenseArtifactCounterBootstrap(bootstrap, value[0..dense_artifact_counter_bootstrap_encoded_len]);
-            try owned_keys.append(alloc, key);
-            try owned_values.append(alloc, value);
-            try store_writes.append(alloc, .{ .key = key, .value = value });
+            try appendOwnedDenseCounterWrite(alloc, store_writes, owned_keys, owned_values, key, value);
+        }
+
+        // Transfer ownership only once all three lists can grow. On failure
+        // the caller still owns the key and value and can free both.
+        fn appendOwnedDenseCounterWrite(
+            alloc: Allocator,
+            store_writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
+            owned_keys: *std.ArrayListUnmanaged([]u8),
+            owned_values: *std.ArrayListUnmanaged([]u8),
+            key: []u8,
+            value: []u8,
+        ) !void {
+            try owned_keys.ensureUnusedCapacity(alloc, 1);
+            try owned_values.ensureUnusedCapacity(alloc, 1);
+            try store_writes.ensureUnusedCapacity(alloc, 1);
+            owned_keys.appendAssumeCapacity(key);
+            owned_values.appendAssumeCapacity(value);
+            store_writes.appendAssumeCapacity(.{ .key = key, .value = value });
         }
 
         pub fn appendDenseArtifactCounterMutations(
@@ -461,35 +468,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             owned_keys: *std.ArrayListUnmanaged([]u8),
             owned_values: *std.ArrayListUnmanaged([]u8),
         ) !void {
-            var may_mutate_embedding_artifact = false;
-            for (delete_keys) |key| {
-                if (internal_keys.isEmbeddingArtifactKey(key) or internal_keys.isDerivedEmbeddingArtifactKey(key)) {
-                    may_mutate_embedding_artifact = true;
-                    break;
-                }
-            }
-            if (!may_mutate_embedding_artifact) {
-                for (store_writes.items) |write| {
-                    if (internal_keys.isEmbeddingArtifactKey(write.key) or internal_keys.isDerivedEmbeddingArtifactKey(write.key)) {
-                        may_mutate_embedding_artifact = true;
-                        break;
-                    }
-                }
-            }
-            if (!may_mutate_embedding_artifact) {
-                for (promotions) |promotion| {
-                    if (internal_keys.isEmbeddingArtifactKey(promotion.final_key) or
-                        internal_keys.isDerivedEmbeddingArtifactKey(promotion.final_key))
-                    {
-                        may_mutate_embedding_artifact = true;
-                        break;
-                    }
-                }
-            }
-            // Ordinary document-only writes stay allocation-free in counter
-            // routing. Build the catalog lookup only for commits that can actually
-            // change embedding-artifact coverage.
-            if (!may_mutate_embedding_artifact) return;
+            // Ordinary document-only writes stay allocation-free. Classify
+            // each candidate with a single scan of the document prefix.
+            const isEmbedding = internal_keys.isDirectOrDerivedEmbeddingKey;
+            const has_embedding = found: {
+                for (delete_keys) |key| if (isEmbedding(key)) break :found true;
+                for (store_writes.items) |write| if (isEmbedding(write.key)) break :found true;
+                for (promotions) |promotion| if (isEmbedding(promotion.final_key)) break :found true;
+                break :found false;
+            };
+            if (!has_embedding) return;
 
             var catalog = try DenseArtifactCounterCatalog.init(alloc, index_manager);
             defer catalog.deinit(alloc);
@@ -500,17 +488,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer final_artifact_mutations.deinit(alloc);
 
             for (delete_keys) |key| {
-                if (!internal_keys.isEmbeddingArtifactKey(key) and !internal_keys.isDerivedEmbeddingArtifactKey(key)) continue;
+                if (!isEmbedding(key)) continue;
                 const gop = try final_artifact_mutations.getOrPut(alloc, key);
                 if (!gop.found_existing) gop.value_ptr.* = .deleted;
             }
             for (store_writes.items, 0..) |write, write_idx| {
-                if (!internal_keys.isEmbeddingArtifactKey(write.key) and !internal_keys.isDerivedEmbeddingArtifactKey(write.key)) continue;
+                if (!isEmbedding(write.key)) continue;
                 try final_artifact_mutations.put(alloc, write.key, .{ .write = write_idx });
             }
             for (promotions, 0..) |promotion, promotion_idx| {
-                if (!internal_keys.isEmbeddingArtifactKey(promotion.final_key) and
-                    !internal_keys.isDerivedEmbeddingArtifactKey(promotion.final_key)) continue;
+                if (!isEmbedding(promotion.final_key)) continue;
                 try final_artifact_mutations.put(alloc, promotion.final_key, .{ .promotion = promotion_idx });
             }
 
@@ -536,16 +523,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer artifact_probe.abort();
             try artifact_probe.getManySorted(artifact_keys, old_values);
 
+            // Both sides of a replacement share the same terminal stream.
+            // Borrow it once and route the old and new dimensions separately.
+            var name_scratch = std.ArrayListUnmanaged(u8).empty;
+            defer name_scratch.deinit(alloc);
             for (artifact_keys, old_values) |artifact_key, old_value| {
+                const name = (try internal_keys.decodeEmbeddingArtifactNameScratch(&name_scratch, alloc, artifact_key)) orelse unreachable;
                 const final_mutation = final_artifact_mutations.get(artifact_key).?;
                 if (old_value) |value| {
-                    try applyDenseArtifactCounterDelta(alloc, store, &catalog, &mutations, artifact_key, value, -1);
+                    try applyDenseStreamDelta(alloc, store, &catalog, &mutations, name, value, -1);
                 }
                 switch (final_mutation) {
                     .deleted => {},
                     .write => |write_idx| {
                         const write = store_writes.items[write_idx];
-                        try applyDenseArtifactCounterDelta(alloc, store, &catalog, &mutations, write.key, write.value, 1);
+                        try applyDenseStreamDelta(alloc, store, &catalog, &mutations, name, write.value, 1);
                     },
                     .promotion => |promotion_idx| {
                         const promotion = promotions[promotion_idx];
@@ -554,7 +546,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             else => return err,
                         };
                         defer alloc.free(staged_value);
-                        try applyDenseArtifactCounterDelta(alloc, store, &catalog, &mutations, promotion.final_key, staged_value, 1);
+                        try applyDenseStreamDelta(alloc, store, &catalog, &mutations, name, staged_value, 1);
                     },
                 }
             }
@@ -597,12 +589,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const value = try alloc.alloc(u8, 8);
             errdefer alloc.free(value);
             std.mem.writeInt(u64, value[0..8], count, .little);
-            try owned_keys.append(alloc, key);
-            try owned_values.append(alloc, value);
-            try store_writes.append(alloc, .{
-                .key = key,
-                .value = value,
-            });
+            try appendOwnedDenseCounterWrite(alloc, store_writes, owned_keys, owned_values, key, value);
         }
 
         pub const appendGraphTransformDelete = @import("mutation_plan.zig").appendGraphTransformDelete;
@@ -619,16 +606,26 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             delta: i64,
         ) !void {
             if (delta == 0) return;
-            var identity = (artifact_ids.decodeEmbeddingArtifactIdentityAlloc(alloc, artifact_key) catch |err| switch (err) {
-                error.InvalidInternalUserKey => return,
-                else => return err,
-            }) orelse return;
-            defer identity.deinit(alloc);
             const value = artifact_value orelse return;
+            var scratch = std.ArrayListUnmanaged(u8).empty;
+            defer scratch.deinit(alloc);
+            const name = (try internal_keys.decodeEmbeddingArtifactNameScratch(&scratch, alloc, artifact_key)) orelse return;
+            try applyDenseStreamDelta(alloc, store, catalog, mutations, name, value, delta);
+        }
+
+        fn applyDenseStreamDelta(
+            alloc: Allocator,
+            store: *docstore_mod.DocStore,
+            catalog: *const DenseArtifactCounterCatalog,
+            mutations: *std.AutoHashMapUnmanaged(usize, PendingDenseArtifactCounterMutation),
+            name: []const u8,
+            value: []const u8,
+            delta: i64,
+        ) !void {
             const dims = enrichment_artifact_codec.decodeDenseEmbeddingDims(value) catch return;
             if (dims == 0) return;
 
-            for (catalog.targetsFor(identity.embedding_name, dims)) |target_idx| {
+            for (catalog.targetsFor(name, dims)) |target_idx| {
                 const target = &catalog.targets.items[target_idx];
                 const gop = try mutations.getOrPut(alloc, target_idx);
                 if (!gop.found_existing) {
@@ -723,13 +720,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_counter_bootstrap_prefix, index_name });
         }
 
-        pub fn denseArtifactNameForEntry(entry: anytype) []const u8 {
-            return entry.embedding_name orelse entry.config.name;
-        }
-
-        pub fn denseArtifactTargetCounterKeyAlloc(alloc: Allocator, index_name: []const u8) ![]u8 {
-            return try std.fmt.allocPrint(alloc, "{s}{s}", .{ dense_artifact_target_counter_prefix, index_name });
-        }
+        pub const denseArtifactNameForEntry = dense_counters.denseArtifactNameForEntry;
+        pub const denseArtifactTargetCounterKeyAlloc = dense_counters.denseArtifactTargetCounterKeyAlloc;
 
         pub fn denseRepairWriteBackpressured(self: anytype) bool {
             if (!S.ownerField(self, "async_context").*.index_repair_replay_pinned.load(.acquire)) return false;
@@ -743,7 +735,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub const dense_artifact_counter_bootstrap_prefix = "\x00\x00__metadata__:dense_artifact_counter_bootstrap:";
 
-        pub const dense_artifact_target_counter_prefix = "\x00\x00__metadata__:dense_artifact_target_count:";
+        pub const dense_artifact_target_counter_prefix = dense_counters.dense_artifact_target_counter_prefix;
 
         pub fn derivedCoverageAppliesToIndex(self: anytype, kind: types.IndexKind, index_name: []const u8) bool {
             return switch (kind) {
@@ -1107,10 +1099,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Only actual source effects may move a consumer's source frontier.
             // Legacy producers supply explicit keys written before this append;
             // promotions name their final (rather than scratch) identities.
-            for (writes.items) |write| try appendArtifactSourceName(alloc, &artifact_names, write.key);
-            for (deleted_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, key);
-            for (promotions) |promotion| try appendArtifactSourceName(alloc, &artifact_names, promotion.destination_key);
-            for (previously_written_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, key);
+            var scratch = std.ArrayListUnmanaged(u8).empty;
+            defer scratch.deinit(alloc);
+            for (writes.items) |write| try appendArtifactSourceName(alloc, &artifact_names, &scratch, write.key);
+            for (deleted_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, &scratch, key);
+            for (promotions) |promotion| try appendArtifactSourceName(alloc, &artifact_names, &scratch, promotion.destination_key);
+            for (previously_written_keys) |key| try appendArtifactSourceName(alloc, &artifact_names, &scratch, key);
             std.mem.sortUnstable([]u8, artifact_names.items, {}, struct {
                 fn lessThan(_: void, lhs: []u8, rhs: []u8) bool {
                     return std.mem.order(u8, lhs, rhs) == .lt;
@@ -1139,11 +1133,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        fn appendArtifactSourceName(alloc: Allocator, names: *std.ArrayListUnmanaged([]u8), key: []const u8) !void {
-            if (try internal_keys.artifactNameView(key)) |name| return appendUniqueOwnedKey(alloc, names, name);
-            var artifact = (try decodeArtifactRefIfKnownAlloc(alloc, key)) orelse return;
-            defer artifact.deinit(alloc);
-            try appendUniqueOwnedKey(alloc, names, artifact.name);
+        fn appendArtifactSourceName(
+            alloc: Allocator,
+            names: *std.ArrayListUnmanaged([]u8),
+            scratch: *std.ArrayListUnmanaged(u8),
+            key: []const u8,
+        ) !void {
+            const name = (try internal_keys.decodeArtifactNameScratch(scratch, alloc, key)) orelse return;
+            try appendUniqueOwnedKey(alloc, names, name);
         }
 
         fn appendSourceRevisionWrite(
@@ -7055,6 +7052,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 } else {
                     if (pinned.plan().completion_plan) |*plan| for (plan.nodes) |node| {
                         if (node.kind == .unit_children and std.mem.eql(u8, node.upstream, artifact_name)) {
+                            // Direct preparation excludes the children. Replay
+                            // may fetch the source again, so it cannot preserve
+                            // a supplied extraction or its unit-scoped seeds.
+                            if (extraction_seed != null) return error.CommitRequirementFailed;
                             document_extraction_view.children_pending = true;
                             pending_child_work.* = true;
                             break;
@@ -7702,7 +7703,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try artifact_seeds.requireSourceHash(binding, source_hash);
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, request.doc_key, embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .dense = vector }), policy);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 // Existing accepted output stays; consumers attach to it.
                 try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, request.doc_key, null, existing_key, &.{}, consumer_indexes);
@@ -7714,32 +7715,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return decision;
         }
 
-        /// Compares a seed with output already stored under `artifact_key`.
-        /// Only output accepted for the same input identity can conflict;
-        /// output for another input is stale and the seed simply replaces it.
-        fn seededDenseExisting(alloc: Allocator, db: anytype, artifact_key: []const u8, source_hash: ?u64, vector: []const f32) !?artifact_seeds.Result {
-            const raw = (try S.ownerField(db, "core").*.getStoreValue(alloc, artifact_key)) orelse return null;
-            defer alloc.free(raw);
-            const header = enrichment_artifact_codec.decodeHeader(raw) catch return null;
-            if (header.kind != .dense_embedding) return null;
-            const origin: artifact_seeds.Origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated;
-            if (!header.flags.authored) {
-                const expected = source_hash orelse return null;
-                if (!header.flags.has_source_hash or header.source_hash != expected) return null;
-            }
-            const existing = enrichment_artifact_codec.decodeDenseEmbeddingAlloc(alloc, raw) catch
-                return .{ .outcome = .conflict, .existing_origin = origin };
-            defer alloc.free(existing);
-            if (std.mem.eql(f32, existing, vector)) return .{ .outcome = .unchanged, .existing_origin = origin };
-            return .{ .outcome = .conflict, .existing_origin = origin };
-        }
-
-        /// Applies the policy to a comparison: identical output is kept as is,
-        /// a differing one is kept (`keep`, reported as conflict) or replaced.
-        fn seedDecision(existing: ?artifact_seeds.Result, policy: artifact_seeds.ConflictPolicy) artifact_seeds.Result {
-            const found = existing orelse return .{ .outcome = .accepted };
-            if (found.outcome == .conflict and policy == .replace) return .{ .outcome = .replaced, .existing_origin = found.existing_origin };
-            return found;
+        fn seededVectorExisting(db: anytype, key: []const u8, source_hash: ?u64, seed: VectorSeed) !?artifact_seeds.Result {
+            var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+            defer read.abort();
+            return compareStoredVector(&read, key, source_hash, seed);
         }
 
         /// Seeded document-level sparse vector, bound like generated output to
@@ -7783,7 +7762,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, request.doc_key, embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededSparseExisting(alloc, db, existing_key, source_hash, sparse), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .sparse = sparse }), policy);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, request.doc_key, existing_key, &.{}, &.{}, consumer_indexes);
                 return decision;
@@ -7851,23 +7830,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
         }
 
-        /// Output already accepted for this sparse input, compared with the seed.
-        fn seededSparseExisting(alloc: Allocator, db: anytype, artifact_key: []const u8, source_hash: u64, sparse: artifact_seeds.SparseVector) !?artifact_seeds.Result {
-            const raw = (try S.ownerField(db, "core").*.getStoreValue(alloc, artifact_key)) orelse return null;
-            defer alloc.free(raw);
-            const header = enrichment_artifact_codec.decodeHeader(raw) catch return null;
-            if (header.kind != .sparse_embedding) return null;
-            const origin: artifact_seeds.Origin = if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated;
-            if (!header.flags.authored and (!header.flags.has_source_hash or header.source_hash != source_hash)) return null;
-            const stored = enrichment_artifact_codec.decodeSparseEmbeddingAlloc(alloc, raw) catch return .{ .outcome = .conflict, .existing_origin = origin };
-            defer alloc.free(stored.indices);
-            defer alloc.free(stored.values);
-            return .{
-                .outcome = if (std.mem.eql(u32, stored.indices, sparse.indices) and std.mem.eql(f32, stored.values, sparse.values)) .unchanged else .conflict,
-                .existing_origin = origin,
-            };
-        }
-
         /// Writes one seeded sparse chunk vector bound to `source_hash`, or
         /// attaches consumers to accepted output for the same input.
         fn applySeededSparseChunkVector(
@@ -7884,7 +7846,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !artifact_seeds.Result {
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, chunk_key, embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededSparseExisting(alloc, db, existing_key, source_hash, sparse), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .sparse = sparse }), policy);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 try appendDerivedSparseEmbeddingForConsumers(alloc, sparse_embeddings, chunk_key, existing_key, &.{}, &.{}, consumer_indexes);
                 return decision;
@@ -8047,7 +8009,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     enrichment_artifact_codec.hashEmbeddingSourceForGeneration(source.text, request.producer_json, request.reprocess_generation);
                 const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, source.key, embedding_name);
                 defer alloc.free(existing_key);
-                const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+                const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .dense = vector }), policy);
                 result = if (result) |prior| prior.merge(decision) else decision;
                 if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                     try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, source.key, request.doc_key, existing_key, &.{}, consumer_indexes);
@@ -8101,32 +8063,34 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Seeded chunks bind to this revision's source text; with none the
             // chunk producer would publish an empty set instead.
             const text = source_text orelse return error.ArtifactSeedNotAccepted;
-            const fields = try artifact_seeds.decodeChunksAlloc(alloc, items, text.len);
-            defer alloc.free(fields);
-            const chunks = try artifact_seed_chunks.chunksFromFieldsAlloc(chunker_mod, alloc, fields);
-            errdefer chunker_mod.freeChunks(alloc, chunks);
+            const fields = if (artifact_seeds.stagedChunkCollection(items.len)) blk: {
+                try artifact_seeds.validateChunks(items, text.len);
+                break :blk null;
+            } else try artifact_seeds.decodeChunksAlloc(alloc, items, text.len);
+            defer if (fields) |owned| alloc.free(owned);
             // The chunk producer records no input identity of its own: keep
             // the accepted set with the input it was accepted for, so later
             // preparations and replays of this same input reuse it.
             {
                 const record_key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
-                defer alloc.free(record_key);
+                errdefer alloc.free(record_key);
                 const record = try artifact_seed_chunks.encodeAlloc(alloc, artifact_seed_chunks.inputDigest(text, request), items);
-                defer alloc.free(record);
-                try appendPreparedArtifactCopy(alloc, artifact_writes, record_key, record);
+                errdefer alloc.free(record);
+                try artifact_writes.append(alloc, .{ .key = record_key, .value = record });
             }
             // Too large for this write's atomic mutation: the producer reads
             // the accepted record on replay and publishes it in stages.
-            if (artifact_seeds.stagedChunkCollection(chunks.len)) {
+            const inline_fields = fields orelse {
                 if (artifact_seed_chunks.needsRenderReceipt(request)) {
                     const key = try artifact_seed_chunks.renderReceiptKey(alloc, request.doc_key, requestArtifactName(request));
                     defer alloc.free(key);
                     const receipt = try artifact_seed_chunks.renderReceipt(alloc, doc_value, request);
                     try appendPreparedArtifactCopy(alloc, artifact_writes, key, &receipt);
                 }
-                chunker_mod.freeChunks(alloc, chunks);
                 return .staged;
-            }
+            };
+            const chunks = try artifact_seed_chunks.chunksFromFieldsAlloc(chunker_mod, alloc, inline_fields);
+            errdefer chunker_mod.freeChunks(alloc, chunks);
             const cache_key = try makeChunkCacheKey(alloc, request);
             errdefer alloc.free(cache_key);
             for (cache.items) |*entry| {
@@ -8215,6 +8179,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             coverage_outcomes: *std.ArrayListUnmanaged(PrecomputedCoverageOutcome),
             policy: artifact_seeds.ConflictPolicy,
             binding: ?artifact_seeds.Source,
+            capture_packet: bool,
         ) !artifact_seeds.Result {
             try artifact_seeds.rejectSourceHash(binding);
             var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, request.producer_json);
@@ -8271,52 +8236,51 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
             defer alloc.free(bytes);
-            // Output accepted for this same input is recorded by its state.
-            const existing: ?artifact_seeds.Result = existing: {
-                const stored_state = (try S.ownerField(db, "core").*.getStoreValue(alloc, state_key)) orelse break :existing null;
-                defer alloc.free(stored_state);
-                if (!std.mem.eql(u8, stored_state, state_value)) break :existing null;
-                const stored = (try S.ownerField(db, "core").*.getStoreValue(alloc, key)) orelse break :existing null;
-                defer alloc.free(stored);
-                // Asset rows carry no origin; a matching state means the
-                // producer (or an earlier seed) accepted output for it.
-                break :existing .{ .outcome = if (std.mem.eql(u8, stored, bytes)) .unchanged else .conflict, .existing_origin = .generated };
+            const decision, const value, const is_local = blk: {
+                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
+                defer read.abort();
+                const staged = try stageAssetSeed(
+                    alloc,
+                    &read,
+                    artifact_writes,
+                    .{ .key = state_key, .value = state_value },
+                    .{ .key = key, .value = bytes },
+                    policy,
+                );
+                break :blk .{ staged.decision, staged.value, try @import("../source_authority.zig").maintenanceMode(&read) == .local };
             };
-            const decision = seedDecision(existing, policy);
-            const value = if (decision.outcome == .unchanged or decision.outcome == .conflict) blk: {
-                break :blk (try S.ownerField(db, "core").*.getStoreValue(alloc, key)).?;
-            } else try alloc.dupe(u8, bytes);
-            defer alloc.free(value);
-            try appendPreparedArtifactCopy(alloc, artifact_writes, key, value);
             try appendInlineFullTextDocument(alloc, documents, key, value, request.consumer_indexes);
             try appendPrecomputedArtifactCoverageOutcomes(db, alloc, coverage_outcomes, request, .produced);
             try appendPreparedArtifactCopy(alloc, artifact_writes, state_key, state_value);
-            if (decision.outcome == .accepted or decision.outcome == .replaced) {
-                const seed_records = @import("artifact_seed_chunks.zig");
+            const accepted = decision.outcome == .accepted or decision.outcome == .replaced;
+            // An unprepared log entry has no format discriminator. It can
+            // predate the upgrade or be applied by a v77 peer, so only a
+            // versioned packet may bind the ordered marker to a receipt.
+            const seed_records = @import("artifact_seed_chunks.zig");
+            if (accepted and (is_local or !capture_packet)) {
                 const marker_key = try seed_records.assetKeyAlloc(alloc, request.doc_key, artifact_name);
                 defer alloc.free(marker_key);
                 const marker = seed_records.assetStateDigest(state_value);
                 try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
             }
-            try appendSeededLocalPublicationReceipt(alloc, db, artifact_writes, request, key, if (S.ownerField(db, "core").*.index_manager.artifactFeedsGraph(artifact_name)) doc_value else text, value);
-            return decision;
-        }
+            if (!is_local and (!accepted or !capture_packet)) return decision;
 
-        /// Accepted seed output is reusable by the local maintenance worker
-        /// exactly as producer output is: record the same publication receipt
-        /// (`recipe || sha256(parent) || sha256(output)`) the worker writes,
-        /// so a later replay of the document skips the producer for it.
-        fn appendSeededLocalPublicationReceipt(alloc: Allocator, db: anytype, artifact_writes: anytype, request: enrichment_types.GeneratedEnrichmentRequest, artifact_key: []const u8, parent: []const u8, output: []const u8) !void {
-            {
-                var read = try S.ownerField(db, "core").*.store.beginProbeTxn();
-                defer read.abort();
-                if (try @import("../source_authority.zig").maintenanceMode(&read) != .local) return;
-            }
             const local = @import("artifact_local_publication.zig");
-            const receipt_key = try local.key(alloc, artifact_key);
-            defer alloc.free(receipt_key);
-            const receipt = local.encode(local.requestRecipe(request), parent, output);
-            try appendPreparedArtifactCopy(alloc, artifact_writes, receipt_key, &receipt);
+            const parent = if (S.ownerField(db, "core").*.index_manager.artifactFeedsGraph(artifact_name)) doc_value else text;
+            const receipt = local.encode(local.requestRecipe(request), parent, value);
+            if (is_local) {
+                const receipt_key = try local.key(alloc, key);
+                defer alloc.free(receipt_key);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, receipt_key, &receipt);
+            } else {
+                // An ordered owner cannot issue a local receipt. Save only
+                // its digest for verification on a later portable restore.
+                const marker_key = try seed_records.assetKeyAlloc(alloc, request.doc_key, artifact_name);
+                defer alloc.free(marker_key);
+                const marker = seed_records.boundAssetMarker(state_value, &receipt);
+                try appendPreparedArtifactCopy(alloc, artifact_writes, marker_key, &marker);
+            }
+            return decision;
         }
 
         /// Plain-text seed for a document extraction asset.
@@ -8459,7 +8423,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const source_hash = enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(synthetic_request, chunk_text, generation.revision);
             const existing_key = try embeddingArtifactKeyForBaseAlloc(alloc, chunk_key, pending.embedding_name);
             defer alloc.free(existing_key);
-            const decision = seedDecision(try seededDenseExisting(alloc, db, existing_key, source_hash, vector), policy);
+            const decision = seedDecision(try seededVectorExisting(db, existing_key, source_hash, .{ .dense = vector }), policy);
             try recordUnitVectorResult(alloc, vector_results, pending.embedding_name, decision);
             if (decision.outcome == .unchanged or decision.outcome == .conflict) {
                 try appendDerivedDenseEmbeddingForConsumers(alloc, dense_embeddings, chunk_key, doc_key, existing_key, &.{}, pending.consumer_indexes);

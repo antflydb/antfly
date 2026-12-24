@@ -449,6 +449,8 @@ pub const storage_db_enrichment_chunker = @import("storage/db/enrichment/chunker
 pub const storage_db_enrichment_chunker_stub = @import("storage/db/enrichment/chunker_stub.zig");
 pub const storage_db_enrichment_config_validation = @import("storage/db/enrichment/config_validation.zig");
 pub const storage_db_enrichment_document_checkpoints = @import("storage/db/enrichment/document_checkpoints.zig");
+pub const storage_db_enrichment_grounded_page = @import("storage/db/enrichment/grounded_page.zig");
+pub const storage_db_enrichment_pdf_evidence = @import("storage/db/enrichment/pdf_evidence.zig");
 pub const storage_db_enrichment_document_extraction = @import("storage/db/enrichment/document_extraction.zig");
 pub const storage_db_enrichment_document_extraction_client = @import("storage/db/enrichment/document_extraction_client.zig");
 pub const storage_db_enrichment_document_extraction_completion = @import("storage/db/enrichment/document_extraction_completion.zig");
@@ -1105,8 +1107,6 @@ pub const storage_source_transaction = @import("storage/source_transaction.zig")
 
 pub const storage_db_enrichment_ocr_region_recovery = @import("storage/db/enrichment/ocr_region_recovery.zig");
 pub const storage_db_enrichment_ocr_routing = @import("storage/db/enrichment/ocr_routing.zig");
-pub const storage_db_enrichment_grounded_page = @import("storage/db/enrichment/grounded_page.zig");
-pub const storage_db_enrichment_pdf_evidence = @import("storage/db/enrichment/pdf_evidence.zig");
 pub const storage_db_enrichment_pdf_page_review = @import("storage/db/enrichment/pdf_page_review.zig");
 pub const storage_db_enrichment_ocr_ruled_layout = @import("storage/db/enrichment/ocr_ruled_layout.zig");
 pub const storage_db_enrichment_execution_policy = @import("storage/db/enrichment/execution_policy.zig");

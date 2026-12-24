@@ -185,6 +185,8 @@ pub fn Peer(comptime Log: type) type {
             batch_read_probes: bool = false,
             /// Maximum application command version this binary can decode.
             decoder_version: u16 = 0,
+            /// Reversible read features, independent of durable command versions.
+            read_capabilities: u64 = 0,
         };
         io: std.Io,
         alloc: std.mem.Allocator,
@@ -225,7 +227,7 @@ pub fn Peer(comptime Log: type) type {
                 error.FrameTooLarge => return .{ .status = 413 },
                 error.InvalidFrame, error.InvalidRequest, error.PayloadDigestMismatch, error.UnsupportedPeerProtocol, error.UnexpectedPeerMessage => return .{ .status = 400 },
                 error.ParentNotSealed, error.ParentHistoryRequired, error.SnapshotRequired, error.IncompleteHandoff, error.ConfigurationSealed, error.WrongSuccessor, error.HistoricalSlot, error.MissingCommittedPrefix, error.WrongSlot, error.ConflictingDecision, error.WrongRecipient => return .{ .status = 409 },
-                error.RecoveryRequired, error.NoSpaceLeft, error.DiskQuota => return .{ .status = 503 },
+                error.ReadCapabilityUnavailable, error.RecoveryRequired, error.NoSpaceLeft, error.DiskQuota => return .{ .status = 503 },
                 else => return err,
             };
             return .{ .status = 200, .body = body, .owner_allocator = a };
@@ -345,6 +347,12 @@ pub fn Peer(comptime Log: type) type {
                         break :blk .ack;
                     },
                     .read_probe => break :blk .{ .read_bound = try self.log.readUpperBound() },
+                    .capability_read_probe => |request| {
+                        if (self.config.read_capabilities & request.required != request.required)
+                            return error.ReadCapabilityUnavailable;
+                        if (self.log.sealed != null) return error.ConfigurationSealed;
+                        break :blk .{ .read_bound = try self.log.readUpperBound() };
+                    },
                     .decoder_probe, .maintenance_probe => {
                         _ = try self.log.readUpperBound();
                         if (self.log.sealed != null) return error.ConfigurationSealed;
@@ -1516,8 +1524,12 @@ pub fn Peer(comptime Log: type) type {
             return .more;
         }
 
-        fn probe(self: *Self, voter: usize, nonce: [32]u8) anyerror!u64 {
-            var got = try self.call(voter, try self.log.slot(1), .{ .read_probe = nonce });
+        fn probe(self: *Self, voter: usize, nonce: [32]u8, required: u64) anyerror!u64 {
+            const message: Wire.Message = if (required == 0)
+                .{ .read_probe = nonce }
+            else
+                .{ .capability_read_probe = .{ .nonce = nonce, .required = required } };
+            var got = try self.call(voter, try self.log.slot(1), message);
             defer got.response.deinit(self.alloc);
             return got.message.read_bound;
         }
@@ -1528,7 +1540,7 @@ pub fn Peer(comptime Log: type) type {
             const voter = std.mem.indexOfScalar(u64, &self.log.config.members, node) orelse return error.UnknownVoter;
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
-            return self.probe(voter, nonce);
+            return self.probe(voter, nonce, 0);
         }
 
         const ProbePurpose = enum { capability, maintenance };
@@ -1631,12 +1643,12 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn readQuorum(self: *Self) !u64 {
-            if (!self.config.batch_read_probes) return self.readQuorumWithLocal(null);
+            if (!self.config.batch_read_probes) return self.readQuorumWithLocal(null, 0, false);
             const batch = &self.read_probes;
             var prior = batch.registered.load(.monotonic);
             while (true) {
                 // Never wrap a ticket back into a previously proven batch.
-                if (prior == std.math.maxInt(u64)) return self.readQuorumWithLocal(null);
+                if (prior == std.math.maxInt(u64)) return self.readQuorumWithLocal(null, 0, false);
                 prior = batch.registered.cmpxchgWeak(prior, prior + 1, .seq_cst, .monotonic) orelse break;
             }
             const ticket = prior + 1;
@@ -1652,7 +1664,7 @@ pub fn Peer(comptime Log: type) type {
             // and captures its own snapshot under the replica mutex.
             const through = batch.registered.load(.seq_cst);
             batch.rounds +|= 1;
-            const upper: ?u64 = self.readQuorumWithLocal(null) catch |err| switch (err) {
+            const upper: ?u64 = self.readQuorumWithLocal(null, 0, false) catch |err| switch (err) {
                 error.QuorumUnavailable => null,
                 // Cancellation and resource failures belong to the caller.
                 else => return err,
@@ -1662,7 +1674,13 @@ pub fn Peer(comptime Log: type) type {
             return upper orelse error.QuorumUnavailable;
         }
 
-        fn readQuorumWithLocal(self: *Self, local_bound: ?u64) !u64 {
+        // Bind capability evidence to this read, group and configuration.
+        // Even a reachable majority cannot speak for an older voter. Reuse
+        // the normal parallel probes so there is no second round or cache.
+        fn readQuorumWithLocal(self: *Self, local_bound: ?u64, required: u64, all: bool) !u64 {
+            if (required != 0 and (local_bound != null or self.config.read_capabilities & required != required))
+                return error.ReadCapabilityUnavailable;
+            const needed: usize = if (all) n else n / 2 + 1;
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
             const Event = union(enum) { bound: anyerror!u64 };
@@ -1670,20 +1688,20 @@ pub fn Peer(comptime Log: type) type {
             var sel = std.Io.Select(Event).init(self.io, &events);
             defer sel.cancelDiscard();
             for (0..n) |voter| {
-                if (voter != self.log.local) try sel.concurrent(.bound, probe, .{ self, voter, nonce });
+                if (voter != self.log.local) try sel.concurrent(.bound, probe, .{ self, voter, nonce, required });
             }
-            var upper = local_bound orelse try self.probe(self.log.local, nonce);
+            var upper = local_bound orelse try self.probe(self.log.local, nonce, required);
             var replies: usize = 1;
             for (1..n) |_| {
-                if (replies > n / 2) break;
+                if (replies >= needed) break;
                 const bound = (try sel.await()).bound catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
-                    else => continue,
+                    else => if (all) return error.ReadCapabilityUnavailable else continue,
                 };
                 upper = @max(upper, bound);
                 replies += 1;
             }
-            if (replies <= n / 2) return error.QuorumUnavailable;
+            if (replies < needed) return if (required == 0) error.QuorumUnavailable else error.ReadCapabilityUnavailable;
             return upper;
         }
 
@@ -1710,7 +1728,7 @@ pub fn Peer(comptime Log: type) type {
         pub fn validateFrozenPrefix(self: *Self, sink: anytype, expected: FrozenPrefix) !u64 {
             const before = try self.captureFrozenPrefix(sink);
             if (!std.meta.eql(before, expected)) return error.ReadUnavailable;
-            const upper = try self.readQuorumWithLocal(before.index);
+            const upper = try self.readQuorumWithLocal(before.index, 0, false);
             if (upper > expected.index) return error.ReadUnavailable;
             if (!std.meta.eql(try self.captureFrozenPrefix(sink), expected)) return error.ReadUnavailable;
             return upper;
@@ -1808,7 +1826,18 @@ pub fn Peer(comptime Log: type) type {
         }
 
         pub fn readBarrier(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize) !u64 {
-            return self.readPrefix(sink, random, max_entries, max_rounds, null);
+            return self.readBarrierWithCapabilities(sink, random, max_entries, max_rounds, 0);
+        }
+
+        pub fn readBarrierWithCapabilities(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, required != 0);
+        }
+
+        /// Only for a feature already activated by the complete membership.
+        /// A legacy peer cannot contribute a bound to this read quorum.
+        pub fn readActivated(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, required: u64) !u64 {
+            if (required == 0) return error.ReadCapabilityUnavailable;
+            return self.readPrefix(sink, random, max_entries, max_rounds, null, required, false);
         }
 
         /// Capture a local view of multiple apply destinations at one cursor.
@@ -1817,11 +1846,11 @@ pub fn Peer(comptime Log: type) type {
         /// must not reenter this peer. A failed capture does not yield a view.
         pub fn readSnapshot(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
             if (@TypeOf(capture) == @TypeOf(null)) @compileError("readSnapshot requires a capture object");
-            return self.readPrefix(sink, random, max_entries, max_rounds, capture);
+            return self.readPrefix(sink, random, max_entries, max_rounds, capture, 0, false);
         }
 
-        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
-            const upper = try self.readQuorum();
+        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool) !u64 {
+            const upper = if (required == 0 and !all) try self.readQuorum() else try self.readQuorumWithLocal(null, required, all);
             var entries = max_entries;
             var repair: ReadRepair = .{ .rounds = max_rounds };
             defer if (repair.batch) |*pending| pending.response.deinit(self.alloc);

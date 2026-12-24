@@ -514,6 +514,213 @@ for each phase of the mutation, including old-row reads, normalization and
 relational integrity checks. Direct document mutations, delegated view proofs and
 administrative jobs remain unavailable to that credential.
 
+### Declaring a tenant key
+
+Use a local administrator on an authenticated instance. For a new table
+with tenant-wide application access, submit each statement separately.
+
+```sql
+CREATE TABLE documents (
+    tenant_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    content TEXT,
+    PRIMARY KEY (tenant_id, id)
+);
+CREATE POLICY app_access ON documents AS PERMISSIVE FOR ALL TO PUBLIC
+    USING (true) WITH CHECK (true);
+ALTER TABLE documents SET TENANT KEY (tenant_id);
+```
+
+The permissive policy is an explicit choice. Narrow it when the application
+requires additional access restrictions. The final statement creates the
+restrictive `antfly_tenant_key` policy for all commands and starts row-level
+security publication in the same metadata commit. Both existing and new
+images must match `auth_attribute('tenant_id')`. Use a string column with a
+lowercase SQL identifier. Repeating the declaration for the same column
+is safe. A conflicting column or policy definition is rejected.
+
+Wait for the serving policy generation and catalog epoch before enrolling
+the immutable table ID, verifying grants and enabling tenant access. For a
+fresh relational table, use `tenant_keys` and `native_sql_writes` as below.
+Verify the physical key layout before enabling prefix routing on an existing
+table. The command cannot rewrite old data or grant table privileges.
+For normal SQL inserts the database generates a tenant-prefixed storage ID
+when `_id` is omitted. The application can use its logical key directly.
+
+```sql
+INSERT INTO documents (tenant_id, id, content) VALUES ('acme', 'one', 'First');
+SELECT content FROM documents WHERE id = 'one';
+```
+
+### Converting an existing SQL table online
+
+The tenant key declaration installs the row policy. Converting a populated
+table is a separate, resumable operation. First verify the owner column
+against an independent assignment. Every row must have a valid tenant.
+Retain a backup and stable application keys. A conversion changes legacy
+physical `_id` values. Legacy IDs must be nonempty UTF-8 strings of at
+most 4,096 bytes. An already scoped key stays intact. An ordinary
+conversion requires a declared, non-temporal primary key containing the
+tenant column directly. SQL clients should use those primary key columns.
+Choose `running_mapped` if consumers need to translate old physical IDs.
+Documents and tables without a qualifying primary key require this explicit
+choice. Account for one private mapping record per moved row.
+
+Use a permanent table in `default.public` with the mandatory boundary
+and full tenant visibility for the maintenance account. Every unique
+constraint must include the tenant column as a direct key. The native
+writer rejects triggers, foreign keys, sequence defaults, partial tenant
+policies for this operation and global uniqueness exceptions. Do not
+combine conversion with SQL transactions or the document change stream.
+Upgrade all metadata voters, storage owners and gateways first. A gateway
+with a loaded tenant profile reports `X-Antfly-Tenant-Writer: 1` on its
+operator status endpoint. Install the persistent write barrier once per
+table, after defining the permissive access policy.
+
+```sql
+ALTER TABLE documents SET TENANT KEY (tenant_id) FOR MIGRATION;
+```
+
+The SDK builder is `TenantMigrationKeyRequest`. Wait for the successor
+publication to become active before pinning its generation and epoch.
+With the profile installed, run `SHOW TENANT WRITER ON documents` or
+`ShowTenantWriter` to verify the live table ID, writer version, logical
+key eligibility and serving policy cut before enrolling a worker.
+The change also works on an existing matching tenant key. Storage now
+checks authenticated SQL intent and the tenant prefix on every insert,
+including distributed writes. Old writers, ordinary batch imports and
+raw administrative inserts cannot write this table. The barrier remains
+in effect after cancellation and completion. You cannot drop or modify
+this boundary or disable its row policies. Keep schema and policy
+publications stable during a pass.
+
+```json
+{"table_id":18,"tenant_column":"tenant_id","policy_generation":2,"catalog_epoch":9,"native_sql_writes":true,"online_rekey":true}
+```
+
+Under this profile the normal tenant SQL writer scopes every new insert.
+Updates and deletes still work on old rows. Use a separate local worker
+with read, write and replicate permissions on this table, the same tenant
+claim, no extra row filter and an enabled credential grant with `rekey`
+set to true. An administrator can create a new credential with
+`CreateTenantWorker` using a `TenantWorkerSpec` with `Rekey: true`,
+the deployment's grant epoch and grants table ID and the exact table map.
+Choose the serving ingress that will run the worker. Save the returned
+grant version for `RevokeTenantWorker`. The account password is discarded.
+A lost response requires inspection before issuing another command.
+
+Submit standalone local operator statements to `POST /db/v1/sql`.
+
+```sql
+SHOW TENANT 'acme' MIGRATION ON documents;
+ALTER TENANT 'acme' SET MIGRATION ON documents = 'running'
+    USING 'basic:acme-move' AT 18 IF GENERATION 0;
+```
+
+Read the JSON value in the `migration` column. The initial state is
+`idle` at generation zero. Expect `inspecting`, `copying`, `validating`
+and finally `ready`. Inspect `blocked_at`, `blocked_reason` and
+`rows_moved` if progress stops. A missing local account needs attention
+on the worker ingress. Never infer completion from a row count.
+
+Use the approved physical `table_id` in `AT` and the observed job generation
+in `IF GENERATION`. A replacement table can restart at generation zero.
+A stale ID or generation returns HTTP 409. Check status after an uncertain
+response. In Go use `ShowTenantMigration` and `SetTenantMigrationAt`.
+The earlier `SetTenantMigration` and SQL without `AT` address whichever
+table currently holds the name. Never drop an ID check on retry.
+
+For a read-only inspection of application rows, start with `preflight`
+instead. This publishes checkpoints and stops at `checked`. Review
+`logical_primary_key`, `writer_version`, `rows_scanned` and `legacy_rows`.
+Counts describe one scan while writes continue. A subsequent run checks
+again under its own grant and schema. For example, on a document table
+with an idle ticket, submit the first statement and wait for `checked`
+before submitting the second.
+
+```sql
+ALTER TENANT 'acme' SET MIGRATION ON events = 'preflight'
+    USING 'basic:acme-move' AT 72 IF GENERATION 0;
+ALTER TENANT 'acme' SET MIGRATION ON events = 'running_mapped'
+    USING 'basic:acme-move' AT 72 IF GENERATION 1;
+SHOW TENANT $1 MIGRATION ON events KEY $2;
+```
+
+Bind the tenant and original ID as strings in the lookup. The SDK exposes
+`LookupTenantMigrationKey`. A null `new_id` means no move was recorded for
+that tenant and table, including an already scoped ID. The lookup is
+operator-only and remains available with `tenant_keys`. Translate external
+references explicitly. Ordinary reads never resolve aliases.
+
+To pause an unfinished conversion, use the observed generation. Resume
+with the next observed generation after correcting the worker or policy.
+
+```sql
+ALTER TENANT 'acme' SET MIGRATION ON documents = 'canceled' AT 18 IF GENERATION 1;
+ALTER TENANT 'acme' SET MIGRATION ON documents = 'running'
+    USING 'basic:acme-move' AT 18 IF GENERATION 2;
+```
+
+Cancellation fences the next page and retains all committed rows. Resume
+rescans the table and skips converted keys. A validated tenant can use
+prefix reads while other tenants still use filtered scans. Keep
+`online_rekey` enabled until every owner has been independently verified.
+Only then replace it with `tenant_keys` across the deployment and enable
+whole-table range placement for that layout. Never
+remove the row policy or drop the private control records to roll back.
+
+#### Exporting and retiring ID translations
+
+A completed mapped conversion is immutable until a local operator
+retires its translations. Read the status first. `mapping_count` and
+`mappings_removed` count retained and deleted records. `mapping_bytes`
+counts the retained index keys and canonical JSON values in bytes. It
+excludes replication and storage engine overhead. A null count of bytes
+means an earlier binary moved rows before accounting was available.
+An export of those rows still reports each page's logical size.
+
+For a physical table with ID 72 and a ready ticket at generation 4,
+bind the tenant to `$1` and the empty string to `$2`.
+
+```sql
+SHOW TENANT $1 MIGRATION ON events MAPPINGS $2 AT 72 IF GENERATION 4;
+```
+
+Save the `mappings` array of `old` and `new` pairs and the returned
+`next` token together. Pass that token as `$2` for the next page.
+Only an empty token ends the export. Replaying the same cursor is
+safe within a generation. Compare the exported count to `mapping_count`.
+If another operator changes the generation, restart the export.
+Each request reads at most 32 mappings and honors a smaller transfer
+page limit. Use `ExportTenantMappings` in Go.
+
+Update external references and verify the consumer cutover before
+acknowledging. Choose a positive retention time in seconds that covers
+the required rollback and backup window. This example uses 30 days.
+
+```sql
+ALTER TENANT $1 SET MIGRATION ON events = 'acknowledged' RETAIN 2592000 AT 72 IF GENERATION 4;
+```
+
+Acknowledgement fixes the earliest collection time. Inspect
+`acknowledged_at_ms` and `retain_until_ms` as UTC Unix milliseconds.
+Keep host clocks synchronized. After the deadline, collect one page.
+
+```sql
+ALTER TENANT $1 SET MIGRATION ON events = 'collect' AT 72 IF GENERATION 5;
+```
+
+The Go methods are `AcknowledgeTenantMappings` and
+`CollectTenantMappings`. Every successful decision advances the
+generation. Read status again after each request, including timeouts.
+Continue with the current generation until `mapping_count` reaches zero.
+An early, duplicate or stale request fails with a conflict. Export
+closes when collection begins. Point lookup can still find retained
+entries. The application rows, their scoped keys and the ready ticket
+survive collection. Restoring an earlier backup can bring translations
+and an older retention decision back. Reconcile consumer state before
+resuming cleanup. No background timer deletes mappings.
+
 ### SQL writes on existing tables
 
 For a permanent relational or document table, configure `grants_table_id`
@@ -539,12 +746,13 @@ An included payload, expression or collated key alone cannot establish
 this boundary. An unsafe constraint blocks writes for the entire table.
 
 **Upgrade existing configurations before restarting.** For legacy tables
-with global keys, migrate to tenant prefixes and owner-qualified constraints
-or explicitly configure `"tenant_keys":false,"allow_global_conflicts":true`.
+with global keys, migrate to owner-qualified constraints and [convert the
+keys online](#converting-an-existing-sql-table-online) or explicitly configure `"tenant_keys":false,"allow_global_conflicts":true`.
 In this compatibility mode a conflict can reveal occupancy to another
 tenant. Use it only where this disclosure is acceptable.
 
-Native SQL writes have no document stream, jobs or replica tracking.
+Native SQL writes have no document stream, document jobs or replica tracking.
+The online conversion uses a separate operator-controlled maintenance task.
 Do not combine them with `document_api`, `shared_reference` or
 `audience_scoped`. Triggers, foreign keys and sequence defaults are
 ineligible.
@@ -611,8 +819,8 @@ keys before enabling indexed queries.
 
 Check `rows_affected` or use `IndexTenantDocuments(ctx, "documents", keys)`
 and check its mutation outcome. Reindexing issues a change event and leaves
-the primary unchanged. Keep direct writers off this table. The server
-cannot infer completeness of a partial backfill.
+the primary unchanged. Keep direct writers off this table. With only
+`search_index` the server cannot infer completeness of a partial backfill.
 
 Add `"indexed":true` to a query with `text`, `vector` or both. Omit
 `query` and `filter_query`. The index uses at most 256 unique label terms
@@ -623,6 +831,78 @@ candidates and fewer than 4,096 visible documents. Narrow the query or
 split the batch if it exceeds a bound. Vector and hybrid retrieval are
 approximate. Counts and aggregates describe the authorized candidates.
 Omit `indexed` for exhaustive scoring within the scan limit.
+
+#### Adaptive tenant search
+
+An adaptive table may name `native_text_index` and `native_vector_index`.
+For example, with a primary-document full-text index configured, send
+`{"full_text":"label:apple","fields":["label"]}` to the table query
+route. The native text filter is unranked and cannot be combined with
+`text`, `vector`, `indexed`, `query` or `filter_query`. Complete the
+backfill first. A missing or lagging text index cannot answer this query.
+
+For approximate vector requests above the small-tenant threshold the
+planner can use a direct cosine HBC index on `embedding`. It requires a
+whole-tenant reader, an exact generation match and a verifiable key
+mapping. Plans are `hbc` or `hbc_hybrid`. Unavailable native capabilities
+can fall back to angular postings. Leave `indexed` off for exact scoring.
+
+After upgrading all serving nodes, set both `"search_index":true` and
+`"adaptive_search":true` on the document table. The first indexed write
+activates the new format for that tenant. Keep both options enabled from
+then on. Backfill existing rows in ascending physical key order with
+`INDEX TENANT DOCUMENTS`, using a credential that can read the whole
+tenant and write the table. Repeat the backfill after schema changes.
+The dispatcher checks the keys against an authorized scan, including when
+upgrading from the original posting format. A missing key keeps the
+checkpoint open. Until coverage is complete, requests use the bounded
+exhaustive path and can fail at the scan limit.
+
+| Request | Plan with complete coverage |
+| --- | --- |
+| Text only, `indexed:true` | Use the tenant's normalized label postings. |
+| Text only, default | Use postings for a promoted tenant when all documents have labels. Otherwise scan. |
+| Vector or hybrid, `indexed:true` | Score exhaustively through 128 documents. Above that, rerank HBC or angular candidates and any text matches. |
+| Vector or hybrid, default | Score exhaustively. |
+| Additional query or filter | Use the authorized scan. Omit `indexed`. |
+
+Over 128 documents, or after 120 searches within a node's one-minute
+activity window, the next write enables partitioning. Inline lists split
+on update at 32 keys for promoted tenants and above 128 keys otherwise.
+Each of the 32 buckets can hold up to 16,384 keys and 2 MiB. Per table
+operation the index allows 4,096 control-record reads and 4,096 writes,
+up to 16 MiB in each direction. The same 512-list update and 16,384
+candidate limits apply. Indexed hydration admits fewer than 4,096 visible
+documents and at most 16 MiB of row data.
+
+To measure the plan, send the following to `POST /db/v1/tables/documents/query`.
+
+```json
+{"indexed":true,"vector":[1,0],"limit":10,"index_stats":true,"audit_recall":true}
+```
+
+The top-level `index_stats` contains the plan, generation, coverage,
+document and posting counts, logical posting bytes, partition counts,
+cumulative maintenance writes, bytes and nanoseconds, per-query candidate
+and visible counts, index reads, bytes read and elapsed nanoseconds.
+`dense_read` is true when a single authorized range scan supplied all
+the candidates. Counts and aggregates still use only matching rows.
+`audit_recall` adds `recall_at_k` by comparing an indexed vector or hybrid
+page with exhaustive top K under the same stream head. The extra scan
+must fit the normal scan limit. Use zero offset and a positive limit.
+Only callers with whole-tenant visibility and no credential filter can
+request statistics. In Go, use `QueryTenantDocuments` with
+`sdk.TenantDocumentQuery` and read `result.IndexStats`.
+
+For tenant-keyed relational tables, define a shared relational index with
+the tenant column first, followed by frequently constrained columns. For
+example, a table whose tenant column is `account` can use
+`{"name":"account_status","keys":[{"column":"account"},{"column":"status"}]}`
+in `relational_indexes`. A SQL predicate on `status` can then use the
+authenticated tenant equality automatically. This optimization works
+independently of the document search flags.
+
+#### Document graph traversal
 
 For graph traversal call `SearchTenantDocuments` or send this body to
 `POST /db/v1/sql`. Each document supplies a `label`, an `embedding` and
@@ -776,6 +1056,393 @@ grant. The first poll begins at the first durable sequence. Seed any
 earlier state separately. Returning an error leaves the page unacknowledged.
 Make processing idempotent, supervise the worker, and handle invalidations
 by refreshing your local view. Grant replacement starts a new checkpoint.
+
+### Tenant placement and limits
+
+Set this optional `placement` object inside `tenant_isolation`. Deploy it
+to metadata, data and ingress nodes. IDs are the tenant claim values
+before key encoding. Omitted tenants retain the normal defaults.
+
+```json
+{
+  "shared_slots": 32,
+  "overrides": [
+    {
+      "tenant_id": "store-7",
+      "indexes": "dedicated",
+      "limits": {
+        "concurrency": 6,
+        "reserved_slots": 2,
+        "maintenance_concurrency": 1,
+        "timeout_ms": 8000,
+        "scan_rows": 500000,
+        "memory_bytes": 67108864,
+        "spill_bytes": 0
+      }
+    },
+    {
+      "tenant_id": "archive",
+      "consensus_groups": "dedicated",
+      "node_ids": [11, 12, 13, 14]
+    }
+  ]
+}
+```
+
+* `shared_slots` sets an optional per-ingress shared request budget.
+  A tenant first uses its own `reserved_slots` and then borrows shared
+  capacity up to its concurrency cap. In this example the node admits up
+  to 32 shared requests plus two reserved for store-7. Unused reservations
+  stay available for their owner. Leave both options unset to retain the
+  existing per-tenant concurrency limits without an additional shared cap.
+* `indexes` controls posting lists on adaptive tables. The default
+  `adaptive` responds to size and search activity. `shared` keeps small
+  lists inline. `dedicated` segments each touched list, even if small.
+  Oversize lists always split. Changes are applied lazily on writes.
+* `consensus_groups` defaults to `shared`. Choose `dedicated` to protect
+  the two edges of this tenant's primary span on each table with
+  `tenant_keys`. A large tenant may span several groups. Choose
+  `coalesce` without node IDs to request size-safe merging at those edges.
+  Enable allocation, and enable online merges for QuePaxa demotion.
+  An active or pending row policy pins the owner set. If a requested
+  boundary is missing, the planner defers the change on that table.
+  Choose `partition` with at least three exclusive data nodes for a
+  whole physical table enrolled below. This reserves nodes without
+  creating tenant-prefix boundaries.
+* `staging_table_ids` is an optional list beside `overrides`. Use it
+  to prepare unserved tenant-keyed destinations before installing policy.
+  Each physical ID must be unique and distinct from the grants table and
+  every entry in `tables`. The combined table limit is 4,096. A staging ID
+  grants no access. Verify the ranges, then publish policy and replace
+  the staging ID with a serving pin. Keep existing policies active
+  throughout a migration. See the [range transition design](../design/tenant-placement.md#range-transitions).
+* `node_ids` reserves an exclusive set of eligible data nodes for a
+  dedicated tenant. Each node can be reserved once. Keep sufficient
+  eligible nodes in both the shared and reserved pools. Transitions are
+  asynchronous. A configured target alone cannot guarantee exclusivity.
+* `limits` overrides local request concurrency and can cap maintenance,
+  request time, SQL scanned rows, working memory and spill. Zero disables
+  spill. Other limits must be positive. `memory_bytes` tightens the SQL
+  retained memory limit and the 128 MiB working limit for each document
+  request, MCP tool request or background job attempt. Temporary pages
+  share that allowance and release it when the page closes.
+  `result_bytes` caps document read and retrieval payloads. `posting_bytes`
+  caps logical posting growth per table and tenant. Deletes and non-growing
+  updates remain possible.
+* With `cluster_quota` configured, `cluster_concurrency` and
+  `requests_per_minute` can tighten its replicated ledger limits for
+  this tenant across all ingress nodes. Changes preserve active slots
+  and the current minute's count.
+* `candidates` caps unique posting candidates at up to 16,384.
+  `index_read_bytes` and `index_write_bytes` each allow up to 16 MiB of
+  adaptive index work per operation. `evidence_rows` caps knowledge
+  retrieval at up to 65,536 rows. By default, the manifest, directories
+  and vector blocks can total 24 MiB, and the reader’s visibility
+  record can use another 32 KiB. Set `evidence_bytes` to limit their
+  combined size to at most 24 MiB. The 32 KiB visibility limit still
+  applies. Exceeding a budget fails the operation without truncation.
+
+Up to 4,096 tenant overrides and 256 nodes per pool are supported.
+The optional `revision` is a 64-character lowercase hexadecimal string
+for rollout acknowledgement. See the
+[placement design](../design/tenant-placement.md) for transition checks
+and the limits of physical isolation.
+
+### Whole relations and knowledge pages
+
+For a protected table created exclusively for one customer, set
+`exclusive_tenant` to the authenticated tenant ID at enrollment. Include
+the usual tenant column and policy pins. Every range of that relation
+follows its dedicated node pool. The binding also restricts joins and
+writes. It cannot be combined with a shared reference or a copy pair.
+Leave it unset on mixed tables. Moving replicas preserves the relation ID.
+
+Upgrade all readers and grant writers before using the alternate index
+layout. In Go set `TenantIndexJob.TenantPages` or call
+`StagePartitionedTenantKnowledge` for a new publication. For an existing
+grant call `MoveTenantIndex(ctx, tenant, principal, version, true)`. Read
+the authoritative grant version first. On conflict, reread and recheck
+the decision. Use `false` to move back. Missing or corrupt pages fail
+closed. Old pages can still be referenced by other grants.
+
+Set `tenant_isolation.placement.tenant_index_ranges` to true to include
+the private grants table in dedicated prefix splits and coalescing.
+Only tenant-prefixed pages move to those ranges. Grant records, access
+bitmaps and the legacy page layout stay outside the prefix. Check the
+grants table ID alongside the other spans before acknowledging placement.
+
+### Catalog placement
+
+Use the [protected pair prerequisites](#moving-a-tenant-between-protected-tables)
+below. Set `partitioned: true` on the original relation. To reuse one
+enrolled destination across tenants, enable `server_jobs` there, omit
+`replica_principal` and add the following fields to its serving entry.
+
+```json
+{
+  "replica_source": 42,
+  "partition": {"mode":"catalog","name":"documents_hot","pooled":true,"tenant_id":""}
+}
+```
+
+Set these fields under `tenant_isolation.placement`. Start with metering
+disabled unless the controller will use read load. The example allows
+two in-flight moves across a single pooled destination.
+
+```json
+{
+  "automatic_slots": 1,
+  "transfers": {
+    "concurrent": 2,
+    "lease_ms": 60000,
+    "bytes_per_second": 104857600,
+    "page_rows": 64,
+    "target_page_ms": 2000,
+    "foreground_slots": 2,
+    "page_quantum": 4,
+    "meter_reads": true
+  },
+  "document_units": 128,
+  "overrides": [{"tenant_id":"store-7","limits":{"document_units":16}}]
+}
+```
+
+The transfer object is required for catalog targets. With an empty
+object the defaults are one active move, 60 seconds, 100 MiB per
+second, 64 rows and no read meter. Supported bounds are 1–256 moves,
+1–300 seconds, at least 2 MiB per second and 1–128 baseline rows.
+Document work limits are optional and independent of the transfer budget.
+
+All three scheduling settings default to zero. Enable them only after
+upgrading all readers and workers. `foreground_slots` leaves at least that
+many tenant request slots and, when configured, shared request slots for
+foreground work. Set it below each effective concurrency limit and the
+shared limit. `target_page_ms` accepts 1–30,000 for adaptive baseline and
+rekey pages. `page_quantum` accepts 1–64 for a bounded turn before a worker
+must compete again for a transfer lease. Leave time for existing leases
+to expire before rolling back to readers without the turn counter.
+
+An administrator can use `SHOW TENANT MAINTENANCE` or the Go SDK's
+`ShowTenantMaintenance` to read process counters without selecting a tenant.
+See the [sampling and load test procedure](../design/tenant-placement-controller.md#sampling-maintenance-work).
+
+After verifying all serving pins, use a private operator client to publish
+a plan. Replace the three physical IDs with the verified live IDs.
+
+```go
+plan := sdk.TenantPlacementPlan{
+    TenantID: "store-7", GrantsTableID: 10, Generation: 1,
+    Mode: "observe", Worker: "basic:store7-copy",
+    Targets: []sdk.TenantPlacementTarget{{
+        Source: "documents", Root: 42, Destination: "documents_hot", Target: 57,
+    }},
+    Promote: sdk.TenantWorkThresholds{Reads: 20000, WriteBytes: 64 << 20},
+    Demote: sdk.TenantWorkThresholds{Reads: 2000, WriteBytes: 8 << 20},
+    ColdWindows: 6,
+}
+if err := operator.ApplyTenantPlacement(ctx, plan); err != nil {
+    return err
+}
+```
+
+To align two to eight targets before grouping, set `PreserveGroups: true`
+and choose `Mode: "shared"` or `Mode: "dedicated"`. Include every member
+of every existing group. The SDK preserves current memberships and commits
+all requests together. Check each source using `ShowTenantPlacementForRoot`
+until the owners agree. Then clear `PreserveGroups` and increase the
+generation to enroll the complete group.
+
+The named worker needs a tenant-bound local account, table permissions
+on both relations, and a current grant with `replicate: true` for the pool.
+Submit the continuous job described below as that worker. Observe its
+private `observation` record before increasing the generation and changing
+the mode to `automatic`. Read counters are approximate. Use `indexes`
+with `Text` or `Vector` to serve a secondary while retaining primary writes.
+Enable `search_index` and `adaptive_search` on both tables and configure
+the corresponding native indexes on the target. SQL rejects an index
+plan if the primary cannot use the secondary. Workers also check this
+before copying for an externally published plan. After returning to
+`shared`, a higher generation with `retire` deletes the inactive copy.
+For indexing or retirement, an external worker can also call
+`SyncTenantReplica` one page at a time.
+See the [controller design](../design/tenant-placement-controller.md)
+for group publication, failure handling and retention.
+
+### Running placement workers automatically
+
+Set `placement.managed_workers` to true with positive `automatic_slots`
+and `transfers` limits. Keep `server_jobs` enabled on the approved
+destination. Upgrade every worker ingress and stop old continuous jobs
+for the same pairs before switching. In this mode catalog pairs advance
+only through their managed tickets. Manual sync, cutover and external
+replica jobs are rejected for those pairs. When publishing externally, set
+`TenantPlacementPlan.ManagedWorkers` to true. SQL publication uses the
+loaded profile. Keep exactly one publisher for desired placement.
+
+A dedicated local account needs a tenant claim, read, write and replicate
+on each approved source and destination and an enabled grant with
+`replicate` set to true. Use `CreateTenantWorker` with the exact table
+map to create a fresh account. The method refuses existing accounts and
+grants. If you already have an authorized worker, name it directly in
+the plan. No customer or administrator password goes into a plan.
+
+The intent and queue markers commit together. The runtime schedules
+bounded pages, resumes interrupted work and removes the marker for
+completed explicit moves and retirement. Observation, automatic moves
+and secondary maintenance remain continuous. `SHOW TENANT ... PLACEMENT`
+is available to the local operator in managed mode even when an external
+publisher owns changes. Check `phase`, `blocked_at`, `blocked_reason`,
+`rows_moved` and the serving owner. Counts track page work and can include
+replayed or retired rows. They are independent of physical voter readiness.
+
+### Managing placement with SQL
+
+To give a local database operator control after enrollment, set
+`tenant_isolation.placement.sql_management` to `true`. It defaults to
+`false` and requires transfer limits and automatic slots. Choose a single
+writer for desired state. Stop any external publisher before switching.
+Upgrade all participating nodes first. With managed workers disabled, keep
+a continuous `replicate` job running for each pair under its own credential.
+
+Use one statement per request to `POST /db/v1/sql` with a local
+administrator outside a tenant session. The tenant pgwire listener accepts
+application queries only. Use a literal tenant or bind it as `$1`.
+
+```sql
+SHOW TENANT 'store-7' PLACEMENT;
+ALTER TENANT 'store-7' SET PLACEMENT = 'dedicated' IF GENERATION 1;
+ALTER TENANT 'store-7' SET PLACEMENT = 'automatic';
+ALTER TENANT 'store-7' SET PLACEMENT = 'shared';
+```
+
+`SHOW` returns a JSON array in the `placement` column. Compare desired
+`mode` and `generation` with serving `owner` and `epoch` for each root.
+IDs and counters are decimal strings. `ALTER` acknowledges the catalog
+commit. Wait for the serving owner before relying on a completed move.
+After a lost response, read the current generation and state. A stale
+condition returns HTTP 409. Reissuing an unchanged healthy plan preserves
+its generation. A missing or blocked managed worker can be re-enrolled by
+reissuing the mode with the observed generation.
+
+An exact catalog pair with a configured principal can start at generation
+zero. Pooled pairs and groups require an initial SDK plan. SQL addresses
+the complete matching enrollment, either one pair or a declared group of
+two to eight pairs. A pool with no plan for this tenant is outside the
+enrollment. SQL checks that it stays unassigned during the command.
+All members must agree on generation, worker, mode and membership.
+
+For independent enrollments, use `SHOW TENANT $1 PLACEMENT AT 42` with
+the logical source table ID, or `ShowTenantPlacementForRoot` in Go. This
+checks and returns that source's entire group, including any other members.
+It avoids scanning unrelated pools. The selector is read-only. An unscoped
+command still requires a single consistent group.
+
+Use `observe` to collect measurements without moving, or
+`automatic` for pressure-driven ownership. On a single pair with a shared
+owner use `text`, `vector` or `indexes` for the corresponding secondaries
+or `retire` to remove an inactive copy. A dedicated owner in a pool can
+share its table with other tenants. Choose exclusive resources separately.
+
+Go clients can build the tenant key declaration with `sdk.TenantKeyRequest`
+and submit it with `ExecuteSQL`. After initial enrollment, the operator
+can use the generation from a status read to avoid overwriting a change.
+
+```go
+state, err := operator.ShowTenantPlacement(ctx, "store-7")
+if err != nil {
+    return err
+}
+return operator.SetTenantPlacement(ctx, "store-7", "automatic", &state[0].Generation)
+```
+
+### Moving a tenant between protected tables
+
+Use two durable, tenant-keyed document tables in `default.public`.
+Create and publish the destination first. Match the source schema and
+tenant column and install the same restrictive boundary with unconditional
+PUBLIC access for all commands. Both tables need their own serving pins,
+`document_api`, `document_writes`, `tenant_keys` and `durable_changes`.
+Leave `sql_transactions` and `restore_rows` off. Enable the same SQL write
+options on both for applications using SQL. Enable `server_jobs` on the
+destination for automatic moves.
+
+Set `partitioned: true` on the original serving entry. Add these fields
+to the destination entry, replacing the example source ID and names.
+
+```json
+{
+  "replica_source": 42,
+  "replica_principal": "basic:tenant-worker",
+  "partition": {
+    "tenant_id": "store-7",
+    "name": "documents_store_7",
+    "generation": 1,
+    "mode": "automatic",
+    "promote_writes": 1000,
+    "demote_writes": 50,
+    "window_ms": 60000,
+    "windows": 3,
+    "cooldown_ms": 900000
+  }
+}
+```
+
+Grant this local worker read and write access to both tables and an
+active grant for that tenant. Deploy to every participant before starting
+the worker. For `automatic`, set `placement.automatic_slots` to at least
+the number of enrolled automatic pairs. It defaults to zero.
+`placement.migration_interval_ms` defaults to 60000 and must be at least
+1000. As the worker, execute `SUBMIT TENANT JOB $1 ON $2` with
+`{"id":"move7","task":"replicate","source":"documents"}` and
+`"documents_store_7"`. One continuous job handles both directions. Cancel
+it by ID on the same destination. Manual `CUTOVER TENANT REPLICA` cannot
+override an automatic decision.
+
+For explicit placement set `mode` to `dedicated` or `shared`. Increment
+`generation` on every change to the partition rule. Keep the same job,
+or advance manually with `SYNC TENANT REPLICA` and repeat
+`CUTOVER TENANT REPLICA` until the response says `cutover`. Use the
+original source and destination arguments in either direction. If a
+placement change returns HTTP 503 or its acknowledgement is lost, retry
+the same cutover with bounded backoff under the same desired mode and
+generation. Repeating a completed cutover leaves its owner in place. The
+application continues using `documents`. The SQL gateway signs its
+original ID. Local users require permissions on both relations when
+routed. Only the named worker may address the copy directly.
+
+For separate native engines, create the desired indexes on the destination
+before publication. Configure its own `search_index`, `adaptive_search`,
+`native_text_index` and `native_vector_index` as needed. Use a full
+document text index and a direct array of cosine vectors. For example,
+create these named indexes on the empty table.
+
+```json
+{
+  "words": {"type": "full_text"},
+  "dense": {
+    "type": "embeddings",
+    "field": "embedding",
+    "dimension": 2,
+    "distance_metric": "cosine",
+    "coverage_policy": "strict"
+  }
+}
+```
+
+Supply the dense values in the document's `embedding` array. Strict
+coverage with a field and declared dimension selects direct storage when
+no generator, external vector source, template or chunker is specified.
+This stores the array in the primary document as well as the HBC index.
+Budget for both copies. SQL updates, reverse transfers and exact scoring
+use the primary array even while the index is rebuilding.
+For a text query, use a field-qualified expression such as
+`{"full_text":"label:exclusive"}`. A projected field-only text index
+cannot establish complete primary document coverage.
+
+For dedicated data processes set `isolate: true` inside `partition` and supply a
+`consensus_groups: partition` override with at least three exclusive
+`node_ids`. See [placement and capacity](../design/tenant-placement.md#online-owner-changes)
+for rollout, resource requirements and rollback.
 
 ### Exporting a tenant snapshot
 
@@ -1287,6 +1954,10 @@ invalid patch fails the job without applying any patches.
 
 ### Replicating one tenant
 
+These instructions describe a one-way replica. For reversible placement
+under a stable application table name, follow
+[Moving a tenant between protected tables](#moving-a-tenant-between-protected-tables).
+
 Use two compatible managed document tables with `durable_changes`,
 identical tenant columns and key encoding. Set `replica_source` on the
 destination to the source's numeric table ID. Install the same configuration
@@ -1771,9 +2442,9 @@ generation, audience or index key parameter.
 The reader verifies the SHA-256 digest and scope of every object it reads.
 Uniform snapshots with up to 256 contributions use the original inline
 format. Larger uniform snapshots use version 2. Restricted snapshots
-use version 3, 4 or 5. Older readers reject unsupported manifests.
+use versions 3 through 7. Older readers reject unsupported manifests.
 
-Versions 3 through 5 skip directory pages with no allowed rows. Within a selected
+Versions 3 through 7 skip directory pages with no allowed rows. Within a selected
 page the reader retains only allowed rows and preserves their original
 vector positions. Directory pages contain evidence, graph edges,
 angular and term postings, and quantized vector directions. After filtering

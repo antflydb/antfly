@@ -213,10 +213,11 @@ pub const Reconciler = struct {
                 cut = try group.readWorkCut(work);
             var confirmed: [successor.StoreObservation.max_failures]successor.StoreObservation = undefined;
             const failures = if (repair_failed_stores) self.failures.confirmed(time.monotonicNs(), &confirmed) else &.{};
-            const candidates = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, .{
-                .after = self.repairs.after(),
-                .failures = failures,
-            });
+            var query: successor.RepairQuery = .{ .after = self.repairs.after(), .failures = failures };
+            if (comptime @hasField(@TypeOf(group.*), "tenant_profile")) {
+                if (group.tenant_profile) |profile| try query.attach(a, profile);
+            }
+            const candidates = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, query);
             const repairs = try std.json.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
             const candidate = if (repairs.plan) |candidate| selected: {
                 try group.reserveRepairAt(cut, candidate);
@@ -232,11 +233,9 @@ pub const Reconciler = struct {
                     self.reallocation_id = request.request_id;
                     self.balance = .{};
                 }
-                const moves = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, .{
-                    .after = self.balance.after(),
-                    .failures = failures,
-                    .rebalance = true,
-                });
+                query.after = self.balance.after();
+                query.rebalance = true;
+                const moves = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, query);
                 const relocation = try std.json.parseFromSliceLeaky(successor.PlanPage, a, moves, .{});
                 const next = relocation.plan orelse {
                     try self.balance.advance(relocation.after);

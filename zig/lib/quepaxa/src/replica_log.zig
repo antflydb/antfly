@@ -1954,6 +1954,73 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             self.payloads.putAssumeCapacity(value, payload);
         }
 
+        /// A cold, exclusively locked majority can complete the last slot
+        /// without the missing recorder. Never count the new disk as a vote.
+        /// The host must fence the old transport generation before rejoining.
+        pub fn settleOfflinePair(self: *Self, a: std.mem.Allocator, other: *Self, random: std.Random) !qp.membership.Anchor {
+            if (voters != 3 or self.config.node == other.config.node or self.config.incarnation == null or
+                self.config.epoch != 1 or self.config.snapshot_base != null or !self.config.ordered_membership)
+                return error.InvalidConfiguration;
+            var expected = self.config;
+            expected.node = other.config.node;
+            if (!std.meta.eql(expected, other.config)) return error.ReplicaManifestMismatch;
+            const leader = if (self.local != Core.preferred_voter) self else other;
+            const witness = if (leader == self) other else self;
+            const high = @max(try self.readUpperBound(), try other.readUpperBound());
+            if (self.sealed != null or other.sealed != null) return error.ConfigurationSealed;
+            if (self.committed > other.committed) try other.copyDecisions(a, self, self.committed) else try self.copyDecisions(a, other, other.committed);
+            if (high > leader.committed) {
+                if (high - leader.committed != 1) return error.MissingCommittedPrefix;
+                const id = try leader.slot(high);
+                const value = (try leader.recordedValue(id)) orelse (try witness.recordedValue(id)) orelse return error.MissingPayload;
+                try leader.ensureFrom(a, witness, value);
+                var proposal = try leader.propose(high, value);
+                for (0..128) |_| {
+                    for ([_]*Self{ leader, witness }) |voter| {
+                        const req = try proposal.request(voter.local, random);
+                        const source = if (voter == leader) witness else leader;
+                        try voter.ensureFrom(a, source, req.proposal.value);
+                        const reply = try voter.record(req);
+                        // A fast decision can choose the other recorder's payload.
+                        try leader.ensureFrom(a, witness, reply.first.value);
+                        if (reply.previous.priority != 0) try leader.ensureFrom(a, witness, reply.previous.value);
+                        _ = try leader.receive(&proposal, voter.config.node, reply);
+                        if (proposal.decided != null) break;
+                    }
+                    if (proposal.decided != null) break;
+                }
+                if (leader.committed != high) return error.MissingCommittedPrefix;
+                try witness.copyDecisions(a, leader, high);
+            }
+            if (self.sealed != null or other.sealed != null) return error.ConfigurationSealed;
+            if (self.committed == 0 or self.committed != other.committed or !std.meta.eql(self.prefix_hash, other.prefix_hash)) return error.WrongPredecessorHistory;
+            return .{ .index = self.committed, .hash = self.prefix_hash };
+        }
+
+        fn ensureFrom(self: *Self, a: std.mem.Allocator, donor: *Self, value: u256) !void {
+            if (self.payloads.contains(value)) return;
+            const content = try donor.fetch(a, value);
+            defer content.deinit(a);
+            try self.retain(value, content.request, content.bytes());
+        }
+
+        /// Reconstruct only learned decisions on a never-served target.
+        /// Partial appends resume at a verified prefix, one payload at a time.
+        pub fn copyDecisions(self: *Self, a: std.mem.Allocator, donor: *Self, through: u64) !void {
+            var expected = self.config;
+            expected.node = donor.config.node;
+            if (self.config.node == donor.config.node or self.config.epoch != 1 or
+                !std.meta.eql(expected, donor.config)) return error.ReplicaManifestMismatch;
+            if (donor.committed < through or self.committed > through or !std.meta.eql(self.prefix_hash, try donor.prefixHash(self.committed))) return error.WrongPredecessorHistory;
+            while (self.committed < through) {
+                const e = (try donor.next(a, self.committed)) orelse return error.MissingCommittedPrefix;
+                defer e.content.deinit(a);
+                if (e.disposition == .reconfigure) return error.ConfigurationSealed;
+                try self.catchUp(donor.config.node, e.slot, e.value, e.content.request, e.content.bytes());
+            }
+            if (!std.meta.eql(self.prefix_hash, try donor.prefixHash(through))) return error.WrongPredecessorHistory;
+        }
+
         /// applyEntry must durably consume the slot before publishing its cursor.
         /// Reading the sink's cursor on every retry handles a lost apply ack.
         pub fn applyOne(self: *Self, a: std.mem.Allocator, sink: anytype) !bool {

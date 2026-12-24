@@ -219,6 +219,18 @@ pub const Client = struct {
                 }
             }
         }
+        // Preserve the local owner's narrow vector fallback contract. Only
+        // an acknowledged rejection before cursor creation qualifies.
+        if (request.operation == .open and request.query != null and request.query.?.tenant_vector != null and
+            response.status != 200 and std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value))
+        {
+            for ([_]anyerror{ error.IndexNotFound, error.IndexRebuilding, error.DenseSnapshotNeedsPrimary, error.UnsupportedSqlExecution, error.SqlStatementReadUnavailable, error.IncompletePublishedSnapshot }) |err| {
+                if (rpc.errorStatus(err) == response.status and std.mem.eql(u8, @errorName(err), response.body)) {
+                    self.poisoned.store(true, .release);
+                    return err;
+                }
+            }
+        }
         if (request.operation == .next and response.status == 409 and std.mem.eql(u8, response.body, "VersionConflict")) {
             self.poisoned.store(true, .release);
             return error.VersionConflict;
@@ -404,6 +416,8 @@ pub const Client = struct {
             var expected: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(text.query, &expected, .{});
             if (parsed.value.text_filter_digest == null or !std.mem.eql(u8, &expected, &parsed.value.text_filter_digest.?)) return error.UnsupportedSqlExecution;
+        } else if (query.tenant_vector) |vector| {
+            if (!std.meta.eql(parsed.value.text_filter_digest, @as(?[32]u8, vector.digest()))) return error.UnsupportedSqlExecution;
         } else if (parsed.value.text_filter_digest != null) return error.InvalidRetainedReadResponse;
         try types.sql_view_index_requirements.requireDigest(opts.required_sql_indexes, parsed.value.required_indexes_digest);
         cursor.* = .{ .alloc = alloc, .executor = self.executor, .uri = uri, .route = route, .schema_version = self.schema_version, .deadline_ns = deadline_ns, .token = parsed.value.token orelse return error.InvalidRetainedReadResponse, .connection = connection, .native_descriptor = self.native_descriptor, .owner_minter = self.owner_minter, .table_id = self.table_id, .group_id = self.group_id };
@@ -619,7 +633,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), fixture.calls);
         }
 
-        test "retained graph client preserves only canonical acknowledged normalization and graph failures without replay" {
+        test "retained read client preserves canonical vector normalization and graph failures without replay" {
             const Fixture = struct {
                 status: u16,
                 body: []const u8,
@@ -636,7 +650,7 @@ fn consumerTests() type {
                     return .{ .status = self.status, .body = try alloc.dupe(u8, self.body), .headers = headers };
                 }
             };
-            const Case = struct { operation: @FieldType(rpc.Request, "operation") = .normalize, status: u16 = 400, body: []const u8 = "RelationalCheckViolation", ack: bool = true, expected: anyerror = error.RetainedReadRestartRequired };
+            const Case = struct { operation: @FieldType(rpc.Request, "operation") = .normalize, status: u16 = 400, body: []const u8 = "RelationalCheckViolation", ack: bool = true, vector: bool = false, expected: anyerror = error.RetainedReadRestartRequired };
             for ([_]Case{
                 .{ .expected = error.RelationalCheckViolation },
                 .{ .body = "UniqueConstraintViolation", .expected = error.UniqueConstraintViolation },
@@ -657,13 +671,19 @@ fn consumerTests() type {
                 .{ .operation = .graph_page, .status = 409, .body = "Forbidden" },
                 .{ .operation = .next },
                 .{ .operation = .open },
+                .{ .operation = .open, .vector = true, .status = 503, .body = "IndexRebuilding", .expected = error.IndexRebuilding },
+                .{ .operation = .open, .vector = true, .status = 503, .body = "IndexRebuilding", .ack = false },
+                .{ .operation = .open, .vector = true, .status = 400, .body = "IndexRebuilding" },
+                .{ .operation = .open, .vector = true, .status = 503, .body = "RowPolicyDenied" },
+                .{ .operation = .open, .status = 503, .body = "IndexRebuilding" },
             }) |case| {
                 var fixture: Fixture = .{ .status = case.status, .body = case.body, .ack = case.ack };
                 const alloc = std.testing.allocator;
                 const client = try Client.create(alloc, .{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } }, "http://peer", "rows", .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } }, 5, null);
                 defer client.destroy();
                 client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
-                const request: rpc.Request = .{ .operation = case.operation, .schema_version = 5, .token = client.token };
+                var request: rpc.Request = .{ .operation = case.operation, .schema_version = 5, .token = client.token };
+                if (case.vector) request.query = .{ .fields = &.{}, .tenant_vector = .{ .index = "dense", .vector = &.{ 1, 0 }, .k = 1 } };
                 try std.testing.expectError(case.expected, client.call(request));
                 try std.testing.expect(client.poisoned.load(.acquire));
                 try std.testing.expectError(error.RetainedReadRestartRequired, client.call(request));

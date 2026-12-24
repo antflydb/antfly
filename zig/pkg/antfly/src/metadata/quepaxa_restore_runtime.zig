@@ -25,8 +25,8 @@ const kernel = @import("../api/kernel_bridge.zig");
 const Executor = @import("../common/http/std_http_executor.zig").StdHttpExecutor;
 const router_mod = @import("../api/table_router.zig");
 const http_api = @import("../api/http_server.zig");
-const ReadSource = @import("../api/table_reads.zig").HostedProvisionedTableReadSource;
-const WriteSource = @import("../api/table_writes.zig").HostedProvisionedTableWriteSource;
+const ReadSource = @import("antfly_source_root").antfly_sources.table_reads.HostedProvisionedTableReadSource;
+const WriteSource = @import("antfly_source_root").antfly_sources.table_writes.HostedProvisionedTableWriteSource;
 
 pub fn Runtime(comptime Group: type) type {
     return struct {

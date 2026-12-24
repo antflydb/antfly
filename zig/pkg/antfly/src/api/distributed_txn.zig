@@ -2939,6 +2939,14 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
         for (groups.values()) |index| {
             const participant = &participants.items[index];
             if (participant.topology_epoch != topology_epoch) return error.TopologyChanged;
+            const has_rows = participant.writes.items.len != 0 or participant.deletes.items.len != 0;
+            const has_edges = participant.graph_writes.items.len != 0 or participant.graph_deletes.items.len != 0;
+            const owns_statement = statement_group == participant.group_id;
+            // The graph witness travels with the prepared effects or the
+            // rowless statement receipt. A peer enlisted only to guard reads
+            // has no receipt to authenticate and votes on its read set alone.
+            if (has_rows or has_edges or participant.transforms.items.len != 0 or owns_statement)
+                participant.graph_preparation = table.graph_preparation;
             if (participant.row_policy_principal_proof.len != 0 and
                 (!std.mem.eql(u8, participant.row_policy_principal_proof, table.row_policy_principal_proof) or
                     !std.mem.eql(u8, participant.row_policy_database, table.row_policy_database) or
@@ -2994,10 +3002,9 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 }
                 if (table.trigger_receipts.len != 0) {
                     if (participant.trigger_receipts.len != 0) return error.InvalidSqlTriggerManifest;
-                    participant.trigger_receipts = try @import("antfly_local_sources").sql_catalog.trigger_handoff.forParticipantWithStatements(alloc, table.trigger_receipts, participant.writes.items, participant.deletes.items, statement_group != null and statement_group.? == participant.group_id);
-                    if (participant.trigger_receipts.len == 0 and table.normalized_graph_rows and table.graph_preparation != null and
-                        (participant.graph_writes.items.len != 0 or participant.graph_deletes.items.len != 0))
-                    {
+                    if (has_rows or owns_statement)
+                        participant.trigger_receipts = try @import("antfly_local_sources").sql_catalog.trigger_handoff.forParticipantWithStatements(alloc, table.trigger_receipts, participant.writes.items, participant.deletes.items, owns_statement);
+                    if (participant.trigger_receipts.len == 0 and table.normalized_graph_rows and table.graph_preparation != null and has_edges) {
                         // This owner may have only graph intents while all row
                         // effects (and their receipts) routed to another range.
                         const captured = try alloc.dupe(@TypeOf(table.trigger_receipts[0]), table.trigger_receipts[0..1]);
@@ -11522,6 +11529,86 @@ test "distributed txn SQL relation lifetime local participant seals trigger effe
     try std.testing.expect(received.req.completion_ordinary_producer);
     try std.testing.expect(!received.req.completion_legacy_producer);
     try local.sql_catalog.trigger_native_admission.verify(a, fixture.view, received.req.asBatch(received.txn_id, received.topology_epoch), "actual-local-user-key", "local-issuer", @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), false);
+}
+
+test "SQL native graph fanout keeps the witness with each row or graph receipt and preserves read guards" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const local = @import("antfly_local_sources");
+    const authority = local.common_trigger_preparation_authority;
+    const Fixture = struct {
+        fn snapshot(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const tm = @import("../metadata/table_manager.zig");
+            return .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = @splat('1'),
+                .catalog_revision = 1,
+                .tables = @constCast(&[_]tm.TableRecord{.{ .table_id = 7, .name = "docs" }}),
+                .ranges = @constCast(&[_]tm.RangeRecord{
+                    .{ .group_id = 11, .table_id = 7, .start_key = "", .end_key = "m" },
+                    .{ .group_id = 12, .table_id = 7, .start_key = "m", .end_key = "r" },
+                    .{ .group_id = 13, .table_id = 7, .start_key = "r", .end_key = null },
+                }),
+            };
+        }
+        fn freeSnapshot(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+        fn sign(_: *anyopaque, _: std.mem.Allocator, _: authority.Scope) anyerror![]u8 {
+            return error.TestUnexpectedCall;
+        }
+    };
+    var catalog = table_catalog.emptyCatalogSource();
+    var callbacks = catalog.vtable.*;
+    callbacks.linearizable_table_routing_snapshot = Fixture.snapshot;
+    callbacks.free_routing_snapshot = Fixture.freeSnapshot;
+    catalog.vtable = &callbacks;
+    const receipt = (try local.sql_catalog.trigger_native_admission_tests.configuredAuthorityFixture(a)).captured;
+    const table: TableCommitRequest = .{
+        .table_name = "docs",
+        .normalized_graph_rows = true,
+        .writes = &.{.{ .key = "row", .value = "{\"n\":42}" }},
+        .predicates = &.{ .{ .key = "row", .expected_version = 7, .expected_content_digest = @splat(3) }, .{ .key = "n", .expected_version = 5 } },
+        .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "n", .edge_type = "R" }},
+        .graph_preparation = .{ .metadata_group_id = 1, .incarnation = @splat(1), .source_revision = 1, .table_id = 7, .schema_digest = @splat(2), .indexes = &.{.{ .name = "g", .digest = @splat(4) }} },
+        .trigger_receipts = &.{receipt},
+        .trigger_minter = .{ .ptr = &catalog, .sign_fn = Fixture.sign, .table_id = 7, .table_fingerprint = try receipt.program.table.fingerprint(), .receipts_digest = try local.sql_catalog.trigger_handoff.receiptsDigest(a, &.{receipt}) },
+    };
+    const participants = try buildParticipantTxns(a, catalog, &.{table}, false);
+    try std.testing.expectEqual(3, participants.items.len);
+    for (participants.items) |*participant| {
+        const request = participant.intentRequest();
+        const fence = participant.route_fence.?;
+        if (participant.group_id == 12) {
+            try std.testing.expectEqualDeep(table.predicates[1..], request.predicates);
+            try std.testing.expectEqual(0, request.trigger_receipts.len);
+            try std.testing.expect(fence.admission_trigger_minter == null);
+            try std.testing.expect(request.graph_preparation == null);
+            _ = try encodeTxnPrepareRequest(a, .{ .txn_id = @splat(1), .route_fence = fence, .topology_epoch = fence.topology_epoch, .req = request });
+        } else {
+            try std.testing.expectEqualDeep(table.graph_preparation, request.graph_preparation);
+            try std.testing.expect(fence.admission_trigger_minter != null);
+            try std.testing.expectEqual(1, request.trigger_receipts.len);
+            try std.testing.expectEqual(@intFromBool(participant.group_id == 13), request.trigger_receipts[0].processed.rows.len);
+        }
+    }
+
+    // A no-op still needs one real owner to retain its statement receipt.
+    var empty = receipt;
+    empty.processed.rows = &.{};
+    var statement = table;
+    statement.writes = &.{};
+    statement.predicates = &.{};
+    statement.graph_writes = &.{};
+    statement.trigger_receipts = &.{empty};
+    statement.trigger_minter.?.receipts_digest = try local.sql_catalog.trigger_handoff.receiptsDigest(a, statement.trigger_receipts);
+    const anchors = try buildParticipantTxns(a, catalog, &.{statement}, false);
+    try std.testing.expectEqual(1, anchors.items.len);
+    const anchor = anchors.items[0];
+    try std.testing.expectEqual(11, anchor.group_id);
+    try std.testing.expectEqualDeep(statement.graph_preparation, anchor.graph_preparation);
+    try std.testing.expectEqual(1, anchor.trigger_receipts.len);
+    try std.testing.expectEqual(0, anchor.trigger_receipts[0].processed.rows.len);
+    try std.testing.expect(anchor.route_fence.?.admission_trigger_minter != null);
 }
 
 test "distributed txn prepare retains signed graph mutations and normalized rows" {

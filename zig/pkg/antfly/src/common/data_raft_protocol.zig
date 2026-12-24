@@ -112,7 +112,10 @@ pub const batch_dag_history_completion_protocol_version: u16 = 100;
 pub const batch_online_merge_history_protocol_version: u16 = 101;
 /// Older Raft replicas only understand exact sender-local grouped source cuts.
 pub const batch_group_receiver_cut_protocol_version: u16 = 102;
-pub const batch_protocol_version: u16 = batch_group_receiver_cut_protocol_version;
+/// Ordered seed effects can include a bound origin, a mapped vote that
+/// outlives its mapping, a unit chunk seed or direct seed metadata.
+pub const batch_seed_effects_protocol_version: u16 = batch_group_receiver_cut_protocol_version + 1;
+pub const batch_protocol_version: u16 = batch_seed_effects_protocol_version;
 
 pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {
     return switch (req.transaction orelse return false) {

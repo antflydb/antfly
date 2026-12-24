@@ -20,23 +20,21 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-import time
 from urllib.parse import quote
 
 import pytest
 import requests
-
 from helpers import read_committed_document, wait_until
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
     _quepaxa_backend,
     both_replication_backends,
-    three_by_three_backup_cluster as _cluster_fixture,
 )
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
 from test_online_merge_recovery import owner_link_fault as _owner_link_fault_fixture
-
 
 # Transaction commits can return while durable propagation and recovery continue.
 # Keep each test on a fresh runtime so that deferred work cannot cross a fixture
@@ -588,7 +586,7 @@ def _create_replicated_occ_tables(cluster, session):
     for table in tables:
         _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
         topology = wait_until(
-            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            lambda table=table: cluster.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
             interval_s=0.5,
         )
@@ -725,7 +723,7 @@ def test_replicated_stale_occ_aborts_after_cold_recovery(
 
     for base in cluster.data_api_urls[1:]:
         assert wait_until(
-            lambda: transfer_visible(base, "accepted", 1), timeout_s=30
+            lambda base=base: transfer_visible(base, "accepted", 1), timeout_s=30
         ), cluster.debug_logs()
 
     status, result = transfer(stale, "rejected", 2)
@@ -874,7 +872,7 @@ def test_occ_lost_update_protection(stateful_api):
                 results[worker_id] = result["status"]
             else:
                 results[worker_id] = result["status"]
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:  # noqa: BLE001 - report all worker failures to the test thread
             errors.append(exc)
 
     threads = [
@@ -934,7 +932,7 @@ def test_occ_concurrent_rmw_only_one_commits(stateful_api):
                 results[worker_id] = result["status"]
             else:
                 results[worker_id] = result["status"]
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:  # noqa: BLE001 - report all worker failures to the test thread
             errors.append(exc)
 
     threads = [
@@ -1556,11 +1554,25 @@ def test_single_shard_seed_write_reports_outcomes(stateful_api, sync_level):
 
     def settled():
         n = next(attempts)
-        written = stateful_api.batch_write(
-            table,
-            inserts={f"warm:{n}": {"n": n, "_artifacts": {"notes": {"value": "w"}}}},
-            sync_level=sync_level,
-        )
+        try:
+            written = stateful_api.batch_write(
+                table,
+                inserts={
+                    f"warm:{n}": {"n": n, "_artifacts": {"notes": {"value": "w"}}}
+                },
+                sync_level=sync_level,
+            )
+        except requests.HTTPError as err:
+            # The owner's preimage read can still be unavailable after DDL.
+            # Retry only this warmup rejection, never the measured writes.
+            response = err.response
+            if (
+                response is not None
+                and response.status_code == 503
+                and response.text.strip() == "write unavailable"
+            ):
+                return False
+            raise
         return bool(outcomes(written)) or not raft
 
     assert wait_until(settled, timeout_s=20.0, interval_s=0.2)
@@ -1735,7 +1747,7 @@ def _visibility_diagnostic(
             response = requests.get(
                 f"{metadata_admin_url}/metadata/v1/status", timeout=5
             )
-        except Exception as exc:  # pragma: no cover - failure diagnostics only
+        except requests.RequestException as exc:  # pragma: no cover
             parts.append(f"[metadata status]\nrequest error: {exc!r}")
         else:
             parts.append(
@@ -1747,7 +1759,7 @@ def _visibility_diagnostic(
     if server is not None:
         try:
             logs = server.debug_logs()
-        except Exception as exc:  # pragma: no cover - failure diagnostics only
+        except (OSError, ValueError) as exc:  # pragma: no cover
             parts.append(f"[server logs]\nread error: {exc!r}")
         else:
             parts.append(f"[server logs]\n{_tail(logs.strip(), 12000)}")
@@ -1763,7 +1775,7 @@ def _append_response_diagnostic(
 ) -> None:
     try:
         response = stateful_api._request(method, path)
-    except Exception as exc:  # pragma: no cover - failure diagnostics only
+    except requests.RequestException as exc:  # pragma: no cover
         parts.append(f"[{label}]\nrequest error: {exc!r}")
         return
     parts.append(

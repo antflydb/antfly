@@ -152,11 +152,23 @@ fn AdapterFor(comptime Group: type) type {
         }
 
         fn read(self: *Group, request: operation.RequestContext) !void {
-            return runRequest(void, self, request, quorum, .{self});
+            return runRequest(void, self, request, quorum, .{ self, 0 });
         }
 
-        fn quorum(self: *Group) !void {
-            _ = self.readBarrier() catch |err| return readAvailabilityError(err);
+        fn rankedQuorum(self: *Group) !u64 {
+            return self.ranked_sql.?.barrier(self) catch |err| switch (err) {
+                error.ReadCapabilityUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
+                else => return err,
+            };
+        }
+
+        fn quorum(self: *Group, required: u64) !void {
+            _ = self.readBarrierWithCapabilities(required) catch |err| switch (err) {
+                error.ReadCapabilityUnavailable => return error.TableTopologyProtocolUpgradeRequired,
+                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return error.MetadataSnapshotUnavailable,
+                else => return err,
+            };
         }
 
         fn snapshot(self: *Group, name: ?[]const u8, request: operation.RequestContext, comptime with_definition: bool) !api.CatalogRoutingSnapshot {
@@ -580,7 +592,12 @@ fn AdapterFor(comptime Group: type) type {
                 else
                     try service.transitionRequiredCoordinatedDecoderVersion(self.group.peer.alloc, command);
                 const activation = try self.group.store.topologyActivation(cut.group);
-                const limit = if (self.restore_control and command == .apply_restore_staging)
+                // A writer barrier is an application decoder change. The
+                // catalog group checks every voter at the proposal cut. Keep
+                // the independent topology activation ceiling unchanged.
+                const limit = if (command == .apply_sql_policies and required == topology_protocol.tenant_writer_version)
+                    topology_protocol.tenant_writer_version
+                else if (self.restore_control and command == .apply_restore_staging)
                     Catalog.restore_topology_version
                 else
                     Catalog.table_topology_version;
@@ -1556,9 +1573,7 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_type_bindings,
                 .sql_type_outcome,
                 .sql_collation_snapshot,
-                .sql_cast_snapshot,
                 .sql_cast_outcome,
-                .sql_routine_snapshot,
                 .sql_routine_outcome,
                 => return operations.callSqlTypeCatalog(&session, a, request, input),
                 .sql_sequence_prepare,
@@ -1617,7 +1632,11 @@ fn AdapterFor(comptime Group: type) type {
                     if (!request.setting_admin) return error.Forbidden;
                     if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(shard)) return error.InvalidSuccessorPlan;
                     try read(self, request);
-                    return self.store.quepaxaReplacementCandidateJson(a, self.peer.log.config.group, shard);
+                    var scratch = std.heap.ArenaAllocator.init(a);
+                    defer scratch.deinit();
+                    var query: @import("quepaxa_successor_plan.zig").RepairQuery = .{};
+                    if (self.tenant_profile) |profile| try query.attach(scratch.allocator(), profile);
+                    return self.store.quepaxaReplacementCandidateJson(a, self.peer.log.config.group, shard, query);
                 },
                 .quepaxa_successor_plan => |query| {
                     if (!request.setting_admin) return error.Forbidden;
@@ -1706,6 +1725,8 @@ fn AdapterFor(comptime Group: type) type {
                 .table_record_read,
                 .resolve,
                 .resolve_many,
+                .sql_cast_snapshot,
+                .sql_routine_snapshot,
                 .sql_trigger_snapshot,
                 .sql_index_annotations,
                 .sql_catalog_outcome,
@@ -1729,12 +1750,16 @@ fn AdapterFor(comptime Group: type) type {
                 => {},
             }
             try reads.authorize(request, input);
-            // Worker reads must observe the assignment and the catalog at
-            // the same quorum barrier. Ordinary reads need no prefix hash.
-            if (session.catalog_worker != null)
-                try session.ensureLinearizableReadWithContext(request)
-            else
-                try read(self, request);
+            if (input.requiresSqlSnapshotCapability()) {
+                if (self.ranked_sql) |gate| {
+                    if (!gate.readers.tryLockShared(self.peer.io)) return error.MetadataSnapshotUnavailable;
+                    defer gate.readers.unlockShared(self.peer.io);
+                    const index = try runRequest(u64, self, request, rankedQuorum, .{self});
+                    return gate.project(self, a, request, input, index);
+                }
+            }
+            const required: u64 = if (input.requiresSqlSnapshotCapability()) Catalog.sql_cast_and_routine_reads else 0;
+            if (session.catalog_worker != null) try session.ensureLinearizableReadWithContext(request) else try runRequest(void, self, request, quorum, .{ self, required });
             const cfg = self.peer.log.config;
             return reads.project(self.store, a, cfg.group, cfg.incarnation, request, input);
         }
@@ -1846,6 +1871,7 @@ fn AdapterFor(comptime Group: type) type {
                     if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis and
                         intent.serving_state == .serving and initial_placement.supportsHostedVoterCount(intent.peer_node_ids.len)) break;
                 } else return error.UnsupportedOperation;
+                if (try store.hasPendingQuePaxaSuccessor(session.metadata_group_id, group_id)) return error.TableTransitionActive;
             }
 
             var planner = manager.TableManager.init(a);
@@ -2197,6 +2223,7 @@ fn AdapterFor(comptime Group: type) type {
                     .runtime_status_protocol_ready_version = runtime_status_protocol.current_record_version,
                     .runtime_status_graph_relation_drops_supported = true,
                     .managed_iceberg_sources = self.managed_iceberg_sources,
+                    .runtime_status_index_capacity_supported = true,
                     .metrics = .{},
                 },
             };
@@ -2337,6 +2364,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
     return .{
         .ptr = group,
         .vtable = &Dispatch.methods,
+        .quorum_ranked_sql = group.ranked_sql != null,
         .reconciles_drains = group.allow_reallocation,
         .source_scopes = .{ .ptr = group, .read_fn = Adapter.readSourceScope },
         .changefeeds = .{

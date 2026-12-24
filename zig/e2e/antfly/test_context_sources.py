@@ -638,19 +638,24 @@ def test_cross_table_context_sources_follow_source_changes(
     impact = stateful_api.post(
         f"/tables/{orgs}/dependencies/impact", {"key": "org:acme", "limit": 50}
     )
-    assert any(
-        row.get("table") == people
+    assert impact["complete"] is True, impact
+    assert not any(row["key"] == "person:2" for row in impact["dependents"]), impact
+    # Both retained publications consumed this source key. Only the latest
+    # publication should be marked current, even if the hint keys sort it last.
+    versions = [
+        row
+        for row in impact["dependents"]
+        if row.get("table") == people
         and row["key"] == "person:1"
         and row["artifact"] == "brief"
-        for row in impact["dependents"]
-    ), (
-        people,
-        [
-            (r.get("table"), r.get("table_id"), r["key"], r["artifact"])
-            for r in impact["dependents"]
-        ],
-    )
-    assert not any(row["key"] == "person:2" for row in impact["dependents"]), impact
+    ]
+    retained = {entry["version"] for entry in plain["versions"]}
+    assert len(retained) >= 2, plain
+    assert {row["version"] for row in versions} == retained, impact
+    assert len(versions) == len(retained)
+    assert [row["version"] for row in versions if not row["historical"]] == [
+        max(retained)
+    ]
 
     # Transitive impact crosses tables: a third table reads the dependents'
     # generated briefs, so its digest is a (via) dependent of the org row.
@@ -696,12 +701,24 @@ def test_cross_table_context_sources_follow_source_changes(
         for row in transitive["dependents"]
         if row["table"] == teams and row["key"] == "team:acme"
     ]
+    assert transitive["complete"] is True, transitive
     assert downstream, transitive
+    assert len({r["version"] for r in downstream}) == len(downstream), downstream
     assert downstream[0]["via"][0] == {
         "table": people,
         "key": "person:1",
         "artifact": "brief",
     }, downstream
+    shallow = stateful_api.post(
+        f"/tables/{orgs}/dependencies/impact",
+        {"key": "org:acme", "traversal": "transitive", "max_depth": 1},
+    )
+    assert shallow["complete"] is False, shallow
+    assert all(row["table"] == people for row in shallow["dependents"]), shallow
+    limited = stateful_api.post(
+        f"/tables/{orgs}/dependencies/impact", {"key": "org:acme", "limit": 1}
+    )
+    assert limited["complete"] is False and len(limited["dependents"]) == 1, limited
     direct_only = stateful_api.post(
         f"/tables/{orgs}/dependencies/impact", {"key": "org:acme", "limit": 50}
     )
@@ -881,7 +898,7 @@ def test_distributed_context_source_admission(stateful_api, echo_generator):
     # closing the loop back through generated inputs is a cycle.
     stateful_api.put(
         f"/tables/{left}/artifacts/brief/enrichment",
-        _enrichment(echo_generator, peers(right, ["title"])),
+        _enrichment(echo_generator, peers(right, ["title", "_artifacts.parts"])),
     )
     stateful_api.put(
         f"/tables/{right}/artifacts/digest/enrichment",
@@ -896,6 +913,23 @@ def test_distributed_context_source_admission(stateful_api, echo_generator):
     assert "context_source_cycle" in getattr(response, "text", ""), getattr(
         response, "text", response
     )
+
+    # The derived stream would close parts -> digest -> brief -> parts.
+    # A serializer that sends an explicit null must get the same rejection.
+    for optional in ({}, {"context_sources": None}):
+        response = stateful_api._request(
+            "PUT",
+            f"/tables/{right}/artifacts/parts/enrichment",
+            {
+                "kind": "chunk",
+                "source_artifact_name": "digest",
+                "field": "text",
+                "chunk_size": 64,
+                **optional,
+            },
+        )
+        assert _status(response) == 400, getattr(response, "text", response)
+        assert "context_source_cycle" in response.text, response.text
 
     # A ranking clause makes a query a snapshot; asserting live is refused
     # rather than silently downgraded, and the default reports the reason.
@@ -1037,6 +1071,11 @@ def test_cypher_writes_rebuild_and_cypher_sources_resolve(stateful_api, echo_gen
 
         result = wait_until(run, timeout_s=30, interval_s=0.2)
         assert result is not None, statement
+        assert result["complete"] is True and result["commit"]["status"] in (
+            "committed",
+            "committed_pending",
+            "committed_repair_required",
+        ), result
         return result
 
     cypher(
@@ -1167,22 +1206,35 @@ def test_sql_sources_resolve_members_from_the_id_column(stateful_api, echo_gener
     orgs = f"ctx_sql_orgs_{suffix}"
     people = f"ctx_sql_people_{suffix}"
 
-    def sql(statement: str, parameters: list | None = None) -> dict:
-        body: dict = {"statement": statement}
-        if parameters is not None:
-            body["parameters"] = parameters
-        return stateful_api.post("/sql", body)
+    def insert_org(key: str, org: str, title: str) -> None:
+        body = {
+            "statement": f"INSERT INTO {orgs} (_id, org, title) VALUES ($1, $2, $3)",
+            "parameters": [key, org, title],
+        }
 
-    sql(f"CREATE TABLE {orgs} (org TEXT, title TEXT)")
-    for key, org, title in (
-        ("org:1", "acme", "Acme Alpha"),
-        ("org:2", "acme", "Acme Beta"),
-        ("org:3", "globex", "Globex One"),
-    ):
-        sql(
-            f"INSERT INTO {orgs} (_id, org, title) VALUES ($1, $2, $3)",
-            [key, org, title],
-        )
+        def insert():
+            response = stateful_api._request("POST", "/sql", body)
+            # A freshly created Raft group may still be electing its leader.
+            # Retry only a busy statement that returned to idle without applying.
+            if response.status_code == 503:
+                error = response.json()
+                if (
+                    error.get("code") == "55P03"
+                    and error.get("retryable") is True
+                    and error.get("transaction_status") == "idle"
+                ):
+                    return False
+            assert response.ok, response.text
+            return True
+
+        assert wait_until(insert, timeout_s=20, interval_s=0.2), key
+
+    stateful_api.post(
+        "/sql", {"statement": f"CREATE TABLE {orgs} (org TEXT, title TEXT)"}
+    )
+    insert_org("org:1", "acme", "Acme Alpha")
+    insert_org("org:2", "acme", "Acme Beta")
+    insert_org("org:3", "globex", "Globex One")
     stateful_api.create_table(people, num_shards=NUM_SHARDS)
 
     peers = {

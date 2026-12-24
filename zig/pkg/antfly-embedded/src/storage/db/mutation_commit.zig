@@ -325,7 +325,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             identity_visibility_deletes: std.ArrayListUnmanaged([]u8) = .empty,
             prepared_embedding_artifact_count: usize = 0,
             prepared_graph_artifact_count: usize = 0,
-            vector_store_field_names: [][]u8 = &.{},
 
             fn stageCoverage(
                 buffers: *@This(),
@@ -390,9 +389,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
                 buffers.timestamp_writes.deinit(buffers.alloc);
-
-                for (buffers.vector_store_field_names) |field| buffers.alloc.free(field);
-                if (buffers.vector_store_field_names.len > 0) buffers.alloc.free(buffers.vector_store_field_names);
 
                 for (buffers.owned_store_values.items) |value| buffers.alloc.free(value);
                 buffers.owned_store_values.deinit(buffers.alloc);
@@ -1026,8 +1022,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             effective_req,
                             extracted_rows,
                             generatedPrecomputeMode(req),
-                            opts.force_generated_artifact_names,
-                            opts.extraction_selection,
+                            &opts,
                             &preparation.generated_plan.?,
                             generated_memo,
                         );
@@ -1124,8 +1119,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         effective_req,
                         extracted_rows[0..extracted_rows_initialized],
                         generatedPrecomputeMode(effective_req),
-                        opts.force_generated_artifact_names,
-                        opts.extraction_selection,
+                        &opts,
                         null,
                         generated_memo,
                     );
@@ -1203,7 +1197,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (req.commit_requires != .direct_enrichments) return error.InvalidBatchRequest;
                 if (preparation.write_plan == null) preparation.write_plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
                 if (preparation.generated == null and preparation.document_generated == null)
-                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &.{}, .all, null, generated_memo);
+                    preparation.document_generated = try prepareGeneratedEnrichments(self, preparation_alloc, effective_req, &.{}, .direct, &opts, null, generated_memo);
                 try capturePreparedEnrichments(self, capture, effective_req, preparation.write_plan.?.plan(), if (preparation.generated) |*generated| generated else &preparation.document_generated.?);
                 errdefer if (capture.json) |json| {
                     capture.alloc.free(json);
@@ -1945,10 +1939,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = copied_key, .value = existing });
             };
             const vector_field_names_start_ns = monotonicTimeNs();
-            write_buffers.vector_store_field_names = if (relationalColumns(self) == null)
-                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldNamesAlloc(S.ownerField(self, "alloc").*)
+            const vector_fields: *const mapper.TopLevelFieldSet = if (effective_req.writes.len != 0 and relationalColumns(self) == null)
+                try S.ownerField(self, "core").*.index_manager.vectorStoreFieldsForApply()
             else
-                &.{};
+                &.empty;
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_vector_field_names_ns, vector_field_names_start_ns);
 
             if (req.graph_endpoint_cleanup and !req.graph_endpoint_cleanup_planned) {
@@ -2286,7 +2280,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     } else try strippedStoredDocumentValueAlloc(
                         S.ownerField(self, "alloc").*,
                         cleaned,
-                        write_buffers.vector_store_field_names,
+                        vector_fields,
                         &write_buffers.owned_store_values,
                     );
                     if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_strip_store_value_ns, strip_store_value_start_ns);
@@ -2815,10 +2809,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Artifact seeds are accepted in producer preparation, which needs no
             // inference for the seeded outputs; their effects then commit with
             // the source like any prepared producer result.
-            const carries_artifact_seeds = S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row| {
+            // A durable vote can carry mapped effects even after the last
+            // mapping is removed. Its source rows have no explicit seeds.
+            // Preserve the original catalog check for all v1 ordered
+            // entries. A peer may already have applied the same log entry.
+            const seed_packet = decoded_prepared != null and decoded_prepared.?.value.mode == .seeds;
+            const retain_packet = seed_packet and (opts.ordered_apply_receipt == null or
+                decoded_prepared.?.value.version == @import("artifact_seeds.zig").seed_effects_packet_version);
+            const carries_artifact_seeds = retain_packet or
+                S.ownerField(self, "core").*.index_manager.hasSeedMappings() or for (extracted[0..extracted_initialized]) |row|
+            {
                 if (row.artifact_seeds_json != null) break true;
             } else false;
-            const prepare_generated = !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds or opts.seed_plan != null;
+            // Capture must return before staging even if the leader observed
+            // a seed mapping that is no longer in this catalog generation.
+            const prepare_generated = opts.seed_preparation != null or opts.seed_plan != null or
+                !use_thin_replay_fast_path or effective_req.commit_requires == .direct_enrichments or carries_artifact_seeds;
 
             var precomputed_generated: PrecomputedGeneratedBatch = .{};
             defer precomputed_generated.deinit(preparation_alloc);
@@ -2876,8 +2882,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         effective_req,
                         extracted[0..extracted_initialized],
                         generatedPrecomputeMode(effective_req),
-                        opts.force_generated_artifact_names,
-                        opts.extraction_selection,
+                        &opts,
                         null,
                         generated_memo,
                     );
@@ -2942,6 +2947,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 for (precomputed_generated.artifact_delete_keys) |key| {
                     try write_buffers.delete_keys.append(S.ownerField(self, "alloc").*, key);
+                    // A receipt in the replay key list selects a newly accepted
+                    // job. Clearing an old target during seed replacement must
+                    // leave the ordinary producer wake intact.
+                    if (internal_keys.isAssetReprocessReceiptKey(key)) continue;
                     try appendUniqueOwnedKeyIndexed(S.ownerField(self, "alloc").*, &changed_graph_artifact_keys, &changed_graph_artifact_key_set, key);
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.precompute_generated_ns, precompute_generated_start_ns);
@@ -3132,7 +3141,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             else
                 S.ownerField(self, "core").*.reserveDerivedAppendSequence();
             var staged_reprocess_sequence: u64 = 0;
-            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or (decoded_prepared != null and decoded_prepared.?.value.mode == .seeds)) {
+            // Materialized split replay can consume a v1 packet even if
+            // the live catalog no longer has a mapping. Stamp it as before.
+            if (opts.force_generated_artifact_names.len != 0 or carries_artifact_seeds or seed_packet) {
                 for (precomputed_generated.artifact_writes) |write| {
                     const records = @import("artifact_seed_chunks.zig");
                     if (records.isRepairKey(write.key)) try records.stampRepairSequence(@constCast(write.value), sequence);
@@ -5614,7 +5625,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return error.RowPolicyMutationUnsupported;
             const bundle = if (S.ownerField(self, "local_execution").*.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
             const schema = schema_view.tableSchema().*;
-            var requirements = try @import("row_policy_bundle.zig").MutationRequirements.init(S.ownerField(self, "alloc").*, req.predicates, principal);
+            var requirements = try @import("row_policy_bundle.zig").MutationRequirements.init(S.ownerField(self, "alloc").*, req.predicates, principal, bundle.parsed.value.records);
             defer requirements.deinit(S.ownerField(self, "alloc").*);
             const select_check = if (requirements.needsSelect()) try bundle.captureEvaluationAtSchemaView(S.ownerField(self, "alloc").*, schema_view, principal, .select) else null;
             defer if (select_check) |evaluation| evaluation.deinit();

@@ -43,6 +43,7 @@ pub const AppliedReadTracker = struct {
     allocator: std.mem.Allocator,
     incarnation: u128,
     mutex: std.atomic.Mutex = .unlocked,
+    accepting: bool = true,
     next_request_id: u64 = 1,
     applied_indexes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     waiters: std.AutoHashMapUnmanaged(Token, Waiter) = .empty,
@@ -65,6 +66,10 @@ pub const AppliedReadTracker = struct {
         context_buffer: []u8,
     ) !Registration {
         lock(&self.mutex);
+        if (!self.accepting) {
+            self.mutex.unlock();
+            return error.Canceled;
+        }
         if (self.next_request_id == 0) {
             self.mutex.unlock();
             return error.AppliedReadIdentityExhausted;
@@ -103,9 +108,22 @@ pub const AppliedReadTracker = struct {
     }
 
     pub fn takeCompletedIndex(self: *AppliedReadTracker, token: Token) ?u64 {
+        return self.takeActiveCompletedIndex(token) catch null;
+    }
+
+    /// Stop and admission serialize with reply delivery. Keep the sequence
+    /// across a restart so delayed replies cannot satisfy new callers.
+    pub fn setAccepting(self: *AppliedReadTracker, accepting: bool) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const waiter = self.waiters.get(token) orelse return null;
+        self.accepting = accepting;
+        if (!accepting) self.waiters.clearRetainingCapacity();
+    }
+
+    pub fn takeActiveCompletedIndex(self: *AppliedReadTracker, token: Token) error{Canceled}!?u64 {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const waiter = self.waiters.get(token) orelse return error.Canceled;
         if (!waiter.complete) return null;
         _ = self.waiters.remove(token);
         return waiter.target_index;

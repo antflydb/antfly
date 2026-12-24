@@ -10765,6 +10765,8 @@ export interface components {
             /** Format: uint64 */
             replica_id: number;
             peer_node_ids?: number[];
+            /** @description Non-voting members still assigned to this group. Separate from the voting peer list. */
+            learner_node_ids?: number[];
         };
         ClusterDataGroupStatus: {
             /** Format: uint64 */

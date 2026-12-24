@@ -10392,6 +10392,9 @@ test "metadata http service live snapshot and later streaming insert through inj
         local_data_router.iface(),
         server.svc.raft.host.http_host.request_executor,
     );
+    // This injected owner applies locally without a Raft entry. Labelled
+    // CDC transactions require the same durable binding as a native owner.
+    _ = try local_data_owner.withSourceAuthority(.native);
     server.setCdcWriteSource(local_data_owner.source());
 
     _ = try server.svc.ensureMetadataReplica(.{
@@ -10429,6 +10432,9 @@ test "metadata http service live snapshot and later streaming insert through inj
     const drop_table_sql = try std.fmt.allocPrint(alloc, "drop table if exists {s}", .{source_table});
     defer alloc.free(drop_table_sql);
     defer execPsqlCommand(alloc, dsn, drop_table_sql) catch {};
+    // A failed assertion can leave the snapshot worker reading the source.
+    // Join it before dropping the table, publication, or replication slot.
+    defer server.svc.drainCdcJobs();
 
     const create_table_sql = try std.fmt.allocPrint(
         alloc,
@@ -10469,6 +10475,9 @@ test "metadata http service live snapshot and later streaming insert through inj
         alloc.free(ranges);
     }
 
+    // Finish single-node decoder activation before the CDC worker and
+    // the control loop start proposing updates concurrently.
+    _ = try server.svc.ensureTableTopologyProtocolReadyWithContext(.{}, @import("topology_protocol.zig").current_version);
     var workflow = metadata_table_workflow.TableWorkflow.init(alloc);
     defer workflow.deinit();
     _ = try workflow.createTableWithRanges(server.svc, table, ranges);
@@ -10482,11 +10491,7 @@ test "metadata http service live snapshot and later streaming insert through inj
     while (platform_time.monotonicNs() < initial_snapshot_deadline_ns) {
         server.svc.cdc_next_round_at_ms = 0;
         try server.runRound();
-        var check_db = try db_mod.DB.open(alloc, db_path, .{
-            .open_mode = .query_readonly,
-        });
-        defer check_db.close();
-        if (try check_db.lookup(alloc, "user-1", .{})) |found| {
+        if (try testLookupCdcRow(alloc, db_path, "user-1")) |found| {
             var user_one = found;
             defer user_one.deinit(alloc);
             try std.testing.expect(std.mem.indexOf(u8, user_one.json, "\"Alice\"") != null);
@@ -10533,11 +10538,7 @@ test "metadata http service live snapshot and later streaming insert through inj
         server.svc.cdc_next_round_at_ms = 0;
         try server.runRound();
 
-        var check_db = try db_mod.DB.open(alloc, db_path, .{
-            .open_mode = .query_readonly,
-        });
-        defer check_db.close();
-        if (try check_db.lookup(alloc, "user-2", .{})) |found| {
+        if (try testLookupCdcRow(alloc, db_path, "user-2")) |found| {
             var user_two = found;
             defer user_two.deinit(alloc);
             try std.testing.expect(std.mem.indexOf(u8, user_two.json, "\"Bob\"") != null);
@@ -10547,6 +10548,17 @@ test "metadata http service live snapshot and later streaming insert through inj
         platform_clock.Clock.real().sleepMs(5);
     }
     return error.TestExpectedEqual;
+}
+
+fn testLookupCdcRow(alloc: Allocator, path: []const u8, key: []const u8) !?db_mod.types.LookupResult {
+    // The data owner may still be publishing this generation. Let the
+    // bounded polling loop retry, releasing any read lease before sleeping.
+    var db = db_mod.DB.open(alloc, path, .{ .open_mode = .query_readonly }) catch |err| switch (err) {
+        error.GenerationTransitionActive => return null,
+        else => return err,
+    };
+    defer db.close();
+    return try db.lookup(alloc, key, .{});
 }
 
 fn testPsqlBin() ?[]const u8 {

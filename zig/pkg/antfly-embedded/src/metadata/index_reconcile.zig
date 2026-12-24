@@ -733,25 +733,10 @@ pub fn collectDesiredEnrichmentsFromJson(
     }
 }
 
-pub const EnrichmentEnsureSummary = struct {
-    added: usize = 0,
-    updated: usize = 0,
-
-    pub fn changed(self: EnrichmentEnsureSummary) bool {
-        return self.added > 0 or self.updated > 0;
-    }
-};
+pub const EnrichmentEnsureSummary = index_manager.IndexManager.EnrichmentEnsureSummary;
 
 pub fn ensureEnrichments(db: *db_mod.DB, desired: []const db_mod.types.EnrichmentConfig) !EnrichmentEnsureSummary {
-    var summary: EnrichmentEnsureSummary = .{};
-    for (desired) |cfg| {
-        switch (try db.upsertEnrichment(cfg)) {
-            .added => summary.added += 1,
-            .updated => summary.updated += 1,
-            .unchanged => {},
-        }
-    }
-    return summary;
+    return db.upsertEnrichments(desired);
 }
 
 pub fn dedupeDesiredEnrichments(

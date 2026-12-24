@@ -23,6 +23,7 @@ const auth = @import("../api/internal_service_auth.zig");
 const routes = @import("http_server.zig");
 const lifecycle = @import("../common/runtime_lifecycle.zig");
 const hosted = @import("quepaxa_catalog_host.zig");
+const ranked = @import("quepaxa_ranked_sql.zig");
 const successor_reconciliation = @import("quepaxa_successor_reconciliation.zig");
 const catalog_http = @import("quepaxa_catalog_http.zig");
 const schema_coordinator = @import("schema_validation/coordinator.zig");
@@ -145,6 +146,7 @@ pub fn Server(comptime voters: usize) type {
         admin_listener: httpx.ListenerTask,
         peer_listener: PeerListener,
         service_auth: ServiceAuth,
+        ranked_gate: ?*ranked.Gate = null,
         ready: std.atomic.Value(bool) = .init(false),
         stopping: std.atomic.Value(bool) = .init(false),
         wal_recovery_required: std.atomic.Value(bool) = .init(false),
@@ -158,7 +160,15 @@ pub fn Server(comptime voters: usize) type {
                 return error.SettingAuthorityUnavailable;
             const self = try a.create(Self);
             errdefer a.destroy(self);
+            const gate = if (host.profile.quorum_ranked_sql) try a.create(ranked.Gate) else null;
+            errdefer if (gate) |g| a.destroy(g);
+            if (gate) |g| {
+                g.* = .{ .generation = host.profile.voter_generation };
+                host.voter.catalog.enableRankedProtocol(g);
+            }
+            errdefer host.voter.catalog.ranked_sql = null;
             self.* = .{
+                .ranked_gate = gate,
                 .alloc = a,
                 .host = host,
                 .admin = routes.MetadataHttpServer.init(a, .{
@@ -175,6 +185,7 @@ pub fn Server(comptime voters: usize) type {
             errdefer self.admin.deinit();
             errdefer self.http_server.deinit();
             try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
+            if (gate != null) try self.http_server.post("/internal/v1/catalog/ranked-sql", httpx.Handler.bind(self, rankedControl));
             try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
             try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
             try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
@@ -813,7 +824,7 @@ pub fn Server(comptime voters: usize) type {
             var planner = @import("reconciler.zig").Reconciler.initWithConfig(self.alloc, config);
             defer planner.deinit();
             var cursor: successor_reconciliation.Reconciler = .{
-                .range_planner = if (self.host.profile.initial_placement_backend == .quepaxa and config.max_shard_size_bytes != 0) &planner else null,
+                .range_planner = if (self.host.profile.initial_placement_backend == .quepaxa and config.hasRangeWork()) &planner else null,
             };
             var last_error: ?anyerror = null;
             while (!self.stopping.load(.acquire)) {
@@ -829,6 +840,32 @@ pub fn Server(comptime voters: usize) type {
             }
         }
 
+        fn rankedControl(self: *Self, ctx: *httpx.Context) !httpx.Response {
+            if (!self.ready.load(.acquire)) return ctx.status(503).text("catalog activation pending");
+            const body = (try ctx.body()) orelse return ctx.status(400).text("missing request");
+            if (body.len > 512) return ctx.status(413).text("request too large");
+            const Control = struct {
+                incarnation: []const u8,
+                generation: []const u8,
+                action: ranked.Action,
+                expected_epoch: ?u64 = null,
+            };
+            const parsed = std.json.parseFromSlice(Control, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid control");
+            defer parsed.deinit();
+            const input = parsed.value;
+            const profile = self.host.profile;
+            const generation: []const u8 = if (profile.voter_generation) |*v| v else "";
+            if (!std.mem.eql(u8, input.incarnation, &profile.incarnation) or !std.mem.eql(u8, input.generation, generation))
+                return ctx.status(409).text("wrong catalog generation");
+            if ((input.action == .status) != (input.expected_epoch == null)) return ctx.status(400).text("invalid control epoch");
+            const catalog = &self.host.voter.catalog;
+            const state = catalog.rankedControl(input.action, input.expected_epoch) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => return ctx.status(503).text(@errorName(err)),
+            };
+            return ctx.json(.{ .version = 1, .node = catalog.peer.log.config.node, .incarnation = @as([]const u8, &profile.incarnation), .generation = generation, .active = state.active, .epoch = state.epoch });
+        }
+
         fn reconcileSuccessorStep(self: *Self, cursor: *successor_reconciliation.Reconciler, client: successor_reconciliation.Client) !bool {
             const catalog = &self.host.voter.catalog;
             return cursor.reconcile(catalog, client, self.host.profile.repair_placements, self.host.profile.repair_failed_stores);
@@ -841,6 +878,8 @@ pub fn Server(comptime voters: usize) type {
             self.http_server.deinit();
             self.admin.deinit();
             self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
+            self.host.voter.catalog.ranked_sql = null;
+            if (self.ranked_gate) |gate| self.alloc.destroy(gate);
             self.alloc.destroy(self);
         }
 

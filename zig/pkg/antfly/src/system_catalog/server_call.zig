@@ -549,6 +549,10 @@ pub const Call = union(enum) {
         };
     }
 
+    pub fn requiresSqlSnapshotCapability(self: @This()) bool {
+        return self == .sql_cast_snapshot or self == .sql_routine_snapshot;
+    }
+
     pub fn isMutation(self: @This()) bool {
         if (self == .transaction_session_read) return false;
         if (self == .transaction_session_compare) return true;

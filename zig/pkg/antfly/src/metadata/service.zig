@@ -16,6 +16,7 @@
 const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const builtin = @import("builtin");
 const std = @import("std");
+const RestoreReadiness = @import("restore_readiness.zig");
 const store_report_baseline = @import("store_report_baseline.zig");
 const store_report_update = @import("store_report_update.zig");
 const storage_source_options = @import("storage_source_options");
@@ -3956,6 +3957,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 else => return metadata_topology_protocol.current_version,
             };
             defer parsed.deinit();
+            if (command == .apply_sql_policies and parsed.value.version >= @import("antfly_local_sources").system_catalog_policies.writer_barrier_version)
+                required = @max(required, metadata_topology_protocol.tenant_writer_version);
             if (command == .apply_sql_policies and parsed.value.version >= @import("antfly_local_sources").system_catalog_policies.capacity_checked_version)
                 required = @max(required, metadata_topology_protocol.guarded_generation_admission_version);
             if (parsed.value.expected_incarnation != null or parsed.value.expected_schema_version != null)
@@ -4061,6 +4064,7 @@ test "relational topology admission gates retirement retries on both sides of th
 }
 
 test "relation mutation admission requires guarded plan decoders only for incarnation-bound plans" {
+    try std.testing.expectEqual(metadata_topology_protocol.tenant_writer_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_sql_policies = "{\"version\":3}" }));
     const guarded_create: metadata_storage.TransitionCommand = .{ .apply_system_catalog = "{\"mutation\":{\"kind\":\"namespace\",\"expected_parent_id\":7}}" };
     try std.testing.expectEqual(metadata_topology_protocol.bound_create_parent_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, guarded_create));
     const plan = "{\"expected_incarnation\":\"0123456789abcdef0123456789abcdef\"}";
@@ -6222,9 +6226,20 @@ fn runRelationReconciliationRound(service: anytype) !void {
                 // Preserve the existing SQL catalog during rolling upgrades;
                 // optional dependency adoption waits for its own all-member
                 // decoder floor after the original live root is available.
-                switch (try self.prepareActivation(metadata_topology_protocol.foreign_key_directory_version, leader_cut)) {
+                const active = switch (try self.prepareActivation(metadata_topology_protocol.foreign_key_directory_version, leader_cut)) {
                     .appended => |receipt| return .{ .activated = receipt },
-                    .ready => {},
+                    .ready => |value| value,
+                };
+                // Existing clusters may never need another schema upgrade.
+                // Once publication work is settled, converge old batch-end
+                // cursors under the same all-member and leader-term checks.
+                if (active.version < metadata_topology_protocol.entry_catalog_revision_version and
+                    work.foreign_key_backfill == null and work.garbage == null)
+                {
+                    switch (try self.prepareActivation(metadata_topology_protocol.entry_catalog_revision_version, leader_cut)) {
+                        .appended => |receipt| return .{ .activated = receipt },
+                        .ready => {},
+                    }
                 }
                 return .idle;
             };
@@ -7832,7 +7847,7 @@ pub const MetadataService = struct {
         var next_request_ns: u64 = 0;
         while (tracker.nowNs() < deadline_ns) {
             try request.ensureActive();
-            if (barriers.takeCompletedIndex(registration.token) != null) return requireCatalogReadAssignment(self, request);
+            if (try barriers.takeActiveCompletedIndex(registration.token) != null) return requireCatalogReadAssignment(self, request);
             const now_ns = tracker.nowNs();
             if (now_ns >= next_request_ns and barriers.needsReadIndex(registration.token)) {
                 self.lockRuntime();
@@ -7851,7 +7866,7 @@ pub const MetadataService = struct {
                 defer self.unlockRuntime();
                 try self.raft.runRaftProgressOnly();
             }
-            if (barriers.takeCompletedIndex(registration.token) != null) return requireCatalogReadAssignment(self, request);
+            if (try barriers.takeActiveCompletedIndex(registration.token) != null) return requireCatalogReadAssignment(self, request);
             try request.ensureActive();
             try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -10613,6 +10628,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn deinit(self: *MetadataHttpService) void {
+        self.stopLinearizableReads();
         closeRelationPublicationPreparation(self);
         if (self.online_merge_runtime) |*runtime| runtime.deinit();
         self.online_merge_runtime = null;
@@ -10902,9 +10918,17 @@ pub const MetadataHttpService = struct {
 
     pub fn start(self: *MetadataHttpService) !void {
         try self.raft.start();
+        self.linearizable_read_tracker.barriers.setAccepting(true);
+    }
+
+    /// Stop new read barriers and release pending ones before joining owners
+    /// that scan replicated state. Never signal success or cancel proposals.
+    pub fn stopLinearizableReads(self: *MetadataHttpService) void {
+        self.linearizable_read_tracker.barriers.setAccepting(false);
     }
 
     pub fn stop(self: *MetadataHttpService) void {
+        self.stopLinearizableReads();
         self.raft.stop();
     }
 
@@ -13912,6 +13936,7 @@ pub const MetadataHttpService = struct {
             self.denseNativeStorageProtocolActivationVersion();
         snapshot.runtime_status_protocol_ready_version = self.runtimeStatusProtocolReadyVersion();
         snapshot.runtime_status_graph_relation_drops_supported = true;
+        snapshot.runtime_status_index_capacity_supported = true;
         if (snapshot.runtime_status_protocol_activated_version ==
             metadata_runtime_status_protocol.current_record_version)
         {
@@ -14061,7 +14086,7 @@ pub const MetadataHttpService = struct {
         var latest_raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
         while (tracker.nowNs() < deadline_ns) {
             try request.ensureActive();
-            if (barriers.takeCompletedIndex(registration.token)) |index| {
+            if (try barriers.takeActiveCompletedIndex(registration.token)) |index| {
                 try requireCatalogReadAssignment(self, request);
                 return index;
             }
@@ -14106,14 +14131,14 @@ pub const MetadataHttpService = struct {
                     logMetadataRaftRoundDiagnostics(round);
                 }
             }
-            if (barriers.takeCompletedIndex(registration.token)) |index| {
+            if (try barriers.takeActiveCompletedIndex(registration.token)) |index| {
                 try requireCatalogReadAssignment(self, request);
                 return index;
             }
             try request.ensureActive();
             try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
-        if (barriers.takeCompletedIndex(registration.token)) |index| {
+        if (try barriers.takeActiveCompletedIndex(registration.token)) |index| {
             try requireCatalogReadAssignment(self, request);
             return index;
         }
@@ -16036,6 +16061,10 @@ test "metadata service table topology protocol checks the command's required ver
         .metadata_raft_local_node_id = 7,
         .metrics = .{},
     };
+    status.table_topology_protocol_version = metadata_topology_protocol.tenant_writer_version;
+    try std.testing.expect(!tableTopologyProtocolCompatible(status, 42, 7, incarnation, metadata_topology_protocol.entry_catalog_revision_version));
+    status.table_topology_protocol_version = metadata_topology_protocol.current_version;
+    try std.testing.expect(tableTopologyProtocolCompatible(status, 42, 7, incarnation, metadata_topology_protocol.entry_catalog_revision_version));
     const pinned_restore_version = metadata_topology_protocol.pinned_restore_job_version;
     status.table_topology_protocol_version = pinned_restore_version - 1;
     try std.testing.expect(!tableTopologyProtocolCompatible(status, 42, 7, incarnation, pinned_restore_version));
@@ -17994,40 +18023,15 @@ fn syncLocalRestoreProgress(
     local_progress: []const metadata_table_manager.RestoreProgressRecord,
     projected_progress: []const metadata_table_manager.RestoreProgressRecord,
 ) !void {
-    for (local_progress) |record| {
-        const existing = findRestoreProgress(projected_progress, record.table_id, record.node_id, record.group_id);
-        if (existing != null and restoreProgressEquivalent(existing.?, record)) continue;
-        try service.upsertRestoreProgress(record);
-    }
-
-    for (projected_progress) |record| {
-        if (record.node_id != local_node_id) continue;
-        const local = findRestoreProgress(local_progress, record.table_id, record.node_id, record.group_id);
-        // A same-key local record may have just replaced stale projected
-        // content above. Presence, rather than equality with the pre-mutation
-        // snapshot, decides deletion; otherwise an update is immediately
-        // followed by a remove in the same synchronization pass.
-        if (local != null) continue;
-        try service.removeRestoreProgress(record.table_id, record.node_id, record.group_id);
-    }
-}
-
-fn restoreProgressEquivalent(a: metadata_table_manager.RestoreProgressRecord, b: metadata_table_manager.RestoreProgressRecord) bool {
-    return std.mem.eql(u8, a.backup_id, b.backup_id) and
-        std.mem.eql(u8, a.artifact_backup_id, b.artifact_backup_id) and
-        std.mem.eql(u8, a.location, b.location) and
-        std.mem.eql(u8, a.snapshot_path, b.snapshot_path) and
-        std.mem.eql(u8, a.artifact_sha256, b.artifact_sha256) and
-        a.native_manifest_size_bytes == b.native_manifest_size_bytes and
-        std.mem.eql(u8, a.native_manifest_sha256, b.native_manifest_sha256) and
-        a.primary_restored == b.primary_restored and
-        a.runtime_repair_complete == b.runtime_repair_complete and
-        std.mem.eql(u8, a.phase, b.phase) and
-        std.mem.eql(u8, a.last_error, b.last_error);
+    var delta = try metadata_table_manager.deriveRestoreProgressSync(service.alloc, local_node_id, local_progress, projected_progress);
+    defer delta.deinit(service.alloc);
+    for (delta.upserts) |record| try service.upsertRestoreProgress(record);
+    for (delta.removals) |key| try service.removeRestoreProgress(key.table_id, key.node_id, key.group_id);
 }
 
 test "restore progress synchronization replaces stale content without deleting the replacement" {
     const FakeService = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
         upserts: usize = 0,
         removals: usize = 0,
 
@@ -18119,35 +18123,16 @@ fn completeRestoreIntentsForService(
     // embedded rounds have no active restore, so the derived index returns
     // empty without scanning or cloning the global range projection. HTTP
     // rounds inspect their already-materialized consistent snapshot.
-    var active_range_count: usize = 0;
-    for (ranges) |range| {
-        if (range.restore_backup_id.len != 0 and range.restore_location.len != 0)
-            active_range_count += 1;
-    }
-    if (active_range_count == 0) return;
+    for (ranges) |*range| {
+        if (RestoreReadiness.activeRange(range)) break;
+    } else return;
 
     const tables = if (provided_tables) |tables| tables else try service.listProjectedTables(service.alloc);
     defer if (provided_tables == null) service.freeProjectedTables(service.alloc, @constCast(tables));
 
-    const RestoreProgressKey = struct { table_id: u64, node_id: u64, group_id: u64 };
-    const CompletionState = struct { found_placement: bool = false, complete: bool = true };
-
-    var table_ids = std.AutoHashMapUnmanaged(u64, void).empty;
-    defer table_ids.deinit(service.alloc);
-    try table_ids.ensureTotalCapacity(service.alloc, @intCast(tables.len));
-    for (tables) |table| table_ids.putAssumeCapacity(table.table_id, {});
-
-    var active_ranges = std.AutoHashMapUnmanaged(u64, *const metadata_table_manager.RangeRecord).empty;
-    defer active_ranges.deinit(service.alloc);
-    try active_ranges.ensureTotalCapacity(service.alloc, @intCast(active_range_count));
-    for (ranges) |*range| {
-        if (range.restore_backup_id.len == 0 or range.restore_location.len == 0) continue;
-        if (!table_ids.contains(range.table_id)) continue;
-        const entry = active_ranges.getOrPutAssumeCapacity(range.group_id);
-        if (entry.found_existing) return error.InvalidRestoreProgressProjection;
-        entry.value_ptr.* = range;
-    }
-    if (active_ranges.count() == 0) return;
+    var restores = try RestoreReadiness.init(service.alloc, tables, ranges);
+    defer restores.deinit();
+    if (restores.active.count() == 0) return;
 
     // A dangling range whose table has already disappeared is not actionable.
     // Do not copy placement or progress projections until at least one live
@@ -18157,93 +18142,13 @@ fn completeRestoreIntentsForService(
     const progress = if (provided_progress) |progress| progress else try service.listProjectedRestoreProgress(service.alloc);
     defer if (provided_progress == null) service.freeProjectedRestoreProgress(service.alloc, @constCast(progress));
 
-    var progress_by_replica = std.AutoHashMapUnmanaged(RestoreProgressKey, *const metadata_table_manager.RestoreProgressRecord).empty;
-    defer progress_by_replica.deinit(service.alloc);
-    try progress_by_replica.ensureTotalCapacity(service.alloc, @intCast(@min(progress.len, placements.len)));
-    for (progress) |*record| {
-        if (!active_ranges.contains(record.group_id)) continue;
-        const entry = try progress_by_replica.getOrPut(service.alloc, .{
-            .table_id = record.table_id,
-            .node_id = record.node_id,
-            .group_id = record.group_id,
-        });
-        if (entry.found_existing) return error.InvalidRestoreProgressProjection;
-        entry.value_ptr.* = record;
-    }
-
-    var completion_by_group = std.AutoHashMapUnmanaged(u64, CompletionState).empty;
-    defer completion_by_group.deinit(service.alloc);
-    try completion_by_group.ensureTotalCapacity(service.alloc, active_ranges.count());
-    var active_iterator = active_ranges.iterator();
-    while (active_iterator.next()) |entry|
-        completion_by_group.putAssumeCapacity(entry.key_ptr.*, .{});
-
-    // Join placements and replica progress once. This keeps an active restore
-    // O(ranges + placements + progress) instead of rescanning both global
-    // slices for every range.
-    for (placements) |intent| {
-        const range = active_ranges.get(intent.record.group_id) orelse continue;
-        const completion = completion_by_group.getPtr(intent.record.group_id).?;
-        completion.found_placement = true;
-        if (!completion.complete) continue;
-        const restored = progress_by_replica.get(.{
-            .table_id = range.table_id,
-            .node_id = intent.record.local_node_id,
-            .group_id = range.group_id,
-        }) orelse {
-            completion.complete = false;
-            continue;
-        };
-        completion.complete = restoreProgressMatchesRange(
-            restored.*,
-            range.*,
-            range.restore_backup_id,
-            range.restore_location,
-        );
-    }
-
-    // Preserve catalog range order so proposal order and diagnostics remain
-    // deterministic across metadata voters.
+    try restores.indexProgress(progress);
+    restores.observePlacements(placements);
+    // Preserve catalog order for deterministic proposals and diagnostics.
     for (ranges) |range| {
-        const completion = completion_by_group.get(range.group_id) orelse continue;
-        if (!completion.found_placement or !completion.complete) continue;
-
+        if (!restores.complete(range.group_id)) continue;
         try service.completeRestoreRange(metadata_table_manager.restoreIntentIdentity(range));
     }
-}
-
-fn restoreProgressMatchesRange(
-    restored: metadata_table_manager.RestoreProgressRecord,
-    range: metadata_table_manager.RangeRecord,
-    restore_backup_id: []const u8,
-    restore_location: []const u8,
-) bool {
-    return std.mem.eql(u8, restored.backup_id, restore_backup_id) and
-        std.mem.eql(u8, restored.artifact_backup_id, range.restore_artifact_backup_id) and
-        std.mem.eql(u8, restored.location, restore_location) and
-        std.mem.eql(u8, restored.snapshot_path, range.restore_snapshot_path) and
-        std.mem.eql(u8, restored.artifact_sha256, range.restore_artifact_sha256) and
-        restored.native_manifest_size_bytes == range.restore_native_manifest_size_bytes and
-        std.mem.eql(u8, restored.native_manifest_sha256, range.restore_native_manifest_sha256) and
-        restored.primary_restored and restored.runtime_repair_complete;
-}
-
-fn rangeRestoreIntentComplete(
-    table_id: u64,
-    range: metadata_table_manager.RangeRecord,
-    restore_backup_id: []const u8,
-    restore_location: []const u8,
-    placements: []const raft_reconciler.PlacementIntent,
-    progress: []const metadata_table_manager.RestoreProgressRecord,
-) bool {
-    var found_any_placement = false;
-    for (placements) |intent| {
-        if (intent.record.group_id != range.group_id) continue;
-        found_any_placement = true;
-        const restored = findRestoreProgress(progress, table_id, intent.record.local_node_id, range.group_id) orelse return false;
-        if (!restoreProgressMatchesRange(restored, range, restore_backup_id, restore_location)) return false;
-    }
-    return found_any_placement;
 }
 
 fn collectProjectedSplitObservations(
@@ -18287,18 +18192,6 @@ fn findSchemaProgress(
 ) ?metadata_table_manager.SchemaProgressRecord {
     for (records) |record| {
         if (record.table_id == table_id and record.node_id == node_id) return record;
-    }
-    return null;
-}
-
-fn findRestoreProgress(
-    records: []const metadata_table_manager.RestoreProgressRecord,
-    table_id: u64,
-    node_id: u64,
-    group_id: u64,
-) ?metadata_table_manager.RestoreProgressRecord {
-    for (records) |record| {
-        if (record.table_id == table_id and record.node_id == node_id and record.group_id == group_id) return record;
     }
     return null;
 }
@@ -22327,6 +22220,17 @@ test "relation reconciliation worker activates and publishes verified roots in r
         }
     }
     try std.testing.expect(dependency_ready);
+    try std.testing.expectEqual(metadata_topology_protocol.foreign_key_directory_version, (try store.topologyActivation(group)).?.version);
+    // A cluster that already serves the previous decoder floor upgrades
+    // without another user DDL and keeps its published relation root.
+    for (0..8) |_| {
+        svc.relation_reconciliation_worker.next_round_at_ns = 0;
+        try svc.runRound();
+        if ((try store.topologyActivation(group)).?.version >= metadata_topology_protocol.entry_catalog_revision_version) break;
+    } else return error.CatalogRevisionUpgradeDidNotConverge;
+    const upgraded = (try store.topologyActivation(group)).?;
+    try std.testing.expectEqual(metadata_topology_protocol.entry_catalog_revision_version, upgraded.version);
+    try std.testing.expectEqual(proof.membership_fingerprint, upgraded.membership_fingerprint);
     try std.testing.expectEqualDeep(rebuilt.root, (try store.relationReconciliationWork(group)).root);
     // A live producer mutation invalidates the old candidate cut, then the
     // worker builds, verifies, swaps and collects its replacement.
@@ -22363,7 +22267,7 @@ test "relation reconciliation worker activates and publishes verified roots in r
     }, .{});
     defer a.free(stale_activation);
     try std.testing.expectError(error.NotLeader, svc.proposeTopologyActivationWithReceipt(stale_activation, stale_membership));
-    try std.testing.expectEqual(metadata_topology_protocol.foreign_key_directory_version, (try store.topologyActivation(group)).?.version);
+    try std.testing.expectEqualDeep(upgraded, (try store.topologyActivation(group)).?);
     const reply = try catalog_operations.call(&svc, a, .{ .setting_admin = true }, replace_call);
     defer a.free(reply);
     var result = try std.json.parseFromSlice(catalog_calls.RelationReplacementResult, a, reply, .{});
@@ -22395,7 +22299,7 @@ test "relation reconciliation worker activates and publishes verified roots in r
     try std.testing.expect(dropped.relations[0] == null);
     // A legacy-shaped source write must inherit, never downgrade, the
     // namespace's activated occupancy floor after the index is retired.
-    try std.testing.expectEqual(metadata_topology_protocol.foreign_key_directory_version, (try store.topologyActivation(group)).?.version);
+    try std.testing.expectEqualDeep(upgraded, (try store.topologyActivation(group)).?);
     svc.lockRuntime();
     defer svc.unlockRuntime();
     try std.testing.expectEqual(@as(usize, 0), svc.raft.host.host.runtime_host.groups.getPtr(group).?.tracked_proposal_receipts.count());
@@ -25116,6 +25020,28 @@ test "metadata service linearizable metadata read tracker completes only matchin
     try std.testing.expect(after.barriers.takeObservedIndex(second.token) == null);
 }
 
+test "metadata service cancels read barriers across stop and restart without accepting late replies" {
+    var tracker = try LinearizableMetadataReadTracker.create(std.testing.allocator, std.testing.io, 42, null);
+    defer std.testing.allocator.destroy(tracker);
+    defer tracker.deinit();
+    const barriers = &tracker.barriers;
+    var old_buf: [96]u8 = undefined;
+    var next_buf: [96]u8 = undefined;
+    const old = try barriers.register(42, &old_buf);
+    barriers.setAccepting(false);
+    try std.testing.expectError(error.Canceled, barriers.register(42, &next_buf));
+    try std.testing.expectError(error.Canceled, barriers.takeActiveCompletedIndex(old.token));
+    barriers.setAccepting(true);
+    const next = try barriers.register(42, &next_buf);
+    const observer = tracker.observer();
+    try observer.onApplied(42, 7);
+    try observer.onReadStates(42, &.{.{ .index = 7, .request_ctx = @constCast(old.request_ctx) }});
+    try std.testing.expectError(error.Canceled, barriers.takeActiveCompletedIndex(old.token));
+    try std.testing.expect(try barriers.takeActiveCompletedIndex(next.token) == null);
+    try observer.onReadStates(42, &.{.{ .index = 7, .request_ctx = @constCast(next.request_ctx) }});
+    try std.testing.expectEqual(@as(?u64, 7), try barriers.takeActiveCompletedIndex(next.token));
+}
+
 test "metadata service clears restore intent once all placement replicas report restore progress" {
     const FakeService = struct {
         alloc: std.mem.Allocator,
@@ -25271,48 +25197,49 @@ test "metadata service clears restore intent once all placement replicas report 
 }
 
 test "metadata service keeps restore intent until runtime repair completes" {
+    const tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+    const ranges = [_]metadata_table_manager.RangeRecord{.{
+        .group_id = 7001,
+        .table_id = 7,
+        .start_key = "",
+        .restore_backup_id = "snap1",
+        .restore_location = "file:///tmp/backups",
+        .restore_artifact_backup_id = "snap1-artifacts",
+        .restore_snapshot_path = "snap/groups/7001",
+        .restore_artifact_sha256 = "new-artifact",
+    }};
     const placements = [_]raft_reconciler.PlacementIntent{
-        .{ .record = .{ .group_id = 7001, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .persisted }, .store_id = 0, .peer_node_ids = &.{ 1, 2 } },
-        .{ .record = .{ .group_id = 7001, .replica_id = 2, .local_node_id = 2, .bootstrap_mode = .persisted }, .store_id = 0, .peer_node_ids = &.{ 1, 2 } },
+        .{ .record = .{ .group_id = 7001, .replica_id = 1, .local_node_id = 1 }, .store_id = 0, .peer_node_ids = &.{ 1, 2 } },
+        .{ .record = .{ .group_id = 7001, .replica_id = 2, .local_node_id = 2 }, .store_id = 0, .peer_node_ids = &.{ 1, 2 } },
     };
-    const progress = [_]metadata_table_manager.RestoreProgressRecord{
-        .{ .table_id = 7, .node_id = 1, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "snap1-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
-        .{ .table_id = 7, .node_id = 2, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "snap1-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .primary_restored = true, .runtime_repair_complete = false, .phase = "runtime_repair" },
-    };
-
-    try std.testing.expect(!rangeRestoreIntentComplete(7, .{
-        .group_id = 7001,
+    const complete: metadata_table_manager.RestoreProgressRecord = .{
         .table_id = 7,
-        .start_key = "",
-        .restore_artifact_backup_id = "snap1-artifacts",
-        .restore_snapshot_path = "snap/groups/7001",
-    }, "snap1", "file:///tmp/backups", &placements, &progress));
-
-    const stale_progress = [_]metadata_table_manager.RestoreProgressRecord{
-        .{ .table_id = 7, .node_id = 1, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "snap1-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .artifact_sha256 = "old-artifact", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
-        .{ .table_id = 7, .node_id = 2, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "snap1-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .artifact_sha256 = "old-artifact", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
-    };
-    try std.testing.expect(!rangeRestoreIntentComplete(7, .{
+        .node_id = 1,
         .group_id = 7001,
-        .table_id = 7,
-        .start_key = "",
-        .restore_artifact_backup_id = "snap1-artifacts",
-        .restore_snapshot_path = "snap/groups/7001",
-        .restore_artifact_sha256 = "new-artifact",
-    }, "snap1", "file:///tmp/backups", &placements, &stale_progress));
-
-    const stale_namespace_progress = [_]metadata_table_manager.RestoreProgressRecord{
-        .{ .table_id = 7, .node_id = 1, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "old-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .artifact_sha256 = "new-artifact", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
-        .{ .table_id = 7, .node_id = 2, .group_id = 7001, .backup_id = "snap1", .artifact_backup_id = "old-artifacts", .location = "file:///tmp/backups", .snapshot_path = "snap/groups/7001", .artifact_sha256 = "new-artifact", .primary_restored = true, .runtime_repair_complete = true, .phase = "complete" },
+        .backup_id = "snap1",
+        .artifact_backup_id = "snap1-artifacts",
+        .location = "file:///tmp/backups",
+        .snapshot_path = "snap/groups/7001",
+        .artifact_sha256 = "new-artifact",
+        .primary_restored = true,
+        .runtime_repair_complete = true,
     };
-    try std.testing.expect(!rangeRestoreIntentComplete(7, .{
-        .group_id = 7001,
-        .table_id = 7,
-        .start_key = "",
-        .restore_artifact_backup_id = "new-artifacts",
-        .restore_snapshot_path = "snap/groups/7001",
-        .restore_artifact_sha256 = "new-artifact",
-    }, "snap1", "file:///tmp/backups", &placements, &stale_namespace_progress));
+    const Partial = enum { repairing, missing_primary, stale_digest, stale_attempt };
+    for (std.enums.values(Partial)) |case| {
+        var other = complete;
+        other.node_id = 2;
+        switch (case) {
+            .repairing => other.runtime_repair_complete = false,
+            .missing_primary => other.primary_restored = false,
+            .stale_digest => other.artifact_sha256 = "old-artifact",
+            .stale_attempt => other.artifact_backup_id = "old-artifacts",
+        }
+        var restores = try RestoreReadiness.init(std.testing.allocator, &tables, &ranges);
+        defer restores.deinit();
+        try restores.indexProgress(&.{ complete, other });
+        restores.observePlacements(&placements);
+        try std.testing.expect(!restores.complete(7001));
+    }
 }
 
 test "metadata http service catalog cache is independent from volatile projection traffic" {
@@ -25665,19 +25592,30 @@ test "metadata http service catalog cache is independent from volatile projectio
     try std.testing.expectEqual(@as(usize, 0), planning_view.tables[0].schema_json.len);
     try std.testing.expectEqual(@as(u64, 77701), planning_view.ranges[0].group_id);
     const transfer = @import("snapshot_transfer.zig");
-    const full_bytes = try transfer.encodeBounded(std.testing.allocator, full_view, transfer.control_snapshot_bytes);
+    const full_bytes = try transfer.encodeAdminBounded(std.testing.allocator, &full_view, transfer.control_snapshot_bytes);
     defer std.testing.allocator.free(full_bytes);
-    const peers_bytes = try transfer.encodeBounded(std.testing.allocator, peers_view, transfer.control_snapshot_bytes);
+    const peers_bytes = try transfer.encodeAdminBounded(std.testing.allocator, &peers_view, transfer.control_snapshot_bytes);
     defer std.testing.allocator.free(peers_bytes);
-    const planning_bytes = try transfer.encodeBounded(std.testing.allocator, planning_view, transfer.control_snapshot_bytes);
+    const planning_bytes = try transfer.encodeAdminBounded(std.testing.allocator, &planning_view, transfer.control_snapshot_bytes);
     defer std.testing.allocator.free(planning_bytes);
     std.debug.print("compact-view bytes full={d} peers={d} planning={d}\n", .{ full_bytes.len, peers_bytes.len, planning_bytes.len });
     try std.testing.expect(peers_bytes.len * 10 < full_bytes.len);
     try std.testing.expect(planning_bytes.len * 10 < full_bytes.len);
-    for ([_][]const u8{ peers_bytes, planning_bytes }, [_]metadata_api.AdminSnapshot{ peers_view, planning_view }) |bytes, expected| {
-        const decoded = try std.json.parseFromSlice(metadata_api.AdminSnapshot, std.testing.allocator, bytes, .{});
+    std.debug.print("compact-view bytes full={d} peers={d} planning={d}\n", .{ full_bytes.len, peers_bytes.len, planning_bytes.len });
+    const ordinary = try std.json.Stringify.valueAlloc(std.testing.allocator, full_view, .{});
+    defer std.testing.allocator.free(ordinary);
+    try std.testing.expectEqualSlices(u8, ordinary, full_bytes);
+    for ([_]*const metadata_api.AdminSnapshot{ &peers_view, &planning_view }, [_][]u8{ peers_bytes, planning_bytes }) |original, bytes| {
+        var decoded = try std.json.parseFromSlice(metadata_api.AdminSnapshot, std.testing.allocator, bytes, .{});
         defer decoded.deinit();
-        try std.testing.expectEqualDeep(expected, decoded.value);
+        try std.testing.expectEqualDeep(original.status, decoded.value.status);
+        try std.testing.expectEqual(original.peer_view, decoded.value.peer_view);
+        try std.testing.expectEqual(original.planning_view, decoded.value.planning_view);
+        try std.testing.expectEqual(original.peer_view_revision, decoded.value.peer_view_revision);
+        try std.testing.expectEqual(original.tables.len, decoded.value.tables.len);
+        try std.testing.expectEqual(original.ranges.len, decoded.value.ranges.len);
+        try std.testing.expectEqual(original.stores.len, decoded.value.stores.len);
+        try std.testing.expectError(error.ResourceRequestTooLarge, transfer.encodeAdminBounded(std.testing.allocator, original, bytes.len - 1));
     }
 
     // Teardown closes callback admission permanently. A concurrent catalog
@@ -25830,9 +25768,11 @@ test "metadata http service linearizable reads leave elections to the cadence dr
 
     const WakeProbe = struct {
         calls: usize = 0,
+        stop_reads: ?*MetadataHttpService = null,
         fn notify(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
+            if (self.stop_reads) |service| service.stopLinearizableReads();
         }
     };
     var wake_probe = WakeProbe{};
@@ -25882,6 +25822,15 @@ test "metadata http service linearizable reads leave elections to the cadence dr
     try std.testing.expectEqual(retired_calls + 1, wake_probe.calls);
     try svc.runManagedRaftProgressOnly();
     try std.testing.expectEqual(before_read, host.runtime_host.virtualTimeMs());
+
+    // Trigger shutdown between session read admission and quorum delivery.
+    // Subsequent maintenance scans must not each wait out another timeout.
+    wake_probe.stop_reads = &svc;
+    try std.testing.expectError(error.Canceled, svc.ensureSessionLinearizableRead(.{
+        .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s,
+    }));
+    try std.testing.expectError(error.Canceled, svc.ensureSessionLinearizableRead(.{}));
+    try std.testing.expectEqual(0, svc.linearizable_read_tracker.barriers.pendingCount());
 }
 
 test "metadata http projected clone helpers clean up on allocation failure" {

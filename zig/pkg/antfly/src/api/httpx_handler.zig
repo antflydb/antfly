@@ -1618,9 +1618,19 @@ pub const AntflyApiHandler = struct {
 
     const tenant_docs = @import("sql/execution/tenant_documents.zig");
 
+    fn tenantDocumentBudget(self: *AntflyApiHandler, ctx: *httpx.Context, identity: *const ?AuthenticatedIdentity) !?SQLMemoryBudget {
+        const profile = self.api_server.tenantProfile() orelse return null;
+        const caller = identity.* orelse return null;
+        const tenant = try usermgr.row_policy_authority.tenantFromMetadata(ctx.allocator, caller.metadata_json) orelse return null;
+        defer ctx.allocator.free(tenant);
+        const limits = profile.placement.forTenant(tenant).limits;
+        if (limits.timeout_ms) |ms| @import("../request_deadline.zig").tighten(ctx, ms);
+        return .{ .backing = std.heap.page_allocator, .limit = limits.documentMemory() };
+    }
+
     fn serveTenantDocuments(self: *AntflyApiHandler, ctx: *httpx.Context, identity: *?AuthenticatedIdentity, route: tenant_docs.Route, body: []const u8) !httpx.Response {
         if (ctx.application_deadline_invalid or ctx.header("Idempotency-Key") != null) return jsonErrorResponse(ctx, 400, "invalid deadline or unsupported replay key");
-        var budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+        var budget = try self.tenantDocumentBudget(ctx, identity) orelse return jsonErrorResponse(ctx, 403, "tenant claim required");
         var region = std.heap.ArenaAllocator.init(budget.allocator());
         defer region.deinit();
         const context = if (route.maintenance() or route.op == .batch or route.op == .reindex or route.op == .changes or route.sqlWrite()) tableMutationContext(ctx, identity) else tableReadContext(ctx, identity);
@@ -1699,7 +1709,7 @@ pub const AntflyApiHandler = struct {
         }
         const body = (try ctx.body()) orelse "";
         if (body.len > 2 << 20) return jsonErrorResponse(ctx, 413, "tenant tool request too large");
-        var budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+        var budget = try self.tenantDocumentBudget(ctx, identity) orelse return jsonErrorResponse(ctx, 403, "tenant claim required");
         var region = std.heap.ArenaAllocator.init(budget.allocator());
         defer region.deinit();
         const reply = tools.execute(region.allocator(), self.api_server, identity, tableReadContext(ctx, identity), tableMutationContext(ctx, identity), body) catch |err| {
@@ -6824,6 +6834,15 @@ pub const AntflyApiHandler = struct {
                 .tenant_tools = profile.tenant_tools,
             }, .{});
             try ctx.setHeader("X-Antfly-Tenant-Gateway", capabilities);
+            try ctx.setHeader("X-Antfly-Tenant-Writer", "1");
+            if (self.api_server.source.ranked_sql_ready) |probe| {
+                const ready = probe(self.api_server.source.ptr, alloc) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => false,
+                };
+                try ctx.setHeader("X-Antfly-Tenant-Ranked-SQL", if (ready) "1" else "pending");
+            }
+            if (profile.placement.revision) |revision| try ctx.setHeader("X-Antfly-Tenant-Placement", revision);
             try ctx.setHeader("Cache-Control", "no-store");
         }
         return ctx.openApiJson(public_status);
@@ -9719,31 +9738,23 @@ pub const AntflyApiHandler = struct {
                 const caller = self.adapter.identity.* orelse return error.Forbidden;
                 const tenant = try usermgr.row_policy_authority.tenantFromMetadata(a, caller.metadata_json) orelse return error.Forbidden;
                 if (self.result.?.output.native_rows != null) return error.InvalidSqlBackendResponse;
+                const limits = self.adapter.server.tenantProfile().?.placement.forTenant(tenant).limits;
+                if (limits.memory_bytes) |n| index_budget.limit = @min(index_budget.limit, n);
+                if (!self.indexed and self.result.?.output.rows.len > limits.evidence_rows) return error.SqlProgramLimitExceeded;
                 const response = if (self.indexed)
-                    @import("sql/execution/tenant_index.zig").search(index_arena.allocator(), index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline(), request, tenant, grant.?, self.result.?.output.rows, &knowledge, caller.credential_principal) catch |err| {
+                    @import("sql/execution/tenant_index.zig").search(index_arena.allocator(), index_budget.allocator(), self.adapter.server, try self.adapter.context.platformDeadline(), request, tenant, grant.?, self.result.?.output.rows, &knowledge, caller.credential_principal, limits) catch |err| {
                         if (index_budget.exhausted) return error.SqlProgramLimitExceeded;
                         return err;
                     }
                 else
                     try tenant_retrieval.searchActive(a, request, tenant, grant.?.audience_id, grant.?.withdrawn, self.result.?.output.rows, self.adapter.context);
                 const encoded = try std.json.Stringify.valueAlloc(a, response, .{ .emit_null_optional_fields = false });
+                if (limits.result_bytes) |n| if (encoded.len > n) return error.SqlProgramLimitExceeded;
                 const processed = try sql_runtime.Result.singleText(std.heap.page_allocator, "SELECT", "retrieval", encoded);
                 self.result.?.deinit();
                 self.result = processed;
             }
             if (grant) |before| {
-                if (@import("builtin").is_test) {
-                    const gate = &self.adapter.server.tenant_release_test;
-                    if (gate.cmpxchgStrong(1, 2, .acq_rel, .acquire) == null) {
-                        const io = self.adapter.server.sharedApiIo() orelse return error.MissingTestIo;
-                        const start = platform_time.monotonicNs();
-                        while (gate.load(.acquire) == 2) {
-                            try self.adapter.context.ensureActive();
-                            if (platform_time.monotonicNs() - start > 15 * std.time.ns_per_s) return error.TestReleaseTimeout;
-                            try io.sleep(.fromMilliseconds(2), .awake);
-                        }
-                    }
-                }
                 // Recheck the grant after any slow release transaction.
                 // No remote work should separate this check from delivery.
                 if (quota_lease) |held| {
@@ -10339,6 +10350,7 @@ pub const AntflyApiHandler = struct {
             if (!identity.?.is_internal_service) return ctx.status(403).text("internal service authority required");
         } else if (try self.authorizeRequest(ctx, &identity)) |response| return response;
         var tenant_lease: ?ApiHttpServer.TenantLease = null;
+        var tenant_limits: ApiHttpServer.TenantLimits = .{};
         defer if (tenant_lease) |lease| lease.release();
         if (!owner_mode and self.api_server.tenantTraffic(identity)) {
             const caller = identity orelse return unauthorizedResponse(ctx);
@@ -10347,7 +10359,10 @@ pub const AntflyApiHandler = struct {
             if ((caller.live_user_manager == null and caller.gateway_policy == null) or caller.tenant_session.len == 0 or
                 mode != .statement or ctx.header("X-Antfly-SQL-Settlement") != null)
                 return jsonErrorResponse(ctx, 403, "tenant operation unavailable");
-            tenant_lease = self.api_server.tenant_admission.acquire(self.api_server.owner_alloc, tenant, self.api_server.tenantProfile().?.max_concurrent_requests) catch |err| switch (err) {
+            const profile = self.api_server.tenantProfile().?;
+            tenant_limits = profile.placement.forTenant(tenant).limits;
+            if (tenant_limits.timeout_ms) |ms| @import("../request_deadline.zig").tighten(ctx, ms);
+            tenant_lease = self.api_server.tenant_admission.acquireRequest(self.api_server.owner_alloc, tenant, profile) catch |err| switch (err) {
                 error.TenantOverloaded => return jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
                 else => return err,
             };
@@ -10501,13 +10516,47 @@ pub const AntflyApiHandler = struct {
                 .transaction_status = .idle,
             });
         }
+        const placement = @import("sql/catalog/tenant_placement.zig");
+        if (sql_compiler.tenantPlacement(parsed.arena.allocator(), request.statement orelse "") catch return jsonErrorResponse(ctx, 400, "invalid tenant placement statement")) |cmd| {
+            if (owner_mode or mode != .statement or identity == null or tenant_lease != null or request.connection_id != null or request.session_id != null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > placement.requestByteLimit(cmd))
+                return jsonErrorResponse(ctx, 403, "placement requires a standalone local operator statement");
+            var admission = self.api_server.acquireSqlExecution(cmd.mode != null) catch return sqlOverloadedResponse(ctx);
+            defer admission.release();
+            try ctx.setHeader("cache-control", "no-store");
+            const result = placement.execute(parsed.arena.allocator(), self.api_server, identity.?, operationContext(ctx, identity), cmd, request.parameters orelse &.{}) catch |err| switch (err) {
+                error.Forbidden => return jsonErrorResponse(ctx, 403, "tenant placement is not authorized"),
+                error.VersionConflict => return jsonErrorResponse(ctx, 409, "tenant placement changed"),
+                error.InvalidSqlParameters, error.InvalidConfig, error.SqlProgramLimitExceeded => return jsonErrorResponse(ctx, 400, "unsupported tenant placement"),
+                else => {
+                    if (comptime @import("builtin").mode == .debug) std.log.warn("tenant placement command: {s}", .{@errorName(err)});
+                    return jsonErrorResponse(ctx, 503, "tenant placement unavailable, check serving state before retrying");
+                },
+            };
+            if (result) |status| return ctx.status(200).json(sql_wire.SQLResponse{
+                .columns = &.{.{ .name = if (cmd.maintenance_stats) "maintenance" else if (cmd.migration != null) "migration" else "placement", .type = .string }},
+                .rows = &.{&.{.{ .string = status }}},
+                .rows_affected = 0,
+                .command_tag = "SHOW",
+                .transaction_status = .idle,
+            });
+            return ctx.status(200).json(sql_wire.SQLResponse{
+                .columns = &.{},
+                .rows = &.{},
+                .rows_affected = 0,
+                .command_tag = "ALTER TENANT",
+                .mutation_outcome = .committed,
+                .transaction_status = .idle,
+            });
+        }
         const dml = @import("sql/execution/tenant_dml.zig");
         if (tenant_lease != null and dml.candidate(request.statement orelse "")) {
             if (request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null) return jsonErrorResponse(ctx, 403, "tenant write requires default scope");
             var compiled = sql_compiler.compile(preparation_alloc, request.statement.?, .{}) catch return jsonErrorResponse(ctx, 400, "invalid tenant statement");
             defer compiled.deinit();
             const plan = dml.plan(parsed.arena.allocator(), &compiled, request.parameters orelse &.{}) catch |err| return jsonErrorResponse(ctx, if (err == error.Forbidden) 403 else 400, "unsupported tenant mutation");
-            return self.serveTenantDocuments(ctx, &identity, plan.route, plan.body);
+            var route = plan.route;
+            route.admission = &tenant_lease;
+            return self.serveTenantDocuments(ctx, &identity, route, plan.body);
         }
         const docs = tenant_retrieval.document_search;
         const reindex = std.mem.eql(u8, request.statement orelse "", "INDEX TENANT DOCUMENTS $1 ON $2");
@@ -10582,7 +10631,8 @@ pub const AntflyApiHandler = struct {
             } else if (try self.admitCompletion(ctx)) |response| return response;
         }
 
-        const execution_limits = sqlExecutionLimits(ctx) catch return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid SQL execution budget" });
+        var execution_limits = sqlExecutionLimits(ctx) catch return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid SQL execution budget" });
+        tenant_limits.tighten(&execution_limits);
         const read_requirements = request.read_requirements orelse @import("antfly_local_sources").sql_read_requirements.Requirements{};
         read_requirements.validate(.sql) catch |err| return ctx.status(if (err == error.UnsupportedReadVisibility) @as(u16, 501) else @as(u16, 400)).json(sql_wire.SQLDiagnostic{ .code = if (err == error.UnsupportedReadVisibility) "0A000" else "22023", .message = "invalid or unsupported SQL read requirements" });
         if (mode == .prepare and request.read_requirements != null) return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "read requirements belong to execution, not preparation" });
@@ -28712,19 +28762,38 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     try config.transcribers.registerConfig("same", .{ .provider = .antfly, .model = "whisper-backend", .language_code = "fr", .timestamps = true });
     try config.registry.registerGeneratorConfig("same", .{ .provider = .antfly, .model = "gemma-backend", .url = "" });
     try config.transcribers.registerConfig("hosted", .{ .provider = .openai, .model = "whisper-1", .language_code = "fr", .timestamps = true, .max_total_tokens = 100 });
-    const Case = struct { selector: []const u8, backend: []const u8, connection: []const u8, language: bool = false };
+    // The hosted recognizer supports timestamps, but cannot diarize.
+    // Reject that combination during planning, before the job is queued.
+    {
+        var request = try httpx.Request.init(a, .POST, "http://localhost/ai/v1/read/jobs");
+        defer request.deinit();
+        request.body =
+            \\{"request":{"model":"transcribers/hosted","audio":"AAAA","audio_options":{"diarization":{}}}}
+        ;
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.documentReadCreate(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "UnsupportedAudioReadCapability") != null);
+        try std.testing.expectEqual(@as(usize, 1), target.calls.load(.acquire));
+    }
+    const Case = struct { selector: []const u8, backend: []const u8, connection: []const u8, language: bool = false, diarization: bool = true };
     for ([_]Case{
         .{ .selector = "readers/same", .backend = "ocr-backend", .connection = "readers/same" },
         .{ .selector = "transcribers/same", .backend = "whisper-backend", .connection = "transcribers/same", .language = true },
         .{ .selector = "generators/same", .backend = "gemma-backend", .connection = "generators/same" },
-        .{ .selector = "transcribers/hosted", .backend = "transcribers/hosted", .connection = common_config.local_inference_connection_id, .language = true },
+        .{ .selector = "transcribers/hosted", .backend = "transcribers/hosted", .connection = common_config.local_inference_connection_id, .language = true, .diarization = false },
     }, 0..) |case, index| {
         var request = try httpx.Request.init(a, .POST, "http://localhost/ai/v1/read/jobs");
         defer request.deinit();
         const body = try std.json.Stringify.valueAlloc(a, .{ .request = .{
             .model = case.selector,
             .audio = "AAAA",
-            .audio_options = .{ .timestamps = false, .diarization = .{} },
+            .audio_options = @import("inference_api").AudioReadOptions{
+                .timestamps = false,
+                .diarization = if (case.diarization) .{} else null,
+            },
         } }, .{});
         defer a.free(body);
         request.body = body;
@@ -28742,7 +28811,8 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
         try std.testing.expectEqualStrings(case.backend, effective.object.get("model").?.string);
         const options = effective.object.get("audio_options").?.object;
         try std.testing.expect(!options.get("timestamps").?.bool);
-        try std.testing.expect(options.get("diarization").? == .object);
+        try std.testing.expectEqual(case.diarization, options.contains("diarization"));
+        if (case.diarization) try std.testing.expect(options.get("diarization").? == .object);
         if (case.language) try std.testing.expectEqualStrings("fr", options.get("language").?.string);
         try server.scheduleDocumentsOnce();
         const expected = index + 2;

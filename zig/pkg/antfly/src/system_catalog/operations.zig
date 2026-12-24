@@ -2924,12 +2924,11 @@ pub fn validateBoundPolicy(alloc: std.mem.Allocator, store: anytype, group: u64,
     if (try tables_api.schemaVersion(table.schema_json) != expected) return error.CatalogGenerationChanged;
 }
 
-/// Durable draft-only policy mutation. The authorization is a body-bound
-/// administrator service grant; this transition never installs an owner
-/// bundle or flips the serving publication. Ambiguous outcomes require a
-/// status read rather than replaying an uncertain command.
+/// A body-bound administrator grant can store a draft or enqueue installation
+/// with the definition. Only owner acknowledgments can advance serving state.
+/// Ambiguous outcomes require a status read before retrying.
 pub fn mutatePolicyDefinition(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: @import("antfly_local_sources").system_catalog_policies.Command) ![]u8 {
-    if (!context.setting_admin) return error.Forbidden;
+    if (!context.setting_admin or (command.enable_on_put and !context.row_policy_install_authority)) return error.Forbidden;
     try context.ensureActive();
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_row_policy_intent_version);
     svc.lockCatalogMutation();
@@ -3302,14 +3301,6 @@ pub fn callSqlTypeCatalog(svc: anytype, alloc: std.mem.Allocator, context: opera
             break :blk store.sqlTypeOutcome(alloc, svc.metadata_group_id, request);
         },
         .sql_cast_mutate => |request| mutateSqlCast(svc, alloc, context, request),
-        .sql_cast_snapshot => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlCastSnapshot(alloc, svc.metadata_group_id, request, context);
-        },
         .sql_cast_outcome => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
@@ -3319,14 +3310,6 @@ pub fn callSqlTypeCatalog(svc: anytype, alloc: std.mem.Allocator, context: opera
             break :blk store.sqlCastOutcome(alloc, svc.metadata_group_id, request);
         },
         .sql_routine_mutate => |request| mutateSqlRoutine(svc, alloc, context, request),
-        .sql_routine_snapshot => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try request.validate();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlRoutineSnapshot(alloc, svc.metadata_group_id, request, context);
-        },
         .sql_routine_outcome => |request| blk: {
             if (!context.setting_admin) return error.Forbidden;
             try context.ensureActive();
@@ -3681,7 +3664,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => error.UnsupportedOperation,
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
-        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .sql_index_annotations, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision, .sql_population_lineage, .export_snapshot, .graph_authority, .read => blk: {
+        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_cast_snapshot, .sql_routine_snapshot, .sql_trigger_snapshot, .sql_index_annotations, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision, .sql_population_lineage, .export_snapshot, .graph_authority, .read => blk: {
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
             try svc.ensureLinearizableReadWithContext(context);
@@ -3705,10 +3688,8 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .sql_type_outcome,
         .sql_collation_snapshot,
         .sql_cast_mutate,
-        .sql_cast_snapshot,
         .sql_cast_outcome,
         .sql_routine_mutate,
-        .sql_routine_snapshot,
         .sql_routine_outcome,
         => callSqlTypeCatalog(svc, alloc, context, input),
         .sql_publication_slot_control,

@@ -84,8 +84,9 @@ fn isRequestCancellation(err: anyerror) bool {
 }
 
 fn isRequestPeerDisconnect(err: anyerror, read_err: ?anyerror, write_err: ?anyerror) bool {
-    // Io.Reader and Io.Writer erase the underlying socket error. Only use
-    // the matching stream's cause so an unrelated failure stays visible.
+    // A restarting peer can reset a partial request or a response. Unwrap
+    // only the matching stream direction. Keep unexplained I/O failures
+    // and resource errors visible to the handler-error log.
     const cause = switch (err) {
         error.ReadFailed => read_err orelse return false,
         error.WriteFailed => write_err orelse return false,

@@ -1863,6 +1863,29 @@ pub const ColumnarScanStats = struct {
 /// Borrowed typed request for native callers. Encoded only at an archive or
 /// network boundary; fields and JSON operands must outlive the synchronous scan.
 pub const RelationalRowQuery = struct {
+    // Internal admission for a scoped, approximate document candidate page.
+    // The prefix is derived by the owner from the signed tenant claim.
+    pub const TenantVector = struct {
+        index: []const u8,
+        vector: []const f32,
+        k: u16,
+
+        pub fn digest(self: TenantVector) [32]u8 {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update("antfly/tenant-vector/1");
+            var raw: [4]u8 = undefined;
+            std.mem.writeInt(u32, &raw, @intCast(self.index.len), .big);
+            h.update(&raw);
+            h.update(self.index);
+            std.mem.writeInt(u32, &raw, self.k, .big);
+            h.update(&raw);
+            for (self.vector) |v| {
+                std.mem.writeInt(u32, &raw, @bitCast(v), .big);
+                h.update(&raw);
+            }
+            return h.finalResult();
+        }
+    };
     pub const ExpressionEquality = @import("../relational_index.zig").ExpressionEqualityHint;
     pub const Bound = struct { values: []const std.json.Value, inclusive: bool = true };
     pub const Condition = struct {
@@ -1881,6 +1904,7 @@ pub const RelationalRowQuery = struct {
         memory_bytes: usize = 32 * 1024 * 1024,
     };
     text_filter: ?TextFilter = null,
+    tenant_vector: ?TenantVector = null,
     /// Private mutation preparation: exposed RETURNING postimages must pass
     /// the same owner-side SELECT policy and mandatory filter as a read.
     /// Ordinary write normalization deliberately does not require visibility.

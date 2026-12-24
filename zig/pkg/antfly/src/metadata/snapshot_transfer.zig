@@ -123,6 +123,17 @@ pub const Cache = struct {
     }
 };
 
+const api = @import("api.zig");
+
+/// Internal peer and planning pages use the AdminSnapshot wire format. Omit
+/// only zero counters that readers already default to zero. Preserve required
+/// fields, nonzero observations, and the full catalog and diagnostic formats.
+pub fn encodeAdminBounded(alloc: std.mem.Allocator, snapshot: *const api.AdminSnapshot, limit: usize) ![]u8 {
+    if (snapshot.peer_view or snapshot.planning_view)
+        return encodeBounded(alloc, CompactView{ .snapshot = snapshot }, limit);
+    return encodeBounded(alloc, snapshot, limit);
+}
+
 pub fn encode(alloc: std.mem.Allocator, value: anytype) ![]u8 {
     return encodeBounded(alloc, value, max_snapshot_bytes);
 }

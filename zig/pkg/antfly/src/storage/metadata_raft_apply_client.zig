@@ -1324,8 +1324,12 @@ pub const RaftApplyStore = struct {
     pub fn nativeReturnCutoverDigest(self: *RaftApplyStore, metadata_group: u64, group: u64) !?[32]u8 {
         return self.catalogProjection(?[32]u8, self.alloc, metadata_group, .{ .native_return_cutover_digest = group });
     }
-    pub fn quepaxaReplacementCandidateJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64) ![]u8 {
-        return self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_replacement_candidate = group }, @import("../metadata/quepaxa_successor_plan.zig").max_bytes);
+    pub fn quepaxaReplacementCandidateJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, query: @import("../metadata/quepaxa_successor_plan.zig").RepairQuery) ![]u8 {
+        const request: contract.CatalogProjectionRequest = if (query.pools.len == 0)
+            .{ .quepaxa_replacement_candidate = group }
+        else
+            .{ .quepaxa_pool_candidate = .{ .group = group, .query = query } };
+        return self.rawCatalogProjection(a, metadata_group, request, @import("../metadata/quepaxa_successor_plan.zig").max_bytes);
     }
     pub fn quepaxaRepairCandidatePageJson(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, query: @import("../metadata/quepaxa_successor_plan.zig").RepairQuery) ![]u8 {
         const successor = @import("../metadata/quepaxa_successor_plan.zig");
@@ -1344,6 +1348,10 @@ pub const RaftApplyStore = struct {
     }
     pub fn tableHasPendingQuePaxaSuccessor(self: *RaftApplyStore, metadata_group: u64, table_id: u64) !bool {
         return self.catalogProjection(bool, self.alloc, metadata_group, .{ .quepaxa_table_has_pending_successor = table_id });
+    }
+
+    pub fn hasPendingQuePaxaSuccessor(self: *RaftApplyStore, metadata_group: u64, group: u64) !bool {
+        return self.catalogProjection(bool, self.alloc, metadata_group, .{ .quepaxa_has_pending_successor = group });
     }
     pub fn getQuePaxaSuccessorPlan(self: *RaftApplyStore, a: std.mem.Allocator, metadata_group: u64, group: u64, epoch: u64) !?std.json.Parsed(@import("../metadata/quepaxa_successor_plan.zig").Plan) {
         const successor = @import("../metadata/quepaxa_successor_plan.zig");

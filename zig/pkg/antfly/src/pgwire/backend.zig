@@ -69,6 +69,9 @@ pub const Identity = struct {
     // Borrowed from the authenticated identity until release.
     principal: ?[]const u8 = null,
     renewable: bool = false,
+    // Drop the credential's socket-local transaction state when an error
+    // ends the wire transaction. Never roll back or resolve a durable decision.
+    detach_transaction: ?*const fn (*anyopaque) void = null,
     context: *anyopaque,
     release: *const fn (*anyopaque, std.mem.Allocator) void,
 };

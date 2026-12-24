@@ -1296,6 +1296,7 @@ pub const PreparedCommitDisposition = struct {
 
 pub const PreparationCapture = struct {
     request_digest: [32]u8 = @splat(0),
+    transaction_vote: bool = false,
     alloc: Allocator,
     json: ?[]u8 = null,
 };
@@ -1759,15 +1760,23 @@ pub const DocumentExtractionPreviousState = struct {
         defer alloc.free(prefix);
         var previous: []const u8 = "";
         for (keys) |key| {
-            if (!std.mem.startsWith(u8, key, prefix) or !internal_keys.isChunkArtifactRecordKey(key)) return error.InvalidDocumentExtractionState;
-            const end = (internal_keys.findComponentTerminator(key, prefix.len) orelse return error.InvalidDocumentExtractionState) + 2;
-            if (end >= key.len or key[end] != internal_keys.document_unit_record_kind) return error.InvalidDocumentExtractionState;
-            const name = key[prefix.len..end];
+            const name = try ownedChunkName(prefix, key);
             if (std.mem.eql(u8, previous, name)) continue;
             try names.put(alloc, name, {});
             previous = name;
         }
         return names;
+    }
+
+    pub fn ownedChunkName(prefix: []const u8, key: []const u8) ![]const u8 {
+        if (!std.mem.startsWith(u8, key, prefix) or !internal_keys.isChunkArtifactRecordKey(key)) return error.InvalidDocumentExtractionState;
+        const end = (internal_keys.findComponentTerminator(key, prefix.len) orelse return error.InvalidDocumentExtractionState) + 2;
+        if (end >= key.len or key[end] != internal_keys.document_unit_record_kind) return error.InvalidDocumentExtractionState;
+        return key[prefix.len..end];
+    }
+
+    pub fn checkUnitKey(prefix: []const u8, key: []const u8, descriptor_key: []const u8) !void {
+        if (!std.mem.eql(u8, descriptor_key, key) or !std.mem.startsWith(u8, key, prefix) or !internal_keys.isDocumentUnitArtifactRecordKey(key)) return error.InvalidDocumentExtractionState;
     }
 
     /// A damaged sidecar must not direct retirement outside its owner.
@@ -1779,9 +1788,7 @@ pub const DocumentExtractionPreviousState = struct {
         if (saved.unit_keys.len != 0) {
             const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", artifact);
             defer alloc.free(prefix);
-            for (saved.unit_keys, saved.unit_descriptors) |key, descriptor| {
-                if (!std.mem.eql(u8, descriptor.key, key) or !std.mem.startsWith(u8, key, prefix) or !internal_keys.isDocumentUnitArtifactRecordKey(key)) return error.InvalidDocumentExtractionState;
-            }
+            for (saved.unit_keys, saved.unit_descriptors) |key, descriptor| try checkUnitKey(prefix, key, descriptor.key);
         }
         if (saved.chunk_keys.len != 0) {
             // Unit chunk keys include the chunker and unit ID but omit the
@@ -2557,6 +2564,10 @@ pub const PreparedEnrichments = struct {
     seed_only_documents: []const []const u8 = &.{},
 
     pub const Mode = enum { direct, seeds };
+
+    pub fn supportedVersion(self: *const PreparedEnrichments) bool {
+        return self.version == 1 or self.version == @import("artifact_seeds.zig").seed_effects_packet_version;
+    }
 
     /// `direct` packets keep their original encoding (older decoders reject
     /// unknown members).

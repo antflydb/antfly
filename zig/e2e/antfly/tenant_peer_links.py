@@ -27,6 +27,8 @@ class _PeerLinks:
         self.connections = {}
         self.isolated = set()
         self.rejected = set()
+        self.delay = None
+        self.delayed = 0
 
     async def _set_partition(self, nodes):
         affected = self.isolated.union(nodes)
@@ -47,6 +49,10 @@ class _PeerLinks:
 
         async def copy(src, dst):
             while data := await src.read(65536):
+                delay = self.delay
+                if delay and src is reader and edge[1] == delay[0]:
+                    self.delayed += 1
+                    await asyncio.sleep(delay[1])
                 dst.write(data)
                 await dst.drain()
 
