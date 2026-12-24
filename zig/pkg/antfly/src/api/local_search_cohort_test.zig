@@ -1199,6 +1199,8 @@ const WirePeer = struct {
     publish_before_score: bool = false,
     revoke_at_delivery: bool = false,
     ranked_validations: usize = 0,
+    pending_once: bool = false,
+    pending_captures: usize = 0,
     reject_pin: bool = false,
     decline_pin: bool = false,
 
@@ -1223,7 +1225,13 @@ const WirePeer = struct {
     fn pin(ptr: *anyopaque, a: std.mem.Allocator, input: native.RankedInput) !native.RankedRead {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         if (self.reject_pin) return error.SchemaVersionChanged;
-        return self.db.captureRankedReadAtFence(a, &self.held.?, input);
+        if (self.pending_once and self.pending_captures != 0) return error.UnexpectedRecapture;
+        var reader = try self.db.captureRankedReadAtFence(a, &self.held.?, input);
+        if (self.pending_once) {
+            self.pending_captures += 1;
+            reader.projection_ready = false;
+        }
+        return reader;
     }
     fn release(ptr: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1539,6 +1547,23 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             const n = doc.value.object.get("n") orelse return error.MissingProjection;
             try std.testing.expectEqual(@as(i64, if (std.mem.eql(u8, hit.id, "x")) 3 else 2), n.integer);
         }
+    }
+    if (!reopen and !missing_projection) {
+        // Admission sees a lagging accelerator on one owner. A second
+        // capture would lose a usable statement during replacement.
+        local.pending_once = true;
+        defer local.pending_once = false;
+        var view = try Owner.admitHistogram(&coordinator, alloc, hour_req);
+        defer view.deinit();
+        try std.testing.expectEqual(1, local.pending_captures);
+        try std.testing.expect(view.readers[0].proof.projection_ready == false);
+        try std.testing.expect(view.readers[1].proof.projection_ready == true);
+        var meta = query_api.QueryResponseMeta{};
+        defer meta.deinit(alloc);
+        var page = try primary_routes.executeRankedCohort(alloc, &.{ 21, 34 }, bounded.req, &view, &meta);
+        defer page.deinit();
+        try std.testing.expectEqual(5, page.total_hits);
+        try std.testing.expectEqual(3, meta.aggregation_results[0].buckets.len);
     }
     // Capture both owners before either write. A zero-list aggregation
     // must retain scoped rows even after deletion and replacement.

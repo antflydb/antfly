@@ -133,12 +133,18 @@ pub fn checkContinuation(previous: Proof, current: Proof) !void {
     if (current.applied_index < previous.applied_index) return error.ReadUnavailable;
 }
 
+// The local catalog is process-local evidence, independent of the Raft
+// prefix. Both halves of one participant observation must agree.
+pub fn checkParticipantCatalog(before: Proof, after: Proof) !void {
+    if (before.local_catalog != after.local_catalog) return error.ReadUnavailable;
+}
+
 /// The quorum round must span one Raft leadership and mount. Completed
 /// entries before sampling are allowed. The caller must still validate
 /// the exact sampled prefix after reading the participant.
 pub fn checkParticipantReadStart(before: Proof, sample: Proof) !void {
-    if (before.quepaxa != null or sample.quepaxa != null or before.native != null or sample.native != null or
-        before.local_catalog != sample.local_catalog) return error.ReadUnavailable;
+    if (before.quepaxa != null or sample.quepaxa != null or before.native != null or sample.native != null) return error.ReadUnavailable;
+    try checkParticipantCatalog(before, sample);
     try checkContinuation(before, sample);
 }
 
@@ -156,6 +162,12 @@ test "retained read client search cohort participant binds the post-quorum prefi
     replaced = sample;
     replaced.local_catalog = 10;
     try std.testing.expectError(error.ReadUnavailable, checkParticipantReadStart(before, replaced));
+    try sample.validate(replaced.incarnation, replaced.term, true, replaced.applied_index);
+    try checkParticipantCatalog(sample, sample);
+    try std.testing.expectError(error.ReadUnavailable, checkParticipantCatalog(sample, replaced));
+    replaced.local_catalog = null;
+    try std.testing.expectError(error.ReadUnavailable, checkParticipantCatalog(sample, replaced));
+    try std.testing.expectError(error.ReadUnavailable, checkParticipantCatalog(replaced, sample));
 }
 
 test "retained read client search cohort recovery continues beyond its own seal on the same leader" {

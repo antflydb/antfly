@@ -116,11 +116,13 @@ def test_fold_profile_keeps_worker_cpu_separate():
     assert worst["exact"]["max_worker_us"] == 12000
 
 
-def failed_statement_attempts(lines, duration_ms):
+def statement_attempts(lines, duration_ms):
     # A terminal error is logged after the inner cleanup defers. Keep the
     # phase timestamps together by attempt, even when readers interleave.
     active = {}
     failures = []
+    slowest = {}
+    sequence = ("acquire", "pinned", "execute", "executed", "release", "released")
     pattern = re.compile(
         r"statement_phase id=(\d{1,20}) phase=(acquire|pinned|execute|executed|release|released|failed) shard=0 elapsed_ms=(\d{1,12})"
     )
@@ -130,8 +132,28 @@ def failed_statement_attempts(lines, duration_ms):
             continue
         ident, phase, value = match.groups()
         elapsed = int(value)
-        if phase == "released" or elapsed > duration_ms:
+        if elapsed > duration_ms:
             active.pop(ident, None)
+        elif phase == "released":
+            attempt = active.pop(ident, None)
+            if (
+                attempt is None
+                or tuple(attempt) != sequence[:-1]
+                or elapsed < attempt["release"]
+            ):
+                continue
+            # Preserve the paired decomposition of the slowest successful
+            # statement. Independent phase maxima may come from other reads.
+            total = elapsed - attempt["acquire"]
+            if not slowest or total > slowest["total"]:
+                slowest = {
+                    "total": total,
+                    "acquisition": attempt["pinned"] - attempt["acquire"],
+                    "handoff": attempt["execute"] - attempt["pinned"],
+                    "execution": attempt["executed"] - attempt["execute"],
+                    "post_execution": attempt["release"] - attempt["executed"],
+                    "cleanup": elapsed - attempt["release"],
+                }
         elif phase == "acquire":
             if ident in active:
                 active[ident] = None
@@ -142,11 +164,9 @@ def failed_statement_attempts(lines, duration_ms):
                 active[ident] = None
                 continue
             attempt[phase] = elapsed
-            if phase == "failed":
+            if phase == "failed" and len(failures) < 16:
                 failures.append(attempt.copy())
-                if len(failures) == 16:
-                    break
-    return failures
+    return failures, slowest
 
 
 def test_failed_statement_attempts_keep_interleaved_readers_separate():
@@ -167,7 +187,20 @@ def test_failed_statement_attempts_keep_interleaved_readers_separate():
         event(4, "acquire", 0),
         event(4, "failed", 7000),
     ]
-    assert failed_statement_attempts(lines, 6000) == [
+    phases = ("acquire", "pinned", "execute", "executed", "release", "released")
+    for ident, times in [
+        (5, [1, 50, 51, 52, 55, 58]),
+        (6, [2, 3, 5, 80, 83, 87]),
+        (7, [0, 20, 30, 40, 500, 499]),
+    ]:
+        lines.extend(
+            event(ident, phase, ms) for phase, ms in zip(phases, times, strict=True)
+        )
+    failures, slowest = statement_attempts(lines, 6000)
+    assert slowest == dict(
+        total=85, acquisition=1, handoff=2, execution=75, post_execution=3, cleanup=4
+    )
+    assert failures == [
         {"acquire": 1, "failed": 5010},
         {
             "acquire": 0,
@@ -200,9 +233,11 @@ def read_profiles(path, start, end, duration_ms):
         bins, worst[name] = parser(lines(), trace_duration_ms=duration_ms)
         profiles.update({f"{name}_{k}": v for k, v in bins.items()})
     profiles.update(statement_phase_bins(lines(), trace_duration_ms=duration_ms))
+    failed, completed = statement_attempts(lines(), duration_ms)
     return {
         "slowest": worst,
-        "failed_attempts_ms": failed_statement_attempts(lines(), duration_ms),
+        "failed_attempts_ms": failed,
+        "slowest_completed_ms": completed,
         "alignment_repins": alignment_counts(lines()),
         "milliseconds": {
             k: dict(

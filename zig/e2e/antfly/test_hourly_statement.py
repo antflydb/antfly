@@ -484,7 +484,7 @@ def print_admission_failure(logs):
     admission = re.findall(
         r"statement admission expired err=\w+ local=\w+ shards=\d+ "
         r"attempts=\d+ busy_captures=\d+ (?:window_retries=\d+ )?"
-        r"projection_retries=\d+ elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+"
+        r"(?:projection_retries=\d+ )?elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+"
         r"(?: phase=\w+ group=\d+ last_busy_group=\d+ busy_by_phase=[{0-9, }]+"
         r"(?:failed_by_phase=[{0-9, }]+installing=\d+)?"
         r"(?: capture_failures=[{0-9, }]+alignment_repins=\d+)?"
@@ -511,8 +511,9 @@ def test_admission_diagnostic_preserves_only_known_fields(capsys):
             f"group=3 last_busy_group=0 busy_by_phase={{ 0, 0 }} {extra}"
             "waiting_group=0 lower=0 upper=0 lag=0"
         )
-        print_admission_failure("warning: " + line + " payload=excluded")
-        assert capsys.readouterr().out.strip() == line
+        for diagnostic in (line, line.replace("projection_retries=0 ", "")):
+            print_admission_failure("warning: " + diagnostic + " payload=excluded")
+            assert capsys.readouterr().out.strip() == diagnostic
 
 
 def allocated_kib(root):
@@ -711,6 +712,18 @@ def test_slow_storage_turns_separate_projection_and_native():
     ) == {"projection": (2, 501), "native": (1, 701)}
 
 
+def test_recovery_trace_counts_only_known_stages():
+    assert admission_wait_counts(
+        [
+            "statement_recovery phase=aborted stage=driver_busy error=ReadUnavailable",
+            "statement_recovery phase=committed stage=destination error=ReadUnavailable",
+            "statement_recovery phase=aborted stage=driver_busy error=NotLeader",
+            "statement_recovery phase=committed stage=private error=ReadUnavailable",
+            "statement_recovery phase=committed stage=resolve error=ReadUnavailable extra",
+        ]
+    ) == {"recovery_stage_driver_busy": 1, "recovery_stage_destination": 1}
+
+
 def admission_wait_counts(lines):
     """Keep only bounded categories from the local fixture after timing."""
     counts = Counter()
@@ -732,6 +745,16 @@ def admission_wait_counts(lines):
                 counts["apply_budget_below_ms"] += 1
             if " backlog_available=false" in line:
                 counts["apply_backlog_unavailable"] += 1
+        if line.startswith("statement_recovery "):
+            stage = re.fullmatch(
+                r"statement_recovery phase=(?:begun|prepared|committed|aborted) "
+                r"stage=(hint|initial_proof|route|descriptor|binding|continuation|driver_busy|"
+                r"completed_prefix|leader_term|coordinator|participant|destination|resolve|"
+                r"seal|retire|purge|abort) error=ReadUnavailable",
+                line.rstrip("\r\n"),
+            )
+            if stage:
+                counts["recovery_stage_" + stage[1]] += 1
         if "operation=TimelineRecoveryJob.run err=ReadUnavailable" in line:
             counts["recovery_read_unavailable"] += 1
         if "transaction participant acknowledgement deferred " in line:
@@ -1061,26 +1084,50 @@ def acquisition_profile(lines, *, trace_duration_ms):
     fields = (
         "attempts total_us route admit fence pin validate visibility replay".split()
     )
+    waits = ["capture_wait", "alignment_wait"]
     pattern = re.compile(
-        "statement_acquire " + " ".join(rf"{key}=(\d+)" for key in fields)
+        "statement_acquire "
+        + " ".join(rf"{key}=(\d{{1,20}})" for key in fields)
+        + r"(?: capture_wait=(\d{1,20}) alignment_wait=(\d{1,20}))?"
     )
-    bins = {key: Counter() for key in [*fields[2:], "outside"]}
+    bins = {key: Counter() for key in [*fields[2:], *waits, "outside"]}
     worst = {}
     for line in lines:
         match = pattern.fullmatch(line.rstrip("\r\n"))
         if not match:
             continue
-        sample = dict(zip(fields, map(int, match.groups()), strict=True))
+        sample = {
+            key: int(value)
+            for key, value in zip(fields + waits, match.groups(), strict=True)
+            if value is not None
+        }
         total = sample["total_us"]
-        outside = total - sum(sample[key] for key in fields[2:])
+        outside = total - sum(sample.get(key, 0) for key in fields[2:] + waits)
         if outside < 0 or total > trace_duration_ms * 1000:
             continue
         sample["outside"] = outside
         for key in bins:
-            bins[key][(sample[key] + 999) // 1000] += 1
+            if key in sample:
+                bins[key][(sample[key] + 999) // 1000] += 1
         if not worst or total > worst["total_us"]:
             worst = sample
     return bins, worst
+
+
+def test_acquisition_profile_separates_backoff_from_work():
+    line = "statement_acquire attempts=1 total_us=5000 route=0 admit=0 fence=120 pin=0 validate=0 visibility=30 replay=0"
+    bins, worst = acquisition_profile(
+        [
+            line + " capture_wait=2000 alignment_wait=2500",
+            line + " capture_wait=2000 alignment_wait=3000",
+            line.replace("5000", "1000"),
+        ],
+        trace_duration_ms=10,
+    )
+    assert bins["capture_wait"] == {2: 1}
+    assert bins["alignment_wait"] == {3: 1}
+    assert bins["fence"] == {1: 2}
+    assert worst["outside"] == 350
 
 
 def test_acquisition_profile_keeps_worst_request_together():

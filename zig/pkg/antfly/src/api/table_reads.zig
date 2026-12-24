@@ -3897,12 +3897,7 @@ pub const ProvisionedTableReadSource = struct {
         defer prepared.statement_admission_ns = null;
         prepared.replay_budget = budget;
         defer prepared.replay_budget = null;
-        // Reserve at least half the admission interval for execution.
-        // A single distributed capture can exceed a fixed local replay
-        // interval. Bound both elapsed time and reacquisition work.
         const start = platform_time.monotonicNs();
-        const prefer_until = start +| (deadline -| start) / 2;
-        var projection_retries: u8 = 0;
         var busy_captures: usize = 0;
         var turn = CaptureQueue.Turn{ .table = table };
         // Only a legacy physical cut needs a table-wide quiescent gap.
@@ -3917,7 +3912,7 @@ pub const ProvisionedTableReadSource = struct {
         defer if (profile) {
             std.debug.print("statement_alignment repins={d} failures={any}\n", .{ turn.alignment_repins, turn.capture_failures });
             const ns = turn.phase_ns;
-            std.debug.print("statement_acquire attempts={d} total_us={d} route={d} admit={d} fence={d} pin={d} validate={d} visibility={d} replay={d}\n", .{ attempts, (platform_time.monotonicNs() -| start) / 1000, ns[0] / 1000, ns[1] / 1000, ns[2] / 1000, ns[3] / 1000, ns[4] / 1000, ns[5] / 1000, ns[6] / 1000 });
+            std.debug.print("statement_acquire attempts={d} total_us={d} route={d} admit={d} fence={d} pin={d} validate={d} visibility={d} replay={d} capture_wait={d} alignment_wait={d}\n", .{ attempts, (platform_time.monotonicNs() -| start) / 1000, ns[0] / 1000, ns[1] / 1000, ns[2] / 1000, ns[3] / 1000, ns[4] / 1000, ns[5] / 1000, ns[6] / 1000, turn.capture_wait_ns / 1000, turn.alignment_wait_ns / 1000 });
         };
         var last_retry: ?anyerror = null;
         // Backpressure alone omits proof displacement and partial installation.
@@ -3926,7 +3921,7 @@ pub const ProvisionedTableReadSource = struct {
         var installing_attempts: usize = 0;
         errdefer {
             if (platform_time.monotonicNs() >= deadline)
-                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} window_retries={d} projection_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any} failed_by_phase={any} installing={d} capture_failures={any} alignment_repins={d} interval_repins={d} fence_misses={d} unavailable={d} waiting_group={d} lower={d} upper={d} lag={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, turn.window_retries, projection_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts, failed_phases, installing_attempts, turn.capture_failures, turn.alignment_repins, turn.interval_repins, turn.fence_misses, turn.prefix_misses, turn.waiting_group, turn.waiting_lower, turn.waiting_upper, turn.waiting_lag });
+                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} window_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any} failed_by_phase={any} installing={d} capture_failures={any} alignment_repins={d} interval_repins={d} fence_misses={d} unavailable={d} waiting_group={d} lower={d} upper={d} lag={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, turn.window_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts, failed_phases, installing_attempts, turn.capture_failures, turn.alignment_repins, turn.interval_repins, turn.fence_misses, turn.prefix_misses, turn.waiting_group, turn.waiting_lower, turn.waiting_upper, turn.waiting_lag });
         }
         defer turn.leave();
         var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
@@ -4012,32 +4007,15 @@ pub const ProvisionedTableReadSource = struct {
                 continue;
             };
             turn.stopPhase();
-            const cohort = if (local) &candidate.pins else &candidate;
-            const now = platform_time.monotonicNs();
-            if (now >= deadline) {
+            if (platform_time.monotonicNs() >= deadline) {
                 candidate.deinit();
                 try checkQueryDeadline(req);
                 return error.Timeout;
             }
-            admission_error = error.Timeout;
-            // Once capture has contended, keep the admitted exact cut.
-            // Giving it up to prefer a projection can starve a valid scan.
-            if (busy_captures != 0 or turn.window_retries != 0 or now >= prefer_until or projection_retries >= 8 or !cohort.projectionPending()) return candidate;
-            last_retry = null;
-            projection_retries += 1;
-            // No projection has executed yet. Drop all readers and owners
-            // before waiting. A final admission may still use its own exact
-            // scan, without mixing partials or reopening after execution.
-            candidate.deinit();
-            if (!local) {
-                if (self.join_statement) |binding| binding.reset();
-            }
-            prepared.releaseActivity();
-            budget.sleepNs(@min(delay, prefer_until - now)) catch |err| {
-                try checkQueryDeadline(req);
-                return if (err == error.CatalogRoutingSnapshotTimeout) error.Timeout else err;
-            };
-            delay = @min(delay * 2, 25 * std.time.ns_per_ms);
+            // Coverage is an execution choice. A lagging accelerator must
+            // never discard a valid statement and force new admission.
+            // The reducer can use exact rows on these same pins.
+            return candidate;
         }
     }
 
@@ -12413,6 +12391,28 @@ fn pinnedExactHistograms(a: std.mem.Allocator, req: db_mod.types.SearchRequest, 
     return parts;
 }
 
+// A missing accelerator on one owner does not invalidate its neighbors.
+// Run contiguous uncovered ranges through the same bounded native fanout.
+// Never copy a pin or start a second statement. If the route lacks range
+// proofs, the single all-owner pushdown retains its ordered-key check.
+fn exactHistogramCoverage(a: std.mem.Allocator, req: db_mod.types.SearchRequest, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, io_impl: ?FanoutIo, covered: bool) ![]?PinnedHistogram {
+    const parts = try a.alloc(?PinnedHistogram, readers.len);
+    @memset(parts, null);
+    var first: usize = 0;
+    while (first < readers.len) {
+        if (covered and readers[first].proof.projection_ready == true) {
+            first += 1;
+            continue;
+        }
+        var end = first + 1;
+        while (end < readers.len and (!covered or readers[end].proof.projection_ready != true)) end += 1;
+        const run = try pinnedExactHistograms(a, req, readers[first..end], transfer, io_impl);
+        for (parts[first..end], run) |*dest, part| dest.* = part;
+        first = end;
+    }
+    return parts;
+}
+
 /// Both passes borrow the same cohort. Never re-open an owner to fold
 /// partials against a possibly different catalog or policy generation.
 fn reducePinnedTemporal(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, ids: []const u64, readers: anytype, transfer: *local_query_contract.TemporalTransferBudget, out: *query_api.QueryResponseMeta) !db_mod.types.SearchResult {
@@ -12513,11 +12513,15 @@ fn scanPinnedHistograms(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mo
     var have_scan = false;
     var allow_covered = partitioned and (std.mem.eql(u8, reason orelse "", "scan_stale_temporal_index") or
         std.mem.eql(u8, reason orelse "", "scan_temporal_index_not_ready"));
+    for (readers) |entry| if (entry.proof.range_digest == null) {
+        allow_covered = false;
+        break;
+    };
     var reduction = std.heap.ArenaAllocator.init(scratch);
     defer reduction.deinit();
-    const pushed: ?[]PinnedHistogram = if (!allow_covered and (@TypeOf(readers[0].value) == RoutedRankedPin or @hasDecl(@TypeOf(readers[0].value), "exactHistograms"))) blk: {
+    const pushed: ?[]?PinnedHistogram = if (@TypeOf(readers[0].value) == RoutedRankedPin or @hasDecl(@TypeOf(readers[0].value), "exactHistograms")) blk: {
         const start = if (comptime trace_statement_phases) platform_time.monotonicNs() else 0;
-        const parts = pinnedExactHistograms(reduction.allocator(), req, readers, transfer, io_impl) catch |err| switch (err) {
+        const parts = exactHistogramCoverage(reduction.allocator(), req, readers, transfer, io_impl, allow_covered) catch |err| switch (err) {
             error.StatementScanRequired, error.StatementTransferLimit => break :blk null,
             else => return err,
         };
@@ -12534,11 +12538,11 @@ fn scanPinnedHistograms(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mo
     for (readers, ids, 0..) |*entry, id, i| {
         try checkQueryDeadline(req);
         const pin = &entry.value;
-        if (pushed) |parts| {
-            const part = parts[i];
+        if (if (pushed) |parts| parts[i] else null) |part| {
             if (part.total > requested_limit - result.total_hits) return error.QueryCandidateBudgetExceeded;
             result.total_hits += part.total;
-            if (i == 0) {
+            if (!have_scan) {
+                have_scan = true;
                 if (part.projection) |projection| result.read_projection = try alloc.dupe(u8, projection);
             } else if (!std.mem.eql(u8, part.projection orelse "", result.read_projection orelse "")) return error.CatalogGenerationChanged;
             identities[i] = pin.identity();
@@ -12639,7 +12643,7 @@ fn scanPinnedHistograms(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mo
             // contain rows missing this field. Count hits separately.
             if (partitioned and mass != count) return error.InvalidRemoteResponse;
         }
-        if (i == 0) {
+        if (meta.aggregation_results.len == 0) {
             meta.aggregation_results = partial.aggregation_results;
             partial.aggregation_results = &.{};
         }
@@ -36209,6 +36213,12 @@ fn implementationTests() type {
                     return acquireWithBudget(source, a, shard, remote_first, frontier, null);
                 }
                 pub fn acquireWithBudget(source: *ProvisionedTableReadSource, a: std.mem.Allocator, shard: db_mod.types.SearchRequest, remote_first: bool, frontier: ?*@import("search_cohort.zig").Frontier, budget: ?table_catalog.RoutingBudget) !@import("search_cohort.zig").Cohort(RoutedRankedPin) {
+                    return capturePair(source, a, shard, remote_first, frontier, budget, false);
+                }
+                pub fn admitHistogram(source: *ProvisionedTableReadSource, a: std.mem.Allocator, shard: db_mod.types.SearchRequest) !Pins {
+                    return capturePair(source, a, shard, false, null, null, true);
+                }
+                fn capturePair(source: *ProvisionedTableReadSource, a: std.mem.Allocator, shard: db_mod.types.SearchRequest, remote_first: bool, frontier: ?*@import("search_cohort.zig").Frontier, budget: ?table_catalog.RoutingBudget, comptime admit: bool) !Pins {
                     var ids = if (remote_first) [_]u64{ 34, 21 } else [_]u64{ 21, 34 };
                     var routes: [2]table_catalog.CatalogGroupRoute = undefined;
                     for (&routes, ids) |*route, id| route.* = .{ .group_id = id, .range_id = id, .identity_namespace = .{ .table_id = 7, .shard_id = id, .range_id = id } };
@@ -36224,12 +36234,46 @@ fn implementationTests() type {
                         .activity = null,
                         .full_ranked_span = true,
                     };
+                    if (admit) {
+                        const left = metadata_table_manager.RangeRecord{ .table_id = 7, .group_id = 21, .range_id = 21, .start_key = "", .end_key = "m" };
+                        const right = metadata_table_manager.RangeRecord{ .table_id = 7, .group_id = 34, .range_id = 34, .start_key = "m" };
+                        return source.acquireStatement(false, &.{ &left, &right }, a, "docs", &span, shard, &.{}, null, .stale);
+                    }
                     span.ranked_frontier = frontier;
                     span.replay_budget = budget;
                     return source.acquireOwnerRankedCohort(a, "docs", &span, shard, .stale);
                 }
             };
             try @import("local_search_cohort_test.zig").rankedAggregation(Owner);
+        }
+
+        test "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" {
+            const Pin = struct {
+                scans: usize = 0,
+                key: []const u8,
+
+                pub fn temporalReduce(self: *@This(), a: std.mem.Allocator, body: ?[]const u8) ![]u8 {
+                    if (body == null) return error.UnexpectedAccelerator;
+                    self.scans += 1;
+                    return std.json.Stringify.valueAlloc(a, .{ .total = 1, .first_hex = self.key, .last_hex = self.key, .projection = null, .histograms = .{.{.{ .instant = 0, .count = 1 }}} }, .{});
+                }
+            };
+            const Reader = struct { value: Pin, proof: struct { projection_ready: ?bool } };
+            var readers: [5]Reader = undefined;
+            for (&readers, [_][]const u8{ "01", "02", "03", "04", "05" }, [_]?bool{ true, false, null, true, false }) |*reader, key, ready|
+                reader.* = .{ .value = .{ .key = key }, .proof = .{ .projection_ready = ready } };
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var transfer = local_query_contract.TemporalTransferBudget{ .remaining_cells = 3 };
+            const parts = try exactHistogramCoverage(arena.allocator(), .{}, &readers, &transfer, null, true);
+            for (readers, parts) |reader, part| {
+                const scan = reader.proof.projection_ready != true;
+                try std.testing.expectEqual(@as(usize, @intFromBool(scan)), reader.value.scans);
+                try std.testing.expectEqual(scan, part != null);
+                if (part) |value| try std.testing.expectEqualStrings(reader.value.key, value.first_hex);
+            }
+            try std.testing.expectEqual(0, transfer.remaining_cells);
+            try std.testing.expectError(error.StatementTransferLimit, exactHistogramCoverage(arena.allocator(), .{}, &readers, &transfer, null, true));
         }
 
         test "aggregation completeness over pinned ranked rows binds one authoritative policy per descriptor batch" {

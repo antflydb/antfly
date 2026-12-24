@@ -8269,6 +8269,17 @@ pub const DataServer = struct {
         decision: @import("kernel_owner_abi").StatementParticipantResult,
         retry_cut: u64,
 
+        stage: Stage = .hint,
+
+        // A failed observation may be retried by the next durable scan.
+        // Keep the stage of the final failure without logging the table,
+        // transaction, owner or request. This never controls retry policy.
+        const Stage = enum { hint, initial_proof, route, descriptor, binding, continuation, driver_busy, completed_prefix, leader_term, coordinator, participant, destination, resolve, seal, retire, purge, abort };
+
+        fn mark(job: *@This(), stage: Stage) void {
+            if (trace_statement_rounds or @import("builtin").is_test) job.stage = stage;
+        }
+
         fn release(ptr: *anyopaque) void {
             const job: *@This() = @ptrCast(@alignCast(ptr));
             const server = job.server;
@@ -8279,6 +8290,15 @@ pub const DataServer = struct {
 
         fn run(ptr: *anyopaque) !void {
             const job: *@This() = @ptrCast(@alignCast(ptr));
+            job.recover() catch |err| {
+                if (comptime trace_statement_rounds) {
+                    std.debug.print("statement_recovery phase={s} stage={s} error={s}\n", .{ @tagName(job.decision.phase), @tagName(job.stage), @errorName(err) });
+                }
+                return err;
+            };
+        }
+
+        fn recover(job: *@This()) !void {
             const server = job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             const deadline = @import("statement_recovery.zig").operationDeadline(platform_time.monotonicNs());
@@ -8287,6 +8307,7 @@ pub const DataServer = struct {
             // Probe the mounted prefix before contending for the catalog and
             // descriptor. No lease is held while waiting. The recovery driver
             // checks continuation again before any read or proposal.
+            job.mark(.initial_proof);
             var budget = ObservationBudget{ .deadline = deadline };
             const proof = while (true) {
                 break captureFrozenReadProof(server, group) catch |err| {
@@ -8294,13 +8315,16 @@ pub const DataServer = struct {
                     continue;
                 };
             };
+            job.mark(.route);
             const fence = try server.statementGroupFence(server.alloc, job.table, group, deadline);
             const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
             if (!std.meta.eql(job.lineage, timeline.lineage)) return error.InvalidTimelineOwner;
             const owner = server.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
             const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
+            job.mark(.descriptor);
             var desc = try owner.loadDescriptorWithDeadline(server.alloc, group, job.table, until);
             defer desc.deinit(server.alloc);
+            job.mark(.binding);
             const binding = try owner.statementVerifier(group, job.table, desc, deadline).statementBinding();
             if (!std.meta.eql(binding.domain() orelse return error.InvalidTimelineOwner, job.incarnation)) return error.InvalidTimelineOwner;
             var driver = TimelineRecoveryDriver{
@@ -8315,6 +8339,7 @@ pub const DataServer = struct {
                 const now = limits.clock.nowRealtimeNs();
                 try recovery.requireExpired(job.decision, try driver.coordinator(), now, limits.cutoff_ns);
                 try driver.check();
+                job.mark(.abort);
                 if (proof.quepaxa != null) {
                     const mounted = try driver.coordinatorMount();
                     return server.submitMountedStatementBatch(mounted, server.alloc, fence, job.table, .{
@@ -8400,12 +8425,15 @@ pub const DataServer = struct {
         }
 
         fn check(self: *@This()) !void {
+            const original = self.job.stage;
             var budget = ObservationBudget{ .deadline = self.peers.deadline };
             while (true) {
-                return self.checkOnce() catch |err| {
+                self.checkOnce() catch |err| {
                     try self.job.server.waitForStatementObservation(&budget, err);
                     continue;
                 };
+                self.job.mark(original);
+                return;
             }
         }
 
@@ -8418,6 +8446,8 @@ pub const DataServer = struct {
         }
 
         fn checkOnce(self: *@This()) !void {
+            const original = self.job.stage;
+            self.job.mark(.continuation);
             const server = self.job.server;
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
             if (platform_time.monotonicNs() >= self.peers.deadline) return error.Timeout;
@@ -8430,23 +8460,32 @@ pub const DataServer = struct {
                 const mounted = try self.coordinatorMount();
                 try mounted.readSafetyBarrier().validateRetainedProof(self.job.decision.groups[0], self.proof, self.peers.deadline, .fromAtomic(&server.background_jobs_shutdown));
                 if (mounted != try self.coordinatorMount()) return error.SqlRelationOwnerChanged;
+                self.job.mark(original);
                 return;
             }
-            if (!server.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+            if (!server.data_raft_mutex.tryLock()) {
+                self.job.mark(.driver_busy);
+                return error.ReadUnavailable;
+            }
             defer server.data_raft_mutex.unlock();
             // A prior send can itself have advanced the coordinator log.
             // Only the maintenance cursor may follow that progress. Each
             // subsequent proposal independently reacquires its exact gate.
             const group = self.job.decision.groups[0];
+            self.job.mark(.completed_prefix);
             const current = try server.captureFrozenReadProofLocked(group);
+            self.job.mark(.continuation);
             try @import("statement_recovery.zig").checkContinuation(self.proof, current);
             const host = server.data_raft.?.host.http_host.host;
+            self.job.mark(.leader_term);
             if (try host.raftTermAt(group, current.applied_index) != current.term) return error.ReadUnavailable;
             self.proof = current;
+            self.job.mark(original);
         }
 
         pub fn coordinator(self: *@This()) !@import("statement_entry.zig").ParticipantProbe {
             try self.beginOperation();
+            self.job.mark(.coordinator);
             var budget = ObservationBudget{ .deadline = self.peers.deadline };
             const result = while (true) {
                 break readStatementParticipant(self.job.server, self.peers.alloc, self.job.decision.groups[0], self.job.table, self.job.id, self.peers.fence, self.peers.deadline) catch |err| {
@@ -8459,6 +8498,7 @@ pub const DataServer = struct {
         }
 
         pub fn read(self: *@This(), group: u64) !@import("statement_entry.zig").ParticipantProbe {
+            self.job.mark(.participant);
             const result = try self.peers.read(group, self.job.id);
             try self.check();
             return result;
@@ -8467,6 +8507,7 @@ pub const DataServer = struct {
         pub fn send(self: *@This(), group: u64, action: @import("statement_recovery.zig").Action) !void {
             try self.beginOperation();
             const job = self.job;
+            job.mark(.destination);
             const dest = try job.server.statementGroupFence(self.peers.alloc, job.table, group, self.peers.deadline);
             if (dest.table_id != self.peers.fence.table_id or dest.topology_epoch != self.peers.fence.topology_epoch or
                 !std.meta.eql(dest.statement_timeline, self.peers.fence.statement_timeline) or !std.meta.eql(dest.metadata_incarnation, self.peers.fence.metadata_incarnation))
@@ -8476,6 +8517,12 @@ pub const DataServer = struct {
             const alloc = arena.allocator();
             const result = job.decision;
             const committed = result.phase == .committed;
+            job.mark(switch (action) {
+                .resolve => .resolve,
+                .seal => .seal,
+                .retire => .retire,
+                .purge => .purge,
+            });
             // A co-located leader can finish a follower directly without
             // crossing the qualification fixture's HTTP fault proxy. Decline
             // only a recovery delivery before proposing it. Never park a
@@ -21919,7 +21966,10 @@ pub const DataServer = struct {
         if (!try statementLock(&self.data_raft_mutex, deadline_ns)) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
-        _ = try self.statementBarrierLocked(group_id, sample);
+        const completed = try self.statementBarrierLocked(group_id, sample);
+        // Exact Raft position alone cannot detect a local catalog swap
+        // while the owner observed the participant.
+        try @import("statement_recovery.zig").checkParticipantCatalog(sample, completed);
         return result;
     }
 
@@ -54474,6 +54524,7 @@ fn consumerTests() type {
             try std.testing.expect(server.data_raft_mutex.tryLock());
             defer server.data_raft_mutex.unlock();
             try std.testing.expectError(error.ReadUnavailable, DataServer.TimelineRecoveryJob.run(&job));
+            try std.testing.expectEqual(DataServer.TimelineRecoveryJob.Stage.initial_proof, job.stage);
         }
 
         test "data raft read safety barrier frozen proof never waits for apply owner" {

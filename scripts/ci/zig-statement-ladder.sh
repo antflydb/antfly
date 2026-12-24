@@ -99,6 +99,7 @@ for required in \
     "recovers a completed cursor without another callback" \
     "restarts every completion phase from durable state" \
     "aligns sparse logical windows in bounded waves" \
+    "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" \
     "joins physical windows before interval validation" \
     "cold coordinator rejects a partial batch and recovers one instant" \
     "QuePaxa routed rows survive a linked owner restart" \

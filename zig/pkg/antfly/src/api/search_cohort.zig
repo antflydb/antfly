@@ -406,6 +406,12 @@ pub const CaptureQueue = struct {
         phase_start: ?u64 = null,
         phase_ns: [@typeInfo(Phase).@"enum".field_names.len]u64 = @splat(0),
 
+        // Critical-path time spent backing off is neither storage
+        // service time nor proof validation. Preserve the last phase
+        // for re-admission and error classification across a sleep.
+        capture_wait_ns: u64 = 0,
+        alignment_wait_ns: u64 = 0,
+
         pub fn stopPhase(self: *Turn) void {
             if (self.phase_start) |start| self.phase_ns[@backingInt(self.phase)] +|= time.monotonicNs() -| start;
             self.phase_start = null;
@@ -645,7 +651,7 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         turn: CaptureQueue.Turn = .{},
         failure: ?anyerror = null,
         ready: bool = false,
-        elapsed: u64 = 0,
+        finished: u64 = 0,
 
         fn run(slot: *@This(), part: Participant(Pin), dest: *Reader(Pin), config: Options, a: std.mem.Allocator, profile: bool) void {
             var local = config;
@@ -654,7 +660,7 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
             if (profile) slot.turn.phase_start = start;
             defer if (profile) {
                 slot.turn.stopPhase();
-                slot.elapsed = time.monotonicNs() -| start;
+                slot.finished = time.monotonicNs();
             };
             slot.turn.enter(.admit, part.group_id);
             slot.capture(part, dest, local, a) catch |err| {
@@ -693,9 +699,9 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         };
         // A failed join takes precedence regardless of sibling order.
         var priority: u8 = if (failure == null) 0 else std.math.maxInt(u8);
-        var longest: usize = 0;
+        var last_finished: usize = 0;
         for (slots, start..) |*slot, i| {
-            if (slot.elapsed > slots[longest].elapsed) longest = i - start;
+            if (slot.finished > slots[last_finished].finished) last_finished = i - start;
             if (opts.capture_turn) |turn| {
                 turn.window_retries +|= slot.turn.window_retries;
                 for (&turn.capture_failures, slot.turn.capture_failures) |*sum, n| sum.* +|= n;
@@ -713,11 +719,15 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
                 if (opts.capture_turn) |turn| turn.enter(slot.turn.phase, slot.turn.group);
             }
         }
-        // Charge only the critical worker in each window. Scheduling and
-        // join overhead are visible as residual acquisition time.
-        if (profile) for (&opts.capture_turn.?.phase_ns, slots[longest].turn.phase_ns) |*ns, value| {
-            ns.* +|= value;
-        };
+        // Follow the worker that actually completed the wave, including
+        // a late start. Dispatch and join overhead remain residual time.
+        if (profile) {
+            const turn = opts.capture_turn.?;
+            const last = &slots[last_finished].turn;
+            for (&turn.phase_ns, last.phase_ns) |*ns, value| ns.* +|= value;
+            turn.capture_wait_ns +|= last.capture_wait_ns;
+            turn.alignment_wait_ns +|= last.alignment_wait_ns;
+        }
         if (failure) |err| return err;
         for (readers[start..end]) |*entry| {
             if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
@@ -751,6 +761,20 @@ pub const Options = struct {
     schema_version: ?u32 = null,
     deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
+
+    fn sleep(self: Options, budget: RoutingBudget, duration: u64, comptime kind: enum { capture, alignment }) !void {
+        const turn = self.capture_turn orelse return budget.sleepNs(duration);
+        if (turn.phase_start == null) return budget.sleepNs(duration);
+        turn.stopPhase();
+        const start = time.monotonicNs();
+        defer {
+            const end = time.monotonicNs();
+            const counter = if (kind == .capture) &turn.capture_wait_ns else &turn.alignment_wait_ns;
+            counter.* +|= end -| start;
+            turn.phase_start = end;
+        }
+        try budget.sleepNs(duration);
+    }
 
     fn checkDomain(self: Options) !void {
         const id = self.metadata_incarnation orelse return;
@@ -855,17 +879,6 @@ pub fn Cohort(comptime Pin: type) type {
         revision_domain: ?[16]u8 = null,
         catalog_timeline: bool = false,
         read_time: ?visibility_clock.Time = null,
-        /// A partial accelerator cannot answer the statement. Wait only
-        /// when every range has a candidate and some are still replaying.
-        pub fn projectionPending(self: *const @This()) bool {
-            var pending = false;
-            for (self.readers) |entry| {
-                const ready = entry.proof.projection_ready orelse return false;
-                pending = pending or !ready;
-            }
-            return pending;
-        }
-
         /// Every phase must see the entire original cover exactly once.
         /// Validate it once before scoring, then use positional lookups.
         pub fn orderedReaders(self: *@This(), groups: []const u64) ![]Reader(Pin) {
@@ -1263,7 +1276,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
                 if (!recapture or retries == 8) return error.Backpressured;
                 batch.release();
                 try opts.check();
-                try opts.replay_budget.?.sleepNs(std.time.ns_per_ms);
+                try opts.sleep(opts.replay_budget.?, std.time.ns_per_ms, .capture);
                 retries += 1;
                 continue :capture;
             }
@@ -1385,7 +1398,7 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
             if (attempt == 11 or (!remount and err != error.ReadUnavailable and err != error.Backpressured)) return err;
             if (budget.deadline_ns) |end| if (end -| budget.nowNs() <= delay) return err;
             if (opts.deadline_ns) |end| if (end -| time.monotonicNs() <= delay) return err;
-            try budget.sleepNs(delay);
+            try opts.sleep(budget, delay, .capture);
             delay = @min(8 * std.time.ns_per_ms, delay * 2);
             try opts.check();
             try budget.checkpoint();
@@ -1452,7 +1465,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         var wait = delay;
         if (budget.deadline_ns) |end| wait = @min(wait, end -| budget.nowNs());
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
-        if (wait != 0) try budget.sleepNs(wait);
+        if (wait != 0) try opts.sleep(budget, wait, .alignment);
         try opts.check();
         delay = @min(delay * 2, 25 * std.time.ns_per_ms);
         // commonInstant validated every window before this pass. Empty
@@ -1522,7 +1535,7 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         var wait = delay;
         if (budget.deadline_ns) |end| wait = @min(wait, end -| budget.nowNs());
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
-        if (wait > 0) try budget.sleepNs(wait);
+        if (wait > 0) try opts.sleep(budget, wait, .alignment);
         delay = @min(delay * 2, 25 * std.time.ns_per_ms);
         for (participants, readers) |part, *entry| {
             const original = entry.fenced orelse return error.CatalogGenerationChanged;
@@ -1972,14 +1985,17 @@ test "retained read client search cohort aligns sparse logical windows in bounde
         opts.required_lineage = @splat(1);
         opts.replay_budget = .init(null);
         opts.parallel = pool;
-        var turn: CaptureQueue.Turn = .{};
+        var turn: CaptureQueue.Turn = .{ .phase_start = time.monotonicNs() };
         opts.capture_turn = &turn;
         const result = acquireRouted(Fixture.Pin, a, &parts, &groups, opts);
+        turn.stopPhase();
         if (trial == 0) {
             var cohort = try result;
             defer cohort.deinit();
             try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
             try std.testing.expectEqual(3, turn.alignment_repins);
+            try std.testing.expect(turn.alignment_wait_ns > 0);
+            try std.testing.expectEqual(0, turn.capture_wait_ns);
             for (&states, 0..) |*state, i| {
                 try std.testing.expectEqual(@as(usize, if (i == 2) 2 else 1), state.admitted);
                 try std.testing.expectEqual(@as(usize, if (i % 2 == 0) 2 else 1), state.total_pins);
@@ -2337,20 +2353,6 @@ test "retained read client search cohort attributes a blocked fence after releas
     try std.testing.expectEqual(1, turn.conflicts[@backingInt(CaptureQueue.Turn.Phase.fence)]);
     try std.testing.expectEqual(0, state.held);
     try std.testing.expectEqual(0, state.pinned);
-}
-
-test "retained read client search cohort only waits for a recoverable projection" {
-    var state: Fixture = .{};
-    var left: Fixture.Owner = .{ .state = &state, .id = 1 };
-    var right: Fixture.Owner = .{ .state = &state, .id = 2 };
-    var cohort = try acquire(Fixture.Pin, std.testing.allocator, &.{ left.participant("", "m"), right.participant("m", null) }, Fixture.options);
-    defer cohort.deinit();
-    cohort.readers[0].proof.projection_ready = false;
-    try std.testing.expect(!cohort.projectionPending());
-    cohort.readers[1].proof.projection_ready = true;
-    try std.testing.expect(cohort.projectionPending());
-    cohort.readers[0].proof.projection_ready = true;
-    try std.testing.expect(!cohort.projectionPending());
 }
 
 test "retained read client search cohort rejects incomplete and duplicate routes before admission" {

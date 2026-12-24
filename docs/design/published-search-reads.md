@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1492 passed 592/592 optimized timeline reads across 200 replacements. Main returned seven mixed histograms. | Repeat after integration and verify revocation. |
-| No avoidable search failures | 1502 had one normal-query 504. 1504 passed 3,260 reads under competing builds. | Attribute the timeout and qualify on an isolated host. |
-| Bounded readers with writer progress | 1495 retired all 1,224 decisions. Peak combined RSS 1.64 GiB. Isolated write cost remains open. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | 1521 passed 5,844 reads across 1,200 replacements after integration. Upstream returned seven mixed histograms in 1492. | Verify optimized workload and revocation. |
+| No avoidable search failures | 1521 had zero public failures. 1502 returned a 504 and 1519 a QuePaxa 503. | Attribute both failures and repeat on an isolated host. |
+| Bounded readers with writer progress | 1521 retired 1,224 decisions and overlapped up to 11 commits with one scan. Peak combined RSS 2.32 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
@@ -612,6 +612,29 @@ never replay an unconfirmed mutation to collect more samples.
   cover even if only a sibling is mounted. A completed native return
   retains genesis and is eligible again. Existing plans can still roll
   back. Run 1449 passed 14 frontier and 3 placement cases.
+#### Mounted split qualification
+
+The 1520 split results cover Raft. QuePaxa orphan recovery exercises
+transaction delivery, independently of splitting. Keep mounted split
+nomination disabled until the following cases pass together.
+
+- [ ] Bind the complete parent cover in a versioned replicated command.
+  Validate canonical membership in the apply transaction. The planner's
+  derived indexes cannot substitute for that check. Include a Raft source,
+  mounted sibling and returned voter. Reject changed rosters and epochs.
+- [ ] Encode prepare, start and acknowledgment as ordered source control
+  on an exact mounted prefix. Require the current split work claim and
+  metadata grant, installed route, drained unsealed head and follower
+  preflight. Reconcile a lost chosen reply before considering a retry.
+- [ ] Pin source pages and deltas through the freeze. Authenticate each
+  owner's prefix in the same cover, then verify destination quorum,
+  incarnation, import boundary, successor and metadata publication.
+  A split reservation alone must never admit a hidden child. Recheck
+  eligibility after a later split, voter replacement and native return.
+- [ ] Replace the leader at each boundary. Require verified rollback
+  before publication and idempotent completion afterward. Reopen both
+  ranges and compare reads with the pre-split logical revision.
+
 - [ ] This preflight changes no replicated apply rules. Before admitting
   mounted splits require a versioned command and canonical apply-time
   parent membership check, authenticated application prefixes at each
@@ -1023,6 +1046,29 @@ and cannot be attributed to a specific wait from these runs.
 
 ### Distinguishing distributed admission from storage work
 
+- [x] Run 1525 passed 239 component tests in 15 suites with zero reported
+  leaks, including the shared transfer budget across uncovered histogram
+  ranges, sparse alignment and busy-driver recovery. The Python diagnostic
+  subset passed 56 checks with five skipped and 21 deselected. Run 1524
+  stopped before cluster startup because the host remained busy. The
+  optimized measurements below predate these changes. Rebuild before
+  attributing any performance effect to them.
+
+- [x] Run 1522 completed 84 optimized trace build steps on a4da22e69a.
+  In 1523 all 351 reads passed through 100 replacements on 12,000 rows
+  across 16 shards. Competing compilers disqualify the timing comparison.
+  Mean acquisition took 99.5 ms and execution 59.1 ms. The 235 ms slowest
+  acquisition included 105 ms of visibility work, 51 ms validating and
+  42 ms fencing in a single attempt. Mean materialized and exact fold
+  wall times were 25.4 and 41.4 ms. The respective synchronous worker CPU
+  means were 2.0 and 22.1 ms, rounded up per observation to milliseconds.
+  These worker clocks omit remote work and cannot identify scheduler waits.
+- [ ] On an isolated optimized cluster repeat the full 120,000-row workload.
+  Record the slowest complete statement's own acquisition, handoff,
+  execution, post-execution and cleanup alongside failures. These are
+  internal statement intervals. HTTP latency and individual fold CPU
+  measurements have distinct boundaries. Do not pair independent maxima.
+
 - [x] At 39080f9e4a run 1505 passed 76 cohort and boundary tests,
   run 1507 built the optimized trace server and run 1508 passed 22
   Python harness checks. The trace aggregates worker CPU per reduction
@@ -1101,7 +1147,10 @@ and policy lookup. This is insufficient to assign causality to the 504.
   was 1,960,720 KiB and disk usage was 756,796 KiB. A single run cannot
   establish a long-term retention bound.
 - [ ] Investigate the 24 background TimelineRecoveryJob ReadUnavailable
-  events. Activation logged TopologyChanged at visibility and hosted
+  events. In data log order 14 followed commit, eight followed seal and
+  two followed retirement before the next terminal marker. This records
+  temporal overlap only. The worker log lacks a matching decision ID.
+  Activation logged TopologyChanged at visibility and hosted
   attempt boundaries. No client error or read-index timeout was observed.
 - [ ] Repeat optimized controls after merging upstream. Count speed
   comparisons only for equivalent correct work on an uncontended host.
