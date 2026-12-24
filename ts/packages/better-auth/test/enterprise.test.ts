@@ -560,6 +560,176 @@ it("projects committed SCIM and verified SSO grants and fences revoked sessions"
   }
 }, 30000);
 
+it.each([
+  false,
+  true,
+])("delivers one revocation per committed account with preserved sessions %s", async (preserve) => {
+  const database = new DatabaseSync(":memory:");
+  const cache = new Map<string, string>();
+  let unavailable = false;
+  let generation = 1;
+  const revoked: string[] = [];
+  const owners = new Map<string, string>();
+  const bridge = antflyEnterprise({
+    origin: "https://native.example",
+    directory,
+    issuer,
+    audience,
+    organizationId: "org",
+    scope: "database",
+    isMember: async () => true,
+    sessionToken: secret(),
+    scim: { token: secret(), connectionId: "directory", groups: { engineering: [role] } },
+    fetch: async (input, init) => {
+      if (unavailable) return Response.json({}, { status: 503 });
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      const body =
+        req.method === "POST"
+          ? ((await req.json()) as { subject: string; change: { op: string; id: string } })
+          : undefined;
+      if (body?.change) {
+        expect(body.change.op).toBe("revoke_credentials");
+        revoked.push(body.change.id);
+        return Response.json({ revision: String(++generation), id: body.change.id });
+      }
+      const subject = url.searchParams.get("value") ?? body?.subject ?? "";
+      const user = { id: owners.get(subject), identity: { issuer, subject }, active: true };
+      return Response.json(
+        body
+          ? {
+              user,
+              credential_generation: String(generation),
+              directory_revision: String(generation),
+            }
+          : { revision: String(generation), items: [user] }
+      );
+    },
+  });
+  const options = {
+    database,
+    secret: secret(),
+    baseURL: issuer,
+    plugins: [bridge.plugin],
+    ...(preserve
+      ? {
+          secondaryStorage: {
+            get: async (key: string) => cache.get(key) ?? null,
+            getAndDelete: (key: string) => {
+              const value = cache.get(key);
+              cache.delete(key);
+              return value ?? null;
+            },
+            increment: (key: string) => {
+              const value = Number(cache.get(key) ?? 0) + 1;
+              cache.set(key, String(value));
+              return value;
+            },
+            set: async (key: string, value: string) => {
+              cache.set(key, value);
+            },
+            delete: async (key: string) => {
+              cache.delete(key);
+            },
+          },
+          session: { storeSessionInDatabase: true, preserveSessionInDatabase: true },
+        }
+      : {}),
+  };
+  try {
+    await (await getMigrations(options)).runMigrations();
+    const ctx = await betterAuth(options).$context;
+    const api = ctx.internalAdapter;
+    async function provision(name: string) {
+      const user = await api.createUser(
+        {
+          name,
+          email: `${name}@example.test`,
+          emailVerified: true,
+        },
+        { method: "admin" }
+      );
+      owners.set(user.id, randomBytes(16).toString("hex"));
+      return user.id;
+    }
+    const first = await provision("first");
+    const second = await provision("second");
+    const session = await api.createSession(first);
+    // Sliding expiration is a renewal, and must leave credentials intact.
+    await ctx.adapter.updateMany({
+      model: "session",
+      where: [
+        { field: "token", value: session.token },
+        { field: "expiresAt", operator: "gt", value: new Date() },
+      ],
+      update: { expiresAt: new Date(Date.now() + 3_600_000) },
+    });
+    expect(revoked).toEqual([]);
+    const prepare = database.prepare.bind(database);
+    let reads = 0;
+    database.prepare = (sql) => {
+      if (/select/i.test(sql) && /antflyIdentityProjection/i.test(sql)) reads++;
+      return prepare(sql);
+    };
+    await expect(
+      runWithTransaction(ctx.adapter, async () => {
+        await api.deleteSession(session.token);
+        expect(revoked).toEqual([]);
+        throw Error("rollback");
+      })
+    ).rejects.toThrow("rollback");
+    expect(await bridge.flush(first)).toBe(0);
+    expect(prepare("SELECT COUNT(*) n FROM session WHERE token = ?").get(session.token)?.n).toBe(1);
+    reads = 0;
+    await api.deleteSession(session.token);
+    const singleReads = reads;
+    expect(singleReads).toBeLessThanOrEqual(3);
+    expect(revoked).toEqual([owners.get(first)]);
+    expect(prepare("SELECT COUNT(*) n FROM session WHERE token = ?").get(session.token)?.n).toBe(
+      preserve ? 1 : 0
+    );
+    await api.deleteSession(session.token);
+    expect(revoked).toHaveLength(1);
+
+    for (let i = 0; i < 50; i++) await api.createSession(first);
+    reads = 0;
+    await api.deleteUserSessions(first);
+    expect(reads).toBe(singleReads);
+    expect(revoked).toHaveLength(2);
+    const tokens: string[] = [];
+    for (let i = 0; i < 257; i++) tokens.push((await api.createSession(first)).token);
+    tokens.push((await api.createSession(second)).token);
+    reads = 0;
+    await runWithTransaction(ctx.adapter, async () => {
+      await api.deleteSessions(tokens);
+      expect(revoked).toHaveLength(2);
+    });
+    expect(reads).toBeLessThanOrEqual(4);
+    expect(revoked.slice(2).sort()).toEqual([...owners.values()].sort());
+    await api.deleteSessions(tokens);
+    expect(revoked).toHaveLength(4);
+    const retry = await api.createSession(first);
+    unavailable = true;
+    await expect(api.deleteSession(retry.token)).rejects.toThrow("delivery pending");
+    unavailable = false;
+    expect(await bridge.flush(first)).toBe(1);
+    expect(revoked.slice(4)).toEqual([owners.get(first)]);
+    const last = await api.createSession(first);
+    await ctx.adapter.transaction(async (tx) => {
+      await tx.delete({ model: "session", where: [{ field: "token", value: last.token }] });
+      expect(revoked).toHaveLength(5);
+    });
+    expect(revoked.slice(5)).toEqual([owners.get(first)]);
+    if (preserve) {
+      await expect(
+        betterAuth({ ...options, session: { storeSessionInDatabase: false } }).$context
+      ).rejects.toThrow("session.storeSessionInDatabase");
+    }
+  } finally {
+    database.close();
+  }
+}, 30000);
+
 it("backfills pending projections when upgrading an existing database", async () => {
   const database = new DatabaseSync(":memory:");
   try {

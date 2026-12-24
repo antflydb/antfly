@@ -14,7 +14,12 @@
 // limitations under the License.
 
 import { randomUUID } from "node:crypto";
-import { defineRequestState, hasRequestState } from "@better-auth/core/context";
+import {
+  defineRequestState,
+  getCurrentAdapter,
+  hasRequestState,
+  queueAfterTransactionHook,
+} from "@better-auth/core/context";
 import type { BetterAuthPlugin, DBAdapter, DBTransactionAdapter } from "better-auth";
 import { createAuthMiddleware } from "better-auth/api";
 
@@ -400,13 +405,14 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     });
     return rows.filter((row) => row.pending);
   }
+  async function flushAccounts(users: string[]) {
+    const count = await flushRows(await pendingFor(users), new Date().toISOString(), true);
+    if ((await pendingFor(users)).length) throw denied();
+    return count;
+  }
   async function flushPending(userId?: string) {
+    if (userId) return flushAccounts([userId]);
     const now = new Date().toISOString();
-    if (userId) {
-      const count = await flushRows(await pendingFor([userId]), now, true);
-      if ((await pendingFor([userId])).length) throw denied();
-      return count;
-    }
     const where = [field("directory", o.directory), field("pending", true)];
     // Reserve capacity for the oldest due work even during mass
     // offboarding. Revocations and coalesced disables carry mustDisable.
@@ -517,79 +523,159 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     await flush(userId);
   }
 
-  // Better Auth can invoke a delete directly, or via an ambient transaction.
-  // A before hook may be followed by a veto or a failing SQL statement. Put
-  // the outbox write inside the adapter operation in both cases. After hooks
-  // only deliver committed work. Explicit offboarding uses the raw adapter.
+  // A session logout can be a delete or an expiry update. Capture the
+  // affected owners in the same transaction as the mutation. Better Auth's
+  // delete.after runs once per selected row, including preserved sessions.
   const underlying = new WeakMap<Database, Database>();
-  function withDeletions(adapter: DBAdapter): DBAdapter {
-    function wrap(base: DBTransactionAdapter, run: DBAdapter["transaction"]): DBTransactionAdapter {
+  function withSessionLifecycle(adapter: DBAdapter, preserve: boolean): DBAdapter {
+    type Bulk = Parameters<DBAdapter["deleteMany"]>[0];
+    type Delivery = { users: Set<string>; queued: boolean };
+    type Run = <T>(
+      work: (tx: DBTransactionAdapter, delivery: Delivery) => Promise<T>
+    ) => Promise<T>;
+
+    async function deliverCommitted(users: Set<string>) {
+      const accounts = [...users];
+      for (let i = 0; i < accounts.length; i += 100) {
+        await flushAccounts(accounts.slice(i, i + 100));
+      }
+    }
+    // Scope the set to one attempt. Retried/rolled-back transactions cannot
+    // publish their owners. Direct calls deliver after the adapter commits.
+    const transaction: Run = async (work) => {
+      const { result, delivery } = await adapter.transaction(async (tx) => {
+        const delivery: Delivery = { users: new Set(), queued: false };
+        const result = await work(tx, delivery);
+        return { result, delivery };
+      });
+      if (!delivery.queued && delivery.users.size) await deliverCommitted(delivery.users);
+      return result;
+    };
+
+    function wrap(base: DBTransactionAdapter, run: Run): DBTransactionAdapter {
+      async function changed(
+        tx: DBTransactionAdapter,
+        users: Set<string>,
+        owner: string,
+        deletingUser: boolean
+      ) {
+        if (deletingUser) await stageDeactivation(tx, owner);
+        else if (!users.has(owner)) await stage(tx, owner, "revoke", false, []);
+        users.add(owner);
+      }
+
+      function mutateMany(input: Bulk, expiresAt?: Date) {
+        return run(async (tx, { users }) => {
+          const apply = (where: Bulk["where"]) =>
+            expiresAt
+              ? tx.updateMany({ model: "session", where, update: { expiresAt } })
+              : tx.deleteMany({ model: input.model, where });
+          // Account-wide logout has a known owner even with a live-session filter.
+          const owner = input.where.find(
+            (f) =>
+              f.field === "userId" &&
+              (f.operator ?? "eq") === "eq" &&
+              typeof f.value === "string" &&
+              f.mode !== "insensitive"
+          );
+          if (
+            input.model === "session" &&
+            typeof owner?.value === "string" &&
+            input.where.every((f) => f.connector !== "OR")
+          ) {
+            const count = await apply(input.where);
+            if (count) await changed(tx, users, owner.value, false);
+            return count;
+          }
+
+          // Guard the selected IDs against concurrent changes. Use keyset
+          // pagination for preserved rows: the new expiry may still satisfy
+          // Better Auth's earlier live-session cutoff.
+          let count = 0;
+          let after: string | undefined;
+          for (;;) {
+            const rows = await tx.findMany<{ id: string; userId: string }>({
+              model: input.model,
+              where: after
+                ? [...input.where, { field: "id", operator: "gt", value: after }]
+                : input.where,
+              select: input.model === "session" ? ["id", "userId"] : ["id"],
+              limit: 256,
+              sortBy: { field: "id", direction: "asc" },
+            });
+            if (!rows.length) return count;
+            const affected = await apply([
+              ...input.where,
+              { field: "id", operator: "in", value: rows.map((r) => r.id) },
+            ]);
+            if (affected !== rows.length) throw conflict;
+            count += affected;
+            if (input.model === "user") {
+              for (const row of rows) await changed(tx, users, row.id, true);
+            } else {
+              for (const user of new Set(rows.map((r) => r.userId)))
+                await changed(tx, users, user, false);
+            }
+            if (rows.length < 256) return count;
+            if (expiresAt) after = rows[rows.length - 1]?.id;
+          }
+        });
+      }
+
       const wrapped: DBTransactionAdapter = {
         ...base,
         async delete(input) {
           if (input.model !== "user" && input.model !== "session") return base.delete(input);
-          await run(async (tx) => {
+          await run(async (tx, { users }) => {
             const deleted = await tx.consumeOne<{ id: string; userId: string }>(input);
             if (!deleted) return;
-            if (input.model === "user") await stageDeactivation(tx, deleted.id);
-            else await stage(tx, deleted.userId, "revoke", false, []);
+            const user = input.model === "user";
+            await changed(tx, users, user ? deleted.id : deleted.userId, user);
           });
         },
-        async deleteMany(input) {
+        deleteMany(input) {
           if (input.model !== "session" && input.model !== "user") return base.deleteMany(input);
-          return run(async (tx) => {
-            const [filter] = input.where;
-            // Account-wide logout needs just one write even for many sessions.
-            if (
-              input.model === "session" &&
-              input.where.length === 1 &&
-              filter?.field === "userId" &&
-              (filter.operator ?? "eq") === "eq" &&
-              typeof filter.value === "string"
-            ) {
-              const count = await tx.deleteMany(input);
-              if (count) await stage(tx, filter.value, "revoke", false, []);
-              return count;
-            }
-            // Drain broad filters in bounded batches. Guard each deletion by
-            // the selected IDs and reject concurrent changes to the batch.
-            let count = 0;
-            for (;;) {
-              const rows = await tx.findMany<{ id: string; userId: string }>({
-                ...input,
-                select: input.model === "session" ? ["id", "userId"] : ["id"],
-                limit: 256,
-                sortBy: { field: "id", direction: "asc" },
-              });
-              if (!rows.length) return count;
-              const removed = await tx.deleteMany({
-                model: input.model,
-                where: [
-                  ...input.where,
-                  { field: "id", operator: "in", value: rows.map((r) => r.id) },
-                ],
-              });
-              if (removed !== rows.length) throw conflict;
-              count += removed;
-              if (input.model === "user") {
-                for (const row of rows) await stageDeactivation(tx, row.id);
-              } else {
-                for (const userId of new Set(rows.map((r) => r.userId))) {
-                  await stage(tx, userId, "revoke", false, []);
-                }
-              }
-              if (rows.length < 256) return count;
-            }
-          });
+          return mutateMany(input);
+        },
+        updateMany(input) {
+          const expiry = input.update.expiresAt;
+          if (
+            preserve &&
+            input.model === "session" &&
+            expiry instanceof Date &&
+            expiry.getTime() <= Date.now() &&
+            Object.keys(input.update).length === 1 &&
+            input.where.some((f) => f.field === "expiresAt" && f.operator === "gt")
+          ) {
+            return mutateMany(input, expiry);
+          }
+          return base.updateMany(input);
         },
       };
       underlying.set(wrapped, base);
       return wrapped;
     }
-    const wrapped = {
-      ...wrap(adapter, (fn) => adapter.transaction(fn)),
-      transaction: <R>(fn: (tx: DBTransactionAdapter) => Promise<R>) =>
-        adapter.transaction((tx) => fn(wrap(tx, (work) => work(tx)))),
+    const wrapped: DBAdapter = {
+      ...wrap(adapter, transaction),
+      transaction: (fn) =>
+        transaction(async (tx, delivery) => {
+          // Better Auth queues its own after-commit work in runWithTransaction.
+          // Queue our delivery there too, once per transaction, so the caller's
+          // hook error handler sees delivery failures after a successful commit.
+          const scoped: DBTransactionAdapter = wrap(tx, async (work) => {
+            const result = await work(tx, delivery);
+            if (
+              delivery.users.size &&
+              (await getCurrentAdapter(adapter)) === scoped &&
+              !delivery.queued
+            ) {
+              delivery.queued = true;
+              await queueAfterTransactionHook(() => deliverCommitted(delivery.users));
+            }
+            return result;
+          });
+          return fn(scoped);
+        }),
     };
     underlying.set(wrapped, adapter);
     return wrapped;
@@ -617,26 +703,15 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       },
     },
     init(ctx) {
+      if (ctx.options.secondaryStorage && !ctx.options.session?.storeSessionInDatabase) {
+        throw new Error(
+          "Antfly enterprise requires session.storeSessionInDatabase with secondary storage"
+        );
+      }
       db = ctx.adapter;
       return {
-        context: { adapter: withDeletions(db) },
-        options: {
-          databaseHooks: {
-            session: {
-              delete: {
-                after: async (session) => {
-                  await flush(session.userId);
-                },
-              },
-            },
-            user: {
-              delete: {
-                after: async (user) => {
-                  await flush(user.id);
-                },
-              },
-            },
-          },
+        context: {
+          adapter: withSessionLifecycle(db, !!ctx.options.session?.preserveSessionInDatabase),
         },
       };
     },
