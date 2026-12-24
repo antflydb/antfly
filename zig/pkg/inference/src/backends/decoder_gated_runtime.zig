@@ -1329,7 +1329,8 @@ fn encodePleVectors(
     })) orelse return null;
     finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.prefill_ple_model_proj_nanos += finished_at - started_at;
-    defer cb.free(model_proj_raw);
+    var owns_model_proj = true;
+    defer if (owns_model_proj) cb.free(model_proj_raw);
 
     started_at = monotonicNowNs();
     stage = "projection_normalization";
@@ -1353,6 +1354,23 @@ fn encodePleVectors(
     stage = "combine";
     const embed_scale_val = @sqrt(@as(f32, @floatFromInt(ple_dim)));
     const combine_scale_val: f32 = 1.0 / @sqrt(2.0);
+    // The projection is dead once it has been normalized, and every one of
+    // these values is rows x layers x ple_dim, so the combined vectors are
+    // written over it instead of into a fourth buffer of that size.
+    if (try cb.decoderRuntimeApplyScaledAddScale(&.{
+        .output = model_proj_raw,
+        .lhs = token_embd_raw,
+        .rhs = normed_proj,
+        .dim = total * ple_total_dim,
+        .lhs_scale = embed_scale_val,
+        .output_scale = combine_scale_val,
+    })) |combined_scaled| {
+        std.debug.assert(combined_scaled == model_proj_raw);
+        owns_model_proj = false;
+        finished_at = monotonicNowNs();
+        if (finished_at > started_at) timing_stats.prefill_ple_combine_nanos += finished_at - started_at;
+        return combined_scaled;
+    }
     if (try cb.decoderRuntimeApplyScaledAddScale(&.{
         .lhs = token_embd_raw,
         .rhs = normed_proj,
