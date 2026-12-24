@@ -748,6 +748,28 @@ pub fn qualifyEnrollmentCut(a: A, source: Source, policy: anytype, captured: *co
     return proof;
 }
 
+const RenewalStep = enum { refresh, complete, submit };
+
+fn renewalStep(requested: u64, catalog_expiry: u64, pending: bool, renewed_through: u64, native_expiry: u64) RenewalStep {
+    if (native_expiry > catalog_expiry) return .refresh;
+    if (native_expiry < requested) return .submit;
+    // A concurrent driver may have extended the native lease between
+    // our metadata and grant reads. Reopen its control attempt until
+    // settlement is visible. Initial enrollment has no renewal receipt.
+    if (pending and renewed_through < requested) return .refresh;
+    return .complete;
+}
+
+test "history root control driver waits for catalog settlement after concurrent native renewal" {
+    try std.testing.expectEqual(.submit, renewalStep(200, 200, true, 0, 100));
+    try std.testing.expectEqual(.refresh, renewalStep(200, 200, true, 0, 200));
+    try std.testing.expectEqual(.refresh, renewalStep(200, 200, true, 100, 200));
+    try std.testing.expectEqual(.complete, renewalStep(200, 200, true, 200, 200));
+    try std.testing.expectEqual(.complete, renewalStep(200, 200, false, 200, 200));
+    try std.testing.expectEqual(.complete, renewalStep(100, 100, false, 0, 100));
+    try std.testing.expectEqual(.refresh, renewalStep(200, 200, false, 200, 300));
+}
+
 /// Reconcile a root to the metadata lease. An interrupted refresh can
 /// resume from the current native grant and the persisted control attempt.
 pub fn renewRoot(client: *MetadataClient, policy: anytype, a: A, expected: control.State, root: Root, request: Context) !void {
@@ -783,8 +805,11 @@ pub fn renewRoot(client: *MetadataClient, policy: anytype, a: A, expected: contr
         if (observation != .active) return error.ChangefeedResynchronizationRequired;
         const consumer = observation.active.consumer;
         if (consumer.epoch != item.consumer_epoch or consumer.start != item.start) return error.ChangefeedResynchronizationRequired;
-        if (consumer.expires_at_seconds > state.expires_at) continue;
-        if (consumer.expires_at_seconds >= expected.expires_at) return;
+        switch (renewalStep(expected.expires_at, state.expires_at, state.renewal_pending, item.renewed_through, consumer.expires_at_seconds)) {
+            .refresh => continue,
+            .complete => return,
+            .submit => {},
+        }
         try prepareRoot(client, policy, a, state.id, root, .{
             .version = 1,
             .operation = .submit,

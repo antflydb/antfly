@@ -375,9 +375,16 @@ def test_changefeed_renewal_survives_worker_handoff_and_cold_majority(
             assert renewed["phase"] == "streaming", renewed
             assert renewed["expires_at"] == renewed_until, renewed
             assert renewed["acknowledged_cursor"] == acknowledged, renewed
-            assert all(
-                root["renewed_through"] == renewed_until for root in renewed["roots"]
-            ), renewed
+            # A successful renewal must already have settled the owner's
+            # grant in metadata, even while the other feed is still live.
+            through = [root["renewed_through"] for root in renewed["roots"]]
+            assert through and all(value == renewed_until for value in through), (
+                voter,
+                renewed_until,
+                through,
+                renewed["renewal_pending"],
+            )
+            assert not renewed["renewal_pending"], (voter, through)
             if expired["phase"] == "streaming":
                 return None
             assert expired["phase"] == "reset_required", expired
