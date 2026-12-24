@@ -584,6 +584,7 @@ async function sessionFixture(
     ended: [] as string[],
     cacheGets: 0,
     indexUnavailable: false,
+    lookupUnavailable: false,
     onBefore: undefined as (() => Promise<void>) | undefined,
     onAfter: undefined as (() => void) | undefined,
     onDelete: undefined as ((key: string) => void) | undefined,
@@ -694,6 +695,7 @@ async function sessionFixture(
           secondaryStorage: {
             get: async (key: string) => {
               state.cacheGets++;
+              if (state.lookupUnavailable) throw new Error("cache lookup unavailable");
               if (state.indexUnavailable && key.startsWith("active-sessions-"))
                 throw new Error("secondary storage down");
               return cache.get(key) ?? null;
@@ -866,6 +868,166 @@ it("supports explicit credential cleanup and account deletion without OAuth tabl
   expect(state.ended).toHaveLength(107);
   expect(disabled).toEqual([owners.get(second), owners.get(first)]);
 });
+
+it.each([
+  "revoke",
+  "deactivate",
+  "scim",
+] as const)("evicts persisted and cache-only sessions on %s", async (operation) => {
+  const { api, bridge, ctx, first, cache, database, state, revoked, disabled } =
+    await sessionFixture({
+      secondary: true,
+      preserve: true,
+    });
+  const index = `active-sessions-${first}`;
+  const orphan = await api.createSession(first);
+  database.prepare("DELETE FROM session WHERE id=?").run(orphan.id);
+  const tokens = [orphan.token];
+  for (let i = 0; i < 257; i++) tokens.push((await api.createSession(first)).token);
+  // Keep only the orphan in the index. The rest must come from both DB pages.
+  cache.set(index, JSON.stringify(JSON.parse(cache.get(index) ?? "[]").slice(0, 1)));
+  const jobs = () => database.prepare("SELECT id FROM antflySessionCleanup").all();
+  const clear = async () => {
+    if (operation !== "scim") return bridge[operation](first);
+    await ctx.adapter.transaction(async (tx) => {
+      await bridge.scim.projection.reconcileUser(
+        {
+          provisioningDomainId: "org",
+          userId: first,
+          active: false,
+          sources: [{ connectionId: "directory" }],
+          grants: [],
+        },
+        { database: tx }
+      );
+      expect(cache.size).toBe(tokens.length + 1);
+    });
+    await bridge.flush(first);
+  };
+  database.exec(
+    "CREATE TRIGGER cancel_cleanup BEFORE INSERT ON antflySessionCleanup BEGIN SELECT RAISE(ABORT,'cancelled'); END"
+  );
+  await expect(clear()).rejects.toThrow();
+  expect(database.prepare("SELECT id FROM session").all()).toHaveLength(257);
+  expect(jobs()).toHaveLength(0);
+  expect(cache.size).toBe(tokens.length + 1);
+  expect([...revoked, ...disabled]).toHaveLength(0);
+  database.exec("DROP TRIGGER cancel_cleanup");
+  const deletes: string[] = [];
+  state.onDelete = (key) => deletes.push(key);
+  await clear();
+  expect(deletes.sort()).toEqual([...tokens, index].sort());
+  expect(database.prepare("SELECT id FROM session").all()).toHaveLength(0);
+  expect(cache.size).toBe(0);
+  expect(jobs()).toHaveLength(0);
+  expect(revoked).toHaveLength(operation === "revoke" ? 1 : 0);
+  expect(disabled).toHaveLength(operation === "revoke" ? 0 : 1);
+}, 30000);
+
+it("keeps unresolved token cleanup durable through lookup, delete and index failures", async () => {
+  const { api, ctx, first, bridge, cache, database, state, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: false,
+  });
+  const { token } = await api.createSession(first);
+  const index = `active-sessions-${first}`;
+  database.exec("DELETE FROM session");
+  const jobs = () => database.prepare("SELECT payload FROM antflySessionCleanup").all();
+  const due = () =>
+    database.exec("UPDATE antflySessionCleanup SET nextAttempt='1970-01-01T00:00:00.000Z'");
+  state.lookupUnavailable = true;
+  await expect(
+    runWithTransaction(ctx.adapter, async () => {
+      await api.deleteSession(token);
+      expect(jobs()).toHaveLength(1);
+      expect(String(jobs()[0]?.payload)).not.toContain(token);
+      throw new Error("rollback");
+    })
+  ).rejects.toThrow("rollback");
+  expect(jobs()).toHaveLength(0);
+  await api.deleteSession(token);
+  expect(jobs()).toHaveLength(1);
+  state.lookupUnavailable = false;
+  let calls = 0;
+  state.onDelete = (key) => {
+    if (key === token && ++calls === 1) throw new Error("token delete failed");
+  };
+  await expect(bridge.maintain()).rejects.toThrow("maintenance pending");
+  expect(cache.has(token)).toBe(true);
+  expect(jobs()).toHaveLength(1);
+  due();
+  state.indexUnavailable = true;
+  await expect(bridge.maintain()).rejects.toThrow("maintenance pending");
+  expect(cache.has(token)).toBe(false);
+  expect(cache.has(index)).toBe(true);
+  expect(jobs()).toHaveLength(1);
+  due();
+  state.indexUnavailable = false;
+  await bridge.maintain();
+  expect(calls).toBe(2);
+  expect(cache.size).toBe(0);
+  expect(jobs()).toHaveLength(0);
+  expect(revoked).toHaveLength(0);
+});
+
+it("shares the cache concurrency budget across owners on logout and retry", async () => {
+  const { api, provision, cache, database, state, bridge } = await sessionFixture({
+    secondary: true,
+    preserve: false,
+  });
+  const tokens: string[] = [];
+  for (let i = 0; i < 72; i++) {
+    const owner = await provision(`fanout${i}`);
+    for (let j = 0; j < 2; j++) tokens.push((await api.createSession(owner)).token);
+  }
+  let active = 0,
+    peak = 0,
+    offline = true;
+  state.onDelete = async (key) => {
+    if (key.startsWith("active-sessions-")) return;
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    if (offline) throw new Error("unavailable");
+  };
+  await api.deleteSessions(tokens);
+  expect(peak).toBe(64);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toHaveLength(1);
+  peak = state.cacheGets = 0;
+  offline = false;
+  await bridge.maintain();
+  expect(peak).toBe(64);
+  expect(state.cacheGets).toBe(72);
+  expect(cache.size).toBe(0);
+}, 30000);
+
+it("retires successful pages immediately and retries just one failed key", async () => {
+  const { api, first, cache, database, state, bridge } = await sessionFixture({
+    secondary: true,
+    preserve: false,
+  });
+  const tokens: string[] = [];
+  for (let i = 0; i < 513; i++) tokens.push((await api.createSession(first)).token);
+  const attempts: string[] = [];
+  const failed = tokens[310];
+  const jobs = () => database.prepare("SELECT payload FROM antflySessionCleanup").all();
+  state.onDelete = (key) => {
+    attempts.push(key);
+    if (key === failed) throw new Error("one key unavailable");
+  };
+  await api.deleteUserSessions(first);
+  expect(jobs()).toHaveLength(1);
+  expect(attempts).toHaveLength(513);
+  expect(cache.size).toBe(2);
+  attempts.length = 0;
+  await expect(bridge.maintain()).rejects.toThrow("maintenance pending");
+  expect(attempts).toEqual([failed]);
+  state.onDelete = undefined;
+  database.exec("UPDATE antflySessionCleanup SET nextAttempt='1970-01-01T00:00:00.000Z'");
+  await bridge.maintain();
+  expect(jobs()).toHaveLength(0);
+  expect(cache.size).toBe(0);
+}, 30000);
 
 it("rejects an OAuth provider that already installed its own grant writes", async () => {
   await expect(
@@ -1214,6 +1376,68 @@ it("keeps the provider's post-commit notification for a refresh-only client", as
   ).toHaveLength(4);
 });
 
+it("walks composite OAuth indexes across partial pages and dense sessions", async () => {
+  const { database, api, first, revoked } = await sessionFixture(
+    { secondary: false, preserve: false },
+    true
+  );
+  const ddl = await readFile(
+    new URL("../migrations/enterprise-oauth-indexes.sql", import.meta.url),
+    "utf8"
+  );
+  database.exec(ddl);
+  database.exec(ddl);
+  database.exec("INSERT INTO oauthClient (id, clientId, redirectUris) VALUES ('test','app','[]')");
+  const sessions = [];
+  for (let i = 0; i < 6; i++) sessions.push(await api.createSession(first));
+  sessions.sort((a, b) => (a.id < b.id ? -1 : 1));
+  // Different grant distributions force full, partial and empty ranges.
+  const models = ["oauthAccessToken", "oauthRefreshToken"];
+  const sizes = [3, 1120, 257, 285, 0, 733];
+  for (const model of models) {
+    const insert =
+      database.prepare(`INSERT INTO "${model}" (id,token,clientId,userId,sessionId,createdAt,expiresAt,scopes)
+      VALUES (?,?,'app',?,?,datetime('now'),datetime('now','+1 hour'),?)`);
+    for (const [i, row] of sessions.entries()) {
+      for (let n = 0; n < (sizes[i] ?? 0); n++) {
+        const id = `${String(n).padStart(5, "0")}-${i}`;
+        const offline = model === "oauthRefreshToken" && n % 2 === 1;
+        insert.run(id, secret(), first, row.id, offline ? '["offline_access"]' : '["database"]');
+      }
+    }
+  }
+  const prepare = database.prepare.bind(database);
+  const plans: string[] = [];
+  let writes = 0;
+  database.prepare = (sql) => {
+    if (/^select .*from "oauth(Access|Refresh)Token"/i.test(sql)) {
+      const rows = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+        ...Array(sql.match(/\?/g)?.length ?? 0).fill(1)
+      );
+      plans.push(...rows.map((row) => String(row.detail)));
+    }
+    if (/^update "oauth(Access|Refresh)Token"/i.test(sql)) writes++;
+    return prepare(sql);
+  };
+  await api.deleteSessions(sessions.map((s) => s.token));
+  database.prepare = prepare;
+  expect(revoked).toHaveLength(1);
+  for (const model of models) {
+    const bad = prepare(
+      `SELECT count(*) n FROM "${model}" WHERE (revoked IS NULL) <> (scopes LIKE '%offline_access%')`
+    ).get();
+    expect(bad?.n).toBe(0);
+  }
+  const batches = (counts: number[]) => Math.ceil(counts.reduce((a, b) => a + b, 0) / 256);
+  expect(writes).toBe(batches(sizes) + batches(sizes.map((n) => Math.ceil(n / 2))));
+  expect(plans.length).toBeGreaterThan(2);
+  expect(plans.some((plan) => /TEMP B-TREE|SCAN oauth/i.test(plan))).toBe(false);
+  for (const index of ["antfly_access_session_page", "antfly_refresh_session_page"])
+    expect(
+      plans.some((plan) => plan.includes(index) && plan.includes("sessionId=? AND id>?"))
+    ).toBe(true);
+}, 30000);
+
 it("rolls back the entire logout on a grant write failure", async () => {
   const { ctx, api, first, database, cache, state, revoked, bridge } = await sessionFixture(
     {
@@ -1315,7 +1539,9 @@ it.each([
   };
   await auth.api.revokeOtherSessions({ headers });
   expect(reads).toBeLessThanOrEqual(23);
-  expect(tokens).toBe(7);
+  // Two models per 100-session batch. The dense client's extra grants
+  // fit in the multi-session lookahead without another query.
+  expect(tokens).toBe(6);
   expect(clients).toBe(3);
   expect(grantWrites).toBe(7);
   expect(revoked).toHaveLength(1);

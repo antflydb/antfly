@@ -24,7 +24,6 @@ import {
 import type { DBTransactionAdapter } from "better-auth";
 import {
   addEviction,
-  cacheConcurrency,
   finishEvictions,
   references,
   stageEvictions,
@@ -94,7 +93,7 @@ function selectedWhere(where: Predicate) {
   return where;
 }
 
-async function cacheCandidates(ctx: AuthContext, userId: string) {
+export async function cacheCandidates(ctx: AuthContext, userId: string) {
   if (!ctx.secondaryStorage) return [];
   try {
     return await references(ctx.secondaryStorage, userId);
@@ -164,32 +163,9 @@ async function logoutEvictions(ctx: AuthContext, target: Logout) {
     const candidates = tokens ?? (await cacheCandidates(ctx, userId)).map((ref) => ref.token);
     removed.set(userId, new Set(candidates));
   }
-  const failed = () => ctx.logger.error("Failed to evict committed Better Auth sessions");
   const stage = async (tx: DBTransactionAdapter, directory: string) => {
-    const jobs = await stageEvictions(ctx, tx, directory, removed);
-    await queueAfterTransactionHook(
-      async () => {
-        // A token-only retry has no owner in the database. Read just the
-        // missing keys after commit to recover their active-session indexes.
-        const orphaned = missing ? [...missing] : [];
-        for (let i = 0; i < orphaned.length; i += cacheConcurrency) {
-          await Promise.all(
-            orphaned.slice(i, i + cacheConcurrency).map(async (token) => {
-              try {
-                const value = await cache.get(token);
-                const entry = typeof value === "string" ? JSON.parse(value) : value;
-                if (entry?.session?.token === token && typeof entry.session.userId === "string")
-                  addEviction(removed, entry.session.userId, token);
-              } catch {
-                failed();
-              }
-            })
-          );
-        }
-        await finishEvictions(ctx, removed, jobs);
-      },
-      { onError: failed }
-    );
+    const jobs = await stageEvictions(ctx, tx, directory, removed, missing);
+    await queueAfterTransactionHook(() => finishEvictions(ctx, jobs));
   };
   function record(row: Selection, approved: boolean) {
     missing?.delete(row.token);

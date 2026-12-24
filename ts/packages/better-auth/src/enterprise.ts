@@ -32,7 +32,12 @@ import {
   retryEvictions,
   stageEvictions,
 } from "./enterprise-evictions.js";
-import { installSessionLogout, otherSessionLogout, ownsEviction } from "./enterprise-sessions.js";
+import {
+  cacheCandidates,
+  installSessionLogout,
+  otherSessionLogout,
+  ownsEviction,
+} from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
 type Roles = Readonly<Record<string, readonly string[]>>;
@@ -523,9 +528,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     if (failures.length) throw new AggregateError(failures, "Antfly identity maintenance pending");
   }
   async function clearSessions(tx: Database, userId: string) {
-    tx = underlying.get(tx) ?? tx;
     for (const table of credentialModels) {
-      await tx.deleteMany({ model: table, where: [field("userId", userId)] });
+      const where = [field("userId", userId)];
+      // The caller has staged its own revocation or deactivation. Capture
+      // the deleted sessions without also advancing the native generation.
+      if (table === "session") credentialDeletes.add(where);
+      await tx.deleteMany({ model: table, where });
     }
   }
   async function revoke(userId: string) {
@@ -539,7 +547,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   // A session logout can be a delete or an expiry update. Capture the
   // affected owners in the same transaction as the mutation. Better Auth's
   // delete.after runs once per selected row, including preserved sessions.
-  const underlying = new WeakMap<Database, Database>();
+  const credentialDeletes = new WeakSet<Parameters<DBAdapter["deleteMany"]>[0]["where"]>();
   // Better Auth copies the endpoint context between middleware and handlers.
   // A shared Set survives those copies and is isolated from nested API calls.
   function deliveries(context?: object) {
@@ -597,7 +605,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         return { result, attempt, jobs };
       });
       const { users, hooks, evictions } = attempt;
-      if (evictions) await finishEvictions(ctx, evictions, jobs);
+      if (evictions) await finishEvictions(ctx, jobs);
       if (users.size) {
         const owners = deliveries(tryGetCurrentAuthEndpointContext()?.context);
         if (owners) {
@@ -622,6 +630,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
 
       function mutateMany(input: Bulk, expiresAt?: Date) {
         return run(async (tx, attempt) => {
+          const clearing = input.model === "session" && credentialDeletes.has(input.where);
+          if (clearing && !cache) return tx.deleteMany(input);
           // Removing already-expired physical rows is housekeeping only.
           const expiredOnly =
             !expiresAt &&
@@ -649,6 +659,12 @@ export function antflyEnterprise(options: EnterpriseOptions) {
               typeof f.value === "string" &&
               f.mode !== "insensitive"
           );
+          if (clearing && typeof owner?.value === "string") {
+            // Include cached orphans. Never rely on this index for the
+            // complete set of database rows removed below.
+            for (const ref of await cacheCandidates(ctx, owner.value))
+              evict(attempt, owner.value, ref.token);
+          }
           if (
             input.model === "session" &&
             !capture &&
@@ -692,7 +708,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             count += affected;
             if (input.model === "user") {
               for (const row of rows) await changed(tx, users, row.id, true);
-            } else if (!expiredOnly) {
+            } else if (!expiredOnly && !clearing) {
               for (const user of new Set(rows.map((r) => r.userId)))
                 await changed(tx, users, user, false);
             }
@@ -735,7 +751,6 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           return base.updateMany(input);
         },
       };
-      underlying.set(wrapped, base);
       return wrapped;
     }
     const wrapped: DBAdapter = {
@@ -753,7 +768,6 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           return fn(scoped);
         }),
     };
-    underlying.set(wrapped, adapter);
     return wrapped;
   }
 
@@ -792,7 +806,6 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           "Antfly enterprise requires session.storeSessionInDatabase with secondary storage"
         );
       }
-      db = ctx.adapter;
       // Only OAuth is optional. Schema or storage errors on a configured
       // model must abort the entire cleanup and projection transaction.
       credentialModels = [
@@ -803,11 +816,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       ];
       retryCleanup = () => retryEvictions(ctx, o.directory);
       installSessionLogout(ctx, o.directory);
-      return {
-        context: {
-          adapter: withSessionLifecycle(ctx),
-        },
-      };
+      db = withSessionLifecycle(ctx);
+      return { context: { adapter: db } };
     },
     hooks: {
       before: [

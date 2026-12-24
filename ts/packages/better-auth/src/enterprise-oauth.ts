@@ -69,6 +69,65 @@ export function deferProviderPlanning(session: object) {
   plans.set(session, {});
 }
 
+const grantPageSize = 256;
+
+// The adapter can sort by only one field. Walk (sessionId, id) in two
+// stages. A multi-session page is ordered by session, so the last session
+// may be incomplete. Read that session by ID only if it fills a page on its
+// own. Never apply a global ID cursor to disjoint session index ranges.
+async function* grantPages(tx: DBTransactionAdapter, model: string, ids: string[]) {
+  const select = ["id", "sessionId", "clientId", "revoked"];
+  if (model === "oauthRefreshToken") select.push("scopes");
+  const remaining = new Set(ids);
+  while (remaining.size) {
+    let sessionId = remaining.values().next().value;
+    if (!sessionId) throw new Error("Invalid OAuth session ID");
+    if (remaining.size > 1) {
+      // One page of lookahead distinguishes a dense session from a small
+      // tail. Each full probe consumes at least one page or identifies a
+      // whole session to stream, regardless of the grant distribution.
+      const limit = 2 * grantPageSize;
+      const page = await tx.findMany<OAuthRow>({
+        model,
+        select,
+        where: [{ field: "sessionId", operator: "in", value: [...remaining] }],
+        sortBy: { field: "sessionId", direction: "asc" },
+        limit,
+      });
+      if (page.length < limit) {
+        yield page;
+        return;
+      }
+      const tail = page[page.length - 1];
+      if (!tail || !remaining.has(tail.sessionId)) throw new Error("Invalid OAuth grant page");
+      sessionId = tail.sessionId;
+      const complete = page.filter((row) => row.sessionId !== sessionId);
+      if (complete.length) {
+        for (const row of complete) remaining.delete(row.sessionId);
+        yield complete;
+        if (complete.length > grantPageSize) continue;
+      }
+    }
+    remaining.delete(sessionId);
+    let cursor: string | undefined;
+    for (;;) {
+      const page: OAuthRow[] = await tx.findMany<OAuthRow>({
+        model,
+        select,
+        where: [
+          { field: "sessionId", value: sessionId },
+          ...(cursor ? [{ field: "id", operator: "gt" as const, value: cursor }] : []),
+        ],
+        sortBy: { field: "id", direction: "asc" },
+        limit: grantPageSize,
+      });
+      yield page;
+      if (page.length < grantPageSize) break;
+      cursor = page[page.length - 1]?.id;
+    }
+  }
+}
+
 // Revoke before the session FK can be cleared, in the transaction that
 // consumes the approved rows. Match Better Auth's offline_access exemption.
 // Retain just one reference per client for the provider's notification plan.
@@ -84,22 +143,22 @@ export async function revokeGrants(
   const notify = sessions.some((s) => plans.get(s)?.prepare);
   for (const model of ["oauthAccessToken", "oauthRefreshToken"]) {
     const refresh = model === "oauthRefreshToken";
-    let cursor: string | undefined;
-    for (;;) {
-      const page: OAuthRow[] = await tx.findMany<OAuthRow>({
+    const revoke: string[] = [];
+    async function flush() {
+      await tx.updateMany({
         model,
-        select: ["id", "sessionId", "clientId", "revoked", ...(refresh ? ["scopes"] : [])],
         where: [
-          { field: "sessionId", operator: "in", value: ids },
-          ...(cursor ? [{ field: "id", operator: "gt" as const, value: cursor }] : []),
+          { field: "id", operator: "in", value: revoke.splice(0) },
+          { field: "revoked", value: null },
         ],
-        sortBy: { field: "id", direction: "asc" },
-        limit: 256,
+        update: { revoked: now },
       });
-      const revoke: string[] = [];
+    }
+    for await (const page of grantPages(tx, model, ids)) {
       for (const row of page) {
         if (!row.revoked && !(refresh && row.scopes?.includes("offline_access"))) {
           revoke.push(row.id);
+          if (revoke.length === grantPageSize) await flush();
           row.revoked = now;
         }
         if (!notify) continue;
@@ -109,19 +168,8 @@ export async function revokeGrants(
         recipients.set(row.sessionId, targets);
         clients.add(row.clientId);
       }
-      if (revoke.length) {
-        await tx.updateMany({
-          model,
-          where: [
-            { field: "id", operator: "in", value: revoke },
-            { field: "revoked", value: null },
-          ],
-          update: { revoked: now },
-        });
-      }
-      if (page.length < 256) break;
-      cursor = page[page.length - 1]?.id;
     }
+    if (revoke.length) await flush();
   }
   if (!clients.size) return;
   const byClient = new Map<string, { clientId: string }>();
