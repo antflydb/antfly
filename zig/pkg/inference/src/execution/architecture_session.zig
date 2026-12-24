@@ -8047,7 +8047,7 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
     if (comptime !build_options.enable_metal) return;
     if (session.backend() != .metal) return;
     const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (owner.arch_config != .whisper or !whisper_arch.metalPackedPrefillEnabled(owner.arch_config.whisper)) return;
+    if (owner.arch_config != .whisper or !whisper_arch.metalPackedPrefillEnabled()) return;
     const policy = session.run_admission orelse return;
     const model = session.model_lifetime orelse return;
     const pin = model.retainAdmissionDomain(policy.controller) orelse return;
@@ -8062,9 +8062,15 @@ fn prepareWhisperPackedProjections(session: Session, control: ?InferenceExecutio
         _ = try whisper_arch.PreparedDecoderWeights.prepareModelScheduleSlots(&receiver.backend, owner.allocator, config);
     _ = try whisper_arch.prepareModelEncoderSlots(&receiver.backend, owner.allocator, config);
     if (published == 0) return;
+    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+    // A float16 checkpoint's triples are float16 slots: their pack is made
+    // now, as the encoder's is, and is the three weights' only device copy.
+    for (slots[0..published]) |group| {
+        if (!Metal.linearSlotStoresF32(&receiver.backend, group[0]))
+            _ = Metal.packModelQkvSlots(&receiver.backend, group, config.d_model, config.d_model, config.d_model);
+    }
     const requests = try owner.allocator.alloc(@import("../backends/dense_projection_pack.zig").Request, published);
     defer owner.allocator.free(requests);
-    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
     const count = Metal.collectDecoderQkvPacks(&receiver.backend, config.d_model, slots[0..published], requests) catch |err| switch (err) {
         error.QueueFull, error.UnsupportedDenseSchedule => return,
         else => return err,

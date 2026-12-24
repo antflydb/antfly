@@ -189,7 +189,7 @@ fn encoderForwardOutput(
     errdefer frame.deinit();
     const MetalCompute = @import("../ops/metal_compute.zig").MetalCompute;
     const linear_scope = if (comptime @import("build_options").enable_metal)
-        if (frame.owns and qualifiedMetalSmall(config))
+        if (frame.owns)
             MetalCompute.beginDenseLinearScope(cb, platform.env.getenvBoolDefault("ANTFLY_WHISPER_METAL_LOSSLESS_F16_LINEAR", true))
         else
             null
@@ -425,7 +425,7 @@ fn modelEncoderSlotsEnabled() bool {
 /// model. Returns the number published; the rest stay request slots.
 pub fn prepareModelEncoderSlots(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !usize {
     if (comptime !@import("build_options").enable_metal) return 0;
-    if (!modelEncoderSlotsEnabled() or !qualifiedMetalSmall(config)) return 0;
+    if (!modelEncoderSlotsEnabled()) return 0;
     const MetalCompute = @import("../ops/metal_compute.zig").MetalCompute;
     const scope = MetalCompute.beginDenseLinearScope(cb, platform.env.getenvBoolDefault("ANTFLY_WHISPER_METAL_LOSSLESS_F16_LINEAR", true)) orelse return 0;
     defer scope.deinit();
@@ -756,15 +756,15 @@ fn whisperMetalFramesEnabled() bool {
     return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_FRAMES");
 }
 
-fn qualifiedMetalSmall(config: Config) bool {
-    return config.d_model == 768 and config.encoder_layers == 12 and
-        config.decoder_layers == 12 and config.decoder_attention_heads == 12 and config.num_mel_bins == 80;
-}
-
-pub fn metalPackedPrefillEnabled(config: Config) bool {
+/// Every Whisper geometry publishes its projections as model slots and packs
+/// its Q/K/V triples at load. What decides each slot is the provider: a
+/// weight it cannot alias from the checkpoint, a pack its cache has no room
+/// for, or a slot table that is full leaves that projection on the request.
+/// `ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV=0` leaves all of them there.
+pub fn metalPackedPrefillEnabled() bool {
     return whisperMetalFramesEnabled() and
         !platform.env.getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED") and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV", qualifiedMetalSmall(config));
+        platform.env.getenvBoolDefault("ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV", true);
 }
 
 /// Layers a decoder frame encodes between hand-offs to the device.
@@ -1334,7 +1334,7 @@ pub const PreparedDecoderWeights = struct {
         // Fused Q/K/V projection: one dispatch per layer instead of three.
         // Slots live in the backend runtime; a backend without them (or one
         // that ran out of slots) leaves the separate projections in place.
-        const model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot = if (cb.kind() == .metal and metalPackedPrefillEnabled(config)) .reuse else .request;
+        const model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot = if (cb.kind() == .metal and metalPackedPrefillEnabled()) .reuse else .request;
         for (layer_weights) |*lw| {
             lw.qkv_slots = (try ensureQkvSlots(cb, .{ lw.q, lw.k, lw.v }, d_model, model_slot)) orelse break;
         }
