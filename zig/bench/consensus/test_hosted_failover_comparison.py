@@ -8,11 +8,13 @@ import os
 import tempfile
 import unittest
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 from hosted_catalog_recovery import (
+    CatalogFaultCut,
     ContendedCounter,
     UnconfirmedIncrement,
     catalog_sequence_identities,
@@ -37,6 +39,72 @@ from hosted_failover_comparison import (
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_catalog_fault_waits_for_request_body_and_keeps_original_reply(self):
+        cut = CatalogFaultCut(2)
+        stopped = Event()
+        sent = Event()
+
+        def inject(before_stop):
+            before_stop()
+            self.assertTrue(sent.is_set())
+            stopped.set()
+            return 2, 123
+
+        def committed(name):
+            body = {
+                "catalog_receipt": {
+                    "name": name,
+                    "kind": "sequence",
+                    "state": "committed",
+                }
+            }
+            return 200, json.dumps(body).encode(), {}
+
+        def normal(endpoint, method, body, timeout):
+            return committed(body["statement"].split()[2])
+
+        def send(method, path, *, body, headers):
+            self.assertFalse(cut.sent.is_set())
+            self.assertEqual((method, path), ("POST", "/db/v1/sql"))
+            self.assertIn("CREATE SEQUENCE peer2 ", json.loads(body)["statement"])
+            sent.set()
+
+        def reply():
+            self.assertTrue(stopped.wait(timeout=5))
+            return response
+
+        with (
+            patch(
+                "hosted_catalog_recovery.json_response", side_effect=normal
+            ) as normal_post,
+            patch("hosted_catalog_recovery.http.client.HTTPConnection") as connect,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            conn = connect.return_value
+            conn.request.side_effect = send
+            response = conn.getresponse.return_value
+            raw = response.__enter__.return_value
+            raw.status, raw.read.return_value, raw.headers = committed("peer2")
+            conn.getresponse.side_effect = reply
+            futures = [
+                pool.submit(
+                    create_mixed_catalog_objects,
+                    "http://localhost:8080",
+                    "reader",
+                    [name + "1", name + "2"],
+                    crash=inject if name == "owner" else None,
+                    kind="sequence",
+                    cut=cut,
+                )
+                for name in ("peer", "owner")
+            ]
+            peer, owner = [future.result(timeout=10) for future in futures]
+        self.assertEqual(owner[-1], (2, 123))
+        self.assertIsNone(peer[-1])
+        self.assertEqual([r["name"] for r in peer[3]], ["peer1", "peer2"])
+        conn.request.assert_called_once()
+        self.assertEqual(normal_post.call_count, 3)
+
     def test_journal_measurement_requires_all_voters_or_legacy_absence(self):
         cluster = Mock(processes={1: None, 2: None})
         with patch("hosted_catalog_recovery.request") as read:

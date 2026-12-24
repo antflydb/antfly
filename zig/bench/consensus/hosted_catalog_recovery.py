@@ -886,8 +886,45 @@ def recover_sql_catalog_create(endpoint, receipt, deadline, *, retain_unknown=Fa
     )
 
 
+class CatalogFaultCut:
+    """Rendezvous outside the timed requests after the injector locates its voter."""
+
+    def __init__(self, workers):
+        self.midpoint = Barrier(workers, timeout=30)
+        self.sent = Event()
+
+    def before_stop(self):
+        self.midpoint.wait()
+        if not self.sent.wait(timeout=25):
+            raise TimeoutError("No catalog client dispatched at the fault cut")
+
+    def dispatch(self, endpoint, statement, timeout):
+        # Signal after sending the body, never on entry to the client call.
+        # Do not delay reading the reply to manufacture an outstanding request.
+        url = urlsplit(endpoint)
+        assert url.scheme == "http" and not url.query, endpoint
+        with closing(http.client.HTTPConnection(url.netloc, timeout=timeout)) as conn:
+            conn.request(
+                "POST",
+                url.path,
+                body=json.dumps({"statement": statement}).encode(),
+                headers={"Content-Type": "application/json", "Connection": "close"},
+            )
+            self.sent.set()
+            with conn.getresponse() as response:
+                return response.status, response.read(), response.headers
+
+
 def create_mixed_catalog_objects(
-    api, observer, names, ready=None, crash=None, *, kind, retain_unknown=False
+    api,
+    observer,
+    names,
+    ready=None,
+    crash=None,
+    *,
+    kind,
+    retain_unknown=False,
+    cut=None,
 ):
     samples = []
     receipts = []
@@ -898,8 +935,11 @@ def create_mixed_catalog_objects(
     if ready is not None:
         ready.wait()
     for index, name in enumerate(names):
+        at_cut = cut is not None and index == len(names) // 2
         if crash is not None and index == len(names) // 2:
-            fault = crash()
+            fault = crash(cut.before_stop) if at_cut else crash()
+        elif at_cut:
+            cut.midpoint.wait()
         begin = time.monotonic_ns()
         statement = (
             f"CREATE SEQUENCE {name} START 100 CACHE 1"
@@ -910,12 +950,16 @@ def create_mixed_catalog_objects(
         while True:
             remaining = deadline - time.monotonic()
             assert remaining > 0, name
-            status, body, headers = json_response(
-                endpoint,
-                "POST",
-                {"statement": statement},
-                timeout=remaining,
-            )
+            if at_cut and crash is None:
+                at_cut = False
+                status, body, headers = cut.dispatch(endpoint, statement, remaining)
+            else:
+                status, body, headers = json_response(
+                    endpoint,
+                    "POST",
+                    {"statement": statement},
+                    timeout=remaining,
+                )
             if status == 503 and body == REQUEST_DISPATCH_UNAVAILABLE:
                 outcomes["dispatch_retries"] += 1
                 time.sleep(min(0.01, max(0, deadline - time.monotonic())))
@@ -1486,6 +1530,11 @@ def measure_public_mixed_rows(
             pool.submit(run_client, i, key, voter)
             for i, (key, voter) in enumerate(assignments)
         ]
+        cut = (
+            CatalogFaultCut(catalog_workers)
+            if catalog_crash is not None and catalog_workers > 1
+            else None
+        )
         catalog_futures = [
             pool.submit(
                 create_mixed_catalog_objects,
@@ -1493,9 +1542,8 @@ def measure_public_mixed_rows(
                 readers[0],
                 catalog_names[worker::catalog_workers],
                 ready,
-                # Only one client injects the fault. The other clients keep
-                # submitting DDL while it locates and stops the voter.
                 catalog_crash if worker == 0 else None,
+                cut=cut,
                 kind=catalog_kind,
                 retain_unknown=catalog_crash is not None
                 and catalog_workers > 1
@@ -11717,12 +11765,14 @@ def exercise_placed(
         if metadata_backend == "raft":
             node = await_raft_metadata_leader(cluster)
 
-        def crash_catalog_writer():
+        def crash_catalog_writer(before_stop=None):
             writer = (
                 await_raft_metadata_leader(cluster)
                 if metadata_backend == "raft"
                 else await_quepaxa_catalog_worker(cluster)
             )
+            if before_stop is not None:
+                before_stop()
             crash_ns = time.monotonic_ns()
             cluster.stop(writer)
             return writer, crash_ns

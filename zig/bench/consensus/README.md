@@ -724,8 +724,17 @@ receipt exactly and report the setup token as unknown after it leaves the
 [64-outcome window](../../pkg/antfly/src/system_catalog/sequence_outcomes.zig).
 
 The `catalog_concurrent_crash` profile uses the same four sequence
-clients. One stops the metadata leader or work owner after its eighth
-acknowledgement. At least one other catalog operation must span the fault.
+clients. After eight acknowledgements each, the three peers wait while the
+injector locates the metadata leader or work owner. The injector releases
+the peers and stops the voter when the first peer sends its next SQL request
+body. Clients read replies immediately. The measured request intervals must
+still show at least one catalog operation spanning the fault. The midpoint
+wait is outside per-request latency but inside total workload time.
+
+This synchronization was added after a December 24 trial had 56 catalog
+commits before the fault and eight after it, with no operation in flight.
+The comparison driver rejected that trial. Earlier measurements below used
+unsynchronized clients and the same overlap check.
 The harness looks up an ambiguous CREATE by its original token for up to
 25 seconds without reissuing the statement. An unresolved operation must
 span the fault, remain unknown on both gateways after restart, and have
@@ -791,6 +800,58 @@ and live voter counts for each role and the whole cluster. These samples
 bracket the measured workload before cold verification. They include
 setup state at the start and can include outstanding background work at
 the end. Check voter counts before interpreting any drop during failover.
+
+#### Coordinated catalog fault on macOS arm64, December 24
+
+The [24 trials](results/hosted-paired-midpoint-2026-12-24-macos-arm64.jsonl)
+used a stripped ReleaseFast build at `2dceb856c1` with SHA-256
+`39d0fca50dadfd7da8fe53c4778cf71cd0081e0135a5b4b7ce94aa1430d595a8`.
+Both correctness suites had finished. The development machine was still
+shared with other processes. The driver used `--pairs-per-client 75`
+and `--rounds 2` and reversed engine order in round two. The concurrent
+catalog crash workload used the midpoint synchronization described above.
+
+Each cell is the median of two trial measurements. Rate counts mixed
+updates and strong reads per second, except for data voter loss where it
+counts acknowledged writes per second. Latencies are in milliseconds.
+CPU measures sampled voter CPU seconds. RSS and retained allocation are
+in MiB.
+
+| Profile | Engine | Rate | Write p99 | Read p99 | Creates/s | Create p99 | CPU | Peak RSS | Allocated |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| steady | Raft | 673.9 | 58.8 | 68.0 | 66.2 | 38.9 | 24.2 | 1576.9 | 17.2 |
+| steady | QuePaxa | 853.6 | 48.6 | 46.3 | 85.4 | 25.2 | 16.5 | 2538.8 | 8.8 |
+| contended | Raft | 603.4 | 79.3 | 81.3 | 57.6 | 46.2 | 26.1 | 1587.2 | 17.4 |
+| contended | QuePaxa | 824.6 | 93.5 | 67.3 | 81.2 | 23.1 | 16.4 | 2680.5 | 9.5 |
+| catalog_concurrent | Raft | 579.6 | 109.7 | 108.7 | 191.5 | 63.2 | 25.4 | 1449.9 | 16.4 |
+| catalog_concurrent | QuePaxa | 852.3 | 143.4 | 44.8 | 124.1 | 82.1 | 16.7 | 1931.4 | 10.3 |
+| metadata_crash | Raft | 275.2 | 100.3 | 1277.1 | 3.0 | 5036.1 | 22.3 | 967.6 | 16.6 |
+| metadata_crash | QuePaxa | 810.4 | 54.7 | 82.1 | 48.5 | 42.3 | 15.7 | 1666.9 | 8.1 |
+| catalog_concurrent_crash | Raft | 283.7 | 106.4 | 2336.9 | 12.5 | 4819.7 | 22.8 | 1477.6 | 16.2 |
+| catalog_concurrent_crash | QuePaxa | 793.2 | 115.6 | 51.9 | 121.1 | 86.6 | 16.2 | 2501.2 | 7.9 |
+| public_voter_crash | Raft | 133.5 | 170.8 | 4264.4 | — | — | 29.0 | 1183.6 | 19.8 |
+| public_voter_crash | QuePaxa | 376.4 | 72.4 | 38.0 | — | — | 13.9 | 1700.0 | 10.9 |
+
+| Time from voter loss (ms) | Raft | QuePaxa |
+|---|---:|---:|
+| First new update acknowledgement after metadata loss | 5,021.5 | 22.8 |
+| First new catalog commit after metadata loss | 5,040.5 | 28.8 |
+| First new catalog commit with four clients after metadata loss | 4,789.3 | 37.6 |
+| First new write acknowledgement after data loss | 4,571.2 | 23.3 |
+
+Each concurrent catalog fault crossed three requests. All 64 timed
+creates were confirmed in each trial. Cold data majorities recovered
+all 2,383 acknowledged Raft writes and 2,391 acknowledged QuePaxa writes
+in the data voter fault trials. One unacknowledged Raft write was present
+after recovery. Both live-write and index-backlog rolling restart tests
+passed on both engines from the earlier stripped `c30cc73879` build.
+
+QuePaxa handled 27% more steady operations and 37% more shared-key
+operations per second in this run. Its shared-key update p99 was higher,
+its sampled peak RSS was higher in all six profiles, and four concurrent
+catalog clients created fewer sequences per second without a fault.
+The earlier overlapping runs below show substantial host sensitivity.
+These measurements do not establish a deployment-wide speedup.
 
 #### Mixed writes and cold recovery on a shared macOS arm64 host, December 24
 
