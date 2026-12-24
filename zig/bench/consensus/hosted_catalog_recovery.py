@@ -22,7 +22,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from graphlib import CycleError, TopologicalSorter
@@ -1154,6 +1154,31 @@ def measure_public_voter_crash(
         ),
     }
     return receipts, timings
+
+
+def write_failure_evidence(path):
+    # Deferred apply can push the proposal evidence out of the log tail
+    # before the last client drains. Keep definite refusals separate so
+    # they cannot crowd out the smaller number of uncertain outcomes.
+    refused = deque(maxlen=8)
+    unknown = deque(maxlen=16)
+    try:
+        with path.open(errors="replace") as stream:
+            for line in stream:
+                if "data raft pre-admission failed" in line:
+                    refused.append(line.strip()[:512])
+                elif any(
+                    marker in line
+                    for marker in (
+                        "data raft batch outcome ",
+                        "data raft batch forward outcome unknown",
+                        "QuePaxa write outcome unknown",
+                    )
+                ):
+                    unknown.append(line.strip()[:512])
+    except OSError as err:
+        return {"error": str(err)}
+    return {"refusals": list(refused), "unconfirmed": list(unknown)}
 
 
 class UnconfirmedIncrement(AssertionError):
@@ -10410,6 +10435,14 @@ def assert_initial_placement(
         observed = None if last is None else last["placement_intents"]
         raise AssertionError(f"Data nodes did not report the placed shard: {observed}")
     except Exception as err:
+        if mixed_rows:
+            print(
+                "Voter write evidence:",
+                json.dumps(
+                    {i: write_failure_evidence(path) for i, path in logs.items()}
+                ),
+                file=sys.stderr,
+            )
         output = {
             i: path.read_text(errors="replace")[-3500:] for i, path in logs.items()
         }

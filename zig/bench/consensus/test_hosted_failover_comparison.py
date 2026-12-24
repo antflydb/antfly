@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from hosted_catalog_recovery import (
     ContendedCounter,
     UnconfirmedIncrement,
+    write_failure_evidence,
     measure_public_mixed_rows,
     catalog_sequence_identities,
     check_counter_history,
@@ -25,6 +26,26 @@ from hosted_failover_comparison import PROFILES, arguments, retained_storage, ve
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_voter_outcomes_survive_unrelated_log_traffic(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "process.log"
+            self.assertIn("error", write_failure_evidence(path))
+            errors = [
+                "warning: QuePaxa write outcome unknown group_id=5 slot=3 phase=apply",
+                "warning: data raft batch forward outcome unknown group_id=6",
+                "warning: data raft batch outcome missing group_id=6 index=42",
+            ]
+            path.write_text(
+                "\n".join(errors)
+                + "\n"
+                + "warning: data raft pre-admission failed phase=metadata_refresh\n"
+                * 60
+                + "warning: data raft document apply deferred\n" * 100
+            )
+            report = write_failure_evidence(path)
+            self.assertEqual(report["unconfirmed"], errors)
+            self.assertEqual(len(report["refusals"]), 8)
+
     def test_unknown_increments_are_observed_without_replay_or_success(self):
         both = Barrier(2, timeout=5)
 

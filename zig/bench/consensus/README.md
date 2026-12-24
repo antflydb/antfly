@@ -808,6 +808,16 @@ observations needed to determine visibility. It remains a failure. The
 harness now captures independent counters using the same strong-read
 diagnostics as shared keys and still fails on the first ambiguous write.
 
+The [five-round repeat](results/hosted-peer-metadata-loss-repeat-2026-12-23-macos-arm64.jsonl)
+passed all ten trials on the same binary. Every cold verification again
+covered 400 increments and 17 catalog receipts. First new acknowledgments
+took 23–77 ms on QuePaxa and 3,131–4,405 ms on Raft. The failure did not
+recur. Failed mixed workloads now also retain the last 16 uncertain
+outcome messages separately from eight pre-admission refusals per voter.
+This preserves group, index and phase diagnostics when deferred apply
+messages fill the normal log tail. These voter logs alone do not identify
+the outcome of an individual client request.
+
 #### Concurrent catalog preflight, December 23
 
 All [16 four-client trials](results/hosted-catalog-journal-2026-12-23-macos-arm64.jsonl)
