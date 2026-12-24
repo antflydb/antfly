@@ -4337,168 +4337,213 @@ for where no wait can be deferred".
 
 ## Whisper sizes against whisper.cpp and PyTorch on Metal, 2026-12-24
 
-One M4 Max (36 GB, shared; load average 0.6 to 5.5 while timing),
+One M4 Max (36 GB, shared; load average 1.0 to 4.1 while timing),
 ReleaseFast, warm servers, greedy, language given, whisper.cpp at the
 host's `~/ref` build (`-t 4`, beam 1), PyTorch MPS through transformers
-in float32. "Before" is the branch at a548bada37.
-
-**Only Whisper Small was on the host.** No checkpoint of tiny, base,
-medium, large-v3 or large-v3-turbo existed in any form (ours, Hugging
-Face, ggml), on the host or the laptop, and none was downloaded. The
-other sizes were exercised through checkpoints of the released shapes
-with random weights (float32 for tiny; float16, as the released files
-are, for large-v3 and large-v3-turbo), converted to ggml with
-whisper.cpp's own script. Those give encoder time and memory, which do
-not depend on the weights. They give no transcript, and their decode is
-448 tokens of noise that fails the fallback guards six times, so most
-steps are sampled on the host: their decode time per step is not the
-greedy path's. **No size other than Small is qualified by this section.**
-
-### Whisper Small
+(float32, and float16 for the checkpoints published in float16). Real
+checkpoints of tiny, small, large-v3-turbo and large-v3 from Hugging
+Face (`openai/whisper-*`) and the matching ggml files; base and medium
+were not downloaded and are not measured.
 
 HTTP round trips for ours and whisper.cpp; PyTorch is timed in process,
-so it carries no request overhead (ours adds about 11 ms around the
-pipeline). Median of ten warm requests (five for whisper.cpp at 180 s),
-ours and whisper.cpp run first and last around the others. "Now" and the
-references are one session; "before" is from the session an hour
-earlier, whose own references are in the last column.
+so it carries no request or audio container cost. Median of ten warm
+requests (five for whisper.cpp at 180 s, which runs with timestamps and
+context: with `no_timestamps` it drops the text of each window past its
+last full segment and answers a shorter transcript). Ours runs first and
+last around the references; both medians are listed.
 
-| Clip | Now | whisper.cpp | PyTorch MPS | Now against the faster | Before (its session: whisper.cpp, PyTorch) |
-|------|-----|-------------|-------------|------------------------|---------------------------------------------|
-| 5 s | 107.6, 108.3 | 109.2, 109.1 | 110.0 | 1% ahead | 108.4, 109.9 (112.5, 109.5) |
-| 30 s | 280.3, 280.5 | 298.3, 299.8 | 287.9 | 3% ahead | 292.5, 292.6 (313.7, 283.1) |
-| 180 s | 2,369, 2,378 | 2,294, 2,289 | 2,767 | 3 to 4% behind whisper.cpp | 8,900, 8,621 (2,406, 2,695) |
+| Size | Clip | Ours | whisper.cpp | PyTorch float32 | PyTorch float16 | Ours against the faster |
+|------|------|------|-------------|-----------------|-----------------|-------------------------|
+| tiny | 5 s | 27.5, 26.4 | 31.7, 31.2 | 27.9 | – | level to 5% ahead |
+| | 30 s | 39.0, 39.1 | 48.2, 47.6 | 34.2 | – | 14% behind PyTorch |
+| | 180 s | 600, 602 | 868, 868 | 1,194 | – | 31% ahead |
+| small | 5 s | 110.2, 108.2 | 109.4, 109.5 | 111.8 | – | level |
+| | 30 s | 284.4, 282.8 | 299.0, 298.1 | 289.0 | – | 2% ahead |
+| | 180 s | 2,207, 2,207 | 2,298, 2,289 | 2,753 | – | 4% ahead |
+| large-v3-turbo | 5 s | 317.3, 318.3 | 304.9, 305.7 | 320.4 | 261.6 | 4% behind whisper.cpp, 21% behind float16 |
+| | 30 s | 452.2, 455.0 | 443.2, 441.5 | 475.4 | 347.4 | 2 to 3% behind whisper.cpp, 30% behind float16 |
+| | 180 s | 3,205, 3,219 | 3,738, 3,726 | 3,898 | 2,986 | 7 to 8% behind float16 |
+| large-v3 | 5 s | 526.8, 516.5 | 501.8 | – | 412.5 | 3 to 5% behind whisper.cpp, 25% behind float16 |
+| | 30 s | 1,173, 1,156 | 1,168 | – | 891.3 | level with whisper.cpp, 30% behind float16 |
 
-The short clips did not change: in the earlier session the build before
-the last change measured 109.7 and 292.3, level with "before", and 3%
-behind PyTorch's in-process 283.1 at 30 s. The two sessions differ by 4%
-on the same binaries, so the 30 s row is level with PyTorch within what
-this host resolves, and ahead of whisper.cpp in both.
+Large-v3 is one session of three to five requests a clip with the
+stage timing on in the first of ours; its 180 s clip was not run.
 
-The 5 s and 30 s transcripts are the same text in all three runtimes and
-in both builds. The 180 s transcript is the same in both builds (493
-words). whisper.cpp's has 487 words and PyTorch's 495; they differ from
-ours in 14 and 12 places, each a word or punctuation choice at the same
-point of the audio ("outage on Tuesday night" against "out-hitch on.
-Tuesday night"), and whisper.cpp drops one sentence ours and PyTorch
-keep. With `no_timestamps` whisper.cpp answers in 1,503 ms and returns
-350 words: it drops the text of each window past its last full segment,
-so that row is not a comparison.
+Qualified against both references: tiny at 5 s and 180 s, small at every
+clip. Not qualified: tiny at 30 s (PyTorch in process), and both large
+sizes against PyTorch in float16; against whisper.cpp and PyTorch in
+float32 large-v3-turbo is 2 to 4% behind on the short clips and ahead on
+the long one, and large-v3 is level to 5% behind.
 
-Where the 180 s request went (ms, `ANTFLY_SERVER_GENERATE_TIMING=1`, six
-windows, 563 decode steps; whisper.cpp from `whisper-cli` timings over
-the same clip):
+The transcripts of the 5 s and 30 s clips are the same text in all three
+runtimes for every size. At 180 s they differ by words and punctuation
+at the same points of the audio: tiny 492 words (whisper.cpp 485,
+PyTorch 465; tiny is weak and the three disagree in many places), small
+493 (487, 495; 14 and 12 places), large-v3-turbo 494 (494, 495; five
+and four places, punctuation and number format). PyTorch float16 and
+float32 return the same text. Our own transcripts did not change with
+any change below.
 
-| Stage | Before | Now | whisper.cpp |
-|-------|--------|-----|-------------|
-| Mel | 18 | 17 | 37 |
-| Encoder | 40 (deferred) | 328 (waited: 55 a window) | 318 (53 a window) |
-| Setup | 363 (holds the encoder wait) | 66 | – |
-| Prompt prefill | 6,420 | 329 | 56 |
-| Decode | 1,613 (2.87 a step) | 1,608 (2.86 a step) | 2.65 a token |
+### What changed since f674459cdf
 
-The loss was the prompt. Each window after the first is conditioned on
-the previous window's text, 90 to 99 tokens, and those rows go through
-the decoder in one multi-row step. Its cross attention over the 1,500
-encoder rows took 1.05 s of the 1.3 s: past 32 query rows the Metal
-attention entry left the split kernels (one launch pair per query, keys
-split over thread groups) for the generic kernel, one thread per query
-head walking every key. Cross attention now takes the split kernels for
-every query row, planned or not; other attention keeps the 32-row block,
-since a self-attention block of hundreds of rows over as many keys is a
-different trade. A block's launch pairs are encoded as every stage, one
-barrier, every reduce (each query has its own partials region and output
-row); that took the prefill from 345 to 329 ms.
+Medians in ms; each column is from its own session, so a few percent
+between columns is the host:
 
-What is left against whisper.cpp on the long clip is still the prompt,
-329 ms against 56, and 0.2 ms a decode step. The prompt's remaining time
-was not split in a release build. In a Debug profile of one 90-row step
-the projections lead (Q/K/V 10.6 ms over the twelve layers, the other
-five projections 3.5 to 5.7 each): they run the kernels chosen for one
-decode row.
+| Size | Clip | a548bada37 | f674459cdf | Now |
+|------|------|------------|------------|-----|
+| tiny | 5 s / 30 s / 180 s | 87.7 / 92.2 / 1,849 | 27.5 / 39.9 / 653 | 27.0 / 39.0 / 601 |
+| small | 5 s / 30 s / 180 s | 108.4 / 292.5 / 8,900 | 107.6 / 280.3 / 2,369 | 109.2 / 283.6 / 2,207 |
+| large-v3-turbo | 5 s / 30 s / 180 s | HTTP 400 | 329 / 462 / 3,335 | 318 / 454 / 3,212 |
 
-The multi-row prefill is not a prepared schedule on Metal:
-`ANTFLY_WHISPER_TRACE_SETUP=1` now prints `initial rows=N source=true
-prepared=false` for every window, the four-row prompt included, and
-`ANTFLY_WHISPER_METAL_PROFILE=1` prints `schedule=false` on those steps.
-The initial schedule is declined while it is authored
-(`UnsupportedDenseSchedule`); which operation declines was not traced.
+The real large-v3-turbo checkpoint fails at a548bada37 the way the
+random-weight one did (`AssignedDenseRegionDispatchFailed`, HTTP 400 on
+every clip).
 
-Memory, `footprint` after each clip (MB, steady / peak):
+- **A conditioned window's prompt.** Each window after the first carries
+  the previous window's text, 90 to 99 rows, through the decoder in one
+  step. Its cross attention over the 1,500 encoder rows ran one launch
+  pair per query row: 192 launches a layer, about 4 ms a layer for a
+  fraction of the work in an encoder layer's attention. The split stage and
+  reduce kernels now index the query row in their grid (a batch item's
+  rows share its keys), so a block is one stage launch, one barrier and
+  one reduce launch. The results are the same bits as one row at a time.
+  Prompt prefill over the 180 s clip: tiny 81 to 25 ms, small 329 to
+  138, large-v3-turbo 162 to 100.
+- **Speech widths on the float16 projection tile.** The tile's shape
+  list had 768, 1,024 and the vision widths; a 1,280- or 384-wide
+  float16 slot over 1,500 encoder rows went to the vendor product with a
+  separate bias pass. With those widths admitted the large-v3-turbo
+  encoder is 263 ms a window (274 before) and its process peak fell from
+  2,302 to 2,140 MB.
+- **A pulled Whisper is a transcriber.** `antfly inference pull` of a
+  speech model with no task hint wrote a reader manifest with image
+  input, and every audio request failed with HTTP 400
+  (`DocumentCapabilityMismatch`).
 
-| | Ours before | Ours now | whisper.cpp | PyTorch MPS |
-|-|-------------|----------|-------------|-------------|
-| 5 s and 30 s | 664–792 / 974–987 | 665–822 / 974–998 | 692–838 / 828–838 | 1,986–2,006 |
-| after 180 s | 707 / 1,038–1,040 | 709–858 / 1,041–1,065 | 786–938 / 924–938 | 2,174–2,183 |
+Tried and not kept: the multi-row prefill as a prepared schedule. The
+initial schedule is declined because one operation has no route: the
+self-attention output projection over N rows is a float16 slot (a
+float32 Whisper checkpoint gets lossless float16 decoder slots), and
+neither the direct-row entry (float32 only) nor the assigned vendor
+entry takes it. Admitting float16 slots to the direct-row kernels makes
+every window print `initial rows=N source=true prepared=true`, with the
+same transcripts, and makes the prompt slower: small 439 ms against 329,
+because the prepared projections run the row kernels where the
+unprepared step runs the vendor product (FC1 and FC2 10 ms a step
+against 3.5). A prepared prefill needs the vendor product or the tile
+inside an assigned plan first.
 
-Unchanged: the peak is still 17 to 20% above whisper.cpp's on the short
-clips and 11 to 15% above after the long one (the Not done item below).
+### Where a request goes
 
-### The other shapes, random weights
+`ANTFLY_SERVER_GENERATE_TIMING=1` with the encoder waited for, ms:
 
-Before, a float16 checkpoint of the large-v3-turbo shape did not
-transcribe at all: the request failed with HTTP 400
-(`AssignedDenseRegionDispatchFailed`). The encoder's Q/K/V packs filled
-the 256 MiB pack cache at layer 26 and the frame treated the full cache
-as a failed dispatch. Three changes, each needed:
+| Size, clip | Mel | Encoder | Setup | Prefill | Decode | Steps | Pipeline | Request |
+|------------|-----|---------|-------|---------|--------|-------|----------|---------|
+| tiny, 30 s | 2 | 7 | 2 | 1 | 18 | 29 | 33.8 | 41.6 |
+| tiny, 180 s | 17 | 54 | 15 | 25 | 459 | 558 | 581 | 611 |
+| small, 30 s | 2 | 48 | 10 | 3 | 210 | 87 | 279 | 289 |
+| small, 180 s | 18 | 334 | 70 | 138 | 1,627 | 563 | 2,215 | 2,252 |
+| large-v3-turbo, 30 s | 3 | 264 | 5 | 8 | 144 | 87 | 453 | 459 |
+| large-v3-turbo, 180 s | 21 | 1,865 | 43 | 100 | 1,029 | 564 | 3,232 | 3,259 |
+| large-v3, 30 s | 3 | 266 | 46 | 50 | 772 | 87 | 1,166 | 1,173 |
 
-- A pack whose members are views of it is those members' only copy and
-  takes no room in the pack cache; only a pack held beside its members'
-  own buffers counts against `ANTFLY_METAL_DENSE_QKV_PACK_CACHE_MAX_MB`.
-- A full cache declines, and the frame projects the three slots
-  separately.
-- One decode row projects through three float16 slots in one encoder
-  (it returned an error for any slot that was not float32).
+"Pipeline" is the new `transcription host timing` line (`windows_us`);
+"Request" is the client's round trip in the same run.
 
-The shape gate on Small (`qualifiedMetalSmall`) is gone: the encoder's
-dense linear scope, the model encoder slots and the prepared Q/K/V packs
-apply to every size, and the provider decides per slot. A float16
-checkpoint's matrices are published as model slots from the file's own
-bytes (they were refused: only a borrowed float32 matrix qualified), its
-decoder triples are packed at load, and a projection that runs outside a
-schedule reuses the weight's model slot instead of copying it into a
-request slot.
+- **Around the pipeline.** A request costs 6 to 10 ms beyond the
+  pipeline at 30 s and 27 to 37 ms at 180 s: the JSON body carries the audio as
+  base64 (1.3 MB at 30 s, 7.7 MB at 180 s), about 4 ms a megabyte. The
+  WAV decode itself is 0.4 and 2.5 ms (`read audio decode`). That is
+  tiny's whole deficit at 30 s: its pipeline is 32 to 34 ms against
+  PyTorch's 34.2 in process. Where in the body handling the time goes
+  was not traced.
+- **Inside the pipeline, outside the stages.** Large-v3-turbo has 29 ms
+  at 30 s and 174 ms at 180 s that no stage timer covers, about 0.3 ms a
+  decode step; tiny and small have 4 and 6 ms at 30 s, 11 and 28 at
+  180 s. Large-v3-turbo decodes
+  step by step outside the dense schedule (below), so each step returns
+  a row to the host loop; what the loop does in that time was not
+  traced.
+- **The large encoder.** Per-kernel GPU time of one large-v3-turbo
+  window (`ANTFLY_METAL_TRACE_ENCODER_TIMING=1`, 257 ms): the three
+  float16 tiles a layer 120 ms, attention 60, the Q/K/V vendor product
+  41, the rest 16, and 20 ms between the frame's first encoder and the
+  first convolution. Small and tiny show the same gap (10 and 5 ms).
+  With the frame trace the first streamed command buffer of small's
+  encoder spends 3.2 ms in the driver before the GPU finishes its first
+  work and runs 6.9 ms against 3.5 for every later layer. The matrix
+  products run near 11.5 TFLOP/s, which leaves PyTorch's 224 ms little
+  room to be faster in them; the 40 ms to PyTorch is then the frame's
+  start and the attention kernel (1.9 ms a layer). That split is
+  arithmetic, not a measurement of PyTorch. Not changed.
+- **Decode per step** (ms): tiny 0.82 against whisper.cpp's 0.77 a token
+  and PyTorch's 0.9; small 2.89 against 2.65; large-v3-turbo 1.66 to 1.82 plus
+  the 0.3 above against 1.63 and PyTorch float16's 1.4; large-v3 8.9
+  against PyTorch float16's 7.6.
 
-| Shape | Measure | Before | Now | whisper.cpp | PyTorch MPS |
-|-------|---------|--------|-----|-------------|-------------|
-| tiny (float32) | encoder, ms | 28 | 8 to 13 | 13.5 | 5.9 |
-| | setup, ms a window | 133 | 11 to 15 | – | – |
-| | steady / peak, MB | 122–269 / 1,041–1,046 | 251–394 / 440–450 | 188–342 / 324–342 | 1,668 |
-| large-v3-turbo (float16) | request | HTTP 400 | answers | answers | answers |
-| | encoder, ms | – | 280 to 287 | 270 | 224 (float16), 261 (float32) |
-| | steady / peak, MB | – | 1,968–2,096 / 2,287–2,295 | 1,808–1,971 / 1,944–1,974 | 2,695 (float16), 5,792 (float32) |
-| large-v3 (float16) | request | not run | answers, host-bound | answers | answers |
+### Memory
 
-Decode per step on these runs (ours 1.04 ms for tiny and 1.72 for
-large-v3-turbo, over steps that are mostly sampled; whisper.cpp 0.86 and
-1.98 per greedy token; PyTorch 0.8 and 1.4) compares different work and
-is listed only so nobody re-derives it.
+`footprint` after each clip (MB, steady / peak):
+
+| Size | Clips | Ours | whisper.cpp | PyTorch MPS | Our peak over whisper.cpp |
+|------|-------|------|-------------|-------------|---------------------------|
+| tiny | 5 s and 30 s | 221–368 / 414–419 | 196–344 / 332–344 | 1,666–1,675 | 22 to 25% |
+| | after 180 s | 398–399 / 465 | 431–440 / 431–440 | 1,851 | 6 to 8% |
+| small | 5 s and 30 s | 671–814 / 980–986 | 700–831 / 830–837 | 1,991–2,006 | 17 to 18% |
+| | after 180 s | 692–852 / 1,039–1,041 | 923–934 / 923–934 | 2,183 | 11 to 13% |
+| large-v3-turbo | 5 s and 30 s | 1,832–1,984 / 2,140–2,158 | 1,946–1,962 / 1,946–1,963 | 2,683–2,696 (float16), 5,784–5,808 | 10% |
+| | after 180 s | 1,903–2,060 / 2,256–2,257 | 1,863–1,998 / 1,998–1,999 | 2,901 (float16), 5,940 | 13% |
+| large-v3 | 5 s and 30 s | 3,240–3,375 / 4,006–4,017 | 3,494–3,647 / 3,630–3,647 | 3,883–3,923 (float16) | 10% |
+
+Steady memory is under whisper.cpp's or within 25 MB of it for every
+size. The peak is
+within 15% for the large sizes and for the long clip; tiny's and small's
+short-clip peaks are 80 and 150 MB over. Device buffers of 4 MB or more
+(`ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=4`) peak at 153 MB live for
+tiny, 723 for small and 1,806 for large-v3-turbo, so tiny's 414 MB peak
+is mostly not device buffers; what the rest is was not traced.
+
+### Large-v3
+
+The real checkpoint is not host-bound in a release build. The earlier
+entry (26 ms a decode step, a host layer norm, 3,275 projections
+prepared in 100 s, a 5.9 GB peak) was a Debug build of a random-weight
+checkpoint whose decode fails the fallback guards. The real one answers
+the 5 s and 30 s clips with the reference transcripts at 8.9 ms a step,
+46 ms of setup and a 4.0 GB peak against whisper.cpp's 3.6. Its 180 s
+clip, its first-request preparation time and whether its decoder
+projections reuse the model slots were not measured.
 
 ## Not done
 
-- **Whisper sizes other than Small on Metal** (see Whisper sizes against
-  whisper.cpp and PyTorch on Metal):
-  - Tiny, base, medium, large-v3 and large-v3-turbo are not qualified:
-    no checkpoint of any was on the host, so there is no transcript, no
-    greedy decode time and no reference comparison for them.
+- **Whisper on Metal against PyTorch in float16, and what was not
+  traced** (see Whisper sizes against whisper.cpp and PyTorch on Metal):
+  - Large-v3-turbo is 21 to 30% behind PyTorch MPS in float16 on the
+    short clips and 7 to 8% on the long one, and 2 to 4% behind
+    whisper.cpp on the short clips; large-v3 is 25 to 30% behind
+    PyTorch float16 and level to 5% behind whisper.cpp. The encoder is
+    263 ms a window against 224: the frame's first command buffer and
+    the attention kernel, not the projections.
   - A float16 checkpoint (large-v3, large-v3-turbo) has no dense decode
-    schedule: the schedule's weight planes and token table are float32
-    host planes, so its decode runs step by step outside the schedule
-    and outside the pipelined device token choice.
-  - The large-v3 shape answers but is host-bound: 26 ms a decode step in
-    a Debug build, a layer norm that falls back to the host, 3,275
-    decoder projections prepared as request slots in 100 s (the model
-    slots that the large-v3-turbo shape reuses are not matched), and a
-    5.9 GB peak against whisper.cpp's 3.6. Raising the layer norm slot
-    capacity from 256 to 512 changed none of it and was not kept.
-  - The large-v3-turbo shape's encoder is 280 to 287 ms against 224 for
-    PyTorch in float16 and 270 for whisper.cpp, and its peak is 16 to
-    18% above whisper.cpp's; the tiny shape's peak is about a third
-    above.
-  - Whisper Small's 180 s clip is 3 to 4% behind whisper.cpp: a
-    conditioned window's prompt costs 66 ms against whisper.cpp's 11,
-    and the multi-row prefill is not a prepared schedule on Metal (the
-    initial schedule is declined while authored; not traced).
+    schedule: preparation stops at the first held weight plane, which is
+    float32 only (`heldHostProjectionPlane`), reached from the token
+    table. It needs float16 witness planes for the held weights and a
+    16-bit prepared token and position table through the assigned gather
+    route and the pipelined token lookup; a float32 copy of the token
+    table would cost 265 MB. Its decode runs step by step outside the
+    pipelined device token choice, with 0.3 ms a step outside the stage
+    timers.
+  - Tiny at 30 s is 14% behind PyTorch in process; the difference is the
+    request around the pipeline (base64 audio in a JSON body, about 4 ms
+    a megabyte), not traced further.
+  - The multi-row prefill is not a prepared schedule on Metal: a
+    float16 slot over N rows has no route in an assigned plan, and the
+    direct-row kernels are slower there than the vendor product.
+  - Tiny's and small's short-clip peaks are 22 to 25% and 17 to 18%
+    above whisper.cpp's (80 and 150 MB); the rest of tiny's peak beyond
+    its device buffers was not traced.
+  - Base and medium were not downloaded. Large-v3's 180 s clip and cold
+    preparation were not measured.
 - **Memory on Metal against the references** (see Process memory
   against the reference runtimes on Metal):
   - Gemma 4 E4B's peak is 13% above llama.cpp's with one prompt served
