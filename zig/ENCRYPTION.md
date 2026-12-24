@@ -18910,8 +18910,21 @@ accepted the pair and rejected an independently pinned capture missing
 outgoing voter 3. Both indexes travel with each report into the checkpoint
 history digest. The restart and retirement checks require the exit index
 to exceed every joint voter's observed applied position, including the
-departing voter's. Production capture and identity verification remain
-separate from this local check.
+departing voter's.
+
+For ordinary encrypted data voters the
+[placement reader](pkg/antfly/src/internal/raft_placement.zig) holds the
+placement and Raft locks while serializing one observation. The
+[operator collector](../scripts/recovery/raft_placement.py) visits every
+member of the voter union under a shared deadline. The local test opened
+four HTTP listeners during each paused stage and compared all seven
+authenticated responses with the direct WAL observations. It checked that
+absent or invalid credentials, the wrong voter, a demoted learner and
+invalid request bodies could not obtain evidence. This exercised loopback
+HTTP with fixture placements and a temporary service identity. Deployed
+peer authentication, transport and collection during automatic joint
+exit remain unqualified.
+
 Synthetic Raft and QuePaxa receipts cover a restart during joint consensus
 and a handoff completed between restarts. The stable snapshot adapter
 cannot supply a missing observation of the outgoing configuration.

@@ -2212,6 +2212,10 @@ pub const AntflyApiHandler = struct {
             try server.post(replay.completion_path, httpx.Handler.bind(self, internalNativeRestoreCompletion));
             try server.post(replay.progress_path, httpx.Handler.bind(self, internalNativeRestoreProgress));
         }
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.raft_placement, @import("../internal/raft_placement.zig").max_request_bytes, httpx.Handler.bind(self, internalRaftPlacement))
+        else
+            try server.post(internal_routes.raft_placement, httpx.Handler.bind(self, internalRaftPlacement));
         const prepare_limit = @import("../metadata/native_primary_readiness.zig").max_prepare_request_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_prepare, prepare_limit, httpx.Handler.bind(self, internalNativePrimaryPrepare))
@@ -5456,6 +5460,31 @@ pub const AntflyApiHandler = struct {
 
     fn internalManagedCohortAttest(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return self.internalManagedSetup(ctx, false);
+    }
+
+    fn internalRaftPlacement(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../internal/raft_placement.zig");
+        try ctx.setHeader("Cache-Control", "no-store");
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const reader = self.api_server.cfg.raft_placement orelse return textResponse(ctx, 503, "Raft placement unavailable");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "Raft placement request required");
+        if (body.len > wire.max_request_bytes) return textResponse(ctx, 413, "Raft placement request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(wire.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid Raft placement request"),
+        };
+        defer parsed.deinit();
+        if (parsed.value.group_id == 0 or parsed.value.node_id == 0) return textResponse(ctx, 400, "invalid Raft placement identity");
+        var bytes = reader.read_fn(reader.ptr, ctx.allocator, parsed.value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.PlacementIdentityMismatch, error.PlacementNotVoter, error.MembershipEntryUnavailable, error.UnknownGroup => return textResponse(ctx, 409, @errorName(err)),
+            else => return textResponse(ctx, 503, "Raft placement unavailable"),
+        };
+        defer ctx.allocator.free(bytes);
+        return ownedJsonResponse(ctx, 200, &bytes, ctx.allocator);
     }
 
     fn internalNativePrimaryPrepare(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {

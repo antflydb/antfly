@@ -17,6 +17,7 @@ const std = @import("std");
 const openapi = @import("antfly_internal_openapi");
 
 pub const base = "/internal/v1";
+pub const raft_placement = base ++ "/raft/committed-placement-v1";
 pub const native_primary_prepare = base ++ "/native-primary/prepare-v1";
 pub const native_primary_mount = base ++ "/native-primary/mount-proof-v1";
 pub const native_primary_retirement_support = base ++ "/native-primary/retirement-support-v1";

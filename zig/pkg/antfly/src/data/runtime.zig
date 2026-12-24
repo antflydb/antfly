@@ -14645,6 +14645,7 @@ pub const DataServer = struct {
         api_server_cfg.native_split_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = splitHistoryCutLocalOperation } else null;
         api_server_cfg.native_merge_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = mergeHistoryCutLocalOperation } else null;
         api_server_cfg.native_history_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPageOperation } else null;
+        api_server_cfg.raft_placement = if (self.data_raft != null) @import("../internal/raft_placement.zig").Reader.bind(self) else null;
         api_server_cfg.native_primary_prepare = if (self.data_raft != null and self.primary_key_registry.directory != null)
             .{ .ptr = self, .invoke_fn = nativePrimaryPrepareOperation }
         else

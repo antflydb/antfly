@@ -1820,6 +1820,7 @@ pub const ApiHttpServerConfig = struct {
     native_history_control: ?@import("history_control_operations.zig").Port = null,
     native_history_bootstrap_page: ?@import("history_page_operations.zig").Bootstrap.Port = null,
     native_history_page: ?@import("history_page_operations.zig").Port = null,
+    raft_placement: ?@import("../internal/raft_placement.zig").Reader = null,
     native_primary_prepare: ?@import("../metadata/native_primary_readiness.zig").PreparePort = null,
     native_primary_mount: ?@import("../metadata/native_primary_readiness.zig").MountPort = null,
     native_primary_retirement_drain: ?@import("../metadata/native_primary_birth.zig").Retirement.DrainPort = null,

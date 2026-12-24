@@ -86,27 +86,14 @@ def managed_raft_driver():
 
 
 def test_encrypted_raft_handoff_verifies_durable_placement_pair(
-    managed_raft_driver, tmp_path
+    managed_raft_driver, tmp_path, monkeypatch
 ):
-    run = subprocess.run(
-        [
-            managed_raft_driver,
-            "--test-filter",
-            "three voter encrypted Raft quorum resumes committed joint voter swap",
-            "--require-no-skips",
-        ],
-        cwd=ZIG_ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=120,
-    )
-    assert run.returncode == 0, run.stdout
-    captured = re.findall(
-        r"^antfly-raft-(joint|stable)-reports (.+)$", run.stdout, re.MULTILINE
-    )
-    assert [name for name, _ in captured] == ["joint", "stable"], run.stdout
+    monkeypatch.syspath_prepend(str(ZIG_ROOT.parent / "scripts"))
+    from recovery.raft_placement import ENDPOINT, collect
 
+    # Use a throwaway service identity for this loopback fixture only.
+    monkeypatch.setenv("ANTFLY_INTERNAL_SERVICE_SECRET", os.urandom(32).hex())
+    monkeypatch.setenv("ANTFLY_INTERNAL_SERVICE_ISSUER", "raft-placement-test")
     # The approved roster is independent of the observed WAL reports.
     stages = []
     for joint in (True, False):
@@ -121,6 +108,110 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
                 placement=dict(backend="raft", generations={"3021": generations}),
             )
         )
+
+    def read_stage(urls, stage):
+        assert len(urls) == len(set(urls)) == 4
+        ports = []
+        for url in urls:
+            match = re.fullmatch(r"http://127[.]0[.]0[.]1:([0-9]+)", url)
+            assert match, url
+            ports.append(int(match[1]))
+
+        def request(
+            node, method, path, body, *, timeout, max_bytes, expected=200, auth=True
+        ):
+            headers = {"Content-Type": "application/json"}
+            if auth:
+                headers.update(internal_service_headers())
+            if auth == "invalid":
+                headers["X-Antfly-Trusted-Principal"] = "invalid-fixture-token"
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", ports[node - 1], timeout=timeout
+            )
+            try:
+                connection.request(method, path, body, headers)
+                response = connection.getresponse()
+                data = response.read(max_bytes + 1)
+                assert response.status == expected, (response.status, data)
+                if expected == 200:
+                    assert response.getheader("Cache-Control") == "no-store"
+                return data
+            finally:
+                connection.close()
+
+        # Legacy unauthenticated ingress is enabled on the fixture. The
+        # endpoint itself must still require an authenticated service.
+        for node, body, expected, auth in (
+            (1, b'{"group_id":3021,"node_id":1}', 401, False),
+            (1, b'{"group_id":3021,"node_id":1}', 401, "invalid"),
+            (1, b'{"group_id":3021,"node_id":1,"node_id":1}', 400, True),
+            (1, b'{"group_id":3021,"node_id":1}' + b" " * 256, 413, True),
+            (1, b'{"group_id":3022,"node_id":1}', 409, True),
+            (1, b'{"group_id":3021,"node_id":2}', 409, True),
+            (1, b'{"group_id":3021,"node_id":1,"voters":[1]}', 400, True),
+            (1, b'{"group_id":0,"node_id":1}', 400, True),
+        ):
+            request(
+                node,
+                "POST",
+                ENDPOINT,
+                body,
+                timeout=5,
+                max_bytes=4096,
+                expected=expected,
+                auth=auth,
+            )
+        if "outgoing" not in stage["groups"]["3021"]:
+            request(
+                3,
+                "POST",
+                ENDPOINT,
+                b'{"group_id":3021,"node_id":3}',
+                timeout=5,
+                max_bytes=4096,
+                expected=409,
+            )
+        return collect(stage, request, timeout=15)
+
+    rows = []
+    with (tmp_path / "driver.log").open("w+") as log:
+        process = subprocess.Popen(
+            [
+                managed_raft_driver,
+                "--test-filter",
+                "three voter encrypted Raft quorum resumes committed joint voter swap",
+                "--require-no-skips",
+            ],
+            cwd=ZIG_ROOT,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env={**os.environ, "ANTFLY_TEST_RAFT_PLACEMENT_DIR": str(tmp_path)},
+        )
+        try:
+            for label, stage in zip(("joint", "stable"), stages, strict=True):
+                deadline = time.monotonic() + 45
+                while process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        urls = json.loads((tmp_path / label).read_bytes())
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        time.sleep(0.02)
+                        continue
+                    rows.append(read_stage(urls, stage))
+                    (tmp_path / (label + ".done")).touch()
+                    break
+                else:
+                    pytest.fail((tmp_path / "driver.log").read_text())
+            assert process.wait(timeout=45) == 0, (tmp_path / "driver.log").read_text()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        log.seek(0)
+        captured = re.findall(
+            r"^antfly-raft-(joint|stable)-reports (.+)$", log.read(), re.MULTILINE
+        )
+        assert [name for name, _ in captured] == ["joint", "stable"]
+        assert rows == [json.loads(raw) for _, raw in captured]
 
     def verify(reports):
         args = [
@@ -141,8 +232,7 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
             )
         return subprocess.run(args, capture_output=True, text=True, timeout=30)
 
-    # Preserve the exact reports, including any duplicate JSON fields.
-    result = verify("[" + ",".join(raw for _, raw in captured) + "]")
+    result = verify(json.dumps(rows))
     assert result.returncode == 0, result.stderr
     joint, stable = [
         stage["committed_placements"]["3021"] for stage in json.loads(result.stdout)
@@ -153,7 +243,6 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
         r["applied_index"] for r in joint.values()
     )
     # Re-pin an incomplete capture so only the coverage check can reject it.
-    rows = [json.loads(raw) for _, raw in captured]
     rows[0] = [r for r in rows[0] if r["node_id"] != 3]
     rejected = verify(json.dumps(rows))
     assert rejected.returncode == 2 and not rejected.stdout

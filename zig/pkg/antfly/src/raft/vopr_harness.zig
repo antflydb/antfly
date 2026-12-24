@@ -3765,6 +3765,59 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
             return .{ .record = .{ .group_id = group, .replica_id = id, .local_node_id = id }, .peer_node_ids = &all_nodes };
         }
 
+        // Let the operator fixture collect the same cut via the production
+        // HTTP handlers while all four consensus loops are paused.
+        fn servePlacement(peers: []@This(), alloc: std.mem.Allocator, label: []const u8, directory: []const u8) !void {
+            const Api = @import("../api/http_server.zig").ApiHttpServer;
+            const Runtime = @import("../api/http_test_runtime.zig").Runtime;
+            const Owner = struct {
+                data_raft_reconcile_mutex: std.atomic.Mutex = .unlocked,
+                data_raft_mutex: std.atomic.Mutex = .unlocked,
+                last_data_raft_local_intents: [1]@import("reconciler.zig").PlacementIntent,
+                data_raft: ?*service.ManagedHttpHostService,
+            };
+            const secret = std.mem.span(std.c.getenv("ANTFLY_INTERNAL_SERVICE_SECRET") orelse return error.MissingFixtureSecret);
+            const issuer = std.mem.span(std.c.getenv("ANTFLY_INTERNAL_SERVICE_ISSUER") orelse return error.MissingFixtureIssuer);
+            var owners: [4]Owner = undefined;
+            const servers = try alloc.alloc(Api, peers.len);
+            var listeners: [4]Runtime = undefined;
+            var urls: [4][]const u8 = undefined;
+            var count: usize = 0;
+            defer for (listeners[0..count], servers[0..count]) |*listener, *api| {
+                listener.deinit();
+                api.deinit();
+            };
+            for (peers, 0..) |*peer, i| {
+                owners[i] = .{ .last_data_raft_local_intents = .{swapIntent(i + 1)}, .data_raft = &peer.sim.?.runtime.svc };
+                servers[i] = Api.init(a, .{
+                    .internal_service_secret = secret,
+                    .internal_service_issuer = issuer,
+                    .internal_service_accept_legacy_unauthenticated = true,
+                    .raft_placement = @import("../internal/raft_placement.zig").Reader.bind(&owners[i]),
+                }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+                listeners[i] = Runtime.startOwned(a, &servers[i]) catch |err| {
+                    servers[i].deinit();
+                    return err;
+                };
+                count += 1;
+                urls[i] = try listeners[i].baseUri(alloc);
+            }
+            const path = try std.fs.path.join(alloc, &.{ directory, label });
+            const done = try std.fmt.allocPrint(alloc, "{s}.done", .{path});
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try std.json.Stringify.valueAlloc(alloc, &urls, .{}) });
+            for (0..3000) |_| {
+                std.Io.Dir.cwd().access(io, done, .{}) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        try sleepForNanos(10 * std.time.ns_per_ms);
+                        continue;
+                    },
+                    else => return err,
+                };
+                return;
+            }
+            return error.PlacementCollectionTimeout;
+        }
+
         fn reportPlacement(peers: []@This(), alloc: std.mem.Allocator, phase: EncryptedQuorumCut, expected_index: u64) !void {
             var reports: [4]storage.WalReplicaProvider.CommittedPlacement = undefined;
             var count: usize = 0;
@@ -3787,7 +3840,9 @@ fn encryptedHttpQuorumWithRestart(cut: EncryptedQuorumCut, restart_joint: bool) 
             }
             try std.testing.expectEqual(@as(usize, if (phase == .swapping) 4 else 3), count);
             const json = try std.json.Stringify.valueAlloc(alloc, reports[0..count], .{});
-            std.debug.print("\nantfly-raft-{s}-reports {s}\n", .{ if (phase == .swapping) "joint" else "stable", json });
+            const label = if (phase == .swapping) "joint" else "stable";
+            std.debug.print("\nantfly-raft-{s}-reports {s}\n", .{ label, json });
+            if (std.c.getenv("ANTFLY_TEST_RAFT_PLACEMENT_DIR")) |dir| try servePlacement(peers, alloc, label, std.mem.span(dir));
         }
 
         fn replaceVoter(peers: []@This(), alloc: std.mem.Allocator, phase: EncryptedQuorumCut, restart: bool) !void {

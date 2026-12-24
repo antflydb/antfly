@@ -433,6 +433,30 @@ voter 3 for voter 4 in group 3021 has this joint stage.
 }
 ```
 
+For an ordinary encrypted Raft data group, send an authenticated
+`POST /internal/v1/raft/committed-placement-v1` to each data node directly.
+For example, send `{"group_id":3021,"node_id":3}` to the listener for
+node 3. This read requires an internal service credential even during
+legacy authentication rollout. Use the approved authenticated transport
+for that host and disable redirects. A successful response is one JSON
+observation. The host obtains the relocation generation from its admitted
+placement and the voting sets and indexes from the local Raft owner.
+Never use the public load balancer for these reads.
+
+A busy owner or unavailable WAL returns 503. A wrong voter, a learner
+outside the outgoing set, an unknown placement or a configuration entry
+no longer available after compaction returns 409. Stop the handoff if
+the intended joint configuration cannot be observed. A snapshot index
+is not a substitute for the configuration entry.
+
+The [collector](../../scripts/recovery/raft_placement.py) accepts a pinned
+stage and an operator-supplied request function. Call
+`collect(stage, request, timeout=30)`. The callback receives the numeric
+node ID, method, path, JSON bytes and keyword arguments `timeout` and
+`max_bytes`. It must authenticate the peer, require success, enforce the
+read limits and return response bytes. The collector bounds the entire
+round and rejects a response that belongs to a different node or group.
+
 Collect a JSON array with one observation per group and voter, including
 outgoing-only voters. Each observation contains numeric `group_id`, `node_id`,
 `relocation_generation`, `membership_index`, `applied_index` and ordered
