@@ -73,11 +73,8 @@ pub const Activation = struct {
         public: signing.PqPublicKey,
 
         pub fn init(root: *const signing.PqIdentity, pin: [32]u8) !Signer {
-            var pair = try signing.MLDSA87.KeyPair.generateDeterministic(root.seed);
-            defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
-            const public = pair.public_key.toBytes();
-            if (!std.crypto.timing_safe.eql([32]u8, signing.pqKeyId(&public), pin) or
-                !std.crypto.timing_safe.eql([32]u8, pin, root.key_id)) return error.StoreRootEnrollmentChanged;
+            if (!std.crypto.timing_safe.eql([32]u8, pin, root.key_id)) return error.StoreRootEnrollmentChanged;
+            const public = root.verifier() catch return error.StoreRootEnrollmentChanged;
             return .{ .root = root.*, .public = public };
         }
 
@@ -569,7 +566,12 @@ test "managed conditional decoder activation preserves both hybrid signature dom
     const public = pair.public_key.toBytes();
     const pin = keys.pqKeyId(&public);
     const pq: keys.PqIdentity = .{ .seed = @splat(51), .root_incarnation = 5, .key_id = pin };
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, Activation.Signer.init(&pq, @splat(0)));
+    var mismatched = pq;
+    mismatched.seed[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, Activation.Signer.init(&mismatched, pin));
     const signer = try Activation.Signer.init(&pq, pin);
+    try std.testing.expectEqualSlices(u8, &public, &signer.public);
     const classical: [64]u8 = @splat(28);
     const transcript = "cohort activation";
     const digest = Activation.message(transcript, classical, pin);

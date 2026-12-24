@@ -17149,8 +17149,18 @@ still require independent qualification.
 
 CI inventories direct signature verifiers in the server and embedded
 packages, including relative imports of the root signer. It also flags
-direct ML-DSA-44 and ML-DSA-65 signing key declarations for review,
-including qualified imports and type aliases.
+direct Ed25519 and ML-DSA signing key declarations under each Zig
+package's `src` tree for review, including qualified imports and type
+aliases. The ML-DSA-87 inventory counts direct key references per file.
+It cannot establish which permission checks a caller performed. A
+separate authorization inventory covers new search request construction
+throughout the server, including C ABI and serverless adapters.
+
+Managed Raft row activation checks the enrollment pin and uses the root
+identity's shared verifier to validate the ML-DSA-87 public key against
+the provisioned seed. The stripped Debug activation tests passed with
+both signature domains, mismatched seed and enrollment rejection, and
+the requirement for every enrolled voter in the elected term.
 
 The [local audit checkpoint codec](pkg/antfly-embedded/src/storage/db/root_audit_checkpoint_io.zig)
 requires a prepared ML-DSA-87 identity on the signing root. Provision it
@@ -18185,6 +18195,16 @@ source file and writer key before restoring with independent archive and
 destination keyrings. This exercises the cloud restore path after download.
 Provider identity, permissions and object retention require separate drills.
 
+The kind and offline rotation tools share the native envelope commands.
+The kind pod making the first change checks every predecessor on its own
+mounts. After an interruption the next pod verifies each store with either
+its original ring or, after explicit key unavailability, its replacement.
+Both sets of keyring files must be present and nonempty. Only after this
+full pass does it resume pending writes. Before replacing the interrupted
+pod the controller compares its predecessor receipts with the pinned
+inventory, including the store identity and digest. A failure during a write still
+requires inspection of the durable envelopes on retry.
+
 The [QuePaxa catalog drill](../scripts/kind_encrypted_voters.py) uses three
 voters on distinct nodes and rewraps the journal and metadata projection
 on each PVC. It checks catalog writes during each outage and compares
@@ -18202,6 +18222,16 @@ publication. The follow-up package `66803e7d29d0` passed both drills
 with strict version 1 descriptors. The [shared verifier](../scripts/recovery/kind.py)
 matches each key and store owner and checks that rewrapping preserves
 the store ID, index enrollment and required WAL cipher.
+
+The stripped Linux arm64 Debug binary `c5076a2202f5` also passed the
+three-node catalog and three-shard data drills. Offline replay matched
+the catalog report `a089d8f7ad06` and data report `7af4d61016fc`. The
+combined drill compared the interrupted pod's predecessor receipts with
+the inventory for each of six voters. It verified 42 data envelopes and
+six catalog envelopes, nine writes during data voter outages, 21 local
+rows on each isolated data voter and three writes after recovery. This
+run exercised the revised Python controller with a cached Linux binary.
+It does not qualify subsequent Zig changes or hosted storage.
 
 The [data drill](../scripts/kind_encrypted_data.py) and volume drill default
 to one shard. Pass `--shards 3` to exercise three ranges on three QuePaxa

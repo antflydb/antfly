@@ -349,7 +349,7 @@ def primitive_proof_operations(source, *, signing=False):
     for owner, name, operation in references:
         kind = aliases.get(name)
         if signing:
-            if kind in {"ed25519", "mldsa44", "mldsa65"}:
+            if kind in {"ed25519", "mldsa44", "mldsa65", "mldsa87"}:
                 yield owner, kind
         elif kind and operation == operations_by_kind.get(kind, "Signature"):
             yield owner, kind
@@ -497,24 +497,63 @@ class HybridProofPolicy(unittest.TestCase):
     def test_pq_signers_outside_policy_require_review(self):
         source = """
             const Other: type = @import("std").crypto.sign.mldsa.MLDSA65;
-            fn sign() void { _ = Other.KeyPair; _ = MLDSA44.SecretKey; }
+            const Full = std.crypto.sign.mldsa.MLDSA87;
+            fn sign() void { _ = Other.KeyPair; _ = MLDSA44.SecretKey; _ = Full.KeyPair; }
         """
         self.assertEqual(
             list(primitive_proof_operations(source, signing=True)),
-            [("sign", "mldsa65"), ("sign", "mldsa44")],
+            [("sign", "mldsa65"), ("sign", "mldsa44"), ("sign", "mldsa87")],
         )
 
-    def test_classical_signer_inventory(self):
+    def test_primitive_signer_inventory(self):
         # Test blocks are skipped. Pin out-of-line fixtures individually so
         # a new proof cannot bypass the root signer by naming a helper test*.
         observed = []
-        for root in (ROOT / "antfly/src", ROOT / "antfly-embedded/src"):
-            for path in root.rglob("*.zig"):
-                for owner, kind in primitive_proof_operations(
-                    path.read_text(), signing=True
-                ):
-                    self.assertEqual(kind, "ed25519", (path, owner))
-                    observed.append((path.relative_to(root).as_posix(), owner))
+        pq = Counter()
+        for path in ROOT.glob("*/src/**/*.zig"):
+            for owner, kind in primitive_proof_operations(
+                path.read_text(), signing=True
+            ):
+                if kind == "mldsa87":
+                    # Count direct key access as well as raw signing calls.
+                    # Struct fields and file-level aliases have no function owner.
+                    pq[path.relative_to(ROOT).as_posix()] += 1
+                    continue
+                self.assertEqual(kind, "ed25519", (path, owner))
+                package, _, relative = path.relative_to(ROOT).as_posix().split("/", 2)
+                self.assertEqual(
+                    package,
+                    "antfly-embedded"
+                    if relative.startswith("storage/db/")
+                    else "antfly",
+                )
+                observed.append((relative, owner))
+        self.assertEqual(
+            pq,
+            Counter(
+                {
+                    "antfly-embedded/src/common/mldsa87.zig": 1,
+                    "antfly-embedded/src/system_catalog/selinux_linux.zig": 2,
+                    "antfly-embedded/src/system_catalog/security_labels.zig": 2,
+                    "antfly-embedded/src/storage/db/root_signing_identity.zig": 3,
+                    "antfly/src/pgwire/selinux_bootstrap.zig": 1,
+                    "antfly/src/pgwire/server.zig": 1,
+                    # Fixture builders outside Zig test blocks.
+                    "antfly/src/data/fk_retirement_worker.zig": 1,
+                    "antfly/src/metadata/consensus_proof_fixture.zig": 1,
+                    "antfly/src/metadata/fk_initial_retirement_ack.zig": 2,
+                    "antfly/src/raft/transport/managed_cohort.zig": 1,
+                    "antfly/src/api/relational_index/owner_execution.zig": 2,
+                    "antfly/src/api/sql/testing/lifecycle/sql_replication_catalog_integration_test.zig": 1,
+                    "antfly/src/api/sql/testing/lifecycle/sql_security_label_lifecycle_integration_test.zig": 1,
+                    "antfly/src/metadata/storage/apply_store.zig": 10,
+                    "antfly/src/metadata/schema_validation/attestation.zig": 1,
+                    "antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig": 2,
+                    "antfly/src/metadata/sql/relation_lifecycle/unpublished_retirement.zig": 1,
+                    "antfly/src/metadata/sql/relation_lifecycle/target_images.zig": 1,
+                }
+            ),
+        )
         self.assertCountEqual(
             observed,
             [
@@ -1696,6 +1735,7 @@ class HybridProofPolicy(unittest.TestCase):
         for name in ("acceptOpen", "establish", "acceptEnvelope"):
             self.assertIn("verifyPeerProof(", function_flow(link, name))
         rows = (root / "data/managed_row_log.zig").read_text()
+        self.assertIn("root.verifier()", function_flow(rows, "init"))
         self.assertIn(
             "tryfamily(purpose).verifyPinned(pin,public,&message(transcript,classical,pin),proof[public_size..]);",
             function_flow(rows, "verifyContribution"),
@@ -3332,6 +3372,36 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     ("table_reads.zig", "consumerTests"): 28,
                     ("table_reads.zig", "implementationTests"): 11,
                     ("table_reads/graph.zig", "consumerTests"): 2,
+                }
+            ),
+        )
+
+    def test_server_requests_outside_api_require_authorization_review(self):
+        server = ROOT / "antfly/src"
+        observed = Counter(
+            (path.relative_to(server).as_posix(), owner)
+            for path in server.rglob("*.zig")
+            if not path.is_relative_to(server / "api")
+            for owner in fresh_search_requests(path.read_text())
+        )
+        self.assertEqual(
+            observed,
+            Counter(
+                {
+                    # The C ABI constructs deadline and cancellation controls.
+                    ("capi/server_owner.zig", "searchStorageKernelQueryJson"): 1,
+                    # The serverless adapter builds response and graph controls.
+                    (
+                        "serverless/api/http_handler.zig",
+                        "executePlainPublicTableQueryJsonValueAlloc",
+                    ): 1,
+                    (
+                        "serverless/api/http_handler.zig",
+                        "handleTablePublicGraphQueryRequestValue",
+                    ): 1,
+                    ("tools/hbc_trace.zig", "debugGlobalApprox"): 1,
+                    ("tools/hbc_leaf_debug.zig", "debugGlobalApprox"): 1,
+                    ("vopr/distributed_query.zig", "run"): 1,
                 }
             ),
         )
