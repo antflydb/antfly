@@ -3608,8 +3608,9 @@ What is left:
   and its image request 1% (681 to 685 against 674 to 675); its long
   request is 3% ahead. Both gaps are decode steps the device is busy for
   the whole of: 11.3 to 11.5 ms a token against 11.1 to 11.3. The
-  per-kernel table is below; the step's weight rows are not what is
-  left, the waits between its 583 dependent dispatches are.
+  per-kernel table is below; the weight rows run at the memory rate and
+  what is left is about 2 ms of waiting between 583 dependent
+  dispatches.
 - E2B's image request is 1% behind (418 to 420.5 against 414.5 to 415;
   level in rotation, 420 against 419). Its image stage is 162 ms. Host
   ticks in a Debug build (host times inflated, device times not): 18 ms
@@ -3657,7 +3658,7 @@ runs. Milliseconds a token:
 | Kernel family | Dispatches | Repeated | Removed | Weights read | In place |
 | --- | --- | --- | --- | --- | --- |
 | gate and up, paired (`q4_0_pair_activation_1x_reduce_nr4_nsg2`) | 42 | 3.07 | 3.72 | 1,239 MB | 333 GB/s |
-| q, output and down rows (`q4_0_linear_1x_reduce_nr4_nsg4`) | 103 | 2.49 | 3.49 | 796 MB | 228 GB/s |
+| q, output and down rows and the head (`q4_0_linear_1x_reduce_nr4_nsg4`) | 103 | 2.49 | 3.49 | 1,173 MB | 336 GB/s |
 | q, k and v of a donor layer (`q4_0_qkv_mmv_4x4`) | 24 | 0.22 | 0.47 | 106 MB | 228 GB/s |
 | attention, staged (`..._gqa_split_stage`) | 42 | 0.52 | 0.88 | | |
 | attention, reduce | 42 | 0.15 | 0.20 | | |
@@ -3669,43 +3670,61 @@ runs. Milliseconds a token:
 | per-layer input gate (`q4_0_activation_rhs_1x_reduce_out_f16`) | 42 | 0.29 | n/a | 16 MB | |
 | per-layer input projection (`q4_0_linear_1x_reduce_in_f16_small`) | 42 | 0.11 | 0.10 | 16 MB | |
 | head norm and rotation (two kernels) | 42 | 0.25 | 0.24 and n/a | | |
-| LM head and argmax (five kernels) | 8 | 0.20 | 0.28 | | |
-| all | 583 | 8.16 | | 2,173 MB | |
+| per-layer input projection and argmax tail (five kernels) | 8 | 0.20 | 0.28 | | |
+| all | 583 | 8.16 | | 2,550 MB | |
 
 The per-layer input's two n/a rows got slower when removed (12.4 and
-12.7 ms), presumably because the head's refinement is data dependent and
-stale activations cost it over a millisecond; a removal is only read
-where the frame got faster. The split rotation's removal was not run.
-Repeats undercount the weight rows: the paired kernel's repeat reads at
-404 GB/s on a machine whose memory peaks at 410, so a repeat is served
-from cache. By scope, in place: a donor layer's attention through gate
-and up 177.5 us, a shared-KV layer's 167.7, down and its norm 67.5 (down
-alone about 60 us, 246 GB/s), the per-layer input's three small kernels
-41 us against 13 us of work.
+12.7 ms), which is not explained; a removal is only read where the frame
+got faster. The split rotation's removal was not run. Repeats undercount
+the weight rows: the paired kernel's repeat reads at 404 GB/s on a
+machine whose memory peaks at 410, so a repeat is served from cache.
 
-That last ratio is the finding. Every kernel in a layer reads what the
-one before wrote, the encoder is serial, and each of the 583 dispatches
-waits for the last to drain: the families' repeated work sums to 8.2 ms
-of an 11.55 ms frame. The same frame encoded with concurrent dispatch
-and every barrier dropped (wrong results, timing only, not committed)
-takes 7.30 ms; with concurrent dispatch and its 577 barriers
-(`ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1`) 12.16. So about
-4.2 ms of a token, 7 us a dispatch, is the device waiting between
-dependent kernels, and the weight rows are not the gap. E2B has the same
-13.8 dispatches a layer (483 a token, 6.13 ms) and is ahead, presumably
-because llama.cpp's graph has more of them at a size where they weigh
-more.
+The frame in order, one encoder a planned scope
+(`ANTFLY_METAL_TRACE_ENCODER_TIMING_SEQUENCE=1` now lists every dispatch
+of an encoder, not only the first two kernels in its label), median of
+86 frames, 12.25 ms timed:
+
+| Scope | Per token | us each | Dispatches in order |
+| --- | --- | --- | --- |
+| token and per-layer rows | 1 | 8 | `q6_k_get_rows` twice |
+| per-layer input projection, 2,560 to 42 x 256, F16 | 1 | 201 | `apply_linear_f16_1x_reduce`, `apply_rms_norm_rows`, `apply_add_scale_1x` |
+| A, donor layer | 24 | 176 (210 on every sixth) | `rms_norm_rows_simd4_reduce`, `q4_0_qkv_mmv_4x4`, `qkv_head_rms_rope_f32_sg32`, `paged_f16_kv_seed`, attention stage, attention reduce, `q4_0_linear` (output), `rms_residual_rms_f32_256`, `q4_0_pair_activation` (gate and up) |
+| A, shared-KV layer | 18 | 166 (196 on every sixth) | the same with `q4_0_linear` (q) and `head_rms_rope_split_f32_sg32` for the first three, no seed |
+| B | 42 | 69 | `q4_0_linear` (down), `rms_norm_add_1x`, `q4_0_activation_rhs_1x_reduce_out_f16` (per-layer input gate) |
+| C | 41 | 14 | `q4_0_linear_1x_reduce_in_f16_small`, `rms_norm_add_scale_1x` |
+| C of the last layer, with the head | 1 | 1,095 | the same two, then `rms_norm_rows_simd4_reduce`, `q4_0_linear` (the 262,144-row head), `argmax_logits_partials` and `_reduce`, `q6_k_argmax_seed` and `_refine` |
+
+Totals a token: A 7.41 ms, B 2.89, C 0.59, the head 1.08, the per-layer
+input projection 0.20. The head is one dispatch of the `q4_0_linear`
+family, so that family's row in the first table is 796 MB of layers plus
+the head's 377 MB: 1,173 MB in 3.49 ms, 336 GB/s, the paired kernel's
+rate. An earlier reading of this table took the 41 us average of the C
+scopes for the per-layer input; 41 of them are 14 us and the last carries
+the head.
+
+Each kernel in a layer reads what the one before wrote. A's nine
+dispatches are about 147 us of work at those rates in 176 us, B's three
+56 in 69, C's two 6 in 14: 3 to 4 us of waiting a dispatch, about 2 ms a
+token over 583. The same frame encoded with concurrent dispatch and
+every barrier dropped (wrong results, timing only, not committed) takes
+7.30 ms, which is everything overlapping and not a reachable figure.
+With concurrent dispatch and the barriers its range tracker derives from
+each call's declared reads and writes
+(`ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1
+ANTFLY_METAL_PLANNED_ACCESS_PROFILE=1`) the frame has 577 barriers for
+583 dispatches (493 calls of 579 conflict with an earlier write, all but
+one read-after-write, and 84 barriers sit inside fused calls) and takes
+12.16 ms against 11.55 serial. The step is a chain; q, k and v, and gate
+and up, which llama.cpp overlaps, are already one dispatch each here.
 
 llama.cpp on the same host: 11.14 and 11.18 ms a token as built, 11.53
 with `GGML_METAL_CONCURRENCY_DISABLE=1`, 11.46 with
 `GGML_METAL_FUSION_DISABLE=1`, 11.33 with
 `GGML_METAL_GRAPH_OPTIMIZE_DISABLE=1`. Its rows use the same schedule as
 ours (four rows a SIMD group, each thread half a block, two SIMD groups
-a threadgroup where ours has four), it reads the whole 550 MB head every
-token where our argmax head costs about 0.3 ms, and it has more
-dispatches a layer; what it has that ours does not is a concurrent encoder that
-overlaps the kernels that do not depend on each other. Serial, it is
-where we are.
+a threadgroup where ours has four) and it reads the same weights; its
+concurrent encoder overlaps the kernels that do not depend on each
+other. Serial, it is where we are.
 
 Ruled out on the frame's device time (base 11.57 and 11.59): down rows
 at four rows and two SIMD groups 11.70, eight and two 11.79, eight and
@@ -3715,15 +3734,23 @@ attention's key floor at 1 11.55, at 64 11.79, never 12.20. Every
 default is already the best of its portfolio.
 
 Not changed: no kernel landed, so E4B's rows are where the table above
-has them. What would move them is fewer dependent dispatches, each worth
-4 to 7 us a layer step: the layer input norm folded into the kernel that
-ends the layer before it (both run in one threadgroup, as
-`rms_residual_rms_f32_256` already does for the middle of a layer; 0.16
-ms measured by removal), the new K and V rows written by the rotation
-kernel that produces them (0.10 ms), and the norms that feed a weight
-row folded into that row through sum-of-squares partials (changes the
-last bit of a scale, so ids need requalifying). The first two together
-are 2% of a token, not the 3% asked for.
+has them. Which boundaries of a layer can go without changing a bit:
+
+- C's end to the next A's start (`rms_norm_add_scale_1x`, then
+  `rms_norm_rows_simd4_reduce`): both are one threadgroup over the
+  hidden row, as `rms_residual_rms_f32_256` already is for the middle of
+  a layer. 0.16 ms by removal. It crosses a layer in the executor's plan.
+- The rotation kernel writing the new K and V rows itself (24 seeds a
+  token): 0.10 ms by removal.
+- Not foldable as they stand, because the second kernel's threadgroups
+  each need all of the first's output: a norm into the weight row it
+  feeds (possible through sum-of-squares partials, which changes the
+  last bit of a scale), a weight row into the norm after it, the
+  attention stage into its reduce past one split of 32 keys, the gate
+  into the projection of the per-layer input.
+
+The two foldable boundaries are about 0.26 ms, 2% of a token and level
+with llama.cpp, not the 3% ahead asked for.
 
 ## Not done
 
@@ -3841,10 +3868,10 @@ are 2% of a token, not the 3% asked for.
   ahead of the wait (see Whole requests for Gemma 4 against llama.cpp on
   Metal); the planned step's equivalent is
   `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1`, unmeasured. E4B's short and
-  image requests are still 3% and 1% behind llama.cpp there (4.2 ms of
-  its 11.5 ms step is the device waiting between 583 dependent
-  dispatches, not weight rows; see Where an E4B decode step spends its
-  device time), E2B's image
+  image requests are still 3% and 1% behind llama.cpp there (its step
+  is a chain of 583 dispatches at the weight rows' memory rate with
+  about 2 ms of waiting between them; see Where an E4B decode step
+  spends its device time), E2B's image
   request 1%, all on a device-bound decode step or host work around the
   vision tower.
 - **Resident models.** Qwen4's single-token decode runs through a plan

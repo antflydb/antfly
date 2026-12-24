@@ -6052,7 +6052,7 @@ static id<MTLComputeCommandEncoder> antfly_metal_encoder_timing_encoder(
 static void antfly_metal_encoder_timing_note_dispatch(id encoder) {
     if (antfly_metal_encoder_timing_current == nil || encoder != antfly_metal_encoder_timing_current) return;
     const uint32_t index = antfly_metal_encoder_timing_intervals - 1;
-    if (antfly_metal_encoder_timing_mixed[index] || antfly_metal_debug_dispatch_profile_current_pipeline == nil) return;
+    if (antfly_metal_debug_dispatch_profile_current_pipeline == nil) return;
     char *label = antfly_metal_encoder_timing_labels[index];
     const char *registered = antfly_metal_debug_dispatch_profile_pipeline_label(
         antfly_metal_debug_dispatch_profile_current_pipeline);
@@ -6062,6 +6062,13 @@ static void antfly_metal_encoder_timing_note_dispatch(id encoder) {
         registered = pipeline.description.UTF8String;
     }
     const char *name = registered != NULL ? registered : "<unlabeled>";
+    // With ANTFLY_METAL_TRACE_ENCODER_TIMING_SEQUENCE=1 every dispatch of a
+    // timed encoder is listed as it is encoded, so a step line's encoder
+    // index names all of its kernels and not only the first two.
+    static int sequence = -1;
+    if (sequence < 0) sequence = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_ENCODER_TIMING_SEQUENCE")) ? 1 : 0;
+    if (sequence) fprintf(stderr, "metal_encoder_timing_dispatch: index=%u label=%s\n", index, name);
+    if (antfly_metal_encoder_timing_mixed[index]) return;
     if (label[0] == 0) {
         snprintf(label, ANTFLY_METAL_ENCODER_TIMING_LABEL_BYTES, "%s", name);
     } else if (strncmp(label, name, ANTFLY_METAL_ENCODER_TIMING_LABEL_BYTES - 1) != 0) {
