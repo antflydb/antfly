@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,6 +32,64 @@ import (
 )
 
 const testExplorerCollections = `[{"id":"pdf","label":"PDF records","table":"pdf_table","profile":"pdf"},{"id":"audio","label":"Audio recordings","table":"audio_table","profile":"transcription"}]`
+
+func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
+	var g reviewGeometry
+	g.Width, g.Height = 500, 900
+	g.Grounding = `{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":"OPEN","box":[1,2,30,50]}]}`
+	g.Recovery.Route, g.Recovery.Outcome, g.Recovery.Calls = "detected", "review", 1
+	g.Recovery.ModelHash = fmt.Sprintf("%x", sha256.Sum256([]byte("alternate")))
+	full := g
+	full.Recovery.Route = "quality_retry"
+	if full.reviewCandidates() != nil {
+		t.Fatal("full-page suggestion accepted crop geometry")
+	}
+	crop := full
+	crop.Grounding = strings.Replace(full.Grounding, `"text":"OPEN"`, `"text":"OPEN","detail":{"width":90,"height":60,"dpi":240,"rotation_ccw":90,"code128":"OPEN","corroborated":true}`, 1)
+	if got := crop.reviewCandidates(); got == nil || got.Items[0].Detail.Rotation != 90 {
+		t.Fatal("missing rotated evidence")
+	}
+	for _, bad := range []string{strings.Replace(crop.Grounding, `"rotation_ccw":90`, `"rotation_ccw":45`, 1), strings.Replace(crop.Grounding, `"code128":"OPEN"`, `"code128":"OTHER"`, 1)} {
+		v := crop
+		v.Grounding = bad
+		if v.reviewCandidates() != nil {
+			t.Fatal("invalid recovery evidence")
+		}
+	}
+	full.Grounding = strings.ReplaceAll(full.Grounding, "1,2,30,50", "0,0,500,900")
+	if full.reviewCandidates() == nil {
+		t.Fatal("missing valid full-page review")
+	}
+	full.Recovery.Calls = 2
+	crop.Recovery.Calls = 2
+	if full.reviewCandidates() == nil || crop.reviewCandidates() != nil {
+		t.Fatal("second call must restore the original full-page frame")
+	}
+	full.Recovery.Calls = 3
+	if full.reviewCandidates() != nil {
+		t.Fatal("accepted multiple full-page invocations")
+	}
+	if got := g.reviewCandidates(); got == nil || got.Items[0].Text != "OPEN" {
+		t.Fatal(got)
+	}
+	for _, change := range []func(*reviewGeometry){
+		func(p *reviewGeometry) { p.Width++ },
+		func(p *reviewGeometry) { p.Recovery.ModelHash = "bad" },
+		func(p *reviewGeometry) { p.Recovery.Outcome = "failed" },
+		func(p *reviewGeometry) { p.Recovery.Route = "photo" },
+		func(p *reviewGeometry) { p.Recovery.Calls = 0 },
+		func(p *reviewGeometry) { p.Grounding = strings.ReplaceAll(p.Grounding, "30,50", "30,950") },
+		func(p *reviewGeometry) {
+			p.Grounding = strings.ReplaceAll(p.Grounding, "OPEN", strings.Repeat("a", 8193))
+		},
+	} {
+		bad := g
+		change(&bad)
+		if bad.reviewCandidates() != nil {
+			t.Fatal("invalid suggestion was returned")
+		}
+	}
+}
 
 func TestExplorerLiveness(t *testing.T) {
 	for _, handler := range []http.Handler{

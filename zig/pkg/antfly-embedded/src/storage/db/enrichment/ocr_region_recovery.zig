@@ -24,6 +24,13 @@ pub const Box = struct {
     right: u32,
     bottom: u32,
 
+    // Round outwards. A subpixel label must never disappear when mapping
+    // between independently admitted renders of the same PDF page.
+    pub fn rescale(self: Box, w: u32, h: u32, tw: u32, th: u32) ?Box {
+        if (tw == 0 or th == 0 or self.left >= self.right or self.top >= self.bottom or self.right > w or self.bottom > h) return null;
+        return .{ .left = @intCast(@as(u64, self.left) * tw / w), .top = @intCast(@as(u64, self.top) * th / h), .right = @intCast((@as(u64, self.right) * tw + w - 1) / w), .bottom = @intCast((@as(u64, self.bottom) * th + h - 1) / h) };
+    }
+
     pub fn rasterBbox(self: Box) [4]f64 {
         return .{ @floatFromInt(self.left), @floatFromInt(self.top), @floatFromInt(self.right), @floatFromInt(self.bottom) };
     }
@@ -351,6 +358,10 @@ fn framedHeading(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype
 /// alternate read. White scans, grids and ambiguous layouts keep their route.
 /// This heuristic never certifies coverage or replaces literal text.
 pub fn photoDetail(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {
+    return detailForReview(rgba, w, h, stride, owner, false);
+}
+
+pub fn detailForReview(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype, comptime both_axes: bool) !?Photo {
     if (w < 384 or h < 384 or w > 8192 or h > 8192 or stride < w * 4 or rgba.len / stride < h) return null;
     var mid: usize = 0;
     var samples: usize = 0;
@@ -373,36 +384,51 @@ pub fn photoDetail(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anyty
     // A rolling 3x3 tile score bounds scratch independently of page height.
     // Prefer clusters of short, dark strokes to long edges or one busy tile.
     const edge = 48;
-    var rows: [3][8192 / edge]u16 = @splat(@splat(0));
+    // Accumulate both orientations from the same tile. A horizontal-only
+    // search tends to prefer background texture over sideways labels.
+    const Score = [2]u16;
+    var rows: [3][8192 / edge]Score = @splat(@splat(@splat(0)));
     var best: u32 = 0;
     var result: ?Photo = null;
     for (0..h * 9 / 10 / edge) |ty| {
         try owner.check();
         for (0..w / edge) |tx| {
-            var score: u16 = 0;
+            var col: [edge]u8 = @splat(0);
+            var score: Score = @splat(0);
             for (0..edge) |dy| {
                 const start = (ty * edge + dy) * stride + tx * edge * 4;
                 var n: u16 = 0;
-                for (2..edge - 2) |dx| {
+                for (0..edge) |dx| {
                     const k = start + dx * 4 + 1;
                     const v: u16 = rgba[k];
-                    if (v < 180 and rgba[k - 8] >= v + 26 and rgba[k + 8] >= v + 26) n += 1;
+                    if (v >= 180) continue;
+                    if (dx >= 2 and dx + 2 < edge and rgba[k - 8] >= v + 26 and rgba[k + 8] >= v + 26) n += 1;
+                    if (both_axes and dy >= 2 and dy + 2 < edge and rgba[k - 2 * stride] >= v + 26 and rgba[k + 2 * stride] >= v + 26) col[dx] += 1;
                 }
-                if (n >= 3 and n <= 14) score += 1;
+                if (n >= 3 and n <= 14) score[0] += 1;
             }
+            for (col) |n| if (n >= 3 and n <= 14) {
+                score[1] += 1;
+            };
             rows[ty % 3][tx] = score;
             if (tx < 2 or ty < 2) continue;
-            var total: u32 = 0;
-            var occupied: u32 = 0;
+            var total: [2]u32 = @splat(0);
+            var occupied: [2]u32 = @splat(0);
             for (&rows) |*row| for (row[tx - 2 .. tx + 1]) |v| {
-                total += v;
-                if (v >= 4) occupied += 1;
+                inline for (0..2) |axis| {
+                    total[axis] += v[axis];
+                    if (v[axis] >= 4) occupied[axis] += 1;
+                }
             };
-            if (occupied < 3 or total < 24 or total <= best) continue;
-            best = total;
+            // Only turn when there is a clear direction. A checksum-verified
+            // barcode, when present, can resolve all four orientations.
+            const sideways = total[1] > 2 * total[0];
+            const axis: usize = @intFromBool(sideways);
+            if (occupied[axis] < 3 or total[axis] < 24 or total[axis] <= best) continue;
+            best = total[axis];
             var box = Box{ .left = @intCast((tx - 2) * edge), .top = @intCast((ty - 2) * edge), .right = @intCast((tx + 1) * edge), .bottom = @intCast((ty + 1) * edge) };
             padBox(&box, w, h, @max(edge, @min(w, h) / 8));
-            result = .{ .box = box, .sideways = false };
+            result = .{ .box = box, .sideways = sideways };
         }
     }
     return result;
@@ -524,6 +550,7 @@ const widths = [_][]const u8{
     "212222", "222122", "222221", "121223", "121322", "131222", "122213", "122312", "132212", "221213", "221312", "231212", "112232", "122132", "122231", "113222", "123122", "123221", "223211", "221132", "221231", "213212", "223112", "312131", "311222", "321122", "321221", "312212", "322112", "322211", "212123", "212321", "232121", "111323", "131123", "131321", "112313", "132113", "132311", "211313", "231113", "231311", "112133", "112331", "132131", "113123", "113321", "133121", "313121", "211331", "231131", "213113", "213311", "213131", "311123", "311321", "331121", "312113", "312311", "332111", "314111", "221411", "431111", "111224", "111422", "121124", "121421", "141122", "141221", "112214", "112412", "122114", "122411", "142112", "142211", "241211", "221114", "413111", "241112", "134111", "111242", "121142", "121241", "114212", "124112", "124211", "411212", "421112", "421211", "212141", "214121", "412121", "111143", "111341", "131141", "114113", "114311", "411113", "411311", "113141", "114131", "311141", "411131", "211412", "211214", "211232", "2331112",
 };
 pub const Barcode = struct {
+    rotation_ccw: u16 = 0,
     data: [96]u8 = undefined,
     len: usize = 0,
     pub fn slice(self: *const @This()) []const u8 {
@@ -610,9 +637,12 @@ pub fn barcode(bytes: []const u8, w: usize, h: usize, stride: usize, owner: anyt
                 if (direction != 0) std.mem.reverse(u16, runs[0..count]);
                 var i: usize = 0;
                 while (i + 25 <= count) : (i += 2) {
-                    const hit = decodeRuns(runs[i..count]) orelse continue;
+                    var hit = decodeRuns(runs[i..count]) orelse continue;
+                    // A start/stop pair determines the reading direction.
+                    // Require two distinct lines to agree on both facts.
+                    hit.rotation_ccw = if (axis == 0) (if (direction == 0) 0 else 180) else if (direction == 0) 90 else 270;
                     if (first) |prior| {
-                        if (std.mem.eql(u8, prior.slice(), hit.slice())) return hit;
+                        if (prior.rotation_ccw == hit.rotation_ccw and std.mem.eql(u8, prior.slice(), hit.slice())) return hit;
                     }
                     first = hit;
                     break;
@@ -723,8 +753,25 @@ test "rectify a perspective label and decode Code 128 B with checksum" {
         const id = try barcode(pixels, 256, 128, 1024, owner);
         // Repeated sampling of the same physical line must not corroborate it.
         try std.testing.expect((try barcode(pixels[9 * 1024 ..], 256, 2, 1024, owner)) == null);
-        if (bad == 0) try std.testing.expectEqualStrings("AB", id.?.slice()) else try std.testing.expect(id == null);
+        if (bad == 0) {
+            try std.testing.expectEqualStrings("AB", id.?.slice());
+            for ([_]bool{ true, false }) |cw| {
+                const turned = try quarterTurn(a, pixels, 256, 128, 1024, cw, owner);
+                defer a.free(turned);
+                const found = (try barcode(turned, 128, 256, 512, owner)).?;
+                try std.testing.expectEqualStrings("AB", found.slice());
+                try std.testing.expectEqual(@as(u16, if (cw) 90 else 270), found.rotation_ccw);
+            }
+        } else try std.testing.expect(id == null);
     }
+}
+
+test "content aware OCR maps evidence to higher resolution without clipping" {
+    const small = Box{ .left = 3, .top = 4, .right = 5, .bottom = 7 };
+    const large = small.rescale(8, 8, 13, 17).?;
+    try std.testing.expectEqual(Box{ .left = 4, .top = 8, .right = 9, .bottom = 15 }, large);
+    try std.testing.expect(small.rescale(3, 8, 13, 17) == null);
+    try std.testing.expect(small.rescale(8, 8, 13, 0) == null);
 }
 
 pub fn containsCode(text: []const u8, id: []const u8) bool {
@@ -736,4 +783,19 @@ pub fn containsCode(text: []const u8, id: []const u8) bool {
         start = i + 1;
     }
     return false;
+}
+
+test "content aware OCR finds sideways strokes without requiring a decoded barcode" {
+    const Owner = struct {
+        pub fn check(_: @This()) !void {}
+    };
+    const a = std.testing.allocator;
+    const pixels = try a.alloc(u8, 512 * 512 * 4);
+    defer a.free(pixels);
+    @memset(pixels, 255);
+    for (0..512) |y| for (0..512) |x| {
+        pixels[(y * 512 + x) * 4 + 1] = if (x >= 144 and x < 288 and y >= 144 and y < 288 and y % 8 == 4) 0 else @intCast(45 + (y / 32 % 10) * 16);
+    };
+    const result = (try detailForReview(pixels, 512, 512, 2048, Owner{}, true)).?;
+    try std.testing.expect(result.sideways and result.box.left <= 144 and result.box.right >= 288);
 }

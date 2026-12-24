@@ -23,15 +23,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
 
 func TestVerifyPublishedTranscript(t *testing.T) {
 	const token = "01234567890123456789012345678901"
-	const artifact = "document_units_v3"
+	artifact := "document_units_v3"
 	const table = "http://db/tables/source"
-	const route = "/api/reviews?id=pdf&page=3&pipeline=v3"
+	route := "/api/reviews?id=pdf&page=3&pipeline=v3"
 	const generation = uint64(9007199254740993)
 	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
 	t.Setenv("GREPSTEIN_IAP_AUDIENCE", "")
@@ -48,9 +49,12 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	current := generation
 	text, baseline := "A B", "A B"
 	task, reason := "partial", "partial_review"
+	var hidden bool
 	ledger := map[string]reviewEvent{}
-	var headKey, eventKey string
+	var headKey, eventKey, changedEvent string
 	var commits int
+	var pending *transcriptEdit
+	secondary := "A B C"
 	var conflict, concurrent, wrongArtifact bool
 	client := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		path := r.URL.Path
@@ -67,7 +71,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if !ok {
 				status = 404
 			}
-			if concurrent && key == headKey && r.URL.Query().Has("fields") {
+			if (concurrent && key == headKey || key == changedEvent) && r.URL.Query().Has("fields") {
 				rowVersion = "43"
 			}
 			out = event
@@ -77,6 +81,9 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			}
 			name := strings.Split(path, "/artifacts/")[1]
 			m := map[string]any{"source_url": source, "source_fingerprint": "source-revision", "generation": current, "unit_count": 1, "route_type": "pdf", "_parent_doc_key": "pdf", "_artifact_name": name, "pdf_sha256": hash, "ocr_attempted_count": 1, "ocr_failed_count": 0, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
+			if hidden && name == correctedUnits {
+				m["ocr_attempted_count"] = 0
+			}
 			raw, _ := json.Marshal(m)
 			m["document_id"], m["artifact_name"], m["manifest_json"], m["merge_status"] = "pdf", name, string(raw), "converged"
 			out = m
@@ -85,6 +92,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				t.Fatal("transcript must use ordinary read access")
 			}
 			var q struct {
+				Fields    []string
 				Hierarchy struct{ Children struct{ Artifact string } }
 			}
 			if json.NewDecoder(r.Body).Decode(&q) != nil {
@@ -95,20 +103,66 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				literal = baseline
 			}
 			producer := q.Hierarchy.Children.Artifact
+			if producer == secondaryUnits {
+				literal = secondary
+			}
 			if wrongArtifact {
 				producer = "document_units_v1"
 			}
 			out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"pdf_text","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed_embedded_preferred","tasks":{"ocr":%q},"quality":{"status":"needs_review","reasons":[%q]}}}}]}}]}`, producer, literal, source, hash, task, reason))
+			if producer == correctedUnits && pending == nil && slices.Contains(q.Fields, "provenance.grounded_page_json") {
+				const frame = `{"version":1,"width":500,"height":900,"recovery_reader":"alternate","candidates":[{"text":"OPEN","box":[0,0,500,900]}]}`
+				evidence := fmt.Sprintf(`"provenance":{"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q},`, frame, reviewHash([]byte("alternate")))
+				out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(evidence), 1))
+			}
+			if producer == correctedUnits && pending != nil && current > generation {
+				raw, _ := json.Marshal(map[string]any{"correction": correctionReceipt{pending.Event, generation, pending.Prior}})
+				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"reviewed_transcript","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed","tasks":{"ocr":"partial"},"quality":{"status":"needs_review","reasons":["reviewed_transcript"]},"ocr_output_quality":%q}}}]}}]}`, producer, text, source, hash, string(raw)))
+			}
+			if hidden && producer == correctedUnits {
+				const native = `"ocr_attempted":false,"native_text_diagnostics":{"policy":"page","semantic_coverage":"partial","has_nontext_visual":true,"invisible_runs":105,"source_run_count":106,"glyph_mappings":{"fallback":655}}`
+				data := bytes.Replace(out.(json.RawMessage), []byte(`"ocr_attempted":true`), []byte(native), 1)
+				data = bytes.Replace(data, []byte(`"tasks":{"ocr":"partial"}`), []byte(`"tasks":{"native_text":"completed","ocr":"not_applicable"}`), 1)
+				data = bytes.Replace(data, []byte(`"extraction_status":"completed_embedded_preferred"`), []byte(`"extraction_status":null`), 1)
+				out = json.RawMessage(bytes.Replace(data, []byte(`"status":"needs_review","reasons":["partial_review"]`), []byte(`"status":"accepted","reasons":[]`), 1))
+			}
 		case path == "/transactions/commit":
 			if auth != "Bearer writer" {
 				t.Fatal("commit without writer")
 			}
 			var tx struct {
 				Read   []struct{ Table, Key, Version string } `json:"read_set"`
-				Tables map[string]struct{ Inserts map[string]reviewEvent }
+				Tables map[string]struct {
+					Inserts    map[string]reviewEvent
+					Transforms []struct {
+						Key        string
+						Operations []struct {
+							Op, Path string
+							Value    transcriptSeed
+						}
+					}
+				}
 			}
-			if json.NewDecoder(r.Body).Decode(&tx) != nil || len(tx.Tables) != 1 || len(tx.Tables["decisions"].Inserts) != 2 || len(tx.Read) != 4 || tx.Read[0].Version != "42" || tx.Read[2].Version != "0" || tx.Read[3].Version != "0" || !strings.Contains(tx.Read[3].Key, ":head:") {
+			if json.NewDecoder(r.Body).Decode(&tx) != nil || len(tx.Tables) != 1 && len(tx.Tables) != 2 || len(tx.Tables["decisions"].Inserts) != 2 || len(tx.Read) < 4 || tx.Read[0].Version != "42" || tx.Read[2].Version != "0" || tx.Read[3].Version != "0" || !strings.Contains(tx.Read[3].Key, ":head:") {
 				t.Fatal("missing CAS guards or rewrote the document")
+			}
+			if head, ok := ledger[headKey]; ok {
+				if len(tx.Read) < 5 || tx.Read[4].Table != "decisions" || tx.Read[4].Version != "42" || !strings.HasSuffix(tx.Read[4].Key, ":event:"+head.Event) {
+					t.Fatal("missing private decision read guard")
+				}
+			}
+			if len(tx.Tables) == 2 {
+				transforms := tx.Tables["source"].Transforms
+				if artifact != correctedUnits || len(transforms) != 1 || transforms[0].Key != "pdf" || len(transforms[0].Operations) != 1 {
+					t.Fatal("unexpected source writes")
+				}
+				op := transforms[0].Operations[0]
+				if op.Op != "$set" || op.Path != "_artifacts."+correctedUnits || op.Value.Value.Repair.Generation != generation || op.Value.Value.Repair.Fingerprint != "source-revision" || len(op.Value.Value.Units) != 1 || op.Value.Value.Units[0].Page != 1 {
+					t.Fatal("wrong correction target")
+				}
+				if !conflict {
+					pending = &op.Value.Value.Units[0].Transcript
+				}
 			}
 			if conflict {
 				out = map[string]string{"status": "aborted"}
@@ -135,10 +189,13 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	})}
 	h := reviewHandler(table, client)
 	type preview struct {
-		Binding  *pageVerification `json:"verification"`
-		Verified bool
-		Text     string
-		Decision reviewEvent
+		Pending    bool `json:"publication_pending"`
+		Displaced  bool `json:"correction_displaced"`
+		Comparison reviewComparison
+		Binding    *pageVerification `json:"verification"`
+		Verified   bool
+		Text       string
+		Decision   reviewEvent
 	}
 	request := func(path string, cmd *reviewCommand, code int) preview {
 		method := "GET"
@@ -170,7 +227,97 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			t.Fatalf("wanted %s got %v", want, err)
 		}
 	}
+	for _, label := range []string{"dual baseline correction publication", "invisible text without OCR"} {
+		t.Run(label, func(t *testing.T) {
+			hidden = label == "invisible text without OCR"
+			defer func() { hidden = false }()
+			artifact, route = correctedUnits, route+"_preserved"
+			defer func() {
+				pending = nil
+				ledger = map[string]reviewEvent{}
+				commits, current, text = 0, generation, baseline
+				artifact, route = "document_units_v3", strings.TrimSuffix(route, "_preserved")
+			}()
+			p := request(route, nil, 200)
+			if s := p.Comparison.Suggestions; s == nil || len(s.Items) != 1 || s.Items[0].Text != "OPEN" || p.Text != text {
+				t.Fatal("authenticated preview lost recovery evidence or replaced literal text")
+			}
+			if hidden && (p.Binding == nil || p.Binding.Reason != "unverified_text_layer") {
+				t.Fatalf("accepted hidden OCR: %+v", p.Binding)
+			}
+			if p.Binding == nil || p.Binding.Change != "secondary_literal_regression" || p.Binding.PDF != hash || !reviewDigest.MatchString(p.Binding.Comparison) {
+				t.Fatalf("bad dual binding: %+v", p.Binding)
+			}
+			cmd := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding}
+			request(route, &cmd, 400)
+			cmd.Action = "correct"
+			cmd.Transcript = "A B recovered"
+			secondary = "A B C C"
+			request(route, &cmd, 409)
+			secondary = "A B C"
+			request(route, &cmd, 200)
+			if pending == nil || pending.Event != ledger[headKey].Event || pending.Prior != reviewHash([]byte(text)) || pending.PDF != hash || pending.Text != cmd.Transcript {
+				t.Fatal("lost publication or transaction binding")
+			}
+			check("awaiting publication")
+			if state := request(route, nil, 200); !state.Pending || state.Displaced {
+				t.Fatal("lost pending correction")
+			}
+			request(route, &cmd, 409)
+			current++
+			// A later generation without this receipt must be reviewable, but
+			// old clients cannot silently attest to a displaced transcript.
+			originalEdit, originalHead, originalKey := pending, ledger[headKey], eventKey
+			pending = nil
+			newer := request(route, nil, 200)
+			if newer.Pending || !newer.Displaced || newer.Verified || newer.Decision.Transcript != originalEdit.Text {
+				t.Fatal("new generation trapped in pending state")
+			}
+			choose := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: newer.Binding, Previous: originalEdit.Event, Acknowledge: true}
+			request(route, &choose, 409)
+			choose.AcknowledgeDisplaced = true
+			request(route, &choose, 200)
+			request(route, &choose, 200)
+			check("")
+			delete(ledger, eventKey)
+			ledger[headKey], eventKey, pending = originalHead, originalKey, originalEdit
+			text = pending.Text
+			check("stale")
+			p = request(route, nil, 200)
+			if p.Verified || p.Binding.Correction != pending.Event {
+				t.Fatal("auto accepted or missing correction")
+			}
+			request(route, &reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding, Previous: pending.Event, Acknowledge: true}, 200)
+			check("")
+			changedEvent = originalKey
+			check("review state changed")
+			changedEvent = eventKey
+			check("review state changed")
+			changedEvent = ""
+			secondary = "A B C D"
+			check("stale")
+			secondary = "A B C"
+			for k := range ledger {
+				if strings.HasSuffix(k, ":event:"+pending.Event) {
+					delete(ledger, k)
+				}
+			}
+			check("authenticated decision")
+			request(route, nil, 409)
+		})
+	}
 	check("incomplete literal")
+	// Qualification must still fail fast. The diagnostic traversal instead
+	// reports both blockers with the original PDF page, not the window ordinal.
+	text, reason = "A", "literal_disagreement"
+	check("regressed")
+	var issues []literalIssue
+	if _, err := scanRecord(context.Background(), client, table, row, profile, artifact, false, corpusUnits, &issues); err != nil ||
+		len(issues) != 2 || issues[0] != (literalIssue{"pdf", 3, generation, "literal_regression"}) || issues[1].Reason != reason || commits != 0 {
+		t.Fatalf("unsafe diagnostic traversal: %v %+v", err, issues)
+	}
+	text, reason = baseline, "partial_review"
+
 	request(route+"1", nil, 400)
 	p := request(route, nil, 200)
 	if p.Verified || p.Text != text || p.Binding == nil || p.Binding.Generation != "9007199254740993" || p.Binding.First != 3 {
@@ -222,6 +369,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	task = "partial"
 	delete(ledger, eventKey)
 	check("unverified journal event")
+	request(route, nil, 409)
 	ledger[eventKey] = head
 	cmd.Action, cmd.Previous = "revoke", head.Event
 	request(route, &cmd, 200)

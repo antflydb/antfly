@@ -15,6 +15,12 @@
 
 //! Read-path defaults with independent qualification overrides. No format change.
 const std = @import("std");
+/// Both the collector and the builder have to use the same policy.
+/// One complete record is a unit of placement, independent of source lag.
+pub fn stableHbcReplay() bool {
+    return enabled("ANTFLY_EXPERIMENT_STABLE_HBC_REPLAY");
+}
+
 pub fn enabled(name: [*:0]const u8) bool {
     return enabledDefault(name, false);
 }

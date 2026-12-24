@@ -43,7 +43,14 @@ KEYWORD_ONLY_FIELDS = {
     "inference_text_region": ("polygon",),
     "inference_read_object": ("detector", "detections"),
     "inference_read_request": ("task", "detector"),
-    "document_extraction_ocr_config": ("caption_format", "caption_revision", "content_aware", "detector"),
+    "document_extraction_ocr_config": (
+        "caption_format",
+        "caption_revision",
+        "content_aware",
+        "detector",
+        "preserve_from",
+        "recovery_render",
+    ),
 }
 
 

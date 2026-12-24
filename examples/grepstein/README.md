@@ -1442,6 +1442,51 @@ detection each enable content-aware routing. They require the pinned
 reader and recovery configuration. Omit those flags to retain the
 existing recipe.
 
+When staging a **new** grounded candidate against a frozen v1, add
+`--grounding --preserve-from v1`. This binds the physical
+`document_units_v1` producer. Keep that producer present and the source
+window fixed throughout extraction and comparison. Existing stages retain
+their original recipe. A separate staging suffix lets you keep their
+artifacts for comparison. Use the reserved suffix `v3_preserved` if v3 already
+exists. The serving alias stays on v1.
+
+For `v3_preserved`, freeze both `document_units_v1` and
+`document_units_v2` before staging with `--grounding --preserve-from v1`.
+This suffix requires both producers, the pinned alternate reader and a
+runtime supporting the PDF preservation protocol. Other suffixes retain
+their existing behavior. The primary uses 150 dpi within 1,600 pixels on
+the longest edge and two megapixels. Eligible review reads use 240 dpi
+within 2,880 pixels and six megapixels. Both share the existing per-page
+call budget. A crop, barcode or generated description is only evidence
+for review.
+
+To find migration blockers before building the candidate indexes, run
+
+```sh
+grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
+  --pipeline v3_preserved --compare-to v1 --review-queue ./v3-review.jsonl
+```
+
+Use the exact candidate suffix. The queue file must be new and private.
+Each line identifies a record and, when bound, the original PDF page and
+candidate generation. One page can have multiple reasons. Investigate
+`unverified_record` against the source and both manifests. Only an ending
+summary with the publication hash means traversal finished. Outstanding
+issues return a nonzero exit code. This mode cannot write a qualification
+receipt or promote an alias.
+
+The preserved stage always compares the candidate to both frozen readings.
+`v2_compared_pages` counts pages checked against v2. A difference can
+be a missing term, a repeated term, a changed cell or a change in reading
+order. Check redaction markers against the original without guessing
+obscured text. Treat a partial queue as diagnostic only.
+
+Reconcile `literal_disagreement` and uncovered regions against the entire
+original page. A retained transcript preserves prior machine evidence and
+can still be wrong. Keep literal and generated results separate. Repeat
+strict validation against the expected serving index after resolving the
+queue. Keep v1 for rollback.
+
 For an early search comparison, run `migrate_pdf v2 build` once the
 source inventory is sealed and the alias points at the serving index.
 This creates missing physical page and chunk indexes and can be rerun.
@@ -1497,7 +1542,9 @@ resolving a difference. A generated description or a pending reviewer
 suggestion cannot replace literal evidence. The check bounds each page at
 2 MiB and the retained baseline per worker at 8 MiB per source window.
 Only legacy v1 comparison pages may lack a page hash, and only when the
-manifest digest matches the pinned source. Repair missing candidate hashes
+manifest digest matches the pinned source or the new PDF digest independently
+confirms the same generation-pinned, content-addressed GCS object. Missing
+digests permit comparison only. Never retain unbound legacy text. Repair missing candidate hashes
 before promotion. Keep the old physical indexes for rollback.
 
 The explorer's text alias and unit requests using `index_alias: document_search`
@@ -1669,7 +1716,7 @@ decision. Leave omissions unverified. Correct the candidate and review its
 new generation. A caption or a separately published fragment cannot supply
 missing indexed text.
 
-For the private API, append `&pipeline=v3` or `&pipeline=v2` to the review
+For the private API, append `&pipeline=v3_preserved`, `&pipeline=v3` or `&pipeline=v2` to the review
 URL. GET returns the literal `text` and a `verification` object. Echo the
 object unchanged with `action` set to `verify` or `revoke` and the usual
 source and previous-decision guards. Do not submit fragments. The server
@@ -1685,9 +1732,45 @@ review edits and reprocessing during final validation and alias promotion.
 `verified_literal_pages` counts explicit decisions applied to quality flags
 or partial OCR. Machine quality counts remain visible. A missing journal,
 stale or revoked decision cannot clear a flag. The decision never waives
-failed or missing tasks, evidence loss, page identity or table checks.
+failed extraction, a broken source binding or invalid structural evidence.
 
-Publication uses the same revision-specific `ocr_reviews` field as the
+For **Review full v3_preserved transcript**, compare the candidate, v1
+and v2 against the original page. The two frozen readings are visible only
+in the private review interface. To correct a mistake, revoke an existing
+verification first, edit the complete page and choose **Publish corrected
+transcript**. Preserve the visible page stamp, published fragments, table
+structure and redactions. Wait for indexing, reload, and verify the entire
+new generation. If it differs from either reading, explicitly confirm the
+differences. Human verification can resolve an incorrect historical
+reading. It never edits the frozen producer.
+
+An `unverified_text_layer` flag means the visible scan may disagree with
+its invisible text. Check dates, identifiers and addresses even if both
+frozen readings agree. Qualification checks older publications using their
+saved native diagnostics. A correction preserves the OCR attempt count,
+including zero. Publish or discard edits before verifying the indexed text.
+
+The private API accepts `action: "correct"` and a complete `transcript`
+with the same preview, row version and previous-event guards. A single
+transaction records the authenticated reviewer and submits a page repair
+through `_artifacts.document_units_v3_preserved`. The seed carries the
+replacement text and an opaque event digest. The source row and its version
+stay unchanged. Keep artifact writes restricted to the reviewer service
+and trusted operators. Do not put reviewer identity or notes in the transcript.
+A pending refresh, a missing event or changed evidence blocks qualification.
+If a newer generation has displaced a correction, the editor shows the
+previous transcript separately. Check it against the original and either
+submit a new correction or explicitly confirm the current reading with
+`acknowledge_displaced: true`. This does not waive the separate check
+against both frozen readings.
+When `verification.change` is present, a verify request must set
+`acknowledge_difference` to true. All verification requests bind the
+published generation and both readings. A new generation requires
+rechecking the other flagged pages in that source window too.
+
+
+
+Fragment publication uses the same revision-specific `ocr_reviews` field as the
 reviewed grep binding above. It does not replace machine text or add a
 native index. With the journal configured, replacement loads reconcile
 decisions after the load checkpoint. For out-of-band replacements run
