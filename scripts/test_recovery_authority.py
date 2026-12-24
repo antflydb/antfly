@@ -248,6 +248,34 @@ def test_expired_recovery_stops_before_provider_identity(provider, monkeypatch):
     assert args.deadline == 0
 
 
+def test_recovery_rechecks_keyring_after_provider_identity(tmp_path):
+    for name in ("archive", "destination", "antfly"):
+        (tmp_path / name).touch()
+    recovery = drills.ArchiveRecovery(
+        SimpleNamespace(
+            antfly=tmp_path / "antfly",
+            archive_size=1,
+            timeout_seconds=30,
+            archive_sha256="01" * 32,
+            document_sha256="02" * 32,
+            archive_keyring=tmp_path / "archive",
+            file_keyring=tmp_path / "destination",
+            scratch_dir=tmp_path,
+        ),
+        managed=False,
+    )
+    replacement = tmp_path / "replacement"
+    replacement.touch()
+    replacement.replace(tmp_path / "destination")
+
+    def unexpected(*args):
+        pytest.fail("stale recovery inputs reached provider download")
+
+    with pytest.raises(drills.VerificationError, match="during archive acquisition"):
+        recovery.restore_download("antfly-restore-", unexpected, unexpected)
+    assert not list(tmp_path.glob("antfly-*"))
+
+
 def test_options_use_mount_relative_keyrings_and_pin_both_paths(tmp_path):
     from recovery.authority import managed_inputs
     from recovery.generations import current_generations

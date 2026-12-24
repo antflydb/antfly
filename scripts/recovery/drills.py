@@ -555,6 +555,14 @@ class ArchiveRecovery:
             else None
         )
 
+        self.check_inputs()
+
+    def check_inputs(self):
+        remaining_seconds(self.args.deadline)
+        if not current_generations(self.observed):
+            raise VerificationError(
+                "recovery inputs changed during archive acquisition"
+            )
         remaining_seconds(self.args.deadline)
 
     def restore_download(self, prefix, download, confirm_provider):
@@ -564,6 +572,7 @@ class ArchiveRecovery:
             prefix=prefix, dir=Path(self.args.scratch_dir).resolve(strict=True)
         ) as directory:
             archive = Path(directory) / "retained.afe"
+            self.check_inputs()
             report = download(archive)
             self.observed.append(private_download(archive, self.args.archive_size))
 
@@ -578,10 +587,7 @@ class ArchiveRecovery:
         return {**report, **evidence}
 
     def restore(self, archive, confirm_provider, *, work=None):
-        if not current_generations(self.observed):
-            raise VerificationError(
-                "recovery inputs changed during archive acquisition"
-            )
+        self.check_inputs()
         inputs = (
             self.args,
             work if work is not None else archive.parent,

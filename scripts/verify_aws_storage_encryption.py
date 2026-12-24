@@ -832,6 +832,7 @@ def verify_s3_managed_restore(audit, recover, args):
 def verify_s3_restore(audit, recover, args, *, managed):
     s3_version_ref("", args.object_key, args.version_id)
     recovery = ArchiveRecovery(args, managed=managed)
+    args = recovery.args
     identity = recovery_identity(recover, args.recovery_role_id)
 
     def fetch(archive):

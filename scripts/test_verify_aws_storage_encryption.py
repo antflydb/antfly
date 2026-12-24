@@ -230,7 +230,13 @@ class AwsEncryptionTest(unittest.TestCase):
                 region="us-west-2",
             )
 
-            def fetch(*_, download):
+            def identify(*_):
+                # The caller can recycle its profile during the identity RPC.
+                args.version_id = "v3"
+                return {"Arn": "reader"}
+
+            def fetch(*request, download):
+                self.assertEqual(request[5], "v2")
                 path, size = download
                 path.write_bytes(b"x" * size)
                 return {}
@@ -247,11 +253,12 @@ class AwsEncryptionTest(unittest.TestCase):
                 (True, True),
             ):
                 mode = "managed" if managed else "lite"
+                args.version_id = "v2"
                 with (
                     self.subTest(mode=mode, late=late),
                     patch(
                         "verify_aws_storage_encryption.recovery_identity",
-                        return_value={"Arn": "reader"},
+                        side_effect=identify,
                     ),
                     patch(
                         "verify_aws_storage_encryption.verify_object", side_effect=fetch
