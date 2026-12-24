@@ -1330,6 +1330,17 @@ const WirePeer = struct {
         return .{ .remote_statement_fences_safe = true, .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .try_statement_read_fence_group_local_routed = capture } };
     }
 
+    const routing = @import("table_router.zig");
+    fn resolvePair(ptr: *anyopaque, a: std.mem.Allocator, ids: []const u64, policy: routing.RoutePolicy, budget: routing.RouteBudget) !?[]routing.GroupRoute {
+        try budget.check();
+        try std.testing.expectEqual(routing.RoutePolicy.prefer_leader, policy);
+        try std.testing.expectEqualSlices(u64, &.{ 21, 34 }, ids);
+        const routes = try a.alloc(routing.GroupRoute, 2);
+        errdefer a.free(routes);
+        routes[0] = .local;
+        routes[1] = .{ .remote = .{ .node_id = 2, .base_uri = (try endpoint(ptr, a, 2)).? } };
+        return routes;
+    }
     fn localNode(_: *anyopaque) u64 {
         return 1;
     }
@@ -1566,6 +1577,11 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
     if (!reopen and !missing_projection) {
         // Admission sees a lagging accelerator on one owner. A second
         // capture would lose a usable statement during replacement.
+        const original = coordinator.distributed_router.?.vtable;
+        var bulk = original.*;
+        bulk.resolve_group_routes = WirePeer.resolvePair;
+        coordinator.distributed_router.?.vtable = &bulk;
+        defer coordinator.distributed_router.?.vtable = original;
         peer.pending_once = true;
         defer peer.pending_once = false;
         var view = try Owner.admitHistogram(&coordinator, alloc, hour_req);

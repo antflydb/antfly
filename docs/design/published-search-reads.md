@@ -14,7 +14,7 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | 1530 passed 3,416 optimized reads across 1,200 replacements. Upstream returned seven mixed histograms in 1492. | Repeat under replacement and revocation on both branches. |
-| No avoidable search failures | 1521 had zero public failures. 1502 returned a 504, 1519 a QuePaxa 503 and 1545 four admission failures. | Attribute these failures and repeat on an isolated host. |
+| No avoidable search failures | 1521 had zero public failures. 1502 returned a 504, 1519 a QuePaxa 503 and 1545 four admission failures. Owner isolation and routing passed focused runs 1550–1551. | Attribute these failures and repeat on an isolated host. |
 | Bounded readers with writer progress | 1521 retired 1,224 decisions and overlapped up to 11 commits with one scan. Peak combined RSS 2.32 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
@@ -1090,6 +1090,26 @@ overlap. The observed CPU does not explain the long wall time.
 Distinguish dispatch, inline work, blocking and host scheduling before
 changing concurrency or decreasing the 100 ms idle close interval.
 No historical Debug sample is attributed to these causes.
+
+- [x] **Owner isolation on main.** The delayed-owner fixture failed
+  with `Backpressured` in 1548. Runs 1549 and 1550 passed 79 checks each.
+  Serial and parallel capture reuse healthy siblings when one owner
+  declines admission before capture. A continuously busy window makes
+  12 attempts and records 11 retries. Terminal failures make no retries.
+  The histogram fixture requires one bulk route lookup for the captured
+  pair and checks exact fallback using the pinned readers.
+- [x] **Mixed routing on main.** Run 1551 passed five runtime checks
+  including a local QuePaxa voter beside a remote Raft peer. Both bulk
+  and scalar selection preserve the local voter while serving and
+  exclude it after retirement begins.
+- [ ] **Explain long worker start delays.** Compare wave age
+  (`max_dispatch_us`) with the longest individual submission call
+  (`max_submit_us`) and delay from each submission to its worker start
+  (`max_start_delay_us`). `same_thread` counts workers on their submitting
+  thread and `same_thread_us` sums their elapsed execution. These can
+  overlap submission time. A same-thread observation alone cannot prove
+  inline dispatch. Compare the paired samples under controlled host load.
+  Preserve the distinction between observed worker CPU and total CPU.
 
 - [ ] **Availability failure, 1545.** Four readers began at
   129,046–129,052 ms and all exhausted admission in 5,002–5,009 ms

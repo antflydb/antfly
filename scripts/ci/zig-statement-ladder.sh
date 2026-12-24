@@ -58,6 +58,7 @@ fi
 zig build "${targets[@]}" \
     -Dtest-filter="remote routing point reads" \
     -Dtest-filter="protocol preflight" \
+    -Dtest-filter="system catalog read peer routing retains healthy relocation views" \
     -Dtest-filter="data runtime background worker capacity" \
     -Dtest-filter="data raft read safety barrier" \
     -Dtest-filter="data raft immutable image prefix" \
@@ -72,6 +73,7 @@ for required in \
     "metadata raft apply store statement frontier rejects stale proposals and survives cold open" \
     "native Raft return cutover atomically replaces placement and survives a snapshot" \
     "remote routing point reads retain restore identity and share a virtual deadline clock" \
+    "system catalog read peer routing retains healthy relocation views across publication and invalidation" \
     "data runtime background worker capacity is reserved and closes with its owner" \
     "rejects an advanced physical interval before apply" \
     "distributed txn propagates one absolute deadline through ambiguous decision recovery" \
@@ -98,6 +100,7 @@ for required in \
     "data raft read safety barrier excludes persisted but uninstalled snapshots" \
     "recovers a completed cursor without another callback" \
     "restarts every completion phase from durable state" \
+    "isolates transient owner admission from healthy windows" \
     "aligns sparse logical windows in bounded waves" \
     "aggregation completeness over pinned ranked rows only scans uncovered histogram ranges" \
     "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" \

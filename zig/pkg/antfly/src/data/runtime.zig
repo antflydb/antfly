@@ -17435,6 +17435,17 @@ pub const DataServer = struct {
         };
     }
 
+    // A serving QuePaxa voter can coordinate its own quorum read.
+    // Peer discovery for a different shard must not displace that voter
+    // with a Raft leader hint left over from before the mount.
+    fn mountedReadCoordinator(self: *DataServer, group: u64) ?u64 {
+        const host = self.quepaxa_shards orelse return null;
+        return switch (host.route(group)) {
+            .mounted => |table| table.node,
+            .raft, .unavailable => null,
+        };
+    }
+
     const PinnedReadPeerRouter = struct {
         server: *DataServer,
         peers: *ControlReadGeneration,
@@ -17449,6 +17460,7 @@ pub const DataServer = struct {
         }
         fn leader(ptr: *anyopaque, group_id: u64) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.server.mountedReadCoordinator(group_id)) |node| return node;
             if (self.server.data_raft) |raft| {
                 if (raft.host.http_host.host.raftStatus(group_id) != null)
                     return raft.host.http_host.host.leaderId(group_id);
@@ -17492,9 +17504,15 @@ pub const DataServer = struct {
         if (self.data_raft) |raft| {
             var all_local = true;
             for (group_ids) |group_id| {
-                if (self.quepaxa_shards) |host| {
-                    if (host.route(group_id) == .mounted) continue;
-                }
+                try budget.check();
+                if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+                    .mounted => continue,
+                    .unavailable => {
+                        all_local = false;
+                        break;
+                    },
+                    .raft => {},
+                };
                 if (raft.host.http_host.host.status(group_id) != .active or
                     (policy == .prefer_leader and !raft.host.http_host.host.isLocalLeader(group_id)))
                 {
@@ -17564,6 +17582,7 @@ pub const DataServer = struct {
 
     fn dataReadRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.mountedReadCoordinator(group_id)) |node| return node;
         const raft = self.data_raft orelse return null;
         // A host that owns this group has the freshest leader observation.
         // Non-member coordinators may retain a pre-restart leader hint in the
@@ -66294,6 +66313,42 @@ fn consumerTests() type {
                 try std.testing.expectEqual(forwarding_clone_count, source.test_faults.snapshot_result_clones);
             }
             var pinned: DataServer.PinnedReadPeerRouter = .{ .server = &server, .peers = retained };
+            {
+                // Group 77 is remote. Group 78 has no Raft or metadata
+                // leader. Its mounted voter must survive bulk discovery.
+                const Shards = @import("quepaxa_shards.zig").Host;
+                const shards = try Shards.init(alloc, std.testing.io, @splat(1));
+                defer shards.deinit();
+                _ = try shards.bind(1, .{ .metadata_group_id = 1, .metadata_incarnation = @splat(1) });
+                server.quepaxa_shards = shards;
+                defer server.quepaxa_shards = null;
+                const replica = try alloc.create(Shards.Replica);
+                defer alloc.destroy(replica);
+                // The routing sentinel owns no runtime or storage handles.
+                replica.mount.binding.split_binding = null;
+                try shards.remember(78);
+                defer _ = shards.groups.remove(78);
+                try std.testing.expectEqual(antfly.raft.host.HostedReplicaStatus.absent, DataServer.dataReadRouterLocalStatus(&server, 78));
+                shards.publish(78, replica, null);
+                try std.testing.expectEqual(@as(?u64, 1), DataServer.dataReadRouterGroupLeaderNodeId(&server, 78));
+                try std.testing.expectEqual(@as(?u64, 1), pinned.router().groupLeaderNodeId(78));
+                var router = pinned.router();
+                var vtable = router.vtable.*;
+                vtable.local_node_id = struct {
+                    fn node(_: *anyopaque) u64 {
+                        return 1;
+                    }
+                }.node;
+                router.vtable = &vtable;
+                const routing = antfly.public_api.table_router;
+                const pair = (try routing.resolveGroupRoutes(alloc, antfly.public_api.table_catalog.emptyCatalogSource(), router, &.{ 77, 78 }, .prefer_leader)) orelse return error.MissingReadRoute;
+                defer routing.freeGroupRoutes(alloc, pair);
+                try std.testing.expectEqual(2, pair[0].remote.node_id);
+                try std.testing.expect(pair[1] == .local);
+                shards.retainMerge(78, 5);
+                try std.testing.expect(pinned.router().groupLeaderNodeId(78) == null);
+                try std.testing.expectEqual(antfly.raft.host.HostedReplicaStatus.absent, DataServer.dataReadRouterLocalStatus(&server, 78));
+            }
             var route = (try antfly.public_api.table_router.resolveGroupRoute(alloc, antfly.public_api.table_catalog.emptyCatalogSource(), pinned.router(), 77, .prefer_leader)).?;
             defer route.deinit(alloc);
             try std.testing.expectEqualStrings("http://new", route.remote.base_uri);

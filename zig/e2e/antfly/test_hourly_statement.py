@@ -1046,16 +1046,20 @@ def test_alignment_counts_preserve_zero_and_ignore_partial_records():
 
 def fold_records(lines, trace_duration_ms):
     fields = "exact shards finished measured wall_us cpu_us max_dispatch_us max_worker_us".split()
+    scheduling = "max_submit_us max_start_delay_us same_thread same_thread_us".split()
     pattern = re.compile(
         "statement_fold "
-        + " ".join(rf"{k}=(\d{{1,20}})" for k in fields)
-        + r"(?: id=(\d{1,20}))?"
+        + " ".join(rf"{k}=(?P<{k}>\d{{1,20}})" for k in fields)
+        + "(?:"
+        + "".join(rf" {k}=(?P<{k}>\d{{1,20}})" for k in scheduling)
+        + ")?"
+        + r"(?: id=(?P<id>\d{1,20}))?"
     )
     for line in lines:
         match = pattern.fullmatch(line.rstrip("\r\n"))
         if not match:
             continue
-        row = dict(zip(fields, map(int, match.groups()[:-1]), strict=True))
+        row = {k: int(match[k]) for k in fields + scheduling if match[k] is not None}
         n = row["shards"]
         wall = row["wall_us"]
         if (
@@ -1064,10 +1068,13 @@ def fold_records(lines, trace_duration_ms):
             or row["finished"] > n
             or row["measured"] > n
             or wall > trace_duration_ms * 1000
+            or row.get("same_thread", 0) > n
+            or row.get("max_start_delay_us", 0) > row["max_dispatch_us"]
+            or row.get("max_submit_us", 0) > wall
             or max(row["max_worker_us"], row["max_dispatch_us"]) > wall
         ):
             continue
-        yield match.groups()[-1], row
+        yield match["id"], row
 
 
 def fold_profile(lines, *, trace_duration_ms):

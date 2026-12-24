@@ -4060,16 +4060,36 @@ pub const ProvisionedTableReadSource = struct {
         }
         const participants = try a.alloc(sc.Participant(RoutedRankedPin), count);
         defer a.free(participants);
-        for (prepared.group_ids, groups, participants, 0..) |group, *state, *participant, i| {
+        // Resolve a Raft fanout against one peer generation. Native
+        // descriptors still select their exact owner through the scalar
+        // path. Validate the captured domain before requesting any routes.
+        var all_raft = true;
+        for (prepared.group_ids, 0..) |group, i| {
+            try checkQueryDeadline(admission);
+            const fence = prepared.fenceAt(i, admission_deadline, req.cancellation);
+            if (fence.route.group_id != group or docIdentityNamespaceForRoute(fence.route).table_id != prepared.table_id) return error.CatalogGenerationChanged;
+            if (self.distributed_router != null) try fence.validate();
+            all_raft = all_raft and fence.route.execution == .raft;
+        }
+        const router = if (self.distributed_router) |r| r.withBudget(.fromRequest(opts)) else null;
+        const batch_routes = if (router != null and all_raft and router.?.vtable.resolve_group_routes != null)
+            (try table_router.resolveGroupRoutes(a, self.catalog, router.?, prepared.group_ids, .prefer_leader)) orelse return error.GroupLeaderUnavailable
+        else
+            null;
+        defer if (batch_routes) |routes| table_router.freeGroupRoutes(a, routes);
+        for (groups, participants, 0..) |*state, *participant, i| {
             try checkQueryDeadline(admission);
             const f = prepared.fenceAt(i, admission_deadline, req.cancellation);
-            if (f.route.group_id != group or docIdentityNamespaceForRoute(f.route).table_id != prepared.table_id) return error.CatalogGenerationChanged;
-            const route: table_router.GroupRoute = if (self.distributed_router) |router|
-                (try table_router.resolveCapturedGroupRoute(a, self.catalog, router.withBudget(.fromRequest(opts)), f, .prefer_leader)) orelse return error.GroupLeaderUnavailable
+            const route: table_router.GroupRoute = if (batch_routes) |routes| blk: {
+                const owned = routes[i];
+                routes[i] = .local; // The group now owns any remote URI.
+                break :blk owned;
+            } else if (router) |r|
+                (try table_router.resolveCapturedGroupRoute(a, self.catalog, r, f, .prefer_leader)) orelse return error.GroupLeaderUnavailable
             else
                 .local;
             if (route == .local) {
-                if (self.distributed_router) |router| if (router.localNodeId() == 0)
+                if (router) |r| if (r.localNodeId() == 0)
                     return error.CatalogGenerationChanged;
             }
             state.* = .{ .alloc = if (parallel) |pool| pool.memory.allocator() else a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .consistency = consistency, .admission_deadline_ns = admission_deadline };
@@ -12282,6 +12302,9 @@ fn checkPinnedTemporalPayload(a: std.mem.Allocator, data: []const u8) !void {
 // Trace only the synchronous portion of each worker. The CPU clock must
 // start and stop on that worker, including when async runs inline.
 const TemporalWork = if (trace_statement_phases) struct {
+    submitter: std.Thread.Id = undefined,
+    submitted: u64 = 0,
+    same_thread: bool = false,
     start: u64 = 0,
     elapsed: u64 = 0,
     cpu: ?u64 = null,
@@ -12301,7 +12324,10 @@ fn pinnedTemporalPayloads(statement_id: u64, a: std.mem.Allocator, req: db_mod.t
         fn run(slot: *@This(), pin: *@TypeOf(readers[0].value), body: ?[]const u8) void {
             const record = trace_statement_phases and slot.trace.start != 0;
             const begin = if (record) platform_time.threadCpuNs() else null;
-            if (record) slot.trace.start = platform_time.monotonicNs();
+            if (record) {
+                slot.trace.start = platform_time.monotonicNs();
+                slot.trace.same_thread = std.Thread.getCurrentId() == slot.trace.submitter;
+            }
             defer if (record) slot.trace.finish(begin);
             slot.data = pin.temporalReduce(slot.arena.allocator(), body) catch |err| {
                 slot.failure = err;
@@ -12314,11 +12340,15 @@ fn pinnedTemporalPayloads(statement_id: u64, a: std.mem.Allocator, req: db_mod.t
     var worker_cpu: u64 = 0;
     var measured: usize = 0;
     var max_dispatch: u64 = 0;
+    var max_submit: u64 = 0;
+    var max_start_delay: u64 = 0;
+    var same_thread: usize = 0;
+    var same_thread_wall: u64 = 0;
     var max_worker: u64 = 0;
     var finished: usize = 0;
     defer if (timed) {
         const elapsed = platform_time.monotonicNs() -| started;
-        std.debug.print("statement_fold exact={d} shards={d} finished={d} measured={d} wall_us={d} cpu_us={d} max_dispatch_us={d} max_worker_us={d} id={d}\n", .{ @intFromBool(input != null), readers.len, finished, measured, elapsed / 1000, worker_cpu / 1000, max_dispatch / 1000, max_worker / 1000, statement_id });
+        std.debug.print("statement_fold exact={d} shards={d} finished={d} measured={d} wall_us={d} cpu_us={d} max_dispatch_us={d} max_worker_us={d} max_submit_us={d} max_start_delay_us={d} same_thread={d} same_thread_us={d} id={d}\n", .{ @intFromBool(input != null), readers.len, finished, measured, elapsed / 1000, worker_cpu / 1000, max_dispatch / 1000, max_worker / 1000, max_submit / 1000, max_start_delay / 1000, same_thread, same_thread_wall / 1000, statement_id });
     };
     const plan = planFanout(.query, io_impl, readers.len);
     const payloads = try a.alloc([]const u8, readers.len);
@@ -12334,8 +12364,15 @@ fn pinnedTemporalPayloads(statement_id: u64, a: std.mem.Allocator, req: db_mod.t
         var group: std.Io.Group = .init;
         const dispatch = if (timed) platform_time.monotonicNs() else 0;
         for (slots, readers[start..end]) |*slot, *entry| {
-            if (timed) slot.trace.start = dispatch;
+            // async may run inline. Wave age alone conflates an earlier
+            // synchronous call with the queue delay of a later slot.
+            if (timed) {
+                slot.trace.start = dispatch;
+                slot.trace.submitter = std.Thread.getCurrentId();
+                slot.trace.submitted = platform_time.monotonicNs();
+            }
             if (plan.parallel) group.async(io_impl.?.io(), Slot.run, .{ slot, &entry.value, input }) else slot.run(&entry.value, input);
+            if (timed) max_submit = @max(max_submit, platform_time.monotonicNs() -| slot.trace.submitted);
         }
         if (plan.parallel) try group.await(io_impl.?.io());
         if (timed) {
@@ -12343,6 +12380,11 @@ fn pinnedTemporalPayloads(statement_id: u64, a: std.mem.Allocator, req: db_mod.t
                 if (slot.failure == null) finished += 1;
                 max_dispatch = @max(max_dispatch, slot.trace.start -| dispatch);
                 max_worker = @max(max_worker, slot.trace.elapsed);
+                max_start_delay = @max(max_start_delay, slot.trace.start -| slot.trace.submitted);
+                if (slot.trace.same_thread) {
+                    same_thread += 1;
+                    same_thread_wall +|= slot.trace.elapsed;
+                }
                 if (slot.trace.cpu) |cpu| {
                     worker_cpu +|= cpu;
                     measured += 1;

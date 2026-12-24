@@ -117,6 +117,51 @@ def test_fold_profile_keeps_worker_cpu_separate():
     assert worst["exact"]["max_worker_us"] == 12000
 
 
+def test_fold_scheduling_distinguishes_submission_from_wave_age():
+    line = (
+        "statement_fold exact=1 shards=2 finished=2 measured=2 wall_us=38000 "
+        "cpu_us=900 max_dispatch_us=31000 max_worker_us=30000 "
+        "max_submit_us=30100 max_start_delay_us=900 same_thread=1 same_thread_us=30000 id=8"
+    )
+    records = list(
+        fold_records(
+            [
+                line,
+                line.replace("same_thread=1", "same_thread=3"),
+                line.replace("delay_us=900", "delay_us=32000"),
+            ],
+            40,
+        )
+    )
+    assert len(records) == 1
+    ident, row = records[0]
+    assert ident == "8"
+    assert row["max_dispatch_us"] == 31000
+    assert row["max_start_delay_us"] == 900
+    assert row["same_thread_us"] == 30000
+
+    def phase(name, ms):
+        return f"statement_phase id=8 phase={name} shard=0 elapsed_ms={ms}"
+
+    _, sample = statement_attempts(
+        [
+            phase("acquire", 0),
+            phase("pinned", 1),
+            phase("execute", 2),
+            line.replace("exact=1", "exact=0"),
+            line,
+            phase("executed", 79),
+            phase("release", 80),
+            phase("released", 81),
+        ],
+        90,
+    )
+    assert sample["folds"]["same_thread"] == 2
+    assert sample["folds"]["same_thread_us"] == 60000
+    assert sample["folds"]["max_submit_us"] == 30100
+    assert sample["folds"]["max_start_delay_us"] == 900
+
+
 def statement_attempts(lines, duration_ms, *, by_fold=None):
     # A terminal error is logged after the inner cleanup defers. Keep the
     # phase timestamps together by attempt, even when readers interleave.
@@ -142,6 +187,16 @@ def statement_attempts(lines, duration_ms, *, by_fold=None):
                 stats["wall_us"] += row["wall_us"]
                 stats["observed_worker_cpu_us"] += row["cpu_us"]
                 stats["unmeasured"] += row["shards"] - row["measured"]
+                if "same_thread" in row:
+                    for key in (
+                        "max_submit_us",
+                        "max_start_delay_us",
+                        "max_dispatch_us",
+                        "max_worker_us",
+                    ):
+                        stats[key] = max(stats[key], row[key])
+                    stats["same_thread"] += row["same_thread"]
+                    stats["same_thread_us"] += row["same_thread_us"]
             continue
         match = pattern.fullmatch(line.rstrip("\r\n"))
         if not match:

@@ -13,10 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! One statement over an ordered table partition. All owners admit before
-//! any fence is held. Capture must never wait for writes, replay, or 2PC.
-//! Once every owner is fenced, the cuts overlap at a single instant. Numeric
-//! local sequence numbers are deliberately never compared across owners.
+//! One statement over an ordered table partition. Physical overlap
+//! requires admitting every owner before acquiring any fence. A logical
+//! window admits, captures and releases independently. Never retain a
+//! fence across a wait. Local sequence numbers never order different owners.
 const std = @import("std");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const time = @import("antfly_platform").time;
@@ -669,11 +669,7 @@ fn captureIndependentWindows(comptime Pin: type, comptime replacing: bool, parti
         }
         fn capture(slot: *@This(), part: Participant(Pin), dest: *Reader(Pin), config: Options, a: std.mem.Allocator) !void {
             try config.check();
-            // Only the first attempt can reuse a validated local admission.
-            // captureWindow still re-admits after a failed frozen proof.
-            if (!replacing or !part.recapturable) try part.admit(part.ctx);
-            try config.check();
-            dest.* = try captureWindow(Pin, a, part, config, config.required_lineage == null);
+            dest.* = try captureWindow(Pin, a, part, config, config.required_lineage == null, !replacing or !part.recapturable);
             slot.ready = true;
         }
     };
@@ -1180,7 +1176,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     } else true;
     const independent = intervals or (opts.required_lineage != null and opts.companion == null);
     const parallel = if (independent and participants.len > 1) opts.parallel else null;
-    if (parallel == null) {
+    if (parallel == null and (!independent or intervals)) {
         for (participants) |part| {
             try opts.check();
             if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
@@ -1193,7 +1189,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         } else {
             for (participants, readers) |part, *entry| {
                 try opts.check();
-                entry.* = try captureWindow(Pin, alloc, part, opts, intervals);
+                entry.* = try captureWindow(Pin, alloc, part, opts, intervals, !intervals);
                 pinned += 1;
                 if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
                 entry.fenced = .{
@@ -1382,34 +1378,43 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
 /// Each logical window is proven independently. Losing the final
 /// owner's try-lock or frozen prefix cannot invalidate earlier windows.
 /// Only re-admit after repin has released the fence and rejected reader.
-fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool) !Reader(Pin) {
-    const budget = opts.replay_budget orelse return repin(Pin, alloc, part, opts, defer_proof);
+fn captureAttempt(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool, admit: bool) !Reader(Pin) {
+    if (admit) {
+        if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
+        try part.admit(part.ctx);
+        try opts.check();
+    }
+    return repin(Pin, alloc, part, opts, defer_proof);
+}
+
+// Admission and proof acquisition spend one bounded attempt budget.
+// Transient owner pressure can be local to one range. A changed route,
+// denial, or ambiguous remote operation still unwinds the entire cohort.
+fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool, initial_admission: bool) !Reader(Pin) {
+    const budget = opts.replay_budget orelse return captureAttempt(Pin, alloc, part, opts, defer_proof, initial_admission);
     var delay: u64 = std.time.ns_per_ms;
+    var admit = initial_admission;
+    var local_turn: CaptureQueue.Turn = .{};
+    const turn = opts.capture_turn orelse &local_turn;
+    var config = opts;
+    config.capture_turn = turn;
     for (0..12) |attempt| {
         try opts.check();
         try budget.checkpoint();
-        return repin(Pin, alloc, part, opts, defer_proof) catch |err| {
-            if (opts.capture_turn) |turn| {
-                turn.window_retries +|= 1;
-                turn.capture_failures[@backingInt(turn.phase)] +|= 1;
-            }
+        if (attempt != 0) turn.window_retries +|= 1;
+        return captureAttempt(Pin, alloc, part, config, defer_proof, admit) catch |err| {
+            turn.capture_failures[@backingInt(turn.phase)] +|= 1;
+            if (turn.phase == .admit and opts.required_lineage == null) return err;
             const remount = err == error.StorageReadTemporarilyUnavailable and
-                opts.capture_turn != null and opts.capture_turn.?.phase == .fence;
+                (turn.phase == .admit or turn.phase == .fence);
             if (attempt == 11 or (!remount and err != error.ReadUnavailable and err != error.Backpressured)) return err;
             if (budget.deadline_ns) |end| if (end -| budget.nowNs() <= delay) return err;
             if (opts.deadline_ns) |end| if (end -| time.monotonicNs() <= delay) return err;
+            // Only a local owner that rechecks its route on capture may
+            // reuse admission, and only before a pin or remount.
+            admit = remount or !part.recapturable or turn.phase != .fence;
             try opts.sleep(budget, delay, .capture);
             delay = @min(8 * std.time.ns_per_ms, delay * 2);
-            try opts.check();
-            try budget.checkpoint();
-            if (opts.capture_turn) |turn| {
-                // A busy owner or unavailable frozen proof leaves local
-                // admission reusable. Capture checks routing again and the
-                // pin must still validate. Later failures repeat admission.
-                if (!remount and part.recapturable and turn.phase == .fence) continue;
-                turn.enter(.admit, part.group_id);
-            }
-            try part.admit(part.ctx);
             continue;
         };
     }
@@ -1417,7 +1422,7 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
 }
 
 fn replaceReader(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), entry: *Reader(Pin), opts: Options, defer_proof: bool) !void {
-    var replacement = try captureWindow(Pin, alloc, part, opts, defer_proof);
+    var replacement = try captureWindow(Pin, alloc, part, opts, defer_proof, !defer_proof and !part.recapturable);
     errdefer replacement.value.deinit();
     try validateReplacement(Pin, entry.proof, &replacement);
     entry.value.deinit();
@@ -1502,7 +1507,6 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
                     count = 0;
                 }
             } else {
-                if (!part.recapturable) try part.admit(part.ctx);
                 try replaceReader(Pin, alloc, part, entry, opts, false);
             }
         }
@@ -1714,7 +1718,10 @@ const Fixture = struct {
                 if (state.successor) |next| try std.testing.expect(next.ready(false));
                 try std.testing.expect(state.alignment != .none);
                 try std.testing.expectEqual(0, state.held);
-            } else try std.testing.expectEqual(state.width + state.displaced, state.admitted);
+            } else {
+                const admitted = if (state.independent and !state.interval_check) state.pinned + 1 else state.width;
+                try std.testing.expectEqual(admitted + state.displaced, state.admitted);
+            }
             if (state.independent) {
                 try std.testing.expectEqual(0, state.held);
                 if (!state.interval_check) try std.testing.expectEqual(state.validated, state.pinned);
@@ -1947,6 +1954,75 @@ test "retained read client search cohort keeps a hot pin while an idle range clo
             try std.testing.expectEqual(@as(usize, if (local) 3 else 4), state.admitted);
             try std.testing.expectEqual(0, state.pinned);
             try std.testing.expectEqual(0, state.held);
+        }
+    }
+}
+
+test "retained read client search cohort isolates transient owner admission from healthy windows" {
+    const a = std.testing.allocator;
+    const pool = try ParallelCapture.create(a, std.testing.io, 2);
+    defer pool.destroy();
+    const Test = struct {
+        fn delayed(raw: *anyopaque) !void {
+            const owner = Fixture.Owner.get(raw);
+            try std.testing.expectEqual(0, owner.state.held);
+            if (owner.delayed > 0) {
+                owner.delayed -= 1;
+                return switch (owner.initial.?) {
+                    1 => error.Backpressured,
+                    2 => error.StorageReadTemporarilyUnavailable,
+                    3 => error.ReadUnavailable,
+                    4 => error.PermissionDenied,
+                    5 => error.TopologyChanged,
+                    else => error.Cancelled,
+                };
+            }
+            try Fixture.Owner.admit(raw);
+        }
+    };
+    const ids = [_]u64{ 1, 2, 3, 4 };
+    for ([_]?*ParallelCapture{ null, pool }) |parallel| {
+        for (1..8) |trial| {
+            var states: [4]Fixture = undefined;
+            var owners: [4]Fixture.Owner = undefined;
+            var parts: [4]Participant(Fixture.Pin) = undefined;
+            for (ids, 0..) |id, i| {
+                const win = visibility_clock.Window.init(@splat(1), @splat(@intCast(id)), .{ .since = visibility_clock.Time.tick(3), .upper = visibility_clock.Time.tick(9) }, 7, 7);
+                states[i] = .{ .independent = true, .width = 1, .windows = .{ win, win } };
+                owners[i] = .{ .state = &states[i], .id = id };
+                parts[i] = owners[i].participant("", null);
+            }
+            parts[3].admit = Test.delayed;
+            owners[3].initial = if (trial == 7) 1 else trial;
+            owners[3].delayed = if (trial == 7) 20 else 1;
+            var turn: CaptureQueue.Turn = .{};
+            var opts = Fixture.options;
+            opts.required_lineage = @splat(1);
+            opts.replay_budget = .init(null);
+            opts.parallel = parallel;
+            opts.capture_turn = &turn;
+            const result = acquireRouted(Fixture.Pin, a, &parts, &ids, opts);
+            if (trial <= 3) {
+                var cohort = try result;
+                defer cohort.deinit();
+                try std.testing.expect(cohort.read_time != null);
+                try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.admit)]);
+                for (&states) |*state| {
+                    try std.testing.expectEqual(1, state.admitted);
+                    try std.testing.expectEqual(1, state.total_pins);
+                }
+            } else {
+                try std.testing.expectError(switch (trial) {
+                    4 => error.PermissionDenied,
+                    5 => error.TopologyChanged,
+                    6 => error.Cancelled,
+                    else => error.Backpressured,
+                }, result);
+                try std.testing.expectEqual(if (trial == 7) @as(usize, 8) else 0, owners[3].delayed);
+                try std.testing.expectEqual(0, states[3].total_pins);
+                try std.testing.expectEqual(if (trial == 7) @as(usize, 11) else 0, turn.window_retries);
+            }
+            for (&states) |*state| try std.testing.expectEqual(0, state.pinned + state.held);
         }
     }
 }
