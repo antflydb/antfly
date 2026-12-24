@@ -17,6 +17,7 @@
 
 import re
 
+from recovery.index_controls import WAL_CONTROLS
 from recovery.key_dependency import EnvelopeDependency, evidence_rows, valid_source_pin
 from recovery.quepaxa import Shard, catalog_targets, data_directories, data_store_count
 
@@ -51,6 +52,18 @@ def data_targets(node, incarnation, applications, root):
     )
 
 
+def checked_controls(controls):
+    required = {"wal_protection", "wal_current"}
+    allowed = required | {spec[0] for spec in WAL_CONTROLS.values() if spec}
+    if (
+        not isinstance(controls, dict)
+        or not required <= controls.keys() <= allowed
+        or not all(valid_source_pin(pin) for pin in controls.values())
+    ):
+        raise ValueError("invalid kind rotation WAL controls")
+    return controls
+
+
 def _index(rows, voters, per_voter, stores, envelopes):
     indexed = {}
     if len(evidence_rows(rows)) != len(voters) * per_voter:
@@ -73,6 +86,7 @@ def _index(rows, voters, per_voter, stores, envelopes):
             or not isinstance(row.get("key_dependency"), dict)
         ):
             raise ValueError("invalid or duplicate kind rotation receipt")
+        checked_controls(row.get("wal_controls"))
         indexed[node, path] = row
         stores.add(store)
         envelopes.add(envelope)

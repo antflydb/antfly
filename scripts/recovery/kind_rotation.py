@@ -36,6 +36,7 @@ _FIELDS = (
     "envelope_cipher",
     "wrapping_key_id",
     "key_dependency",
+    "wal_controls",
 )
 _BINDING = "antfly.io/rotation-checkpoint"
 
@@ -139,8 +140,10 @@ class Rotation:
             raise RuntimeError(f"rotation pod changed while reading {step} logs")
         return output
 
-    def clean_inventory(self, output):
-        rows = rotation_inventory(output, self.voter, self.targets, 1)
+    def clean_inventory(self, output, *, checkpoint=False):
+        rows = rotation_inventory(
+            output, self.voter, self.targets, 1, checkpoint=checkpoint
+        )
         return [{field: row[field] for field in _FIELDS} for row in rows]
 
     def predecessor(self, pod):
@@ -182,7 +185,7 @@ class Rotation:
         before = "\n".join(
             json.dumps(row, allow_nan=False) for row in record["inventory"]
         )
-        rotation_inventory(before, self.voter, self.targets, 1)
+        rotation_inventory(before, self.voter, self.targets, 1, checkpoint=True)
         binding = digest([config["metadata"]["uid"], record])
         return record["prepared"], before, binding
 
@@ -242,7 +245,9 @@ class Rotation:
             output = self.checked_logs("interrupt-rotation", uid, 78)
             if output.rstrip().splitlines()[-1:] != ["rotation-interrupted"]:
                 raise RuntimeError("missing interruption marker")
-            if self.clean_inventory(output) != self.clean_inventory(before):
+            if self.clean_inventory(output) != self.clean_inventory(
+                before, checkpoint=True
+            ):
                 raise RuntimeError("interrupted rotation changed predecessor inventory")
             self.check_binding(binding)
             delete_resource(self.run, self.kube, "pods", self.name, uid)

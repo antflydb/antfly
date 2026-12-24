@@ -63,6 +63,10 @@ def verify_directory_control(
         ],
         30,
     )
+    validate_directory_control(report, kind, digest, envelope_digest)
+
+
+def validate_directory_control(report, kind, digest, envelope_digest):
     if (
         report.get("format") != "directory_manifest_artifact"
         or report.get("kind") != kind

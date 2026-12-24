@@ -41,6 +41,9 @@ def add_receipts(report):
                         envelope_cipher="aes256-gcm",
                         wrapping_key_id=key,
                         old_key_rejected=True,
+                        wal_controls=dict(
+                            wal_protection="a" * 64, wal_current="b" * 64
+                        ),
                         key_dependency=dict(
                             version=1,
                             role="directory",
@@ -71,6 +74,12 @@ def add_receipts(report):
                 f"{n:032x}",
             ),
         )
+    from recovery.kind import control_digest
+
+    for restart in report.get("rotation_restarts", []):
+        restart["wal_controls_sha256"] = control_digest(
+            report["rotations"] + report.get("catalog_rotations", []), restart["voter"]
+        )
     return report
 
 
@@ -100,6 +109,7 @@ def test_every_rotation_is_required_and_owner_bound(audit):
     "field, value",
     [
         ("old_key_rejected", 1),
+        ("wal_controls", {"wal_current": "b" * 64}),
         ("voter", 4.0),
         ("store", "api-transaction-sessions"),
         ("store_id", "0" * 32),

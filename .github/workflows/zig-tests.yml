@@ -3146,7 +3146,7 @@ jobs:
           tar -xzf "${RUNNER_TEMP}/libantfly-e2e-full/libantfly-e2e-${{ inputs.full_validation && 'base' || 'full' }}.tar.gz" -C zig/zig-out
           echo "ANTFLY_LIBRARY=${GITHUB_WORKSPACE}/zig/zig-out/lib/libantfly.so" >> "$GITHUB_ENV"
 
-      - name: Verify vector inventories with the candidate CLI and embedded library
+      - name: Verify vector inventories and kind rotation with the candidate CLI and embedded library
         if: matrix.suite == 'antfly-recovery-0'
         env:
           ANTFLY_BIN: ${{ github.workspace }}/zig/zig-out/bin/antfly
@@ -3154,7 +3154,9 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/py/packages/embedded/src
         run: |
           test -f "$ANTFLY_LIBRARY"
-          uv run --project zig/e2e/antfly python -m pytest -q scripts/test_collect_vector_inventory.py scripts/test_repair_checkpoint_inventory.py
+          uv run --project zig/e2e/antfly python -m pytest -q \
+            scripts/test_collect_vector_inventory.py scripts/test_repair_checkpoint_inventory.py \
+            scripts/test_kind_recovery.py::test_kind_rotation_authenticates_real_controls_across_interruption
 
       - name: Report inference memory baseline
         if: startsWith(matrix.suite, 'inference-')

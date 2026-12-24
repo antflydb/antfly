@@ -33,13 +33,21 @@ from recovery.archives import (
 from recovery.authority import PinnedInventory
 from recovery.envelope_rotation import rewrap_command, verification_command
 from recovery.generations import current_generations
-from recovery.evidence import audit_timestamp, string_set, timestamp, unique_fields
+from recovery.evidence import (
+    canonical_json_sha256,
+    audit_timestamp,
+    string_set,
+    timestamp,
+    unique_fields,
+)
 from recovery.key_dependency import (
     EnvelopeDependency,
     archive_ciphers,
     valid_source_pin,
 )
-from recovery.kind_receipts import data_groups, verify_receipts
+from recovery.index_controls import WAL_CONTROLS
+from recovery.kind_receipts import checked_controls, data_groups, verify_receipts
+from recovery.native import validate_directory_control
 
 
 # Local synthetic fixtures only. Each sealed copy has a 12-byte nonce and 16-byte tag.
@@ -70,7 +78,39 @@ def delete_resource(run, kube, kind, name, uid):
         time.sleep(0.25)
 
 
-def rotation_scripts(cli, targets, *, require_marker):
+def _logged_control_function(cli):
+    """Emit each native control receipt immediately after its directory receipt."""
+    lines = [
+        "verify_logged_controls() {",
+        'test -d "$1/wal"',
+        'test ! -L "$1/wal"',
+        'test -r "$1/wal"',
+        'test -x "$1/wal"',
+    ]
+    for suffix, spec in [
+        ("wal.protection", ("wal_protection", 64)),
+        *[(f"wal/{name}", spec) for name, spec in WAL_CONTROLS.items()],
+    ]:
+        source = f'"$1/{suffix}"'
+        lines.append(f"test ! -L {source}")
+        if spec is None:
+            lines.append(f"test ! -e {source}")
+            continue
+        kind, _ = spec
+        optional = kind not in ("wal_protection", "wal_current")
+        if optional:
+            lines.append(f"if test -e {source}; then")
+        lines.append(f"test -f {source}")
+        lines.append(
+            f'{shlex.quote(str(cli))} storage verify-directory-manifest {source} "$1/directory.key" "$2" "$3" {shlex.quote(kind)} 0 0'
+        )
+        if optional:
+            lines.append("fi")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def rotation_scripts(cli, targets):
     """Exercise a process boundary after the first durable envelope change.
 
     Preserve the entire predecessor inventory separately. The replacement
@@ -79,8 +119,8 @@ def rotation_scripts(cli, targets, *, require_marker):
     """
     if not targets:
         raise ValueError("empty rotation")
-    prepare = ["set -eu"]
-    preflight = ["set -eu"]
+    prepare = ["set -eu", _logged_control_function(cli)]
+    preflight = prepare.copy()
     resume = []
     for i, (role, suffix, owner) in enumerate(targets):
         path = "/disk/replicas/" + suffix
@@ -90,13 +130,13 @@ def rotation_scripts(cli, targets, *, require_marker):
         rewrap = (
             shlex.join(rewrap_command(cli, path, owner, before, after)) + " >/dev/null"
         )
-        if require_marker:
-            marker = shlex.join(["test", "-f", path + "/wal.protection"])
-            prepare.append(marker)
-            preflight.append(marker)
-        prepare.append(old)
+        # Every store in the kind fixtures is logged. Every script must
+        # authenticate the active control set under the ring it actually used.
+        before_check = shlex.join(["verify_logged_controls", path, owner, before])
+        after_check = shlex.join(["verify_logged_controls", path, owner, after])
+        prepare.extend([old, before_check])
         if i == 0:
-            first = rewrap
+            first = [rewrap, after_check + " >/dev/null"]
         for ring in (before, after):
             check = shlex.join(["test", "-s", ring])
             preflight.append(check)
@@ -112,9 +152,12 @@ def rotation_scripts(cli, targets, *, require_marker):
         # check at the write boundary, since the pod may resume mid-roster.
         preflight.extend(
             [
-                f"if rejection=$({old} 2>&1); then :; else",
+                f"if rejection=$({old} 2>&1); then",
+                before_check + " >/dev/null",
+                "else",
                 *rejected,
                 f"{new} >/dev/null",
+                after_check + " >/dev/null",
                 "fi",
             ]
         )
@@ -123,6 +166,7 @@ def rotation_scripts(cli, targets, *, require_marker):
         resume.extend(
             [
                 f"if rejection=$({old} 2>&1); then",
+                before_check + " >/dev/null",
                 rewrap,
                 "else",
                 *rejected,
@@ -135,24 +179,43 @@ def rotation_scripts(cli, targets, *, require_marker):
                 *rejected,
                 "fi",
                 new,
+                after_check,
             ]
         )
     # The first write runs in a different pod from the original inventory.
     # It must independently check the old roster on its own mounts.
     return (
         "\n".join(prepare),
-        "\n".join([*prepare, first]),
+        "\n".join([*prepare, *first]),
         "\n".join(preflight + resume),
     )
 
 
-def rotation_inventory(log, node, targets, generation):
+def rotation_inventory(log, node, targets, generation, *, checkpoint=False):
     """Check receipt bindings before discarding the pod that emitted them."""
-    reports = [
-        json.loads(line, object_pairs_hook=unique_fields)
-        for line in log.splitlines()
-        if line.startswith("{")
-    ]
+    reports = []
+    for line in log.splitlines():
+        if not line.startswith("{"):
+            continue
+        row = json.loads(line, object_pairs_hook=unique_fields)
+        if not isinstance(row, dict) or ("wal_controls" in row) != checkpoint:
+            raise ValueError("unexpected rotation control encoding")
+        if row.get("format") != "directory_manifest_artifact":
+            reports.append(row)
+            continue
+        if checkpoint or not reports:
+            raise ValueError("unexpected rotation control")
+        directory = reports[-1]
+        controls = directory.setdefault("wal_controls", {})
+        kind, pin = row.get("kind"), row.get("sha256")
+        if (
+            not isinstance(kind, str)
+            or not isinstance(controls, dict)
+            or kind in controls
+        ):
+            raise ValueError("invalid rotation control")
+        validate_directory_control(row, kind, pin, directory.get("sha256"))
+        controls[kind] = pin
     if not targets or len(reports) != len(targets):
         raise ValueError("missing rotation reports")
     seen = set()
@@ -163,18 +226,21 @@ def rotation_inventory(log, node, targets, generation):
             or row["store_id"] in seen
         ):
             raise ValueError("invalid directory rotation receipt")
+        checked_controls(row.get("wal_controls"))
         seen.add(row["store_id"])
     return reports
 
 
-def rotation_evidence(before_log, after_log, node, targets):
+def rotation_evidence(before_log, after_log, node, targets, *, checkpoint=False):
     """Match independent pod logs to the expected key and owner."""
-    original = rotation_inventory(before_log, node, targets, 1)
+    original = rotation_inventory(before_log, node, targets, 1, checkpoint=checkpoint)
     replacement = rotation_inventory(after_log, node, targets, 2)
     result = []
     for (role, path, owner), old, new in zip(
         targets, original, replacement, strict=True
     ):
+        if old["wal_controls"] != new["wal_controls"]:
+            raise ValueError("directory rotation changed WAL controls")
         EnvelopeDependency.directory_rotation(
             old,
             new,
@@ -194,10 +260,17 @@ def rotation_evidence(before_log, after_log, node, targets):
                 envelope_cipher=new["envelope_cipher"],
                 wrapping_key_id=new["wrapping_key_id"],
                 old_key_rejected=True,
+                wal_controls=new["wal_controls"],
                 key_dependency=new["key_dependency"],
             )
         )
     return result
+
+
+def control_digest(rows, voter):
+    return canonical_json_sha256(
+        {row["store"]: row["wal_controls"] for row in rows if row["voter"] == voter}
+    )
 
 
 def verify_restarts(report, voters):
@@ -227,6 +300,10 @@ def verify_restarts(report, voters):
         if not valid_source_pin(binding) or binding in bindings:
             raise ValueError("invalid rotation checkpoint binding")
         bindings.add(binding)
+        if restart.get("wal_controls_sha256") != control_digest(
+            report["rotations"] + report.get("catalog_rotations", []), voter
+        ):
+            raise ValueError("rotation WAL control inventory changed")
         for field in ("inventory_pod_uid", "interrupted_pod_uid", "resumed_pod_uid"):
             uid = restart[field]
             if not isinstance(uid, str) or not uid or uid in pods:
@@ -331,8 +408,8 @@ def _verify_fleet(report, audit):
     catalog = audit == "kind-catalog-rotation"
     volumes = audit == "kind-volume-recovery"
     order = [1, 2, 3] if catalog else [4, 5, 6, 1, 2, 3]
-    claims = verify_restarts(report, order)
     verify_receipts(report)
+    claims = verify_restarts(report, order)
     cold = report["cold_catalog"]
     if cold["pvc_uids"] != [claims[n] for n in (1, 2, 3)]:
         raise ValueError("cold catalog PVC inventory changed")

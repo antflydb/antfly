@@ -31,7 +31,7 @@ import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
-from recovery.kind import main, rotation_evidence, rotation_scripts
+from recovery.kind import control_digest, main, rotation_evidence, rotation_scripts
 from recovery.kind_receipts import verify_reopened
 from recovery.kind_rotation import Rotation
 from recovery.quepaxa import CATALOG_GROUP, CATALOG_STORES, catalog_targets
@@ -180,7 +180,7 @@ class Drill:
         return catalog_targets(node, self.incarnation.encode().hex())
 
     def rotation(self, node):
-        return rotation_scripts(CLI, self.catalog_stores(node), require_marker=True)
+        return rotation_scripts(CLI, self.catalog_stores(node))
 
     def launch(self, node, generation, *, rotation_step=None):
         fields = self.voter_pod(node, generation, rotation_step=rotation_step)
@@ -484,7 +484,7 @@ class Drill:
             raise RuntimeError("unexpected replacement pod")
         after = rotation.checked_logs("rotate", resumed, 0)
         rotation.check_binding(binding)
-        receipts = rotation_evidence(before, after, node, targets)
+        receipts = rotation_evidence(before, after, node, targets, checkpoint=True)
         self.restarts.append(
             dict(
                 voter=node,
@@ -493,6 +493,7 @@ class Drill:
                 interrupted_pod_uid=interrupted,
                 resumed_pod_uid=resumed,
                 checkpoint_sha256=binding,
+                wal_controls_sha256=control_digest(receipts, node),
             )
         )
         return receipts

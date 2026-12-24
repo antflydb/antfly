@@ -361,7 +361,7 @@ class DataDrill(Drill):
     def rotation(self, node):
         if node in NODES:
             return super().rotation(node)
-        return rotation_scripts(CLI, self.targets, require_marker=False)
+        return rotation_scripts(CLI, self.targets)
 
     def verify_fleet(self):
         verified = super().verify_fleet()

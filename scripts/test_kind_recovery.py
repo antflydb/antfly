@@ -166,6 +166,7 @@ def report(gen):
         format="directory_key",
         store_id="ab" * 16,
         sha256=str(gen) * 64,
+        wal_controls=dict(wal_protection="a" * 64, wal_current="b" * 64),
         index_format="primary",
         required_wal_cipher="aes256-gcm",
         envelope_cipher="aes256-gcm",
@@ -184,10 +185,39 @@ def report(gen):
     )
 
 
+def pod_log(receipt):
+    row = receipt.copy()
+    controls = row.pop("wal_controls")
+    return "\n".join(
+        [json.dumps(row)]
+        + [
+            json.dumps(
+                dict(
+                    format="directory_manifest_artifact",
+                    kind=kind,
+                    manifest_id=0,
+                    sequence=0,
+                    aes256_gcm_frames=0,
+                    sha256=pin,
+                    envelope_sha256=row["sha256"],
+                )
+            )
+            for kind, pin in controls.items()
+        ]
+    )
+
+
+def test_condensed_checkpoint_cannot_replace_native_controls():
+    with pytest.raises(ValueError, match="control encoding"):
+        rotation_evidence(
+            pod_log(report(1)), json.dumps(report(2)), 3, [("wal", "wal", "journal")]
+        )
+
+
 def check(*reports):
     return rotation_evidence(
-        "progress\n" + json.dumps(reports[0]),
-        "\n".join(map(json.dumps, reports[1:])),
+        "progress\n" + pod_log(reports[0]),
+        "\n".join(map(pod_log, reports[1:])),
         3,
         [("wal", "wal", "journal")],
     )
@@ -222,6 +252,14 @@ def test_rotation_matches_owner_and_store():
     assert item["key_dependency"]["member"] == "journal"
     assert item["wrapping_key_id"] == "3-wal-2"
     assert item["old_key_rejected"]
+    assert item["wal_controls"] == report(1)["wal_controls"]
+
+
+def test_rotation_rejects_changed_wal_control():
+    after = report(2)
+    after["wal_controls"]["wal_current"] = "c" * 64
+    with pytest.raises(ValueError, match="changed WAL controls"):
+        check(report(1), after)
 
 
 @pytest.mark.parametrize(
@@ -263,6 +301,18 @@ def test_reject_unbound_replacement():
         check(report(2))
 
 
+def local_rotation_scripts(root, cli, targets):
+    for _, path, _ in targets:
+        directory = root / "replicas" / path
+        (directory / "wal").mkdir(parents=True)
+        (directory / "wal/index").touch()
+        (directory / "wal.protection").touch()
+    return tuple(
+        script.replace("/disk/replicas/", "replicas/")
+        for script in rotation_scripts(str(cli), targets)
+    )
+
+
 @pytest.mark.parametrize(
     "code,message,accepted",
     [
@@ -284,6 +334,7 @@ def test_rotation_requires_expected_rejection(tmp_path, code, message, accepted)
     cli = tmp_path / "cli"
     cli.write_text(
         """#!/bin/sh
+if test "$2" = verify-directory-manifest; then exit 0; fi
 if test "$2" = rewrap-directory-primary; then
     touch rotated
 elif test -f rotated && test "$5" = "$OLD"; then
@@ -293,8 +344,8 @@ fi
 """
     )
     cli.chmod(0o700)
-    prepare, first, resume = rotation_scripts(
-        str(cli), [("wal", "directory", "journal")], require_marker=False
+    prepare, first, resume = local_rotation_scripts(
+        tmp_path, cli, [("wal", "directory", "journal")]
     )
     successor = tmp_path / "current"
     successor.write_text("replacement")
@@ -612,6 +663,7 @@ def test_resume_after_envelope_publication(tmp_path, cut):
         """#!/bin/sh
 set -eu
 owner=$4
+if test "$2" = verify-directory-manifest; then exit 0; fi
 if test "$2" = rewrap-directory-primary; then
     test ! -e "$owner.rotated"
     touch "$owner.rotated"
@@ -640,9 +692,9 @@ fi
             receipt = report(gen)
             receipt["store_id"] = str(number) * 32
             receipt["key_dependency"]["member"] = owner
-            (tmp_path / f"{owner}.{gen}").write_text(json.dumps(receipt) + "\n")
+            (tmp_path / f"{owner}.{gen}").write_text(pod_log(receipt) + "\n")
 
-    prepare, first, resume = rotation_scripts(str(cli), targets, require_marker=False)
+    prepare, first, resume = local_rotation_scripts(tmp_path, cli, targets)
 
     def run(script, stop="", *, success=True):
         script = script.replace("/old/wal", "old/wal").replace(
@@ -835,7 +887,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                 row = report(1)
                 if fault == "changed_preflight":
                     row["sha256"] = "a" * 64
-                return json.dumps(row) + (
+                return pod_log(row) + (
                     "" if fault == "missing_interruption" else "\nrotation-interrupted"
                 )
             if args[-1] == "prepare-rotation":
@@ -843,10 +895,10 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                     objects["pod"]["metadata"]["uid"] = "substituted"
                 row = report(2 if fault == "wrong_predecessor" else 1)
                 row["extra"] = "unexpected-secret"
-                return json.dumps(row) + (
+                return pod_log(row) + (
                     "" if fault == "missing_marker" else "\ninventory-ready\n"
                 )
-            return json.dumps(report(1 if fault == "bad_receipt" else 2))
+            return pod_log(report(1 if fault == "bad_receipt" else 2))
         assert args[0] == "get"
         if args[1] == "pvc":
             changed = fault == "pvc" or (fault == "lost_claim" and "delete" in events)
@@ -982,6 +1034,13 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
     assert restart["resumed_pod_uid"] == "replacement"
     assert restart["pvc_uid"] == "claim"
     assert len(restart["checkpoint_sha256"]) == 64
+
+
+def test_saved_fleet_rejects_substituted_control():
+    row = fleet_report()
+    row["rotations"][0]["wal_controls"]["wal_current"] = "d" * 64
+    with pytest.raises(ValueError, match="control inventory changed"):
+        qualify_report(row, None)
 
 
 def fleet_report(audit="kind-volume-recovery"):
@@ -1353,7 +1412,7 @@ def test_matching_primary_only_receipts_cannot_qualify_indexed_replica(suffix):
         row["key_dependency"].update(
             member="owner", key_reference=row["wrapping_key_id"]
         )
-        return json.dumps(row)
+        return pod_log(row)
 
     with pytest.raises(ValueError, match="graph enrollment"):
         rotation_evidence(receipt(1, "primary"), receipt(2, "primary"), 3, targets)
@@ -1416,6 +1475,7 @@ def test_preflights_later_stores_before_any_mutation(tmp_path, fault, step):
     cli = tmp_path / "cli"
     cli.write_text("""#!/bin/sh
 set -eu
+if test "$2" = verify-directory-manifest; then exit 0; fi
 if test "$2" = rewrap-directory-primary; then
     touch mutation
 elif test "$4" = projection; then
@@ -1442,7 +1502,7 @@ fi
             ):
                 continue
             (tmp_path / directory / role).write_text("fixture")
-    _, first, resume = rotation_scripts(str(cli), targets, require_marker=False)
+    _, first, resume = local_rotation_scripts(tmp_path, cli, targets)
     script = (
         (first if step == "interrupt" else resume)
         .replace("/old/", "old/")
@@ -1453,3 +1513,168 @@ fi
     )
     assert result.returncode != 0
     assert not (tmp_path / "mutation").exists()
+
+
+@pytest.mark.parametrize("role", ["primary", "metadata", "wal", "data"])
+@pytest.mark.parametrize("stage", ["prepare", "interrupt", "resume"])
+@pytest.mark.parametrize(
+    "fault", ["marker", "current", "checkpoint", "replay", "plaintext", "symlink", None]
+)
+def test_kind_rotation_authenticates_logged_controls_before_any_write(
+    tmp_path, role, stage, fault
+):
+    cli = tmp_path / "cli"
+    cli.write_text("""#!/bin/sh
+set -eu
+case "$2" in
+    verify-directory-manifest)
+        test "$4" = "replicas/$5/directory.key"
+        if test -e "$5.done"; then test "$6" = current/$ROLE; else test "$6" = old/$ROLE; fi
+        test "$(cat "$3")" = "$7"
+        test "$8:$9" = 0:0
+        echo "$5/$6/$7" >> authenticated
+        echo control-receipt ;;
+    rewrap-directory-primary)
+        test ! -e "$4.done"
+        touch "$4.done" ;;
+    verify-directory-key)
+        if test -e "$4.done" && test "$5" = old/$ROLE; then
+            echo 'antfly storage: key rejected (error.Unavailable)' >&2
+            exit 1
+        fi
+        echo "$4" ;;
+    *) exit 14 ;;
+esac
+""")
+    cli.chmod(0o700)
+    for name in ("current", "old"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / role).write_text(name)
+    targets = [(role, name, name) for name in ("first", "last")]
+    controls = {
+        "marker": ("wal.protection", "wal_protection"),
+        "current": ("wal/index", "wal_current"),
+        "checkpoint": ("wal/checkpoint.index", "wal_checkpoint"),
+        "replay": ("wal/replay.index", "wal_replay"),
+    }
+    for _, name, _ in targets:
+        store = tmp_path / "replicas" / name
+        (store / "wal").mkdir(parents=True)
+        for path, kind in controls.values():
+            (store / path).write_text(kind)
+    if fault in controls:
+        (store / controls[fault][0]).write_text("wrong")
+    elif fault == "plaintext":
+        (store / "wal/replay.segments").touch()
+    elif fault == "symlink":
+        (store / "wal/replay.index").unlink()
+        (store / "wal/replay.index").symlink_to(
+            tmp_path / "replicas/first/wal/replay.index"
+        )
+    steps = rotation_scripts(str(cli), targets)
+    script = (
+        steps[["prepare", "interrupt", "resume"].index(stage)]
+        .replace("/disk/replicas/", "replicas/")
+        .replace("/old/", "old/")
+        .replace("/current/", "current/")
+    )
+    result = subprocess.run(
+        ["sh", "-c", script],
+        cwd=tmp_path,
+        env={"ROLE": role},
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == (fault is None), result.stderr
+    changed = {p.stem for p in tmp_path.glob("*.done")}
+    if fault:
+        assert not changed
+        return
+    assert result.stdout.splitlines() == [
+        line
+        for name in ("first", "last")
+        for line in [name, *(["control-receipt"] * len(controls))]
+    ]
+    assert (
+        changed
+        == {"prepare": set(), "interrupt": {"first"}, "resume": {"first", "last"}}[
+            stage
+        ]
+    )
+    checked = set((tmp_path / "authenticated").read_text().splitlines())
+    for _, name, _ in targets:
+        for _, kind in controls.values():
+            assert f"{name}/old/{role}/{kind}" in checked
+            if name in changed:
+                assert f"{name}/current/{role}/{kind}" in checked
+
+
+def test_kind_rotation_authenticates_real_controls_across_interruption(tmp_path):
+    import os
+    from pathlib import Path
+    import secrets
+
+    if not os.environ.get("ANTFLY_BIN") or not os.environ.get("ANTFLY_LIBRARY"):
+        pytest.skip("requires packaged CLI and embedded library")
+    import antfly_embedded as af
+
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve()
+    root = tmp_path.resolve()
+    targets = [("primary", name, name) for name in ("first", "last")]
+    for number, generation in enumerate(("old", "current"), 1):
+        ring = root / generation / "primary"
+        ring.parent.mkdir()
+        ring.touch(mode=0o600)
+        key = f"4-primary-{number}"
+        ring.write_text(
+            json.dumps(dict(active=key, keys=[dict(id=key, key=secrets.token_hex(32))]))
+        )
+    for _, name, owner in targets:
+        with af.open(
+            root / name,
+            storage=af.Storage.DIRECTORY,
+            directory_owner=owner,
+            directory_keyring=root / "old/primary",
+        ) as db:
+            db.batch(
+                [af.WriteIntent(key="row", value=b'{"message":"fixture"}')], timestamp=1
+            )
+    prepare, interrupt, resume = rotation_scripts(str(binary), targets)
+
+    def run(script, *, rejected=False):
+        local = (
+            script.replace("/disk/replicas/", "./")
+            .replace("/current/", "current/")
+            .replace("/old/", "old/")
+        )
+        result = subprocess.run(
+            ["sh", "-c", local], cwd=root, text=True, capture_output=True, timeout=45
+        )
+        assert (result.returncode != 0) == rejected, result.stderr
+        return result.stdout
+
+    def envelopes():
+        return [(root / name / "directory.key").read_bytes() for _, name, _ in targets]
+
+    before = run(prepare)
+    original = envelopes()
+    # Neither store can advance if the last control belongs to the first store.
+    last = root / "last/wal/index"
+    good = last.read_bytes()
+    last.write_bytes((root / "first/wal/index").read_bytes())
+    for step in (prepare, interrupt, resume):
+        run(step, rejected=True)
+        assert envelopes() == original
+    last.write_bytes(good)
+    assert run(interrupt) == before
+    cut = envelopes()
+    assert cut[0] != original[0] and cut[1] == original[1]
+    first = root / "first/wal.protection"
+    marker = first.read_bytes()
+    first.write_bytes((root / "last/wal.protection").read_bytes())
+    run(resume, rejected=True)
+    assert envelopes() == cut
+    first.write_bytes(marker)
+    after = run(resume)
+    assert len(rotation_evidence(before, after, 4, targets)) == 2
+    assert run(resume) == after
