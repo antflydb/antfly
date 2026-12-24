@@ -855,11 +855,11 @@ pub const RotationState = struct {
     }
 
     fn requireHybridProofs(self: *const RotationState) !void {
-        if (self.cutover) |proof| if (proof.hybrid.mldsa87 == null) return error.Forbidden;
+        if (self.cutover) |*proof| try proofs.requireCanonicalSignature(&proof.hybrid.mldsa87);
         switch (self.completion) {
             .none => {},
-            .selected => |proof| if (proof.hybrid.mldsa87 == null) return error.Forbidden,
-            .cancel_recovered => |proof| if (proof.hybrid.mldsa87 == null) return error.Forbidden,
+            .selected => |*proof| try proofs.requireCanonicalSignature(&proof.hybrid.mldsa87),
+            .cancel_recovered => |*proof| try proofs.requireCanonicalSignature(&proof.hybrid.mldsa87),
         }
     }
 
@@ -1026,7 +1026,9 @@ pub const Entry = struct {
     fn verifyRotationState(self: Entry, a: std.mem.Allocator, rotation: RotationState, public: ?*const signing.PqPublicKey) !void {
         try rotation.request.validate(self.plan);
         const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
-        try rotation.requireHybridProofs();
+        // Enrolled verification already decodes each signature. During a
+        // structural read, check the same wire format before hashing history.
+        if (public == null) try rotation.requireHybridProofs();
         if (rotation.cancel_recovery_requested and (!rotation.cancelled or !rotation.request.live))
             return error.StoreRootEnrollmentChanged;
         if (rotation.completion == .cancel_recovered) {
@@ -1506,6 +1508,9 @@ test "managed table file acknowledgment authenticates the physical owner and cur
             var incomplete_entry = entry;
             incomplete_entry.rotation.?.cutover.?.hybrid.mldsa87 = null;
             try std.testing.expectError(error.Forbidden, validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, incomplete_entry, .{})));
+            incomplete_entry = entry;
+            incomplete_entry.rotation.?.cutover.?.hybrid.mldsa87.?[0] = '!';
+            try std.testing.expectError(error.Forbidden, validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, incomplete_entry, .{})));
             entry.rotation.?.completion = .{ .selected = try RotationSelection.signHybrid(a, intent, reporter, generation, owner_root, &pq) };
             const selected = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
             try selected.verifyHybridRotationProofs(a, &public);
@@ -1519,6 +1524,10 @@ test "managed table file acknowledgment authenticates the physical owner and cur
                 const pending: Entry = .{ .plan = cohort_plan, .installed = installation, .previous_selection = selected.rotation, .rotation = .{ .request = middle.rotation } };
                 try pending.validateRotation(a);
                 try pending.requireSnapshotRetainsRotation(selected);
+                var malformed_history = pending;
+                malformed_history.previous_selection.?.completion.selected.hybrid.mldsa87.?[0] = '!';
+                malformed_history.rotation.?.request.predecessor_sha256 = try malformed_history.previous_selection.?.selectionDigest(a);
+                try std.testing.expectError(error.Forbidden, malformed_history.validateRotation(a));
                 for ([_]bool{ false, true }) |countersigned| {
                     var retained_state: RotationState = .{
                         .request = middle.rotation,
@@ -1555,6 +1564,9 @@ test "managed table file acknowledgment authenticates the physical owner and cur
             incomplete_entry.rotation.?.completion.cancel_recovered.hybrid.mldsa87 = null;
             const cancelled = try std.json.Stringify.valueAlloc(scratch, incomplete_entry, .{});
             try std.testing.expectError(error.Forbidden, validateStored(a, group, address, cancelled));
+            incomplete_entry = entry;
+            incomplete_entry.rotation.?.completion.cancel_recovered.hybrid.mldsa87.?[0] = '!';
+            try std.testing.expectError(error.Forbidden, validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, incomplete_entry, .{})));
             const recovered = try validateStored(a, group, address, try std.json.Stringify.valueAlloc(scratch, entry, .{}));
             try recovered.verifyHybridRotationProofs(a, &public);
         }

@@ -23,6 +23,15 @@ pub const EncodedSignature = signing.EncodedSignature;
 pub const encodeSignature = signing.encodeSignature;
 pub const decodeSignature = signing.decodeSignature;
 
+/// A retained receipt can enter a predecessor digest before the enrolled
+/// verifier is available. Reject absent or noncanonical wire bytes here.
+/// Admission still requires Evidence.verify with the enrolled verifier.
+pub fn requireCanonicalSignature(encoded: *const ?EncodedSignature) !void {
+    if (encoded.*) |*signature| {
+        _ = try decodeSignature(signature);
+    } else return error.Forbidden;
+}
+
 pub const Family = enum {
     index_owner_ack,
     index_target_claim,
