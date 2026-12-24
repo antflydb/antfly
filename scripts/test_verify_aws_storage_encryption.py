@@ -2265,6 +2265,20 @@ class AwsEncryptionTest(unittest.TestCase):
                 self.assertNotIn(marker, message)
                 return status, json.loads(message), downloads
 
+            foreign_region = current_key.replace("us-west-2", "us-east-1")
+            for options, copies in (
+                (["--bucket-key-arn", foreign_region], list(entries.values())),
+                (
+                    [],
+                    [dict(row, kms_key_arn=foreign_region) for row in entries.values()],
+                ),
+            ):
+                status, report, downloads = retire(
+                    "--retiring-key", historical_key, *options, copies=copies
+                )
+                self.assertEqual((status, report), (2, {"status": "unverified"}))
+                self.assertEqual(downloads, [])
+
             # Each retained version fits separately, but the pair exceeds the audit budget.
             status, report, downloads = retire(
                 "--retiring-key", historical_key, verification_seconds=500

@@ -183,6 +183,18 @@ def s3_version_ref(prefix, key, version):
     return key, version
 
 
+def validate_s3_key(arn, region):
+    """SSE-KMS uses the bucket's region, including for shared and multi-region keys."""
+    if (
+        not isinstance(arn, str)
+        or not KMS_KEY_ARN.fullmatch(arn)
+        or arn.split(":", 4)[3] != region
+    ):
+        raise VerificationError(
+            "expected an immutable KMS key ARN in the S3 bucket region"
+        )
+
+
 def s3_retirement_inventory(raw, args):
     inventory = json.loads(raw, object_pairs_hook=unique_fields)
     if not isinstance(inventory, dict) or (
@@ -217,11 +229,10 @@ def s3_retirement_inventory(raw, args):
             or copy["size_bytes"] <= 0
             or not isinstance(copy["sha256"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", copy["sha256"])
-            or not isinstance(copy["kms_key_arn"], str)
-            or not KMS_KEY_ARN.fullmatch(copy["kms_key_arn"])
         ):
             raise VerificationError(
                 "invalid or duplicate S3 retirement inventory entry"
             )
+        validate_s3_key(copy["kms_key_arn"], args.region)
         copies[ref] = copy
     return copies

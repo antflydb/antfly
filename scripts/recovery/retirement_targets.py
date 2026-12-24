@@ -137,8 +137,9 @@ class RetirementTargets:
         # Numeric project IDs and names may refer to the same project.
         opposite = not NUMBER.fullmatch(project)
         unknown = set(self._aliases.get((path, opposite, ""), ()))
-        # Bucket defaults describe future writes, not historical versions.
-        if not bucket_default:
+        # Only an unversioned default describes future writes without a
+        # specific version. An explicit version still needs alias resolution.
+        if version or not bucket_default:
             unknown.update(self._aliases.get((path, opposite, version), ()))
             if not version:
                 unknown.update(self._versions.get(family, ()))

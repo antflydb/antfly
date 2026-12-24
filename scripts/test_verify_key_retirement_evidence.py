@@ -784,7 +784,10 @@ def test_fleet_requires_explicit_coverage_of_every_key(retirement, targets):
         evidence.reconcile(write(), lambda: now)
 
 
-def test_fleet_cloud_kms_versions_distinguish_exact_missing_and_unknown(retirement):
+@pytest.mark.parametrize("default", [False, True])
+def test_fleet_cloud_kms_versions_distinguish_exact_missing_and_unknown(
+    retirement, default
+):
     family = "projects/123/locations/us/keyRings/r/cryptoKeys/k"
     target = family + "/cryptoKeyVersions/7"
     other = family + "/cryptoKeyVersions/8"
@@ -827,12 +830,18 @@ def test_fleet_cloud_kms_versions_distinguish_exact_missing_and_unknown(retireme
     resource = dict(
         scope_id="gcs", name="cold/backup", generation="1", state="soft_deleted"
     )
+    if default:
+        reports["gcs"]["copies"] = []
+        resource = dict(scope_id="gcs", default="bucket")
     for key_name, status in (
         (target, evidence.DEPENDENCY),
         (target.replace("projects/123/", "projects/my-project/"), evidence.UNVERIFIED),
         (family + "/cryptoKeyVersions/9", evidence.CLEAR),
     ):
-        copy["kms_key_name"] = key_name
+        if default:
+            reports["gcs"]["bucket_default_kms_key_name"] = key_name
+        else:
+            copy["kms_key_name"] = key_name
         report = evidence.reconcile(write(), lambda: now)
         assert report["status"] == status
         row = next(row for row in report["fleet"]["keys"] if row["key"] == target)
@@ -1540,6 +1549,37 @@ def test_version_three_rejects_incomplete_reports_with_valid_digests(
     assert result["status"] == evidence.UNVERIFIED
     assert scope in result["fleet"]["unverified_scopes"]
     assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+
+
+@pytest.mark.parametrize("default", [False, True])
+@pytest.mark.parametrize("region", ["us-west-2", "us-east-1"])
+def test_s3_fleet_requires_regional_storage_keys(
+    inventories, tmp_path, default, region
+):
+    plan, reports, write, now = inventories
+    scope = next(s for s in plan["scopes"] if s["id"] == "s3")
+    report = reports["s3"]
+    # A different account may own the key. Even a multi-region key needs
+    # a regional ARN, including when both audit and inventory agree.
+    arn = f"arn:aws:kms:{region}:222222222222:key/mrk-shared"
+    if default:
+        report["bucket_key_arn"] = arn
+    else:
+        path = tmp_path / scope["inventory"]
+        inventory = json.loads(path.read_bytes())
+        inventory["copies"][0]["kms_key_arn"] = report["copies"][0]["kms_key_arn"] = arn
+        raw = json.dumps(inventory).encode()
+        path.write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    valid = region == report["region"]
+    status = evidence.CLEAR if valid else evidence.UNVERIFIED
+    assert result["status"] == status
+    assert all(row["status"] == status for row in result["fleet"]["keys"])
+    assert result["fleet"]["unverified_scopes"] == ([] if valid else ["s3"])
+    assert ("dependency_manifest" in result) is valid
 
 
 @pytest.mark.parametrize("explicit", [False, True])

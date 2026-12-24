@@ -500,7 +500,11 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile au
 ```
 
 Select the keys, archive ciphers, or both that are under review. Use full
-KMS key ARNs and exact Antfly key IDs. The command compares the inventory
+KMS key ARNs and exact Antfly key IDs. The audit and fleet inventory replay
+require the bucket default and every retained object's storage key to use
+[the bucket's AWS Region](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingKMSEncryption.html).
+For shared or multi-region keys, supply the ARN in that region.
+The command compares the inventory
 to both S3 version listings and fully authenticates each pinned archive
 in between. For managed archives it cold-opens the restored database,
 verifies the exact table inventory, and checks the table file and field

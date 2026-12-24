@@ -155,7 +155,6 @@ from recovery.retirement_targets import (
     KMS_KEY as GCS_KMS_KEY,
 )
 from recovery.retirement_targets import (
-    KMS_KEY_ARN,
     S3,
     RetirementTargets,
     application_dependencies,
@@ -199,6 +198,7 @@ from recovery.aws_inventory import (
     validate_backup_vault_report,
     s3_retirement_inventory,
     s3_version_ref,
+    validate_s3_key,
 )
 from recovery.compute_inventory import (
     NAME as COMPUTE_NAME,
@@ -1863,8 +1863,8 @@ def match_inventory(
                 scope["account_id"],
                 scope["region"],
             )
-        elif not isinstance(report[key], str) or not KMS_KEY_ARN.fullmatch(report[key]):
-            raise ValueError("invalid S3 default key ARN")
+        else:
+            validate_s3_key(report[key], scope["region"])
         if report[flag] is not (report[key] in entry["retiring_keys"]):
             raise ValueError("inconsistent default key dependency")
     if mode == EBS:

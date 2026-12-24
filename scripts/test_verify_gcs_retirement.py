@@ -747,6 +747,7 @@ def test_retirement_index_resolves_versions_defaults_and_possible_aliases():
     assert targets.cloud(VERSION) == (sorted([OLD, VERSION]), sorted([number, alias]))
     assert targets.cloud(OLD) == ([OLD], sorted([VERSION, number, alias, other]))
     assert targets.cloud(OLD, bucket_default=True) == ([OLD], [number])
+    assert targets.cloud(VERSION, bucket_default=True) == targets.cloud(VERSION)
     assert targets.cloud(number) == ([number], sorted([OLD, VERSION, alias, other]))
     assert targets.application([None, "local", VERSION, alias]) == (
         {OLD, VERSION, number, alias, "local"},

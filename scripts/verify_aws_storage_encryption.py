@@ -37,6 +37,7 @@ from recovery.aws_inventory import (
     backup_vault_inventory,
     s3_retirement_inventory,
     s3_version_ref,
+    validate_s3_key,
 )
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
@@ -933,8 +934,7 @@ def verify_s3_retirement(audit, recover, args):
         or "" in args.retiring_key
     ):
         raise VerificationError("specify a key or archive cipher to retire")
-    if not KMS_KEY_ARN.fullmatch(args.bucket_key_arn):
-        raise VerificationError("specify the immutable default bucket KMS key ARN")
+    validate_s3_key(args.bucket_key_arn, args.region)
     source = PinnedInventory.load(args.inventory, s3_retirement_inventory, args)
     audit = guard_inventory_request(audit, source.pins)
     recover = guard_inventory_request(recover, source.pins)
