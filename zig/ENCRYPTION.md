@@ -17558,6 +17558,22 @@ shard do not produce hits in a body-only dense vector index. These checks
 do not establish that several dependent indexes can backfill together
 while the catalog changes.
 
+A generated asset that publishes no value can now close an empty
+chunk stream. The worker first requires a current producer proof and
+inherits its inputs. It checks the primary and upstream digests after
+preparing chunks. A missing external seed still waits. Focused tests
+cover the initial census before publication, the accepted empty manifest
+and a populated external seed.
+
+An additional populated-table experiment on stripped Debug CLI
+`50e25d145502` kept one title-only row per QuePaxa shard during index
+creation. With partial vector coverage, all three rows reached the
+skipped state. The semantic index still reported replay at 45 of 48
+after 180 seconds. A separate populated graph experiment reached both
+vector indexes but timed out on a later query. Do not count either run
+as end-to-end qualification. Strict coverage still requires a produced
+result for each source.
+
 CLI `babc762090d2` passed the remaining single-shard replicated portable
 restore. A previous attempt timed out and a retry exposed an enrichment
 wait during snapshot sealing. Local and remote owners now signal a
@@ -18607,6 +18623,16 @@ all three data voters in isolation, and recovered onto six replacement
 volumes. Each shard accepted a fresh write after recovery and another
 after volume restore. Offline replay returned `consistent` for report
 SHA-256 `acfc38249ab87273f7d97f70b1ea91063d6d2725e82861f9a09a060368ecc1ba`.
+
+With the checked root and applied-index observations, the same Linux
+package passed a separate three-shard data rotation on kind. The drill
+rotated 42 data and six catalog stores, made nine writes while data
+voters were offline, reopened each data voter in isolation, then committed
+three more writes after quorum recovery. All voters checked 24 rows.
+Offline replay returned `consistent` for report SHA-256
+`6e65dabba8967c0de59b092d28efa3449e8e523f91cfa4f21043345e79846d38`.
+The drill does not force a snapshot installation. The restored and
+pending snapshot layouts have separate decoder tests.
 
 Batch requests use the remaining 45-second write budget. Each verification
 read uses the remaining time in its own 45-second window. Earlier runs

@@ -41552,6 +41552,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         has_generation: bool,
         previous: inventory.Manifest,
         source_digest: ?[32]u8,
+        upstream_digest: ?[32]u8,
         persist: bool,
         retain_payload: bool,
         accepted: bool,
@@ -41584,17 +41585,25 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
         head_key[internal_keys.findComponentTerminator(head_key, 1).? + 2] = internal_keys.producer_generation_head_kind;
         const head_raw = read.get(head_key) catch |err| if (err == error.NotFound) null else return err;
         try token.observePrecondition(head_key, head_raw, try ordered_publication.artifactRevision(&read, token.namespace, head_key));
+        var upstream_digest: ?[32]u8 = null;
         if (request.upstream_artifact_name.len != 0) {
             const upstream_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", request.upstream_artifact_name);
             defer runtime.alloc.free(upstream_key);
             const assets = @import("../artifact_asset_publication.zig");
             const definition = plan.plan().seed_catalog.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.EnrichmentSourceChanged;
-            const upstream = if (@import("../catalog/enrichment_catalog.zig").externallyMaintained(definition.*))
+            const external = @import("../catalog/enrichment_catalog.zig").externallyMaintained(definition.*);
+            const upstream = if (external)
                 try assets.readExternalUpstream(runtime.alloc, &token, &read, upstream_key)
             else
                 try assets.readUpstream(runtime.alloc, &token, &read, upstream_key);
             defer if (upstream) |bytes| runtime.alloc.free(bytes);
-            if (token.source.exists and upstream == null) return error.ArtifactPublicationPending;
+            // A generated asset can publish a proven absence. readUpstream
+            // requires its current proof and inherits the causal inputs.
+            // External seeds have no such receipt. An absent seed still waits.
+            if (token.source.exists) {
+                if (external and upstream == null) return error.ArtifactPublicationPending;
+                if (upstream) |bytes| upstream_digest = sourceRecordDigest(bytes);
+            }
         }
         const accepted = try token.accepted(runtime.alloc, &read);
         // Resolve consumers from the same immutable catalog as the token,
@@ -41610,7 +41619,7 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
             if (consumer.consumes(requestArtifactName(request), include_default)) break true;
         } else false;
         const persist = try shouldStoreChunkArtifacts(runtime.alloc, request, has_text);
-        break :blk .{ .token = token, .manifest_key = manifest_key, .has_generation = head_raw != null, .previous = previous, .source_digest = if (logical) |raw| sourceRecordDigest(raw) else null, .persist = persist, .retain_payload = try retainChunkPayload(runtime.alloc, request, has_text), .accepted = accepted };
+        break :blk .{ .token = token, .manifest_key = manifest_key, .has_generation = head_raw != null, .previous = previous, .upstream_digest = upstream_digest, .source_digest = if (logical) |raw| sourceRecordDigest(raw) else null, .persist = persist, .retain_payload = try retainChunkPayload(runtime.alloc, request, has_text), .accepted = accepted };
     };
     defer captured.token.deinit();
     if (captured.accepted) {
@@ -41623,7 +41632,8 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
     // Provider calls hold no storage snapshot or apply lock. Reusing a cached
     // chunk result still requires the exact logical primary sampled above.
     const source = try getOrCreateRequestChunksWithProbe(runtime, request, cache, null, prepared_sources);
-    if (!std.meta.eql(source.source_record_digest, captured.source_digest)) return error.EnrichmentSourceChanged;
+    if (!std.meta.eql(source.source_record_digest, captured.source_digest) or
+        !std.meta.eql(source.upstream_digest, captured.upstream_digest)) return error.EnrichmentSourceChanged;
     // The primary input position fences seed-only changes. Also record the
     // seed as a causal input when it supplied a nonlocal render, so reads can
     // distinguish a generated replacement without executing the template.
@@ -52946,6 +52956,14 @@ test "ordered artifact inventory dense parts hash preserves legacy bytes without
 }
 
 test "ordered artifact inventory chunks of an external asset publish from its seeded bytes" {
+    try testOrderedAssetChunks(false);
+}
+
+test "ordered artifact inventory chunks require current evidence before accepting an absent generated asset" {
+    try testOrderedAssetChunks(true);
+}
+
+fn testOrderedAssetChunks(generated: bool) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const inventory = @import("../artifact_chunk_manifest.zig");
     const alloc = std.testing.allocator;
@@ -52977,12 +52995,12 @@ test "ordered artifact inventory chunks of an external asset publish from its se
     var db = try db_mod.DB.open(alloc, path, options);
     defer db.close();
     try db.setSchemaJson(alloc, "{}");
-    // Maintained outside Antfly: only seeds write it, and no producer
-    // publishes a receipt for its consumers to bind to.
-    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain" });
+    // An authored asset has no producer receipt. The generated case
+    // depends on a field that is deliberately absent from the live row.
+    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain", .field = if (generated) "missing" else "" });
     try db.addEnrichment(.{ .name = "notes_chunks", .kind = .chunk, .source_artifact_name = "notes", .field = "text", .chunk_size = 8, .chunk_overlap = 0 });
     try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"sources\":[{\"artifact\":\"notes_chunks\"}]}" });
-    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"silver submarine\"}}}" }}, .timestamp_ns = 100 }, .{ .term = 1, .index = 1 });
+    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "doc", .value = if (generated) "{}" else "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"silver submarine\"}}}" }}, .timestamp_ns = 100 }, .{ .term = 1, .index = 1 });
     var catalog = try db.artifactInventoryCommand(alloc);
     defer catalog.catalogs.deinit(alloc);
     catalog.binding.effect_protocol = 15;
@@ -53004,12 +53022,42 @@ test "ordered artifact inventory chunks of an external asset publish from its se
     defer freeWorkerChunkCache(runtime.alloc, &cache);
     var window: GeneratedReplayWindow = .{ .alloc = runtime.alloc };
     defer window.deinit();
-    // Each round publishes through the ordered log; the consumer observes
-    // the external asset without a producer proof.
     var index: u64 = 4;
+    if (generated) {
+        // The initial inventory census may run without a parent, but it
+        // cannot publish a chunk outcome or discharge the parent's debt.
+        try std.testing.expectError(error.ArtifactPublicationPending, processChunkText(runtime, request, &cache, &window, null));
+        try std.testing.expectEqual(@as(usize, 1), harness.calls);
+        {
+            var census = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
+            defer census.deinit();
+            try std.testing.expect(census.command.mode == .census);
+            try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = census.command }, .{ .term = 1, .index = index });
+            index += 1;
+        }
+        try std.testing.expectError(error.ArtifactPublicationPending, processChunkText(runtime, request, &cache, &window, null));
+        try std.testing.expectEqual(@as(usize, 1), harness.calls);
+        var parent = for (plan.plan().generated_templates) |candidate| {
+            if (candidate.kind == .asset and std.mem.eql(u8, candidate.artifact_name, "notes")) break candidate;
+        } else return error.TestUnexpectedResult;
+        parent.doc_key = request.doc_key;
+        var batch: PreparedAssetBatch = .{};
+        defer batch.deinit(runtime.alloc);
+        var prepared_sources = PreparedDocumentSourceCache.init(runtime);
+        defer prepared_sources.deinit();
+        var scope: FailureScope = .{};
+        try std.testing.expectError(error.ArtifactPublicationPending, processAsset(runtime, parent, &batch, &prepared_sources, &window, &scope));
+        var decoded = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
+        defer decoded.deinit();
+        try std.testing.expect(decoded.command.mutations[0].value == null);
+        try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = decoded.command }, .{ .term = 1, .index = index });
+        index += 1;
+    }
     var published = false;
     for (0..4) |_| {
+        const before = harness.calls;
         processChunkText(runtime, request, &cache, &window, null) catch |err| {
+            try std.testing.expect(harness.calls > before);
             if (err != error.ArtifactPublicationPending) return err;
             var decoded = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
             defer decoded.deinit();
@@ -53025,7 +53073,11 @@ test "ordered artifact inventory chunks of an external asset publish from its se
     defer alloc.free(manifest_key);
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
-    try std.testing.expectEqual(@as(u64, 2), (try inventory.Manifest.decode(try read.get(manifest_key))).count);
+    try std.testing.expectEqual(@as(u64, if (generated) 0 else 2), (try inventory.Manifest.decode(try read.get(manifest_key))).count);
+    if (generated) {
+        var accepted = try @import("../artifact_chunk_publication.zig").readAcceptedRoot(alloc, &read, "doc", "notes_chunks");
+        defer accepted.deinit();
+    }
 }
 
 test "ordered artifact inventory chunk vectors carry unchanged text across unrelated row changes" {
