@@ -6510,6 +6510,44 @@ const ExperimentalPostingLatestValues = std.AutoHashMapUnmanaged(u128, ?[]const 
 const ExperimentalPostingDeferredPatches = std.AutoHashMapUnmanaged(u128, void);
 const ExperimentalPostingCapturedValues = std.AutoHashMapUnmanaged(u128, ?*ExperimentalPostingValueBlob);
 
+// One short-lived payload owner per bounded group of captured writes.
+// Capture coalesces by ID, so a replacement can release its previous row
+// before the other rows leave the map. The publisher takes the surviving
+// references with the sorted mutations, independently of the next capture.
+const ExactCaptureBlock = struct {
+    var packed_rows: AtomicU64 = .init(0);
+    var packed_blocks: AtomicU64 = .init(0);
+    var active_bytes: AtomicU64 = .init(0);
+    const max_bytes = 64 * 1024;
+    const min_rows = 8;
+    references: std.atomic.Value(usize) = .init(1),
+    size: usize,
+
+    fn create(alloc: Allocator, size: usize) !*ExactCaptureBlock {
+        const buf = try alloc.alignedAlloc(u8, .of(ExactCaptureBlock), size);
+        const block: *ExactCaptureBlock = @ptrCast(buf.ptr);
+        if (comptime builtin.is_test) _ = active_bytes.fetchAdd(size, .monotonic);
+        block.* = .{ .size = size };
+        return block;
+    }
+
+    fn release(self: *ExactCaptureBlock, alloc: Allocator) void {
+        if (self.references.fetchSub(1, .acq_rel) != 1) return;
+        if (comptime builtin.is_test) _ = active_bytes.fetchSub(self.size, .monotonic);
+        const ptr: [*]align(@alignOf(ExactCaptureBlock)) u8 = @ptrCast(self);
+        alloc.free(ptr[0..self.size]);
+    }
+};
+
+pub fn captureBlockStatsForTest() [3]u64 {
+    if (!builtin.is_test) @compileError("fixture-only capture counters");
+    return .{
+        ExactCaptureBlock.packed_rows.load(.monotonic),
+        ExactCaptureBlock.packed_blocks.load(.monotonic),
+        ExactCaptureBlock.active_bytes.load(.monotonic),
+    };
+}
+
 pub const ExperimentalExactVectorMutation = struct {
     pub const Kind = enum { upsert, tombstone };
 
@@ -6522,9 +6560,15 @@ pub const ExperimentalExactVectorMutation = struct {
     /// reconstruct the centroid unless a previous version is otherwise owned.
     previous_from_base: bool = false,
 
+    block: ?*ExactCaptureBlock = null,
+
     pub fn deinit(self: *ExperimentalExactVectorMutation, alloc: Allocator) void {
-        alloc.free(self.metadata);
-        alloc.free(self.vector);
+        if (self.block) |block| {
+            block.release(alloc);
+        } else {
+            alloc.free(self.metadata);
+            alloc.free(self.vector);
+        }
         self.* = undefined;
     }
 
@@ -14093,20 +14137,72 @@ pub const HBCIndex = struct {
         }
         // Replacement batches delete then reinsert the same vector id. The
         // final upsert must win in the exact-vector WAL just as it does in HBC.
-        for (writes) |write| {
-            try self.setCapturedExactVectorMutation(write.vector_id, .upsert, write.metadata, write.vector);
-        }
+        try self.captureExactUpserts(writes);
     }
 
     fn captureExactVectorPreparedBulkBuild(self: *HBCIndex, inputs: []const PreparedBulkBuildInput) !void {
         if (!self.experimental_posting_capture_enabled or !self.experimental_exact_vector_capture_enabled) return;
-        for (inputs) |input| {
-            try self.setCapturedExactVectorMutation(
-                input.vector_id,
-                .upsert,
-                input.metadata,
-                input.vector,
-            );
+        try self.captureExactUpserts(inputs);
+    }
+
+    fn captureExactUpserts(self: *HBCIndex, inputs: anytype) !void {
+        if (inputs.len >= ExactCaptureBlock.min_rows and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE"))
+            return self.captureGroupedUpserts(inputs);
+        for (inputs) |input| try self.setCapturedExactVectorMutation(input.vector_id, .upsert, input.metadata, input.vector);
+    }
+
+    fn captureGroupedUpserts(self: *HBCIndex, inputs: anytype) !void {
+        var start: usize = 0;
+        while (start < inputs.len) {
+            var end = start;
+            var bytes: usize = @sizeOf(ExactCaptureBlock);
+            while (end < inputs.len) : (end += 1) {
+                const input = inputs[end];
+                const cost = input.metadata.len +| (input.vector.len *| @sizeOf(f32));
+                if (cost > ExactCaptureBlock.max_bytes - bytes) break;
+                bytes += cost;
+            }
+            if (end - start < ExactCaptureBlock.min_rows) {
+                // An oversized vector or a short tail still has the same
+                // independent ownership as a one-row update.
+                const input = inputs[start];
+                try self.setCapturedExactVectorMutation(input.vector_id, .upsert, input.metadata, input.vector);
+                start += 1;
+                continue;
+            }
+            const block = try ExactCaptureBlock.create(self.alloc, bytes);
+            defer block.release(self.alloc);
+            const base: [*]u8 = @ptrCast(block);
+            var front: usize = @sizeOf(ExactCaptureBlock);
+            var back: usize = bytes;
+            // Grow float payloads forward and byte strings backward. Metadata
+            // lengths never affect vector alignment. No borrowed input escapes.
+            for (inputs[start..end]) |input| {
+                const n = input.vector.len * @sizeOf(f32);
+                const floats: []f32 = std.mem.bytesAsSlice(f32, @as([]align(@alignOf(f32)) u8, @alignCast(base[front..][0..n])));
+                front += n;
+                back -= input.metadata.len;
+                const metadata = base[back..][0..input.metadata.len];
+                @memcpy(floats, input.vector);
+                @memcpy(metadata, input.metadata);
+                const result = try self.experimental_exact_vector_mutations.getOrPut(self.alloc, input.vector_id);
+                if (result.found_existing) result.value_ptr.deinit(self.alloc);
+                _ = block.references.fetchAdd(1, .monotonic);
+                result.value_ptr.* = .{
+                    .kind = .upsert,
+                    .vector_id = input.vector_id,
+                    .metadata = metadata,
+                    .vector = floats,
+                    .previous_from_base = !result.found_existing,
+                    .block = block,
+                };
+            }
+            if (comptime builtin.is_test) {
+                _ = ExactCaptureBlock.packed_rows.fetchAdd(end - start, .monotonic);
+                _ = ExactCaptureBlock.packed_blocks.fetchAdd(1, .monotonic);
+            }
+            std.debug.assert(front == back);
+            start = end;
         }
     }
 
@@ -39806,6 +39902,58 @@ test "managed posting sidecar follows applied sequence and uncovered writes inva
     });
     defer final.close();
     try std.testing.expectError(error.MissingPostingCheckpoint, final.activateExperimentalPostingReads(3));
+}
+
+fn checkCaptureStorage(alloc: Allocator) !void {
+    // Only exercise the captured-mutation table. Its contents can outlive
+    // the capture and are released by the exact-vector WAL publisher.
+    var index: HBCIndex = undefined;
+    index.alloc = alloc;
+    index.experimental_exact_vector_mutations = .empty;
+    defer {
+        index.clearExperimentalExactVectorMutations();
+        index.experimental_exact_vector_mutations.deinit(alloc);
+    }
+    var input: [25]BatchInsertItem = undefined;
+    var vector: [1536]f32 = @splat(3);
+    var metadata = "odd".*;
+    for (&input, 0..) |*item, j| item.* = .{ .vector_id = j, .metadata = &metadata, .vector = &vector };
+    input[8].vector_id = 0;
+    input[8].metadata = "last";
+    try index.captureGroupedUpserts(input[0..]);
+    metadata[0] = 'x';
+    vector[0] = 8;
+    const table = &index.experimental_exact_vector_mutations;
+    const first = table.get(0).?;
+    try std.testing.expect(!first.previous_from_base);
+    try std.testing.expectEqualStrings("last", first.metadata);
+    try std.testing.expect(first.block != null);
+    try std.testing.expect(first.block == table.get(1).?.block);
+    try std.testing.expect(table.get(10).?.block != first.block);
+    try std.testing.expect(table.get(24).?.block == null);
+    try index.setCapturedExactVectorMutation(1, .tombstone, table.get(1).?.metadata, &.{});
+    const rows = try index.takeExperimentalExactVectorMutations();
+    defer {
+        for (rows) |*row| row.deinit(alloc);
+        alloc.free(rows);
+    }
+    try index.setCapturedExactVectorMutation(0, .upsert, "new", &vector);
+    try std.testing.expectEqual(24, rows.len);
+    for (rows, 0..) |row, j| {
+        if (j > 0) try std.testing.expect(ExperimentalExactVectorMutation.lessThan({}, rows[j - 1], row));
+        try std.testing.expectEqualStrings(if (row.vector_id == 0) "last" else "odd", row.metadata);
+        if (row.vector_id == 1) {
+            try std.testing.expectEqual(ExperimentalExactVectorMutation.Kind.tombstone, row.kind);
+            try std.testing.expectEqual(0, row.vector.len);
+        } else {
+            try std.testing.expectEqual(1536, row.vector.len);
+            try std.testing.expectEqual(3, row.vector[0]);
+        }
+    }
+}
+
+test "lifetime scratch exact capture blocks retain independent IDs across overwrite, deletion, transfer and failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkCaptureStorage, .{});
 }
 
 test "managed posting capture exports coalesced exact vector mutations" {

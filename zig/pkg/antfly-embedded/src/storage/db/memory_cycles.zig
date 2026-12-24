@@ -437,6 +437,7 @@ const Sample = struct {
     ordinal_forward: u64 = 0,
     ordinal_reverse: u64 = 0,
     ordinal_bypasses: u64 = 0,
+    capture_blocks: [3]u64 = @splat(0),
     hot_posting: u64 = 0,
     idle_workspace: u64 = 0,
     scratch_current: [3]u64 = @splat(0),
@@ -496,6 +497,7 @@ const Sample = struct {
             if (c.selected != null) self.class_peak_bytes = pages.peak.load(.monotonic);
         }
         self.superseded = @import("../hbc_adapter.zig").postingMemory()[3];
+        self.capture_blocks = @import("../hbc_adapter.zig").captureBlockStatsForTest();
         self.hot_posting = @import("../hbc_adapter.zig").hotPostingBytes();
         self.idle_workspace = @import("../hbc_adapter.zig").retainedWorkspaceBytes();
         self.live = c.live.load(.monotonic);
@@ -1048,6 +1050,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     try std.testing.expectEqual(0, pages.blocks.load(.monotonic));
     var final: Sample = .{ .phase = "closed", .cycle = cycles };
     try final.emit(&counter);
+    try std.testing.expectEqual(initial.capture_blocks[2], final.capture_blocks[2]);
     try std.testing.expectEqual(0, final.live);
     if (history) |*sampled| sampled.report();
     try std.testing.expectEqual(0, final.blocks);

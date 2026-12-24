@@ -35,6 +35,8 @@ CASES = {
     "both": {},
     "sync": {"SYNC": "1"},
     "collect": {"SYNC": "1", "COLLECT": "1"},
+    "capture": {"SYNC": "1", "COLLECT": "1"},
+    "capture_pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
     "pool": {"SYNC": "1", "COLLECT": "1", "WAL_POOL": "1"},
     "pool_cut": {
         "SYNC": "1",
@@ -561,6 +563,9 @@ def main():
             **scratch_environment(base, arm),
             **{PREFIX + k: v for k, v in config.items()},
         }
+        env.pop("ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE", None)
+        if name in ("capture", "capture_pool"):
+            env["ANTFLY_EXPERIMENT_PACK_EXACT_CAPTURE"] = "1"
         root = Path(".zig-cache/tmp")
         while not root.exists():
             root = root.parent
@@ -635,6 +640,12 @@ def main():
         if arm in PRESSURE_ARMS:
             summary["synthetic_pressure"] = pressure_counts(samples)
         summary["elapsed_ms"] = elapsed_ms
+        if name in ("capture", "capture_pool"):
+            rows, blocks, current = samples[-1]["capture_blocks"]
+            if current or blocks <= 0 or rows < 8 * blocks:
+                raise ValueError("unverified exact vector capture blocks")
+            summary["packed_rows"] = rows
+            summary["packed_blocks"] = blocks
         if "PAGE_CLASS" in config:
             if not samples[-1].get("class_peak_bytes"):
                 raise ValueError("page-backed size class was never observed")
