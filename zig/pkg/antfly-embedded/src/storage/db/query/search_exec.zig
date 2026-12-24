@@ -19463,11 +19463,18 @@ fn searchDenseInternalScoped(
     if (prepared != null and (chunk_backed or multi_source_members or req.native_key_predicate != null or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.exclusion_query_json.len != 0)) return error.UnsupportedPreparedFilter;
     const cover_predicate = if (prepared) |sel| try sel.effectivePredicate(req) else req.filter_query_json;
     const profile_constraints = include_hbc_profile or req.profile;
+    // The constraint and its ordinal hints die before the search result
+    // leaves this function. Preserve caller-owned result/cache allocations.
+    const lifetime = @import("../../resource_manager.zig").Lifetime;
+    const temporary = constraint_req.filter_query_json.len != 0 or constraint_req.exclusion_query_json.len != 0;
+    var filter_region = lifetime.Region.init(entry.index.resource_manager, .query, alloc, if (temporary and lifetime.canRedirect(alloc)) 512 * 1024 else 0);
+    defer filter_region.deinit();
+    const filter_alloc = filter_region.allocator();
     var native_constraints = if (prepared != null and !prepared.?.preparing)
-        try prepared.?.read(alloc, entry.index, mapping_revision, cover_predicate)
+        try prepared.?.read(filter_alloc, entry.index, mapping_revision, cover_predicate)
     else
-        try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed, if (profile_constraints) profile else null);
-    defer native_constraints.deinit(alloc);
+        try deriveNativeDenseConstraintsAlloc(filter_alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed, if (profile_constraints) profile else null);
+    defer native_constraints.deinit(filter_alloc);
     native_constraints.ordinal_hint.revision = mapping_revision;
     if (prepared) |snapshot| {
         if (snapshot.preparing) {
@@ -19482,24 +19489,24 @@ fn searchDenseInternalScoped(
     var dense_residual = true;
     if (!chunk_backed and !multi_source_members) if (req.native_key_predicate) |predicate| if (predicate.select_dense) |select| {
         const key_start = if (profile_constraints) platform_time.monotonicNs() else 0;
-        const selected = try select(predicate.ptr, alloc);
+        const selected = try select(predicate.ptr, filter_alloc);
         const key_end = if (profile_constraints) platform_time.monotonicNs() else 0;
         if (profile_constraints) profile.constraint_keys_ns += key_end - key_start;
         if (selected) |selection| {
-            defer selection.deinit(alloc);
+            defer selection.deinit(filter_alloc);
             if (selection.include) |ids| {
                 const merged = if (native_constraints.positive_filter)
-                    try intersectVectorIdsAlloc(alloc, native_constraints.filter_ids, ids)
+                    try intersectVectorIdsAlloc(filter_alloc, native_constraints.filter_ids, ids)
                 else
-                    try alloc.dupe(u64, ids);
+                    try filter_alloc.dupe(u64, ids);
                 if (profile_constraints and native_constraints.positive_filter)
                     profile.constraint_intersect_ns += platform_time.monotonicNs() - key_end;
-                if (native_constraints.filter_ids_owned) alloc.free(native_constraints.filter_ids);
+                if (native_constraints.filter_ids_owned) filter_alloc.free(native_constraints.filter_ids);
                 native_constraints.filter_ids = merged;
                 native_constraints.filter_ids_owned = true;
                 native_constraints.positive_filter = true;
             }
-            if (selection.exclude.len != 0) try mergeNativeExcludeIds(alloc, &native_constraints, try alloc.dupe(u64, selection.exclude), req.exclude_ids);
+            if (selection.exclude.len != 0) try mergeNativeExcludeIds(filter_alloc, &native_constraints, try filter_alloc.dupe(u64, selection.exclude), req.exclude_ids);
             dense_residual = selection.residual;
         }
     };

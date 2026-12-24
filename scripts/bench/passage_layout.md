@@ -724,3 +724,77 @@ Resident pages after teardown support allocator retention as one source
 of the gap between DB allocations and process memory. The census cannot
 establish a byte count for the production server or explain the full
 post-ingestion change on the paper corpus.
+
+#### Separating temporary storage from the serving generation
+
+The Linux memory experiments default to off. Use the same executable,
+dataset, predicate and concurrency for both arms. First run a control
+without scratch switches. Repeat with one switch at a time, then with the
+combination. An example for the query arm follows.
+
+```sh
+cd zig
+zig build install-memory-cycle-bench -Doptimize=fast -Dstrip=true
+ANTFLY_EXPERIMENT_QUERY_SCRATCH=1 ANTFLY_BENCH_OWNER_ALLOCATIONS=1 \
+python3 ../scripts/bench/passage_memory_cycles.py zig-out/bin/memory-cycle-bench \
+  --cases collect --filtered --rows 65536 --cycles 4 --idle-ms 0 \
+  --read-repeats 408 --isolate-lexical --check-order
+```
+
+The filtered synthetic workload includes every row through the same text
+predicate. Check all ten returned IDs across arms as well as across cycles
+of the same revision. A synthetic pass cannot establish OfficeQA recall,
+tenant isolation or production throughput.
+
+| Switch after `ANTFLY_EXPERIMENT_` | Temporary ownership |
+| --- | --- |
+| `CONSTRUCTION_SCRATCH` | A replay partition's order, matrix and input buffers, up to 16 MiB |
+| `CHECKPOINT_SCRATCH` | A 512 KiB window reset after each streamed quantized leaf |
+| `QUERY_SCRATCH` | A 512 KiB window for dense constraints and a bound on returned search workspaces |
+| `PHASE_SCRATCH` | All three, with an individual value of 0 taking precedence |
+| `FILE_PRESSURE` | Independent maintenance experiment using cgroup v2 memory stalls, major faults and file refaults |
+
+All three domains share one manager budget capped at 128 MiB and 1/32
+of the hard limit, or 64 MiB when no hard limit was configured. Builders
+can use up to three quarters of the pool, falling to one quarter under
+sustained pressure. Capacity becomes available to any eligible operation
+at release. The existing manager must admit each extent without eviction.
+A denied extent or a request beyond its capacity uses the original
+allocator. The extent limit bounds this optional pool alone. Returned
+HBC workspaces keep their existing charge and share a separate process
+ceiling of half the pool, at most 32 MiB, and 2 MiB per workspace. Active
+requests and pinned generations retain their leases until release.
+
+Read scratch arrays in construction, checkpoint, query order. Check the
+admission, denial and overflow counts for each arm. A zero admission count
+is an unexercised path. A higher reservation peak can reflect unused
+capacity. Compare anonymous RSS, requested bytes, charges, outstanding
+superseded generations and resumed latency separately. A successor overlay
+can retain its parent even without a live external reader.
+
+On the linked kernel, `ANTFLY_BENCH_OWNER_ALLOCATIONS=1` enables live
+demand gauges by budget slice and size buckets for requests routed through
+the linked allocator. Small requests are at most 32 KiB and medium
+requests are larger but at most 1 MiB. Counters can overlap and samples
+can race concurrent operations. Direct scratch pages are measured
+separately. These observations cannot be summed into resident memory.
+Leave diagnostics off for the corresponding timing run.
+
+The file-pressure policy requires two successive samples with at least
+1% stall time, 90% occupancy and either 16 major faults/s or 256 file
+refaults/s. When the leaf reports an unlimited cgroup, compare anonymous
+process memory with the manager soft budget. Missing PSI disables the
+signal. Three quiet samples clear it. Trimming uses the existing cold
+block callbacks, replay and write exclusions, 2 MiB/s pacing and a cap
+of one eighth of the LSM soft budget per episode. The policy can lower
+the anonymous trigger to seven eighths of the manager soft budget.
+Check pressure samples and actual reclaimed bytes before crediting a
+workload improvement to trimming.
+
+In two 65,536-row controls, the fixed lexical experiment ended with
+629 and 650 MiB of anonymous memory after close. Two intervening runs
+using only the lexical request arena ended with 553 and 569 MiB.
+All four reported zero tracked live bytes at close. Elapsed times were
+65.9 and 82.1 seconds for controls and 83.2 and 81.7 seconds for the
+arena. This comparison isolates a request allocator and does not qualify
+the phase scratch policy.

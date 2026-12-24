@@ -3552,6 +3552,11 @@ pub const HealthSource = struct {
         const owner_metrics = if (comptime linked_storage) self.data_server.storageOwnerContextMetricsBestEffort() else null;
         var resource_snapshot = self.data_server.provisioned_storage.resource_manager.snapshot();
         if (comptime !linked_storage) {
+            const posting = @import("antfly_local_sources").storage_hbc_adapter.postingMemory();
+            resource_snapshot.posting_blobs = posting[0];
+            resource_snapshot.posting_roots = posting[1];
+            resource_snapshot.posting_overlays = posting[2];
+            resource_snapshot.posting_superseded = posting[3];
             resource_snapshot.hot_posting = @import("antfly_local_sources").storage_hbc_adapter.hotPostingBytes();
             resource_snapshot.idle_workspace = @import("antfly_local_sources").storage_hbc_adapter.retainedWorkspaceBytes();
         }
@@ -4275,9 +4280,29 @@ fn writeResourceMetricsSnapshot(writer: *std.Io.Writer, snapshot: resource_manag
     try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_reverse_bytes", "gauge", "Vector to ordinal hash allocation bytes across indexes", snapshot.ordinal_reverse);
     try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_limit_bytes", "gauge", "Combined hash allocation limit in bytes", snapshot.ordinal_limit);
     try health_metrics.appendPromMetric(writer, "antfly_dense_ordinal_bypasses_total", "counter", "Hash growth attempts skipped at the ordinal map limit", snapshot.ordinal_bypasses);
+    const life = snapshot.lifetime;
+    inline for (.{ "construction", "checkpoint", "query" }, 0..) |domain, ix| {
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_bytes", "gauge", "Charged temporary page extent bytes", life.current[ix]);
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_peak_bytes", "gauge", "Peak overlapping temporary page extent bytes", life.peak[ix]);
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_admitted_total", "counter", "Admitted temporary page extents", life.acquired[ix]);
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_denied_total", "counter", "Temporary page extents declined", life.declined[ix]);
+        try health_metrics.appendPromMetric(writer, "antfly_scratch_" ++ domain ++ "_overflow_total", "counter", "Temporary allocations forwarded to the original allocator", life.spills[ix]);
+    }
+    try health_metrics.appendPromMetric(writer, "antfly_file_cache_pressured", "gauge", "Sustained cgroup memory stalls with fault or refault activity", life.pressured);
+    try health_metrics.appendPromMetric(writer, "antfly_file_cache_major_faults_per_second", "gauge", "Cgroup major faults per second", life.faults);
+    try health_metrics.appendPromMetric(writer, "antfly_file_cache_refaults_per_second", "gauge", "Cgroup file page refaults per second", life.refaults);
+    if (snapshot.probe_enabled != 0) {
+        try health_metrics.appendPromMetric(writer, "antfly_posting_live_blob_bytes", "gauge", "Unique posting blobs retained across generations", snapshot.posting_blobs);
+        try health_metrics.appendPromMetric(writer, "antfly_posting_live_roots", "gauge", "Posting roots still held including leased readers", snapshot.posting_roots);
+        try health_metrics.appendPromMetric(writer, "antfly_posting_superseded_generations", "gauge", "Replaced posting generations pinned by readers or descendants", snapshot.posting_superseded);
+        try health_metrics.appendPromMetric(writer, "antfly_posting_live_overlays", "gauge", "Posting overlays still held including leased readers", snapshot.posting_overlays);
+    }
     try health_metrics.appendPromMetric(writer, "antfly_dense_hot_posting_bytes", "gauge", "Bytes held in hot posting blocks in this kernel", snapshot.hot_posting);
     try health_metrics.appendPromMetric(writer, "antfly_dense_idle_workspace_bytes", "gauge", "HBC search scratch bytes returned to idle slots in this kernel", snapshot.idle_workspace);
     try health_metrics.appendPromMetric(writer, "antfly_dense_probe_enabled", "gauge", "Whether linked allocation measurement is enabled", snapshot.probe_enabled);
+    inline for (.{ "small", "medium", "large" }, 0..) |bucket, ix| {
+        try health_metrics.appendPromMetric(writer, "antfly_dense_probe_" ++ bucket ++ "_bytes", "gauge", "Live linked requests by size, up to 32 KiB, up to 1 MiB, or larger", snapshot.probe_sizes[ix]);
+    }
     try health_metrics.appendPromMetric(writer, "antfly_dense_probe_live_bytes", "gauge", "Live requested bytes through the linked context allocator", snapshot.probe_live);
     try health_metrics.appendPromMetric(writer, "antfly_dense_probe_sampled_bytes", "gauge", "Historical sampled page footprint in bytes, including unmapped addresses", snapshot.probe_sampled);
     try health_metrics.appendPromMetric(writer, "antfly_dense_probe_idle_resident_bytes", "gauge", "Sampled resident page bytes with no live linked allocator overlap, including possible reuse outside this allocator", snapshot.probe_idle_resident);
@@ -4307,6 +4332,7 @@ fn writeResourceMetricsSnapshot(writer: *std.Io.Writer, snapshot: resource_manag
     try health_metrics.appendPromMetric(writer, "antfly_dense_search_admission_waits_total", "counter", "Dense queries queued for candidate-scan permits", snapshot.dense_search_admission.waits);
     try health_metrics.appendPromMetric(writer, "antfly_dense_search_admission_cancellations_total", "counter", "Queued dense searches cancelled before admission", snapshot.dense_search_admission.cancellations);
     try health_metrics.appendPromMetric(writer, "antfly_dense_search_admission_wait_ns_total", "counter", "Cumulative nanoseconds dense queries spent queued for candidate-scan permits", snapshot.dense_search_admission.wait_ns);
+    if (snapshot.probe_enabled != 0) try writeResourceMetricFamily(writer, snapshot, .requested_bytes, "antfly_resource_budgeted_live_bytes", "gauge", "Live BudgetedAllocator demand per slice excluding spare credit, overlaps owner bytes");
     try writeResourceMetricFamily(writer, snapshot, .used_bytes, "antfly_resource_used_bytes", "gauge", "Resource slice bytes currently accounted");
     try writeResourceMetricFamily(writer, snapshot, .peak_bytes, "antfly_resource_peak_bytes", "gauge", "Upper bound on resource slice charged bytes, summing independently recorded ledger peaks");
     try writeResourceMetricFamily(writer, snapshot, .soft_limit_bytes, "antfly_resource_soft_limit_bytes", "gauge", "Resource slice soft limit in bytes");
@@ -4342,6 +4368,7 @@ fn writeCapacityDomainMetrics(
 }
 
 const ResourceMetricField = enum {
+    requested_bytes,
     used_bytes,
     peak_bytes,
     soft_limit_bytes,
@@ -4371,6 +4398,7 @@ fn writeResourceMetricFamily(
 
 fn resourceMetricValue(stats: resource_manager_mod.SliceStats, field: ResourceMetricField) u64 {
     return switch (field) {
+        .requested_bytes => stats.requested_bytes,
         .used_bytes => stats.used_bytes,
         .peak_bytes => stats.peak_bytes,
         .soft_limit_bytes => stats.soft_limit_bytes,
@@ -9376,11 +9404,24 @@ pub const DataServer = struct {
         stats.ordinal_reverse +|= metrics.ordinal_reverse;
         stats.ordinal_limit = metrics.ordinal_limit;
         stats.ordinal_bypasses +|= metrics.ordinal_bypasses;
+        stats.posting_blobs = metrics.posting_blobs;
+        stats.posting_roots = metrics.posting_roots;
+        stats.posting_overlays = metrics.posting_overlays;
+        stats.posting_superseded = metrics.posting_superseded;
+        stats.probe_sizes = metrics.probe_sizes;
         stats.hot_posting = metrics.hot_posting;
         stats.idle_workspace = metrics.idle_workspace;
         stats.probe_enabled = metrics.probe_enabled;
         stats.probe_live = metrics.probe_live;
         stats.probe_sampled = metrics.probe_sampled;
+        stats.lifetime.current = metrics.scratch_current;
+        stats.lifetime.peak = metrics.scratch_peak;
+        stats.lifetime.acquired = metrics.scratch_acquired;
+        stats.lifetime.declined = metrics.scratch_declined;
+        stats.lifetime.spills = metrics.scratch_spills;
+        stats.lifetime.pressured = metrics.file_pressured;
+        stats.lifetime.faults = metrics.file_faults;
+        stats.lifetime.refaults = metrics.file_refaults;
         stats.probe_idle_resident = metrics.probe_idle_resident;
         stats.serving_wal.nodes +|= metrics.serving_wal_nodes;
         stats.serving_wal.pooled_nodes +|= metrics.serving_wal_pooled_nodes;
@@ -9393,6 +9434,7 @@ pub const DataServer = struct {
     }
 
     fn mergeStorageOwnerBudgetStats(stats: anytype, kernel: kernel_owner_client.ContextResourceBudgetStats) void {
+        if (comptime @hasField(@TypeOf(stats.*), "requested_bytes")) stats.requested_bytes +|= kernel.requested_bytes;
         stats.used_bytes +|= kernel.used_bytes;
         stats.peak_bytes +|= kernel.peak_bytes;
         if (kernel.soft_limit_bytes != 0) stats.soft_limit_bytes = kernel.soft_limit_bytes;
@@ -13741,7 +13783,7 @@ pub const DataServer = struct {
             // Use the existing worker tick. Do not wake unrelated compactions
             // just because foreground searches prevent a normal idle trim.
             const resources = &self.provisioned_storage.resource_manager;
-            if ((resources.post_ingest_read_trim or resources.rss_trim) and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
+            if ((resources.post_ingest_read_trim or resources.rss_trim or resources.file_pressure) and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
                 // Only the manager that owns the block cache observes both
                 // foreground sessions and the corresponding write epoch.
                 if (comptime linked_storage) {
@@ -55976,7 +56018,9 @@ fn consumerTests() type {
 
             // Node usage and kernel usage together cross the kernel's hard limit.
             var slice: resource_manager_mod.SliceStats = .{ .name = "slice", .used_bytes = 10 };
-            DataServer.mergeStorageOwnerBudgetStats(&slice, .{ .used_bytes = 95, .soft_limit_bytes = 50, .hard_limit_bytes = 100 });
+            slice.requested_bytes = 3;
+            DataServer.mergeStorageOwnerBudgetStats(&slice, .{ .used_bytes = 95, .requested_bytes = 60, .soft_limit_bytes = 50, .hard_limit_bytes = 100 });
+            try std.testing.expectEqual(63, slice.requested_bytes);
             try std.testing.expectEqual(resource_manager_mod.Pressure.hard, slice.pressure);
 
             // A node-level state above what the merged numbers imply is kept.
@@ -55999,6 +56043,9 @@ fn consumerTests() type {
                 .idle_workspace = 1003,
                 .probe_enabled = 1,
                 .probe_live = 9087,
+                .probe_sizes = .{ 9087, 0, 0 },
+                .scratch_peak = .{ 30, 40, 50 },
+                .posting_superseded = 7,
                 .probe_sampled = 8192,
                 .probe_idle_resident = 4096,
                 .serving_wal_chunks = 81,
@@ -56022,6 +56069,9 @@ fn consumerTests() type {
             try std.testing.expectEqual(7800, snapshot.hot_posting);
             try std.testing.expectEqual(1003, snapshot.idle_workspace);
             try std.testing.expectEqual(9087, snapshot.probe_live);
+            try std.testing.expectEqual(9087, snapshot.probe_sizes[0]);
+            try std.testing.expectEqual(40, snapshot.lifetime.peak[1]);
+            try std.testing.expectEqual(7, snapshot.posting_superseded);
             try std.testing.expectEqual(4096, snapshot.probe_idle_resident);
             try std.testing.expectEqual(500, snapshot.serving_wal.retained());
             try std.testing.expectEqual(90, snapshot.serving_wal.pooled_nodes);

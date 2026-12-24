@@ -15,7 +15,13 @@
 
 import unittest
 
-from passage_memory_cycles import check_order, site_totals, summarize
+from passage_memory_cycles import (
+    SCRATCH_FIELDS,
+    check_order,
+    scratch_summary,
+    site_totals,
+    summarize,
+)
 
 
 def receipt(purge=False):
@@ -205,6 +211,27 @@ class MemoryCycles(unittest.TestCase):
         samples[3]["small_resident_without_live_bytes"] = 12288
         with self.assertRaisesRegex(ValueError, "live allocation page coverage"):
             summarize(samples, 2, False)
+
+    def test_scratch_requires_consistent_domain_counts_through_close(self):
+        self.assertIsNone(scratch_summary([]))
+        entry = dict(
+            phase="idle",
+            superseded=0,
+            requested_by_budget=92,
+            **{k: [1, 2, 3] for k in SCRATCH_FIELDS},
+        )
+        last = entry | {"phase": "db_closed", "scratch_current": [0, 0, 0]}
+        self.assertEqual(
+            scratch_summary([entry, last])["scratch_admitted"][-1], [1, 2, 3]
+        )
+        for overrides in (
+            {"scratch_current": [1, 0, 0]},
+            {"scratch_admitted": [0, 1, 2]},
+            {"scratch_peak": [1, 2]},
+            {"scratch_denied": [-1, 2, 3]},
+        ):
+            with self.assertRaises(ValueError):
+                scratch_summary([entry, last | overrides])
 
     def test_order_checks_all_hits_and_all_cases(self):
         samples = receipt()

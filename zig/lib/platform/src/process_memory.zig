@@ -628,6 +628,68 @@ fn linuxStatusValueBytes(path: []const u8, key: []const u8) ?u64 {
     return parseProcStatusBytes(contents, key);
 }
 
+pub const FileCachePressure = struct {
+    current: u64,
+    limit: u64,
+    major: u64,
+    refault: u64,
+    stalled_us: u64,
+};
+
+fn pressureNumber(text: []const u8, key: []const u8) ?u64 {
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const name = words.next() orelse continue;
+        if (!std.mem.eql(u8, name, key)) continue;
+        if (std.mem.eql(u8, key, "some")) {
+            while (words.next()) |field| if (std.mem.startsWith(u8, field, "total="))
+                return std.fmt.parseUnsigned(u64, field[6..], 10) catch null;
+            return null;
+        }
+        return std.fmt.parseUnsigned(u64, words.next() orelse return null, 10) catch null;
+    }
+    return null;
+}
+
+/// Use leaf-cgroup PSI and fault counters only. A container may inherit
+/// a VM limit and report "max". In that case the manager supplies its own
+/// anonymous memory threshold rather than treating the host as a cgroup.
+pub fn fileCachePressure() ?FileCachePressure {
+    if (builtin.os.tag != .linux) return null;
+    var member: [4096]u8 = undefined;
+    const path = parseCgroupPaths(readSmallLinuxFile("/proc/self/cgroup", &member) orelse return null).v2 orelse return null;
+    var dir_buf: [4096]u8 = undefined;
+    const dir = cgroupDirectoryPath(&dir_buf, "/sys/fs/cgroup", path) orelse return null;
+    var name_buf: [4096]u8 = undefined;
+    var data: [8192]u8 = undefined;
+    var values: [5]u64 = undefined;
+    inline for (.{ "memory.max", "memory.current", "memory.stat", "memory.pressure" }, 0..) |name, i| {
+        const file = std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ dir, name }) catch return null;
+        const body = readSmallLinuxFile(file, &data) orelse return null;
+        switch (i) {
+            0, 1 => {
+                const field = std.mem.trim(u8, body, " \n\r\t");
+                values[i] = if (i == 0 and std.mem.eql(u8, field, "max")) 0 else std.fmt.parseUnsigned(u64, field, 10) catch return null;
+            },
+            2 => {
+                values[2] = pressureNumber(body, "pgmajfault") orelse return null;
+                values[3] = pressureNumber(body, "workingset_refault_file") orelse return null;
+            },
+            3 => values[4] = pressureNumber(body, "some") orelse return null,
+            else => unreachable,
+        }
+    }
+    return .{ .current = values[1], .limit = values[0], .major = values[2], .refault = values[3], .stalled_us = values[4] };
+}
+
+test "lifetime pressure parses file refaults and cumulative stalls only" {
+    try std.testing.expectEqual(6, pressureNumber("workingset_refault_anon 8\nworkingset_refault_file 6\n", "workingset_refault_file").?);
+    try std.testing.expectEqual(81, pressureNumber("some avg10=0.00 total=81\nfull total=4", "some").?);
+    try std.testing.expect(pressureNumber("pgmajfault -1", "pgmajfault") == null);
+    try std.testing.expect(pressureNumber("some avg10=4", "some") == null);
+}
+
 fn readSmallLinuxFile(path: []const u8, buffer: []u8) ?[]const u8 {
     if (builtin.os.tag != .linux or buffer.len == 0) return null;
     const fd = std.posix.openat(

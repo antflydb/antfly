@@ -284,6 +284,13 @@ const Sample = struct {
     ordinal_bypasses: u64 = 0,
     hot_posting: u64 = 0,
     idle_workspace: u64 = 0,
+    scratch_current: [3]u64 = @splat(0),
+    scratch_peak: [3]u64 = @splat(0),
+    scratch_admitted: [3]u64 = @splat(0),
+    scratch_denied: [3]u64 = @splat(0),
+    scratch_overflow: [3]u64 = @splat(0),
+    requested_by_budget: u64 = 0,
+    superseded: u64 = 0,
     serving_wal_chunks: u64 = 0,
     serving_wal_nodes: u64 = 0,
     serving_wal_replay: u64 = 0,
@@ -322,6 +329,7 @@ const Sample = struct {
 
     fn emit(self: *Sample, c: *Counter) !void {
         if (c.pages) |pages| self.backing_bytes = pages.live.load(.monotonic);
+        self.superseded = @import("../hbc_adapter.zig").postingMemory()[3];
         self.hot_posting = @import("../hbc_adapter.zig").hotPostingBytes();
         self.idle_workspace = @import("../hbc_adapter.zig").retainedWorkspaceBytes();
         self.live = c.live.load(.monotonic);
@@ -348,7 +356,7 @@ const Sample = struct {
         if (c.census) |ledger| {
             if (std.mem.eql(u8, self.phase, "closed") or std.mem.eql(u8, self.phase, "idle") or std.mem.startsWith(u8, self.phase, "fixed_")) ledger.residency(self);
         }
-        var buf: [3072]u8 = undefined;
+        var buf: [6144]u8 = undefined;
         std.debug.print("memory_cycle {s}\n", .{try std.fmt.bufPrint(&buf, "{f}", .{std.json.fmt(self.*, .{})})});
     }
 };
@@ -372,6 +380,11 @@ const Fixture = struct {
         const source = db.sourceVectorStats() catch null;
         const stats = self.manager.snapshot();
         var point: Sample = .{
+            .scratch_current = stats.lifetime.current,
+            .scratch_peak = stats.lifetime.peak,
+            .scratch_admitted = stats.lifetime.acquired,
+            .scratch_denied = stats.lifetime.declined,
+            .scratch_overflow = stats.lifetime.spills,
             .ordinal_forward = stats.ordinal_forward,
             .ordinal_reverse = stats.ordinal_reverse,
             .ordinal_bypasses = stats.ordinal_bypasses,
@@ -417,6 +430,7 @@ const Fixture = struct {
                 }
             }
         }
+        for (stats.slices) |slice| point.requested_by_budget += slice.requested_bytes;
         try point.emit(self.counter);
     }
 
@@ -513,9 +527,15 @@ const Fixture = struct {
         try std.testing.expectEqual(cycle, stored.value.revision);
         if (!self.dense) return null;
         const query = vector(0, cycle);
+        // Same request arena and predicate in the control and each treatment.
+        // The synthetic allocation counter remains the owner of database state.
+        const filtered = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED");
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
         const start = platform.time.monotonicNs();
-        var result = try db.search(a, .{
+        var result = try db.search(if (filtered) arena.allocator() else a, .{
             .index_name = "vec",
+            .filter_query_json = if (filtered) "{\"term\":{\"body\":\"synthetic\"}}" else "",
             .primary_text_index_name = if (self.text) "text" else null,
             .limit = 10,
             .dense = .{ .vector = &query, .k = 10 },
@@ -665,11 +685,19 @@ pub fn run(comptime DB: type, path: []const u8) !void {
         db.close();
         open = false;
         try std.testing.expectEqual(0, manager.ordinal_maps.total.load(.monotonic));
+        try std.testing.expectEqual(0, manager.lifetimes.current.load(.monotonic));
+        const lifetime = manager.lifetimes.snapshot();
+        try std.testing.expectEqual([3]u64{ 0, 0, 0 }, lifetime.current);
         const remaining = manager.serving_wal.snapshot();
         try std.testing.expectEqual(0, remaining.retained());
         try std.testing.expectEqual(0, remaining.pooled_nodes);
         var released: Sample = .{
             .phase = "db_closed",
+            .scratch_current = lifetime.current,
+            .scratch_peak = lifetime.peak,
+            .scratch_admitted = lifetime.acquired,
+            .scratch_denied = lifetime.declined,
+            .scratch_overflow = lifetime.spills,
             .cycle = cycles,
             .charged = manager.snapshot().memory.used_bytes,
             .cache = cache.currentBytes(),
