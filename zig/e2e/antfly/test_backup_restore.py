@@ -39,7 +39,9 @@ from conftest import (
     ANTFLY_PUBLIC_API_ROOT,
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
+    E2E_BACKUP_CONNECTION,
     REPO_ROOT,
+    _e2e_backup_connections,
     _read_log_tail,
     annotate_metadata_table_names,
     antfly_public_api_url,
@@ -62,7 +64,7 @@ from replication_recovery_workload import (
     create_recovery_index,
 )
 
-BACKUP_CONNECTION = "e2e-backups"
+BACKUP_CONNECTION = E2E_BACKUP_CONNECTION
 
 
 def _file_location(path: str | Path) -> str:
@@ -1583,13 +1585,7 @@ class ThreeByThreeBackupCluster:
         config = {
             "metadata": metadata,
             "remote_content": {"security": {"block_private_ips": False}},
-            "connections": {
-                BACKUP_CONNECTION: {
-                    "kind": "external_io",
-                    "capabilities": ["backup.write", "restore.read"],
-                    "external_io": {"protocol": "filesystem", "root": "/"},
-                }
-            },
+            "connections": _e2e_backup_connections(),
             "replication_factor": 3,
             "default_shards_per_table": self.default_shards_per_table,
             **shard_allocation,

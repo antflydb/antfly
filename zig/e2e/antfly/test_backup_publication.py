@@ -23,11 +23,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 import pytest
+import requests
+import test_backup_restore as backups
+from helpers import wait_until
 from test_backup_restore import (
     BACKUP_CONNECTION,
     _remote_backup_location,
     _wait_until_table_absent,
 )
+
+three_by_three_backup_cluster = backups.three_by_three_backup_cluster
 
 
 @pytest.fixture
@@ -191,3 +196,66 @@ def test_s3_recover_publication_after_lost_reply(lost_publication_reply, backup_
     assert backup_api.lookup_key(table, "row")["title"] == (
         "original" if authorized else "later"
     )
+
+
+@pytest.mark.objectstore_integration
+@backups.both_replication_backends
+@pytest.mark.parametrize("backup_format", ["native", "portable"])
+@pytest.mark.parametrize(
+    "lost_publication_reply", ["decision", "aggregate", "unavailable"], indirect=True
+)
+def test_distributed_s3_publication_after_cold_catalog(
+    lost_publication_reply, three_by_three_backup_cluster, backup_format
+):
+    location, lost, decision, observed, target, recovered = lost_publication_reply
+    cluster = three_by_three_backup_cluster
+    table = "publication_source"
+    repository = {"location": location, "connection": f"{BACKUP_CONNECTION}-s3"}
+    with requests.Session() as session:
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        backups._seed_cluster_docs_when_writable(
+            cluster, session, table, {"row": {"title": "original"}}
+        )
+
+        def submit(url, backup_id):
+            return session.post(
+                f"{url}/backup",
+                json=dict(
+                    repository,
+                    backup_id=backup_id,
+                    table_names=[table],
+                    format=backup_format,
+                ),
+                timeout=120,
+            )
+
+        result = submit(cluster.backup_url(timeout_s=30), "interrupted")
+        assert lost.is_set(), (result.text, cluster.debug_logs())
+        assert decision and decision[0][0]
+        if target == "unavailable":
+            assert result.status_code >= 500, result.text
+            assert observed == []
+        else:
+            assert backups._check_response(result)["status"] == "completed"
+
+        # Lose all in-memory catalog state before allowing a different gateway
+        # to finish the authorized aggregate and reserve a new backup.
+        cluster.restart_cold_majority(metadata=True)
+        recovered.set()
+        gateway = cluster.data_api_urls[1]
+        successor = submit(gateway, "next")
+        assert backups._check_response(successor)["status"] == "completed"
+        assert observed == [("*", decision[0][1])]
+        listing = session.get(f"{gateway}/backups", params=repository, timeout=30)
+        entries = backups._check_response(listing)["backups"]
+        assert sorted(entry["backup_id"] for entry in entries) == [
+            "interrupted",
+            "next",
+        ]
+        assert all(entry["tables"] == [table] for entry in entries)
