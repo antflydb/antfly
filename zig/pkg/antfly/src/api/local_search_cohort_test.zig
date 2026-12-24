@@ -1198,6 +1198,7 @@ const WirePeer = struct {
     overtake_alignment: bool = false,
     publish_before_score: bool = false,
     revoke_at_delivery: bool = false,
+    ranked_validations: usize = 0,
     reject_pin: bool = false,
     decline_pin: bool = false,
 
@@ -1233,6 +1234,7 @@ const WirePeer = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         var packet = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
         defer packet.deinit();
+        if (packet.value.operation == .ranked_validate) self.ranked_validations += 1;
         const scope = registry.Scope{ .principal = @splat(1), .authorization_revision = if (self.revoke_at_delivery and packet.value.operation == .ranked_validate) 2 else 1, .table_id = 7, .group_id = 34, .topology_revision = 5, .schema_version = 0 };
         if (self.overtake_alignment and packet.value.operation == .ranked_align) {
             self.overtake_alignment = false;
@@ -1618,7 +1620,13 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         for (hours) |hour| try std.testing.expectEqual(2, hour.count);
         peer.revoke_at_delivery = true;
         defer peer.revoke_at_delivery = false;
-        try std.testing.expectError(error.RetainedReadScopeChanged, primary.readers[1].value.owner.remote.validateCurrent());
+        var denied = query_api.QueryResponseMeta{};
+        defer denied.deinit(alloc);
+        const checks = peer.ranked_validations;
+        try std.testing.expectError(error.RetainedReadScopeChanged, primary_routes.executeRankedCohort(alloc, &.{ 21, 34 }, unranked, &primary, &denied));
+        try std.testing.expectEqual(checks + 1, peer.ranked_validations);
+        try std.testing.expectEqual(0, denied.shard_reads.len);
+        try std.testing.expectEqual(0, denied.aggregation_results.len);
     }
     primary.deinit();
     primary_live = false;
@@ -1653,6 +1661,9 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             try std.testing.expectEqual(n, cell.count);
         }
     }
+    // The public encoder has the final authority check. Even an exact
+    // fallback composed of per-owner subreductions must use it just once.
+    try Owner.verifyHistogramHandoff(&coordinator, alloc, bounded.req, &pinned_hours, &peer.ranked_validations);
     pinned_hours.deinit();
     hours_live = false;
     const right_stats = try (try ranked.reader(ids[1])).textStats(alloc);

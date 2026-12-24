@@ -6679,11 +6679,7 @@ pub const ProvisionedTableReadSource = struct {
 
             fn validate(raw: *anyopaque) !void {
                 const state: *@This() = @ptrCast(@alignCast(raw));
-                for (state.cohort.readers) |*entry| {
-                    try checkQueryDeadline(state.request.*);
-                    try entry.value.validateCurrent();
-                }
-                try checkQueryDeadline(state.request.*);
+                try validateStatementDelivery(state.cohort.readers, state.request.*);
                 if (comptime direct) try state.authority.validateAuthority(state.request.execution_deadline_ns);
                 // The encoded plan owns its metadata and projected columns.
                 // Finalized source bytes belong to merged hits, which live
@@ -12457,7 +12453,6 @@ fn reducePinnedTemporal(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mo
         result.total_hits = std.math.cast(@TypeOf(result.total_hits), count) orelse return error.QueryCandidateBudgetExceeded;
     }
     try attachDistributedIdentityGenerations(alloc, &result, ids, identities);
-    for (readers) |*entry| try entry.value.validateCurrent();
     try checkQueryDeadline(req);
     out.shard_count = @intCast(ids.len);
     out.shard_reads = observations;
@@ -12656,7 +12651,6 @@ fn scanPinnedHistograms(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mo
         hist.buckets = buckets;
     }
     try attachDistributedIdentityGenerations(alloc, &result, ids, identities);
-    for (readers) |*entry| try entry.value.validateCurrent();
     try checkQueryDeadline(req);
     out.shard_count = @intCast(ids.len);
     out.shard_reads = meta.shard_reads;
@@ -12668,7 +12662,29 @@ fn scanPinnedHistograms(io_impl: ?FanoutIo, alloc: std.mem.Allocator, req: db_mo
 /// A coordinator may admit fewer candidates than the combined shard
 /// windows. Charge every owner before merging or reducing any rows.
 pub fn executeRankedCohortBounded(alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32) !db_mod.types.SearchResult {
-    return executeRankedStatement(null, alloc, group_ids, req, ranked, out, requested_limit, null);
+    // The standalone API hands ownership to the caller here. Keep metadata
+    // private until every participant has authorized the completed result.
+    var pending = query_api.QueryResponseMeta{ .aggregation_execution = out.aggregation_execution };
+    errdefer pending.deinit(alloc);
+    var result = try executeRankedStatement(null, alloc, group_ids, req, ranked, &pending, requested_limit, null);
+    errdefer result.deinit();
+    try validateStatementDelivery(try ranked.orderedReaders(group_ids), req);
+    out.shard_count = pending.shard_count;
+    out.shard_reads = pending.shard_reads;
+    out.aggregation_execution = pending.aggregation_execution;
+    out.aggregation_results = pending.aggregation_results;
+    return result;
+}
+
+// Reducers may nest and retry on the same pins. Validate the entire
+// statement once at its delivery boundary, including buffered responses.
+// Each owner's operation-level checks still protect the underlying work.
+fn validateStatementDelivery(readers: anytype, req: db_mod.types.SearchRequest) !void {
+    for (readers) |*entry| {
+        try checkQueryDeadline(req);
+        try entry.value.validateCurrent();
+    }
+    try checkQueryDeadline(req);
 }
 
 fn executeRankedStatement(io_impl: ?FanoutIo, alloc: std.mem.Allocator, group_ids: []const u64, req: db_mod.types.SearchRequest, ranked: anytype, out: *query_api.QueryResponseMeta, requested_limit: u32, relation: ?StatementRelations) !db_mod.types.SearchResult {
@@ -12901,7 +12917,6 @@ fn executeRankedStatement(io_impl: ?FanoutIo, alloc: std.mem.Allocator, group_id
         observation.* = .{ .group_id = id, .read_revision = result.read_revision.?, .target_revision = result.target_revision.? };
     }
     meta.shard_reads = reads;
-    if (comptime !routed_pins) for (readers) |*entry| try entry.value.validateCurrent();
     try checkQueryDeadline(req);
     out.shard_count = @intCast(reads.len);
     out.shard_reads = reads;
@@ -36028,6 +36043,14 @@ fn implementationTests() type {
                             }
                         }
                     }
+                }
+
+                pub fn verifyHistogramHandoff(source: *ProvisionedTableReadSource, a: std.mem.Allocator, req: db_mod.types.SearchRequest, pins: anytype, validations: *usize) !void {
+                    const before = validations.*;
+                    var response = try ProvisionedTableReadSource.executeRankedPage(source, a, a, "docs", req, &.{ 34, 21 }, pins, source.monotonicNs(), null);
+                    defer response.deinit(a);
+                    try std.testing.expectEqual(before + 1, validations.*);
+                    try std.testing.expectEqual(0, pins.readers.len);
                 }
 
                 pub fn verifyDelivery(revoke: *bool, source: *ProvisionedTableReadSource, a: std.mem.Allocator, request: db_mod.types.SearchRequest) !void {
