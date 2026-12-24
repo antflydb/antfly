@@ -104,7 +104,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
 			if unitsArtifact == correctedUnits {
-				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality")
+				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics")
 				// Only the authenticated preview needs raw evidence. Restrict
 				// the projection to the batch containing the requested page.
 				if len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize {
@@ -147,10 +147,12 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							Text       *string `json:"text"`
 							Provenance struct {
 								reviewGeometry
-								Receipt string `json:"ocr_output_quality"`
-								Digest  string `json:"source_sha256"`
+								Native  *nativeLayer `json:"native_text_diagnostics"`
+								Receipt string       `json:"ocr_output_quality"`
+								Digest  string       `json:"source_sha256"`
 								Tasks   struct {
-									OCR string `json:"ocr"`
+									Native string `json:"native_text"`
+									OCR    string `json:"ocr"`
 								} `json:"tasks"`
 								Quality struct {
 									Reasons  []string `json:"reasons"`
@@ -282,16 +284,32 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 				}
 				var proof reviewProof
+				nativeReview := false
 				if unitsArtifact == correctedUnits && baseline == nil {
+					// Older generations may have accepted an invisible text layer.
+					// Use the existing provenance without forcing reprocessing.
+					native := p.Attempted != nil && !*p.Attempted && p.OCRUsed != nil && !*p.OCRUsed &&
+						p.Tasks.OCR == "not_applicable" && p.Tasks.Native == "completed" &&
+						strings.TrimSpace(text) != ""
+					if native && p.Method == "pdf_text" && p.Status == "" &&
+						(p.Quality.Status == "needs_review" || p.Quality.Status == "accepted") {
+						nativeReview = true
+						if reason == "" && expectedPDF != "" && p.Native.unverified() {
+							reason = "unverified_text_layer"
+						}
+					}
 					if p.Method == "reviewed_transcript" {
 						var receipt struct {
 							Correction correctionReceipt `json:"correction"`
 						}
-						if p.Status != "completed" || p.OCRUsed == nil || *p.OCRUsed || p.Tasks.OCR != "partial" || p.Attempted == nil || !*p.Attempted || incompleteLiteral(*p.Attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons) != "reviewed_transcript" ||
+						attempted := p.Attempted != nil && *p.Attempted && p.Tasks.OCR == "partial"
+						if (!native && !attempted) || p.Status != "completed" || p.OCRUsed == nil || *p.OCRUsed ||
+							incompleteLiteral(attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons) != "reviewed_transcript" ||
 							json.Unmarshal([]byte(p.Receipt), &receipt) != nil || !receipt.Correction.valid() {
 							return 0, fmt.Errorf("%s: invalid published correction", id)
 						}
 						proof.Correction = &receipt.Correction
+						nativeReview = native
 					} else if reason == "reviewed_transcript" {
 						return 0, fmt.Errorf("%s: missing published correction", id)
 					}
@@ -318,7 +336,8 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				// reviewer saw. Source, stamp and structural checks stay hard.
 				if reason != "" {
 					blocked := fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
-					if review == nil || !canVerifyLiteral(*p.Attempted, p.Status, p.Tasks.OCR, p.Quality.Status, text) {
+					attemptedReview := p.Attempted != nil && canVerifyLiteral(*p.Attempted, p.Status, p.Tasks.OCR, p.Quality.Status, text)
+					if review == nil || (!nativeReview && !attemptedReview) {
 						return 0, blocked
 					}
 					if err := review(units+1, text, reason, proof); err != nil {
@@ -445,6 +464,21 @@ func legacyLiteral(text string) string {
 
 var figureMarkup = regexp.MustCompile(`(?i)</?(figure|img)\b|!\[image(:| (description:|of |[0-9]))|!\[[^\]]*\]\(`)
 
+// Match Antfly's unverified_text_layer for pre-upgrade publications.
+type nativeLayer struct {
+	Policy    string                            `json:"policy"`
+	Coverage  string                            `json:"semantic_coverage"`
+	HasVisual bool                              `json:"has_nontext_visual"`
+	Invisible uint64                            `json:"invisible_runs"`
+	Runs      uint64                            `json:"source_run_count"`
+	Glyphs    struct{ Direct, Fallback uint64 } `json:"glyph_mappings"`
+}
+
+func (l *nativeLayer) unverified() bool {
+	return l != nil && l.Policy == "page" && l.HasVisual && l.Coverage == "partial" &&
+		l.Invisible > l.Runs/2 && l.Glyphs.Direct == 0 && l.Glyphs.Fallback > 0
+}
+
 // A completed extraction can publish a caption alongside partial OCR.
 // Earlier readers also marked risky transcripts completed. Use the independent
 // quality reasons for those generations. Visual-only defects do not invalidate text.
@@ -461,7 +495,7 @@ func incompleteLiteral(attempted bool, task, quality string, reasons []string) s
 	if quality == "needs_review" {
 		for _, reason := range reasons {
 			switch reason {
-			case "reviewed_transcript", "redaction_marker", "low_confidence", "literal_disagreement", "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review":
+			case "unverified_text_layer", "reviewed_transcript", "redaction_marker", "low_confidence", "literal_disagreement", "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review":
 				return reason
 			}
 		}

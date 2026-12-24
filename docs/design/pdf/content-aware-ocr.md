@@ -398,11 +398,20 @@ pages, structured table payloads and changed standalone stamps prevent
 replacement. Corrections apply to a complete published window. Resolve
 outstanding extraction failures first.
 
+A completed embedded text extraction can still contain errors in a scan's
+invisible text layer. The `unverified_text_layer` review reason identifies
+page-policy extractions with partial semantic coverage, non-text visuals,
+a majority of invisible runs and only fallback glyph mappings. This signal
+does not schedule another reader call. Check the visible page before
+verifying a transcript. A complete native literal page uses the same repair
+transaction and digest guards as a page with an OCR attempt.
+
 `reviewed_transcript` retires displaced text spans and reader attribution.
 It retains the opaque event, original generation and prior text digest in
-`ocr_output_quality.correction`. The OCR task remains partial and quality
-remains `needs_review`. The application must authenticate the event and
-separately verify the result against the original and frozen witnesses
+`ocr_output_quality.correction`. The original attempt count
+is preserved. The OCR task remains `partial` after an attempted read and
+`not_applicable` for a native-only page. Quality stays `needs_review`.
+The application must authenticate the event and separately verify the result against the original and frozen witnesses
 before promotion. Antfly cannot attest to a reviewer identity supplied by
 a source document. Keep the journal, reviewer authorization, comparison
 policy and serving alias in the application.

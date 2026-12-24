@@ -67,6 +67,16 @@ pub const Edit = struct {
         return c.generation == e.generation and std.mem.eql(u8, c.event, e.event) and std.mem.eql(u8, c.text_sha256, e.text_sha256);
     }
 
+    // Resolve the stored page, never an empty slot, a failed extraction
+    // or generated content. A reviewed page retains its original attempt bit.
+    fn editableNativePage(page: doc.Unit) bool {
+        if (page.ocr_used or page.ocr_failure_stage != null or page.ocr_failure_retryable != null or
+            page.native_text_diagnostics == null or !doc.hasMeaningfulOcrContent(page.text)) return false;
+        if (std.mem.eql(u8, page.method, "reviewed_transcript"))
+            return std.mem.eql(u8, page.extraction_status orelse "", "completed") and page.ocr_output_quality != null;
+        return std.mem.eql(u8, page.method, "pdf_text") and page.extraction_status == null and page.native_text_quality != null;
+    }
+
     // Borrowed for immediate serialization by the ordered PDF spool.
     pub fn apply(e: Edit, a: Allocator, saved: doc.Unit) !doc.Unit {
         const old = saved.source_sha256 orelse return invalid;
@@ -74,7 +84,7 @@ pub const Edit = struct {
         std.crypto.hash.sha2.Sha256.hash(saved.text, &digest, .{});
         if (e.page != saved.page_number or !std.mem.eql(u8, old, e.pdf_sha256) or
             !std.mem.eql(u8, e.text_sha256, &std.fmt.bytesToHex(digest, .lower)) or
-            !saved.ocr_attempted or saved.tables_json != null or std.mem.eql(u8, e.text, saved.text)) return invalid;
+            (!saved.ocr_attempted and !editableNativePage(saved)) or saved.tables_json != null or std.mem.eql(u8, e.text, saved.text)) return invalid;
         if (@hasField(doc.Unit, "page_review") and saved.page_review != null) return invalid;
         if (evidence.nativeStamp(saved.text)) |stamp| {
             if (!std.mem.eql(u8, stamp, evidence.nativeStamp(e.text) orelse return invalid)) return invalid;
@@ -128,6 +138,25 @@ test "content aware OCR publishes only bound corrections and clears displaced sp
     saved.page_number = 2;
     try std.testing.expectError(invalid, e.apply(a, saved));
     saved.page_number = 1;
+    saved.ocr_attempted = false;
+    saved.ocr_used = false;
+    try std.testing.expectError(invalid, e.apply(a, saved));
+    saved.method = @constCast("pdf_text");
+    saved.native_text_quality = std.mem.zeroes(doc.TextQuality);
+    saved.native_text_diagnostics = .{ .source_run_count = 106, .invisible_runs = 105, .has_nontext_visual = true, .semantic_coverage = .partial, .glyph_mappings = .{ .fallback = 655 } };
+    const quality = doc.pageQuality(saved);
+    try std.testing.expectEqualStrings("unverified_text_layer", quality.reasons[0]);
+    try std.testing.expect(quality.reviewReason(saved, 2) == null);
+    try std.testing.expect(doc.pageTasks(saved).?.ocr == .not_applicable);
+    const native = try e.apply(a, saved);
+    defer a.free(native.ocr_output_quality.?);
+    try std.testing.expect(!native.ocr_attempted and doc.pageTasks(native).?.ocr == .not_applicable);
+    try std.testing.expect(Edit.editableNativePage(native));
+    saved.native_text_diagnostics.?.invisible_runs = 2;
+    try std.testing.expect(doc.pageQuality(saved).status != .needs_review);
+    saved.native_text_diagnostics.?.invisible_runs = 105;
+    saved.native_text_diagnostics.?.glyph_mappings.?.direct = 1;
+    try std.testing.expect(doc.pageQuality(saved).status != .needs_review);
     saved.text = @constCast("different");
     try std.testing.expectError(invalid, e.apply(a, saved));
 }

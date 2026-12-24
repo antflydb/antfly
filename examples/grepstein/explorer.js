@@ -147,16 +147,22 @@ function reviewControls(side, original, page, version, pipeline) {
   token.placeholder = "Reviewer token";
   token.setAttribute("aria-label", "Reviewer token");
   const editor = document.createElement("div");
-  function button(parent, label, run) {
+  function button(parent, label, run, field) {
     const control = document.createElement("button");
     control.type = "button";
     control.textContent = label;
     control.onclick = async () => {
+      if (control.disabled || field?.readOnly) return;
       control.disabled = true;
+      if (field) field.readOnly = true;
       try { await run(); } catch (err) { message.textContent = err.message; }
-      finally { control.disabled = false; }
+      finally {
+        control.disabled = false;
+        if (field) field.readOnly = false;
+      }
     };
     parent.append(control);
+    return control;
   }
   async function request(suffix, command) {
     const response = await fetch(endpoint + suffix, {
@@ -236,6 +242,11 @@ function reviewControls(side, original, page, version, pipeline) {
         "Compare the entire transcript against the original, including every label and table cell. If anything is missing or wrong, leave it unverified. Publishing fragments alone cannot fix the indexed text.";
       verification.append(help);
       message.textContent = "";
+      let edit, original, publish;
+      const changed = () => edit && edit.value !== original;
+      if (receipt.reason === "unverified_text_layer") {
+        help.textContent = "This scan contains an invisible text layer. Compare dates, addresses and identifiers with the visible page. Keep all redactions intact.";
+      }
       if (data.comparison) {
         const evidence = data.comparison.review_evidence;
         const displaced = data.comparison.retained_literal;
@@ -270,13 +281,16 @@ function reviewControls(side, original, page, version, pipeline) {
           return;
         }
         if (!data.verified) {
-          const edit = document.createElement("textarea");
+          edit = document.createElement("textarea");
           edit.setAttribute("aria-label", "Complete literal page correction");
           edit.value = data.text;
+          // Textareas normalize line endings on assignment.
+          original = edit.value;
           edit.rows = 12;
           verification.append(edit);
-          button(verification, "Publish corrected transcript", async () => {
-            if (edit.value === data.text) throw Error("Edit the transcript before publishing.");
+          publish = button(verification, "Publish corrected transcript", async () => {
+            if (id !== loadID) return;
+            if (!changed()) throw Error("Edit the transcript before publishing.");
             if (!confirm("Replace this entire page in the candidate search index? Keep the page stamp and redactions. Verify the indexed result separately.")) return;
             const {repair} = await request(suffix, {action:"correct", transcript:edit.value, version,
               row_version:data.row_version, previous:head.event, verification:receipt});
@@ -285,14 +299,18 @@ function reviewControls(side, original, page, version, pipeline) {
             token.value = "";
             message.textContent = repair ? "Correction committed. Contact the operator for repair." :
               "Correction saved. Reload after indexing and verify the new transcript against the original.";
-          });
+          }, edit);
+          publish.disabled = true;
+          edit.oninput = () => { publish.disabled = !changed(); };
           if (data.comparison.missing_fragment) {
             message.textContent = "Include all published fragments before verifying.";
             return;
           }
         }
       }
-      button(verification, data.verified ? "Revoke verification" : "I verified the entire transcript", async () => {
+      const verify = button(verification, data.verified ? "Revoke verification" : "I verified the entire transcript", async () => {
+        if (id !== loadID) return;
+        if (changed()) throw Error("Publish or discard your edits before verifying the indexed transcript.");
         if (!data.verified && receipt.change && !confirm("The transcript differs from a frozen reading. Have you compared both readings against the original and verified all differences, including omitted words and cells?")) return;
         const {pending, repair} = await request(suffix, {...(!data.verified && receipt.change ? {acknowledge_difference:true} : {}), action:data.verified ? "revoke" : "verify",
           version, row_version:data.row_version, previous:head.event, verification:receipt});
@@ -301,7 +319,12 @@ function reviewControls(side, original, page, version, pipeline) {
         token.value = "";
         message.textContent = repair ? "Decision committed. Contact the operator for repair." : pending ?
           "Decision committed. Visibility pending." : data.verified ? "Verification revoked." : "Transcript verified. Qualification still checks for lost evidence.";
-      });
+      }, edit);
+      if (edit) edit.oninput = () => {
+        publish.disabled = !changed();
+        verify.disabled = changed();
+        message.textContent = changed() ? "Unsaved edits. Publish the correction and reload before verifying." : "";
+      };
       message.textContent = "";
     });
   }
