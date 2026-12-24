@@ -83,6 +83,11 @@ pub const Binding = struct {
     pub fn supportsProducerWitnesses(self: Binding) bool {
         return self.valid() and self.effect_protocol >= 15;
     }
+    /// The ordered writer installs publication authority in the same commit.
+    pub fn activatesWithCatalog(self: Binding) bool {
+        return self.valid() and self.effect_protocol >= 16;
+    }
+
     pub fn compatible(a: Binding, b: Binding) bool {
         return a.valid() and b.valid() and a.effect_protocol == b.effect_protocol and std.mem.eql(u8, &a.semantic_digest, &b.semantic_digest);
     }
@@ -558,7 +563,9 @@ test "grouped sources production ordered artifact inventory compatibility binds 
     try std.testing.expect(extended.compatible(extended));
     try std.testing.expect(!direct.supportsProducerWitnesses());
     try std.testing.expect(extended.supportsProducerWitnesses());
+    try std.testing.expect(!extended.activatesWithCatalog());
     extended.effect_protocol = 16;
+    try std.testing.expect(extended.activatesWithCatalog());
     try std.testing.expect(extended.supportsProducerWitnesses());
     try std.testing.expect(!direct.compatible(extended));
     extended.effect_protocol = 17;
@@ -1324,6 +1331,20 @@ pub fn status(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8) !Status
     const value = ordered orelse return .{ .ordered = null, .applied_index = 0, .local = current, .ready = false };
     return .{ .ordered = value.value.command.binding, .applied_index = value.value.applied_index, .local = current, .ready = std.mem.eql(u8, &value.value.command.namespace, &namespace) and std.mem.eql(u8, &value.value.command.binding.digest, &current.digest) };
 }
+/// Only a producer may defer while the sealed local materialization and
+/// ordered declaration converge. Never use this as a readiness or apply proof.
+pub fn producerCatalogPending(alloc: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, plan: anytype) !bool {
+    const seal = (try publicationIdentity(txn)) orelse return false;
+    if (std.meta.eql(seal.digest, active.catalog_digest)) return false;
+    const materialized = try catalogs(txn);
+    if (!std.meta.eql(materialized.digest(), seal.digest) or !plan.matchesArtifactInventory(materialized)) return false;
+    const ordered = (try load(alloc, txn)) orelse return false;
+    defer ordered.deinit();
+    const command = ordered.value.command;
+    return std.meta.eql(command.namespace, active.namespace) and command.binding.epoch == active.epoch and
+        std.meta.eql(command.binding.digest, active.catalog_digest);
+}
+
 pub fn requireReady(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, expected: Binding) !void {
     const observed = try status(alloc, txn, namespace);
     if (!observed.ready or !std.meta.eql(observed.ordered, @as(?Binding, expected))) return error.ArtifactCatalogDrift;
@@ -1439,6 +1460,45 @@ test "ordered artifact inventory semantic compatibility ignores history order an
     var forged: Command = .{ .namespace = @splat(1), .binding = left, .catalogs = first };
     forged.binding.semantic_digest[0] ^= 1;
     try std.testing.expectError(error.InvalidArtifactCatalogCommand, forged.validate());
+}
+
+test "ordered artifact inventory defers producers only for a sealed local plan awaiting convergence" {
+    const Plan = struct {
+        expected: [32]u8,
+        pub fn matchesArtifactInventory(self: @This(), materialized: Catalogs) bool {
+            return std.meta.eql(self.expected, materialized.digest());
+        }
+    };
+    const a = std.testing.allocator;
+    var txn = TestTxn.init();
+    defer txn.deinit();
+    const declared: Catalogs = .{};
+    const command: Command = .{ .namespace = @splat(1), .binding = .{ .epoch = 1, .digest = declared.digest(), .semantic_digest = try declared.semanticDigest(a) }, .catalogs = declared };
+    try stageOrdered(a, &txn, command, 7);
+    const active: @import("artifact_publication.zig").Authority = .{ .namespace = command.namespace, .epoch = 1, .catalog_digest = command.binding.digest };
+    try txn.put(enrichment_key, "[]");
+    const plan = Plan{ .expected = (try catalogs(&txn)).digest() };
+    try std.testing.expect(!try producerCatalogPending(a, &txn, active, plan));
+    try refresh(&txn);
+    try std.testing.expect(try producerCatalogPending(a, &txn, active, plan));
+    try std.testing.expectError(error.ArtifactCatalogDrift, requireReady(a, &txn, command.namespace, command.binding));
+    try std.testing.expect(!try producerCatalogPending(a, &txn, active, Plan{ .expected = declared.digest() }));
+    var wrong = active;
+    wrong.namespace[0] ^= 1;
+    try std.testing.expect(!try producerCatalogPending(a, &txn, wrong, plan));
+    wrong = active;
+    wrong.epoch += 1;
+    try std.testing.expect(!try producerCatalogPending(a, &txn, wrong, plan));
+    wrong = active;
+    wrong.catalog_digest[0] ^= 1;
+    try std.testing.expect(!try producerCatalogPending(a, &txn, wrong, plan));
+    try txn.put(resolver_key, "[]");
+    try std.testing.expect(!try producerCatalogPending(a, &txn, active, Plan{ .expected = (try catalogs(&txn)).digest() }));
+    try txn.delete(resolver_key);
+    try txn.delete(enrichment_key);
+    try refresh(&txn);
+    try std.testing.expect(!try producerCatalogPending(a, &txn, active, plan));
+    try requireReady(a, &txn, command.namespace, command.binding);
 }
 
 test "ordered artifact inventory is deterministic despite local drift and recovers after reconciliation" {

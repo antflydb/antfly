@@ -16875,6 +16875,19 @@ pub const DataServer = struct {
         expected.requireCurrent(self.localRaftWorkLocked(group)) catch return error.NotLeader;
     }
 
+    fn submitArtifactCatalog(job: *ArtifactPublicationJob, catalog: @import("antfly_local_sources").storage_db_artifact_inventory.Command, control_route: DataRaftBatchRoute) !void {
+        const publication = @import("antfly_local_sources").storage_db_artifact_publication;
+        if (!std.mem.eql(u8, &catalog.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
+        try submitArtifactPublicationBatch(job, .{ .artifact_catalog = catalog, .sync_level = .write }, control_route);
+        // Protocol 16 and later install the authority, obligations and
+        // validation in stageOrdered. A second proposal can arrive after
+        // the next catalog and wait on an obsolete local plan.
+        if (catalog.binding.activatesWithCatalog()) return;
+        var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
+        activation.publication_digest = activation.digest();
+        try submitArtifactPublicationBatch(job, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
+    }
+
     fn runArtifactPublicationJobInner(ptr: *anyopaque) !void {
         const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
         const self = job.server;
@@ -16899,7 +16912,6 @@ pub const DataServer = struct {
             if (self.group_leadership_source) |leadership|
                 if (!leadership.isLocalLeader(job.proposal.group_id)) return error.NotLeader;
         }
-        const publication = @import("antfly_local_sources").storage_db_artifact_publication;
         const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
         const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
         const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
@@ -16907,21 +16919,14 @@ pub const DataServer = struct {
         const table_name = job.table_name.?;
         const control_route = artifactPublicationRoute(&cancellation, false);
         if (job.work_token != null) try captureArtifactWorkRoute(job, cancellation.token()) else if (self.data_raft == null) return error.ArtifactCatalogDrift;
-        // A privacy producer can request catalog admission, but only this
-        // routed Raft owner may publish the catalog and activate its epoch.
-        // Both commands retain ordinary ordered apply validation and receipts.
+        // Both proposal encodings use the same ordered owner and activation policy.
         if (std.mem.startsWith(u8, job.proposal.command, "ACP1")) {
             const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
             var parsed = try std.json.parseFromSlice(inventory.Command, self.alloc, job.proposal.command[4..], .{});
             defer parsed.deinit();
             const catalog = parsed.value;
             try catalog.validate();
-            if (!std.mem.eql(u8, &catalog.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            try submitArtifactPublicationBatch(job, .{ .artifact_catalog = catalog, .sync_level = .write }, control_route);
-            var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
-            activation.publication_digest = activation.digest();
-            try submitArtifactPublicationBatch(job, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
-            return;
+            return submitArtifactCatalog(job, catalog, control_route);
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
@@ -16934,12 +16939,7 @@ pub const DataServer = struct {
         if (@import("antfly_local_sources").storage_db_artifact_catalog_proposal.isProposal(job.proposal.command)) {
             var catalog = try @import("antfly_local_sources").storage_db_artifact_catalog_proposal.decode(self.alloc, job.proposal.command);
             defer catalog.deinit();
-            if (!std.mem.eql(u8, &catalog.value.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            try submitArtifactPublicationBatch(job, .{ .artifact_catalog = catalog.value, .sync_level = .write }, control_route);
-            var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.value.namespace, .authority_epoch = catalog.value.binding.epoch, .catalog_digest = catalog.value.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
-            activation.publication_digest = activation.digest();
-            try submitArtifactPublicationBatch(job, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
-            return;
+            return submitArtifactCatalog(job, catalog.value, control_route);
         }
         const local_route = artifactPublicationRoute(&cancellation, true);
         const count = (job.proposal.command.len + codec.chunk_bytes - 1) / codec.chunk_bytes;

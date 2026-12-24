@@ -11991,7 +11991,24 @@ test "post-provider caller deadline records a metric without changing admission"
 
 const FailedReplay = struct { generation: u64, through: u64 };
 
-fn handleWorkerLoopError(runtime: *EnrichmentRuntime, io: Io, err: anyerror, failed: ?FailedReplay) void {
+// Ordered reconciliation changes physical indexes before the declaration
+// commits. Check only on drift and only at the worker boundary. A mismatch
+// never permits an output, advances the cursor or changes apply validation.
+fn awaitingProducerCatalog(runtime: *EnrichmentRuntime) !bool {
+    if (runtime.artifact_publication_dispatcher == null) return false;
+    var read = try runtime.store.beginRead();
+    defer read.abort();
+    const active = (try ordered_publication.authority(&read)) orelse return false;
+    var plan = try runtime.index_manager.acquireWritePlanSnapshot();
+    defer plan.release();
+    return @import("../artifact_inventory.zig").producerCatalogPending(runtime.alloc, &read, active, plan.plan());
+}
+
+fn handleWorkerLoopError(runtime: *EnrichmentRuntime, io: Io, cause: anyerror, failed: ?FailedReplay) void {
+    const err: anyerror = if (cause == error.ArtifactCatalogDrift and (awaitingProducerCatalog(runtime) catch false))
+        error.ArtifactPublicationPending
+    else
+        cause;
     if (err == error.EnrichmentRetryAborted and runtimeShuttingDown(runtime)) return;
     if (enrichmentErrorDisposition(err) == .retryable_request) {
         if (workerLoopRetryScopeIfAllowed(runtime, err)) |scope| {
