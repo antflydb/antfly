@@ -51,8 +51,23 @@ fn retryUnapplied(
     comptime submit: anytype,
     args: anytype,
 ) anyerror!@typeInfo(@TypeOf(@call(.auto, submit, .{session} ++ args))).error_union.payload {
+    return retryAtCut(session, request, submit, args, null);
+}
+
+// SQL command ownership competes with maintenance on the same replicated
+// prefix. Preserve the fast path, then spread a bounded number of retries
+// across that work. Never restart a SQL statement or a connection handshake.
+fn retryAtCut(
+    session: anytype,
+    request: operation.RequestContext,
+    comptime submit: anytype,
+    args: anytype,
+    contention_io: ?std.Io,
+) anyerror!@typeInfo(@TypeOf(@call(.auto, submit, .{session} ++ args))).error_union.payload {
     const previously_submitted = if (request.sql_completion_submission) |observed| observed.* else false;
-    const max_attempts = 4;
+    const immediate = 4;
+    const delays_ms = [_]u32{ 1, 2, 4, 8 };
+    const max_attempts: usize = if (contention_io != null) immediate + delays_ms.len else immediate;
     for (0..max_attempts) |attempt| {
         try request.ensureActive();
         return @call(.auto, submit, .{session} ++ args) catch |err| {
@@ -60,6 +75,13 @@ fn retryUnapplied(
             if (request.sql_completion_submission) |observed| observed.* = previously_submitted;
             if (attempt + 1 == max_attempts) return err;
             session.cut = null;
+            if (attempt + 1 >= immediate) {
+                const delay = delays_ms[attempt + 1 - immediate];
+                if (try request.remainingTimeoutMs()) |remaining| {
+                    if (remaining <= delay) return err;
+                }
+                try contention_io.?.sleep(.fromMilliseconds(delay), .awake);
+            }
             continue;
         };
     }
@@ -68,6 +90,7 @@ fn retryUnapplied(
 
 pub const TestDriver = if (@import("builtin").is_test) struct {
     pub const retry = retryUnapplied;
+    pub const retryAtPrefix = retryAtCut;
 } else struct {};
 
 fn AdapterFor(comptime Group: type) type {
@@ -979,7 +1002,7 @@ fn AdapterFor(comptime Group: type) type {
                 .lake_source_owner_read, .lake_index_lifecycle_read, .lake_index_lifecycle_work => return operations.callLakeIndex(&session, a, request, input),
                 .lake_index_lifecycle_mutate => return retryUnapplied(&session, request, operations.callLakeIndex, .{ a, request, input }),
                 .restore_worker_apply => |command| return retryUnapplied(&session, request, submitRestoreWorker, .{ a, request, command }),
-                .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
+                .sql_lock_read, .sql_lock_mutate => return retryAtCut(&session, request, callSqlLockAuthority, .{ a, request, input }, self.peer.io),
                 .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),
                 .sql_completion_ready, .sql_completion_reference => return operations.callSqlCompletion(&session, a, request, input),
                 // A prefix mismatch proves this proposal was never applied.

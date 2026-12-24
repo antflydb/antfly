@@ -20,6 +20,11 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
         failures: []const anyerror,
         prior_submission: bool = false,
 
+        fn cancelledAfterConflict(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            return self.calls >= 4;
+        }
+
         fn submit(self: *@This(), request: antfly.public_api.operation.RequestContext, command: []u8) ![]u8 {
             try std.testing.expectEqualStrings("original command", command);
             if (self.calls != 0) try std.testing.expect(self.cut == null);
@@ -52,6 +57,33 @@ test "QuePaxa HTTP catalog retries only proven non-application with the original
         try std.testing.expectEqual(@as(usize, 4), session.calls);
         try std.testing.expectEqual(prior_submission, submitted);
     }
+
+    const retryAtPrefix = antfly.metadata.quepaxa_catalog_http.TestDriver.retryAtPrefix;
+    var conflicts: [8]anyerror = @splat(error.MetadataMutationNotApplied);
+    submitted = false;
+    session = .{ .failures = conflicts[0..7] };
+    try std.testing.expectEqualStrings(&command, try retryAtPrefix(&session, request, Fake.submit, .{ request, &command }, std.testing.io));
+    try std.testing.expectEqual(@as(usize, 8), session.calls);
+    try std.testing.expect(submitted);
+
+    submitted = false;
+    session = .{ .failures = &conflicts };
+    try std.testing.expectError(error.MetadataMutationNotApplied, retryAtPrefix(&session, request, Fake.submit, .{ request, &command }, std.testing.io));
+    try std.testing.expectEqual(@as(usize, 8), session.calls);
+    try std.testing.expect(!submitted);
+
+    session = .{ .failures = &conflicts };
+    var cancel = request;
+    cancel.cancellation = .{ .ptr = &session, .is_cancelled_fn = Fake.cancelledAfterConflict };
+    try std.testing.expectError(error.Canceled, retryAtPrefix(&session, cancel, Fake.submit, .{ cancel, &command }, std.testing.io));
+    try std.testing.expectEqual(@as(usize, 4), session.calls);
+    try std.testing.expect(!submitted);
+
+    conflicts[4] = error.MetadataMutationOutcomeUnknown;
+    session = .{ .failures = &conflicts };
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, retryAtPrefix(&session, request, Fake.submit, .{ request, &command }, std.testing.io));
+    try std.testing.expectEqual(@as(usize, 5), session.calls);
+    try std.testing.expect(submitted);
 }
 
 test "QuePaxa HTTP metadata recovers the table and range lifecycle on a surviving quorum" {
