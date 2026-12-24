@@ -73,6 +73,9 @@ pub const Runtime = struct {
             .port = port,
             .max_connections = 32,
             .max_body_size = max_frame_bytes,
+            // The dedicated peer route handles one bounded frame at a time.
+            // Reuse its admitted connection task while retaining socket timers.
+            .h1_request_execution = .connection_task,
             .h1_disconnect_cancellation = .disabled,
         }, true);
     }
