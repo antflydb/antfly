@@ -19,6 +19,8 @@ from hosted_catalog_recovery import (
     check_counter_history,
     check_unconfirmed_sequence,
     create_mixed_catalog_objects,
+    journal_counters,
+    journal_deltas,
     measure_public_mixed_rows,
     measure_public_voter_crash,
     placement_intents_complete,
@@ -35,6 +37,29 @@ from hosted_failover_comparison import (
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_journal_measurement_requires_all_voters_or_legacy_absence(self):
+        cluster = Mock(processes={1: None, 2: None})
+        with patch("hosted_catalog_recovery.request") as read:
+            read.return_value = (404, b"")
+            self.assertEqual(journal_counters(cluster), {})
+            first = (200, b'{"version":1,"node":1,"system_catalog":{"committed":7}}')
+            read.side_effect = [first, (404, b"")]
+            with self.assertRaisesRegex(AssertionError, "partial"):
+                journal_counters(cluster)
+            read.side_effect = [first, (403, b"")]
+            with self.assertRaises(AssertionError):
+                journal_counters(cluster)
+
+    def test_journal_deltas_exclude_warmup_and_reject_resets(self):
+        start = {1: {"committed": 1, "prefix_changed": 4}}
+        end = {1: {"committed": 65, "prefix_changed": 6}}
+        self.assertEqual(
+            journal_deltas(start, end), {1: {"committed": 64, "prefix_changed": 2}}
+        )
+        for invalid in ({}, {1: {}}, end):
+            with self.assertRaises(AssertionError):
+                journal_deltas(invalid, start)
+
     def test_trial_summary_keeps_fault_and_throughput_units_distinct(self):
         storage = {
             "metadata": {"total_bytes": 20, "allocated_total_bytes": 16},

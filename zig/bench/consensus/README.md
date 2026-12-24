@@ -907,6 +907,39 @@ Raft throughput also increased. These measurements cannot isolate a causal
 speedup. Concurrent catalog throughput and metadata thread counts still
 favor Raft.
 
+#### Measuring catalog proposal contention
+
+On QuePaxa metadata voters, a signed service GET to
+`/internal/v1/catalog/journal-counters` returns cumulative local observations
+for journaled system catalog, sequence counter and other proposals. Worker
+publications use their own authority path. The counters reset with the
+process. They cannot establish an individual command's outcome or authorize
+a retry.
+
+Steady catalog runs sample each voter's `system_catalog` counters after
+warmup and after the timed workload. The per-voter differences appear in
+`catalog_creates.system_catalog_proposals`. `superseded` counts preflight
+attempts overtaken by a local commit. `prefix_changed` counts proposals
+rejected at the conditional prefix check. `admission_error` and
+`proposal_error` count other failures at each stage. `committed` counts
+returned consensus receipts. The public workload independently verifies
+application and recovery. Failure runs omit the counters because a dead
+process cannot supply a final sample. Older builds returning 404 on all
+voters omit them too.
+
+Before the early rejection under the voter lock, a stripped Debug run
+of 64 sequence creates with four concurrent clients
+recorded 12 superseded preflights and 12 prefix changes across three
+voters. The same workload with one catalog client recorded one superseded
+preflight and nine prefix changes. Both recovered all 64 timed creates.
+These counts include internal attempts invisible to client retry metrics.
+A four-client repeat with early rejection recorded 16 superseded
+preflights and 21 prefix changes, with all 64 commits served by one
+voter. The counts do not measure the cost of a conflict. Fresh proposals
+can now reject an old index under the voter lock before reconstructing
+its prefix or encoding the command. The final prefix check remains in
+place. Identified retries can still look up historical receipts.
+
 #### Sequence admission experiment, December 23–24
 
 The [32 trials](results/hosted-sequence-preflight-2026-12-23-macos-arm64.jsonl)

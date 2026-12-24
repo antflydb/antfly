@@ -660,15 +660,32 @@ fn AdapterFor(comptime Group: type) type {
 
             pub fn proposeJournaledCatalogWithReceipt(self: *@This(), command: storage.TransitionCommand, submitted: ?*bool) !Catalog.CommittedReceipt {
                 if (self.catalog_worker != null) return self.proposeTransitionCommandWithReceiptObserved(command, submitted);
+                const counters = switch (command) {
+                    .apply_system_catalog => &self.group.system_catalog_proposals,
+                    .apply_sql_sequence_counter => &self.group.sequence_counter_proposals,
+                    else => &self.group.other_journaled_proposals,
+                };
+                // Record one terminal observation per attempt, including
+                // internal retries that never reach the public client.
+                var event: Catalog.JournalCounters.Event = .admission_error;
+                defer counters.record(event);
                 // A competing writer can win between preflight and the catalog
                 // gate. Recapture before decoder validation, encoding or dispatch.
                 try self.request.ensureActive();
                 if (self.cut) |prior| {
-                    if (self.group.journaledCutSuperseded(prior)) return error.MetadataMutationNotApplied;
+                    if (self.group.journaledCutSuperseded(prior)) {
+                        event = .superseded;
+                        return error.MetadataMutationNotApplied;
+                    }
                 }
                 const cut = try self.admittedCut(command);
                 if (submitted) |observed| observed.* = true;
-                return runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeJournaledAfter, .{ self.group, cut, command }) catch |err| return proposalError(err);
+                const receipt = runRequest(Catalog.CommittedReceipt, self.group, self.request, Group.proposeJournaledAfter, .{ self.group, cut, command }) catch |err| {
+                    event = if (err == error.PrefixChanged) .prefix_changed else .proposal_error;
+                    return proposalError(err);
+                };
+                event = .committed;
+                return receipt;
             }
 
             fn proposalError(err: anyerror) anyerror {

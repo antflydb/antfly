@@ -1239,6 +1239,38 @@ def report_unconfirmed_increments(readers, key, expected, deadline):
         print("Unconfirmed increments:", json.dumps(evidence), file=sys.stderr)
 
 
+def journal_counters(cluster):
+    """Sample local observations outside the timed interval on every voter."""
+    path = "/internal/v1/catalog/journal-counters"
+    snapshots = {}
+    for node in sorted(cluster.processes):
+        status, payload = request(cluster, node, "GET", path)
+        if status == 404:
+            continue  # Older binaries have no counters.
+        assert status == 200, (node, status, payload)
+        snapshot = json.loads(payload)
+        assert snapshot["node"] == node and snapshot["version"] == 1, snapshot
+        snapshots[node] = snapshot["system_catalog"]
+    if snapshots and len(snapshots) != len(cluster.processes):
+        raise AssertionError("partial catalog counter coverage")
+    return snapshots
+
+
+def journal_deltas(before, after):
+    if before.keys() != after.keys():
+        raise AssertionError("catalog voter set changed during measurement")
+    result = {}
+    for node, start in before.items():
+        end = after[node]
+        if start.keys() != end.keys():
+            raise AssertionError("catalog counter schema changed")
+        delta = {key: end[key] - value for key, value in start.items()}
+        if any(value < 0 for value in delta.values()):
+            raise AssertionError("catalog counters reset during measurement")
+        result[node] = delta
+    return result
+
+
 def measure_public_mixed_rows(
     writer,
     readers,
@@ -1257,6 +1289,7 @@ def measure_public_mixed_rows(
     catalog_concurrency=1,
     catalog_kind="sequence",
     catalog_crash=None,
+    catalog_cluster=None,
     voters=None,
 ):
     table_path = "/db/v1/tables/placed"
@@ -1316,6 +1349,15 @@ def measure_public_mixed_rows(
             writer, readers[0], ["mixed_catalog_warmup"], kind=catalog_kind
         )
         assert_exact_sql_catalog_receipt(readers[0], catalog_receipts[0])
+    # A killed voter's terminal counters cannot be recovered. Leave fault
+    # runs to the independent receipt and application checks.
+    sample_journal = (
+        catalog_names
+        and metadata_backend == "quepaxa"
+        and catalog_cluster is not None
+        and catalog_crash is None
+    )
+    initial_journal = journal_counters(catalog_cluster) if sample_journal else {}
     catalog_workers = min(catalog_concurrency, len(catalog_names))
     ready = Barrier(clients + catalog_workers + 1)
     lifecycle_operations = (
@@ -1481,6 +1523,11 @@ def measure_public_mixed_rows(
             raise
         data_finished = time.monotonic_ns()
         catalog_results = [future.result() for future in catalog_futures]
+    journal = (
+        journal_deltas(initial_journal, journal_counters(catalog_cluster))
+        if sample_journal
+        else {}
+    )
     catalog_samples = []
     catalog_outcomes = Counter()
     catalog_admission_reasons = Counter()
@@ -1573,6 +1620,7 @@ def measure_public_mixed_rows(
         completed = sum(finish <= data_finished for _, finish in catalog_samples)
         assert completed > 0, "no catalog mutations completed during the data workload"
         latencies["catalog_creates"] = {
+            **({"system_catalog_proposals": journal} if journal else {}),
             **summarize_latency_ns(finish - start for start, finish in catalog_samples),
             "concurrency": catalog_workers,
             "kind": catalog_kind,
@@ -10229,6 +10277,7 @@ def assert_initial_placement(
                                 catalog_concurrency=mixed_catalog_concurrency,
                                 catalog_kind=mixed_catalog_kind,
                                 catalog_crash=mixed_catalog_crash,
+                                catalog_cluster=cluster,
                                 voters=measured_voters(),
                                 write_admission_limit=write_admission_limit,
                                 read_concurrency=read_concurrency,
@@ -10427,6 +10476,7 @@ def assert_initial_placement(
                             catalog_concurrency=mixed_catalog_concurrency,
                             catalog_kind=mixed_catalog_kind,
                             catalog_crash=mixed_catalog_crash,
+                            catalog_cluster=cluster,
                             voters=measured_voters(),
                             write_admission_limit=write_admission_limit,
                             read_concurrency=read_concurrency,

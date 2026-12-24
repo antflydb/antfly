@@ -607,6 +607,22 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
             cluster, session, cluster.data_api_urls[0], "CREATE SEQUENCE warmup"
         )
 
+        diagnostics = (
+            cluster.metadata_admin_urls[0] + "/internal/v1/catalog/journal-counters"
+        )
+        assert session.get(diagnostics, timeout=5).status_code == 403
+
+        def local_commits():
+            response = session.get(
+                diagnostics, headers=internal_service_headers(), timeout=5
+            )
+            response.raise_for_status()
+            report = response.json()
+            assert report["version"] == 1 and report["node"] == 1
+            return report["system_catalog"]["committed"]
+
+        initial_commits = local_commits()
+
         def catalog(voter, operation, payload=None):
             body = json.dumps({operation: payload or {}}).encode()
             return session.post(
@@ -652,6 +668,7 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
         assert unavailable.status_code in (503, 504), unavailable.text
         catalog_unavailable = catalog(0, snapshot, pending)
         assert catalog_unavailable.status_code in (503, 504), catalog_unavailable.text
+        assert local_commits() == initial_commits
 
         cluster.restart_crashed_node(metadata=True, index=1)
         after = catalog(0, snapshot, pending)
@@ -660,6 +677,7 @@ def test_sequence_prepare_reuses_durable_decoder_without_a_metadata_quorum(
         admitted = catalog(0, "sql_sequence_mutate", mutation)
         admitted.raise_for_status()
         assert admitted.json()["success"]["identity"]["id"] > 0
+        assert local_commits() == initial_commits + 1
 
 
 @backups.both_replication_backends

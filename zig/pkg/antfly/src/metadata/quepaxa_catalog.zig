@@ -231,6 +231,32 @@ pub fn applyVerifiedBatch(log: anytype, store: *storage.ApplyStore, batch: appli
     try store.applyQuePaxaEntry(batch.group_id, batch.commit_index, batch.entries_bytes, prior, next);
 }
 
+/// Local diagnostics for journaled HTTP proposals. These are independent
+/// counters, never a consistent cut or a source of retry authority.
+pub const JournalCounters = struct {
+    pub const Snapshot = struct {
+        superseded: u64,
+        admission_error: u64,
+        prefix_changed: u64,
+        proposal_error: u64,
+        committed: u64,
+    };
+    pub const Event = std.meta.FieldEnum(Snapshot);
+    const Counter = std.atomic.Value(u64);
+    counts: [@typeInfo(Snapshot).@"struct".field_names.len]Counter = @splat(.init(0)),
+
+    pub fn record(self: *JournalCounters, event: Event) void {
+        _ = self.counts[@backingInt(event)].fetchAdd(1, .monotonic);
+    }
+
+    pub fn snapshot(self: *const JournalCounters) Snapshot {
+        var out: Snapshot = undefined;
+        inline for (@typeInfo(Snapshot).@"struct".field_names, 0..) |field, i|
+            @field(out, field) = self.counts[i].load(.monotonic);
+        return out;
+    }
+};
+
 pub fn Group(comptime Peer: type) type {
     const Log = @typeInfo(@FieldType(Peer, "log")).pointer.child;
     return struct {
@@ -250,6 +276,9 @@ pub fn Group(comptime Peer: type) type {
         ranked_sql: ?*ranked.Gate = null,
         tenant_profile: ?@import("antfly_local_sources").common_config.TenantProfile = null,
         catalog_mutation_mutex: std.Io.Mutex = .init,
+        system_catalog_proposals: JournalCounters = .{},
+        sequence_counter_proposals: JournalCounters = .{},
+        other_journaled_proposals: JournalCounters = .{},
         store_report_lanes: [64]std.Io.Mutex = @splat(.init),
         report_fragment_mutex: std.atomic.Mutex = .unlocked,
         embedding_activity_cache: @import("service.zig").EmbeddingActivityCache = .{},
@@ -742,17 +771,22 @@ pub fn Group(comptime Peer: type) type {
         }
 
         fn proposeAfterWithAuthority(self: *Self, cut: ReadCut, request_id: u128, command: storage.TransitionCommand, owns_work: bool) !CommittedReceipt {
-            try self.requireReadCut(cut);
+            try self.requireReadCut(cut, .historical);
             return self.proposeUserAt(cut.index, request_id, command, owns_work);
         }
 
-        fn requireReadCut(self: *Self, cut: ReadCut) !void {
+        fn requireReadCut(self: *Self, cut: ReadCut, mode: enum { historical, current }) !void {
             const cfg = self.peer.log.config;
             if (cut.group != cfg.group or cut.index == 0 or
                 !std.mem.eql(u8, &cut.incarnation, &cfg.incarnation.?)) return error.WrongCatalogCut;
             try self.peer.mutex.lock(self.peer.io);
             defer self.peer.mutex.unlock(self.peer.io);
-            if (cut.index > self.peer.log.committed) return error.PrefixChanged;
+            // Fresh slot-bound proposals cannot win after a successor
+            // commits. Reject before reconstructing a historical prefix or
+            // encoding a command. Identified retries and apply waits still
+            // need the original cut even after the head advances.
+            if (cut.index > self.peer.log.committed or
+                (mode == .current and cut.index != self.peer.log.committed)) return error.PrefixChanged;
             if (!std.mem.eql(u8, &cut.prefix, &(try self.peer.log.prefixHash(cut.index)))) return error.WrongCatalogCut;
         }
 
@@ -1266,7 +1300,7 @@ pub fn Group(comptime Peer: type) type {
         }
 
         pub fn applyStoreReportThrough(self: *Self, cut: ReadCut) !void {
-            try self.requireReadCut(cut);
+            try self.requireReadCut(cut, .historical);
             try self.applyCommitted(cut.index);
         }
 
@@ -1283,7 +1317,7 @@ pub fn Group(comptime Peer: type) type {
         /// durable catalog state and taking a fresh cut. No request receipt
         /// is issued for a slot-bound command.
         fn commitObservedAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !u64 {
-            try self.requireReadCut(cut);
+            try self.requireReadCut(cut, .current);
             return self.commitObservedAt(cut.index, command);
         }
 
@@ -1311,7 +1345,7 @@ pub fn Group(comptime Peer: type) type {
         /// The state machine journals the public operation's identity and
         /// outcome. The consensus receipt only identifies its executing slot.
         pub fn proposeJournaledAfter(self: *Self, cut: ReadCut, command: storage.TransitionCommand) !CommittedReceipt {
-            try self.requireReadCut(cut);
+            try self.requireReadCut(cut, .current);
             const encoded = try self.encodeProposalAt(cut.index, command);
             defer self.peer.alloc.free(encoded);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };

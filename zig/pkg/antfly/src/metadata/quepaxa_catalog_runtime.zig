@@ -185,6 +185,7 @@ pub fn Server(comptime voters: usize) type {
             errdefer self.admin.deinit();
             errdefer self.http_server.deinit();
             try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
+            try self.http_server.get("/internal/v1/catalog/journal-counters", httpx.Handler.bind(self, journalCounters));
             if (gate != null) try self.http_server.post("/internal/v1/catalog/ranked-sql", httpx.Handler.bind(self, rankedControl));
             try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
             try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
@@ -838,6 +839,18 @@ pub fn Server(comptime voters: usize) type {
                 if (worked) last_error = null;
                 std.Io.sleep(io, .fromMilliseconds(if (worked) 100 else 1000), .awake) catch return;
             }
+        }
+
+        fn journalCounters(self: *Self, ctx: *httpx.Context) !httpx.Response {
+            if (!self.ready.load(.acquire)) return ctx.status(503).text("catalog activation pending");
+            const catalog = &self.host.voter.catalog;
+            return ctx.json(.{
+                .version = 1,
+                .node = catalog.peer.log.config.node,
+                .system_catalog = catalog.system_catalog_proposals.snapshot(),
+                .sequence_counter = catalog.sequence_counter_proposals.snapshot(),
+                .other = catalog.other_journaled_proposals.snapshot(),
+            });
         }
 
         fn rankedControl(self: *Self, ctx: *httpx.Context) !httpx.Response {

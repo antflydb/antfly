@@ -12,6 +12,22 @@ fn metadataApplied(ctx: *anyopaque, id: u64) !u64 {
     return if (try store.latestCheckpoint(id)) |checkpoint| checkpoint.commit_index else 0;
 }
 
+test "journal proposal counters distinguish stale cuts from proposal conflicts" {
+    var counters: antfly.metadata.quepaxa_catalog.JournalCounters = .{};
+    const before = counters.snapshot();
+    counters.record(.superseded);
+    counters.record(.prefix_changed);
+    counters.record(.superseded);
+    counters.record(.committed);
+    const after = counters.snapshot();
+    try std.testing.expectEqual(@as(u64, 0), before.superseded);
+    try std.testing.expectEqual(@as(u64, 2), after.superseded);
+    try std.testing.expectEqual(@as(u64, 1), after.prefix_changed);
+    try std.testing.expectEqual(@as(u64, 1), after.committed);
+    try std.testing.expectEqual(@as(u64, 0), after.admission_error);
+    try std.testing.expectEqual(@as(u64, 0), after.proposal_error);
+}
+
 test "QuePaxa HTTP catalog retries only proven non-application with the original command" {
     const retryUnapplied = antfly.metadata.quepaxa_catalog_http.TestDriver.retry;
     const Fake = struct {
@@ -175,6 +191,7 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     } };
     const created = try call(source.ptr, tmp, context, mutation);
     try std.testing.expect(submitted);
+    try std.testing.expectEqual(@as(u64, 1), first.system_catalog_proposals.snapshot().committed);
     const created_outcome = try std.json.parseFromSliceLeaky(struct { success: struct { identity: struct { id: u64 } } }, tmp, created, .{ .ignore_unknown_fields = true });
     try std.testing.expect(created_outcome.success.identity.id > 0);
     const index = try first.appliedIndex(group);
@@ -208,9 +225,21 @@ test "QuePaxa HTTP named-type retry uses its catalog journal after voter recover
     try std.testing.expectError(error.MetadataMutationNotApplied, adapter.TestDriver.journaledAt(&second, context, before_retry, command));
     try std.testing.expect(!submitted);
     try std.testing.expectEqual(later.index, cluster.logs[1].committed);
+    try std.testing.expectEqual(@as(u64, 1), second.other_journaled_proposals.snapshot().superseded);
+    // Simulate missing the opportunistic preflight lock. A reserved command
+    // would fail encoding if the mandatory check let a stale cut through.
+    const reserved: antfly.metadata.TransitionCommand = .{ .initialize_metadata_incarnation = before_retry.incarnation };
+    try std.testing.expectError(error.PrefixChanged, second.proposeJournaledAfter(before_retry, reserved));
+    const current = try second.readCut();
+    try std.testing.expectError(error.ReservedCatalogActivation, second.proposeJournaledAfter(current, reserved));
+    var corrupt = current;
+    corrupt.prefix[0] ^= 1;
+    try std.testing.expectError(error.WrongCatalogCut, second.proposeJournaledAfter(corrupt, command));
+    try second.applyStoreReportThrough(before_retry);
     var foreign = before_retry;
     foreign.incarnation[0] ^= 1;
     try std.testing.expect(!second.journaledCutSuperseded(foreign));
+    try std.testing.expectError(error.WrongCatalogCut, second.proposeJournaledAfter(foreign, command));
     try std.testing.expect(!second.journaledCutSuperseded(try second.readCut()));
     {
         try second.peer.mutex.lock(second.peer.io);
