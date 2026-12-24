@@ -69,6 +69,45 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(second["attempted"], {"writer_0": 1, "writer_1": 1})
         self.assertEqual(second["observed"], {"writer_0": 1, "writer_1": 0})
 
+    def test_independent_unknown_increments_read_each_key_without_replay(self):
+        both = Barrier(2, timeout=5)
+
+        def send(url, method, payload, **kwargs):
+            if "inserts" in payload:
+                return 201, b'{"status":"committed","inserted":1}', {}
+            both.wait()
+            return 409, b"write outcome unknown", {}
+
+        def observe(uri, method, **kwargs):
+            self.assertEqual(method, "GET")
+            self.assertIn("?consistency=read_index", uri)
+            return 200, b'{"count":1}' if "mixed-000001?" in uri else b'{"count":0}'
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send) as post,
+            patch("hosted_catalog_recovery.assert_mixed_document"),
+            patch("hosted_catalog_recovery.json_request", side_effect=observe) as get,
+            patch("sys.stderr", new_callable=io.StringIO) as log,
+            self.assertRaisesRegex(UnconfirmedIncrement, "write outcome unknown"),
+        ):
+            measure_public_mixed_rows("writer", ["one", "two"], "raft", 2, 3)
+        self.assertEqual(post.call_count, 4)
+        self.assertEqual(get.call_count, 4)
+        diagnostics = [
+            json.loads(line.removeprefix("Unconfirmed increments: "))
+            for line in log.getvalue().splitlines()
+        ]
+        self.assertEqual(
+            {(d["key"], d["reader"], d["observed"]["count"]) for d in diagnostics},
+            {
+                (f"mixed-{i:06d}", reader, i)
+                for i in range(2)
+                for reader in ("one", "two")
+            },
+        )
+        for d in diagnostics:
+            self.assertEqual(d["attempted"], {"count": 1})
+
     def test_crash_waits_for_next_dispatch_when_halfway_ack_drains_writes(self):
         killed = Event()
         process = Mock()

@@ -1163,18 +1163,20 @@ class UnconfirmedIncrement(AssertionError):
         super().__init__(f"writer_{client} increment {count} unconfirmed: {reason}")
 
 
-def report_unconfirmed_increments(readers, key, failures):
+def report_unconfirmed_increments(readers, key, expected, deadline):
     # Each writer has at most one outstanding increment. Observing its new
     # count proves visibility. An older count cannot rule out a later commit.
-    expected = {f"writer_{err.client}": err.count for err in failures}
     for reader in readers:
         uri = reader + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
-        evidence = {"reader": reader, "attempted": expected}
+        evidence = {"reader": reader, "key": key, "attempted": expected}
         try:
             # The same local port exhaustion can affect the diagnostic GET.
             for attempt in range(31):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("diagnostic read budget exhausted")
                 try:
-                    status, body = json_request(uri, "GET")
+                    status, body = json_request(uri, "GET", timeout=min(8, remaining))
                     break
                 except OSError as err:
                     if (
@@ -1317,7 +1319,7 @@ def measure_public_mixed_rows(
             if indexed:
                 operations[1]["value"] = mixed_index_label(count)
             begin = time.monotonic_ns()
-            if contended and stopped.is_set():
+            if stopped.is_set():
                 break
             try:
                 result, retries = write(batch)
@@ -1327,8 +1329,6 @@ def measure_public_mixed_rows(
                 AssertionError,
                 ValueError,
             ) as err:
-                if not contended:
-                    raise
                 stopped.set()
                 raise UnconfirmedIncrement(client, count, err) from err
             finished = time.monotonic_ns()
@@ -1424,15 +1424,18 @@ def measure_public_mixed_rows(
         try:
             results = [future.result() for future in futures]
         except Exception:
-            if contended:
-                wait(futures)
-                failures = [
-                    err
-                    for future in futures
-                    if isinstance(err := future.exception(), UnconfirmedIncrement)
-                ]
-                if failures:
-                    report_unconfirmed_increments(readers, keys[0], failures)
+            wait(futures)
+            attempts = {}
+            for future in futures:
+                if isinstance(err := future.exception(), UnconfirmedIncrement):
+                    key, _ = assignments[err.client]
+                    field = f"writer_{err.client}" if contended else "count"
+                    attempts.setdefault(key, {})[field] = err.count
+            # Bound diagnostics across all independent keys as well as all
+            # readers. They cannot turn the original failure into a success.
+            deadline = time.monotonic() + 60
+            for key, expected in attempts.items():
+                report_unconfirmed_increments(readers, key, expected, deadline)
             raise
         data_finished = time.monotonic_ns()
         catalog_results = [future.result() for future in catalog_futures]
