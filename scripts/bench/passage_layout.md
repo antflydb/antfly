@@ -48,10 +48,48 @@ and snapshot range reads. They leave the original defaults unchanged.
 | Extra setting | Treatment |
 | --- | --- |
 | `ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1` | Use windows down to 1/16 density within the selected ordinal span, subject to the slot bound |
+| `ANTFLY_EXPERIMENT_ORDINAL_SCOPE=1` | Reuse positions across unrelated memtable writes when the pinned LSM view proves the index's ordinal key prefix is unaffected |
 | `ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1` | Allow the first successful lookup of at least 120 positions in one aligned 1,920-ordinal window to populate an empty slot. Keep normal probation for replacements, compact selections and sparse tails. Recheck vacancy at publication and charge the same optional page budget |
 | `ANTFLY_EXPERIMENT_ORDINAL_PARTIAL=1` | Gather missing positions from a partially valid window in batches of up to 256 and scatter back to request order |
 | `ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY=1` | Probe a second slot for an existing match or a vacant slot before replacing the preferred entry |
 | `ANTFLY_EXPERIMENT_ORDINAL_MIB=64` or `128` | Raise the shared mapping ceiling from 32 MiB when the manager admits the directory. Payloads are charged as they become resident |
+
+The scoped identity includes the full immutable run version, namespace,
+encoded index prefix and ordered IDs of every pinned memtable that has any
+entry under that prefix. One lower-bound probe per table includes point
+tombstones. A compaction or restore that replaces the run version still
+invalidates the identity. Backends without a prefix proof and oversized
+identities fall back to the whole snapshot proof or an uncached read.
+Every request still computes its own authorized selection.
+
+The `dense bulk-ingest populates primary ordinal windows through unrelated`
+test reads 4,096 IDs after each of five unrelated updates. With first fill
+enabled, it checks zero hits on the first read and 16,384 on the remaining
+four reads when scoped, versus zero hits across all five reads with the
+whole snapshot key. It also compares every returned ID. Run the companion
+update, deletion and retained reader checks with the same Zig checkout.
+
+```sh
+zig build lsm-backend-test -- --test-filter 'lifetime scratch ordinal prefix'
+```
+
+To compare filtered results across restart with the same durable index,
+run the Linux server fixture from the repository root with a stripped
+Linux binary and a local BusyBox 1.36 image.
+
+```sh
+python3 scripts/bench/passage_linked_owner.py zig/zig-out/bin/antfly \
+  --rows 16384 --polls 16 --owner-slabs --require-attribution \
+  --verify-restart --verify-ordinal-scope
+```
+
+Each of eight probes runs once without a filter and once per disjoint
+group. The projected group field allows the detached snapshot path. The
+fixture requires a nonzero mapping hit count before shutdown. After a
+clean restart with range reads disabled, it requires mapping lookups
+and zero cache hits. It checks all 24 ordered top tens and rejects any
+out-of-group ID. This is a synthetic predicate check. Tenant API keys
+and ingestion latency require the separate full qualification.
 
 The experimental `ANTFLY_EXPERIMENT_LSM_RELEASE_MIB` reduces the automatically
 sized LSM cache limit by up to 128 MiB while retaining the minimum. It leaves
