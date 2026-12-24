@@ -18393,6 +18393,120 @@ test "remote backup prefix deletion runs in parallel within its operation budget
     }
 }
 
+test "remote backup directories transfer and verify files in parallel" {
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        io: std.Io,
+        memory: object_storage.ObjectStorage,
+        mutex: std.Io.Mutex = .init,
+        active: std.atomic.Value(usize) = .init(0),
+        peak: std.atomic.Value(usize) = .init(0),
+        denied: ?[]const u8 = null,
+
+        fn enter(self: *@This(), key: []const u8) !void {
+            _ = self.peak.fetchMax(self.active.fetchAdd(1, .monotonic) + 1, .monotonic);
+            defer _ = self.active.fetchSub(1, .monotonic);
+            try self.io.sleep(.fromMilliseconds(5), .awake);
+            if (self.denied) |suffix| if (std.mem.endsWith(u8, key, suffix)) return error.AccessDenied;
+            try self.mutex.lock(self.io);
+        }
+
+        fn requestIo(raw: *anyopaque) ?std.Io {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.io;
+        }
+
+        fn bucketExists(_: *anyopaque, _: []const u8, _: object_storage.BucketOptions) !bool {
+            return true;
+        }
+
+        fn put(raw: *anyopaque, a: std.mem.Allocator, bucket: []const u8, key: []const u8, body: []const u8, opts: object_storage.PutOptions) !object_storage.PutResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.enter(key);
+            defer self.mutex.unlock(self.io);
+            return self.memory.vtable.put_object(self.memory.ptr, a, bucket, key, body, opts);
+        }
+
+        fn get(raw: *anyopaque, a: std.mem.Allocator, bucket: []const u8, key: []const u8, opts: object_storage.GetOptions) !object_storage.GetResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.enter(key);
+            defer self.mutex.unlock(self.io);
+            return self.memory.vtable.get_object(self.memory.ptr, a, bucket, key, opts);
+        }
+
+        fn list(raw: *anyopaque, a: std.mem.Allocator, bucket: []const u8, opts: object_storage.ListOptions) !object_storage.ListResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.memory.vtable.list_objects(self.memory.ptr, a, bucket, opts);
+        }
+    };
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "source/nested");
+    var expected = std.crypto.hash.sha2.Sha256.init(.{});
+    var name_buffer: [32]u8 = undefined;
+    var body_buffer: [32]u8 = undefined;
+    for (0..12) |index| {
+        // In key order, with an empty file among them.
+        const name = try std.fmt.bufPrint(&name_buffer, "nested/{d:0>2}", .{index});
+        const body = if (index == 4) "" else try std.fmt.bufPrint(&body_buffer, "body {d}", .{index});
+        var source = try tmp.dir.openDir(io, "source", .{});
+        defer source.close(io);
+        try source.writeFile(io, .{ .sub_path = name, .data = body });
+        hashArtifactBytes(&expected, name);
+        hashArtifactU64(&expected, body.len);
+        expected.update(body);
+    }
+
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var backing = memory.client();
+    try backing.makeBucket("bucket");
+    var vtable = backing.vtable.*;
+    vtable.supports_concurrent_requests = true;
+    vtable.request_io = Fake.requestIo;
+    vtable.bucket_exists = Fake.bucketExists;
+    vtable.put_object = Fake.put;
+    vtable.get_object = Fake.get;
+    vtable.list_objects = Fake.list;
+    var fake: Fake = .{ .io = io, .memory = backing };
+    var store = try RemoteBackupStore.initWithClient(alloc, .{ .allocator = alloc, .ptr = &fake, .vtable = &vtable }, "bucket", "backups");
+    defer store.deinit();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    const source_path = try std.fmt.allocPrint(alloc, "{s}/source", .{root});
+    defer alloc.free(source_path);
+    const restored_path = try std.fmt.allocPrint(alloc, "{s}/restored", .{root});
+    defer alloc.free(restored_path);
+
+    try store.uploadDirectoryRecursive(alloc, io, source_path, "snap", .none);
+    try std.testing.expect(fake.peak.swap(0, .monotonic) > 1);
+
+    var actual = std.crypto.hash.sha2.Sha256.init(.{});
+    const scan = try store.scanNativeArtifact(alloc, "backups/snap/", &actual, null);
+    try std.testing.expectEqual(12, scan.file_count);
+    try std.testing.expectEqualSlices(u8, &expected.finalResult(), &actual.finalResult());
+    try std.testing.expect(fake.peak.swap(0, .monotonic) > 1);
+
+    // Pages are smaller than the directory.
+    try store.downloadDirectoryRecursiveWithPageSizeAndCancellation(alloc, io, "snap", restored_path, 5, .none);
+    try std.testing.expect(fake.peak.load(.monotonic) > 1);
+    for (0..12) |index| {
+        const path = try std.fmt.allocPrint(alloc, "{s}/nested/{d:0>2}", .{ restored_path, index });
+        defer alloc.free(path);
+        const body = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(32));
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings(if (index == 4) "" else try std.fmt.bufPrint(&body_buffer, "body {d}", .{index}), body);
+    }
+
+    fake.denied = "nested/07";
+    try std.testing.expectError(error.AccessDenied, store.uploadDirectoryRecursive(alloc, io, source_path, "again", .none));
+    try std.testing.expectError(error.AccessDenied, store.scanNativeArtifact(alloc, "backups/snap/", &actual, null));
+    try std.testing.expectError(error.AccessDenied, store.downloadDirectoryRecursiveWithPageSizeAndCancellation(alloc, io, "snap", restored_path, 100, .none));
+}
+
 test "remote backup connection retains network io instead of filesystem io" {
     const alloc = std.testing.allocator;
     const json =

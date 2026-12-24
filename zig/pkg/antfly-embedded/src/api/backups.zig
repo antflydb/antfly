@@ -1161,33 +1161,63 @@ pub const RemoteBackupStore = struct {
 
     pub fn hashObjectVersion(
         self: *RemoteBackupStore,
-        alloc: std.mem.Allocator,
+        _: std.mem.Allocator,
         key: []const u8,
         size: u64,
         etag: []const u8,
         hasher: *std.crypto.hash.sha2.Sha256,
     ) !void {
-        var offset: u64 = 0;
-        while (offset < size) {
-            const wanted = @min(size - offset, backup_integrity_read_chunk_bytes);
-            var result = self.client.getObject(self.bucket, key, .{
-                .range = .{ .offset = offset, .length = wanted },
-                .if_match_etag = etag,
-                .skip_metadata_probe = true,
-                // Some object-storage gateways ignore Range. Keep every
-                // integrity-verification request bounded independently of
-                // provider behavior so a large artifact cannot be buffered.
-                .max_response_bytes = @intCast(wanted),
-            }) catch |err| switch (err) {
-                error.PreconditionFailed => return error.SourceFileChanged,
+        var tree: ObjectHasher = .{ .store = self, .hasher = hasher };
+        try tree.addObject(null, key, size, etag);
+        try tree.flush();
+    }
+
+    /// Hashes object bodies in the order they are added while fetching several
+    /// ranges at a time. Added strings must stay valid until `flush`.
+    const ObjectHasher = struct {
+        store: *RemoteBackupStore,
+        hasher: *std.crypto.hash.sha2.Sha256,
+        /// Also receives the bytes, to write a verified copy.
+        copy: ?struct { io: std.Io, file: std.Io.File } = null,
+        cancellation: ?object_storage.CancellationToken = null,
+        reads: [32]object_storage.ordered_reads.Read = undefined,
+        /// Hashed ahead of the read at the same position.
+        headers: [32]?Header = undefined,
+        len: usize = 0,
+
+        const Header = struct { path: []const u8, size: u64 };
+
+        fn addObject(self: *ObjectHasher, path: ?[]const u8, key: []const u8, size: u64, etag: []const u8) !void {
+            var header: ?Header = if (path) |value| .{ .path = value, .size = size } else null;
+            var offset: u64 = 0;
+            while (offset < size or header != null) {
+                if (self.len == self.reads.len) try self.flush();
+                const length = @min(size - offset, backup_integrity_read_chunk_bytes);
+                self.reads[self.len] = .{ .key = key, .etag = etag, .offset = offset, .length = length };
+                self.headers[self.len] = header;
+                self.len += 1;
+                header = null;
+                offset += length;
+            }
+        }
+
+        fn flush(self: *ObjectHasher) !void {
+            defer self.len = 0;
+            object_storage.ordered_reads.forEach(&self.store.client, self.store.bucket, self.reads[0..self.len], self.cancellation, self) catch |err| switch (err) {
+                error.PreconditionFailed, error.ShortObjectRead => return error.SourceFileChanged,
                 else => return err,
             };
-            defer result.deinit(alloc);
-            if (result.body.len != wanted) return error.SourceFileChanged;
-            hasher.update(result.body);
-            offset += wanted;
         }
-    }
+
+        pub fn consume(self: *ObjectHasher, index: usize, body: []const u8) !void {
+            if (self.headers[index]) |header| {
+                hashArtifactBytes(self.hasher, header.path);
+                hashArtifactU64(self.hasher, header.size);
+            }
+            self.hasher.update(body);
+            if (self.copy) |copy| try copy.file.writePositionalAll(copy.io, body, self.reads[index].offset);
+        }
+    };
 
     pub fn verifyPortableArtifactIntegrity(
         self: *RemoteBackupStore,
@@ -1271,6 +1301,9 @@ pub const RemoteBackupStore = struct {
                 .continuation_token = continuation_token,
             });
             defer listed.deinit(alloc);
+            var etags = std.heap.ArenaAllocator.init(alloc);
+            defer etags.deinit();
+            var bodies: ?ObjectHasher = if (hasher) |stream| .{ .store = self, .hasher = stream } else null;
 
             var previous_key: ?[]const u8 = previous_page_last_key;
             var page_last_key: ?[]const u8 = null;
@@ -1294,8 +1327,6 @@ pub const RemoteBackupStore = struct {
                     return error.BackupArtifactTooLarge;
 
                 if (hasher != null or identity_hasher != null) {
-                    var owned_etag: ?[]u8 = null;
-                    defer if (owned_etag) |value| alloc.free(value);
                     const etag = if (entry.etag) |value|
                         value
                     else blk: {
@@ -1303,31 +1334,22 @@ pub const RemoteBackupStore = struct {
                         defer metadata.deinit(alloc);
                         if (metadata.content_length != entry.size)
                             return error.SourceFileChanged;
-                        owned_etag = try alloc.dupe(
+                        break :blk try etags.allocator().dupe(
                             u8,
                             metadata.etag orelse
                                 return error.RestoreArtifactIdentityMissing,
                         );
-                        break :blk owned_etag.?;
                     };
                     if (identity_hasher) |identity| {
                         hashArtifactBytes(identity, relative_path);
                         hashArtifactU64(identity, entry.size);
                         hashArtifactBytes(identity, etag);
                     }
-                    if (hasher) |stream| {
-                        hashArtifactBytes(stream, relative_path);
-                        hashArtifactU64(stream, entry.size);
-                        try self.hashObjectVersion(
-                            alloc,
-                            entry.key,
-                            entry.size,
-                            etag,
-                            stream,
-                        );
-                    }
+                    if (bodies) |*stream|
+                        try stream.addObject(relative_path, entry.key, entry.size, etag);
                 }
             }
+            if (bodies) |*stream| try stream.flush();
 
             if (page_last_key) |value| {
                 const owned = try alloc.dupe(u8, value);
@@ -1442,31 +1464,15 @@ pub const RemoteBackupStore = struct {
         var destination = try fs_paths.createFilePortable(destination_io, destination_path, .{ .truncate = true });
         defer destination.close(destination_io);
 
-        const object_cancellation = object_storage.CancellationToken.fromCallback(
-            cancellation.ptr,
-            cancellation.is_cancelled_fn,
-        );
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        var offset: u64 = 0;
-        while (offset < expected_size) {
-            try cancellation.check();
-            const wanted = @min(expected_size - offset, backup_integrity_read_chunk_bytes);
-            var result = self.client.getObject(self.bucket, key, .{
-                .range = .{ .offset = offset, .length = wanted },
-                .if_match_etag = etag,
-                .skip_metadata_probe = true,
-                .max_response_bytes = @intCast(wanted),
-                .cancellation = object_cancellation,
-            }) catch |err| switch (err) {
-                error.PreconditionFailed => return error.SourceFileChanged,
-                else => return err,
-            };
-            defer result.deinit(alloc);
-            if (result.body.len != wanted) return error.SourceFileChanged;
-            hasher.update(result.body);
-            try destination.writePositionalAll(destination_io, result.body, offset);
-            offset += wanted;
-        }
+        var stream: ObjectHasher = .{
+            .store = self,
+            .hasher = &hasher,
+            .copy = .{ .io = destination_io, .file = destination },
+            .cancellation = objectCancellationToken(cancellation),
+        };
+        try stream.addObject(null, key, expected_size, etag);
+        try stream.flush();
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         hasher.final(&digest);
         const actual = std.fmt.bytesToHex(digest, .lower);
@@ -1528,6 +1534,14 @@ pub const RemoteBackupStore = struct {
         var walker = try src_dir.walk(alloc);
         defer walker.deinit();
 
+        var files: DirectoryTransfer = .{
+            .store = self,
+            .io = io,
+            .direction = .upload,
+            .cancellation = objectCancellationToken(cancellation),
+            .arena = .init(alloc),
+        };
+        defer files.arena.deinit();
         while (try walker.next(io)) |entry| {
             try cancellation.check();
             if (entry.kind != .file) {
@@ -1535,20 +1549,72 @@ pub const RemoteBackupStore = struct {
                 return error.UnsupportedBackupArtifact;
             }
 
-            const local_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ src_path, entry.path });
-            defer alloc.free(local_path);
-            const key_suffix = try joinPathAlloc(alloc, dest_suffix, entry.path);
-            defer alloc.free(key_suffix);
-            const key = try self.keyAlloc(alloc, key_suffix);
-            defer alloc.free(key);
-            var result = try self.client.putFileWithIo(io, self.bucket, key, local_path, .{
-                .content_type = "application/octet-stream",
-                .cancellation = objectCancellationToken(cancellation),
+            const stat = try entry.dir.statFile(io, entry.basename, .{});
+            const arena = try files.reserve(object_storage.transfer.uploadMemory(stat.size));
+            try files.pending.append(arena, .{
+                .path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ src_path, entry.path }),
+                .key = try self.keyAlloc(arena, try joinPathAlloc(arena, dest_suffix, entry.path)),
             });
-            defer result.deinit(alloc);
         }
+        try files.flush();
         try cancellation.check();
     }
+
+    /// Transfers the files of one directory, several at a time, within the
+    /// memory budget of a single large transfer.
+    const DirectoryTransfer = struct {
+        store: *RemoteBackupStore,
+        /// Owns only the local files.
+        io: std.Io,
+        direction: enum { upload, download },
+        cancellation: ?object_storage.CancellationToken,
+        /// Holds the pending files.
+        arena: std.heap.ArenaAllocator,
+        pending: std.ArrayList(File) = .empty,
+        memory: u64 = 0,
+
+        const File = struct { path: []const u8, key: []const u8, size: u64 = 0, etag: ?[]const u8 = null };
+        const max_pending = 256;
+
+        /// Makes room for a file that needs this much memory, and returns the
+        /// allocator for its entry.
+        fn reserve(self: *DirectoryTransfer, memory: u64) !std.mem.Allocator {
+            if (self.pending.items.len == max_pending or self.memory + memory > object_storage.transfer.memory_budget) try self.flush();
+            self.memory += memory;
+            return self.arena.allocator();
+        }
+
+        fn flush(self: *DirectoryTransfer) !void {
+            try object_storage.parallel.forEach(self, .{
+                .alloc = self.store.client.allocator,
+                .io = self.store.client.fanOutIo(),
+                .count = self.pending.items.len,
+                .cancellation = self.cancellation,
+            });
+            self.pending = .empty;
+            self.memory = 0;
+            _ = self.arena.reset(.retain_capacity);
+        }
+
+        pub fn run(self: *DirectoryTransfer, index: usize, _: []u8, cancellation: ?object_storage.CancellationToken) !void {
+            const file = self.pending.items[index];
+            const client = &self.store.client;
+            if (cancellation) |token| try token.check();
+            switch (self.direction) {
+                .upload => {
+                    var result = try client.putFileWithIo(self.io, self.store.bucket, file.key, file.path, .{
+                        .content_type = "application/octet-stream",
+                        .cancellation = cancellation,
+                    });
+                    result.deinit(client.allocator);
+                },
+                .download => if (file.etag) |etag|
+                    try client.getFileVersionWithIo(self.io, self.store.bucket, file.key, file.path, file.size, etag, cancellation)
+                else
+                    try client.getFileWithIo(self.io, self.store.bucket, file.key, file.path, .{ .cancellation = cancellation }),
+            }
+        }
+    };
 
     pub fn downloadDirectoryRecursive(self: *RemoteBackupStore, alloc: std.mem.Allocator, src_suffix: []const u8, dest_path: []const u8) !void {
         var io_impl = std.Io.Threaded.init(alloc, .{});
@@ -1613,6 +1679,14 @@ pub const RemoteBackupStore = struct {
             }
         }
 
+        var files: DirectoryTransfer = .{
+            .store = self,
+            .io = destination_io,
+            .direction = .download,
+            .cancellation = object_cancellation,
+            .arena = .init(alloc),
+        };
+        defer files.arena.deinit();
         var found = false;
         var continuation_token: ?[]u8 = null;
         defer if (continuation_token) |token| alloc.free(token);
@@ -1636,13 +1710,17 @@ pub const RemoteBackupStore = struct {
                 const rel = entry.key[key_prefix.len..];
                 if (rel.len == 0) continue;
                 try validateArtifactRelativePath(rel);
-                const dest_file = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dest_path, rel });
-                defer alloc.free(dest_file);
-                try self.client.getFileWithIo(destination_io, self.bucket, entry.key, dest_file, .{
-                    .cancellation = object_cancellation,
+                const arena = try files.reserve(object_storage.transfer.downloadMemory(entry.size));
+                try files.pending.append(arena, .{
+                    .path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dest_path, rel }),
+                    .key = entry.key,
+                    .size = entry.size,
+                    .etag = entry.etag,
                 });
                 found = true;
             }
+            // Pending files borrow from this page.
+            try files.flush();
 
             if (continuation_token != null and next_token != null and std.mem.eql(u8, continuation_token.?, next_token.?)) {
                 return error.InvalidContinuationToken;

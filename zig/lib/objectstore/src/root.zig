@@ -96,7 +96,9 @@ test "objectstore module compiles" {
     _ = gcs;
     _ = azure;
     _ = azure.auth;
+    _ = ordered_reads;
     _ = parallel;
+    _ = transfer;
     _ = s3_compat;
     _ = scripted_fault;
     _ = wasm_host;
@@ -140,7 +142,9 @@ test "objectstore module compiles" {
 }
 
 /// Bounded fan-out for independent requests to one provider.
+pub const ordered_reads = @import("ordered_reads.zig");
 pub const parallel = @import("parallel.zig");
+pub const transfer = @import("transfer.zig");
 
 /// Shared strict HTTP/provider timestamp parsing.
 pub const retention_time = @import("retention_time.zig");

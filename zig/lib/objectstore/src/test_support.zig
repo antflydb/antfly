@@ -59,6 +59,8 @@ pub const UploadServer = struct {
     peak: std.atomic.Value(usize) = .init(0),
     parts: std.atomic.Value(usize) = .init(0),
     part_bytes: std.atomic.Value(u64) = .init(0),
+    /// Counts every request that reads an object or its metadata.
+    reads: std.atomic.Value(usize) = .init(0),
     aborted: std.atomic.Value(bool) = .init(false),
     committed: [8192]u8 = undefined,
     committed_len: usize = 0,
@@ -103,10 +105,34 @@ pub const UploadServer = struct {
         const target = target_buffer[0..line.len];
         @memcpy(target, line);
         var length: usize = 0;
+        var range: ?[2]u64 = null;
         while (true) {
             const header = try reader.takeDelimiterInclusive('\n');
             if (header.len == 2) break;
+            if (std.ascii.startsWithIgnoreCase(header, "range:")) {
+                var bounds = std.mem.splitScalar(u8, std.mem.trim(u8, header[std.mem.indexOfScalar(u8, header, '=').? + 1 ..], " \r\n"), '-');
+                range = .{ try std.fmt.parseInt(u64, bounds.next().?, 10), try std.fmt.parseInt(u64, bounds.next().?, 10) };
+            }
             if (std.ascii.startsWithIgnoreCase(header, "content-length:")) length = try std.fmt.parseInt(usize, std.mem.trim(u8, header[15..], " \r\n"), 10);
+        }
+        if (std.mem.startsWith(u8, target, "GET ")) {
+            _ = self.reads.fetchAdd(1, .monotonic);
+            _ = self.peak.fetchMax(self.active.fetchAdd(1, .monotonic) + 1, .monotonic);
+            defer _ = self.active.fetchSub(1, .monotonic);
+            if (self.await_overlap) for (0..5000) |_| {
+                if (self.peak.load(.monotonic) > 1) break;
+                try self.io.sleep(.fromMilliseconds(2), .awake);
+            };
+            // Every MiB of the object repeats its own index.
+            const first, const last = range orelse return error.MissingRange;
+            try writer.print("HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Length: {d}\r\n\r\n", .{last - first + 1});
+            var at = first;
+            while (at <= last) {
+                const count = @min(last + 1 - at, (at / (1 << 20) + 1) * (1 << 20) - at);
+                try writer.splatByteAll(@intCast(at >> 20), @intCast(count));
+                at += count;
+            }
+            return writer.flush();
         }
         const number = if (std.mem.indexOf(u8, target, "partNumber=")) |at| blk: {
             const digits = target[at + 11 ..];

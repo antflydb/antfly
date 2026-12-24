@@ -43,7 +43,7 @@ const control_response_limit = 1024 * 1024;
 const listing_response_limit = 64 * 1024 * 1024;
 const max_list_results: u32 = 5000;
 
-const block_upload_threshold: u64 = 64 * 1024 * 1024;
+const block_upload_threshold: u64 = transfer.upload_part_bytes;
 const min_block_bytes: u64 = 16 * 1024 * 1024;
 const max_block_bytes: u64 = 4000 * 1024 * 1024;
 const block_alignment: u64 = 1024 * 1024;
@@ -1068,9 +1068,16 @@ pub const Client = struct {
         return retention_time.providerDateUpperBound(response.server_date orelse return null);
     }
 
+    fn erasedRequestIo(raw: *anyopaque) ?std.Io {
+        const self: *Client = @ptrCast(@alignCast(raw));
+        const transport = self.owned_httpx orelse return null;
+        return transport.client.io;
+    }
+
     const parallel_vtable: client_mod.Client.VTable = blk: {
         var result = vtable;
         result.supports_concurrent_requests = true;
+        result.request_io = erasedRequestIo;
         break :blk result;
     };
     // Object-version inventory is deliberately unsupported: Azure refuses to

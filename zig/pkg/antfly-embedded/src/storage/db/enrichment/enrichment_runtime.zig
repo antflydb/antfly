@@ -12818,7 +12818,7 @@ fn workerStep(runtime: *EnrichmentRuntime) ?u64 {
         runtime.mutex.unlock(io);
         const refreshed = refreshReplayAuthority(runtime, cut, null, .status) catch |err| {
             const backoff_ms: u64 = if (err == RuntimeError.EnrichmentRetryInProgress) 1_000 else parked_authority_check_ms;
-            return if (retry_at_ms) |at| @min(backoff_ms, at -| runtime.clock.nowRealtimeMs()) else backoff_ms;
+            return idleWakeMs(runtime, if (retry_at_ms) |at| @min(backoff_ms, at -| runtime.clock.nowRealtimeMs()) else backoff_ms);
         };
         if (refreshed.reconciled) return 0;
         runtime.mutex.lockUncancelable(io);
@@ -12839,7 +12839,7 @@ fn workerStep(runtime: *EnrichmentRuntime) ?u64 {
     runtime.mutex.unlock(io);
     // Bound scheduler wakeups, never the persisted request deadline. This
     // also keeps overflow-sized Retry-After values out of duration casts.
-    if (delay > 0) return @min(delay, transient_worker_retry_max_sleep_ms);
+    if (delay > 0) return idleWakeMs(runtime, @min(delay, transient_worker_retry_max_sleep_ms));
     runForegroundCatchUpPass(runtime, io, target) catch |err| {
         if (err == error.EnrichmentReplayAuthorityBusy) return authority_retry_max_ms;
     };

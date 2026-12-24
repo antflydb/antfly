@@ -704,6 +704,15 @@ pub const Client = struct {
         };
     }
 
+    /// Bound the next operation of a client kept across operations. Requires a
+    /// client from `initWithHttpContext` with no request in flight.
+    pub fn rearm(self: *Client, timeout_ms: u64, _: ?u64, body_allocator: ?Allocator) void {
+        const transport = self.owned_context_httpx.?;
+        transport.timeout_ms = timeout_ms;
+        transport.started_at = std.Io.Timestamp.now(transport.io, .awake);
+        transport.client.config.http1_response_body_allocator = body_allocator;
+    }
+
     pub fn initWithRequestFn(
         alloc: Allocator,
         cfg: Config,
@@ -1450,9 +1459,15 @@ pub const Client = struct {
         return self.providerTime(alloc, bucket, token);
     }
 
+    fn erasedRequestIo(raw: *anyopaque) ?std.Io {
+        const self: *Client = @ptrCast(@alignCast(raw));
+        return self.operationIo();
+    }
+
     const parallel_vtable: client_mod.Client.VTable = blk: {
         var result = vtable;
         result.supports_concurrent_requests = true;
+        result.request_io = erasedRequestIo;
         break :blk result;
     };
     const vtable: client_mod.Client.VTable = .{

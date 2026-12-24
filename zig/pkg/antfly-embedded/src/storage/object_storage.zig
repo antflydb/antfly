@@ -49,7 +49,9 @@ pub const MemoryObjectStorage = objectstore.MemoryClient;
 pub const S3 = objectstore.S3;
 pub const Gcs = objectstore.Gcs;
 pub const Azure = objectstore.Azure;
+pub const ordered_reads = objectstore.ordered_reads;
 pub const parallel = objectstore.parallel;
+pub const transfer = objectstore.transfer;
 
 /// Thin wrapper for host-provided object storage callbacks.
 /// Hosts can provide an object-oriented blob implementation without exposing

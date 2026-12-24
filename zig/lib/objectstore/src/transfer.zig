@@ -22,12 +22,41 @@ const types = @import("types.zig");
 const cancellable_file_read_chunk_bytes: usize = 1024 * 1024;
 const failed_upload_cleanup_timeout_ns: i96 = 2 * std.time.ns_per_s;
 
-/// Buffer memory one file upload may hold, unless a single part needs more.
-const upload_buffer_budget: u64 = 64 * 1024 * 1024;
+/// Buffer memory one transfer may hold, unless a single part needs more. A
+/// directory transfer shares it among all of its files.
+pub const memory_budget: u64 = 64 * 1024 * 1024;
+/// Smallest part of a multi-part upload. Smaller files are sent as one request.
+pub const upload_part_bytes: u64 = 16 * 1024 * 1024;
+/// Largest range of a file download.
+pub const download_part_bytes: u64 = 8 * 1024 * 1024;
+
+/// Buffer memory that uploading a file of this size holds at most.
+pub fn uploadMemory(size: u64) u64 {
+    return fileMemory(size, upload_part_bytes);
+}
+
+/// Buffer memory that downloading a file of this size holds at most.
+pub fn downloadMemory(size: u64) u64 {
+    return fileMemory(size, download_part_bytes);
+}
+
+fn fileMemory(size: u64, part_bytes: u64) u64 {
+    if (size <= part_bytes) return size;
+    if (size >= memory_budget) return memory_budget;
+    return std.mem.alignForward(u64, size, part_bytes);
+}
+
+test "file memory counts whole parts within the budget" {
+    const mib = 1024 * 1024;
+    try std.testing.expectEqual(@as(u64, 5), uploadMemory(5));
+    try std.testing.expectEqual(@as(u64, 32 * mib), uploadMemory(17 * mib));
+    try std.testing.expectEqual(@as(u64, 24 * mib), downloadMemory(17 * mib));
+    try std.testing.expectEqual(memory_budget, uploadMemory(std.math.maxInt(u64)));
+}
 
 /// How many parts of this size one upload may hold in memory at a time.
 pub fn partWorkers(part_bytes: u64) usize {
-    return @intCast(std.math.clamp(upload_buffer_budget / part_bytes, 1, parallel.max_workers));
+    return @intCast(std.math.clamp(memory_budget / part_bytes, 1, parallel.max_workers));
 }
 
 test "part concurrency keeps upload buffers within budget" {
