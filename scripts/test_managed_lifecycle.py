@@ -1999,9 +1999,11 @@ def test_checkpoint_publication_rechecks_locked_directory(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("operation", ["migrate", "rotate", "recover", "retire"])
-@pytest.mark.parametrize("change", ["rollback", "authority"])
+@pytest.mark.parametrize(
+    "change", ["rollback", "authority", "late_authority", "replace"]
+)
 def test_terminal_retry_binds_live_verification_to_checkpoint(
-    tmp_path, operation, change
+    tmp_path, operation, change, monkeypatch
 ):
     from recovery import lifecycle
 
@@ -2064,13 +2066,29 @@ def test_terminal_retry_binds_live_verification_to_checkpoint(
 
     table.key_dependencies.side_effect = inspect
 
+    load = lifecycle._load
+    revoked = False
+
+    def read_receipt(*args, **kwargs):
+        nonlocal revoked
+        receipt = load(*args, **kwargs)
+        if table.key_dependencies.called:
+            if change == "replace":
+                path.rename(tmp_path / "old")
+                publish(complete)
+            elif change == "late_authority":
+                revoked = True
+        return receipt
+
+    monkeypatch.setattr(lifecycle, "_load", read_receipt)
+
     def check():
-        if change == "authority" and table.key_dependencies.called:
+        if revoked or (change == "authority" and table.key_dependencies.called):
             raise ValueError("authority changed")
 
     with pytest.raises(
         ValueError,
-        match="checkpoint changed" if change == "rollback" else "authority changed",
+        match="authority changed" if "authority" in change else "checkpoint changed",
     ):
         advance(db, plan, path, operator_secret=secret, check_current=check)
     db.migrate_plaintext_table.assert_not_called()
@@ -2098,6 +2116,47 @@ def test_fleet_verification_never_starts_missing_operation(tmp_path, phase):
             db, plan, path, operator_secret=secrets.token_bytes(32), verify_phase=phase
         )
     assert not path.exists() and not db.mock_calls
+
+
+def test_retirement_rechecks_authority_after_reading_unlink_intent(
+    tmp_path, monkeypatch
+):
+    from recovery import lifecycle
+
+    db = Mock()
+    table = db.protected_table.return_value
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="cc" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "receipt"
+    monkeypatch.setattr(lifecycle, "_predecessor_presence", lambda *_: "file")
+    assert advance(db, plan, path, operator_secret=secret)["phase"] == "verified"
+    load = lifecycle._load
+    revoked = False
+
+    def read_receipt(*args, **kwargs):
+        nonlocal revoked
+        receipt = load(*args, **kwargs)
+        if receipt["phase"] == "reclaiming":
+            revoked = True
+        return receipt
+
+    def check():
+        if revoked:
+            raise ValueError("authority changed")
+
+    monkeypatch.setattr(lifecycle, "_load", read_receipt)
+    with pytest.raises(ValueError, match="authority changed"):
+        advance(
+            db, plan, path, operator_secret=secret, reclaim=True, check_current=check
+        )
+    table.reclaim_retired_file.assert_not_called()
+    assert json.loads(path.read_text())["phase"] == "reclaiming"
 
 
 @pytest.mark.parametrize("boundary", ["authenticate", "approval", "reclaim"])

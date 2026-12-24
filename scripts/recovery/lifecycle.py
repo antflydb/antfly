@@ -858,6 +858,14 @@ def advance(
             check()
             return saved
 
+        def confirm_checkpoint(expected, message):
+            check()
+            current = _load(path, operator_secret, initial)
+            _require(current == expected, message)
+            # The receipt read can block. Bind the result to the same file
+            # generation and live operator authority on both sides of it.
+            check()
+
         def confirm_intent(presence):
             check()
             if before_reclaim is not None:
@@ -868,19 +876,14 @@ def advance(
                 _predecessor_presence(table, plan, operator_secret) == presence,
                 "predecessor changed before reclaim",
             )
-            check()
-            intent = _load(path, operator_secret, initial)
-            _require(
-                intent == dict(state, phase="reclaiming"), "reclaim intent changed"
+            confirm_checkpoint(
+                dict(state, phase="reclaiming"), "reclaim intent changed"
             )
 
         def confirm_terminal():
             # Live verification may outlast a mount or authority change.
             # Do not return a completed receipt for a replaced checkpoint.
-            check()
-            _check_directory(path, directory)
-            current = _load(path, operator_secret, initial)
-            _require(current == state, "terminal lifecycle checkpoint changed")
+            confirm_checkpoint(state, "terminal lifecycle checkpoint changed")
             return state
 
         if state["phase"] == "cancelled":
