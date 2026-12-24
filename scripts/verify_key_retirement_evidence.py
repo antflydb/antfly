@@ -31,6 +31,7 @@ the location specified in the independently pinned destruction registry.
 To reconcile individual disk images on a version 3 or later local scope, pin
 replica_envelopes and replica_envelopes_sha256. Include every surviving
 directory.key in the independent register, including historical copies.
+Each registered mount path must be unique across all local inventories.
 For stopped-voter rotation, use a dedicated local scope with voter_rotations,
 key_dependency_version 1 and fleet-wide require_audit_pins. Pin both the
 approved plan and final completion document for every rotated voter.
@@ -125,7 +126,7 @@ from recovery.manifest_trust import match_trust, policy_binding
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.replica_roster import LiveReplicaOwners
-from recovery.replica_envelopes import EnvelopeRegister
+from recovery.replica_envelopes import EnvelopeRegister, conflicting_mounts
 from recovery.replica_directories import live_table_root
 from recovery.envelope_rotation import (
     VOTER_CONTROL_FAMILIES,
@@ -1086,6 +1087,11 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
     ):
         results[scope_id].update(
             status=UNVERIFIED, reason="conflicting fleet voter rotations"
+        )
+    for scope_id in conflicting_mounts(reports):
+        results[scope_id].update(
+            status=UNVERIFIED,
+            reason="registered replica mount claimed by multiple scopes",
         )
     for scope_id in conflicting_table_siblings(reports):
         results[scope_id].update(

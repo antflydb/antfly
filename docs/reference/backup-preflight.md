@@ -1232,7 +1232,10 @@ register path and `replica_envelopes_sha256` to the approved digest in
 the corresponding local scope of a version 3 or later retirement plan.
 The verifier checks every surviving directory envelope against the register
 and checks its use against `voter_recovery.retained_directories`. A plan
-without voter recovery can register only retained copies. Keep destruction
+without voter recovery can register only retained copies. Each registered
+mount path must belong to a single local scope, even if another scope has
+no register. A separate retained copy may have the same digest. Path checks
+alone cannot establish that two mounts use independent disks. Keep destruction
 receipts for removed copies separately. A mismatch prevents clearance and
 manifest publication. When the register is omitted, the verifier cannot
 prove coverage of images absent from both the inventory and its audit.

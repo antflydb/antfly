@@ -216,6 +216,34 @@ def test_pinned_gcs_media_checks_returned_revision_before_streaming(
     connection.close.assert_called_once()
 
 
+@pytest.mark.parametrize("compute", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+def test_google_reader_rechecks_inventory_during_adc(
+    tmp_path, monkeypatch, compute, failed
+):
+    from recovery.authority import pin_file
+
+    source = tmp_path / "inventory"
+    source.write_bytes(b"approved")
+
+    def acquire(*, timeout):
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(source.read_bytes())
+        replacement.replace(source)
+        if failed:
+            raise OSError("credential helper unavailable")
+        return "fixture"
+
+    monkeypatch.setattr(gcp, "access_token", acquire)
+    client = Mock()
+    monkeypatch.setattr(gcp, "metadata_client", client)
+    with pytest.raises(gcs.VerificationError, match="inventory changed"):
+        gcp.GoogleReader(
+            gcp.time.monotonic() + 30, sources=pin_file(source), compute=compute
+        )
+    client.assert_not_called()
+
+
 @pytest.mark.parametrize("boundary", ["before", "headers", "stream", "error", "close"])
 def test_gcs_media_fences_inventory_across_download(tmp_path, monkeypatch, boundary):
     from recovery.authority import pin_file

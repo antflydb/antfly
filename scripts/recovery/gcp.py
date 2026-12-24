@@ -122,7 +122,9 @@ class GoogleReader:
         self.deadline = deadline
         self.sources = tuple(sources)
         self.compute = compute
-        self._token = access_token(timeout=min(60, self.remaining()))
+        with inventory_call(self.sources):
+            self._token = access_token(timeout=min(60, remaining_seconds(deadline)))
+        remaining_seconds(deadline)
         self._get = metadata_client(self._token, compute=compute)
 
     def remaining(self):

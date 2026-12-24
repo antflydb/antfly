@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
@@ -36,6 +37,30 @@ def add_arguments(parser):
         metavar=("REGISTER", "SHA256"),
         help="require the exact independently approved live and retained envelope set",
     )
+
+
+def conflicting_mounts(reports):
+    """Each registered recovery mount must represent one physical copy fleet-wide."""
+
+    def mounts(entry, scan):
+        # Compare inventory locations lexically without opening remote mounts.
+        for path in scan.directory_paths.values():
+            yield os.path.abspath(entry["inventory"].parent / path)
+
+    registered = {
+        mounted: scope
+        for scope, (entry, _, scan) in reports.items()
+        if "replica_envelopes" in entry
+        for mounted in mounts(entry, scan)
+    }
+    conflicts = set()
+    if registered:
+        # Include claims by scopes that did not supply a register of their own.
+        for scope, (entry, _, scan) in reports.items():
+            for mounted in mounts(entry, scan):
+                if mounted in registered and registered[mounted] != scope:
+                    conflicts.update((registered[mounted], scope))
+    return conflicts
 
 
 class EnvelopeRegister:

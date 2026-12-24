@@ -14749,3 +14749,57 @@ def test_retained_only_replica_register(inventories, tmp_path, fault):
     if fault == "second_copy":
         assert any(row["dependencies"] for row in result["fleet"]["keys"])
         assert "dependency_manifest" not in result
+
+
+@pytest.mark.parametrize("shared_mount", [False, True])
+@pytest.mark.parametrize("register_live", [False, True])
+def test_registered_replica_cannot_double_count_live_mount(
+    voter_plan, shared_mount, register_live
+):
+    plan, reports, _, path, publish, now = voter_plan
+    directory = "replica/1" if shared_mount else "archived"
+    offline = _add_offline_scope(voter_plan, directory=directory, owner="node-1")
+    plan["voter_recovery"]["retained_directories"]["offline"] = ["live-1"]
+    scope = next(s for s in plan["scopes"] if s["id"] == "offline")
+    inventory = path.parent / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    # A retained image can legitimately contain the exact same bytes.
+    live = reports["local"]["copies"][1]
+    offline["copies"] = [deepcopy(live)]
+    item = document["copies"][0]
+    item["sha256"] = live["expected_sha256"]
+    inventory.write_text(json.dumps(document))
+    scope["inventory_sha256"] = offline["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    for entry in plan["scopes"]:
+        if entry["id"] != "offline" and not (register_live and entry["id"] == "local"):
+            continue
+        copies = json.loads((path.parent / entry["inventory"]).read_bytes())["copies"]
+        retained = plan["voter_recovery"]["retained_directories"][entry["id"]]
+        rows = {
+            str(path.parent / copy["path"]): dict(
+                owner=copy["owner"],
+                sha256=copy["sha256"],
+                use="retained" if copy["ref"] in retained else "live",
+            )
+            for copy in copies
+        }
+        register = path.parent / f"{entry['id']}-register.json"
+        register.write_text(json.dumps(dict(version=1, envelopes=rows)))
+        entry.update(
+            replica_envelopes=register.name,
+            replica_envelopes_sha256=hashlib.sha256(register.read_bytes()).hexdigest(),
+        )
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if shared_mount:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+        assert {
+            row["id"]
+            for row in result["scopes"]
+            if row.get("reason")
+            == "registered replica mount claimed by multiple scopes"
+        } == {"local", "offline"}
+    else:
+        assert result["status"] == evidence.CLEAR, result
