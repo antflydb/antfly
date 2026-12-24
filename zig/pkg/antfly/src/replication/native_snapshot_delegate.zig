@@ -32,4 +32,5 @@ pub const Delegate = struct {
     ptr: *anyopaque,
     capture: *const fn (*anyopaque, u64, u64) anyerror!*anyopaque,
     install: *const fn (*anyopaque, std.mem.Allocator, *anyopaque, u64, u64, []const u8) anyerror!void,
+    install_quepaxa: ?*const fn (*anyopaque, std.mem.Allocator, *anyopaque, u64, u64, []const u8) anyerror!void = null,
 };

@@ -69,6 +69,9 @@ export fn routed_batch_test_provider(out: *@import("api/internal_group_operation
     const Fixture = struct {
         fn write(ptr: *anyopaque, _: std.mem.Allocator, authority: @import("api/internal_group_operations.zig").RoutedBatchAuthority, group_id: u64, table: []const u8, request: @import("antfly_source_root").antfly_sources.selected_db.types.BatchRequest, forwarding: @import("api/internal_batch_forwarding.zig").Context, context: @import("antfly_local_sources").api_operation.RequestContext) !?void {
             try context.ensureActive();
+            const deadline = context.deadline_ns orelse return error.InvalidArgument;
+            if (context.deadline_io != null or deadline > @import("antfly_platform").time.monotonicNs() +| 123 * std.time.ns_per_ms)
+                return error.InvalidArgument;
             try check(ptr, 42);
             if (authority != .transaction or !std.mem.eql(u8, table, "rows") or request.writes.len != 1 or
                 !std.mem.eql(u8, request.writes[0].key, "key") or !std.mem.eql(u8, request.writes[0].value, "{\"id\":1}") or forwarding.remaining_ms != 123) return error.InvalidArgument;
@@ -78,8 +81,8 @@ export fn routed_batch_test_provider(out: *@import("api/internal_group_operation
     out.* = .{ .ptr = failure, .write_fn = Fixture.write };
 }
 
-export fn raft_batcher_test_provider(out: *@import("api/table_writes.zig").RaftBatcher, failure: *errors.Status) callconv(.c) void {
-    const Batcher = @import("api/table_writes.zig").RaftBatcher;
+export fn replicated_batcher_test_provider(out: *@import("api/table_writes.zig").ReplicatedBatcher, failure: *errors.Status) callconv(.c) void {
+    const Batcher = @import("api/table_writes.zig").ReplicatedBatcher;
     const Types = antfly_sources.selected_db.types;
     const Fixture = struct {
         fn batch(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: Types.BatchRequest) !void {
@@ -108,6 +111,7 @@ export fn raft_batcher_test_provider(out: *@import("api/table_writes.zig").RaftB
         .batch_group = Fixture.batch,
         .batch_group_with_cancellation = Fixture.batchCancel,
         .batch_group_routed_with_cancellation = Fixture.batchRouted,
+        .batch_group_participant = Fixture.batchRouted,
         .batch_group_local = Fixture.batch,
         .batch_group_local_with_cancellation = Fixture.batchCancel,
         .batch_group_local_with_pre_decision_context = Fixture.batchContext,

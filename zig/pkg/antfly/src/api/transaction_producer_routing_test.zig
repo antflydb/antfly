@@ -39,6 +39,9 @@ pub fn run(a: std.mem.Allocator) !void {
             try std.testing.expect(input.completion_legacy_producer);
             return {};
         }
+        fn fresh(ptr: *anyopaque, alloc: std.mem.Allocator, _: types.TxnId, _: u64, tables: []const contract.TableCommitRequest, level: types.SyncLevel, _: types.CancellationToken) !?contract.CommitOutcome {
+            return commit(ptr, alloc, tables, level);
+        }
         fn commit(ptr: *anyopaque, _: std.mem.Allocator, tables: []const contract.TableCommitRequest, _: types.SyncLevel) !?contract.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
@@ -72,6 +75,17 @@ pub fn run(a: std.mem.Allocator) !void {
     try std.testing.expect(try source.commitBatch(a, &.{old}, .write) == null);
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
     fake.expected = .legacy_cdc;
+    var fresh: Source = .{ .ptr = &fake, .vtable = &.{ .batch = Fake.batch, .commit_transaction_with_fresh_id = Fake.fresh } };
+    const prior = fake.calls;
+    try std.testing.expectError(error.ChangefeedCapabilityUnsupported, fresh.commitTransactionAttempt(a, @splat(1), 10, &request, .write, true, .none));
+    fresh.supports_transaction_producers = true;
+    try std.testing.expectError(error.SourceTransactionIdentityConflict, fresh.commitTransactionAttempt(a, @splat(1), 10, &.{ request[0], old }, .write, true, .none));
+    try std.testing.expectEqual(prior, fake.calls);
+    try std.testing.expectError(error.ChangefeedCapabilityUnsupported, fresh.commitTransactionAttempt(a, @splat(1), 10, &request, .write, true, .none));
+    try std.testing.expectEqual(prior + 1, fake.calls);
+    fake.accepted = true;
+    try std.testing.expect((try fresh.commitTransactionAttempt(a, @splat(1), 10, &request, .write, true, .none)).? == .committed);
+    try std.testing.expectEqual(prior + 2, fake.calls);
     var phases: Source = .{ .ptr = &fake, .vtable = &.{ .batch = Fake.batch, .txn_begin_group_local_with_pre_decision_context = Fake.begin, .txn_prepare_group_local = Fake.prepare } };
     const before = fake.calls;
     try std.testing.expectError(error.ChangefeedCapabilityUnsupported, phases.txnBeginGroupLocalWithPreDecisionContext(a, 1, "docs", @splat(1), 10, 1, true, &.{"participant"}, .{ .source_producer = .legacy_cdc }));

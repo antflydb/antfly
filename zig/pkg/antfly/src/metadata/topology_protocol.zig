@@ -428,8 +428,53 @@ pub const quepaxa_split_cutover_version: u16 = 279;
 pub const quepaxa_split_successor_cutover_version: u16 = 280;
 /// Online merge catalog mutations may carry a committed QuePaxa worker token.
 pub const quepaxa_online_merge_work_version: u16 = 281;
+/// Decode initial restore placement and enrollment for a five-voter QuePaxa shard.
+pub const quepaxa_five_voter_restore_version: u16 = 282;
+/// Five-voter split placement and cutover certificates.
+pub const quepaxa_five_voter_split_version: u16 = 283;
+/// A catalog worker can drive five-voter replacement and recover its reservation.
+pub const quepaxa_five_voter_successor_version: u16 = 284;
+/// QuePaxa metadata can place a reserved restore shard on Raft voters.
+pub const quepaxa_raft_restore_placement_version: u16 = 285;
+pub const quepaxa_graph_registry_version: u16 = 286;
+pub const quepaxa_unpublished_fk_cancel_version: u16 = 287;
+/// Binds public graph request identities and retains outcomes after handoff.
+pub const graph_request_receipt_version: u16 = 288;
+/// A retired DAG can reject a shard-reserved request before catalog admission.
+pub const graph_unadmitted_abort_version: u16 = 289;
+/// QuePaxa metadata can place hidden initial foreign-key owners on Raft.
+pub const quepaxa_raft_fk_placement_version: u16 = 290;
+/// Schema-owner receipts can bind a signed QuePaxa configuration and prefix.
+pub const quepaxa_schema_prefix_version: u16 = 291;
+pub const quepaxa_schema_replay_version: u16 = 292;
+/// Index publication receipts retain a root-signed QuePaxa completed prefix.
+pub const quepaxa_index_receipt_version: u16 = 293;
+/// Authenticate the completed QuePaxa prefix on source, target and consumption proofs.
+pub const quepaxa_index_delivery_version: u16 = 294;
+pub const fenced_fk_generation_version: u16 = 295;
+pub const native_schema_migration_version: u16 = 296;
+pub const native_fk_loss_version: u16 = 297;
+pub const native_initial_fk_receipt_version: u16 = 298;
+pub const native_initial_fk_cancel_version: u16 = 299;
+pub const native_initial_fk_adoption_version: u16 = 300;
+pub const native_initial_fk_provision_recovery_version: u16 = 301;
+pub const native_initial_fk_forward_recovery_version: u16 = 302;
+pub const native_initial_fk_image_replacement_version: u16 = 303;
+pub const store_root_replacement_version: u16 = 304;
+/// Online merge state carries a durable active DAG authority enrollment.
+pub const dag_merge_enrollment_version: u16 = 305;
+pub const dag_merge_external_authority_version: u16 = 306;
+pub const dag_merge_handoff_cutover_version: u16 = 307;
+pub const dag_merge_producer_progress_version: u16 = 308;
+pub const dag_donor_merge_admission_version: u16 = 309;
+pub const quepaxa_logical_publication_version: u16 = 310;
+pub const replicated_subscription_version: u16 = 311;
+pub const subscription_credential_issuer_version: u16 = 312;
+pub const graph_history_completion_version: u16 = 313;
+/// Retrying a relational retirement changes its catalog compare generation.
+pub const relational_retirement_retry_version: u16 = 314;
 /// Durable tenant writer barriers in row-policy definitions.
-pub const tenant_writer_version: u16 = 282;
+pub const tenant_writer_version: u16 = relational_retirement_retry_version + 1;
 /// Catalog changes take the index of the Raft entry that produced them.
 /// All metadata voters must agree before a later command can use that fence.
 pub const entry_catalog_revision_version: u16 = tenant_writer_version + 1;

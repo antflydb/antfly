@@ -24,6 +24,7 @@ const http = @import("../common/http/mod.zig");
 const time = @import("antfly_platform").time;
 
 pub const Client = struct {
+    io: std.Io,
     executor: http.RequestExecutor,
     service: auth.Config,
     setting_secret: []const u8,
@@ -34,28 +35,44 @@ pub const Client = struct {
         const body = try std.json.Stringify.valueAlloc(a, command, .{});
         const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
         const grant = try authority.sign(a, self.setting_secret, self.setting_issuer, .admin, body, now);
+        const copying = command.action == .prepare_learner or command.action == .copy_learner;
         var response = try auth.executeRequest(a, self.executor, .{
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
             .headers = &.{
                 .{ .name = authority.header_name, .value = grant },
-                .{ .name = "X-Antfly-Timeout-Ms", .value = "5000" },
+                .{ .name = "X-Antfly-Timeout-Ms", .value = if (copying) "30000" else "5000" },
             },
-            .timeout_ms = 5000,
+            .timeout_ms = if (copying) 30_000 else 5_000,
             .max_response_bytes = control.max_request_bytes,
             .body = body,
         }, self.service);
         defer response.deinit(a);
+        if (response.status == 503 and std.mem.eql(u8, response.body, "TransitionDestinationProvisioningBusy"))
+            return error.TransitionDestinationProvisioningBusy;
         if (response.status != 200) return error.SuccessorControlUnavailable;
         return std.json.parseFromSliceLeaky(T, a, response.body, .{});
     }
 
     fn attempt(self: Client, comptime T: type, a: std.mem.Allocator, endpoint: []const u8, path: []const u8, command: control.Command) !?T {
-        return self.execute(T, a, endpoint, path, command) catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory => return err,
-            else => return null,
-        };
+        // A normal inventory refresh shares the data server's admission
+        // mutex with staging. A busy reply is a pre-admission rejection.
+        // Give it a bounded chance to clear before skipping a healthy voter.
+        const delays = [_]u64{ 10, 25, 50, 100, 200 };
+        var retry: usize = 0;
+        while (true) {
+            return self.execute(T, a, endpoint, path, command) catch |err| switch (err) {
+                error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+                error.TransitionDestinationProvisioningBusy => {
+                    if (retry == delays.len) return null;
+                    try self.io.sleep(.fromMilliseconds(@intCast(delays[retry])), .awake);
+                    retry += 1;
+                    continue;
+                },
+                else => return null,
+            };
+        }
     }
     // Any HTTP response proves the address is reachable. Local resource
     // errors, DNS failures, and certificate errors do not prove a store died.
@@ -144,51 +161,121 @@ const FailureTracker = struct {
 
 pub const Reconciler = struct {
     pending: Cursor = .{},
+    saw_pending: bool = false,
     repairs: Cursor = .{},
+    balance: Cursor = .{},
+    reallocation_id: ?u128 = null,
+    range_planner: ?*@import("reconciler.zig").Reconciler = null,
     probes: Cursor = .{},
     failures: FailureTracker = .{},
     probe_owner: ?jobs.WorkToken = null,
+    last_probe_ns: ?u64 = null,
 
-    pub fn step(self: *Reconciler, group: anytype, work: jobs.WorkToken, client: Client, repair_placements: bool, repair_failed_stores: bool) !void {
+    pub fn reconcile(self: *Reconciler, group: anytype, client: Client, repair_placements: bool, repair_failed_stores: bool) !bool {
+        for (0..4) |attempt| {
+            const work = try group.acquireWork();
+            if (self.step(group, work, client, repair_placements, repair_failed_stores)) |worked| {
+                if (worked and attempt != 0)
+                    std.log.debug("QuePaxa voter replacement replanned after catalog changes retries={d}", .{attempt});
+                return worked;
+            } else |err| switch (err) {
+                error.PrefixChanged => {
+                    // Resume from durable pending plans on the new cut. A
+                    // concurrent mutation can affect a range behind any of
+                    // these cursors. Keep transport failure observations.
+                    self.pending = .{};
+                    self.saw_pending = false;
+                    self.repairs = .{};
+                    self.balance = .{};
+                },
+                else => return err,
+            }
+        }
+        // Let the worker's regular delay bound traffic under sustained
+        // contention rather than spinning on the catalog.
+        return error.PrefixChanged;
+    }
+
+    fn step(self: *Reconciler, group: anytype, work: jobs.WorkToken, client: Client, repair_placements: bool, repair_failed_stores: bool) !bool {
         var arena = std.heap.ArenaAllocator.init(group.peer.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const cut = try group.readWorkCut(work);
+        var cut = try group.readWorkCut(work);
         const bytes = try group.store.pendingQuePaxaSuccessorJson(a, cut.group, self.pending.after());
         const page = try std.json.parseFromSliceLeaky(successor.PlanPage, a, bytes, .{});
         try self.pending.advance(page.after);
-        const plan = page.plan orelse {
-            if (repair_placements or repair_failed_stores) {
-                var confirmed: [successor.StoreObservation.max_failures]successor.StoreObservation = undefined;
-                const planning_cut = if (repair_failed_stores) after_probes: {
-                    try self.probeStores(a, group, cut.group, work, client);
-                    break :after_probes try group.readWorkCut(work);
-                } else cut;
-                var query: successor.RepairQuery = .{
-                    .after = self.repairs.after(),
-                    .failures = if (repair_failed_stores) self.failures.confirmed(time.monotonicNs(), &confirmed) else &.{},
-                };
+        if (page.plan != null) self.saw_pending = true;
+        const pending_clear = page.after == null and !self.saw_pending;
+        if (page.after == null) self.saw_pending = false;
+        const plan = page.plan orelse repair: {
+            if (!repair_placements and !repair_failed_stores) return false;
+            if (repair_failed_stores and try self.probeStores(a, group, cut.group, work, client))
+                cut = try group.readWorkCut(work);
+            var confirmed: [successor.StoreObservation.max_failures]successor.StoreObservation = undefined;
+            const failures = if (repair_failed_stores) self.failures.confirmed(time.monotonicNs(), &confirmed) else &.{};
+            var query: successor.RepairQuery = .{ .after = self.repairs.after(), .failures = failures };
+            if (comptime @hasField(@TypeOf(group.*), "tenant_profile")) {
                 if (group.tenant_profile) |profile| try query.attach(a, profile);
-                const candidates = try group.store.quepaxaRepairCandidatePageJson(a, planning_cut.group, query);
-                const repairs = try std.json.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
-                if (repairs.plan) |candidate| try group.reserveRepairAt(planning_cut, candidate);
-                try self.repairs.advance(repairs.after);
             }
-            return;
+            const candidates = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, query);
+            const repairs = try std.json.parseFromSliceLeaky(successor.PlanPage, a, candidates, .{});
+            const candidate = if (repairs.plan) |candidate| selected: {
+                try group.reserveRepairAt(cut, candidate);
+                try self.repairs.advance(repairs.after);
+                self.balance = .{};
+                break :selected candidate;
+            } else selected: {
+                try self.repairs.advance(repairs.after);
+                if (!repair_placements) return false;
+                const request = (try group.activeReallocation(cut)) orelse return false;
+                if (!pending_clear) return page.after != null;
+                if (self.reallocation_id != @as(?u128, request.request_id)) {
+                    self.reallocation_id = request.request_id;
+                    self.balance = .{};
+                }
+                query.after = self.balance.after();
+                query.rebalance = true;
+                const moves = try group.store.quepaxaRepairCandidatePageJson(a, cut.group, query);
+                const relocation = try std.json.parseFromSliceLeaky(successor.PlanPage, a, moves, .{});
+                const next = relocation.plan orelse {
+                    try self.balance.advance(relocation.after);
+                    if (relocation.after == null) {
+                        if (self.range_planner) |planner| {
+                            var api = @import("../api/http_client.zig").ApiHttpClient.init(a, group.peer.transport);
+                            _ = api.withInternalServiceAuth(client.service.secret, client.service.issuer);
+                            if (!try @import("quepaxa_split_reconciliation.zig").planRanges(group, work, &api, planner, .{
+                                .cut = cut,
+                                .request_id = request.request_id,
+                            })) return false;
+                        }
+                        try group.completeReallocationAt(work, cut, request.request_id);
+                    }
+                    return true;
+                };
+                try group.reserveRepairAt(cut, next);
+                // An activation changes load on two nodes and may make an
+                // earlier range eligible again. Recheck the full inventory.
+                self.balance = .{};
+                break :selected next;
+            };
+            // Reservation changed the prefix. Start the sealed handoff
+            // from a new ownership-checked cut in this same step.
+            self.pending = .{};
+            self.saw_pending = false;
+            cut = try group.readWorkCut(work);
+            break :repair candidate;
         };
         if (plan.metadata_group != cut.group or !std.meta.eql(plan.metadata_incarnation, cut.incarnation) or
-            plan.predecessor.len != 3 or plan.successor.len != 3) return error.InvalidSuccessorPlan;
-
-        _ = try group.tryEnrollSuccessorDecoder(cut);
+            !@import("initial_placement.zig").supportsHostedVoterCount(plan.predecessor.len) or plan.successor.len != plan.predecessor.len) return error.InvalidSuccessorPlan;
 
         // Once the majority proof is committed, activation needs only the
         // catalog. The original donor may already have stopped.
         if (try group.store.quepaxaSuccessorReadyCut(cut.group, plan.group, plan.predecessor_epoch)) |ready| {
             _ = try group.activateSuccessorWithWork(ready, work);
-            return;
+            return true;
         }
-        if (try group.store.quepaxaSuccessorActiveCut(cut.group, plan.group, plan.predecessor_epoch) != null) return;
-        const table = (try group.store.getTable(a, cut.group, plan.table_id)) orelse return;
+        if (try group.store.quepaxaSuccessorActiveCut(cut.group, plan.group, plan.predecessor_epoch) != null) return false;
+        const table = (try group.store.getTable(a, cut.group, plan.table_id)) orelse return false;
         const path = try std.fmt.allocPrint(a, "/internal/v1/groups/{d}/tables/{s}{s}", .{
             plan.group,
             try @import("http_client.zig").percentEncodePathComponent(a, table.name),
@@ -205,46 +292,68 @@ pub const Reconciler = struct {
         // Each data request is constrained to the exact reserved plan. An
         // in-flight retry can only help finish that plan after a handoff.
         _ = try group.readWorkCut(work);
-        const sealed = for (plan.predecessor) |member| {
-            const endpoint = (try endpointFor(a, group.store, cut.group, member)) orelse continue;
-            const ready = (try client.attempt(successor.ReadyCut, a, endpoint, path, request)) orelse continue;
-            if (!std.meta.eql(try successor.ReadyCut.init(plan, ready.cut), ready)) return error.InvalidSuccessorReadiness;
-            break .{ .ready = ready, .donor = member.node_id };
-        } else return error.SuccessorControlUnavailable;
-
+        try precopyLearners(a, group.store, plan, client, path, request);
         _ = try group.readWorkCut(work);
-        request.action = .{ .stage = .{ .donor_node = sealed.donor, .cut = sealed.ready.cut } };
-        var receipts: [3]successor.ReadyReceipt = undefined;
+        const majority = plan.successor.len / 2 + 1;
+        var receipts: [@import("initial_placement.zig").max_hosted_voters]successor.ReadyReceipt = undefined;
+        var staged: [receipts.len]bool = @splat(false);
         var count: usize = 0;
-        // Stage new roots first so a healthy spare is admitted before the
-        // retained roots can form a majority by themselves.
-        for ([_]bool{ false, true }) |retained| {
-            for (plan.successor) |member| {
-                const was_voter = for (plan.predecessor) |old| {
-                    if (std.meta.eql(old, member)) break true;
-                } else false;
-                if (was_voter != retained) continue;
-                const endpoint = (try endpointFor(a, group.store, cut.group, member)) orelse continue;
-                const receipt = (try client.attempt(successor.ReadyReceipt, a, endpoint, path, request)) orelse continue;
-                try receipt.verify(sealed.ready, member);
-                receipts[count] = receipt;
-                count += 1;
-                if (count == 2) {
-                    _ = try group.recordSuccessorReadinessWithWork(.{ .ready = sealed.ready, .receipts = receipts[0..count] }, work);
-                    _ = try group.activateSuccessorWithWork(sealed.ready, work);
-                    return;
+        var sealed: ?successor.ReadyCut = null;
+        for (plan.predecessor) |donor| {
+            const donor_endpoint = (try endpointFor(a, group.store, cut.group, donor, .donor)) orelse continue;
+            request.action = .{ .seal = {} };
+            const ready = (try client.attempt(successor.ReadyCut, a, donor_endpoint, path, request)) orelse continue;
+            if (!std.meta.eql(try successor.ReadyCut.init(plan, ready.cut), ready)) return error.InvalidSuccessorReadiness;
+            if (sealed) |previous| {
+                if (!std.meta.eql(previous, ready)) return error.InvalidSuccessorReadiness;
+            } else {
+                sealed = ready;
+            }
+
+            _ = try group.readWorkCut(work);
+            request.action = .{ .stage = .{ .donor_node = donor.node_id, .cut = ready.cut } };
+            // Stage new roots first so a healthy spare is admitted before the
+            // retained roots can form a majority by themselves. If a donor
+            // vanishes during download, keep valid receipts from its sealed
+            // cut and let another predecessor finish the remaining roots.
+            for ([_]bool{ false, true }) |retained| {
+                for (plan.successor, 0..) |member, ordinal| {
+                    if (staged[ordinal]) continue;
+                    const was_voter = for (plan.predecessor) |old| {
+                        if (std.meta.eql(old, member)) break true;
+                    } else false;
+                    if (was_voter != retained) continue;
+                    const endpoint = (try endpointFor(a, group.store, cut.group, member, .receiver)) orelse continue;
+                    const receipt = (try client.attempt(successor.ReadyReceipt, a, endpoint, path, request)) orelse continue;
+                    try receipt.verify(ready, member);
+                    staged[ordinal] = true;
+                    receipts[count] = receipt;
+                    count += 1;
                 }
             }
+            // Finish this donor's pass before activation. Stopping at the
+            // first majority leaves a healthy retained voter dependent on
+            // a predecessor that may disappear immediately after drain.
+            // An unreachable minority must not prevent quorum cutover.
+            if (count >= majority) {
+                _ = try group.recordSuccessorReadinessWithWork(.{ .ready = ready, .receipts = receipts[0..count] }, work);
+                _ = try group.activateSuccessorWithWork(ready, work);
+                return true;
+            }
         }
+        if (sealed == null) return error.SuccessorControlUnavailable;
         return error.IncompleteSuccessorReadiness;
     }
 
-    fn probeStores(self: *Reconciler, a: std.mem.Allocator, group: anytype, metadata_group: u64, work: jobs.WorkToken, client: Client) !void {
+    fn probeStores(self: *Reconciler, a: std.mem.Allocator, group: anytype, metadata_group: u64, work: jobs.WorkToken, client: Client) !bool {
         if (!std.meta.eql(self.probe_owner, @as(?jobs.WorkToken, work))) {
             self.probe_owner = work;
             self.probes = .{};
             self.failures = .{};
+            self.last_probe_ns = null;
         }
+        const now = time.monotonicNs();
+        if (self.last_probe_ns) |last| if (now -| last < std.time.ns_per_s) return false;
         const bytes = try group.store.quepaxaStoreProbePageJson(a, metadata_group, self.probes.after());
         const page = try std.json.parseFromSliceLeaky(successor.ProbePage, a, bytes, .{});
         for (page.targets) |target| {
@@ -252,14 +361,104 @@ pub const Reconciler = struct {
             self.failures.observe(target.observed, failed, time.monotonicNs());
         }
         try self.probes.advance(page.after);
+        self.last_probe_ns = now;
+        return true;
     }
 };
 
-fn endpointFor(arena: std.mem.Allocator, store: anytype, group: u64, member: @import("initial_placement.zig").Genesis.Member) !?[]const u8 {
+fn precopyLearners(a: std.mem.Allocator, store: anytype, plan: successor.Plan, client: Client, path: []const u8, command: control.Command) !void {
+    var targets: [@import("initial_placement.zig").max_hosted_voters]?[]const u8 = @splat(null);
+    var remaining: usize = 0;
+    for (plan.successor, targets[0..plan.successor.len]) |learner, *target| {
+        for (plan.predecessor) |old| {
+            if (std.meta.eql(old, learner)) break;
+        } else {
+            target.* = try endpointFor(a, store, plan.metadata_group, learner, .receiver);
+            if (target.* != null) remaining += 1;
+        }
+    }
+    var request = command;
+    for (plan.predecessor) |donor| {
+        if (remaining == 0) break;
+        const endpoint = (try endpointFor(a, store, plan.metadata_group, donor, .donor)) orelse continue;
+        request.action = .{ .prepare_learner = {} };
+        const image = (try client.attempt(control.LearnerCheckpoint, a, endpoint, path, request)) orelse continue;
+        if (image.index == 0) continue;
+        request.action = .{ .copy_learner = .{ .donor_node = donor.node_id, .index = image.index } };
+        for (targets[0..plan.successor.len]) |*target| {
+            const receiver = target.* orelse continue;
+            const copied = (try client.attempt(control.LearnerCheckpoint, a, receiver, path, request)) orelse continue;
+            // A successful prepare does not prove this learner can fetch
+            // from that donor. Retry failed copies with the next predecessor.
+            if (copied.index != image.index) continue;
+            target.* = null;
+            remaining -= 1;
+        }
+    }
+}
+
+fn endpointFor(arena: std.mem.Allocator, store: anytype, group: u64, member: @import("initial_placement.zig").Genesis.Member, role: enum { donor, receiver }) !?[]const u8 {
     const header = (try store.readStore(arena, group, member.store_id, false)) orelse return null;
-    if (header.store_id != member.store_id or header.node_id != member.node_id or
-        header.replica_root_incarnation != member.root_incarnation or
-        !std.meta.eql(header.replica_root_public_key, member.root_public_key) or
-        !header.live or header.drain_requested or header.api_url.len == 0) return null;
+    if (!member.matchesStore(header) or !header.live or
+        (role == .receiver and header.drain_requested) or header.api_url.len == 0) return null;
     return header.api_url;
+}
+
+test "metadata QuePaxa learner pre-copy tries another donor after a failed transfer" {
+    const Member = @import("initial_placement.zig").Genesis.Member;
+    const Store = @import("table_manager.zig").StoreRecord;
+    const members: [4]Member = .{
+        .{ .node_id = 1, .store_id = 1, .root_incarnation = 1, .root_public_key = @splat(1) },
+        .{ .node_id = 2, .store_id = 2, .root_incarnation = 2, .root_public_key = @splat(2) },
+        .{ .node_id = 3, .store_id = 3, .root_incarnation = 3, .root_public_key = @splat(3) },
+        .{ .node_id = 4, .store_id = 4, .root_incarnation = 4, .root_public_key = @splat(4) },
+    };
+    const Fixture = struct {
+        const urls = [_][]const u8{ "http://first", "http://second", "http://third", "http://learner" };
+        const calls = [_]struct { uri: []const u8, action: @FieldType(control.Command, "action"), status: u16, body: []const u8 }{
+            .{ .uri = "http://first/internal/v1/test", .action = .{ .prepare_learner = {} }, .status = 200, .body = "{\"index\":12}" },
+            .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 1, .index = 12 } }, .status = 503, .body = "TransitionDestinationProvisioningBusy" },
+            .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 1, .index = 12 } }, .status = 503, .body = "" },
+            .{ .uri = "http://second/internal/v1/test", .action = .{ .prepare_learner = {} }, .status = 200, .body = "{\"index\":14}" },
+            .{ .uri = "http://learner/internal/v1/test", .action = .{ .copy_learner = .{ .donor_node = 2, .index = 14 } }, .status = 200, .body = "{\"index\":14}" },
+        };
+        next: usize = 0,
+        mismatched: bool = false,
+
+        pub fn readStore(_: *@This(), _: std.mem.Allocator, _: u64, store_id: u64, _: bool) !?Store {
+            const index = store_id - 1;
+            const member = members[index];
+            return .{ .node_id = member.node_id, .store_id = member.store_id, .replica_root_incarnation = member.root_incarnation, .replica_root_public_key = member.root_public_key, .live = true, .api_url = urls[index] };
+        }
+
+        fn execute(raw: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.next >= calls.len) {
+                self.mismatched = true;
+                return error.UnexpectedRequest;
+            }
+            const expected = calls[self.next];
+            self.next += 1;
+            const parsed = try std.json.parseFromSlice(control.Command, a, req.body, .{});
+            defer parsed.deinit();
+            self.mismatched = self.mismatched or !std.mem.eql(u8, expected.uri, req.uri) or
+                !std.meta.eql(expected.action, parsed.value.action);
+            return .{ .status = expected.status, .body = try a.dupe(u8, expected.body) };
+        }
+    };
+    const plan: successor.Plan = .{ .metadata_group = 1, .metadata_incarnation = @splat(1), .table_id = 1, .group = 1025, .application = 1, .predecessor_epoch = 1, .predecessor = members[0..3], .successor = members[1..4] };
+    const command: control.Command = .{ .group = plan.group, .table = "placed", .predecessor_epoch = plan.predecessor_epoch, .plan_digest = @splat(1), .action = .{ .seal = {} } };
+    const secret = "abcdefghijklmnopqrstuvwxyz012345";
+    var fixture: Fixture = .{};
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try precopyLearners(arena.allocator(), &fixture, plan, .{
+        .io = std.testing.io,
+        .executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+        .service = .{ .secret = secret, .issuer = "test" },
+        .setting_secret = secret,
+        .setting_issuer = "test",
+    }, "/internal/v1/test", command);
+    try std.testing.expectEqual(Fixture.calls.len, fixture.next);
+    try std.testing.expect(!fixture.mismatched);
 }

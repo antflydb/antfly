@@ -58,7 +58,7 @@ pub const Queue = struct {
             if (self.refs.fetchSub(1, .acq_rel) == 1) self.alloc.destroy(self);
         }
     };
-    const Slot = struct { attempt: ?*Attempt = null, occupied: bool = false, group_id: u64 = 0, digest: [32]u8 = @splat(0), class: Class = .producer, namespace: Namespace = @splat(0), baseline: bool = false, reserved: bool = false };
+    const Slot = struct { work: ?WorkToken = null, attempt: ?*Attempt = null, occupied: bool = false, group_id: u64 = 0, digest: [32]u8 = @splat(0), class: Class = .producer, namespace: Namespace = @splat(0), baseline: bool = false, reserved: bool = false };
     mutex: std.Io.Mutex = .init,
     slots: [capacity]Slot = @splat(.{}),
     bytes: usize = 0,
@@ -83,6 +83,12 @@ pub const Queue = struct {
     }
 
     pub fn reserveTracked(self: *Queue, io: std.Io, alloc: std.mem.Allocator, group_id: u64, namespace: Namespace, command: []const u8, class: Class, out: ?*Receipt) !?*Job {
+        return self.reserveForWork(io, alloc, group_id, namespace, command, class, null, out);
+    }
+
+    /// Receipts describe a specific attempt. Identical output under a new
+    /// assignment must pass its own fence, even if the old job is still queued.
+    pub fn reserveForWork(self: *Queue, io: std.Io, alloc: std.mem.Allocator, group_id: u64, namespace: Namespace, command: []const u8, class: Class, work: ?WorkToken, out: ?*Receipt) !?*Job {
         if (group_id == 0 or std.mem.allEqual(u8, &namespace, 0) or command.len == 0) return error.InvalidBatchRequest;
         const reserved = class == .control and self.control_slots != 0 and command.len <= self.control_bytes / self.control_slots;
         const baseline = class == .control and @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.baselineAdmissionHint(command);
@@ -99,7 +105,7 @@ pub const Queue = struct {
             var free: ?usize = null;
             var producer_jobs: usize = 0;
             for (self.slots, 0..) |entry, i| {
-                if (entry.occupied and entry.group_id == group_id) {
+                if (entry.occupied and entry.group_id == group_id and std.meta.eql(entry.work, work)) {
                     if (std.mem.eql(u8, &entry.digest, &digest)) {
                         if (out) |receipt| receipt.* = try self.observe(alloc, i);
                         return null;
@@ -119,7 +125,7 @@ pub const Queue = struct {
             }
             // Large control identities borrow shared capacity; the reservation
             // remains available to ordinary small control messages.
-            self.slots[index] = .{ .occupied = true, .group_id = group_id, .digest = digest, .class = class, .namespace = namespace, .baseline = baseline, .reserved = reserved };
+            self.slots[index] = .{ .occupied = true, .group_id = group_id, .work = work, .digest = digest, .class = class, .namespace = namespace, .baseline = baseline, .reserved = reserved };
             if (out != null) observed = self.observe(alloc, index) catch |err| {
                 self.slots[index] = .{};
                 return err;
@@ -219,6 +225,36 @@ test "ordered artifact inventory publication queue reports definite abandonment 
         try std.testing.expectEqual(outcome, first.observe().?);
         try std.testing.expectEqual(outcome, duplicate.observe().?);
     }
+}
+
+test "publication queue keeps same-command receipts separate across assignment decisions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var queue: Queue = .{};
+    defer queue.deinit();
+    const before: WorkToken = @splat(1);
+    var after = before;
+    after[after.len - 1] ^= 1;
+    var old: Receipt = .{};
+    defer old.release();
+    var fresh: Receipt = .{};
+    defer fresh.release();
+    var retry: Receipt = .{};
+    defer retry.release();
+    const stale_job = (try queue.reserveForWork(io, a, 9, @splat(1), "same", .producer, before, &old)).?;
+    const fresh_job = (try queue.reserveForWork(io, a, 9, @splat(1), "same", .producer, after, &fresh)).?;
+    try std.testing.expect((try queue.reserveForWork(io, a, 9, @splat(1), "same", .producer, after, &retry)) == null);
+    try std.testing.expectEqual(fresh.ctx, retry.ctx);
+    try std.testing.expect(old.ctx != fresh.ctx);
+    const unowned = (try queue.reserve(io, a, 9, @splat(1), "same")).?;
+    defer queue.release(io, unowned);
+    try std.testing.expectEqual(@as(usize, 3), queue.jobs);
+    queue.finish(io, fresh_job, .{ .state = .ordered, .term = 4, .index = 57 });
+    try std.testing.expectEqual(.active, old.observe().?.state);
+    queue.release(io, stale_job);
+    try std.testing.expect(old.abandoned());
+    try std.testing.expectEqual(.ordered, retry.observe().?.state);
+    try std.testing.expectEqual(@as(u64, 57), fresh.observe().?.index);
 }
 
 test "ordered artifact inventory publication queue reserves control slots under producer saturation" {

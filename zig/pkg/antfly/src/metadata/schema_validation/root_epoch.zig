@@ -24,12 +24,20 @@ const evidence = @import("attestation.zig");
 const contract = local.storage_db_relational_schema_owner_contract;
 const bootstrap = @import("bootstrap.zig");
 const Digest = [32]u8;
+const WorkToken = @import("../../replication/shard_work_routing.zig").Token;
+const RootIdentity = local.storage_db_root_signing_identity;
 pub const Lineage = union(enum) {
     retained_parent: Digest,
     /// The serving replica has independently audited its native state and
     /// quorum-certified the SHARED native/raw Raft apply prefix. This also
     /// covers promoted followers that never installed a snapshot artifact.
     raft_replay: void,
+    /// Binds the destination evidence and predecessor CAS to the committed
+    /// shard assignment observed by the enrolled voter.
+    quepaxa_replay: struct {
+        work: WorkToken.Encoded,
+        signature: [64]u8,
+    },
     /// Current standalone-primary binding and the actual durable native
     /// namespace clock. Native sequences never stand in for Raft positions.
     native_recovery: void,
@@ -107,14 +115,15 @@ pub const Request = struct {
         if (self.revision == 0 or self.revision == std.math.maxInt(u64) or self.expected_epoch == std.math.maxInt(u64) or
             std.mem.allEqual(u8, &self.owner_digest, 0)) return error.InvalidGenerationPublication;
         if (self.lineage == .retained_parent and std.mem.allEqual(u8, &self.lineage.retained_parent, 0)) return error.InvalidGenerationPublication;
-        if (self.lineage == .raft_replay and self.completed() == null) return error.InvalidControlReceiptPosition;
+        if ((self.lineage == .raft_replay or self.lineage == .quepaxa_replay) and self.completed() == null) return error.InvalidControlReceiptPosition;
+        if ((self.lineage == .quepaxa_replay) != (if (self.completed()) |cut| cut.quepaxa != null else false)) return error.InvalidControlReceiptPosition;
         const incarnation = switch (self.proposal) {
             .audited => |value| blk: {
                 try value.destination.value.validate();
                 break :blk value.observation.proof.identity.metadata_incarnation;
             },
             .bootstrap => |value| blk: {
-                if (self.lineage != .raft_replay) return error.InvalidGenerationPublication;
+                if (self.lineage != .raft_replay and self.lineage != .quepaxa_replay) return error.InvalidGenerationPublication;
                 try value.preparation.value.validate();
                 break :blk value.proof.identity.metadata_incarnation;
             },
@@ -139,7 +148,7 @@ pub const Request = struct {
     /// head. This changes only the next exact CAS intent, never signatures,
     /// epoch lineage or an uncertain physical operation.
     pub fn rebaseForReplay(self: @This(), head: barriers.Head, owner: barriers.Owner) !@This() {
-        if (self.lineage == .retained_parent or self.expected_epoch != owner.root_epoch or
+        if (self.lineage == .retained_parent or self.lineage == .quepaxa_replay or self.expected_epoch != owner.root_epoch or
             head.phase == .succeeded or head.phase == .canceled) return error.GenerationPublicationChanged;
         var result = self;
         result.revision = head.revision;
@@ -158,6 +167,63 @@ pub const Request = struct {
         writer.hasher.final(&result);
         return result;
     }
+    fn quepaxaReplayDigest(self: @This()) !Digest {
+        var request = self;
+        request.lineage.quepaxa_replay.signature = @splat(0);
+        var state = std.crypto.hash.Blake3.init(.{});
+        state.update("antfly/schema-validation-quepaxa-replay-assignment/v1");
+        var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(state, &.{});
+        try std.json.Stringify.value(request, .{}, &writer.writer);
+        var result: Digest = undefined;
+        writer.hasher.final(&result);
+        return result;
+    }
+
+    pub fn signQuePaxaReplay(self: *@This(), root: RootIdentity.State) !void {
+        try self.validateShape();
+        if (self.lineage != .quepaxa_replay) return error.InvalidGenerationPublication;
+        const identity = try self.quepaxaSigner(self.binding());
+        if (identity.root_incarnation != root.root_incarnation or !std.mem.eql(u8, &identity.public_key, &root.public_key))
+            return error.SchemaValidationJobChanged;
+        self.lineage.quepaxa_replay.signature = try root.sign(&try self.quepaxaReplayDigest());
+    }
+
+    fn quepaxaSigner(self: @This(), expected: contract.Binding) !@import("../store_root_enrollment.zig").Identity {
+        const identity = switch (self.proposal) {
+            .audited => |value| blk: {
+                const observation = value.observation;
+                if (observation.proof.authority != .raft or observation.rooted.root_generation != observation.proof.root_generation or
+                    !std.meta.eql(observation.rooted.observation.binding, expected)) return error.SchemaValidationJobChanged;
+                try observation.proof.verify(try observation.evidenceDigest());
+                break :blk observation.proof.identity;
+            },
+            .bootstrap => |value| blk: {
+                try value.verifyQuePaxa(expected, self.lookup.metadata_incarnation);
+                break :blk value.proof.identity;
+            },
+            else => return error.InvalidGenerationPublication,
+        };
+        const completed_prefix = self.completed() orelse return error.InvalidControlReceiptPosition;
+        const cut = completed_prefix.quepaxa orelse return error.InvalidControlReceiptPosition;
+        const work = WorkToken.decode(self.lineage.quepaxa_replay.work);
+        if (work.group != expected.fence.owner_group_id or work.node != identity.node_id or
+            work.application == 0 or work.configuration != cut.configuration or
+            work.generation == 0 or work.generation > completed_prefix.applied_index or work.decision == 0 or
+            !std.mem.eql(u8, &work.incarnation, &cut.incarnation) or
+            !std.mem.eql(u8, &cut.incarnation, &self.lookup.metadata_incarnation))
+            return error.InvalidControlReceiptPosition;
+        return identity;
+    }
+
+    pub fn requireLaterQuePaxaWork(self: @This(), previous: @This()) !void {
+        if (self.lineage != .quepaxa_replay and previous.lineage != .quepaxa_replay) return;
+        if (self.lineage != .quepaxa_replay or previous.lineage != .quepaxa_replay) return error.InvalidGenerationPublication;
+        const work = WorkToken.decode(self.lineage.quepaxa_replay.work);
+        const old = WorkToken.decode(previous.lineage.quepaxa_replay.work);
+        if (work.configuration < old.configuration or work.generation <= old.generation)
+            return error.GenerationPublicationChanged;
+    }
+
     /// Attested lower bounds, NOT metadata report authority. The accepting
     /// context independently verifies this observation in its current writer.
     pub fn attestedScope(self: @This()) !evidence.RaftScope {
@@ -241,14 +307,18 @@ pub const Request = struct {
             try requireReplayPhase(head, owner, audited.destination.value.rows.header);
             return;
         }
-        const scope = try self.attestedScope();
+        const scope = if (self.lineage == .quepaxa_replay) null else try self.attestedScope();
+        const identity = if (scope) |raft| raft.identity else quepaxa: {
+            const signer = try self.quepaxaSigner(owner.binding);
+            RootIdentity.verify(signer.public_key, &try self.quepaxaReplayDigest(), self.lineage.quepaxa_replay.signature) catch return error.InvalidGenerationPublication;
+            break :quepaxa signer;
+        };
         if (self.proposal == .bootstrap) {
-            if (retained != null or self.lineage != .raft_replay or self.physicalRoot() == owner.physical_root_incarnation or
+            if (retained != null or self.physicalRoot() == owner.physical_root_incarnation or
                 !std.meta.eql(self.binding(), owner.binding)) return error.SchemaValidationRuntimeRecoveryRequired;
-            // Validate historical epochs against the decisions that existed
-            // at adoption, not a later installation/publication of this job.
+            // Historical epochs use the decisions that existed at adoption.
             try self.requireZeroProgress(head, owner);
-            try scope.requireBinding(owner.binding);
+            if (scope) |raft| try raft.requireBinding(owner.binding);
             return;
         }
         const audited = self.proposal.audited;
@@ -263,14 +333,14 @@ pub const Request = struct {
                 const source = retained orelse return error.GenerationPublicationChanged;
                 if (!std.mem.eql(u8, &grant, &try source.id()) or source.ordinal != self.ordinal or
                     !std.meta.eql(source.lookup, self.lookup)) return error.GenerationPublicationChanged;
-                try source.requireDestination(head, owner, audited.destination, scope);
+                try source.requireDestination(head, owner, audited.destination, scope.?);
             },
-            .raft_replay => {
+            .raft_replay, .quepaxa_replay => {
                 if (retained != null or audited.destination.value.physical_root == owner.physical_root_incarnation or
-                    audited.destination.value.physical_root != scope.physical_root_incarnation or
-                    audited.destination.value.signing_root != scope.identity.root_incarnation) return error.SchemaValidationRuntimeRecoveryRequired;
-                try scope.requireBinding(owner.binding);
-                try audited.destination.verify(scope.identity.public_key);
+                    audited.destination.value.physical_root != observed.physical_root_incarnation or
+                    audited.destination.value.signing_root != identity.root_incarnation) return error.SchemaValidationRuntimeRecoveryRequired;
+                if (scope) |raft| try raft.requireBinding(owner.binding);
+                try audited.destination.verify(identity.public_key);
                 try parent.requireHeaderDecisions(head, audited.destination.value.rows.header);
                 try requireReplayPhase(head, owner, audited.destination.value.rows.header);
             },
@@ -341,10 +411,11 @@ pub const Epoch = struct {
             const audited = (try self.request.sourceCut()) orelse return error.InvalidControlReceiptPosition;
             try required.requireNamespace(self.source_owner.binding.fence.namespace);
             if (!std.meta.eql(audited, required) and !audited.strictlyAfter(required)) return error.InvalidControlReceiptPosition;
-            if (self.request.lineage == .raft_replay) {
+            if (self.request.lineage == .raft_replay or self.request.lineage == .quepaxa_replay) {
                 if (required != .raft) return error.InvalidControlReceiptPosition;
                 const completed_prefix = self.request.completed() orelse return error.InvalidControlReceiptPosition;
-                if (completed_prefix.applied_index < required.raft.index or completed_prefix.term < required.raft.term) return error.InvalidControlReceiptPosition;
+                const configuration = if (completed_prefix.quepaxa) |cut| cut.configuration else completed_prefix.term;
+                if (completed_prefix.applied_index < required.raft.index or configuration < required.raft.term) return error.InvalidControlReceiptPosition;
             } else if (required != .native) return error.InvalidControlReceiptPosition;
         }
     }

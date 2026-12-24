@@ -70,11 +70,14 @@ pub fn retry(
         var command = try std.json.parseFromSlice(activation.Command, alloc, response.json, .{ .allocate = .alloc_always });
         defer command.deinit();
         if (!command.value.retry or !std.mem.eql(u8, command.value.routing_key, owner.start_key)) return error.ConstraintActivationOwnerChanged;
+        // Owner lookup may consume the remaining admission budget. Recheck
+        // before dispatch and carry the same deadline into the writer.
+        try control.ensureActive();
         const outcome = (try writer.commitBatchWithCancellation(alloc, &.{.{
             .table_name = request.table_name,
             .relational_schema_version = version,
             .relational_activation = command.value,
-        }}, .write, control.cancellation)) orelse return error.ConstraintActivationUnavailable;
+        }}, .write, control.deadlineCancellation())) orelse return error.ConstraintActivationUnavailable;
         switch (outcome) {
             .committed => {},
             .conflict => return error.ConstraintActivationChanged,

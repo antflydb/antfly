@@ -138,6 +138,15 @@ pub fn create(
     try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, expanded_indexes_json);
     try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, expanded_indexes_json);
 
+    var table = tables_api.deriveTableRecord(table_name, normalized_req);
+    table.schema_reader_requirements = try @import("antfly_local_sources").schema_mod.creationReaderRequirementsForDefinitions(
+        alloc,
+        table.schema_json,
+        table.read_schema_json,
+    );
+    if (table.schema_reader_requirements != null)
+        try @import("table_workflow.zig").preflightTableRecordWithContext(svc, request, table);
+
     // Decoder capability probes perform remote I/O. Complete them before
     // entering the catalog lane, then revalidate their term/membership token
     // under the lane immediately before deriving the admission snapshot.
@@ -149,7 +158,6 @@ pub fn create(
     var catalog_locked = true;
     defer if (catalog_locked) unlockTableCatalogMutation(svc, table_name);
     try request.ensureActive();
-    var table = tables_api.deriveTableRecord(table_name, normalized_req);
     const original_table_id = table.table_id;
     // Read the durable fence on the leader while holding the catalog mutation
     // lock. Its generation is both the apply precondition and the storage

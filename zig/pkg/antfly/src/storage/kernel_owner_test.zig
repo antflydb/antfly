@@ -1905,14 +1905,21 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     }, &rejected));
     try std.testing.expectEqual(@as(u64, 0), rejected.assigned_lsn);
     try std.testing.expectEqual(@as(u64, 5), try wal.appendSyncedTriple("decision", "next payload", "next vote"));
-    try std.testing.expectEqual(@as(u64, 7), wal.lastLsn());
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_storage_wal_append(wal.handle, &.{
+        .mode = .synced_entries,
+        .expected_next_lsn = 4,
+        .data = .fromSlice("truncated"),
+    }, &rejected));
+    try std.testing.expectEqual(@as(u64, 0), rejected.assigned_lsn);
+    try std.testing.expectEqual(@as(u64, 8), try wal.appendSyncedEntries(&.{ "p1", "d1", "p2", "d2" }));
+    try std.testing.expectEqual(@as(u64, 11), wal.lastLsn());
 
     const entries = try wal.iterateFrom(std.testing.allocator, 1);
     defer {
         for (entries) |entry| std.testing.allocator.free(@constCast(entry.data));
         std.testing.allocator.free(entries);
     }
-    try std.testing.expectEqual(@as(usize, 7), entries.len);
+    try std.testing.expectEqual(@as(usize, 11), entries.len);
     try std.testing.expectEqualStrings("alpha", entries[0].data);
     try std.testing.expectEqualStrings("beta", entries[1].data);
     try std.testing.expectEqualStrings("payload", entries[2].data);
@@ -1920,6 +1927,8 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expectEqualStrings("decision", entries[4].data);
     try std.testing.expectEqualStrings("next payload", entries[5].data);
     try std.testing.expectEqualStrings("next vote", entries[6].data);
+    for ([_][]const u8{ "p1", "d1", "p2", "d2" }, entries[7..]) |expected, entry|
+        try std.testing.expectEqualStrings(expected, entry.data);
 
     const second = (try wal.readAt(std.testing.allocator, 2)).?;
     defer std.testing.allocator.free(@constCast(second.data));
@@ -1932,8 +1941,8 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expectEqual(@as(u64, 2), try wal.append("gamma"));
     const stats = wal.statsSnapshot();
     try std.testing.expectEqual(@as(u64, 3), stats.append_calls);
-    try std.testing.expectEqual(@as(u64, 2), stats.append_batch_calls);
-    try std.testing.expectEqual(@as(u64, 8), stats.logical_entries);
+    try std.testing.expectEqual(@as(u64, 3), stats.append_batch_calls);
+    try std.testing.expectEqual(@as(u64, 12), stats.logical_entries);
     try std.testing.expectError(error.Overflow, wal.truncateAfter(std.math.maxInt(u64)));
 
     const bootstrap_z = try std.testing.allocator.dupeSentinel(u8, bootstrap_path, 0);

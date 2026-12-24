@@ -99,6 +99,7 @@ fn pregrantIntent(request: types.TransactionIntentRequest) types.TransactionInte
     logical.publication_capture = null; // independently checked post-admission P grant, never a circular input
     logical.external_decision_owner = null;
     logical.external_activation = false;
+    logical.external_vote_admitted_at_ns = 0;
     if (logical.completion_owner != null) {
         logical.completion_owner = null;
         logical.completion_input_digest = null;
@@ -294,6 +295,7 @@ test "logical publication pregrant member binds scope and typed effects without 
     // validates the actual P owner, minter command binding and native time.
     changed = base;
     changed.external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(7), .admission_digest = @splat(8), .expires_at_unix_ns = 100 };
+    changed.external_vote_admitted_at_ns = 100;
     changed.trigger_preparation_proof = "new-real-transport-proof";
     changed.trigger_preparation_group_id = scope.owner_group_id;
     changed.trigger_preparation_command_digest = @splat(9);

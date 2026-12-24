@@ -31,7 +31,7 @@ pub fn retiredGeneration(a: A, source: catalog.CatalogSource, route: Route, cont
     if (route.route.execution != .native_local) return null;
     const pin = route.native_participant orelse return error.SqlRelationRecoveryIncomplete;
     const incarnation = route.metadata_incarnation orelse return error.CatalogGenerationChanged;
-    const observed = try source.sqlRelationBinding(a, .{ .lost_generation = .{ .table_id = route.table_id, .physical_pin = pin } }, context.deadline_ns);
+    const observed = try source.sqlRelationBindingForRequest(a, .{ .lost_generation = .{ .table_id = route.table_id, .physical_pin = pin } }, context);
     const receipt = observed.lost_generation orelse return null;
     try receipt.requireCaptured(route.metadata_group_id, incarnation, route.route.group_id, pin);
     if (!receipt.beforeBinding().binding.descriptor.eql(route.route.execution.native_local)) return error.ExternalTransactionDecisionChanged;

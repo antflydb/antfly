@@ -24,7 +24,7 @@ const portable = local.storage_portable_backup;
 const codec = local.storage_backup_codec;
 const backend_mod = local.storage_lite_backend;
 const connection = local.storage_lite_connection;
-const metadata = @import("../metadata/storage/raft_apply_store.zig");
+const metadata = @import("../metadata/storage/apply_store.zig");
 const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 

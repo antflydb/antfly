@@ -249,6 +249,9 @@ pub const SignedSourceBatch = struct {
         if ((self.proof.authority == .native) != (read.binding.authority == .native) or !std.mem.eql(u8, &try self.binding.encode(), &try read.binding.encode()) or
             !std.mem.eql(u8, &self.header.bytes, &batch.header.bytes)) return error.InvalidPrivateIndexClaimReceipt;
         if (self.proof.authority == .native) (NativeSigningView{ .identity = self.proof.identity, .reporter_incarnation = self.proof.reporter_incarnation, .binding_digest = self.proof.authority.native, .native_pin = self.proof.native_pin }).validate(self.proof.identity.metadata_incarnation) catch return error.InvalidPrivateIndexClaimReceipt;
+        if (self.proof.quepaxa_prefix) |cut| {
+            if (!cut.covers(try self.header.orderedPosition())) return error.InvalidPrivateIndexClaimReceipt;
+        }
         const logical_digest = try read.digest();
         self.proof.verify(logical_digest) catch return error.InvalidPrivateIndexClaimReceipt;
         return logical_digest;
@@ -269,6 +272,7 @@ pub const SignedClaimDelivery = struct {
     pub fn verifyFor(self: SignedClaimDelivery, command: native_control.ClaimCommand) !void {
         try self.outcome.validateFor(command);
         if ((self.proof.authority == .native) != (self.outcome.binding.authority == .native)) return error.InvalidPrivateIndexClaimReceipt;
+        if (self.proof.quepaxa_prefix) |cut| if (!cut.covers(self.outcome.position)) return error.InvalidPrivateIndexClaimReceipt;
         if (self.proof.authority == .native) (NativeSigningView{ .identity = self.proof.identity, .reporter_incarnation = self.proof.reporter_incarnation, .binding_digest = self.proof.authority.native, .native_pin = self.proof.native_pin }).validate(self.proof.identity.metadata_incarnation) catch
             return error.InvalidPrivateIndexClaimReceipt;
         self.proof.verify(try self.outcome.deliveryDigest()) catch return error.InvalidPrivateIndexClaimReceipt;
@@ -294,6 +298,7 @@ pub const SignedClaimDelivery = struct {
         if (logical_rows == 0 or logical_rows > local.storage_db_relational_index_owner_job.private_claims.max_claims or
             self.outcome.claims_added > logical_rows or self.outcome.duplicate != (self.outcome.claims_added == 0) or (self.proof.authority == .native) != (self.outcome.binding.authority == .native))
             return error.InvalidPrivateIndexClaimReceipt;
+        if (self.proof.quepaxa_prefix) |cut| if (!cut.covers(self.outcome.position)) return error.InvalidPrivateIndexClaimReceipt;
         if (self.proof.authority == .native) (NativeSigningView{ .identity = self.proof.identity, .reporter_incarnation = self.proof.reporter_incarnation, .binding_digest = self.proof.authority.native, .native_pin = self.proof.native_pin }).validate(self.proof.identity.metadata_incarnation) catch return error.InvalidPrivateIndexClaimReceipt;
         _ = try self.outcome.deliveryDigest();
     }
@@ -307,9 +312,62 @@ pub const SignedReceipt = struct {
     pub const encoded_len = 512;
     receipt: progress.Receipt,
     proof: RootProof,
+    quepaxa: ?QuePaxaPrefix = null,
+
+    pub const QuePaxaPrefix = @import("../store_root_attestation.zig").QuePaxaPrefix;
+
+    pub fn jsonStringify(self: SignedReceipt, writer: anytype) !void {
+        if (self.quepaxa) |cut| return writer.write(.{ .receipt = self.receipt, .proof = self.proof, .quepaxa = cut });
+        return writer.write(.{ .receipt = self.receipt, .proof = self.proof });
+    }
+
+    /// The logical action receipt remains stable if a successor re-attests it.
+    /// The accepting signature also commits the exact prefix used to attest it.
+    pub fn evidenceDigest(self: SignedReceipt) !Digest {
+        try self.validateShape();
+        const logical = try self.receipt.digest();
+        const cut = self.quepaxa orelse return logical;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly:index-owner-quepaxa-prefix:v1");
+        hash.update(&logical);
+        hash.update(&cut.encode());
+        var result: Digest = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    fn signOrdered(receipt: progress.Receipt, identity: @import("../store_root_enrollment.zig").Identity, actual: RaftLocalScope, root: local.storage_db_root_signing_identity.State) !SignedReceipt {
+        var signed: SignedReceipt = .{
+            .receipt = receipt,
+            .proof = .{
+                .identity = identity,
+                .reporter_incarnation = actual.reporter_incarnation,
+                .authority = .{ .raft = actual.replica_id },
+                .root_generation = actual.root_generation,
+                .signature = undefined,
+            },
+        };
+        if (actual.quepaxa_prefix) |completed| {
+            const cut = completed.quepaxa orelse return error.InvalidIndexOwnerReceipt;
+            if (completed.applied_index != actual.completed_index or cut.configuration != actual.leader_term or
+                completed.native != null or completed.incarnation != 0 or completed.term != 0)
+                return error.InvalidIndexOwnerReceipt;
+            signed.quepaxa = .{ .incarnation = cut.incarnation, .configuration = cut.configuration, .index = completed.applied_index, .hash = cut.prefix };
+        }
+        signed.proof = try signed.proof.sign(root, try signed.evidenceDigest());
+        return signed;
+    }
+
+    pub fn completedPrefix(self: SignedReceipt) ?local.storage_read_consistency.ReadSafetyBarrier.FrozenProof {
+        const cut = self.quepaxa orelse return null;
+        return .{
+            .applied_index = cut.index,
+            .quepaxa = .{ .incarnation = cut.incarnation, .configuration = cut.configuration, .prefix = cut.hash },
+        };
+    }
 
     pub fn commitment(self: SignedReceipt) !Digest {
-        return self.proof.commitment(try self.receipt.digest());
+        return self.proof.commitment(try self.evidenceDigest());
     }
 
     fn validateShape(self: SignedReceipt) !void {
@@ -320,10 +378,17 @@ pub const SignedReceipt = struct {
             self.proof.reporter_incarnation == 0 or self.proof.root_generation == 0 or
             std.mem.allEqual(u8, &self.receipt.candidate_digest, 0) or std.mem.allEqual(u8, &self.receipt.reservation_digest, 0) or
             std.mem.allEqual(u8, &self.receipt.evidence_digest, 0)) return error.InvalidIndexOwnerReceipt;
+        if (self.proof.quepaxa_prefix != null) return error.InvalidIndexOwnerReceipt;
         if (self.receipt.owner.authority != switch (self.proof.authority) {
             .raft => progress.Authority.raft,
             .native => progress.Authority.native,
         }) return error.InvalidIndexOwnerReceipt;
+        if (self.quepaxa) |cut| {
+            if (self.receipt.position != .raft or self.proof.native_pin != null or
+                !std.mem.eql(u8, &cut.incarnation, &self.proof.identity.metadata_incarnation) or
+                cut.configuration < self.receipt.position.raft.term or cut.index < self.receipt.position.raft.index or
+                std.mem.allEqual(u8, &cut.hash, 0)) return error.InvalidIndexOwnerReceipt;
+        }
         if (self.proof.native_pin) |pin| {
             const namespace = self.receipt.owner.namespace;
             if (pin.table_id != namespace.table_id or pin.shard_id != namespace.shard_id or pin.range_id != namespace.range_id) return error.InvalidIndexOwnerReceipt;
@@ -335,23 +400,22 @@ pub const SignedReceipt = struct {
     }
 
     pub fn verifySignature(self: SignedReceipt) !void {
-        try self.validateShape();
-        const logical_digest = self.receipt.digest() catch return error.InvalidIndexOwnerReceipt;
-        self.proof.verify(logical_digest) catch return error.InvalidIndexOwnerReceipt;
+        self.proof.verify(self.evidenceDigest() catch return error.InvalidIndexOwnerReceipt) catch return error.InvalidIndexOwnerReceipt;
     }
 
     /// Canonical physical representation, not an ownership grant. Admission
     /// verifies the signature/current root before staging this fixed record.
     pub const pinned_encoded_len = encoded_len + 48;
+    pub const quepaxa_encoded_len = encoded_len + QuePaxaPrefix.wire_size;
     pub const Encoded = struct {
-        bytes: [pinned_encoded_len]u8,
+        bytes: [quepaxa_encoded_len]u8,
         len: usize,
         pub fn slice(self: *const @This()) []const u8 {
             return self.bytes[0..self.len];
         }
     };
     pub fn encode(self: SignedReceipt) ![encoded_len]u8 {
-        if (self.proof.native_pin != null) return error.InvalidIndexOwnerReceipt;
+        if (self.proof.native_pin != null or self.quepaxa != null) return error.InvalidIndexOwnerReceipt;
         return self.encodeFixed();
     }
     pub fn encodeDurable(self: SignedReceipt) !Encoded {
@@ -363,6 +427,12 @@ pub const SignedReceipt = struct {
             result.bytes[4] = 2;
             @memcpy(result.bytes[480..528], &try pin.encode());
             @memcpy(result.bytes[528..560], &digest(result.bytes[0..528]));
+        } else if (self.quepaxa) |cut| {
+            result.len = quepaxa_encoded_len;
+            result.bytes[4] = 3;
+            const end = quepaxa_encoded_len - 32;
+            @memcpy(result.bytes[480..end], &cut.encode());
+            @memcpy(result.bytes[end..][0..32], &digest(result.bytes[0..end]));
         }
         return result;
     }
@@ -401,14 +471,21 @@ pub const SignedReceipt = struct {
     }
 
     pub fn decode(bytes: []const u8) !SignedReceipt {
-        if (bytes.len == pinned_encoded_len) {
-            if (!std.mem.eql(u8, bytes[0..4], "AIPR") or bytes[4] != 2 or !std.mem.eql(u8, &digest(bytes[0..528]), bytes[528..560])) return error.InvalidCatalogRecord;
+        if (bytes.len == pinned_encoded_len or bytes.len == quepaxa_encoded_len) {
+            const has_prefix = bytes.len == quepaxa_encoded_len;
+            const version: u8 = if (has_prefix) 3 else 2;
+            const end = bytes.len - 32;
+            if (!std.mem.eql(u8, bytes[0..4], "AIPR") or bytes[4] != version or !std.mem.eql(u8, &digest(bytes[0..end]), bytes[end..])) return error.InvalidCatalogRecord;
             var legacy: [encoded_len]u8 = undefined;
             @memcpy(legacy[0..480], bytes[0..480]);
             legacy[4] = 1;
             @memcpy(legacy[480..512], &digest(legacy[0..480]));
             var value = try decodeFixed(&legacy, false);
-            value.proof.native_pin = @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin.decode(bytes[480..528]) catch return error.InvalidCatalogRecord;
+            if (has_prefix) {
+                value.quepaxa = QuePaxaPrefix.decode(bytes[480..][0..QuePaxaPrefix.wire_size]);
+            } else {
+                value.proof.native_pin = local.common_topology_records.RelationPersistence.PhysicalPin.decode(bytes[480..528]) catch return error.InvalidCatalogRecord;
+            }
             value.verifySignature() catch return error.InvalidCatalogRecord;
             return value;
         }
@@ -622,14 +699,24 @@ pub const StoredProof = struct {
         }
         return result;
     }
+    pub fn hasQuePaxaPrefix(raw: []const u8) bool {
+        const signed = if (std.mem.startsWith(u8, raw, magic)) raw[magic.len..] else raw;
+        return signed.len >= SignedReceipt.quepaxa_encoded_len and std.mem.startsWith(u8, signed, "AIPR") and signed[4] == 3;
+    }
+
     pub fn decode(alloc: Allocator, raw: []const u8) !Decoded {
-        if ((raw.len == SignedReceipt.encoded_len or raw.len == SignedReceipt.pinned_encoded_len) and std.mem.eql(u8, raw[0..4], "AIPR")) {
+        if ((raw.len == SignedReceipt.encoded_len or raw.len == SignedReceipt.pinned_encoded_len or raw.len == SignedReceipt.quepaxa_encoded_len) and std.mem.eql(u8, raw[0..4], "AIPR")) {
             const signed = try SignedReceipt.decode(raw);
             requireWitnesses(signed, null, null, null, null) catch return error.InvalidCatalogRecord;
             return .{ .signed = signed, .validation = null };
         }
         if (raw.len <= 8 + SignedReceipt.encoded_len or raw.len > max_ack_bytes or !std.mem.eql(u8, raw[0..8], magic)) return error.InvalidCatalogRecord;
-        const receipt_len: usize = if (raw[12] == 2) SignedReceipt.pinned_encoded_len else SignedReceipt.encoded_len;
+        const receipt_len: usize = switch (raw[12]) {
+            1 => SignedReceipt.encoded_len,
+            2 => SignedReceipt.pinned_encoded_len,
+            3 => SignedReceipt.quepaxa_encoded_len,
+            else => return error.InvalidCatalogRecord,
+        };
         if (raw.len <= 8 + receipt_len) return error.InvalidCatalogRecord;
         const signed = try SignedReceipt.decode(raw[8..][0..receipt_len]);
         var parsed = std.json.parseFromSlice(Witnesses, alloc, raw[8 + receipt_len ..], .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
@@ -840,12 +927,29 @@ pub const RaftSigningView = struct {
     root_generation: u64,
     reported_term: u64,
     reported_applied_index: u64,
+    quepaxa_configuration: ?u64 = null,
+
+    pub fn jsonStringify(self: RaftSigningView, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (comptime std.meta.fieldNames(RaftSigningView)) |name| {
+            if (!comptime std.mem.eql(u8, name, "quepaxa_configuration")) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        if (self.quepaxa_configuration) |configuration| {
+            try writer.objectField("quepaxa_configuration");
+            try writer.write(configuration);
+        }
+        try writer.endObject();
+    }
 
     pub fn validate(self: RaftSigningView, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, owner: progress.Owner) !void {
         try owner.validate();
         self.identity.validate() catch return error.InvalidCatalogRecord;
         if (owner.authority != .raft or self.group_id != owner.group_id or !self.namespace.eql(owner.namespace) or
-            self.reporter_incarnation == 0 or self.replica_id == 0 or self.root_generation == 0 or self.reported_term == 0 or
+            self.reporter_incarnation == 0 or self.replica_id == 0 or self.root_generation == 0 or
+            (if (self.quepaxa_configuration) |epoch| epoch == 0 or self.reported_term != 0 or self.reported_applied_index != 0 else self.reported_term == 0) or
             !std.mem.eql(u8, &self.identity.metadata_incarnation, &incarnation)) return error.InvalidCatalogRecord;
     }
 
@@ -859,6 +963,12 @@ pub const RaftSigningView = struct {
             actual.reporter_incarnation != self.reporter_incarnation or actual.replica_id != self.replica_id or actual.replica_catalog_revision == 0 or
             actual.root_generation != self.root_generation or actual.leader_term < self.reported_term or
             actual.completed_index < self.reported_applied_index) return error.IndexOwnerReceiptChanged;
+        if (self.quepaxa_configuration) |epoch| {
+            const completed = actual.quepaxa_prefix orelse return error.IndexOwnerReceiptChanged;
+            const cut = completed.quepaxa orelse return error.IndexOwnerReceiptChanged;
+            if (cut.configuration != epoch or actual.leader_term != epoch or completed.applied_index != actual.completed_index or
+                !std.mem.eql(u8, &cut.incarnation, &self.identity.metadata_incarnation)) return error.IndexOwnerReceiptChanged;
+        } else if (actual.quepaxa_prefix != null) return error.IndexOwnerReceiptChanged;
     }
 };
 
@@ -939,6 +1049,17 @@ pub const ReleaseGrant = struct {
     installed: local.storage_db_relational_index_validation.Installed,
     decision_digest: Digest,
     installation_proof: RootProof,
+    installation_quepaxa: ?SignedReceipt.QuePaxaPrefix = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.installation_quepaxa != null) return writer.write(.{
+            .installed = self.installed,
+            .decision_digest = self.decision_digest,
+            .installation_proof = self.installation_proof,
+            .installation_quepaxa = self.installation_quepaxa,
+        });
+        return writer.write(.{ .installed = self.installed, .decision_digest = self.decision_digest, .installation_proof = self.installation_proof });
+    }
 
     pub fn decisionDigest(group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head) !Digest {
         try head.validate();
@@ -960,7 +1081,7 @@ pub const ReleaseGrant = struct {
     pub fn validateFor(self: @This(), group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState) !void {
         try (InstallGrant{ .validation = self.installed.command.validation, .decision_digest = self.installed.command.metadata_decision }).validateFor(group, incarnation, head, owner);
         const receipt = try self.installed.command.receiptAt(self.installed.position);
-        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.installation_proof };
+        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.installation_proof, .quepaxa = self.installation_quepaxa };
         signed.verifySignature() catch return error.InvalidCatalogRecord;
         if (!std.mem.eql(u8, &self.decision_digest, &try decisionDigest(group, incarnation, head)) or
             !std.mem.eql(u8, &self.installation_proof.identity.metadata_incarnation, &incarnation) or
@@ -979,6 +1100,7 @@ pub fn requireReleaseReceipt(group: u64, incarnation: local.metadata_incarnation
         .installed = .{ .command = witness.command, .position = installed.signed.receipt.position },
         .decision_digest = try ReleaseGrant.decisionDigest(group, incarnation, head),
         .installation_proof = installed.signed.proof,
+        .installation_quepaxa = installed.signed.quepaxa,
     };
     try grant.validateFor(group, incarnation, head, owner);
     if (!std.meta.eql(try grant.intent().receiptAt(signed.receipt.position), signed.receipt)) return error.IndexOwnerReceiptChanged;
@@ -1037,6 +1159,17 @@ pub const CancellationReleaseGrant = struct {
     canceled: local.storage_db_relational_index_owner_job.Canceled,
     decision_digest: Digest,
     cleanup_proof: RootProof,
+    cleanup_quepaxa: ?SignedReceipt.QuePaxaPrefix = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.cleanup_quepaxa != null) return writer.write(.{
+            .canceled = self.canceled,
+            .decision_digest = self.decision_digest,
+            .cleanup_proof = self.cleanup_proof,
+            .cleanup_quepaxa = self.cleanup_quepaxa,
+        });
+        return writer.write(.{ .canceled = self.canceled, .decision_digest = self.decision_digest, .cleanup_proof = self.cleanup_proof });
+    }
 
     pub fn intent(self: @This()) @FieldType(native_control.CancellationReleaseOutcome, "intent") {
         return .{ .canceled = self.canceled, .metadata_decision = self.decision_digest };
@@ -1045,7 +1178,7 @@ pub const CancellationReleaseGrant = struct {
     pub fn validateFor(self: @This(), group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState) !void {
         try owner.validate();
         const receipt = try self.canceled.receipt();
-        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.cleanup_proof };
+        const signed: SignedReceipt = .{ .receipt = receipt, .proof = self.cleanup_proof, .quepaxa = self.cleanup_quepaxa };
         signed.verifySignature() catch return error.InvalidCatalogRecord;
         if (!std.mem.eql(u8, &self.cleanup_proof.identity.metadata_incarnation, &incarnation) or !std.meta.eql(receipt.owner, owner.owner) or
             !std.mem.eql(u8, &receipt.candidate_digest, &head.candidate_digest) or
@@ -1060,7 +1193,7 @@ pub const CancellationReleaseGrant = struct {
 /// A signed action tag alone is not evidence of the cohort release decision.
 pub fn requireCancellationReleaseReceipt(group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState, canceled: StoredProof.Decoded, signed: SignedReceipt, terminal: ?TerminalWitness) !void {
     const witness = canceled.cancellation orelse return error.InvalidCatalogRecord;
-    const grant: CancellationReleaseGrant = .{ .canceled = witness.record, .cleanup_proof = canceled.signed.proof, .decision_digest = try cancellationReleaseDecisionDigest(group, incarnation, head) };
+    const grant: CancellationReleaseGrant = .{ .canceled = witness.record, .cleanup_proof = canceled.signed.proof, .cleanup_quepaxa = canceled.signed.quepaxa, .decision_digest = try cancellationReleaseDecisionDigest(group, incarnation, head) };
     try grant.validateFor(group, incarnation, head, owner);
     if (!std.meta.eql(try grant.intent().receiptAt(signed.receipt.position), signed.receipt)) return error.IndexOwnerReceiptChanged;
     if (terminal) |physical| {
@@ -1081,6 +1214,16 @@ pub const RaftTerminalGrant = struct {
     pub const Intent = union(enum) { release: raft_control.Release.Intent, cancel_release: raft_control.Release.CancellationIntent };
     metadata_decision: Digest,
     predecessor_proof: RootProof,
+    predecessor_quepaxa: ?SignedReceipt.QuePaxaPrefix = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.predecessor_quepaxa != null) return writer.write(.{
+            .metadata_decision = self.metadata_decision,
+            .predecessor_proof = self.predecessor_proof,
+            .predecessor_quepaxa = self.predecessor_quepaxa,
+        });
+        return writer.write(.{ .metadata_decision = self.metadata_decision, .predecessor_proof = self.predecessor_proof });
+    }
 
     pub fn intent(self: @This(), retained: RaftRecoveryGrant.Retained) !Intent {
         return switch (retained) {
@@ -1091,8 +1234,8 @@ pub const RaftTerminalGrant = struct {
     }
     pub fn validateFor(self: @This(), group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState, retained: RaftRecoveryGrant.Retained) !void {
         switch (try self.intent(retained)) {
-            .release => |value| try (ReleaseGrant{ .installed = value.installed, .decision_digest = value.metadata_decision, .installation_proof = self.predecessor_proof }).validateFor(group, incarnation, head, owner),
-            .cancel_release => |value| try (CancellationReleaseGrant{ .canceled = value.canceled, .decision_digest = value.metadata_decision, .cleanup_proof = self.predecessor_proof }).validateFor(group, incarnation, head, owner),
+            .release => |value| try (ReleaseGrant{ .installed = value.installed, .decision_digest = value.metadata_decision, .installation_proof = self.predecessor_proof, .installation_quepaxa = self.predecessor_quepaxa }).validateFor(group, incarnation, head, owner),
+            .cancel_release => |value| try (CancellationReleaseGrant{ .canceled = value.canceled, .decision_digest = value.metadata_decision, .cleanup_proof = self.predecessor_proof, .cleanup_quepaxa = self.predecessor_quepaxa }).validateFor(group, incarnation, head, owner),
         }
     }
 
@@ -1148,7 +1291,7 @@ pub const RaftRecoveryGrant = struct {
 
     pub fn initTerminal(group: u64, incarnation: local.metadata_incarnation.MetadataClusterIncarnation, head: progress.Head, owner: progress.OwnerState, dispatch: Dispatch, accepted: SignedReceipt, predecessor: StoredProof.Decoded, metadata_decision: Digest, signing: RaftSigningView) !@This() {
         try dispatch.requireOwner(owner.owner);
-        const terminal: RaftTerminalGrant = .{ .metadata_decision = metadata_decision, .predecessor_proof = predecessor.signed.proof };
+        const terminal: RaftTerminalGrant = .{ .metadata_decision = metadata_decision, .predecessor_proof = predecessor.signed.proof, .predecessor_quepaxa = predecessor.signed.quepaxa };
         var result: @This() = .{ .table_name = dispatch.table_name, .intent = .{ .id = head.plan_id, .plan_digest = head.plan_digest, .owner_digest = owner.owner.fence_digest, .ordinal = owner.owner.ordinal, .fence = try privateIndexFence(dispatch.id, dispatch.owner), .candidate_digest = head.candidate_digest, .reservation_digest = head.reservation_digest }, .accepted = accepted, .signing = signing, .terminal = terminal };
         if (predecessor.installation) |witness| result.retained = .{ .installation = .{ .command = witness.command, .position = predecessor.signed.receipt.position } } else if (predecessor.cancellation) |witness| result.retained = .{ .cancellation = .{ .record = witness.record, .predecessor_commitment = try cancellationPredecessorCommitment(owner) } } else return error.InvalidCatalogRecord;
         try terminal.validateFor(group, incarnation, head, owner, result.retained);
@@ -1206,7 +1349,7 @@ pub const RaftRecoveryGrant = struct {
         if (!std.meta.eql(record, witness.record) or !raft_control.Admission.fromBinding(record.binding).eql(self.intent)) return error.PrivateIndexOwnerJobChanged;
         const receipt = try record.receipt();
         if (!std.meta.eql(receipt, self.accepted.receipt) or receipt.position.raft.term > actual.leader_term or receipt.position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
-        const result: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = revision, .signed = .{ .receipt = receipt, .proof = try (RootProof{ .identity = self.signing.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try receipt.digest()) }, .cancellation = witness };
+        const result: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = revision, .signed = try SignedReceipt.signOrdered(receipt, self.signing.identity, actual, root), .cancellation = witness };
         try result.validate();
         return result;
     }
@@ -1227,7 +1370,7 @@ pub const RaftRecoveryGrant = struct {
         const receipt = try record.receipt();
         if (receipt.position != .raft or receipt.position.raft.term > actual.leader_term or receipt.position.raft.index > actual.completed_index or
             ((self.accepted.receipt.action == .released or self.accepted.receipt.action == .cancel_released) and !std.meta.eql(self.accepted.receipt, receipt))) return error.IndexOwnerReceiptChanged;
-        const result: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = revision, .signed = .{ .receipt = receipt, .proof = try (RootProof{ .identity = self.signing.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try receipt.digest()) }, .terminal = try TerminalWitness.fromRecord(record) };
+        const result: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = revision, .signed = try SignedReceipt.signOrdered(receipt, self.signing.identity, actual, root), .terminal = try TerminalWitness.fromRecord(record) };
         try result.validate();
         return result;
     }
@@ -1265,7 +1408,7 @@ pub const RaftRecoveryGrant = struct {
         }
         const proof: RootProof = .{ .identity = self.signing.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined };
         const physical: SignedAudit = .{ .outcome_digest = try audit.readyDigest(), .proof = try proof.sign(root, try audit.readyDigest()) };
-        var ack: Ack = .{ .table_id = self.accepted.receipt.owner.namespace.table_id, .expected_revision = revision, .signed = .{ .receipt = self.accepted.receipt, .proof = try proof.sign(root, try self.accepted.receipt.digest()) } };
+        var ack: Ack = .{ .table_id = self.accepted.receipt.owner.namespace.table_id, .expected_revision = revision, .signed = try SignedReceipt.signOrdered(self.accepted.receipt, self.signing.identity, actual, root) };
         if (self.retained == .validation) ack.validation = .{ .outcome = audit, .signed = physical } else ack.installation = .{ .outcome = audit, .command = self.retained.installation.command, .signed = physical };
         try ack.validate();
         return ack;
@@ -1280,7 +1423,7 @@ pub const RaftRecoveryGrant = struct {
         if (!raft_control.Admission.fromBinding(binding).eql(self.intent)) return error.PrivateIndexOwnerJobChanged;
         const receipt = try raftControlReceipt(state, self.accepted.receipt.action);
         if (!std.meta.eql(receipt, self.accepted.receipt) or receipt.position.raft.term > actual.leader_term or receipt.position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
-        const ack: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = revision, .signed = .{ .receipt = receipt, .proof = try (RootProof{ .identity = self.signing.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try receipt.digest()) } };
+        const ack: Ack = .{ .table_id = receipt.owner.namespace.table_id, .expected_revision = revision, .signed = try SignedReceipt.signOrdered(receipt, self.signing.identity, actual, root) };
         try ack.validate();
         return ack;
     }
@@ -1464,9 +1607,24 @@ pub const OwnerDecision = struct {
         }) orelse return error.PrivateIndexRootRecoveryRequired;
         try view.requireLocal(actual);
         if (receipt.position.raft.term > actual.leader_term or receipt.position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
-        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = .{ .receipt = receipt, .proof = try (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try receipt.digest()) } };
+        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = try SignedReceipt.signOrdered(receipt, view.identity, actual, root) };
         try ack.validate();
         return ack;
+    }
+
+    fn signOrderedDelivery(view: RaftSigningView, actual: RaftLocalScope, root: local.storage_db_root_signing_identity.State, logical_digest: Digest) !RootProof {
+        var proof: RootProof = .{
+            .identity = view.identity,
+            .reporter_incarnation = actual.reporter_incarnation,
+            .authority = .{ .raft = actual.replica_id },
+            .root_generation = actual.root_generation,
+            .signature = undefined,
+        };
+        if (actual.quepaxa_prefix) |completed| {
+            const cut = completed.quepaxa orelse return error.IndexOwnerReceiptChanged;
+            proof.quepaxa_prefix = .{ .incarnation = cut.incarnation, .configuration = cut.configuration, .index = completed.applied_index, .hash = cut.prefix };
+        }
+        return proof.sign(root, logical_digest);
     }
 
     /// Header commitment includes its payload hash and original producer cut.
@@ -1482,7 +1640,7 @@ pub const OwnerDecision = struct {
         if (header.bytes[184] == @backingInt(local.storage_db_relational_index_owner_job.private_claims.SourceStream.State.failed)) return error.InvalidPrivateIndexClaimReceipt;
         const position = try header.orderedPosition();
         if (position != .raft or position.raft.term > actual.leader_term or position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
-        return (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try wire.headerCommitment());
+        return signOrderedDelivery(view, actual, root, try wire.headerCommitment());
     }
 
     /// Complete coverage is reconstructed from the leased source body before
@@ -1494,7 +1652,7 @@ pub const OwnerDecision = struct {
         try view.requireLocal(actual);
         const position = try data.header.orderedPosition();
         if (position != .raft or position.raft.term > actual.leader_term or position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
-        return (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try data.digest());
+        return signOrderedDelivery(view, actual, root, try data.digest());
     }
 
     fn executionIdentity(self: OwnerDecision, request: OwnerRequest, authority: progress.Authority) !raft_control.Identity {
@@ -1650,7 +1808,7 @@ pub const OwnerDecision = struct {
         const view = try self.raftSigningView(request);
         try view.requireLocal(actual);
         if (record.position != .raft or record.position.raft.term > actual.leader_term or record.position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
-        return (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try record.prefix().digest());
+        return signOrderedDelivery(view, actual, root, try record.prefix().digest());
     }
 
     pub fn signRaftClaims(self: OwnerDecision, request: OwnerRequest, command: native_control.ClaimCommand, outcome: native_control.DeliveredClaims, actual: RaftLocalScope, root: local.storage_db_root_signing_identity.State) !RootProof {
@@ -1659,7 +1817,7 @@ pub const OwnerDecision = struct {
         const view = try self.raftSigningView(request);
         try view.requireLocal(actual);
         if (outcome.position != .raft or outcome.position.raft.term > actual.leader_term or outcome.position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
-        return (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try outcome.deliveryDigest());
+        return signOrderedDelivery(view, actual, root, try outcome.deliveryDigest());
     }
 
     pub fn requireRaftBuildProposal(self: OwnerDecision, table_name: []const u8, request: OwnerRequest, command: local.storage_db_relational_index_jobs.Page.PrivateCommand) !void {
@@ -1711,7 +1869,7 @@ pub const OwnerDecision = struct {
         const physical = try self.signRaftAudit(request, audited.outcome, physical_root_incarnation, actual, root);
         const view = try self.raftSigningView(request);
         const receipt = try seal.command.receiptAt(seal.position);
-        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = .{ .receipt = receipt, .proof = try (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try receipt.digest()) }, .validation = .{ .outcome = audited.outcome, .signed = physical } };
+        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = try SignedReceipt.signOrdered(receipt, view.identity, actual, root), .validation = .{ .outcome = audited.outcome, .signed = physical } };
         try ack.validate();
         return ack;
     }
@@ -1777,7 +1935,7 @@ pub const OwnerDecision = struct {
         if (installed.position != .raft or installed.position.raft.term > actual.leader_term or installed.position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
         const physical = try self.signRaftAudit(request, outcome, physical_root_incarnation, actual, root);
         const view = try self.raftSigningView(request);
-        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = .{ .receipt = receipt, .proof = try (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try receipt.digest()) }, .installation = .{ .outcome = outcome, .command = installed.command, .signed = physical } };
+        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = try SignedReceipt.signOrdered(receipt, view.identity, actual, root), .installation = .{ .outcome = outcome, .command = installed.command, .signed = physical } };
         try ack.validate();
         return ack;
     }
@@ -1838,7 +1996,7 @@ pub const OwnerDecision = struct {
         try view.requireLocal(actual);
         if (record.position.raft.term > actual.leader_term or record.position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
         const receipt = try intent.receiptAt(record.position);
-        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = .{ .receipt = receipt, .proof = try (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try receipt.digest()) } };
+        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = try SignedReceipt.signOrdered(receipt, view.identity, actual, root) };
         try ack.validate();
         return ack;
     }
@@ -1946,7 +2104,7 @@ pub const OwnerDecision = struct {
         const view = try self.raftSigningView(request);
         try view.requireLocal(actual);
         const receipt = try record.receipt();
-        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = .{ .receipt = receipt, .proof = try (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try receipt.digest()) }, .cancellation = .{ .record = record, .predecessor_commitment = try cancellationPredecessorCommitment(self.owner) } };
+        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = try SignedReceipt.signOrdered(receipt, view.identity, actual, root), .cancellation = .{ .record = record, .predecessor_commitment = try cancellationPredecessorCommitment(self.owner) } };
         try ack.validate();
         return ack;
     }
@@ -1958,7 +2116,7 @@ pub const OwnerDecision = struct {
         if (record.position != .raft or record.position.raft.term > actual.leader_term or record.position.raft.index > actual.completed_index) return error.IndexOwnerReceiptChanged;
         const view = try self.raftSigningView(request);
         try view.requireLocal(actual);
-        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = .{ .receipt = receipt, .proof = try (RootProof{ .identity = view.identity, .reporter_incarnation = actual.reporter_incarnation, .authority = .{ .raft = actual.replica_id }, .root_generation = actual.root_generation, .signature = undefined }).sign(root, try receipt.digest()) } };
+        const ack: Ack = .{ .table_id = request.table_id, .expected_revision = self.head.revision, .signed = try SignedReceipt.signOrdered(receipt, view.identity, actual, root) };
         try ack.validate();
         return ack;
     }
@@ -3143,6 +3301,76 @@ pub const testing = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
+test "relational index publication signs and retains a QuePaxa prefix without changing the logical receipt" {
+    const seed: [32]u8 = @splat(9);
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const root: local.storage_db_root_signing_identity.State = .{ .seed = seed, .root_incarnation = 7, .public_key = pair.public_key.toBytes() };
+    var receipt = (try testing.fencedAck()).signed.receipt;
+    receipt.owner.authority = .raft;
+    receipt.position = .{ .raft = .{ .term = 2, .index = 10 } };
+    const legacy = try testing.signedHistoricalReceipt(receipt, @splat(1));
+    var bound = legacy;
+    bound.quepaxa = .{ .incarnation = legacy.proof.identity.metadata_incarnation, .configuration = 2, .index = 11, .hash = @splat(8) };
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, bound.verifySignature());
+    var actual: RaftLocalScope = .{
+        .group_id = receipt.owner.group_id,
+        .namespace = receipt.owner.namespace,
+        .reporter = .{ .node_id = legacy.proof.identity.node_id, .store_id = legacy.proof.identity.store_id },
+        .reporter_incarnation = legacy.proof.reporter_incarnation,
+        .replica_id = legacy.proof.authority.raft,
+        .replica_catalog_revision = 1,
+        .root_generation = legacy.proof.root_generation,
+        .leader_term = 2,
+        .completed_index = 11,
+        .quepaxa_prefix = bound.completedPrefix(),
+    };
+    actual.quepaxa_prefix.?.quepaxa.?.incarnation[0] ^= 1;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, SignedReceipt.signOrdered(receipt, legacy.proof.identity, actual, root));
+    actual.quepaxa_prefix.?.quepaxa.?.incarnation = legacy.proof.identity.metadata_incarnation;
+    actual.completed_index -= 1;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, SignedReceipt.signOrdered(receipt, legacy.proof.identity, actual, root));
+    actual.completed_index += 1;
+    var view: RaftSigningView = .{ .identity = legacy.proof.identity, .reporter_incarnation = actual.reporter_incarnation, .group_id = actual.group_id, .namespace = actual.namespace, .replica_id = actual.replica_id, .root_generation = actual.root_generation, .reported_term = 0, .reported_applied_index = 0, .quepaxa_configuration = 2 };
+    try view.validate(legacy.proof.identity.metadata_incarnation, receipt.owner);
+    try view.requireLocal(actual);
+    view.quepaxa_configuration = 3;
+    try std.testing.expectError(error.IndexOwnerReceiptChanged, view.requireLocal(actual));
+    view.quepaxa_configuration = null;
+    view.reported_term = 1;
+    try std.testing.expectError(error.IndexOwnerReceiptChanged, view.requireLocal(actual));
+    const legacy_view = try std.json.Stringify.valueAlloc(std.testing.allocator, view, .{});
+    defer std.testing.allocator.free(legacy_view);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_view, "quepaxa_configuration") == null);
+    bound = try SignedReceipt.signOrdered(receipt, legacy.proof.identity, actual, root);
+    try bound.verifySignature();
+    try std.testing.expectEqualDeep(legacy.receipt, bound.receipt);
+    try std.testing.expect(!std.meta.eql(try legacy.commitment(), try bound.commitment()));
+    try std.testing.expectEqual(@as(u64, 11), bound.completedPrefix().?.applied_index);
+
+    const stored = try StoredProof.encode(bound, null, null, null, null);
+    try std.testing.expect(StoredProof.hasQuePaxaPrefix(stored.slice()));
+    const decoded = try StoredProof.decode(std.testing.allocator, stored.slice());
+    try std.testing.expectEqualDeep(bound, decoded.signed);
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, bound, .{});
+    defer std.testing.allocator.free(json);
+    const parsed = try std.json.parseFromSlice(SignedReceipt, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(bound, parsed.value);
+
+    var changed = bound;
+    changed.quepaxa.?.hash[0] ^= 1;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, changed.verifySignature());
+    changed = bound;
+    changed.quepaxa.?.incarnation[0] ^= 1;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, changed.evidenceDigest());
+    changed = bound;
+    changed.quepaxa.?.index = 9;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, changed.evidenceDigest());
+    changed = bound;
+    changed.quepaxa = null;
+    try std.testing.expectError(error.InvalidIndexOwnerReceipt, changed.verifySignature());
+}
+
 test "relational index publication ACK status binds exact committed digest not revisions or phases" {
     const request = try testing.fencedAck();
     const pending = testing.pendingAckStatus(request);
@@ -3649,6 +3877,48 @@ test "relational index publication Raft decisions bind immutable admission and e
     try (try consume_response.requireSignedConsumption(consume_request)).verify();
     source_scope.completed_index = 4;
     try std.testing.expectError(error.IndexOwnerReceiptChanged, source_permission.signRaftConsumption(build_lookup, reserved, consumed, source_scope, root));
+    // The current configuration can attest retained effects, including
+    // an effect originally applied before this configuration took over.
+    source_permission.raft_signing.?.quepaxa_configuration = 8;
+    source_permission.raft_signing.?.reported_term = 0;
+    source_permission.raft_signing.?.reported_applied_index = 0;
+    source_scope.leader_term = 8;
+    source_scope.completed_index = 6;
+    source_scope.quepaxa_prefix = .{ .applied_index = 6, .quepaxa = .{ .incarnation = source_permission.metadata_incarnation, .configuration = 8, .prefix = @splat(42) } };
+    const signed_source = try source_permission.signRaftSource(build_lookup, wire, source_scope, root);
+    const signed_target = try source_permission.signRaftClaims(build_lookup, claim_command, delivered, source_scope, root);
+    const signed_closure = try source_permission.signRaftClosure(build_lookup, closed.data, source_scope, root);
+    const signed_consumption = try source_permission.signRaftConsumption(build_lookup, reserved, consumed, source_scope, root);
+    const protocol = @import("../topology_protocol.zig");
+    const qp_source = SignedSourceBatch{ .binding = wire.binding, .header = wire.header.?, .proof = signed_source };
+    try qp_source.verifyFor(&source_body);
+    try (SignedClaimDelivery{ .outcome = delivered, .proof = signed_target }).verifyFor(claim_command);
+    const qp_closure: source_delivery.Signed = .{ .data = closed.data, .proof = signed_closure };
+    try qp_closure.verify();
+    const qp_completion: journal.CompletionRequest = .{
+        .query = .{ .table_id = request.table_id, .group_id = request.group_id, .id = request.id },
+        .consumed = try journal.Consumed.fromRecord(consumed, signed_consumption),
+    };
+    try qp_completion.validate();
+    try std.testing.expectEqual(protocol.quepaxa_index_delivery_version, qp_completion.decoderVersion());
+    try std.testing.expectEqual(protocol.quepaxa_index_delivery_version, (journal.Request{ .signed = qp_closure }).decoderVersion());
+    const encoded = try std.json.Stringify.valueAlloc(a, qp_completion, .{});
+    defer a.free(encoded);
+    const decoded_completion = try std.json.parseFromSlice(journal.CompletionRequest, a, encoded, .{});
+    defer decoded_completion.deinit();
+    try decoded_completion.value.validate();
+    try std.testing.expectEqualDeep(qp_completion, decoded_completion.value);
+    var tampered = decoded_completion.value;
+    tampered.consumed.proof.quepaxa_prefix.?.hash[0] ^= 1;
+    try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, tampered.validate());
+    tampered = decoded_completion.value;
+    tampered.consumed.proof.quepaxa_prefix = null;
+    try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, tampered.validate());
+    // Even an authentic signature cannot attach an effect to an earlier cut.
+    tampered = decoded_completion.value;
+    tampered.consumed.proof.quepaxa_prefix.?.index = 4;
+    tampered.consumed.proof = try tampered.consumed.proof.sign(root, try consumed.prefix().digest());
+    try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, tampered.validate());
     decision.disposition = .acknowledged;
     try std.testing.expectError(error.InvalidGenerationPublication, decision.raftControl(reserve_request, reserved));
     try dispatch.value.requireBinding(decision.head, decision.owner.owner, reserved, .raft, decision.metadata_incarnation);

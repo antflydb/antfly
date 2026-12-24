@@ -163,6 +163,65 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
     return result;
 }
 
+/// One immutable receiver observation is sufficient to select the next
+/// witness and check that it can be adopted. The ordered DB apply repeats
+/// every check against its own read set before advancing past that witness.
+pub fn proofAdoptionJson(db: *DB, alloc: Allocator, request: wire.Request, cancellation: types.CancellationToken) ![]u8 {
+    const adoption = @import("merge_proof_adoption.zig");
+    const publication = @import("artifact_publication.zig");
+    const target = request.operation.proof_adoption;
+    const receipt = target.receipt;
+    var read = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+    defer read.abort();
+    var fence = (try adoption.loadFence(alloc, &read, db.core.identity_namespace, receipt.transition_id, receipt.attempt, receipt.source.pin_digest)) orelse return error.MergeCopyFenced;
+    defer fence.deinit(alloc);
+    const expected = try pages.encode(alloc, receipt);
+    defer alloc.free(expected);
+    if (!std.mem.eql(u8, fence.progress_raw, expected)) return error.MergeCopyFenced;
+    if (try adoption.completion(&read, receipt, target.finish.cut_digest)) |end| {
+        try cancellation.check();
+        var finish = target.finish;
+        finish.adoption_end = end;
+        var batch: types.BatchRequest = .{ .merge_replication = context(request.scope), .merge_page = .{
+            .source = receipt.source,
+            .sequence = try std.math.add(u64, receipt.sequence, 1),
+            .phase = .tail,
+            .exhausted = true,
+            .digest = @splat(0),
+            .tail = .{ .finish = finish },
+        } };
+        batch.merge_page.?.digest = pages.commandDigest(batch);
+        try pages.validateRequest(batch);
+        return encoded(alloc, request, batch);
+    }
+    const authority = (try publication.authority(&read)) orelse return error.ArtifactCatalogDrift;
+    const frontier = try adoption.Frontier.read(&read, receipt, authority);
+    var command = frontier.next orelse return error.ArtifactCatalogCorrupt;
+    if (try adoption.Receipt.read(&read, command, authority) == null) {
+        try cancellation.check();
+        const resources = @import("../resource_manager.zig");
+        var budget = if (db.core.index_manager.resource_manager) |manager|
+            resources.BudgetedAllocator.init(manager, .shard_transition_working_set, alloc, 1)
+        else
+            null;
+        defer if (budget) |*value| value.deinit();
+        const work_alloc = if (budget) |*value| value.allocator() else alloc;
+        var candidate = (adoption.prepare(work_alloc, &read, &fence, command) catch |err| switch (err) {
+            error.ArtifactAdoptionUnsupported, error.ArtifactCatalogDrift => null,
+            error.OutOfMemory => {
+                if (budget) |*value| if (value.denied()) return error.ResourceBudgetExceeded;
+                return err;
+            },
+            else => return err,
+        }) orelse return encoded(alloc, request, null);
+        defer candidate.deinit(work_alloc);
+        if (!std.mem.eql(u8, &candidate.candidate.donor.record_digest, &command.record_digest)) return error.ArtifactCatalogCorrupt;
+        command.graph_rebinding = candidate.candidate.graph_rebinding;
+    }
+    try cancellation.check();
+    return encoded(alloc, request, .{ .merge_proof_adoption = command });
+}
+
 fn validateState(request: wire.Request, state: merge.State) !void {
     if (state.transition_id != request.scope.fence.transition_id or state.donor_group_id != request.scope.fence.owner_group_id or state.receiver_group_id != request.scope.fence.peer_group_id) return error.MergeCopyFenced;
 }

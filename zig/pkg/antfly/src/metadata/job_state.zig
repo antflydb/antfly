@@ -48,7 +48,7 @@ pub fn digest(bytes: []const u8) [32]u8 {
 }
 pub const WorkToken = @import("antfly_local_sources").api_operation.GroupWorkToken;
 
-/// Borrowed authority for the metadata group's agent job rows. The original
+/// Borrowed authority for agent rows or catalog-owned privacy checkpoints. The original
 /// token travels with every publication, including intermediate result chunks.
 pub const GroupWorkAuthority = struct {
     ptr: *anyopaque,
@@ -80,8 +80,18 @@ pub const GroupWorkAuthority = struct {
         return token;
     }
     pub fn publish(self: GroupWorkAuthority, token: WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
-        try validateMutation(key, expected, value);
         if (!isAgentStateKey(key)) return error.InvalidDocumentCheckpoint;
+        return self.publishOwned(token, key, expected, value);
+    }
+
+    /// The caller must use the catalog binding even with independent agent voters.
+    pub fn publishPrivacyCheckpoint(self: GroupWorkAuthority, token: WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+        if (!std.mem.startsWith(u8, key, "privacy/")) return error.InvalidDocumentCheckpoint;
+        return self.publishOwned(token, key, expected, value);
+    }
+
+    fn publishOwned(self: GroupWorkAuthority, token: WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+        try validateMutation(key, expected, value);
         var out: u8 = 0;
         try check(self.methods.publish(self.ptr, &token, .fromSlice(key), .fromSlice(expected orelse ""), .fromSlice(value), &out));
         return out != 0;
@@ -93,6 +103,24 @@ pub const GroupWorkAuthority = struct {
 pub const FencedAgentGroup = extern struct {
     persistence: Persistence,
     work_methods: *const GroupWorkAuthority.Methods,
+
+    worker_node: ?*const fn (*anyopaque, *u64) callconv(.c) errors.Status = null,
+
+    pub fn assignedWorker(self: FencedAgentGroup) !?u64 {
+        const lookup = self.worker_node orelse return null;
+        var node: u64 = 0;
+        try check(lookup(self.persistence.context, &node));
+        return if (node != 0) node else null;
+    }
+
+    pub fn workerLookup(comptime lookup: *const fn (*anyopaque) anyerror!?u64) *const fn (*anyopaque, *u64) callconv(.c) errors.Status {
+        return struct {
+            fn call(ptr: *anyopaque, node: *u64) callconv(.c) errors.Status {
+                node.* = (lookup(ptr) catch |err| return errors.statusFromErrorWithFallback(err, error.RestoreJobPersistenceUnavailable)) orelse 0;
+                return .ok;
+            }
+        }.call;
+    }
 
     pub fn workAuthority(self: FencedAgentGroup) GroupWorkAuthority {
         return .{ .ptr = self.persistence.context, .methods = self.work_methods };

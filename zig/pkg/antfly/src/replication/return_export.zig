@@ -15,7 +15,7 @@
 
 //! Capture the provisional image and receipts for a return to Raft.
 const std = @import("std");
-const SnapshotSource = @import("raft_engine").runtime.storage_iface.SnapshotSource;
+const checkpoint_storage = @import("replication_checkpoint");
 const handoff = @import("handoff.zig");
 const request_identity = @import("request_identity.zig");
 const return_image = @import("return_image.zig");
@@ -55,7 +55,7 @@ pub const Draft = struct {
 
 pub const Capture = struct {
     draft: Draft,
-    source: SnapshotSource,
+    source: checkpoint_storage.Pin,
 
     /// Consume the capture. Materialize the immutable snapshot outside the
     /// peer's apply lock. A later command invalidates the plan at seal time.

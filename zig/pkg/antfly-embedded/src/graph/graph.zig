@@ -19232,6 +19232,34 @@ pub const GraphIndex = struct {
         return true;
     }
 
+    /// Reconcile a committed control exactly once. Paired HITS metrics share
+    /// a revision, so a delayed pause cannot undo a resume on its sibling.
+    pub fn reconcileMetricControl(self: *GraphIndex, metric: []const u8, incarnation: u64, revision: u64, paused: bool) !void {
+        if (incarnation == 0 or revision == 0) return error.InvalidGraphMetricAction;
+        const cfg = self.metricConfig(metric) orelse return error.MetricNotReady;
+        var buffer: [20]u8 = undefined;
+        const generation = try std.fmt.bufPrint(&buffer, "{d}", .{incarnation});
+        const key = try self.graphMetricControlKeyAlloc(&.{ self.graphMetricLifecycleOwnerConfig(cfg).name, "catalog_revision", generation });
+        defer self.alloc.free(key);
+        var batch = try self.beginWriteReverseBatchWithOptions(.{});
+        errdefer batch.abort();
+        if (try readU64OrZero(&batch, key) >= revision) {
+            batch.abort();
+            return;
+        }
+        const now = self.clock.nowRealtimeMs();
+        for ([_]?GraphMetricConfig{ cfg, self.pairedHitsMetricConfig(cfg) }) |candidate| {
+            const target = candidate orelse continue;
+            if (paused) {
+                try self.pauseGraphMetricMaintenanceInBatch(&batch, target.name, now);
+            } else {
+                try self.resumeGraphMetricMaintenanceInBatch(&batch, target.name, now);
+            }
+        }
+        try putU64(&batch, key, revision);
+        try batch.commit();
+    }
+
     pub fn pauseGraphMetricMaintenance(self: *GraphIndex, metric_name: []const u8) !GraphMetricStatus {
         const cfg = self.metricConfig(metric_name) orelse return error.MetricNotReady;
         var batch = try self.beginWriteReverseBatchWithOptions(.{ .durability = .ride_along });
@@ -38266,6 +38294,16 @@ test "graph compatible HITS aliases share lifecycle controls and reject stale pu
     defer resumed_hub.deinit(alloc);
     try std.testing.expect(!resumed.maintenance_paused);
     try std.testing.expect(!resumed_hub.maintenance_paused);
+
+    try graph.reconcileMetricControl("hub", 13, 1, true);
+    var first = try graph.graphMetricStatus("authority");
+    defer first.deinit(alloc);
+    try std.testing.expect(first.maintenance_paused);
+    try graph.reconcileMetricControl("authority", 13, 2, false);
+    try graph.reconcileMetricControl("hub", 13, 1, true);
+    var after_retry = try graph.graphMetricStatus("hub");
+    defer after_retry.deinit(alloc);
+    try std.testing.expect(!after_retry.maintenance_paused);
 
     try graph.deleteGraphMetricMaterialization("hub");
     var deleted_authority = try graph.graphMetricStatus("authority");

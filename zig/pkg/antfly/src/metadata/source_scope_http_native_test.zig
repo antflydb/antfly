@@ -34,6 +34,31 @@ pub fn verify(a: A, svc: anytype, client: *client_mod.MetadataHttpClient, uri: [
     try svc.upsertTable(.{ .table_id = 77, .name = "docs", .replication_sources_json = sources });
     const identity = try svc.catalogIdentity();
     const scope: control.Scope = .{ .table_id = 77, .source_id = @splat(71), .source_ordinal = 0, .generation = 1, .definition = try control.definitionDigest(a, sources, 0), .provider = @splat(72), .destination = .native, .destination_binding = @splat(73) };
+    const metadata = @import("table_manager.zig");
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const table = (try store.getTable(a, identity.metadata_group_id, scope.table_id)) orelse return error.TableNotFound;
+    defer metadata.freeTable(a, table);
+    const MissingBootstrap = struct {
+        table: metadata.TableRecord,
+
+        pub fn check(self: @This(), alloc: A, projected: anytype, group: u64) !void {
+            try @import("native_source_delivery.zig").requireBootstrapStatus(alloc, projected, group, self.table, .{
+                .table_id = self.table.table_id,
+                .source_ordinal = 0,
+                .source_kind = "postgres",
+                .phase = control.native_bootstrap_prepared_phase,
+            });
+        }
+    };
+    try std.testing.expectError(error.ReplicationCutoverAuthorityLost, control.mutateOnServiceGuarded(svc, a, .{
+        .table_id = scope.table_id,
+        .source_id = scope.source_id,
+        .expected_revision = 0,
+        .expected_binding = scope.identity(),
+        .expected_catalog_digest = control.digest(sources),
+        .mutation = .{ .configure = scope },
+    }, context, MissingBootstrap{ .table = table }));
     try std.testing.expect(try svc.legacyReplicationSourceIntakeAllowed(scope.table_id, 0, scope.definition));
     try mutate(a, svc, scope, sources, .{ .configure = scope }, context);
     try std.testing.expect(!try svc.legacyReplicationSourceIntakeAllowed(scope.table_id, 0, scope.definition));

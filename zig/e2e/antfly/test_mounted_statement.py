@@ -64,7 +64,7 @@ def test_raft_hourly_activation(three_by_three_backup_cluster):
 )
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [{"backend": "quepaxa", "data_node_count": 6}],
+    [{"backend": "quepaxa", "data_voters": 6}],
     indirect=True,
 )
 def test_disjoint_hourly_activation(three_by_three_backup_cluster):
@@ -82,7 +82,9 @@ def _exercise_hourly_activation(cluster, *, disjoint=False):
         session.headers["Connection"] = "close"
         backups._create_cluster_table_when_admitted(cluster, session, name, config)
         topology = backups.wait_until(
-            lambda: cluster.fully_replicated_topology(name, shard_count=shards),
+            lambda: cluster.fully_replicated_topology(
+                name, shard_count=shards, replica_count=3
+            ),
             timeout_s=90,
             interval_s=0.5,
         )

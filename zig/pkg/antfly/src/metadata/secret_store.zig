@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Encrypted, scope-CAS metadata Raft persistence. Key providers run only in
+//! Encrypted, scope-CAS metadata persistence. Key providers run only in
 //! preparation/read paths. Deterministic apply uses ciphertext framing alone.
 const std = @import("std");
 const collection = @import("../common/secret_collection.zig");
@@ -65,6 +65,50 @@ pub fn keyForScope(buf: []u8, group_id: u64, scope: []const u8) ![]const u8 {
     if (buf.len - prefix.len < digest.len) return error.NoSpaceLeft;
     @memcpy(buf[prefix.len..][0..digest.len], &digest);
     return buf[0 .. prefix.len + digest.len];
+}
+
+// A later revision may already have overwritten this publication. Only
+// different bytes at the proposed revision prove the CAS lost.
+fn publicationVisible(a: std.mem.Allocator, scope: []const u8, applied: ?[]const u8, bytes: []const u8, revision: u64) !bool {
+    if (applied) |b| if (std.mem.eql(u8, b, bytes)) return true;
+    var observed = collection.decode(a, scope, applied) catch return error.OutcomeUnknown;
+    defer observed.deinit(a);
+    if (observed.revision == revision) return error.Conflict;
+    if (observed.revision > revision) return error.OutcomeUnknown;
+    return false;
+}
+
+/// Each catalog voter can propose the encrypted scope CAS itself. Bind it
+/// to the cut at which the writer checked the previous revision.
+pub fn QuePaxaStore(comptime Group: type) type {
+    return collection.Store(struct {
+        group: *Group,
+
+        pub fn read(self: *@This(), a: std.mem.Allocator, scope: []const u8) !collection.Snapshot {
+            _ = try self.group.readBarrier();
+            return .{ .bytes = try self.group.store.getSecretCollection(a, self.group.peer.log.config.group, scope) };
+        }
+
+        pub fn publish(self: *@This(), a: std.mem.Allocator, scope: []const u8, previous: collection.Snapshot, bytes: []const u8) !void {
+            var before = try collection.decode(a, scope, previous.bytes);
+            defer before.deinit(a);
+            const encoded = try encodePublication(a, before.revision, bytes);
+            defer a.free(encoded);
+            const cut = try self.group.readCut();
+            const current = try self.group.store.getSecretCollection(a, cut.group, scope);
+            defer if (current) |b| a.free(b);
+            var view = try collection.decode(a, scope, current);
+            defer view.deinit(a);
+            if (view.revision != before.revision) return error.Conflict;
+            self.group.publishSecretAfter(cut, encoded) catch |err| switch (err) {
+                error.PrefixChanged => return error.Conflict,
+                else => return error.OutcomeUnknown,
+            };
+            const applied = self.group.store.getSecretCollection(a, cut.group, scope) catch return error.OutcomeUnknown;
+            defer if (applied) |b| a.free(b);
+            if (!try publicationVisible(a, scope, applied, bytes, before.revision + 1)) return error.OutcomeUnknown;
+        }
+    });
 }
 
 pub const Backend = struct {
@@ -166,15 +210,7 @@ pub const Backend = struct {
             self.service.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline }) catch return error.OutcomeUnknown;
             const applied = store.getSecretCollection(alloc, self.service.metadata_group_id, scope) catch return error.OutcomeUnknown;
             defer if (applied) |b| alloc.free(b);
-            if (applied) |b| {
-                if (std.mem.eql(u8, b, bytes)) return;
-            }
-            var observed = collection.decode(alloc, scope, applied) catch return error.OutcomeUnknown;
-            defer observed.deinit(alloc);
-            // At exactly the proposed revision, a different publication proves
-            // this CAS lost. A later revision could have overwritten our commit.
-            if (observed.revision == before.revision + 1) return error.Conflict;
-            if (observed.revision > before.revision + 1) return error.OutcomeUnknown;
+            if (try publicationVisible(alloc, scope, applied, bytes, before.revision + 1)) return;
             time.sleepNs(std.time.ns_per_ms);
         }
         return error.OutcomeUnknown;

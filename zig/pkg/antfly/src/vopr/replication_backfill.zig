@@ -22,6 +22,7 @@ const vopr = @import("vopr");
 const replication = @import("../metadata/replication_backfill.zig");
 const foreign = @import("../foreign/source.zig");
 const table_writes = @import("antfly_local_sources").api_table_write_source;
+const transaction = @import("antfly_local_sources").api_local_table_writes.distributed_txn;
 const db_types = @import("antfly_local_sources").storage_db_types;
 const table_manager = @import("../metadata/table_manager.zig");
 const VoprTestAllocator = std.heap.SafeAllocator;
@@ -753,26 +754,32 @@ pub const Scenario = struct {
             };
         }
 
-        fn batch(
-            ptr: *anyopaque,
-            allocator: std.mem.Allocator,
-            table_name: []const u8,
-            req: db_types.BatchRequest,
-        ) !?void {
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_types.BatchRequest) !?void {
+            return error.UnexpectedUncoordinatedReplicationWrite;
+        }
+
+        fn commit(ptr: *anyopaque, allocator: std.mem.Allocator, requests: []const transaction.TableCommitRequest, sync: db_types.SyncLevel) !?transaction.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (requests.len != 1 or requests[0].source_producer != .legacy_cdc) return error.UnsupportedReplicationRoute;
             self.apply_calls += 1;
             if (self.mode == .target_crash and self.fault_armed) {
                 self.fault_armed = false;
                 return error.ConnectionResetByPeer;
             }
-            if (self.external_write_source) |write_source| {
-                _ = try write_source.batch(allocator, table_name, req) orelse
-                    return error.ReplicationTargetBatchUnsupported;
-            }
+            // The in-memory fixture owns one participant. Mounted scenarios
+            // must retain the actual transaction result, including pending work.
+            const outcome: transaction.CommitOutcome = if (self.external_write_source) |writer|
+                (try writer.commitBatch(allocator, requests, sync)) orelse return error.UnsupportedReplicationRoute
+            else
+                .{ .committed = .{ .participant_count = 1 } };
+            if (outcome == .conflict) return outcome;
+            const result = outcome.committed;
+            if (result.propagation_pending or result.visibility_pending or result.visibility_retry_pending or result.visibility_repair_required) return outcome;
+            const req = requests[0];
             for (req.writes) |write| self.markApplied(write.key);
             for (req.transforms) |transform| self.markApplied(transform.key);
             for (req.deletes) |key| self.clearApplied(key);
-            return {};
+            return outcome;
         }
 
         fn markApplied(self: *@This(), key: []const u8) void {
@@ -788,7 +795,7 @@ pub const Scenario = struct {
         }
 
         fn writeSource(self: *@This()) table_writes.TableWriteSource {
-            return .{ .ptr = self, .vtable = &.{ .batch = batch } };
+            return .{ .ptr = self, .supports_transaction_producers = true, .vtable = &.{ .batch = batch, .commit_batch = commit } };
         }
 
         fn run(self: *@This()) !void {

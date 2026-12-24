@@ -36,8 +36,12 @@ pub const Bound = struct {
     root: Step,
 };
 
+pub fn mayHaveIncomingForeignKeys(table: catalog.Table) bool {
+    return table.has_incoming_foreign_keys or (table.trigger_functions_active and table.incoming_foreign_keys == null);
+}
+
 pub fn requiresCoordination(table: catalog.Table) bool {
-    return table.has_triggers or table.has_incoming_foreign_keys or (table.trigger_functions_active and table.incoming_foreign_keys == null);
+    return table.has_triggers or mayHaveIncomingForeignKeys(table);
 }
 
 /// Ordinary protected DML needs the same command-owned preparation, AFTER

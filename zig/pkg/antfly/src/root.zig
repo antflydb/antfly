@@ -343,6 +343,7 @@ test {
     _ = metadata_admin;
     _ = metadata_http_routes;
     _ = metadata_http_server;
+    _ = @import("metadata/node_operations.zig");
     _ = metadata_http_client;
     _ = metadata_service;
     _ = metadata_server;

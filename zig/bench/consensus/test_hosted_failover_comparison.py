@@ -1,0 +1,745 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for matched trials and ambiguous writes at the fault cut."""
+
+import errno
+import io
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, Event
+from unittest.mock import Mock, patch
+
+from hosted_catalog_recovery import (
+    CatalogFaultCut,
+    ContendedCounter,
+    UnconfirmedIncrement,
+    catalog_sequence_identities,
+    check_counter_history,
+    check_unconfirmed_sequence,
+    create_mixed_catalog_objects,
+    journal_counters,
+    journal_deltas,
+    measure_public_mixed_rows,
+    measure_public_voter_crash,
+    placement_intents_complete,
+    read_cold_receipt,
+    write_failure_evidence,
+)
+from hosted_failover_comparison import (
+    PROFILES,
+    arguments,
+    retained_storage,
+    trial_medians,
+    trial_metrics,
+    verify,
+)
+
+
+class ComparisonTests(unittest.TestCase):
+    def test_catalog_fault_waits_for_request_body_and_keeps_original_reply(self):
+        cut = CatalogFaultCut(2)
+        stopped = Event()
+        sent = Event()
+
+        def inject(before_stop):
+            before_stop()
+            self.assertTrue(sent.is_set())
+            stopped.set()
+            return 2, 123
+
+        def committed(name):
+            body = {
+                "catalog_receipt": {
+                    "name": name,
+                    "kind": "sequence",
+                    "state": "committed",
+                }
+            }
+            return 200, json.dumps(body).encode(), {}
+
+        def normal(endpoint, method, body, timeout):
+            return committed(body["statement"].split()[2])
+
+        def send(method, path, *, body, headers):
+            self.assertFalse(cut.sent.is_set())
+            self.assertEqual((method, path), ("POST", "/db/v1/sql"))
+            self.assertIn("CREATE SEQUENCE peer2 ", json.loads(body)["statement"])
+            sent.set()
+
+        def reply():
+            self.assertTrue(stopped.wait(timeout=5))
+            return response
+
+        with (
+            patch(
+                "hosted_catalog_recovery.json_response", side_effect=normal
+            ) as normal_post,
+            patch("hosted_catalog_recovery.http.client.HTTPConnection") as connect,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            conn = connect.return_value
+            conn.request.side_effect = send
+            response = conn.getresponse.return_value
+            raw = response.__enter__.return_value
+            raw.status, raw.read.return_value, raw.headers = committed("peer2")
+            conn.getresponse.side_effect = reply
+            futures = [
+                pool.submit(
+                    create_mixed_catalog_objects,
+                    "http://localhost:8080",
+                    "reader",
+                    [name + "1", name + "2"],
+                    crash=inject if name == "owner" else None,
+                    kind="sequence",
+                    cut=cut,
+                )
+                for name in ("peer", "owner")
+            ]
+            peer, owner = [future.result(timeout=10) for future in futures]
+        self.assertEqual(owner[-1], (2, 123))
+        self.assertIsNone(peer[-1])
+        self.assertEqual([r["name"] for r in peer[3]], ["peer1", "peer2"])
+        conn.request.assert_called_once()
+        self.assertEqual(normal_post.call_count, 3)
+
+    def test_journal_measurement_requires_all_voters_or_legacy_absence(self):
+        cluster = Mock(processes={1: None, 2: None})
+        with patch("hosted_catalog_recovery.request") as read:
+            read.return_value = (404, b"")
+            self.assertEqual(journal_counters(cluster), {})
+            first = (200, b'{"version":1,"node":1,"system_catalog":{"committed":7}}')
+            read.side_effect = [first, (404, b"")]
+            with self.assertRaisesRegex(AssertionError, "partial"):
+                journal_counters(cluster)
+            read.side_effect = [first, (403, b"")]
+            with self.assertRaises(AssertionError):
+                journal_counters(cluster)
+
+    def test_journal_deltas_exclude_warmup_and_reject_resets(self):
+        start = {1: {"committed": 1, "prefix_changed": 4}}
+        end = {1: {"committed": 65, "prefix_changed": 6}}
+        self.assertEqual(
+            journal_deltas(start, end), {1: {"committed": 64, "prefix_changed": 2}}
+        )
+        for invalid in ({}, {1: {}}, end):
+            with self.assertRaises(AssertionError):
+                journal_deltas(invalid, start)
+
+    def test_trial_summary_keeps_fault_and_throughput_units_distinct(self):
+        storage = {
+            "metadata": {"total_bytes": 20, "allocated_total_bytes": 16},
+            "data": {"total_bytes": 40, "allocated_total_bytes": 32},
+        }
+        resources = {
+            "cluster": {
+                "sampled_cpu_s": 2,
+                "sampled_peak_rss_bytes": 50,
+                "sampled_peak_threads": 20,
+                "threads_at_peak_rss": 15,
+            }
+        }
+        row = {
+            "voter_resources": resources,
+            "operations_per_s": 123,
+            "updates": {"p99_ms": 10},
+            "strong_reads": {"p99_ms": 7},
+            "catalog_creates": {"operations_per_s": 5, "p99_ms": 100},
+            "ms_to_first_new_update_ack": 11,
+            "ms_to_first_new_catalog_commit": 200,
+        }
+        first = trial_metrics("metadata_crash", row, storage)
+        self.assertEqual(first["retained_allocated_bytes"], 48)
+        self.assertEqual(first["ms_to_first_new_catalog_commit"], 200)
+        self.assertEqual(first["data_operations_per_s"], 123)
+        del storage["data"]["allocated_total_bytes"]
+        resources["cluster"]["sampled_peak_threads"] = 24
+        resources["cluster"]["threads_at_peak_rss"] = 17
+        row["updates"]["p99_ms"] = 30
+        second = trial_metrics("metadata_crash", row, storage)
+        summary = trial_medians([first, second])
+        self.assertNotIn("retained_allocated_bytes", summary)
+        self.assertEqual(summary["retained_logical_bytes"], 60)
+        self.assertEqual(summary["update_p99_ms"], 20)
+        self.assertEqual(summary["sampled_peak_threads"], 22)
+        self.assertEqual(summary["threads_at_peak_rss"], 16)
+        crash = trial_metrics(
+            "public_voter_crash",
+            {
+                "voter_resources": resources,
+                "acknowledged_writes_per_s": 45,
+                "acknowledged_write_latency": {"p99_ms": 17},
+                "strong_read_latency": {"p99_ms": 8},
+                "ms_to_first_new_write_ack": 150,
+            },
+            storage,
+        )
+        self.assertNotIn("data_operations_per_s", crash)
+        self.assertEqual(crash["acknowledged_writes_per_s"], 45)
+        self.assertEqual(crash["ms_to_first_new_write_ack"], 150)
+
+    def test_voter_outcomes_survive_unrelated_log_traffic(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "process.log"
+            self.assertIn("error", write_failure_evidence(path))
+            errors = [
+                "warning: QuePaxa write outcome unknown group_id=5 slot=3 phase=apply",
+                "warning: data raft batch forward outcome unknown group_id=6",
+                "warning: data raft batch outcome missing group_id=6 index=42",
+                "warning: public table batch outcome unknown table=placed err=DeadlineExceeded",
+            ]
+            path.write_text(
+                "\n".join(errors)
+                + "\n"
+                + "warning: data raft pre-admission failed phase=metadata_refresh\n"
+                * 60
+                + "warning: data raft document apply deferred\n" * 100
+            )
+            report = write_failure_evidence(path)
+            self.assertEqual(report["unconfirmed"], errors)
+            self.assertEqual(len(report["refusals"]), 8)
+
+    def test_cold_receipt_reads_share_the_original_deadline_across_port_pressure(self):
+        uri = "http://localhost/documents/key?consistency=read_index"
+        busy = urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy"))
+        with (
+            patch(
+                "hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 1, 1, 1.05]
+            ),
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch(
+                "hosted_catalog_recovery.json_request",
+                side_effect=[busy, (503, b""), (404, b"")],
+            ) as get,
+        ):
+            self.assertEqual(read_cold_receipt(uri, 2), (404, b"", 1))
+        self.assertEqual([call.args for call in get.call_args_list], [(uri, "GET")] * 3)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in get.call_args_list], [2, 1, 0.95]
+        )
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 0.05])
+
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 0.5]),
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch("hosted_catalog_recovery.json_request", side_effect=busy) as get,
+            self.assertRaises(TimeoutError),
+        ):
+            read_cold_receipt(uri, 0.5)
+        sleep.assert_called_once_with(0.5)
+        get.assert_called_once()
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", return_value=0),
+            patch(
+                "hosted_catalog_recovery.json_request",
+                side_effect=ConnectionResetError(),
+            ) as get,
+            self.assertRaises(ConnectionResetError),
+        ):
+            read_cold_receipt(uri, 1)
+        get.assert_called_once()
+
+    def test_unknown_increments_are_observed_without_replay_or_success(self):
+        both = Barrier(2, timeout=5)
+
+        def send(url, method, payload, **kwargs):
+            if "inserts" in payload:
+                return 201, b'{"status":"committed","inserted":1}', {}
+            both.wait()
+            if payload["transforms"][0]["operations"][1]["path"] == "writer_0":
+                return 409, b"write outcome unknown", {}
+            raise ConnectionResetError("response lost")
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send) as post,
+            patch("hosted_catalog_recovery.assert_mixed_document"),
+            patch(
+                "hosted_catalog_recovery.json_request",
+                side_effect=[
+                    TimeoutError("offline"),
+                    urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy")),
+                    (200, b'{"writer_0":1,"writer_1":0}'),
+                ],
+            ) as get,
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch("sys.stderr", new_callable=io.StringIO) as log,
+            self.assertRaisesRegex(UnconfirmedIncrement, "write outcome unknown"),
+        ):
+            measure_public_mixed_rows(
+                "writer", ["one", "two"], "raft", 2, 3, contended=True
+            )
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(get.call_count, 3)
+        sleep.assert_called_once_with(1)
+        for call in get.call_args_list:
+            self.assertEqual(call.args[1], "GET")
+            self.assertIn("consistency=read_index", call.args[0])
+        first, second = [
+            json.loads(line.removeprefix("Unconfirmed increments: "))
+            for line in log.getvalue().splitlines()
+        ]
+        self.assertEqual(first["error"], "offline")
+        self.assertEqual(second["port_retries"], 1)
+        self.assertEqual(second["attempted"], {"writer_0": 1, "writer_1": 1})
+        self.assertEqual(second["observed"], {"writer_0": 1, "writer_1": 0})
+
+    def test_independent_unknown_increments_read_each_key_without_replay(self):
+        both = Barrier(2, timeout=5)
+
+        def send(url, method, payload, **kwargs):
+            if "inserts" in payload:
+                return 201, b'{"status":"committed","inserted":1}', {}
+            both.wait()
+            return 409, b"write outcome unknown", {}
+
+        def observe(uri, method, **kwargs):
+            self.assertEqual(method, "GET")
+            self.assertIn("?consistency=read_index", uri)
+            return 200, b'{"count":1}' if "mixed-000001?" in uri else b'{"count":0}'
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send) as post,
+            patch("hosted_catalog_recovery.assert_mixed_document"),
+            patch("hosted_catalog_recovery.json_request", side_effect=observe) as get,
+            patch("sys.stderr", new_callable=io.StringIO) as log,
+            self.assertRaisesRegex(UnconfirmedIncrement, "write outcome unknown"),
+        ):
+            measure_public_mixed_rows("writer", ["one", "two"], "raft", 2, 3)
+        self.assertEqual(post.call_count, 4)
+        self.assertEqual(get.call_count, 4)
+        diagnostics = [
+            json.loads(line.removeprefix("Unconfirmed increments: "))
+            for line in log.getvalue().splitlines()
+        ]
+        self.assertEqual(
+            {(d["key"], d["reader"], d["observed"]["count"]) for d in diagnostics},
+            {
+                (f"mixed-{i:06d}", reader, i)
+                for i in range(2)
+                for reader in ("one", "two")
+            },
+        )
+        for d in diagnostics:
+            self.assertEqual(d["attempted"], {"count": 1})
+
+    def test_crash_waits_for_next_dispatch_when_halfway_ack_drains_writes(self):
+        killed = Event()
+        process = Mock()
+        process.poll.return_value = None
+        process.kill.side_effect = killed.set
+        endpoints = []
+
+        def send(url, method, payload, timeout):
+            endpoints.append(url.split("/")[0])
+            if len(endpoints) == 3:
+                self.assertTrue(killed.wait(5))
+                raise ConnectionResetError()
+            return 201, b'{"status":"committed","inserted":1}', {}
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send),
+            patch("hosted_catalog_recovery.assert_mixed_document", return_value={}),
+        ):
+            receipts, timing = measure_public_voter_crash(
+                "writer", ["survivor"], process, 1, 4, indexed=False
+            )
+        process.kill.assert_called_once()
+        self.assertEqual(endpoints, ["writer", "writer", "writer", "survivor"])
+        self.assertEqual(timing["write_attempts_in_flight_at_crash"], 1)
+        self.assertEqual(timing["pre_crash_acknowledged"], 2)
+        self.assertEqual(timing["post_crash_dispatched_and_acknowledged"], 1)
+        self.assertEqual([ack for _, _, ack in receipts], [True, True, False, True])
+
+    def test_partial_placement_waits_only_for_missing_intents(self):
+        ids = [100, 101, 102]
+
+        def intent(member, group=1, peers=None):
+            return {
+                "record": {"local_node_id": member, "group_id": group},
+                "peer_node_ids": peers if peers is not None else [100, 102, 101],
+            }
+
+        ready = [intent(i) for i in ids]
+        for count in range(3):
+            self.assertFalse(placement_intents_complete(ready[:count], ids))
+        self.assertTrue(placement_intents_complete(ready, ids))
+        for invalid in (
+            intent(100),
+            intent(103),
+            intent(101, group=2),
+            intent(101, peers=[100, 101]),
+        ):
+            with self.assertRaises(AssertionError):
+                placement_intents_complete([ready[0], invalid], ids)
+
+    def test_retained_storage_counts_offline_voters_and_excludes_process_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for voter in range(1, 4):
+                for name, role in (
+                    (str(voter), "metadata"),
+                    (f"data-{99 + voter}", "data"),
+                ):
+                    home = root / name / role / "replicas"
+                    home.mkdir(parents=True)
+                    (home / "wal").write_bytes(bytes(voter))
+                    (root / name / "process.log").write_bytes(bytes(1000))
+            (root / "data-before-mount" / "data").mkdir(parents=True)
+            data = root / "data-102" / "data"
+            (data / "snapshot").write_bytes(bytes(15))
+            (data / "alias").symlink_to(data / "snapshot")
+            result = retained_storage(root)
+            self.assertEqual(result["metadata"]["total_bytes"], 6)
+            self.assertEqual(result["data"]["total_bytes"], 21)
+            self.assertEqual(result["data"]["voters"]["data-102"], 18)
+            (data / "replicas" / "wal").unlink()
+            (data / "snapshot").unlink()
+            with self.assertRaisesRegex(ValueError, "Empty voter"):
+                retained_storage(root)
+
+    @unittest.skipUnless(hasattr(os.stat_result, "st_blocks"), "requires block counts")
+    def test_retained_storage_deduplicates_hard_links_and_measures_sparse_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for voter in range(1, 4):
+                for home in (
+                    root / str(voter) / "metadata",
+                    root / f"data-{99 + voter}" / "data",
+                ):
+                    home.mkdir(parents=True)
+                    (home / "log").write_bytes(b"x")
+            home = root / "data-100" / "data"
+            snapshot = home / "snapshot"
+            with snapshot.open("wb") as stream:
+                stream.seek(1 << 20)
+                stream.write(b"x")
+            (home / "link").hardlink_to(snapshot)
+            (root / "data-101" / "data" / "link").hardlink_to(snapshot)
+            (home / "alias").symlink_to(snapshot)
+            data = retained_storage(root)["data"]
+            logs = [
+                p.stat().st_blocks * 512 for p in sorted(root.glob("data-*/data/log"))
+            ]
+            extent = snapshot.stat().st_blocks * 512
+            self.assertEqual(data["allocated_total_bytes"], sum(logs) + extent)
+            self.assertEqual(
+                data["allocated_voter_bytes"],
+                {
+                    "data-100": logs[0] + extent,
+                    "data-101": logs[1] + extent,
+                    "data-102": logs[2],
+                },
+            )
+            self.assertEqual(data["total_bytes"], 3 + 3 * snapshot.stat().st_size)
+
+    def test_only_engine_changes_within_pair(self):
+        for profile in PROFILES:
+            raft = arguments("antfly", "raft", profile)
+            quepaxa = arguments("antfly", "quepaxa", profile)
+            self.assertEqual(raft.count("raft"), 2)
+            self.assertEqual(raft.count("antfly"), 2)
+            self.assertEqual(
+                ["quepaxa" if item == "raft" else item for item in raft], quepaxa
+            )
+
+    def test_longer_trials_require_the_full_history_and_cold_count(self):
+        command = arguments("antfly", "raft", "contended", 150)
+        offset = command.index("--mixed-rows")
+        self.assertEqual(command[offset + 1 : offset + 3], ["16", "150"])
+        measured = {
+            "phase": "steady",
+            "data_backend": "raft",
+            "metadata_backend": "raft",
+            "default_full_text": True,
+            "full_text_indexes": ["full_text_index_v0"],
+            "clients": 16,
+            "pairs_per_client": 150,
+            "voter_resources": {"samples": 2},
+            "write_admission_limit_override": 32,
+            "read_voters": 2,
+            "read_concurrency_limit": 8,
+            "updates": {"count": 2400},
+            "strong_reads": {"count": 2400},
+            "catalog_creates": {
+                "count": 16,
+                "concurrency": 1,
+                "kind": "sequence",
+                "committed_during_data": 16,
+                "verified_exact_receipt": True,
+            },
+            "writers_per_key": 16,
+            "counter_history_verified": True,
+        }
+        data = {
+            "phase": "cold_majority",
+            "recovered_counters": 1,
+            "verified_increments": 2400,
+            "verified_voters": 2,
+        }
+        catalog = {
+            "phase": "cold_metadata_majority",
+            "verified_catalog_creates": 17,
+            "verified_catalog_receipts": 17,
+            "verified_expired_receipts": 0,
+            "verified_receipt_endpoints": 2,
+        }
+        verify([measured, data, catalog], "raft", "contended", 150)
+        for record, field, short in (
+            (data, "verified_increments", 2399),
+            (measured, "updates", {"count": 400}),
+            (measured, "strong_reads", {"count": 2399}),
+            (measured, "counter_history_verified", False),
+        ):
+            with patch.dict(record, {field: short}), self.assertRaises(ValueError):
+                verify([measured, data, catalog], "raft", "contended", 150)
+
+    def test_sequence_lookup_preserves_unique_ids_across_setup_and_full_batch(self):
+        names = [f"s{i}" for i in range(65)]
+        ids = dict(zip(names, range(1, 66)))
+        sizes = []
+
+        def snapshot(cluster, voter, request):
+            targets = request["sql_sequence_snapshot"]["targets"]
+            sizes.append(len(targets))
+            return {
+                "entries": [
+                    {
+                        "target": target,
+                        "value": {"sequence": {"id": ids[target["table"]]}},
+                    }
+                    for target in reversed(targets)
+                ]
+            }
+
+        with patch("hosted_catalog_recovery.catalog_call", side_effect=snapshot):
+            self.assertEqual(catalog_sequence_identities(None, 1, names), ids)
+            self.assertEqual(sizes, [64, 1])
+            ids["s64"] = ids["s0"]
+            with self.assertRaises(AssertionError):
+                catalog_sequence_identities(None, 1, names)
+
+    def test_concurrent_catalog_requires_overlap_and_every_cold_receipt(self):
+        profile = "catalog_concurrent"
+        command = arguments("antfly", "quepaxa", profile)
+        self.assertEqual(command[command.index("--mixed-catalog-creates") + 1], "64")
+        self.assertEqual(command[command.index("--mixed-catalog-concurrency") + 1], "4")
+        creates = {
+            "count": 64,
+            "concurrency": 4,
+            "kind": "sequence",
+            "committed_during_data": 20,
+            "verified_exact_receipt": True,
+        }
+        measured = {
+            "phase": "steady",
+            "data_backend": "quepaxa",
+            "metadata_backend": "quepaxa",
+            "default_full_text": True,
+            "full_text_indexes": ["full_text_index_v0"],
+            "clients": 16,
+            "pairs_per_client": 25,
+            "voter_resources": {"samples": 2},
+            "write_admission_limit_override": 32,
+            "read_voters": 2,
+            "read_concurrency_limit": 8,
+            "updates": {"count": 400},
+            "strong_reads": {"count": 400},
+            "catalog_creates": creates,
+            "writers_per_key": 1,
+            "counter_history_verified": False,
+        }
+        data = {
+            "phase": "cold_majority",
+            "recovered_counters": 16,
+            "verified_increments": 400,
+            "verified_voters": 2,
+        }
+        catalog = {
+            "phase": "cold_metadata_majority",
+            "verified_catalog_creates": 65,
+            "verified_catalog_receipts": 64,
+            "verified_expired_receipts": 1,
+            "verified_receipt_endpoints": 2,
+        }
+        verify([measured, data, catalog], "quepaxa", profile)
+        for record, field, invalid in (
+            (creates, "concurrency", 1),
+            (creates, "committed_during_data", 0),
+            (creates, "count", 63),
+            (catalog, "verified_catalog_receipts", 63),
+            (catalog, "verified_expired_receipts", 0),
+            (catalog, "verified_catalog_creates", 64),
+        ):
+            with patch.dict(record, {field: invalid}), self.assertRaises(ValueError):
+                verify([measured, data, catalog], "quepaxa", profile)
+
+        fault = "catalog_concurrent_crash"
+        self.assertIn("--mixed-metadata-crash", arguments("antfly", "raft", fault))
+        measured.update(
+            phase="metadata_crash",
+            pre_crash_acknowledged_updates=70,
+            post_crash_dispatched_and_acknowledged_updates=316,
+            ms_to_first_new_catalog_commit=30,
+            pre_crash_catalog_commits=30,
+            outstanding_catalog_operations=3,
+            post_crash_new_catalog_commits=31,
+        )
+        verify([measured, data, catalog], "quepaxa", fault)
+        for outstanding, after in ((0, 34), (4, 30), (3, 30)):
+            with (
+                patch.dict(
+                    measured,
+                    outstanding_catalog_operations=outstanding,
+                    post_crash_new_catalog_commits=after,
+                ),
+                self.assertRaisesRegex(ValueError, "concurrent catalog work"),
+            ):
+                verify([measured, data, catalog], "quepaxa", fault)
+
+        # An unconfirmed request consumes no place in the observed cold
+        # journal. The warmup receipt must still be retained in this case.
+        creates.update(count=63, unconfirmed=1)
+        catalog.update(
+            verified_catalog_creates=64,
+            verified_expired_receipts=0,
+            unconfirmed_absent_at_cold_read=1,
+        )
+        verify([measured, data, catalog], "quepaxa", fault)
+        for record, field, invalid in (
+            (creates, "count", 64),
+            (creates, "unconfirmed", 4),
+            (catalog, "verified_expired_receipts", 1),
+            (catalog, "verified_catalog_receipts", 63),
+            (catalog, "unconfirmed_absent_at_cold_read", 0),
+        ):
+            with patch.dict(record, {field: invalid}), self.assertRaises(ValueError):
+                verify([measured, data, catalog], "quepaxa", fault)
+
+    def test_crashed_create_retains_exact_unknown_without_reissuing(self):
+        receipt = {
+            "name": "s",
+            "state": "unknown",
+            "kind": "sequence",
+            "recovery_token": "token",
+        }
+        response = (409, json.dumps({"catalog_receipt": receipt}), {})
+        with (
+            patch(
+                "hosted_catalog_recovery.json_response", return_value=response
+            ) as submit,
+            patch(
+                "hosted_catalog_recovery.observe_sql_catalog_operation",
+                return_value=receipt,
+            ) as observe,
+            patch(
+                "hosted_catalog_recovery.time.monotonic",
+                side_effect=[0, 0, 0, 0, 26, 26],
+            ),
+        ):
+            _, outcomes, _, receipts, _ = create_mixed_catalog_objects(
+                "writer", "reader", ["s"], kind="sequence", retain_unknown=True
+            )
+        submit.assert_called_once()
+        observe.assert_called_once()
+        self.assertEqual(receipts, [receipt])
+        self.assertEqual(outcomes["recovered_commit_receipts"], 0)
+        entry = {"target": {"table": "s"}, "value": {"absent": {}}}
+        with patch(
+            "hosted_catalog_recovery.catalog_call", return_value={"entries": [entry]}
+        ):
+            check_unconfirmed_sequence(None, 2, receipt)
+            entry["value"] = {"sequence": {"id": 42}}
+            with self.assertRaises(AssertionError):
+                check_unconfirmed_sequence(None, 2, receipt)
+
+    def test_contended_updates_require_per_writer_progress_and_atomic_labels(self):
+        self.assertIn("--mixed-contended", arguments("antfly", "raft", "contended"))
+        self.assertNotIn("--mixed-contended", arguments("antfly", "raft", "steady"))
+        reader = ContendedCounter(2, 3, writer=0)
+        first = {
+            "count": 3,
+            "writer_0": 1,
+            "writer_1": 2,
+            "last_writer": 1,
+            "label": "queuedindexeven",
+        }
+        reader.check(first, 1, True)
+        second = first | {"writer_0": 2, "count": 4, "last_writer": 0}
+        for change in (
+            {"count": 5},
+            {"label": "queuedindexodd"},
+            {"writer_0": 1, "writer_1": 3, "last_writer": 1, "label": "queuedindexodd"},
+            {"writer_1": 1, "count": 3},
+        ):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                reader.check(second | change, 2, True)
+        reader.check(second, 2, True)
+        cold = ContendedCounter(2, 3)
+        with self.assertRaises(AssertionError):
+            cold.check(second | {"count": 6, "writer_1": 4}, 3, True)
+        cold.check(
+            {
+                "count": 6,
+                "writer_0": 3,
+                "writer_1": 3,
+                "last_writer": 1,
+                "label": "queuedindexodd",
+            },
+            3,
+            True,
+        )
+
+    def test_counter_snapshots_must_share_one_real_time_order(self):
+        a = ((1, 3), (4, 9), (1, 0), 0)
+        b = ((2, 5), (6, 7), (1, 1), 1)
+        check_counter_history([[a], [b]])
+        check_counter_history([[(a[0], a[1], b[2], 1)], [b]])
+        for other in (
+            (b[0], b[1], (0, 1), 1),  # incompatible snapshots
+            (b[0], b[1], b[2], 0),  # writer zero was already visible
+            ((2, 3), b[1], b[2], 1),  # missing completed increment
+        ):
+            with self.subTest(other=other), self.assertRaises(AssertionError):
+                check_counter_history([[a], [other]])
+        with self.assertRaises(AssertionError):
+            check_counter_history([[(a[0], a[1], b[2], 0)], [b]])
+        with self.assertRaises(AssertionError):
+            check_counter_history(
+                [[((1, 2), (5, 6), b[2], 0)], [((3, 4), b[1], b[2], 0)]]
+            )
+
+    def test_ambiguous_writes_cannot_replace_missing_acknowledgements(self):
+        measured = {
+            "phase": "public_voter_crash",
+            "data_backend": "raft",
+            "metadata_backend": "raft",
+            "default_full_text": True,
+            "full_text_indexes": ["full_text_index_v0"],
+            "clients": 16,
+            "writes_per_client": 25,
+            "voter_resources": {"samples": 2},
+            "strong_read_latency": {"count": 400},
+            "acknowledged_write_latency": {"count": 398},
+            "pre_crash_acknowledged": 200,
+            "post_crash_dispatched_and_acknowledged": 198,
+            "write_attempts_in_flight_at_crash": 2,
+        }
+        cold = {
+            "phase": "public_voter_crash_cold_verification",
+            "cold_voters": 2,
+            "acknowledged_recovered": 398,
+            "unacknowledged_present": 1,
+            "unacknowledged_absent": 1,
+        }
+        verify([measured, cold], "raft", measured["phase"])
+        for change in (
+            {"acknowledged_recovered": 397, "unacknowledged_present": 2},
+            {"unacknowledged_absent": 0},
+            {"cold_voters": 1},
+            {"metadata_backend": "quepaxa"},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify([measured, cold | change], "raft", measured["phase"])

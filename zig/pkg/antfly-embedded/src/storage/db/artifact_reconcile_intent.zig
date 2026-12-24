@@ -89,6 +89,12 @@ pub fn permitCatalog(alloc: std.mem.Allocator, txn: anytype, catalog_key: []cons
         else => return err,
     };
     if (std.mem.eql(u8, old, candidate)) return true;
+    // Removing a graph initializes both auxiliary resolver records, even
+    // when the database has never had a resolver. Materializing an empty
+    // list cannot change a resolver definition or a merge decision.
+    if (old.len == 0 and std.mem.eql(u8, candidate, "[]") and
+        (std.mem.eql(u8, catalog_key, inventory.resolver_key) or
+            std.mem.eql(u8, catalog_key, @import("catalog/resolver_catalog.zig").merge_catalog_key))) return true;
     if (std.mem.eql(u8, catalog_key, inventory.index_key)) {
         const parser = @import("catalog/index_manager.zig");
         const types = @import("types.zig");

@@ -560,6 +560,7 @@ pub const Table = struct {
     incoming_foreign_keys: ?@import("../system_catalog/domain.zig").QualifiedIncomingForeignKeys = null,
     has_incoming_foreign_keys: bool = false,
     trigger_functions_active: bool = false,
+    publication_capture: bool = false,
     /// Read-only physical generation reached through a stable catalog view.
     materialized_view_id: ?u64 = null,
     /// Captured catalog lifetime; never substituted from a schema cache.

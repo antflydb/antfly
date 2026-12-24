@@ -33,19 +33,43 @@ pub const RetryCache = struct {
         self.refs.deinit(self.a);
     }
 };
+const Authority = @import("../metadata/table_manager.zig").PrivacyAuthority;
+
+const Writer = struct {
+    authority: Authority,
+    catalog: ?jobs.GroupWorkAuthority = null,
+
+    fn init(server: anytype, authority: Authority) !Writer {
+        var writer: Writer = .{ .authority = authority };
+        if (authority == .replicated) {
+            if (comptime @hasField(@TypeOf(server.*), "restore_job_store")) {
+                if (server.restore_job_store.replicated) |binding| writer.catalog = try binding.workAuthority();
+            }
+        }
+        return writer;
+    }
+
+    fn publish(self: Writer, persistence: jobs.Persistence, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+        return switch (self.authority) {
+            .standalone => |epoch| persistence.compareExchange(key, expected, value, epoch),
+            .replicated => |owner| (self.catalog orelse return error.RestoreJobPersistenceUnavailable).publishPrivacyCheckpoint(owner, key, expected, value),
+        };
+    }
+};
+
 pub const Context = struct {
     a: A,
     persistence: ?jobs.Persistence,
     table: u64,
-    term: u64,
+    writer: Writer,
     request: operation.RequestContext,
     retained: std.ArrayList([]const u8) = .empty,
     refs: std.ArrayList(keys.Ref) = .empty,
     retry: ?*RetryCache = null,
     capacity_limited: bool = false,
 
-    pub fn init(server: anytype, a: A, table: u64, term: u64, resource: catalog.Resource, request: operation.RequestContext) !Context {
-        var self: Context = .{ .a = a, .persistence = null, .table = table, .term = term, .request = request };
+    pub fn init(server: anytype, a: A, table: u64, authority: Authority, resource: catalog.Resource, request: operation.RequestContext) !Context {
+        var self: Context = .{ .a = a, .persistence = null, .table = table, .writer = try Writer.init(server, authority), .request = request };
         if (comptime @hasField(@TypeOf(server.*), "document_job_store")) self.persistence = server.document_job_store.replicated;
         if (resource.checkpoint_encoding > 1) return error.InvalidPrivacyCatalog;
         if (resource.checkpoint_encoding == 1) {
@@ -74,7 +98,7 @@ pub const Context = struct {
     }
     fn cas(self: *Context, key: []const u8, expected: ?[]const u8, value: []const u8) !void {
         try self.request.ensureActive();
-        if (!try (self.persistence orelse return error.RestoreJobPersistenceUnavailable).compareExchange(key, expected, value, self.term)) return error.TableGenerationChanged;
+        if (!try self.writer.publish(self.persistence orelse return error.RestoreJobPersistenceUnavailable, key, expected, value)) return error.TableGenerationChanged;
     }
     pub fn encode(self: *Context, value: []const u8) ![]const u8 {
         // Identity distinguishes retained references from user keys that happen
@@ -222,7 +246,7 @@ pub const Context = struct {
 pub fn collect(server: anytype, a: A) !void {
     if (comptime !@hasField(@TypeOf(server.*), "privacy_checkpoint_gc")) return;
     const persistence = server.document_job_store.replicated orelse return;
-    const term = (try server.source.privacyAuthorityTerm()) orelse return;
+    const writer = try Writer.init(server, (try server.source.privacyAuthority()) orelse return);
     const state = &server.privacy_checkpoint_gc;
     const now = time.monotonicNs();
     if (now < state.next_ns) return;
@@ -253,7 +277,7 @@ pub fn collect(server: anytype, a: A) !void {
             header.deleted_chunks += @intCast(count);
             const next = try std.json.Stringify.valueAlloc(a, header, .{});
             defer a.free(next);
-            const changed = try persistence.compareExchange(row.key, &expected, next, term);
+            const changed = try writer.publish(persistence, row.key, &expected, next);
             operations -= 1;
             chunks -= count;
             if (changed) expected = jobs.digest(next);
@@ -265,7 +289,7 @@ pub fn collect(server: anytype, a: A) !void {
         // Owner-side reference and progress checks fence both CAS operations.
         // Finishing a small blob need not cost a second scheduler tick.
         if (header.deleted_chunks == header.chunks() and operations != 0) {
-            _ = try persistence.compareExchange(row.key, &expected, keys.erase, term);
+            _ = try writer.publish(persistence, row.key, &expected, keys.erase);
             operations -= 1;
         }
         // Rotate after partial blobs too; unfinished rows return on wrap.
@@ -308,7 +332,7 @@ test "privacy key generations round trip deduplicate and escape reference-shaped
     };
     var fake: Fake = .{ .a = a };
     const persistence = jobs.Persistence.fromLocal(&fake, .{ .get = Fake.get, .scan = Fake.scan, .cas = Fake.cas });
-    var context: Context = .{ .a = a, .persistence = persistence, .table = 3, .term = 9, .request = .{} };
+    var context: Context = .{ .a = a, .persistence = persistence, .table = 3, .writer = .{ .authority = .{ .standalone = 9 } }, .request = .{} };
     const large = try a.alloc(u8, keys.chunk_bytes + 21);
     @memset(large, 'x');
     var retries: RetryCache = .{ .a = a };
@@ -318,7 +342,7 @@ test "privacy key generations round trip deduplicate and escape reference-shaped
     try std.testing.expectEqual(@as(usize, 101), token.len);
     try std.testing.expectEqualStrings(large, try context.decode(token));
     const writes = fake.writes;
-    var contender: Context = .{ .a = a, .persistence = persistence, .table = 3, .term = 9, .request = .{} };
+    var contender: Context = .{ .a = a, .persistence = persistence, .table = 3, .writer = .{ .authority = .{ .standalone = 9 } }, .request = .{} };
     contender.reuseUploads(&retries);
     try std.testing.expectEqualStrings(token, try contender.encode(large));
     try std.testing.expectEqual(writes, fake.writes);

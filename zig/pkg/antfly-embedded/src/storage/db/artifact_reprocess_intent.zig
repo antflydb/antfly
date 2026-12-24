@@ -26,9 +26,42 @@ const receipt_len = 53;
 const retry_code_capacity = 96;
 const diagnostic_receipt_len = receipt_len + 1 + retry_code_capacity;
 
+const ordered_len = diagnostic_receipt_len + 32;
+
+pub fn orderedDigest(raw: []const u8) ?[32]u8 {
+    if (raw.len != ordered_len or !std.mem.eql(u8, raw[0..4], "ARR3")) return null;
+    return raw[diagnostic_receipt_len..][0..32].*;
+}
+
+pub fn newOrderedReceipt(target: *const [encoded_len]u8, index: u64, digest: [32]u8, guarded: bool, review_mask: ?u8) ![ordered_len]u8 {
+    var result: [ordered_len]u8 = @splat(0);
+    @memcpy(result[0..4], "ARR3");
+    @memcpy(result[4..36], target[44..76]);
+    if (guarded) result[receipt_len] = incomplete_bit;
+    if (requiresDigestReceipt(target)) {
+        if (!guarded or review_mask != null) return error.InvalidArtifactPayload;
+        result[receipt_len] |= digest_bit;
+    }
+    if (review_mask) |mask| {
+        result[receipt_len] |= incomplete_bit | quality_bit;
+        result[diagnostic_receipt_len - 1] = mask;
+    }
+    @memcpy(result[diagnostic_receipt_len..], &digest);
+    try stampReceipt(&result, index);
+    return result;
+}
+
 fn isReceipt(raw: []const u8) bool {
-    return (raw.len == receipt_len and std.mem.eql(u8, raw[0..4], "ARR1")) or
+    return orderedDigest(raw) != null or (raw.len == receipt_len and std.mem.eql(u8, raw[0..4], "ARR1")) or
         (raw.len == diagnostic_receipt_len and std.mem.eql(u8, raw[0..4], "ARR2"));
+}
+
+/// Grouped-source outboxes share the receipt kind byte. Their two binary
+/// digests can even end in a component terminator. Only in that ambiguous
+/// case do we need the value envelope to establish ownership.
+pub fn isDocumentReceipt(key: []const u8, value: []const u8) bool {
+    return keys.isAssetReprocessReceiptKey(key) and
+        (!@import("group_source_transfer.zig").isKey(key) or isReceipt(value));
 }
 
 pub const RetryReason = enum(u8) { provider_capacity = 1, provider_retry_after = 2, transient = 3 };
@@ -92,7 +125,7 @@ pub fn incompleteReceipt(intent: *const [encoded_len]u8) [diagnostic_receipt_len
 }
 
 pub fn incompleteOnly(raw: []const u8) bool {
-    return isReceipt(raw) and raw.len == diagnostic_receipt_len and raw[receipt_len] & incomplete_bit != 0;
+    return isReceipt(raw) and raw.len >= diagnostic_receipt_len and raw[receipt_len] & incomplete_bit != 0;
 }
 
 pub fn stampReceipt(raw: []u8, sequence: u64) !void {
@@ -106,6 +139,11 @@ pub fn receiptSequence(raw: []const u8, checked_intent: []const u8) ?u64 {
         !std.mem.eql(u8, raw[4..36], checked_intent[44..76])) return null;
     if (requiresDigestReceipt(checked_intent) != digestOnly(raw) or (digestOnly(raw) and reviewOnly(raw))) return null;
     return stampedSequence(raw);
+}
+
+pub fn receiptIdentity(raw: []const u8) ![]const u8 {
+    _ = stampedSequence(raw) orelse return error.ArtifactCatalogCorrupt;
+    return raw[4..44];
 }
 
 pub fn extractionSequence(checked_intent: []const u8, receipt: ?[]const u8) !?u64 {
@@ -137,12 +175,19 @@ pub fn observeRetry(raw: []const u8) ?RetryObservation {
     const retry_at_ms = std.mem.readInt(u64, raw[44..52], .little);
     if (retry_at_ms == 0) return null;
     var observation: RetryObservation = .{ .reason = reason, .retry_at_ms = retry_at_ms };
-    if (raw.len == diagnostic_receipt_len) {
+    if (raw.len >= diagnostic_receipt_len) {
         observation.stage = std.enums.fromInt(RetryStage, raw[receipt_len] & ~selection_bits);
-        const code = std.mem.sliceTo(raw[receipt_len + 1 .. raw.len - @as(usize, @intFromBool(reviewOnly(raw)))], 0);
+        const code = std.mem.sliceTo(raw[receipt_len + 1 .. diagnostic_receipt_len - @as(usize, @intFromBool(reviewOnly(raw)))], 0);
         if (code.len != 0 and std.unicode.utf8ValidateSlice(code)) observation.error_code = RetryErrorCode.init(code);
     }
     return observation;
+}
+
+pub fn withOrderedRetry(raw: []const u8, sequence: u64, retry: RetryObservation) ?[ordered_len]u8 {
+    const digest = orderedDigest(raw) orelse return null;
+    var result = (withRetry(raw, sequence, retry) orelse return null) ++ digest;
+    @memcpy(result[0..4], "ARR3");
+    return result;
 }
 
 pub fn withRetry(raw: []const u8, accepted_sequence: u64, retry: RetryObservation) ?[diagnostic_receipt_len]u8 {

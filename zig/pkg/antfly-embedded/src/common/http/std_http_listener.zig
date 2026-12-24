@@ -1179,12 +1179,14 @@ test "std http listener classifies request cancellation as expected termination"
     try std.testing.expect(!isRequestCancellation(error.Timeout));
     try std.testing.expect(!isRequestCancellation(error.Unexpected));
     try std.testing.expect(isRequestPeerDisconnect(error.ReadFailed, error.ConnectionResetByPeer, null));
+    try std.testing.expect(isRequestPeerDisconnect(error.ReadFailed, error.SocketUnconnected, null));
+    try std.testing.expect(!isRequestPeerDisconnect(error.ReadFailed, null, error.ConnectionResetByPeer));
+    try std.testing.expect(!isRequestPeerDisconnect(error.ReadFailed, error.SystemResources, null));
+    try std.testing.expect(!isRequestPeerDisconnect(error.WriteFailed, error.ConnectionResetByPeer, null));
     try std.testing.expect(isRequestPeerDisconnect(error.WriteFailed, null, error.ConnectionResetByPeer));
     try std.testing.expect(isRequestPeerDisconnect(error.WriteFailed, null, error.SocketUnconnected));
     try std.testing.expect(isRequestPeerDisconnect(error.ConnectionResetByPeer, null, null));
-    try std.testing.expect(!isRequestPeerDisconnect(error.ReadFailed, null, error.ConnectionResetByPeer));
-    try std.testing.expect(!isRequestPeerDisconnect(error.WriteFailed, error.ConnectionResetByPeer, null));
-    try std.testing.expect(!isRequestPeerDisconnect(error.ReadFailed, error.SystemResources, null));
+    try std.testing.expect(!isRequestPeerDisconnect(error.WriteFailed, null, null));
     try std.testing.expect(!isRequestPeerDisconnect(error.WriteFailed, null, error.SystemResources));
     try std.testing.expect(!isRequestPeerDisconnect(error.Unexpected, null, error.ConnectionResetByPeer));
 }

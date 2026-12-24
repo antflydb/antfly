@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 import requests
+import test_backup_restore as backups
 from catalog_baseline import (
     JsonNumber,
     next_baseline_request,
@@ -62,9 +63,13 @@ def catalog_cluster(request):
         cluster.stop(test_failed=failed)
 
 
+three_by_three_backup_cluster = backups.three_by_three_backup_cluster
+
+
 def post_report(cluster, path, body):
     failures = []
-    for index, url in enumerate(cluster.metadata_urls):
+    urls = getattr(cluster, "metadata_urls", None) or cluster.metadata_admin_urls
+    for index, url in enumerate(urls):
         if cluster.metadata_procs[index].poll() is not None:
             continue
         response = requests.post(
@@ -87,7 +92,7 @@ def require_success(response):
     )
 
 
-def register_reporter(cluster, groups):
+def register_reporter(cluster, groups, snapshot=None):
     post_report(cluster, "/internal/v1/nodes", {"node_id": 1000, "role": "data"})
     post_report(
         cluster,
@@ -101,7 +106,8 @@ def register_reporter(cluster, groups):
         },
     )
     deadline = time.monotonic() + 15
-    while not any(s["store_id"] == 1000 for s in cluster.metadata_snapshot()["stores"]):
+    read_snapshot = snapshot or cluster.metadata_snapshot
+    while not any(s["store_id"] == 1000 for s in read_snapshot()["stores"]):
         assert time.monotonic() < deadline, "registration did not apply"
         time.sleep(0.02)
     report = {
@@ -150,7 +156,8 @@ def post_snapshot_admitted(url, body):
 
 
 def read_pages(cluster, index, *, control, number_lexemes=False, retry_admission=False):
-    url = cluster.metadata_urls[index] + "/internal/v1/snapshots/read"
+    urls = getattr(cluster, "metadata_urls", None) or cluster.metadata_admin_urls
+    url = urls[index] + "/internal/v1/snapshots/read"
     body = {"control": control}
     chunks = []
     sizes = []
@@ -313,6 +320,91 @@ def test_large_inventory_uses_bounded_control_and_diagnostic_transfers(catalog_c
             time.sleep(1)
 
 
+@backups.both_replication_backends
+def test_sparse_embedding_activity_keeps_the_report_cursor(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    report, cursor, reporter = register_reporter(
+        cluster, 2, snapshot=lambda: cluster.metadata_snapshot(0, request_timeout_s=10)
+    )
+    url = cluster.metadata_admin_urls[reporter]
+    path = "/internal/v1/nodes/1000/status/update"
+    patch = {
+        **report,
+        "group_statuses": [],
+        "runtime_statuses": [],
+        "embedding_activity_sequence": 2,
+    }
+
+    def post_sample(sequence, computed, **coverage):
+        response = requests.post(
+            url + path,
+            headers=internal_service_headers(),
+            json={
+                "telemetry_only": True,
+                "sequence": cursor["sequence"] + 1,
+                "base": cursor,
+                "report": patch,
+                "activity": [
+                    {
+                        "group_id": 100000,
+                        "index_name": "dense",
+                        "index_kind": "embeddings",
+                        **coverage,
+                        "activity": {
+                            "epoch": 1,
+                            "sample_sequence": sequence,
+                            "embeddings_computed": computed,
+                        },
+                    }
+                ],
+            },
+            timeout=10,
+        )
+        require_success(response)
+        assert response.json() == cursor
+
+    def activity():
+        snapshot = cluster.metadata_snapshot(reporter, request_timeout_s=15)
+        (store,) = [item for item in snapshot["stores"] if item["store_id"] == 1000]
+        (runtime,) = [
+            item for item in store["runtime_statuses"] if item["group_id"] == 100000
+        ]
+        (index,) = runtime["indexes"]
+        return index.get("embedding_activity", {}).get("embeddings_computed", 0)
+
+    post_sample(2, 7)
+    assert activity() == 7
+    post_sample(1, 99)
+    post_sample(3, 99, coverage_generation=99)
+    assert activity() == 7
+
+    # A durable update with the same base must still apply. The transient
+    # samples did not spend its sequence or change the covering report.
+    _, durable = post_report(
+        cluster,
+        path,
+        {"sequence": 2, "base": cursor, "report": {**patch, "live": True}},
+    )
+    cursor = durable.json()
+    assert cursor["sequence"] == 2
+
+    if cluster.backend == "quepaxa":
+        offline = tuple(i for i in range(3) if i != reporter)
+        for i in offline:
+            cluster.metadata_procs[i].kill()
+            cluster.metadata_procs[i].wait(timeout=10)
+        post_sample(4, 8)
+        for i in offline:
+            cluster.restart_crashed_node(metadata=True, index=i)
+        assert activity() == 8
+        cluster.metadata_procs[reporter].kill()
+        cluster.metadata_procs[reporter].wait(timeout=10)
+        cluster.restart_crashed_node(metadata=True, index=reporter)
+        assert activity() == 0
+
+
 def test_telemetry_batches_do_not_issue_raft_read_barriers(catalog_cluster):
     c = catalog_cluster
     report, cursor, leader = register_reporter(c, 100)
@@ -356,13 +448,16 @@ def test_telemetry_batches_do_not_issue_raft_read_barriers(catalog_cluster):
     assert after - before < 10
 
 
-def test_report_baseline_resumes_after_leader_failure_and_keeps_partial_inventory_invisible(
-    catalog_cluster,
+@backups.both_replication_backends
+def test_report_baseline_resumes_on_a_cold_quorum_and_keeps_partial_inventory_invisible(
+    three_by_three_backup_cluster,
 ):
-    c = catalog_cluster
-    report, original_cursor, leader = register_reporter(c, 130)
+    c = three_by_three_backup_cluster
+    report, original_cursor, voter = register_reporter(
+        c, 130, snapshot=lambda: c.metadata_snapshot(0, request_timeout_s=10)
+    )
     snapshot, _ = read_pages(
-        c, leader, retry_admission=True, control=False, number_lexemes=True
+        c, voter, retry_admission=True, control=False, number_lexemes=True
     )
     stored = next(item for item in snapshot["stores"] if item["store_id"] == 1000)
     # Replace the inventory and change a durable fact; do not simply replay
@@ -371,28 +466,25 @@ def test_report_baseline_resumes_after_leader_failure_and_keeps_partial_inventor
     stored["runtime_statuses"] = stored["runtime_statuses"][:-2]
     stored["group_statuses"][0]["raft_term"] = 99
     manifest, chunks = plan_baseline(report, stored, 2)
-    leader, progress, _ = post_baseline(c, manifest)
+    voter, progress, _ = post_baseline(c, manifest)
     assert progress["next_chunk"] == 0
     first = {**manifest, "action": "chunk", "report": chunks[0]}
     _, progress, _ = post_baseline(c, first)
     assert progress["next_chunk"] == 1
     _, repeated, _ = post_baseline(c, first)
     assert repeated == progress
-    before, _ = read_pages(c, leader, retry_admission=True, control=False)
+    before, _ = read_pages(c, voter, retry_admission=True, control=False)
     visible = next(item for item in before["stores"] if item["store_id"] == 1000)
     assert len(visible["group_statuses"]) == 130
     assert visible["group_statuses"][0]["raft_term"] == 1
-    c.metadata_procs[leader].terminate()
-    c.metadata_procs[leader].wait(timeout=10)
-    deadline = time.monotonic() + 20
-    while not any(
-        item.get("status", {}).get("metadata_raft_role") == "leader"
-        for item in c.metadata_statuses()
-    ):
-        assert time.monotonic() < deadline
-        time.sleep(0.1)
-    leader, progress, _ = post_baseline(c, manifest)
+    survivors = tuple(i for i in range(len(c.metadata_procs)) if i != voter)
+    c.restart_cold_majority(metadata=True, voters=survivors)
+    if c.backend == "raft":
+        assert c.metadata_leader_id(timeout_s=20) is not None, c.debug_logs()
+    _, progress, _ = post_baseline(c, manifest)
     assert progress["next_chunk"] == 1
+    _, repeated, _ = post_baseline(c, first)
+    assert repeated == progress
     for index in range(progress["next_chunk"], len(chunks)):
         _, progress, _ = post_baseline(
             c,
@@ -404,10 +496,10 @@ def test_report_baseline_resumes_after_leader_failure_and_keeps_partial_inventor
             },
         )
         assert progress["next_chunk"] == index + 1
-    leader, progress, _ = post_baseline(c, {**manifest, "action": "activate"})
+    voter, progress, _ = post_baseline(c, {**manifest, "action": "activate"})
     assert progress["activated"]
     assert progress["cursor"] == manifest["cursor"]
-    after, _ = read_pages(c, leader, retry_admission=True, control=False)
+    after, _ = read_pages(c, voter, retry_admission=True, control=False)
     visible = next(item for item in after["stores"] if item["store_id"] == 1000)
     assert len(visible["group_statuses"]) == 128
     assert visible["group_statuses"][0]["raft_term"] == 99
@@ -426,11 +518,16 @@ def test_report_baseline_resumes_after_leader_failure_and_keeps_partial_inventor
     assert all(proc.poll() is None for proc in c.data_procs)
 
 
-def test_report_baseline_fragments_large_group_and_batches_neighbors(catalog_cluster):
-    c = catalog_cluster
-    report, _, leader = register_reporter(c, 260)
+@backups.both_replication_backends
+def test_report_baseline_fragments_large_group_and_batches_neighbors(
+    three_by_three_backup_cluster,
+):
+    c = three_by_three_backup_cluster
+    report, _, voter = register_reporter(
+        c, 260, snapshot=lambda: c.metadata_snapshot(0, request_timeout_s=10)
+    )
     snapshot, _ = read_pages(
-        c, leader, retry_admission=True, control=False, number_lexemes=True
+        c, voter, retry_admission=True, control=False, number_lexemes=True
     )
     stored = next(item for item in snapshot["stores"] if item["store_id"] == 1000)
     template = stored["runtime_statuses"][0]["indexes"][0]
@@ -444,20 +541,20 @@ def test_report_baseline_fragments_large_group_and_batches_neighbors(catalog_clu
     while not progress["activated"]:
         request = next_baseline_request(manifest, chunks, progress["next_chunk"])
         actions.append(request["action"])
-        leader, progress, size = post_baseline(c, request)
+        voter, progress, size = post_baseline(c, request)
         assert size <= 2 * 1024 * 1024
         _, repeated, _ = post_baseline(c, request)
         assert repeated == progress
         if len(actions) == 1:
             # A persisted partial group must neither replace nor append to the
             # active report, even when queried through the diagnostic reader.
-            before, _ = read_pages(c, leader, retry_admission=True, control=False)
+            before, _ = read_pages(c, voter, retry_admission=True, control=False)
             visible = next(
                 item for item in before["stores"] if item["store_id"] == 1000
             )
             assert len(visible["runtime_statuses"][0]["indexes"]) == 1
     assert "fragment" in actions and "batch" in actions
-    after, _ = read_pages(c, leader, retry_admission=True, control=False)
+    after, _ = read_pages(c, voter, retry_admission=True, control=False)
     visible = next(item for item in after["stores"] if item["store_id"] == 1000)
     assert len(visible["group_statuses"]) == 260
     assert len(visible["runtime_statuses"][0]["indexes"]) == 1200

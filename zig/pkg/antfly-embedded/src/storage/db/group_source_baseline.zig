@@ -40,6 +40,17 @@ pub fn load(a: A, txn: anytype, definition: index.Definition, generation: u64) !
     const value = std.json.parseFromSliceLeaky(Progress, a, payload, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.GroupedSourceCorrupt;
     return if (value.generation == generation) value else .{ .generation = generation, .incarnation = value.incarnation };
 }
+/// Pin a new definition before later, unrelated DDL advances the shared
+/// retirement counter. The first ordered page must see the same incarnation
+/// even when another replica has already installed the next enrichment.
+/// Never reset persisted progress or a removal fence.
+pub fn pinIncarnation(a: A, txn: anytype, definition: index.Definition) !void {
+    _ = txn.get(try selectedKey(a, definition)) catch |err| {
+        if (err != error.NotFound) return err;
+        return write(a, txn, definition, try load(a, txn, definition, 0));
+    };
+}
+
 pub fn requireReady(a: A, txn: anytype, definition: index.Definition, generation: u64) !void {
     if ((try load(a, txn, definition, generation)).phase != .ready) return error.GroupedSourceBaselinePending;
 }
@@ -153,7 +164,7 @@ fn projectOne(a: A, txn: anytype, definition: index.Definition, document: []cons
     return projection;
 }
 
-test "group baseline clears stale covering rows scans current rows in bounded pages and survives restart" {
+test "grouped sources production group baseline clears stale covering rows scans current rows in bounded pages and survives restart" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -236,8 +247,19 @@ test "group baseline clears stale covering rows scans current rows in bounded pa
     try replica.put("\x010000-derived-only-on-follower", "local artifact");
     var replica_fixture = Fixture{ .txn = &replica };
     const replica_materializer = Materializer{ .ptr = &replica_fixture, .read_fn = Fixture.read };
+    // The owner installed both before it had a table identity. The
+    // follower saw a single combined catalog and can already pin.
+    const retirement = @import("group_source_retirement.zig");
+    try retirement.refreshCatalog(a, &txn, 0);
+    try retirement.refreshCatalog(a, &txn, 0);
+    try retirement.refreshCatalog(a, &replica, 0);
+    try pinIncarnation(a, &replica, definition);
+    // Removing an unrelated source after pinning must not skew this page.
+    try retirement.refreshCatalog(a, &replica, 1);
+    try pinIncarnation(a, &replica, definition);
     const clear_page = try preparePage(a, &txn, definition, 3);
     try applyPage(Keys, a, &replica, definition, 3, clear_page, replica_materializer, replica_fixture);
+    try std.testing.expectEqual(Phase.scan, (try load(a, &replica, definition, 3)).phase);
     try std.testing.expectError(error.GroupedSourceBaselinePending, requireReady(a, &txn, definition, 3));
     try step(Keys, a, &txn, definition, 3, "", materializer, fixture);
     try std.testing.expectError(error.NotFound, txn.get(try index.forwardKey(a, definition, stale)));
@@ -285,8 +307,9 @@ test "group baseline clears stale covering rows scans current rows in bounded pa
     // still inherits the table's monotone durable DDL incarnation, not zero.
     const retired_page = try preparePage(a, &txn, definition, 3);
     try txn.delete(try selectedKey(a, definition));
-    try @import("group_source_retirement.zig").invalidate(a, &txn);
-    try @import("group_source_retirement.zig").invalidate(a, &txn);
+    try retirement.refreshCatalog(a, &txn, 2);
+    try retirement.refreshCatalog(a, &replica, 1);
+    try std.testing.expectEqual((try retirement.load(a, &txn, 0)).incarnation, (try retirement.load(a, &replica, 0)).incarnation);
     const after_gc = try load(a, &txn, definition, 3);
     try std.testing.expect(after_gc.incarnation > retired_page.incarnation);
     try applyPage(Keys, a, &txn, definition, 3, retired_page, materializer, fixture);

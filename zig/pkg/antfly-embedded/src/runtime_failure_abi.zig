@@ -1113,13 +1113,24 @@ pub const Status = enum(u32) {
     read_execution_timeout = 1159,
     read_model_load_timeout = 1160,
     inference_capacity_unavailable = 1161,
-    missing_timeline_baseline = 1162,
-    incompatible_timeline = 1163,
-    invalid_timeline_owner = 1164,
-    invalid_timeline_position = 1165,
-    invalid_timeline_record = 1166,
-    invalid_timeline_baseline = 1167,
-    capacity_unavailable = 1168,
+    unsupported_sql_shape = 1162,
+    constraint_validation_failed = 1163,
+    history_consumer_limit = 1164,
+    history_prepared_transactions_present = 1165,
+    invalid_dag_mutation = 1166,
+    merge_transition_not_ready = 1167,
+    private_index_target_validation_required = 1168,
+    request_conflict = 1169,
+    schema_in_use = 1170,
+    sql_array_subscript_error = 1171,
+    sql_invalid_text_representation = 1172,
+    missing_timeline_baseline = 1173,
+    incompatible_timeline = 1174,
+    invalid_timeline_owner = 1175,
+    invalid_timeline_position = 1176,
+    invalid_timeline_record = 1177,
+    invalid_timeline_baseline = 1178,
+    capacity_unavailable = 1179,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
@@ -1235,6 +1246,6 @@ test "reader and timeline failure identifiers remain disjoint" {
     try @import("std").testing.expectEqual(@as(u32, 1158), @backingInt(Status.read_request_timeout));
     try @import("std").testing.expectEqual(@as(u32, 1161), @backingInt(Status.inference_capacity_unavailable));
     const testing = @import("std").testing;
-    try testing.expectEqual(@as(u32, 1162), @backingInt(Status.missing_timeline_baseline));
-    try testing.expectEqual(@as(u32, 1167), @backingInt(Status.invalid_timeline_baseline));
+    try testing.expectEqual(@as(u32, 1173), @backingInt(Status.missing_timeline_baseline));
+    try testing.expectEqual(@as(u32, 1178), @backingInt(Status.invalid_timeline_baseline));
 }

@@ -231,10 +231,13 @@ def test_hosted_changefeed_retains_cascade_transaction(monkeypatch):
         cluster.stop()
 
 
+@backups.both_replication_backends
 def test_constrained_sessions_defer_reject_and_rollback_across_owners(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
     suffix = time.time_ns()
     parent, deferred, immediate = (
         f"session_{kind}_{suffix}" for kind in ("parent", "deferred", "immediate")

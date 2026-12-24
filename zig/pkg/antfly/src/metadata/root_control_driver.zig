@@ -59,12 +59,22 @@ fn mutate(svc: anytype, a: A, state: control.State, namespace: control.Namespace
 fn fence(a: A, payload: intent.Payload) !std.json.Parsed(metadata.CatalogRouteFence) {
     return std.json.parseFromSlice(metadata.CatalogRouteFence, a, payload.fence, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
 }
+fn resolveFence(policy: anytype, state: control.State, namespace: control.Namespace, frozen: metadata.CatalogRouteFence, table: []const u8, request: anytype) !metadata.CatalogRouteFence {
+    const Policy = @typeInfo(@TypeOf(policy)).pointer.child;
+    if (comptime @hasDecl(Policy, "resolveRootFence"))
+        return policy.resolveRootFence(state, namespace, frozen, table, request);
+    try policy.validateRoot(state, namespace, frozen, table, request);
+    return frozen;
+}
+
 /// Policy methods: authorizeRoot(state, namespace, request),
 /// validateRoot(state, namespace, frozen_fence, table, request),
 /// newAttempt(state, namespace, request), and context(request). validateRoot must
 /// check the current table incarnation, implemented capability and owner binding.
 /// newAttempt must produce a fresh unpredictable actor for every invocation.
 /// context preserves the original deadline/cancellation for the root transport.
+/// Optional resolveRootFence renews routing proof for the same installed root
+/// while the original request bytes and durable receipt identity stay fixed.
 pub fn prepare(svc: anytype, policy: anytype, a: A, id: control.Id, namespace: control.Namespace, payload: intent.Payload, request: anytype) !void {
     var current = try load(svc, a, id, request);
     defer current.deinit();
@@ -95,7 +105,7 @@ pub fn prepareRetirementFence(svc: anytype, policy: anytype, a: A, id: control.I
     _ = try outcome.validateNewRequest(a, state, namespace, payload);
     var route = try fence(a, payload);
     defer route.deinit();
-    try policy.validateRoot(state, namespace, route.value, payload.table, request);
+    _ = try resolveFence(policy, state, namespace, route.value, payload.table, request);
     try mutate(svc, a, state, namespace, .{ .prepare_fence = .{ .previous_sequence = previous.sequence, .retirement_sequence = state.authority_sequence, .payload = payload } }, request);
 }
 /// Attach a receipt retained by the owner after a metadata write/ACK failure.
@@ -134,7 +144,7 @@ pub fn drive(svc: anytype, policy: anytype, port: operations.Port, a: A, id: con
             }
             var route = try fence(a, pending.payload);
             defer route.deinit();
-            try policy.validateRoot(state, namespace, route.value, pending.payload.table, request);
+            _ = try resolveFence(policy, state, namespace, route.value, pending.payload.table, request);
             const context = try policy.context(request);
             try context.ensureActive();
             const actor = try policy.newAttempt(state, namespace, request);
@@ -180,10 +190,10 @@ pub fn reconcile(svc: anytype, policy: anytype, port: grants.Port, a: A, id: con
     const input = try observation.request(a, current.value, namespace);
     var route = try fence(a, pending.payload);
     defer route.deinit();
-    try policy.validateRoot(current.value, namespace, route.value, pending.payload.table, request_context);
+    const active_route = try resolveFence(policy, current.value, namespace, route.value, pending.payload.table, request_context);
     const context = try policy.context(request_context);
     try context.ensureActive();
-    const observed = try port.read(a, route.value, pending.payload.table, input, context);
+    const observed = try port.read(a, active_route, pending.payload.table, input, context);
     try context.ensureActive();
     var latest = try load(svc, a, id, request_context);
     defer latest.deinit();
@@ -191,7 +201,7 @@ pub fn reconcile(svc: anytype, policy: anytype, port: grants.Port, a: A, id: con
     const latest_item = latest.value.roots[try latest.value.rootIndex(namespace)];
     const latest_pending = latest_item.pending_control orelse return .{ .status = .idle, .settlement = latest_item.last_control, .reconciliation = latest_item.last_reconciliation };
     if (latest_pending.sequence != pending.sequence or !same(latest_pending.actor, pending.actor) or !same(latest_pending.digest, pending.digest)) return error.ChangefeedConflict;
-    try policy.validateRoot(latest.value, namespace, route.value, pending.payload.table, request_context);
+    try policy.validateRoot(latest.value, namespace, active_route, pending.payload.table, request_context);
     const proof = (try observation.resolve(a, latest.value, namespace, observed)) orelse return .{ .status = .unproven };
     const Policy = @typeInfo(@TypeOf(policy)).pointer.child;
     if (comptime @hasDecl(Policy, "deferRetirementSettlement")) {
@@ -208,7 +218,7 @@ fn perform(svc: anytype, policy: anytype, port: operations.Port, a: A, state: co
     const validated = try outcome.validateRequest(a, state, namespace, pending.payload);
     var route = try fence(a, pending.payload);
     defer route.deinit();
-    try policy.validateRoot(state, namespace, route.value, pending.payload.table, request);
+    const active_route = try resolveFence(policy, state, namespace, route.value, pending.payload.table, request);
     var input = validated.input;
     if (!submit) {
         input.operation = .recover;
@@ -216,7 +226,7 @@ fn perform(svc: anytype, policy: anytype, port: operations.Port, a: A, state: co
     }
     const context = try policy.context(request);
     try context.ensureActive();
-    const response = port.execute(a, route.value, pending.payload.table, input, context) catch |err| {
+    const response = port.execute(a, active_route, pending.payload.table, input, context) catch |err| {
         result.deferred_error = err;
         return result;
     };
@@ -255,7 +265,7 @@ fn perform(svc: anytype, policy: anytype, port: operations.Port, a: A, state: co
         result.deferred_error = err;
         return result;
     };
-    policy.validateRoot(latest.value, namespace, route.value, pending.payload.table, request) catch |err| {
+    policy.validateRoot(latest.value, namespace, active_route, pending.payload.table, request) catch |err| {
         result.deferred_error = err;
         return result;
     };

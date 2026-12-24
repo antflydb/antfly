@@ -123,7 +123,7 @@ def test_hourly_committed_participant_loss(
 @pytest.mark.parametrize("owner_link_fault", ["transaction_resolve"], indirect=True)
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [{"backend": "quepaxa", "data_node_count": 7}],
+    [{"backend": "quepaxa", "data_voters": 7}],
     indirect=True,
 )
 @pytest.mark.parametrize("cut", ["commit", "prepare"])
@@ -230,7 +230,7 @@ def exercise_participant_loss(
         backup._create_cluster_table_when_admitted(cluster, session, name, config)
         table_id, groups = wait_until(
             lambda: cluster.fully_replicated_topology(
-                name, shard_count=config["num_shards"]
+                name, shard_count=config["num_shards"], replica_count=3
             ),
             timeout_s=180,
             interval_s=0.5,

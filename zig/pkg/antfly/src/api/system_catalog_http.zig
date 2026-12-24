@@ -98,6 +98,7 @@ pub fn execute(source: anytype, alloc: std.mem.Allocator, request: operation.Req
             // unknown outcome. Only the shared, narrower Raft rejection set
             // proves this mutation never received a log index.
             rejected.metadata_mutation_not_admitted = metadata_authority.isMutationNotAdmittedError(err);
+            if (err == error.MetadataMutationNotApplied) rejected.metadata_mutation_outcome = .not_applied;
             return rejected;
         };
         defer alloc.free(result);
@@ -286,15 +287,22 @@ test "system catalog mutation preserves non-admission proof without marking read
             return self.err;
         }
     };
-    for ([_]anyerror{ error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.MetadataMutationOutcomeUnknown, error.MetadataLinearizableReadTimeout }) |err| {
+    for ([_]anyerror{ error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress, error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown, error.MetadataLinearizableReadTimeout }) |err| {
         var mutation = try execute(Source{ .err = err }, std.testing.allocator, .{}, .{ .kind = .database, .name = "owned" }, .create, "{}");
         defer mutation.deinit(std.testing.allocator);
         try std.testing.expectEqual(metadata_authority.isMutationNotAdmittedError(err), mutation.metadata_mutation_not_admitted);
         if (mutation.metadata_mutation_not_admitted) try std.testing.expectEqual(@as(u16, 503), mutation.status);
-        try std.testing.expectEqual(err == error.MetadataMutationOutcomeUnknown, mutation.metadata_mutation_outcome != null);
+        const expected: ?metadata_authority.MutationOutcome = switch (err) {
+            error.MetadataMutationNotApplied => .not_applied,
+            error.MetadataMutationOutcomeUnknown => .unknown,
+            else => null,
+        };
+        try std.testing.expectEqual(expected, mutation.metadata_mutation_outcome);
+        if (expected != null) try std.testing.expectEqual(@as(u16, 503), mutation.status);
         var read = try execute(Source{ .err = err }, std.testing.allocator, .{}, .{ .kind = .database, .name = "owned" }, null, "");
         defer read.deinit(std.testing.allocator);
         try std.testing.expect(!read.metadata_mutation_not_admitted);
+        try std.testing.expect(read.metadata_mutation_outcome != .not_applied);
     }
 }
 

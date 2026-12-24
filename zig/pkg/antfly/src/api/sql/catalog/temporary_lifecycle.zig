@@ -80,7 +80,7 @@ pub fn advance(server: *http.ApiHttpServer, input: Context, backing: A, source: 
         // the native outcome by nonce and exact immutable namespace identity.
         return progress(pending, .{ .nonce = try nonce(server), .database_id = target.database_id, .namespace_id = target.namespace_id }, pending.after);
     };
-    const probe: wire.TemporaryProbe = .{ .owner = pending.owner, .database_id = job.database_id, .namespace_id = job.namespace_id, .nonce = job.nonce, .include_work = true };
+    const probe: wire.TemporaryProbe = .{ .owner = pending.owner, .database_id = job.database_id, .namespace_id = job.namespace_id, .nonce = job.nonce, .include_work = true, .rejoin_active = true };
     const observed_bytes = try server.source.systemCatalog(a, context, .{ .sql_relation_boot_read = .{ .temporary_retirement = probe } });
     defer a.free(observed_bytes);
     const observed = try std.json.parseFromSliceLeaky(?wire.Observation, a, observed_bytes, .{});
@@ -89,16 +89,22 @@ pub fn advance(server: *http.ApiHttpServer, input: Context, backing: A, source: 
         try value.requireFor(outcome.query);
         const query = outcome.query;
         if (query.lookup.group != source.registration.group or query.lookup.reference.kind != .namespace or query.lookup.reference.database != job.database_id or query.lookup.reference.root != job.namespace_id or
-            !std.mem.eql(u8, &query.nonce, &job.nonce) or !std.mem.eql(u8, &query.lookup.reference.id, &job.nonce)) return error.InvalidSqlBackendResponse;
+            !std.mem.eql(u8, &query.lookup.reference.id, &query.nonce)) return error.InvalidSqlBackendResponse;
+        const helping = !std.mem.eql(u8, &query.nonce, &job.nonce);
+        if (helping and (outcome.result != .accepted or value.work == null)) return error.InvalidSqlBackendResponse;
         if (outcome.result == .rejected) return switch (outcome.result.rejected) {
             .CatalogGenerationChanged, .MetadataIncarnationMismatch, .CatalogPublicationProofPending, .CatalogOccupancyNotReady, .TableTransitionActive, .DatabaseNotFound, .NamespaceNotFound, .ScopeRetirementChanged => progress(pending, null, pending.after),
             else => outcome.result.rejected.toError(),
         };
         const head = value.current orelse return error.InvalidSqlBackendResponse;
         try head.validate();
+        if (!std.meta.eql(head.metadata_incarnation, source.registration.lease.backend.incarnation)) return error.CatalogGenerationChanged;
         const owner = head.temporary_owner orelse return error.InvalidSqlTemporaryNamespace;
         if (!owner.eql(pending.owner)) return error.SqlTemporaryRelationNotOwned;
         if (head.active()) try @import("../../scope_retirement_coordinator.zig").stepRetainedTemporary(server, value.work orelse return error.InvalidSqlBackendResponse, context);
+        // Helping another admission never resolves or replaces our own nonce.
+        // Reobserve membership and namespace absence after publication.
+        if (helping) return .pending;
         return switch (head.progress.phase) {
             .published => progress(pending, null, job.namespace_id),
             .canceled => progress(pending, null, pending.after),
@@ -126,6 +132,7 @@ pub fn advance(server: *http.ApiHttpServer, input: Context, backing: A, source: 
     defer a.free(body);
     const manifest = try std.json.parseFromSliceLeaky(local.system_catalog_domain.scope_retirement.Manifest, a, body, .{});
     const captured = manifest.scope.namespace orelse return error.InvalidSqlBackendResponse;
+    if (!std.meta.eql(manifest.metadata_incarnation, source.registration.lease.backend.incarnation)) return error.CatalogGenerationChanged;
     if (manifest.metadata_group_id != source.registration.group or manifest.scope.kind != .namespace or manifest.scope.database.id != job.database_id or captured.id != job.namespace_id or
         captured.sql_temporary_owner == null or !captured.sql_temporary_owner.?.eql(pending.owner) or !manifest.creator.eql(source.actor.session_user) or !manifest.cascade or manifest.force) return error.InvalidSqlBackendResponse;
     var survivors = try manifest.prepareSurvivors(a);

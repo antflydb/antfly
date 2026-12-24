@@ -271,7 +271,7 @@ pub const Context = struct {
                 .native_local => if (member.route.native_participant == null or part.spec.route.native_participant == null) return error.InvalidLockScope,
                 // Permanent custody is certified by the existing ordered
                 // writer/read-index Ref. It must never claim a native Pin.
-                .raft => if (member.route.native_participant != null or part.spec.route.native_participant != null) return error.InvalidLockScope,
+                .replicated => if (member.route.native_participant != null or part.spec.route.native_participant != null) return error.InvalidLockScope,
             }
             const captured = try std.json.Stringify.valueAlloc(self.a, member.route, .{});
             const enrolled = try std.json.Stringify.valueAlloc(self.a, part.spec.route, .{});

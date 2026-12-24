@@ -223,7 +223,9 @@ pub fn reconcilePage(alloc: std.mem.Allocator, store: anytype) !bool {
         entry = try cursor.next();
     }
     if (count != 0) scan.cursor = last.items;
-    var write = try store.beginWriteTxn();
+    // Never wait behind a foreground writer while pinning the scan snapshot.
+    // Leave the durable cursor untouched and retry from it on the next pass.
+    var write = try store.tryBeginWriteTxn() orelse return false;
     errdefer write.abort();
     const current_progress = write.get(scan_key) catch |err| switch (err) {
         error.NotFound => null,

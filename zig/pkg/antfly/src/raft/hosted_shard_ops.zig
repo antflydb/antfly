@@ -935,7 +935,19 @@ test "hosted shard operation adapter rediscovers leader across placed replicas" 
     try std.testing.expectEqual(@as(usize, 2), executor.calls);
 }
 
-test "hosted shard adapters route database reads and merge actions through remote HTTP" {
+// The HTTP fixture supplies its own shard adapter. Exercise it with the
+// consumer tests that link against the runtime owner.
+const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
+    @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "hosted shard adapters route database reads and merge actions through remote HTTP" {
+        try qualifyRemoteHostedShardOperations();
+    }
+};
+comptime {
+    if (@import("builtin").is_test) _ = consumer_tests;
+}
+
+fn qualifyRemoteHostedShardOperations() !void {
     const api_http_server = @import("../api/http_server.zig");
     const http_test_runtime = @import("../api/http_test_runtime.zig");
     const metadata_table_manager = @import("../metadata/table_manager.zig");

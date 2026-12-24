@@ -107,7 +107,7 @@ pub const DataStateMachine = struct {
         };
         if (!staged and !resuming and !apply_owned_projection and committed_entries.len > 0) {
             if (self.snapshot_builder) |snapshot_builder| {
-                const payload = try mod.encodeCommittedEntries(self.alloc, committed_entries);
+                const payload = try @import("entries.zig").encodeCommittedEntries(self.alloc, committed_entries);
                 defer self.alloc.free(payload);
                 snapshot_builder.applyBatch(.{
                     .group_id = group_id,
@@ -141,7 +141,10 @@ pub const DataStateMachine = struct {
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
         // Prepared-owner admission may yield before the ordered adapter runs.
         // Both that contract and normalized writer contention are replay-safe.
-        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
+        // A placement retirement may also close the local projection while
+        // this replica still has Ready work. Leave it unapplied until the
+        // host reconciles removal or readmission and let other groups advance.
+        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending or err == error.ApplyStoreGroupRetired;
     }
 
     fn retireGroup(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId) void {
@@ -163,9 +166,10 @@ fn normalizeDurableProjectionApplyError(err: anyerror) anyerror {
         err;
 }
 
-test "data state machine defers durable projection resource exhaustion" {
+test "data state machine defers unavailable durable projections" {
     const FaultingBuilder = struct {
         apply_calls: usize = 0,
+        fault: anyerror = error.ResourceBudgetExceeded,
 
         fn builder(self: *@This()) mod.SnapshotBuilder {
             return .{
@@ -184,7 +188,7 @@ test "data state machine defers durable projection resource exhaustion" {
         fn applyBatch(ptr: *anyopaque, _: mod.ApplyBatch) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.apply_calls += 1;
-            return error.ResourceBudgetExceeded;
+            return self.fault;
         }
     };
 
@@ -204,6 +208,14 @@ test "data state machine defers durable projection resource exhaustion" {
     );
     try std.testing.expectEqual(@as(usize, 1), builder.apply_calls);
     try std.testing.expect(normalizeDurableProjectionApplyError(error.RaftApplyWriterUnavailable) == error.RaftApplyWriterUnavailable);
+    builder.fault = error.ApplyStoreGroupRetired;
+    const machine = state_machine.stateMachine();
+    try std.testing.expectError(error.ApplyStoreGroupRetired, machine.applyReady(17, null, &.{.{
+        .term = 3,
+        .index = 9,
+        .data = @constCast("entry"),
+    }}, &.{}));
+    try std.testing.expect(machine.isApplyRetryable(17, error.ApplyStoreGroupRetired));
     try std.testing.expect(
         normalizeDurableProjectionApplyError(error.OutOfMemory) == error.OutOfMemory,
     );

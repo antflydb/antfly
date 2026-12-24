@@ -187,7 +187,7 @@ const Campaign = struct {
             const owner = routing.resolveRouteForKey(key) orelse return error.MissingGraphPolicyOwner;
             try std.testing.expect(std.meta.eql(route, owner));
         }
-        const batcher = ctx.data.write_source.raft_batcher orelse return error.MissingGraphPolicyOwner;
+        const batcher = ctx.data.write_source.replicated_batcher orelse return error.MissingGraphPolicyOwner;
         try batcher.batchGroupRoutedWithCancellation(ctx.alloc, routing.fenceForRoute(route), physical_name, .{ .graph_writes = &.{
             .{ .index_name = "docs_edge_graph", .source = "mid:visible", .target = "leaf:fact-hidden", .edge_type = "cites", .edge_id = "fact:hidden", .owner_document = "fact:hidden" },
             .{ .index_name = "docs_edge_graph", .source = "mid:visible", .target = "leaf:fact-visible", .edge_type = "cites", .edge_id = "fact:visible", .owner_document = "fact:visible" },

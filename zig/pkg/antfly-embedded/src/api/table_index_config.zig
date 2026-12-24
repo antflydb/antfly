@@ -218,6 +218,7 @@ pub fn isCatalogMetadataField(kind: db_types.IndexKind, field: []const u8) bool 
         std.mem.eql(u8, field, "enrichments") or
         std.mem.eql(u8, field, "derive_from_schema") or
         (kind == .algebraic and std.mem.eql(u8, field, "aggregates")) or
+        std.mem.eql(u8, field, coverage_policy_mod.metric_controls_field) or
         std.mem.eql(u8, field, coverage_policy_mod.incarnation_field) or
         std.mem.eql(u8, field, coverage_policy_mod.legacy_coverage_incarnation_field))
     {

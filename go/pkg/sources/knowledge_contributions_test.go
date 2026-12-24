@@ -53,6 +53,7 @@ func TestNativeSourceKnowledgeContributionACL(t *testing.T) {
 	require.NoError(t, p.EnsureProfileTable(ctx, s.Table, profile.Sources))
 	require.NoError(t, p.EnsureTable(ctx, s.Knowledge.Entities[0].Table))
 	require.NoError(t, ReconcileSourceSearch(ctx, p, s, s.Knowledge.Audience))
+	waitForKnowledgeIndex(t, ctx, p, s)
 	store := CatalogStore{Client: p, Table: profile.CatalogTable}
 	until := time.Now().Add(time.Hour).Unix()
 	publish := func(i int, status string) {
@@ -115,13 +116,51 @@ func TestNativeSourceKnowledgeContributionACL(t *testing.T) {
 	require.Equal(t, events[0].Evidence.EntityID, events[2].Evidence.EntityID)
 	require.NotEqual(t, ids[0], ids[2])
 	require.Equal(t, []string{events[1].Evidence.EntityID}, events[0].Evidence.Neighbors)
-	check := func(principal string, want ...string) {
-		allow, expiry, err := q.TenantAllow(ctx, "one", "red", "people", principal)
-		require.NoError(t, err)
+	checkGateway := func(view *KnowledgeProjection, principal string, want ...string) {
+		t.Helper()
+		// A write acknowledgement can precede graph enrichment. While a
+		// snapshot is unavailable, authorization must fail closed. Check
+		// the first successful read, including immediately after revocation.
+		wait, stop := context.WithTimeout(ctx, 30*time.Second)
+		defer stop()
+		allow, expiry, err := view.TenantAllow(wait, "one", "red", "people", principal)
+		for err != nil {
+			require.Empty(t, allow)
+			require.Zero(t, expiry)
+			status, ok := err.(*PublishHTTPError)
+			if !ok || status.Status != http.StatusServiceUnavailable {
+				t.Fatal(err)
+			}
+			select {
+			case <-wait.Done():
+				t.Fatal(err)
+			case <-time.After(max(100*time.Millisecond, time.Until(status.RetryAt))):
+			}
+			allow, expiry, err = view.TenantAllow(wait, "one", "red", "people", principal)
+		}
 		require.Len(t, allow, len(want))
 		for _, id := range want {
 			require.Equal(t, uint64(1), allow[id])
 			require.Equal(t, until, expiry)
+		}
+	}
+	// Exercise the same immutable projection and grants through every
+	// public ingress, including voters that cannot publish derived state.
+	gateways := []*KnowledgeProjection{q}
+	for _, address := range strings.Fields(os.Getenv("ANTFLY_SOURCES_E2E_GATEWAYS")) {
+		if address == endpoint {
+			continue
+		}
+		require.NoError(t, ValidateEndpoint(address))
+		require.True(t, strings.HasPrefix(address, "http://127.0.0.1:"))
+		view := *q
+		view.client.Endpoint = address
+		gateways = append(gateways, &view)
+	}
+	check := func(principal string, want ...string) {
+		t.Helper()
+		for _, view := range gateways {
+			checkGateway(view, principal, want...)
 		}
 	}
 	check(reader, ids...)
@@ -133,7 +172,11 @@ func TestNativeSourceKnowledgeContributionACL(t *testing.T) {
 	require.NoError(t, err)
 	row := rows[key].(map[string]any)
 	row["knowledge_permissions"] = map[string]Permissions{"a": {Readers: []string{"basic:other"}}, "b": {Public: true}}
-	require.NoError(t, p.Batch(ctx, s.Table, map[string]any{key: row}, nil))
+	// A pending index barrier still commits the ACL update. Do not replay
+	// the batch. The first readable snapshot must enforce the narrower ACL.
+	if err := p.Batch(ctx, s.Table, map[string]any{key: row}, nil); err != nil {
+		require.ErrorIs(t, err, ErrBatchCommittedPending)
+	}
 	check(reader, ids[1:]...)
 	check("basic:other", ids[0])
 	publish(0, "stale")

@@ -22,67 +22,22 @@ coordinator merges two shards.
 
 from __future__ import annotations
 
-import os
 import time
-from pathlib import Path
 
 import pytest
 import requests
-from conftest import DEFAULT_ANTFLY_BIN, StatefulAntflyServer, resolve_binary_path
-from e2e_scheduler import e2e_resource
 from helpers import wait_until
-from port_reservations import find_free_port
-from test_secrets import TableObjectStorage
+from test_backup_restore import (
+    _batch_cluster_docs_when_writable,
+    _create_cluster_table_when_admitted,
+    _replication_backends,
+)
+from test_backup_restore import three_by_three_backup_cluster as backup_cluster_fixture
+
+three_by_three_backup_cluster = backup_cluster_fixture
+shared_snapshot_backends = _replication_backends(shared_document_artifacts=True)
 
 QUERY = {"full_text_search": {"query": "text:Lovelace"}, "limit": 2, "fields": ["text"]}
-
-
-@pytest.fixture(scope="module")
-@e2e_resource("antfly_process")
-def distributed_api_url():
-    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if not Path(binary).exists() or Path(binary).name != "antfly":
-        pytest.skip(f"antfly binary not found: {binary}")
-    # Distributed retained snapshots require shared S3/GCS artifact storage.
-    objects = TableObjectStorage()
-    try:
-        server = StatefulAntflyServer(
-            binary,
-            "127.0.0.1",
-            find_free_port(),
-            data_config={
-                "storage": {
-                    "engine": "local",
-                    "local": {},
-                    "artifacts": {"connection": "snapshots", "bucket": "snapshots"},
-                },
-                "connections": {
-                    "snapshots": {
-                        "kind": "external_io",
-                        "capabilities": ["storage.primary"],
-                        "external_io": {
-                            "protocol": "s3",
-                            "endpoint": objects.endpoint,
-                            "use_ssl": False,
-                            "addressing_style": "path",
-                            "region": "us-east-1",
-                            "buckets": ["snapshots"],
-                            "credentials": {
-                                "source": "static",
-                                "access_key_id": "fixture",
-                                "secret_access_key": "fixture",
-                            },
-                        },
-                    }
-                },
-            },
-        )
-        try:
-            yield server.api_url
-        finally:
-            server.stop()
-    finally:
-        objects.close()
 
 
 def _query(api_url: str, table: str, body: dict) -> dict:
@@ -95,32 +50,39 @@ def _hits(api_url: str, table: str, body: dict) -> list[dict]:
     return _query(api_url, table, body)["hits"]["hits"]
 
 
-def _table_with_two_hits(api_url: str, num_shards: int) -> str:
+def _table_with_two_hits(cluster, num_shards: int) -> str:
     table = f"finalize_{num_shards}_{time.time_ns()}"
-    created = requests.post(
-        f"{api_url}/tables/{table}", json={"num_shards": num_shards}, timeout=30
-    )
-    assert created.status_code == 200, created.text
-    inserted = requests.post(
-        f"{api_url}/tables/{table}/batch",
-        json={
-            "inserts": {
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": num_shards}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=num_shards),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            inserts={
                 "doc-alpha": {"text": "alpha Ada Lovelace"},
                 "doc-beta": {"text": "beta Ada Lovelace"},
-            }
-        },
-        timeout=30,
-    )
-    assert inserted.status_code == 201, inserted.text
-    assert wait_until(lambda: len(_hits(api_url, table, QUERY)) == 2, timeout_s=30.0)
+            },
+        )
+    assert wait_until(
+        lambda: len(_hits(cluster.data_api_urls[0], table, QUERY)) == 2, timeout_s=30
+    ), cluster.debug_logs()
     return table
 
 
+@shared_snapshot_backends
 @pytest.mark.parametrize("num_shards", [1, 2])
 def test_distributed_query_applies_reranker(
-    distributed_api_url, inference_reranker, num_shards
+    three_by_three_backup_cluster, inference_reranker, num_shards
 ):
-    table = _table_with_two_hits(distributed_api_url, num_shards)
+    cluster = three_by_three_backup_cluster
+    distributed_api_url = cluster.data_api_urls[0]
+    table = _table_with_two_hits(cluster, num_shards)
     hits = _hits(
         distributed_api_url,
         table,
@@ -140,20 +102,26 @@ def test_distributed_query_applies_reranker(
     assert hits[1]["_score"] == pytest.approx(0.6)
 
 
+@shared_snapshot_backends
 @pytest.mark.parametrize("num_shards", [1, 2])
-def test_distributed_query_applies_pruner(distributed_api_url, num_shards):
-    table = _table_with_two_hits(distributed_api_url, num_shards)
+def test_distributed_query_applies_pruner(three_by_three_backup_cluster, num_shards):
+    cluster = three_by_three_backup_cluster
+    distributed_api_url = cluster.data_api_urls[0]
+    table = _table_with_two_hits(cluster, num_shards)
     hits = _hits(
         distributed_api_url, table, {**QUERY, "pruner": {"min_absolute_score": 1.0}}
     )
     assert hits == []
 
 
+@shared_snapshot_backends
 @pytest.mark.parametrize("num_shards", [1, 2])
 def test_retained_query_finalizes_capture_replay_and_cursor_windows(
-    distributed_api_url, inference_reranker, num_shards
+    three_by_three_backup_cluster, inference_reranker, num_shards
 ):
-    table = _table_with_two_hits(distributed_api_url, num_shards)
+    cluster = three_by_three_backup_cluster
+    distributed_api_url = cluster.data_api_urls[0]
+    table = _table_with_two_hits(cluster, num_shards)
     # Stable retrieval order makes the cursor independent of provider scores.
     body = {**QUERY, "order_by": [{"field": "_id"}], "profile": True}
     initial = _query(distributed_api_url, table, body)

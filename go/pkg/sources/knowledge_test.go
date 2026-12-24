@@ -369,3 +369,36 @@ func TestKnowledgeAudienceSeparatesCanonicalIdentityAndEvidence(t *testing.T) {
 	delete(edge["metadata"].(map[string]any), "security_domain")
 	require.Error(t, ValidateKnowledgeProcessing(&a, &planA, "one"))
 }
+
+type delayedResolverClient struct {
+	*knowledgeClient
+	missingUntil int
+}
+
+func (c *delayedResolverClient) InspectSearchIndex(ctx context.Context, table, name string) ([]byte, error) {
+	raw, err := c.knowledgeClient.InspectSearchIndex(ctx, table, name)
+	if err != nil || c.inspections > c.missingUntil {
+		return raw, err
+	}
+	return json.Marshal(map[string]any{"config": c.config, "status": map[string]any{"resolver_replay": map[string]any{"resolvers": []any{}}, "readiness": map[string]any{"complete": true, "queryable": true}}})
+}
+
+func TestReconcileKnowledgeReobservesOnlyMissingResolverEvidence(t *testing.T) {
+	plan, k := knowledgeFixture(t)
+	s := Source{ID: testSourceID, Table: "docs", Knowledge: &k, Processing: &plan}
+	client := &delayedResolverClient{knowledgeClient: &knowledgeClient{config: plan.Indexes[0].Config, complete: true}, missingUntil: 2}
+	require.NoError(t, ReconcileSourceSearch(t.Context(), client, s, "research"))
+	require.Equal(t, 3, client.inspections)
+
+	client.inspections = 0
+	client.missingUntil = 100
+	require.ErrorIs(t, ReconcileSourceSearch(t.Context(), client, s, "research"), errResolverObservationIncomplete)
+	require.Equal(t, 4, client.inspections)
+
+	client.inspections = 0
+	client.missingUntil = 0
+	wrong := "different/"
+	client.activePrefix = &wrong
+	require.ErrorContains(t, ReconcileSourceSearch(t.Context(), client, s, "research"), "undeclared active")
+	require.Equal(t, 2, client.inspections)
+}

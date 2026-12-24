@@ -20,7 +20,7 @@ const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const raft_engine = @import("raft_engine");
 const storage_mod = @import("mod.zig");
 const snapshot_payload_store = @import("snapshot_payload_store.zig");
-const file_snapshot_artifact = @import("file_snapshot_artifact.zig");
+const file_snapshot_artifact = @import("../../replication/file_snapshot_artifact.zig");
 
 const magic: u32 = 0x41524654; // ARFT
 // Version 6 additionally distinguishes state-machine completion from snapshot

@@ -82,7 +82,7 @@ pub fn admitsProposal(
     const timeline = fence.statement_timeline orelse return false;
     try fence.validate();
     if (comptime @hasField(@TypeOf(fence.route), "execution")) {
-        if (fence.route.execution != .raft) return false;
+        if (fence.route.execution != .replicated) return false;
     }
     if (!now.maintenance_allowed or now.group_id != fence.route.group_id or
         !std.meta.eql(timeline, now.activation orelse return false)) return false;
@@ -137,7 +137,7 @@ pub const Stamp = struct {
     fn requireRange(fence: *const Fence) !Timeline {
         try fence.validate();
         if (comptime @hasField(@TypeOf(fence.route), "execution")) {
-            if (fence.route.execution != .raft) return error.InvalidTimelineOwner;
+            if (fence.route.execution != .replicated) return error.InvalidTimelineOwner;
         }
         const ns = fence.route.identity_namespace;
         if (fence.route.range_id == 0 or ns.shard_id == 0 or ns.range_id == 0)

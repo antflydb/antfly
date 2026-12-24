@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Kill elected processes in a private loopback Raft cluster with durable roots."""
+"""Exercise tenant isolation on private loopback clusters with durable roots."""
 
 import base64
+import ctypes
 import hashlib
 import json
 import os
@@ -34,13 +35,14 @@ from conftest import (
     ANTFLY_PUBLIC_API_ROOT,
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
+    _read_log_tail,
     antfly_public_api_url,
     internal_service_headers,
     resolve_binary_path,
     setting_authority_header,
 )
 from e2e_scheduler import e2e_resource
-from helpers import retry_index_creation, wait_until
+from helpers import retry_index_creation, retryable_precommit_read, wait_until
 from process_lifecycle import stop_processes
 from tenant_capacity import (
     correlate_host_events,
@@ -55,39 +57,24 @@ from tenant_capacity import (
     signed_headers,
 )
 from tenant_capacity import encode as _encode
-from tenant_raft_links import raft_links
+from tenant_peer_links import peer_links
 from test_backup_restore import (
     BACKUP_CONNECTION,
     PgwireBackupCluster,
     ThreeByThreeBackupCluster,
     _create_cluster_table_when_admitted,
     _file_location,
+    _is_metadata_not_leader_response,
+    _quepaxa_backend,
+    _ranked_control,
+    _restore_admission_job_id,
     _seed_cluster_docs_when_writable,
 )
 
 
 class TenantCluster(ThreeByThreeBackupCluster):
+    tenant_data_gateway = True
     auth_enabled = True
-    voter_generation = None
-    quorum_ranked_sql = False
-
-    def _metadata_command(self, node_id, *, recover=False):
-        cmd = super()._metadata_command(node_id, recover=recover)
-        if self.voter_generation is not None or self.quorum_ranked_sql:
-            path = Path(cmd[cmd.index("--quepaxa-catalog") + 1])
-            spec = json.loads(path.read_text())
-            if self.voter_generation is not None:
-                spec["voter_generation"] = self.voter_generation
-            if self.quorum_ranked_sql:
-                spec["quorum_ranked_sql"] = True
-            path.write_text(json.dumps(spec))
-        return cmd
-
-    def _data_command(self, index):
-        cmd = [*super()._data_command(index), "--auth", "true"]
-        if self.quorum_ranked_sql:
-            cmd.append("--quorum-ranked-sql")
-        return cmd
 
 
 class PoolCluster(TenantCluster):
@@ -98,7 +85,8 @@ class PoolCluster(TenantCluster):
 class PartitionCluster(TenantCluster):
     peer_only_voter = None
 
-    def __init__(self, binary, stack, *, metadata, backend="raft"):
+    def __init__(self, binary, stack, *, metadata, backend="raft", data_gateway=True):
+        self.tenant_data_gateway = data_gateway
         self.stack = stack
         self.metadata_fault = metadata
         super().__init__(binary, backend=backend)
@@ -108,7 +96,7 @@ class PartitionCluster(TenantCluster):
             self.metadata_raft_ports if self.metadata_fault else self.data_raft_ports
         )
         self.links = self.stack.enter_context(
-            raft_links(ports, directed=self.metadata_fault)
+            peer_links(ports, directed=self.metadata_fault)
         )
         super()._start()
 
@@ -153,7 +141,12 @@ def recovery_cluster(request, monkeypatch):
 @contextmanager
 def _tenant_cluster(request, monkeypatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if getattr(request, "param", None) in ("rolling", "rolling-quepaxa"):
+    mode = getattr(request, "param", None)
+    if isinstance(mode, dict):
+        mode = mode.copy()
+    if mode in ("rolling", "rolling-quepaxa") or (
+        isinstance(mode, dict) and mode.pop("rolling", False)
+    ):
         previous = os.getenv("ANTFLY_TENANT_PREVIOUS_BIN")
         if not previous:
             pytest.skip(
@@ -174,10 +167,10 @@ def _tenant_cluster(request, monkeypatch):
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secrets.token_hex(32))
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "tenant-e2e")
-    mode = getattr(request, "param", None)
-    if mode in ("pgwire", "pgwire-rw"):
-        cluster = PgwireBackupCluster(binary, {})
-        cluster.writable = mode == "pgwire-rw"
+    if isinstance(mode, dict) and "pgwire" in mode:
+        cluster = PgwireBackupCluster(binary, {}, backend=mode["backend"])
+        cluster.writable = mode["pgwire"] == "pgwire-rw"
+        cluster.tenant_data_gateway = mode.get("data_gateway", True)
     elif mode in ("quepaxa", "rolling-quepaxa"):
         cluster = TenantCluster(binary, backend="quepaxa")
     elif mode in ("pool", "quepaxa-pool"):
@@ -189,18 +182,27 @@ def _tenant_cluster(request, monkeypatch):
         request.addfinalizer(stack.close)
         cluster = PartitionCluster(binary, stack, metadata=True, backend="quepaxa")
         cluster.quorum_ranked_sql = mode == "quorum-ranked"
-    elif mode in ("metadata-partition", "data-partition"):
+    elif isinstance(mode, dict) and "partition" in mode:
         stack = ExitStack()
         request.addfinalizer(stack.close)
-        cluster = PartitionCluster(binary, stack, metadata=mode == "metadata-partition")
+        cluster = PartitionCluster(
+            binary,
+            stack,
+            metadata=mode["partition"] == "metadata",
+            backend=mode["backend"],
+            data_gateway=mode.get("data_gateway", True),
+        )
     else:
-        cluster = TenantCluster(binary)
+        cluster = TenantCluster(binary, **(mode if isinstance(mode, dict) else {}))
+        cluster.tenant_data_gateway = isinstance(mode, dict)
     try:
         yield cluster
     finally:
         report = getattr(request.node, "rep_call", None)
         if report and report.failed:
             for line in cluster.debug_logs().splitlines():
+                if "runtime boundary unclassified error=" in line:
+                    print("unclassified error", line.split("error=")[-1].split()[0])
                 if "SQL execution internal failure err=" in line:
                     print("SQL execution failure", line.split("err=")[-1].split()[0])
                 if "pgwire statement failed internally err=" in line:
@@ -224,6 +226,22 @@ def _stop(cluster, metadata, index):
     proc.wait(timeout=10)
 
 
+def _tenant_ingress_backends(fixture, *, quorum_ranked_sql=False):
+    return pytest.mark.parametrize(
+        fixture,
+        [
+            pytest.param(None, id="raft-metadata"),
+            pytest.param({"backend": "raft"}, id="raft"),
+            _quepaxa_backend(quorum_ranked_sql=quorum_ranked_sql),
+        ],
+        indirect=True,
+    )
+
+
+tenant_replication_backends = _tenant_ingress_backends("tenant_cluster")
+
+
+@tenant_replication_backends
 def test_tenant_quota_process_loss(tenant_cluster):
     c = tenant_cluster
     key = "v1/" + _encode(b"alpha") + "/" + _encode(b"trusted:tenant-e2e:reader")
@@ -256,17 +274,40 @@ def test_tenant_quota_process_loss(tenant_cluster):
         for index in range(3):
             _stop(c, metadata, index)
             c.restart_crashed_node(metadata=metadata, index=index)
-            assert c.metadata_stable_leader_id(timeout_s=30)
+            c.wait_for_metadata_work_owner()
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
-    urls = [
-        antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
-        for url in c.metadata_admin_urls
-    ]
+    urls = (
+        c.data_api_urls
+        if c.tenant_data_gateway
+        else [
+            antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
+            for url in c.metadata_admin_urls
+        ]
+    )
 
-    observed_version = None
+    def read_ledger(index):
+        deadline = time.monotonic() + 30
+        while True:
+            ledger = requests.get(
+                urls[index]
+                + "/tables/tenant_grants/documents/q1%2F"
+                + _encode(b"alpha"),
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=10,
+            )
+            if ledger.status_code == 200:
+                return int(ledger.headers["X-Antfly-Version"]), ledger.json()
+            assert ledger.status_code == 503 and time.monotonic() < deadline, (
+                ledger.status_code,
+                ledger.text[:150],
+            )
+            time.sleep(0.2)
 
-    def verify(index):
-        nonlocal observed_version
+    def verify(index, previous=None):
+        # Check the prior committed release before a new reservation could
+        # recreate a missing ledger or hide a lost update after failover.
+        if previous is not None:
+            assert read_ledger(index) == previous
 
         # No tables are classified for tenant reads. A constant SELECT
         # exercises admission and result release without exposing the ledger.
@@ -278,6 +319,7 @@ def test_tenant_quota_process_loss(tenant_cluster):
                 timeout=15,
             )
 
+        start_minute = int(time.time() // 60)
         before = time.monotonic()
         while True:
             response = probe("alpha")
@@ -295,58 +337,33 @@ def test_tenant_quota_process_loss(tenant_cluster):
         ]
 
         # Verify the reservation actually committed, and its slot was
-        # released through the elected group, independently of the SQL result.
-        ledger = requests.get(
-            c.metadata_public_urls[index]
-            + "/tables/tenant_grants/documents/q1%2F"
-            + _encode(b"alpha"),
-            timeout=10,
-        )
-        assert ledger.status_code == 200, (ledger.status_code, ledger.text[:150])
-        value = ledger.json()
-        version = int(ledger.headers["X-Antfly-Version"])
-        assert (
-            version > 0
-            and version != observed_version
-            and value["requests"] >= 1
-            and value["slots"] == []
-        )
-        observed_version = version
+        # released through the replicated group, independently of the SQL result.
+        version, value = read_ledger(index)
+        assert version > (previous[0] if previous is not None else 0)
+        assert value["slots"] == []
+        # Release can advance the minute and reset its count.
+        assert value["requests"] >= 1 or value["minute"] > start_minute
+        if previous is not None:
+            prior = previous[1]
+            assert value["minute"] >= prior["minute"]
+            if value["minute"] == prior["minute"]:
+                assert value["requests"] > prior["requests"]
+        return version, value
 
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    group = next(
-        int(row["group_id"])
-        for row in c.metadata_snapshot(leader - 1)["ranges"]
-        if int(row["table_id"]) == table_id
-    )
-    old = int(c.wait_for_group_leader(group)["leader_store_id"])
-    verify(leader - 1)
-    _stop(c, False, old - 4)
-
-    def successor():
-        return next(
-            (
-                int(s["leader_store_id"])
-                for s in c.metadata_snapshot(leader - 1)["merged_group_statuses"]
-                if int(s["group_id"]) == group
-                and s["leader_known"]
-                and int(s["leader_store_id"]) not in (old, 0)
-            ),
-            None,
-        )
-
-    new = wait_until(successor, timeout_s=60)
-    assert new
-    verify(leader - 1)
-    c.restart_crashed_node(metadata=False, index=old - 4)
+    catalog = c.wait_for_metadata_work_owner()
+    group, old = _tenant_shard_assignment(c, catalog, "tenant_grants")
+    first = verify(old if c.tenant_data_gateway else catalog)
+    _stop(c, False, old)
+    new = _grant_successor(c, catalog, group, old)
+    second = verify(new if c.tenant_data_gateway else catalog, first)
+    c.restart_crashed_node(metadata=False, index=old)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
-    _stop(c, True, leader - 1)
-    next_leader = c.metadata_leader_id(timeout_s=45)
-    assert next_leader and next_leader != leader
-    verify(next_leader - 1)
-    c.restart_crashed_node(metadata=True, index=leader - 1)
-    assert c.metadata_stable_leader_id(timeout_s=45)
+    _stop(c, True, catalog)
+    successor = c.wait_for_metadata_work_owner(timeout_s=45)
+    assert successor != catalog
+    verify(new if c.tenant_data_gateway else successor, second)
+    c.restart_crashed_node(metadata=True, index=catalog)
+    c.wait_for_metadata_work_owner(timeout_s=45)
     c.assert_processes_alive()
 
 
@@ -516,6 +533,14 @@ def _install_tenant_policy(
             },
             timeout=6,
         )
+        # This POST only observes the committed policy. A voter can briefly
+        # lack a consistent snapshot while publication advances. Keep polling
+        # under the existing deadline without reissuing any policy DDL.
+        if (
+            response.status_code == 503
+            and response.text == "MetadataSnapshotUnavailable"
+        ):
+            return None
         assert response.ok, (response.status_code, response.text[:200])
         stamp = response.json()
         if stamp and stamp["phase"] == "active" and int(stamp["table_id"]) == table_id:
@@ -915,7 +940,7 @@ def _activate_tenant_tables(
             if c.backend == "raft":
                 assert c.metadata_stable_leader_id(timeout_s=30)
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
-    if c.backend == "quepaxa":
+    if getattr(c, "tenant_data_gateway", False):
         return c.data_api_urls
     return [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
 
@@ -2183,7 +2208,21 @@ def test_tenant_pgwire_owner_change(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
+def _tenant_pgwire_backends(mode):
+    return pytest.mark.parametrize(
+        "tenant_cluster",
+        [
+            pytest.param(
+                {"backend": "raft", "pgwire": mode, "data_gateway": False}, id=mode
+            ),
+            pytest.param({"backend": "raft", "pgwire": mode}, id="raft"),
+            _quepaxa_backend(pgwire=mode),
+        ],
+        indirect=True,
+    )
+
+
+@_tenant_pgwire_backends("pgwire")
 def test_tenant_pgwire_delivery(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
@@ -2246,6 +2285,7 @@ def test_tenant_pgwire_delivery(tenant_cluster):
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 @pytest.mark.parametrize("delegated", [False, True])
 def test_tenant_document_write_delivery(tenant_cluster, delegated):
     c = tenant_cluster
@@ -2253,13 +2293,14 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
         c, 3, documents=True, indexed_writes=True, delegated=delegated
     )
     base = endpoints[0]
+    ingress = c.data_urls[0] if c.tenant_data_gateway else c.metadata_admin_urls[0]
     password = secrets.token_urlsafe(24)
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
         def provision(name, replicate):
             response = admin.post(
-                c.metadata_admin_urls[0] + "/auth/v1/users/" + name,
+                ingress + "/auth/v1/users/" + name,
                 json={
                     "password": password,
                     "metadata": {"tenant_id": "t0", "auth_revision": 1},
@@ -2531,7 +2572,9 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
             json={"statement": "SELECT label FROM tenant_copy"},
             timeout=20,
         )
-        if response.status_code in (429, 503):
+        # A concurrent replication commit can invalidate the SELECT snapshot.
+        # Only restart this complete read, never the job or an individual page.
+        if response.status_code in (429, 503) or retryable_snapshot_conflict(response):
             return False
         assert response.status_code == 200, response.text[:250]
         return sorted(response.json()["rows"]) == expected
@@ -2549,9 +2592,10 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
     follow = replica_job("replicate")
     if delegated:
         # No status call or client resubmission after losing the submitting process.
-        _stop(c, True, 0)
-        c.restart_crashed_node(metadata=True, index=0)
-        assert c.metadata_stable_leader_id(timeout_s=30)
+        metadata = not c.tenant_data_gateway
+        _stop(c, metadata, 0)
+        c.restart_crashed_node(metadata=metadata, index=0)
+        c.wait_for_metadata_work_owner(timeout_s=45)
         assert wait_until(c.all_data_nodes_registered, timeout_s=45)
         assert wait_until(lambda: copied([["A"], ["B"], ["T0"]]), timeout_s=45)
 
@@ -2625,14 +2669,13 @@ def _tenant_worker(
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         # Data and metadata listeners have independent local account stores.
-        ingresses = [
-            c.data_urls[c.data_api_urls.index(base)]
-            if c.backend == "quepaxa"
-            else c.metadata_admin_urls[0]
-        ]
+        ingresses = (
+            [c.data_urls[c.data_api_urls.index(base)]]
+            if getattr(c, "tenant_data_gateway", False)
+            else [c.metadata_admin_urls[0]]
+        )
         if isinstance(c, PgwireBackupCluster) or getattr(c, "tools", False):
             ingresses.append(c.data_urls[0])
-        # QuePaxa can serve SQL and MCP on the same data ingress.
         for ingress in dict.fromkeys(ingresses):
             response = admin.post(
                 ingress + "/auth/v1/users/" + username,
@@ -2663,7 +2706,7 @@ def _tenant_worker(
                 {key: {"enabled": True, "revision": 1, "audience_id": "red", **fields}},
             )
 
-    def sql(statement, params=None, expected=200, *, limit=None):
+    def sql(statement, params=None, expected=200, *, limit=None, recover=False):
         body = {"statement": statement, "parameters": params or []}
         if limit is not None:
             body["limit"] = limit
@@ -2673,6 +2716,19 @@ def _tenant_worker(
             json=body,
             timeout=30,
         )
+        # Only a tenant transaction carries a request-bound durable receipt.
+        # Ask again with the exact same body after an explicit unknown result.
+        # A timeout, a generic refusal, or another unknown remains a failure.
+        if (
+            recover
+            and expected == 200
+            and statement == "COMMIT TENANT TRANSACTION $1 ON $2"
+            and response.status_code == 503
+            and response.json() == {"error": "tenant mutation outcome unknown"}
+        ):
+            response = requests.post(
+                base + "/sql", auth=(username, password), json=body, timeout=30
+            )
         assert response.status_code == expected, (
             statement,
             response.status_code,
@@ -2687,8 +2743,8 @@ def _tenant_worker(
         )
         return response.json()
 
-    def command(name, data, expected=200, *, table="tenant_docs"):
-        result = sql(name + " $1 ON $2", [data, table], expected)
+    def command(name, data, expected=200, *, table="tenant_docs", recover=False):
+        result = sql(name + " $1 ON $2", [data, table], expected, recover=recover)
         if expected == 200:
             return json.loads(result["rows"][0][0])
 
@@ -2699,9 +2755,7 @@ def _native_key(tenant, key):
     return f"t/{_encode(tenant.encode())}/{_encode(key.encode())}"
 
 
-@pytest.mark.parametrize(
-    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
-)
+@tenant_replication_backends
 def test_tenant_tools(tenant_cluster):
     c = tenant_cluster
     c.tools = True
@@ -2832,7 +2886,7 @@ def test_tenant_tools(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["pgwire-rw"], indirect=True)
+@_tenant_pgwire_backends("pgwire-rw")
 def test_tenant_pgwire_transactions(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
@@ -2940,7 +2994,7 @@ def test_tenant_pgwire_transactions(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
+@_tenant_pgwire_backends("pgwire")
 def test_tenant_pgwire_writes(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
@@ -3002,7 +3056,7 @@ def test_tenant_pgwire_writes(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["pgwire-rw"], indirect=True)
+@_tenant_pgwire_backends("pgwire-rw")
 def test_tenant_gateway_sql_writes(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
@@ -3800,6 +3854,7 @@ def test_tenant_sql_primary_key(tenant_cluster):
     _placement_sql(base, expected=403)
 
 
+@tenant_replication_backends
 def test_tenant_native_sql_writes(tenant_cluster):
     c = tenant_cluster
     base = _install_document_cluster(c, 2, documents=True, native=True)[0]
@@ -3860,45 +3915,6 @@ def test_tenant_native_sql_writes(tenant_cluster):
     grant(replicate=True)
     sql("DELETE FROM tenant_grants", [], 403)
     c.assert_processes_alive()
-
-
-def _ranked_control(c, action, epoch=None, *, node=0, expected=200, auth=True):
-    body = {
-        "action": action,
-        "incarnation": c.catalog_incarnation,
-        "generation": c.voter_generation or "",
-    }
-    if epoch is not None:
-        body["expected_epoch"] = epoch
-
-    def send():
-        r = requests.post(
-            c.metadata_admin_urls[node] + "/internal/v1/catalog/ranked-sql",
-            json=body,
-            headers=internal_service_headers() if auth else {},
-            timeout=8,
-        )
-        return r
-
-    response = send()
-    if expected == 200:
-
-        def applied():
-            nonlocal response
-            if response.status_code == 503:
-                response = send()
-            return response.status_code != 503
-
-        assert wait_until(applied, timeout_s=15), response.text[:200]
-    assert response.status_code == expected, response.text[:200]
-    if expected == 200:
-        ack = response.json()
-        assert ack["version"] == 1 and ack["node"] == node + 1
-        assert (
-            ack["incarnation"] == c.catalog_incarnation
-            and ack["generation"] == body["generation"]
-        )
-        return ack
 
 
 def _ranked_response(session, url):
@@ -4198,7 +4214,13 @@ def test_tenant_ranked_catalog_readiness(tenant_cluster):
 
 
 @pytest.mark.parametrize(
-    "tenant_cluster", ["rolling", _quepaxa_case("rolling-quepaxa")], indirect=True
+    "tenant_cluster",
+    [
+        "rolling",
+        pytest.param({"backend": "raft", "rolling": True}, id="raft"),
+        _quepaxa_backend(rolling=True),
+    ],
+    indirect=True,
 )
 def test_tenant_rolling_upgrade(tenant_cluster):
     """Keep both generations on the shared profile until all peers upgrade."""
@@ -4231,8 +4253,7 @@ def test_tenant_rolling_upgrade(tenant_cluster):
         for i in range(3):
             _stop(c, metadata, i)
             c.restart_crashed_node(metadata=metadata, index=i)
-            if c.backend == "raft":
-                assert c.metadata_stable_leader_id(timeout_s=45)
+            c.wait_for_metadata_work_owner(timeout_s=45)
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
             for j, endpoint in enumerate(endpoints):
 
@@ -4283,15 +4304,27 @@ def test_tenant_rolling_upgrade(tenant_cluster):
 
 
 @pytest.mark.parametrize(
-    "tenant_cluster", ["metadata-partition", "data-partition"], indirect=True
+    "tenant_cluster",
+    [
+        case
+        for role in ("metadata", "data")
+        for case in (
+            pytest.param(
+                {"backend": "raft", "partition": role, "data_gateway": False},
+                id=f"{role}-partition",
+            ),
+            pytest.param({"backend": "raft", "partition": role}, id=f"{role}-raft"),
+            _quepaxa_backend(partition=role, test_id=f"{role}-quepaxa"),
+        )
+    ],
+    indirect=True,
 )
-def test_tenant_raft_partition(tenant_cluster):
+def test_tenant_peer_partition(tenant_cluster):
     """Keep all six processes and public listeners live throughout."""
     c = tenant_cluster
     links = c.links
     endpoints = _install_document_cluster(c, 2, documents=True)
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
+    owner = c.wait_for_metadata_work_owner() + 1
 
     def probe(node, tenant, expected, *, isolated=False):
         headers = _headers(tenant, "tenant_docs")
@@ -4327,51 +4360,87 @@ def test_tenant_raft_partition(tenant_cluster):
             )
 
     def majority():
-        current = c.metadata_leader_id_once(request_timeout_s=1)
-        return current if current != leader else None
+        if c.backend == "quepaxa":
+            worker = c.quepaxa_metadata_work_owner_once()
+            current = None if worker is None else worker + 1
+        else:
+            current = c.metadata_leader_id_once(request_timeout_s=1)
+        return current if current != owner else None
 
     for node in (1, 2, 3):
         assert wait_until(lambda n=node: probe(n, "t0", 200), timeout_s=30)
-    assert probe(leader, "t1", 200)
+    assert probe(owner, "t1", 200)
     try:
         if c.metadata_fault:
-            # Separate the leader from both voters in both directions.
-            links.partition(leader)
+            # Separate the owner from both voters in both directions.
+            links.partition(owner)
             successor = wait_until(majority, timeout_s=45)
-            assert successor and successor != leader
+            assert successor and successor != owner
             assert probe(successor, "t1", 200)
             revoke()
             for node in (1, 2, 3):
-                assert probe(node, "t0", 403, isolated=node == leader)
+                # Only the isolated metadata listener may be unavailable.
+                # A data gateway at the same ordinal is a different process.
+                if c.tenant_data_gateway:
+                    assert wait_until(lambda n=node: probe(n, "t0", 403), timeout_s=30)
+                else:
+                    assert probe(node, "t0", 403, isolated=node == owner)
             assert probe(successor, "t1", 200)
             # Only links incident on the isolated voter drop traffic.
             assert links.rejected
         else:
-            # Stop all incoming data Raft messages. Even the permitted
+            # Stop all incoming data consensus messages. Even the permitted
             # tenant needs a quorum to revalidate its private grant.
             revoke()
-            assert probe(leader, "t0", 403)
+            assert probe(owner, "t0", 403)
             links.partition(1, 2, 3)
+            assert probe(owner, "t1", None, isolated=True)
             assert wait_until(lambda: len(links.rejected) >= 2, timeout_s=20)
-            assert probe(leader, "t1", None, isolated=True)
         c.assert_processes_alive()
     finally:
         links.partition()
-    assert c.metadata_stable_leader_id(timeout_s=30)
+    c.wait_for_metadata_work_owner()
     for node in (1, 2, 3):
         assert wait_until(lambda n=node: probe(n, "t1", 200), timeout_s=45)
         assert probe(node, "t0", 403)
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize(
-    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
-)
+def _tenant_shard_assignment(c, catalog, table):
+    snapshot = c.metadata_snapshot(catalog, request_timeout_s=10)
+    group = next(
+        int(r["group_id"])
+        for r in snapshot["ranges"]
+        if int(r["table_id"]) == c.table_ids[table]
+    )
+    owner = c.wait_for_group_work_owner(requests, table, group, snapshot=snapshot)
+    return group, owner
+
+
+def _grant_successor(c, catalog, group, previous):
+    return c.wait_for_group_work_owner(
+        requests,
+        "tenant_grants",
+        group,
+        catalog=catalog,
+        excluded=previous,
+        timeout_s=60,
+    )
+
+
+@tenant_replication_backends
 def test_tenant_transaction(tenant_cluster):
     c = tenant_cluster
-    base = _install_document_cluster(
+    endpoints = _install_document_cluster(
         c, 3, documents=True, delivery=True, recovery=True
-    )[0]
+    )
+    base = endpoints[0]
+    catalog = c.wait_for_metadata_work_owner(timeout_s=45)
+    group, owner = _tenant_shard_assignment(c, catalog, "tenant_grants")
+    if c.tenant_data_gateway:
+        # Local accounts belong to the ingress. Keep that process alive
+        # while the grant shard loses the voter holding its work assignment.
+        base = endpoints[(owner + 1) % len(endpoints)]
     password = secrets.token_urlsafe(24)
     tables = ("tenant_docs", "tenant_restore")
     grant, sql, command = _tenant_worker(
@@ -4399,6 +4468,10 @@ def test_tenant_transaction(tenant_cluster):
     ]
     command(commit, {"id": "default-limit", "statements": oversized}, 400)
     for item, expected in (
+        # Consecutive statements may share a compiled template. Arity and
+        # tenant ownership still apply to each new parameter set.
+        ({**one, "parameters": ["missing-key"]}, 400),
+        ({**one, "parameters": ["foreign", _native_key("t1", "a")]}, 403),
         (one, 400),
         ({**two, "parameters": [key, "t1"]}, 403),
         ({**two, "parameters": [_native_key("t1", "a"), "t0"]}, 403),
@@ -4434,40 +4507,16 @@ def test_tenant_transaction(tenant_cluster):
     command(commit, {"id": "collision", "statements": changed}, 403)
     assert sql("SELECT label FROM tenant_docs")["rows"] == [["first"]]
     assert sql("SELECT label FROM tenant_restore")["rows"] == [["copied"]]
-    if c.backend == "quepaxa":
-        # Recover the submitting data voter and a catalog voter from disk.
-        # The durable receipt must prevent a second transaction or log event.
-        for metadata in (True, False):
-            _stop(c, metadata, 0)
-            c.restart_crashed_node(metadata=metadata, index=0)
-            assert wait_until(c.all_data_nodes_registered, timeout_s=45)
-    else:
-        # Lose the leader that stored both the receipt and the two stream heads.
-        leader = c.metadata_stable_leader_id(timeout_s=30)
-        assert leader
-        group = next(
-            int(r["group_id"])
-            for r in c.metadata_snapshot(leader - 1)["ranges"]
-            if int(r["table_id"]) == c.table_ids["tenant_grants"]
-        )
-        owner = int(c.wait_for_group_leader(group)["leader_store_id"]) - 4
-        _stop(c, False, owner)
-
-        def successor():
-            return any(
-                int(s["group_id"]) == group
-                and s["leader_known"]
-                and int(s["leader_store_id"]) not in (0, owner + 4)
-                for s in c.metadata_snapshot(leader - 1)["merged_group_statuses"]
-            )
-
-        assert wait_until(successor, timeout_s=60)
+    assert c.wait_for_group_work_owner(requests, "tenant_grants", group) == owner
+    _stop(c, False, owner)
+    _grant_successor(c, catalog, group, owner)
     assert command(commit, payload)["status"] == "recorded"
     for name in tables:
         assert command(log, {}, table=name)["head"] == 1
-    if c.backend == "raft":
-        c.restart_crashed_node(metadata=False, index=owner)
-        assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    # Replay and both log heads were checked with the old owner offline.
+    # Restore the full cluster before changing grants through the batch API.
+    c.restart_crashed_node(metadata=False, index=owner)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     grant(enabled=False)
     command(commit, payload, 403)
     grant(**caps)
@@ -4485,6 +4534,7 @@ def test_tenant_transaction(tenant_cluster):
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_transaction_admission_and_fragments(tenant_cluster):
     c = tenant_cluster
     count = int(os.getenv("ANTFLY_TENANT_TRANSACTION_TABLES", "9"))
@@ -4509,11 +4559,12 @@ def test_tenant_transaction_admission_and_fragments(tenant_cluster):
             "parameters": [_native_key("t0", f"row{number}")],
         }
 
-    def commit(items, expected=200):
+    def commit(items, expected=200, *, recover=False):
         return command(
             "COMMIT TENANT TRANSACTION",
             {"id": "wide", "statements": items},
             expected,
+            recover=recover,
         )
 
     anchors = [insert(name, 0) for name in tables]
@@ -4526,9 +4577,31 @@ def test_tenant_transaction_admission_and_fragments(tenant_cluster):
     log = "READ TENANT LOG"
     for name in tables:
         assert command(log, {}, table=name)["head"] == 0
-    result = commit(items)
+    result = commit(items, recover=True)
     assert result["rows_affected"] == 4096
-    assert result["status"] == "committed"
+    assert result["status"] in ("committed", "committed_pending", "recorded"), result
+
+    # A durable decision or recovered receipt can precede follower delivery.
+    # Prove visibility without issuing another mutation that could repair it.
+    def visible():
+        for name, anchor in zip(tables, anchors, strict=True):
+            expected_head = 32 if name == tables[0] else 1
+            head = command(log, {}, table=name)["head"]
+            assert head in (0, expected_head), (name, head)
+            if not head:
+                return False
+            rows = sql(f"SELECT label FROM {name} WHERE _id=$1", anchor["parameters"])[
+                "rows"
+            ]
+            if not rows:
+                return False
+            assert rows == [["batch"]], (name, rows)
+        return True
+
+    if result["status"] == "committed":
+        assert visible()
+    else:
+        assert wait_until(visible, timeout_s=45), c.debug_logs()
     assert commit(items)["status"] == "recorded"
     for name in tables[1:]:
         assert command(log, {}, table=name)["head"] == 1
@@ -4548,6 +4621,7 @@ def test_tenant_transaction_admission_and_fragments(tenant_cluster):
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_restore_and_transform(tenant_cluster):
     c = tenant_cluster
     base = _install_document_cluster(
@@ -4765,6 +4839,7 @@ def test_restored_grant_waits_for_readiness(monkeypatch):
         assert admin.get.call_count == 1
 
 
+@tenant_replication_backends
 @pytest.mark.parametrize("live", [False, True], ids=["offline", "live"])
 def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, live):
     """Restore the entire stopped deployment to the same node and path identities."""
@@ -4820,13 +4895,21 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
 
     def quiesce():
         c.assert_processes_alive()
-        for role, processes in (("data", c.data_procs), ("metadata", c.metadata_procs)):
-            started = time.monotonic()
-            stop_processes(processes, grace_s=30)
-            exits = [proc.returncode for proc in processes]
-            assert all(code in (0, -15) for code in exits), (
-                f"{role} shutdown after {time.monotonic() - started:.1f}s, exits {exits}"
-            )
+        for role, processes, paths in (
+            ("data", c.data_procs, c.data_log_paths),
+            ("metadata", c.metadata_procs, c.metadata_log_paths),
+        ):
+            # Let the server's 30s watchdog report a stalled shutdown stage
+            # before the harness kills the process. Either failure invalidates
+            # the image, even if all other voters stopped cleanly.
+            stop_processes(processes, grace_s=35)
+            for proc, log in zip(processes, paths, strict=True):
+                assert proc.returncode in (0, -15), (
+                    role,
+                    proc.pid,
+                    proc.returncode,
+                    _read_log_tail(log),
+                )
             processes.clear()
 
     def boot():
@@ -4909,6 +4992,7 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
         c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 2)
@@ -4919,9 +5003,7 @@ def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
         "connection": BACKUP_CONNECTION,
         "location": _file_location(repository),
     }
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    base = endpoints[leader - 1]
+    base = endpoints[0 if c.tenant_data_gateway else c.wait_for_metadata_work_owner()]
     for route in ("backup", "restore"):
         denied = requests.post(
             base + "/" + route,
@@ -4974,6 +5056,11 @@ def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
     c.assert_processes_alive()
 
 
+@pytest.mark.parametrize(
+    "recovery_cluster",
+    [pytest.param(None, id="raft"), _quepaxa_backend()],
+    indirect=True,
+)
 @pytest.mark.parametrize("storage_mode,shards", [("document", 3), ("relational", 1)])
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
 def test_tenant_policy_transfer(
@@ -5019,11 +5106,15 @@ def test_tenant_policy_transfer(
             source, 140, storage_mode=storage_mode, shards=shards
         )
         verify(endpoints, withdrawn=False)
-        leader = source.metadata_stable_leader_id(timeout_s=30)
-        assert leader
-        for route in ("backup", "restore"):
+        ingress = (
+            0 if source.tenant_data_gateway else source.wait_for_metadata_work_owner()
+        )
+        routes = [endpoints[ingress] + "/" + route for route in ("backup", "restore")]
+        if source.tenant_data_gateway:
+            routes.append(source.restore_url(timeout_s=30) + "/restore")
+        for route in routes:
             denied = requests.post(
-                endpoints[leader - 1] + "/" + route,
+                route,
                 headers=_headers("t0", "tenant_docs"),
                 json={**location, "format": backup_format},
                 timeout=15,
@@ -5071,34 +5162,71 @@ def test_tenant_policy_transfer(
         _create_cluster_table_when_admitted(
             destination, admin, "existing", {"num_shards": 1}
         )
-        base = destination.backup_url(timeout_s=30)
-        admitted = admin.post(
-            base + "/restore",
-            json={**location, "restore_mode": "fail_if_exists"},
-            headers={"Idempotency-Key": "tenant-recovery-1"},
-            timeout=30,
-        )
-        assert admitted.status_code == 202, admitted.text[:250]
-        job_id = admitted.json()["job_id"]
+        base = destination.restore_url(timeout_s=30)
+
+        key = "tenant-recovery-1"
+        payload = {**location, "restore_mode": "fail_if_exists"}
+        unknown_job_id = None
+
+        def admit():
+            nonlocal base, unknown_job_id
+            response = admin.post(
+                base + "/restore",
+                json=payload,
+                headers={"Idempotency-Key": key},
+                timeout=30,
+            )
+            if response.status_code == 503 and _is_metadata_not_leader_response(
+                response
+            ):
+                base = destination.restore_url(timeout_s=30)
+                return None
+            admitted_id = _restore_admission_job_id(response, key, unknown_job_id)
+            if response.status_code == 503:
+                unknown_job_id = admitted_id
+                time.sleep(1)
+                return None
+            return admitted_id
+
+        job_id = wait_until(admit, timeout_s=30)
+        assert job_id is not None, "no metadata worker admitted the restore"
+        last_progress = {}
+        unavailable = 0
 
         def terminal():
+            nonlocal base, unavailable, last_progress
             response = admin.get(base + "/restore/jobs/" + job_id, timeout=10)
             if response.status_code == 503:
+                unavailable += 1
+                if _is_metadata_not_leader_response(response):
+                    base = destination.restore_url(timeout_s=30)
                 return None
             assert response.status_code == 200, response.text[:200]
             job = response.json()
+            last_progress = {
+                key: job.get(key)
+                for key in ("phase", "attempt_id", "status", "completed_tables")
+                if key in job
+            }
             if job["phase"] in ("succeeded", "failed", "cancelled"):
                 return job
 
         job = wait_until(terminal, timeout_s=120)
-        assert job and job["phase"] == "succeeded", (
-            job,
-            [
+        if not job or job["phase"] != "succeeded":
+            details = [
                 line[:220]
-                for line in destination.debug_logs().splitlines()
-                if "err=" in line or "restore failed" in line
-            ][-8:],
-        )
+                for path in destination.metadata_log_paths + destination.data_log_paths
+                for line in path.read_text(errors="replace").splitlines()
+                if (
+                    "restore" in line.lower()
+                    and ("class=" in line or "err=" in line or "phase=" in line)
+                )
+                or "QuePaxa metadata work " in line
+            ]
+            pytest.fail(
+                f"restore {job_id} progress={last_progress} unavailable_polls={unavailable}"
+                f" logs={details[-8:]}"
+            )
         assert job["result"]["committed_table_count"] == 2
         for name in ("tenant_docs", "tenant_grants"):
             response = admin.get(
@@ -5108,15 +5236,20 @@ def test_tenant_policy_transfer(
             destination.table_ids[name] = int(response.json()["table_id"])
 
         def assert_quarantined():
-            leader = destination.metadata_stable_leader_id(timeout_s=30)
-            assert leader
-            result = admin.post(
-                destination.metadata_admin_urls[leader - 1]
-                + ANTFLY_PUBLIC_API_ROOT
-                + "/sql",
-                json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
-                timeout=15,
-            )
+            # Only an idle read refusal permits retry. A response containing
+            # rows must fail immediately, even if it also carries a retry hint.
+            for attempt in range(3):
+                result = admin.post(
+                    destination.backup_url(timeout_s=30) + "/sql",
+                    json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
+                    timeout=15,
+                )
+                if result.status_code != 503 or attempt == 2:
+                    break
+                diagnostic = result.json()
+                if "rows" in diagnostic or not retryable_precommit_read(diagnostic):
+                    break
+                time.sleep(0.25)
             assert result.status_code in (403, 409) and "rows" not in result.json(), (
                 result.status_code,
                 result.text[:200],
@@ -5130,12 +5263,8 @@ def test_tenant_policy_transfer(
         assert_quarantined()
         # An empty policy set is valid for an ordinary table. This table
         # requires the actual source program, even after a full owner restart.
-        leader = destination.metadata_stable_leader_id(timeout_s=30)
-        assert leader
         mismatch = admin.post(
-            destination.metadata_admin_urls[leader - 1]
-            + ANTFLY_PUBLIC_API_ROOT
-            + "/sql",
+            destination.backup_url(timeout_s=30) + "/sql",
             json={"statement": "ALTER TABLE tenant_docs ENABLE ROW LEVEL SECURITY"},
             timeout=30,
         )
@@ -5159,6 +5288,7 @@ def test_tenant_policy_transfer(
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
 )
+@_tenant_ingress_backends("recovery_cluster")
 def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     key = base64.b64encode(secrets.token_bytes(32)).decode()
 
@@ -5213,6 +5343,7 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
         target.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_snapshot_and_log(tenant_cluster):
     c = tenant_cluster
     base, peer, third = _install_document_cluster(c, 3, documents=True, delivery=True)
@@ -5308,12 +5439,13 @@ def test_tenant_snapshot_and_log(tenant_cluster):
     page = gateway(base, {"limit": 1})
     assert len(page["rows"]) == 1
     current = command(export, {})
-    _stop(c, True, 0)
-    assert c.metadata_leader_id(timeout_s=45) in (2, 3)
+    catalog = c.wait_for_metadata_work_owner() if c.tenant_data_gateway else 0
+    _stop(c, True, catalog)
+    assert c.wait_for_metadata_work_owner(timeout_s=45) != catalog
     assert gateway(peer, resume(page))["rows"] == {}
     gateway(third, resume(current), 409)
-    c.restart_crashed_node(metadata=True, index=0)
-    assert c.metadata_stable_leader_id(timeout_s=30)
+    c.restart_crashed_node(metadata=True, index=catalog)
+    c.wait_for_metadata_work_owner(timeout_s=30)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     assert command(export, resume(current))["rows"] == {}
     assert read(deleted)["entry"]["sequence"] == deleted["cursor"] + 1
@@ -5340,15 +5472,40 @@ def test_tenant_snapshot_and_log(tenant_cluster):
     c.assert_processes_alive()
 
 
+def _tenant_wat2wasm(wat):
+    # Use the same C API as the server so the matrix needs only one Wasmtime.
+    class ByteVec(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_size_t), ("data", ctypes.c_void_p)]
+
+    lib = ctypes.CDLL(os.environ["ANTFLY_WASMTIME_LIB"])
+    lib.wasmtime_wat2wasm.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ByteVec),
+    ]
+    lib.wasmtime_wat2wasm.restype = ctypes.c_void_p
+    lib.wasmtime_error_delete.argtypes = [ctypes.c_void_p]
+    lib.wasmtime_error_delete.restype = None
+    lib.wasm_byte_vec_delete.argtypes = [ctypes.POINTER(ByteVec)]
+    lib.wasm_byte_vec_delete.restype = None
+    source = wat.encode()
+    output = ByteVec()
+    error = lib.wasmtime_wat2wasm(source, len(source), ctypes.byref(output))
+    if error:
+        lib.wasmtime_error_delete(error)
+        raise ValueError("Could not compile tenant job fixture")
+    try:
+        return ctypes.string_at(output.data, output.size)
+    finally:
+        lib.wasm_byte_vec_delete(ctypes.byref(output))
+
+
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_WASMTIME_LIB"),
-    reason="requires Wasmtime C library and Python wat2wasm",
+    reason="requires the full Wasmtime C library",
 )
+@tenant_replication_backends
 def test_tenant_wasm_jobs(tenant_cluster):
-    import base64
-
-    import wasmtime
-
     c = tenant_cluster
     base = _install_document_cluster(c, 2, documents=True, delivery=True)[0]
     grant, sql, command = _tenant_worker(c, base, ["tenant_docs"])
@@ -5373,7 +5530,7 @@ def test_tenant_wasm_jobs(tenant_cluster):
             "id": name,
             "task": "wasm",
             "keys": [key],
-            "module": base64.b64encode(wasmtime.wat2wasm(wat)).decode(),
+            "module": base64.b64encode(_tenant_wat2wasm(wat)).decode(),
         }
 
     def run(data, expected):
@@ -5405,6 +5562,7 @@ def test_tenant_wasm_jobs(tenant_cluster):
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_document_grant_withdrawal(tenant_cluster):
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 3, documents=True)
@@ -5493,37 +5651,17 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
         job = {**poll, "parameters": [{"job": 3, "images": True}, "tenant_docs"]}
         assert json.loads(read(base, "/sql", job, 200)["rows"][0][0])["events"] == []
 
-    # Model losing a colocated metadata voter and grant-shard voter. Keep
-    # both down until the surviving quorum has committed a revocation.
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    group = next(
-        int(row["group_id"])
-        for row in c.metadata_snapshot(leader - 1)["ranges"]
-        if int(row["table_id"]) == c.table_ids["tenant_grants"]
-    )
-    old = int(c.wait_for_group_leader(group)["leader_store_id"])
-    _stop(c, True, leader - 1)
-    _stop(c, False, old - 4)
-    successor = c.metadata_leader_id(timeout_s=45)
-    assert successor and successor != leader
-
-    def owner():
-        return next(
-            (
-                int(s["leader_store_id"])
-                for s in c.metadata_snapshot(successor - 1)["merged_group_statuses"]
-                if int(s["group_id"]) == group
-                and s["leader_known"]
-                and int(s["leader_store_id"]) not in (0, old)
-            ),
-            None,
-        )
-
-    serving = wait_until(owner, timeout_s=60)
-    assert serving
+    # Lose both owners and keep them down through committed withdrawal.
+    catalog = c.wait_for_metadata_work_owner(timeout_s=45)
+    group, old = _tenant_shard_assignment(c, catalog, "tenant_grants")
+    _stop(c, True, catalog)
+    _stop(c, False, old)
+    successor = c.wait_for_metadata_work_owner(timeout_s=45)
+    assert successor != catalog
+    serving = _grant_successor(c, successor, group, old)
+    live = endpoints[serving if c.tenant_data_gateway else successor]
     assert read(
-        endpoints[successor - 1],
+        live,
         "/sql",
         {"statement": "SELECT label FROM tenant_docs"},
         200,
@@ -5532,7 +5670,7 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
         result = admin.post(
-            c.data_api_urls[serving - 4] + "/tables/tenant_grants/batch",
+            c.data_api_urls[serving] + "/tables/tenant_grants/batch",
             json={
                 "sync_level": "write",
                 "inserts": {
@@ -5545,10 +5683,10 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
             result.status_code,
             result.text[:180],
         )
-    read(endpoints[successor - 1], "/sql", job, 403)
-    c.restart_crashed_node(metadata=False, index=old - 4)
-    c.restart_crashed_node(metadata=True, index=leader - 1)
-    assert c.metadata_stable_leader_id(timeout_s=45)
+    read(live, "/sql", job, 403)
+    c.restart_crashed_node(metadata=False, index=old)
+    c.restart_crashed_node(metadata=True, index=catalog)
+    c.wait_for_metadata_work_owner(timeout_s=45)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     for base in endpoints:
         read(base, path + "/query", cursor, 403)
@@ -5561,29 +5699,31 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
     c.assert_processes_alive()
 
 
+@_tenant_ingress_backends("tenant_cluster", quorum_ranked_sql=True)
 def test_tenant_outage_observation(tenant_cluster):
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 3)
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    group = next(
-        int(row["group_id"])
-        for row in c.metadata_snapshot(leader - 1)["ranges"]
-        if int(row["table_id"]) == c.table_ids["tenant_docs"]
-    )
-    owner = int(c.wait_for_group_leader(group)["leader_store_id"]) - 4
+    # The probe orders by cosine similarity. Live compatibility mode needs
+    # every catalog voter for ranked SQL, so commit quorum activation while
+    # all voters are present, before timing the simultaneous owner loss.
+    if c.backend == "quepaxa":
+        activation = _ranked_control(c, "activate", 0)
+        assert activation["active"] and activation["epoch"] == 1
+    catalog = c.wait_for_metadata_work_owner()
+    _, owner = _tenant_shard_assignment(c, catalog, "tenant_docs")
+    offline = owner if c.tenant_data_gateway else catalog
 
     def lose():
-        _stop(c, True, leader - 1)
+        _stop(c, True, catalog)
         _stop(c, False, owner)
 
     def rejoin():
         c.restart_crashed_node(metadata=False, index=owner)
-        c.restart_crashed_node(metadata=True, index=leader - 1)
+        c.restart_crashed_node(metadata=True, index=catalog)
 
     report = observe_outage(
         endpoints,
-        leader - 1,
+        offline,
         lambda tenant: _headers(tenant, "tenant_docs"),
         minimum=5,
         timeout=100,
@@ -5593,31 +5733,30 @@ def test_tenant_outage_observation(tenant_cluster):
     )
     assert report["observed_offline_s"] >= 5
     assert all(
-        count >= 2 for i, count in enumerate(report["during_checks"]) if i != leader - 1
+        count >= 2 for i, count in enumerate(report["during_checks"]) if i != offline
     )
-    assert c.metadata_stable_leader_id(timeout_s=30)
+    c.wait_for_metadata_work_owner()
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    if c.backend == "quepaxa":
+        assert _ranked_control(c, "status") == activation
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_data_only_outage(tenant_cluster):
     c = tenant_cluster
     tenants = int(os.getenv("ANTFLY_TENANT_OUTAGE_SCALE", "24"))
     assert 3 <= tenants <= 100000
     endpoints = _install_document_cluster(c, tenants, rows_per_tenant=4)
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    group = next(
-        int(row["group_id"])
-        for row in c.metadata_snapshot(leader - 1)["ranges"]
-        if int(row["table_id"]) == c.table_ids["tenant_grants"]
-    )
-    owner = int(c.wait_for_group_leader(group)["leader_store_id"]) - 4
+    catalog = c.wait_for_metadata_work_owner()
+    _, owner = _tenant_shard_assignment(c, catalog, "tenant_grants")
+    # On data ingress the failed process also hosts one of the SQL listeners.
+    offline = owner if c.tenant_data_gateway else None
     report = observe_outage(
         endpoints,
-        None,
+        offline,
         lambda tenant: _headers(tenant, "tenant_docs"),
-        data_root=c.data_api_urls[owner],
+        data_root=c.data_api_urls[owner] if offline is None else None,
         minimum=5,
         timeout=100 + tenants / 2,
         max_interruption=45,
@@ -5630,8 +5769,12 @@ def test_tenant_data_only_outage(tenant_cluster):
     )
     assert report["observed_offline_s"] >= 5
     assert report["verified_rows"] == sum(report["verified_pairs"]) * 4
-    assert report["verified_tenants"] == [tenants] * len(endpoints)
-    assert all(n >= tenants for n in report["verified_pairs"])
+    for index in range(len(endpoints)):
+        if index == offline:
+            assert report["verified_pairs"][index] == 0
+            continue
+        assert report["verified_tenants"][index] == tenants
+        assert report["verified_pairs"][index] >= tenants
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     c.assert_processes_alive()
 
@@ -6498,21 +6641,18 @@ def test_tenant_managed_completion(tenant_cluster):
         assert settle("ack-v12")
 
 
-@pytest.mark.parametrize(
-    "tenant_cluster", ["raft", _quepaxa_case("quepaxa")], indirect=True
-)
+@tenant_replication_backends
 def test_tenant_gateway_sdk(tenant_cluster):
     """Exercise the Go issuer, operator grant CAS and Zig verifier together."""
     c = tenant_cluster
     bases = _install_document_cluster(c, 2, documents=True)
-    leader = 1 if c.backend == "quepaxa" else c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
+    base = bases[0 if c.tenant_data_gateway else c.wait_for_metadata_work_owner()]
     headers = {
         **_headers("t0", "tenant_docs"),
         "X-Antfly-SQL-Probe": "12",
         "X-Antfly-SQL-Fence": "capability-probe-v12",
     }
-    url = bases[leader - 1] + "/sql"
+    url = base + "/sql"
     probe = requests.post(url, headers=headers, timeout=10)
     assert probe.status_code == 204, probe.text[:160]
     assert probe.headers["X-Antfly-SQL-Capability"] == "12"
@@ -6529,7 +6669,7 @@ def test_tenant_gateway_sdk(tenant_cluster):
     _run_tenant_sdk(
         "TestTenantGatewayNative",
         "tenant-gateway",
-        bases[leader - 1],
+        base,
     )
 
 
@@ -6555,8 +6695,7 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
     old = c._data_node_command
 
     def successor(node, api, peer):
-        assert node == 6
-        return old(7, api, peer)
+        return old(7 if node == 6 else node, api, peer)
 
     _stop(c, False, 2)
     monkeypatch.setattr(c, "_data_node_command", successor)
@@ -6626,19 +6765,31 @@ def test_tenant_data_replacement(tenant_cluster, monkeypatch):
         return seen == {(group, node) for group in expected for node in (4, 5, 7)}
 
     assert wait_until(active, timeout_s=150, interval_s=0.5), latest
-    assert wait_until(lambda: _ranked_access(endpoints[2], 2), timeout_s=45)
-    for tenant, status in (("t1", 200), ("ungranted", 403)):
-        response = requests.post(
-            endpoints[2] + "/sql",
-            headers=_headers(tenant, "tenant_docs"),
-            json={"statement": "SELECT account, label FROM tenant_docs"},
-            timeout=15,
-        )
-        assert response.status_code == status, response.text[:200]
-        if status == 200:
-            assert response.json()["rows"] == [["t1", "t1"]]
-        else:
-            assert "rows" not in response.json()
+
+    def check_replacement_access():
+        assert wait_until(lambda: _ranked_access(endpoints[2], 2), timeout_s=45)
+        for tenant, status in (("t1", 200), ("ungranted", 403)):
+            response = requests.post(
+                endpoints[2] + "/sql",
+                headers=_headers(tenant, "tenant_docs"),
+                json={"statement": "SELECT account, label FROM tenant_docs"},
+                timeout=15,
+            )
+            assert response.status_code == status, response.text[:200]
+            if status == 200:
+                assert response.json()["rows"] == [["t1", "t1"]]
+            else:
+                assert "rows" not in response.json()
+
+    check_replacement_access()
+    # Neither an in-memory owner nor the two surviving predecessor disks
+    # can satisfy a quorum here. Node 7 must reopen its successor epoch at
+    # node 6's address and serve the original policy and rows with node 5.
+    c.restart_cold_majority(metadata=False, voters=(1, 2))
+    check_replacement_access()
+    c.restart_crashed_node(metadata=False, index=0)
+    assert wait_until(active, timeout_s=90, interval_s=0.5), latest
+    c.assert_processes_alive()
 
 
 @pytest.mark.parametrize("tenant_cluster", [_quepaxa_case("quepaxa")], indirect=True)

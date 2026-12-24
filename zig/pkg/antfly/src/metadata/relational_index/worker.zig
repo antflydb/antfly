@@ -51,10 +51,24 @@ fn jobQuantumBudget(owner_count: u16) usize {
 const completed_owner_quanta = 2 + std.meta.tags(producer.Phase).len;
 
 pub const Authority = struct {
-    kind: enum { native_writer, metadata_raft } = .native_writer,
+    kind: enum { native_writer, metadata_raft, metadata_quepaxa } = .native_writer,
     metadata_incarnation: [32]u8,
     binding_digest: [32]u8,
     writer_generation: u64,
+
+    pub fn metadataQuePaxa(token: operation.GroupWorkToken) Authority {
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], token.group, .little);
+        std.mem.writeInt(u64, bytes[8..16], token.node, .little);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(&bytes, &digest, .{});
+        return .{
+            .kind = .metadata_quepaxa,
+            .metadata_incarnation = token.incarnation,
+            .binding_digest = digest,
+            .writer_generation = token.generation,
+        };
+    }
 
     /// Scheduling identity, never a physical execution capability. Renewal
     /// leaves useful work resident; loss/reacquisition or a term change does not.
@@ -279,6 +293,19 @@ const Job = struct {
             self.retry_at_ns = now_ns +| retry_ns;
             return;
         };
+        self.stepOwner(index, cohort, host, transport, now_ns) catch |err| switch (@as(anyerror, err)) {
+            error.GenerationAdmissionPending, error.GroupLeaderUnavailable, error.IndexOwnerReceiptChanged, error.MetadataReplicationPending, error.NotLeader => {
+                // A temporarily unavailable shard must not reset the cohort or
+                // starve later ordinals. Retry that lane through fresh routing
+                // while the other lanes retain their exact publication steps.
+                if (self.owners[index]) |*pending| pending.retry_at_ns = now_ns +| retry_ns;
+            },
+            else => return err,
+        };
+    }
+
+    fn stepOwner(self: *Job, index: usize, cohort: *const delivery.Cohort, host: anytype, transport: anytype, now_ns: u64) !void {
+        const alloc = self.allocator();
         const owner = &self.owners[index].?;
         const identity = cohort.targets[cohort.by_ordinal[owner.ordinal]].owner;
         const context_ = self.context(owner.deadline_ns);
@@ -964,6 +991,60 @@ test "relational index publication scheduler admits distinct owners and rotates 
             seen[owner.ordinal] = true;
         };
     }
+}
+
+test "relational index publication scheduler keeps other lanes moving after an owner handoff" {
+    const Fake = struct {
+        visited: [2]u64 = undefined,
+        calls: usize = 0,
+
+        pub fn workJson(_: *@This(), _: std.mem.Allocator, _: work.Query) ![]u8 {
+            return error.UnexpectedTestOperation;
+        }
+
+        pub fn systemCatalog(_: *@This(), _: std.mem.Allocator, _: operation.RequestContext, _: calls.Call) ![]u8 {
+            return error.UnexpectedTestOperation;
+        }
+
+        fn control(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, group: u64, _: execution.Request, _: operation.RequestContext) !execution.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.calls == self.visited.len) return error.UnexpectedTestOperation;
+            self.visited[self.calls] = group;
+            self.calls += 1;
+            return if (group == 7) error.IndexOwnerReceiptChanged else .acknowledged;
+        }
+
+        fn claims(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u64, _: execution.ClaimRequest, _: operation.RequestContext) !execution.ClaimResult {
+            return error.UnexpectedTestOperation;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const closing = std.atomic.Value(bool).init(false);
+    const head: progress.Head = .{ .table_id = 9, .plan_id = @splat(1), .plan_digest = @splat(2), .candidate_digest = @splat(3), .reservation_digest = @splat(4), .owner_count = 2 };
+    const job = try Job.init(alloc, null, &closing, head, 1);
+    defer job.deinit();
+    job.capture.?.deinit();
+    job.capture = null;
+    job.table_name = try alloc.dupe(u8, "indexed");
+    const first: progress.Owner = .{ .plan_id = head.plan_id, .plan_digest = head.plan_digest, .ordinal = 0, .group_id = 7, .namespace = .{ .table_id = 9, .shard_id = 7, .range_id = 7 }, .authority = .raft, .fence_digest = @splat(5) };
+    var last = first;
+    last.ordinal = 1;
+    last.group_id = 8;
+    last.namespace.shard_id = 8;
+    last.namespace.range_id = 8;
+    job.cohort = try delivery.Cohort.init(alloc, &.{ .{ .owner = first, .end = "m" }, .{ .owner = last, .start = "m" } });
+    for (0..2) |ordinal| job.owners[ordinal] = .{ .ordinal = @intCast(ordinal), .deadline_ns = std.math.maxInt(u64), .head = head, .stage = .control };
+    job.next_owner = 0;
+    var host: Fake = .{};
+    var transport: @import("../../api/relational_index/local_delivery.zig").Transport = .{
+        .control_port = .{ .ptr = &host, .execute_fn = Fake.control },
+        .claim_port = .{ .ptr = &host, .execute_fn = Fake.claims },
+    };
+    try job.step(&host, &transport, 1);
+    try std.testing.expectEqual(@as(u64, 1 + retry_ns), job.owners[0].?.retry_at_ns);
+    try job.step(&host, &transport, 2);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 8 }, host.visited[0..host.calls]);
+    try std.testing.expect(job.owners[0] != null and job.owners[1] == null);
 }
 
 test "relational index publication scheduler bounds residency without evicting an executing job" {

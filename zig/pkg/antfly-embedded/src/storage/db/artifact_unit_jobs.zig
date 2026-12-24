@@ -452,6 +452,26 @@ pub const WorkTurn = struct {
         self.* = undefined;
     }
 
+    /// Collect only receiver-verified receipts from this page. Each owns its
+    /// writer fences, so neither the snapshot nor the session crosses dispatch.
+    pub fn prepareRetirements(self: *const WorkTurn, alloc: std.mem.Allocator, txn: anytype, document: []const u8, plan: *const @import("catalog/index_manager.zig").IndexManager.WritePlanSnapshot, out: *std.ArrayListUnmanaged(Retirement)) !void {
+        if (self.page.items.len == 0) return;
+        const child = self.page.items[0].job.child;
+        var session = retirementSession(alloc, txn, self.root, document, child, plan) catch |err| switch (err) {
+            error.ArtifactPublicationPending, error.EnrichmentSourceChanged => return,
+            else => return err,
+        };
+        defer session.deinit();
+        for (self.page.items) |item| {
+            if (!std.mem.eql(u8, item.job.document, document) or !std.mem.eql(u8, item.job.child, child)) return error.ArtifactCatalogCorrupt;
+            if (try session.preparePageItem(alloc, item)) |prepared| {
+                var retirement = prepared;
+                errdefer retirement.deinit();
+                try out.append(alloc, retirement);
+            }
+        }
+    }
+
     /// Commit only after attempting this bounded page. A crash before commit
     /// repeats attempts; a crash after commit resumes the next page. Jobs are
     /// never removed here, even when every callback has returned successfully.

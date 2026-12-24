@@ -812,6 +812,7 @@ test "relational index system source pin prepared reopen pages abandoned staging
 test "relational index system source pin prepared crash blocks markers then reopens exact immutable artifact" {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const alloc = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const schema = "{\"version\":1,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
@@ -825,6 +826,7 @@ test "relational index system source pin prepared crash blocks markers then reop
         const graph_value = try @import("enrichment/artifact_codec.zig").encodeGraphEdgeAlloc(alloc, null, 1, 1, 0, 0, "");
         defer alloc.free(graph_value);
         var scope: ledger.Scope = undefined;
+        var artifact_binding: ?inventory.Binding = null;
         {
             var db = try db_mod.DB.open(alloc, path, options);
             defer db.close();
@@ -850,25 +852,29 @@ test "relational index system source pin prepared crash blocks markers then reop
             defer ordinary.deinit();
             try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, portable.exportPortableToWriterWithOptions(alloc, db.core.store, &ordinary.writer, .{}));
             if (trial == 0) {
+                try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}", .coverage_generation = 1 });
                 try db.core.store.putBatch(&.{.{ .key = graph_key, .value = graph_value }}, &.{});
                 const publication = @import("artifact_publication.zig");
                 const provenance = @import("artifact_producer_provenance.zig");
                 var namespace: publication.Namespace = undefined;
                 @import("doc_identity.zig").encodeNamespace(&namespace, options.identity_namespace.?);
+                var writer = try db.core.store.beginWriteTxn();
+                errdefer writer.abort();
+                const desired = try inventory.desiredCommand(alloc, &writer, namespace, try inventory.catalogs(&writer), try inventory.status(alloc, &writer, namespace), 16);
+                try inventory.stageOrdered(alloc, &writer, desired, 1);
+                artifact_binding = desired.binding;
                 const source = publication.Source{ .document_key = "a", .content_digest = @splat(3), .timestamp = 111, .input_position = .{ .raft = .{ .term = 1, .index = 1 } } };
                 const mutation = publication.Mutation{ .family = .graph, .key = graph_key, .value = graph_value, .source_index = 0 };
-                const command: publication.Command = .{ .namespace = namespace, .authority_epoch = 1, .catalog_digest = @splat(2), .producer_kind = .graph, .producer_name = "g", .producer_generation = 1, .producer_artifact_name = "g", .sources = (&source)[0..1], .mutations = (&mutation)[0..1], .publication_digest = @splat(5) };
+                const command: publication.Command = .{ .namespace = namespace, .authority_epoch = 1, .catalog_digest = desired.binding.digest, .producer_kind = .graph, .producer_name = "g", .producer_generation = 1, .producer_artifact_name = "g", .sources = (&source)[0..1], .mutations = (&mutation)[0..1], .publication_digest = @splat(5) };
                 var value_digest: publication.Digest = undefined;
                 std.crypto.hash.sha2.Sha256.hash(graph_value, &value_digest, .{});
                 const effect = provenance.Effect{ .family = .graph, .key = graph_key, .source_index = 0, .value_digest = value_digest, .value_bytes = graph_value.len };
-                const logical: provenance.Proof = .{ .namespace = namespace, .authority_epoch = 1, .catalog_digest = @splat(2), .producer_kind = .graph, .producer_name = "g", .producer_generation = 1, .producer_artifact_name = "g", .publication_digest = command.publication_digest, .input_digest = command.inputDigest(), .sources = (&source)[0..1], .artifact_sources = &.{}, .effects = (&effect)[0..1] };
+                const logical: provenance.Proof = .{ .namespace = namespace, .authority_epoch = 1, .catalog_digest = desired.binding.digest, .producer_kind = .graph, .producer_name = "g", .producer_generation = 1, .producer_artifact_name = "g", .publication_digest = command.publication_digest, .input_digest = command.inputDigest(), .sources = (&source)[0..1], .artifact_sources = &.{}, .effects = (&effect)[0..1] };
                 const encoded = try provenance.encodeAlloc(alloc, logical);
                 defer alloc.free(encoded);
                 var indexed = try provenance.prepareDocumentReferences(alloc, command);
                 defer indexed.deinit();
-                var writer = try db.core.store.beginWriteTxn();
-                errdefer writer.abort();
-                try publication.stageAuthority(&writer, .{ .mode = .activate, .namespace = namespace, .authority_epoch = 1, .catalog_digest = @splat(2), .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+                try publication.stageAuthority(&writer, .{ .mode = .activate, .namespace = namespace, .authority_epoch = 1, .catalog_digest = desired.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
                 try provenance.stageIndexed(&writer, command, encoded, .{ .raft = .{ .term = 1, .index = 1 } }, &indexed);
                 try writer.commit();
             }
@@ -876,7 +882,7 @@ test "relational index system source pin prepared crash blocks markers then reop
             scope = .{ .fence = .{ .role = .merge_source, .transition_id = 77, .attempt = 1, .admission_epoch = owner.next_epoch, .peer_group_id = 3, .owner_group_id = 2, .namespace = owner.namespace, .catalog_digest = owner.catalog_digest }, .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 }, .consumer_epoch = 1, .copy_attempt = .{ .donor_term = 1, .sequence = 1 } };
             test_failure = point;
             defer test_failure = .none;
-            try std.testing.expectError(error.InjectedSourcePinFailure, @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 2 }));
+            try std.testing.expectError(error.InjectedSourcePinFailure, @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = artifact_binding } } }, .{ .term = 1, .index = 2 }));
             try std.testing.expectEqual(.prepared, (try db.onlineSourceStatus(scope)).snapshot_phase);
             // Exercise a valid transaction command through the production
             // dispatcher. Preparing an unknown transaction would fail its
@@ -898,7 +904,7 @@ test "relational index system source pin prepared crash blocks markers then reop
         var db = try db_mod.DB.open(alloc, path, options);
         defer db.close();
         try std.testing.expectEqual(.pinned, (try db.onlineSourceStatus(scope)).snapshot_phase);
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 2 });
+        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = artifact_binding } } }, .{ .term = 1, .index = 2 });
         try db.setSchemaJson(alloc, schema);
         try std.testing.expectError(error.IntegrityTopologyBusy, db.setSchemaJson(alloc, changed));
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .timestamp_ns = 222, .writes = &.{.{ .key = "a", .value = "{\"id\":2}" }} }, .{ .term = 1, .index = 3 });
@@ -1011,7 +1017,7 @@ test "relational index system source pin prepared crash blocks markers then reop
         try std.testing.expect(!try exists(std.testing.io, artifact));
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .release = scope } }, .{ .term = 1, .index = 5 });
         // An old applied admission never resurrects a released pin.
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 2 });
+        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = artifact_binding } } }, .{ .term = 1, .index = 2 });
         try db.setSchemaJson(alloc, changed);
         try std.testing.expectError(error.OnlineSourceScopeChanged, db.prepareOnlineSourcePublication(scope, .none));
     }

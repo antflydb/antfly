@@ -61,7 +61,6 @@ pub fn build(owners: anytype, alloc: std.mem.Allocator, io: std.Io, context: ope
     if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
     try context.ensureActive();
     try cut.requireRequest(alloc, request);
-    if (comptime @hasDecl(@typeInfo(@TypeOf(owners)).pointer.child, "prepareCohort")) try owners.prepareCohort(cut.ranges, context);
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -100,6 +99,9 @@ pub fn build(owners: anytype, alloc: std.mem.Allocator, io: std.Io, context: ope
         },
     };
     try selection.requireSelection(request.selection);
+    // FK source capture performs its own consistent reads under the caller's
+    // deadline. Start the bounded owner preparation window after those reads.
+    if (comptime @hasDecl(@typeInfo(@TypeOf(owners)).pointer.child, "prepareCohort")) try owners.prepareCohort(cut.ranges, context);
     const intents = try a.alloc(plans.OwnerIntent, cut.ranges.len);
     const preparations = try a.alloc(attest.SignedPreparation, cut.ranges.len);
     var inputs: std.ArrayList([]const u8) = .empty;

@@ -41,6 +41,21 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
     try std.testing.expectEqual(@as(c_int, 1236), conflict.detail);
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
+    const graph_required = statusFromError(error.IdentifiedGraphRequired);
+    try std.testing.expectEqual(@backingInt(Code.conflict), graph_required.code);
+    try std.testing.expectEqual(@as(c_int, 1249), graph_required.detail);
+    try std.testing.expectEqual(error.IdentifiedGraphRequired, errorFromStatus(graph_required));
+}
+
+test "windowed batch rejections preserve terminal retry semantics across callbacks" {
+    const failures = [_]anyerror{ error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope };
+    for (failures, 1245..) |failure, detail| {
+        const wire = statusFromError(failure);
+        try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(failure, errorFromStatus(wire));
+        try std.testing.expectEqual(failure, errorFromStableName(@errorName(failure)).?);
+    }
 }
 
 test "artifact seed rejections keep their identity across runtime callbacks" {
@@ -85,6 +100,20 @@ test "metadata head races remain retryable across runtime callbacks" {
     try std.testing.expectEqual(@backingInt(Code.retryable), transported.code);
     try std.testing.expectEqual(error.MetadataSnapshotHeadMismatch, errorFromStatus(transported));
     try std.testing.expect(errorHasStableDetail(error.MetadataSnapshotHeadMismatch));
+}
+
+test "local address exhaustion retains its transport identity across runtime callbacks" {
+    const value = statusFromError(error.AddressUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), value.code);
+    try std.testing.expectEqual(error.AddressUnavailable, errorFromStatus(value));
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = @backingInt(Code.ok), .detail = value.detail }));
+}
+
+test "unavailable quorum remains retryable across runtime callbacks" {
+    const transported = statusFromError(error.QuorumUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.retryable), transported.code);
+    try std.testing.expectEqual(error.QuorumUnavailable, errorFromStatus(transported));
+    try std.testing.expect(errorHasStableDetail(error.QuorumUnavailable));
 }
 
 test "hierarchy cursor conflicts retain identity across runtime callbacks" {
@@ -1343,28 +1372,65 @@ pub const Detail = enum(c_int) {
     read_request_timeout = 1240,
     read_execution_timeout = 1241,
     read_model_load_timeout = 1242,
-    incompatible_timeline = 1243,
-    invalid_timeline_owner = 1244,
-    duplicate_timeline_baseline = 1245,
-    duplicate_timeline_vote = 1246,
-    invalid_timeline_position = 1247,
-    missing_timeline_baseline = 1248,
-    missing_timeline_clock = 1249,
-    missing_timeline_decision = 1250,
-    missing_timeline_vote = 1251,
-    stale_timeline_assignment = 1252,
-    stale_timeline_close = 1253,
-    timeline_decision_required = 1254,
-    timeline_sealed = 1255,
-    retained_read_sequence_mismatch = 1256,
-    invalid_timeline_baseline = 1257,
-    invalid_timeline_decision = 1258,
-    invalid_timeline_record = 1259,
-    unsupported_timeline_effect = 1260,
-    timeline_capacity_exceeded = 1261,
-    timeline_drain_required = 1262,
-    statement_floor_pending = 1263,
-    join_worker_owned_locally = 1264,
+    foreign_key_generation_publication_required = 1243,
+    unsupported_sql_shape = 1244,
+    request_expired = 1245,
+    request_from_future = 1246,
+    wrong_request_scope = 1247,
+    upstream_response_truncated = 1248,
+    identified_graph_required = 1249,
+    quorum_unavailable = 1250,
+    conflicting_split_transition = 1251,
+    constraint_validation_failed = 1252,
+    generation_retired = 1253,
+    identity_namespace_mismatch = 1254,
+    lock_effect_changed = 1255,
+    lock_effect_expired = 1256,
+    lock_effect_out_of_order = 1257,
+    lock_owner_changed = 1258,
+    lock_owner_not_registered = 1259,
+    stale_split_bootstrap = 1260,
+    temporal_overlap_violation = 1261,
+    invalid_dag_mutation = 1262,
+    invalid_lock_class = 1263,
+    invalid_lock_effect = 1264,
+    invalid_lock_owner = 1265,
+    invalid_lock_resource = 1266,
+    invalid_lock_scope = 1267,
+    lock_plan_limit_exceeded = 1268,
+    sql_array_subscript_error = 1269,
+    sql_invalid_text_representation = 1270,
+    temporal_empty_range = 1271,
+    lock_limit_exceeded = 1272,
+    lock_owner_busy = 1273,
+    private_index_target_validation_required = 1274,
+    split_bootstrap_incomplete = 1275,
+    split_replication_sequence_gap = 1276,
+    row_policy_topology_unsupported = 1277,
+    address_unavailable = 1278,
+    unsupported_raft_batch_protocol_version = 1279,
+    incompatible_timeline = 1280,
+    invalid_timeline_owner = 1281,
+    duplicate_timeline_baseline = 1282,
+    duplicate_timeline_vote = 1283,
+    invalid_timeline_position = 1284,
+    missing_timeline_baseline = 1285,
+    missing_timeline_clock = 1286,
+    missing_timeline_decision = 1287,
+    missing_timeline_vote = 1288,
+    stale_timeline_assignment = 1289,
+    stale_timeline_close = 1290,
+    timeline_decision_required = 1291,
+    timeline_sealed = 1292,
+    retained_read_sequence_mismatch = 1293,
+    invalid_timeline_baseline = 1294,
+    invalid_timeline_decision = 1295,
+    invalid_timeline_record = 1296,
+    unsupported_timeline_effect = 1297,
+    timeline_capacity_exceeded = 1298,
+    timeline_drain_required = 1299,
+    statement_floor_pending = 1300,
+    join_worker_owned_locally = 1301,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1445,6 +1511,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.CatalogChanged => status(.conflict, .catalog_changed),
         error.SqlStatementReadUnavailable => status(.retryable, .sql_statement_read_unavailable),
         error.UnsupportedSqlExecution => status(.unsupported, .unsupported_sql_execution),
+        error.UnsupportedSqlShape => status(.unsupported, .unsupported_sql_shape),
         error.ConflictingPrivacyProducerOptions => status(.invalid_argument, .conflicting_privacy_producer_options),
         error.ConflictingPrivacyProducerSchema => status(.invalid_argument, .conflicting_privacy_producer_schema),
         error.InvalidPrivacyCatalog => status(.corrupt, .invalid_privacy_catalog),
@@ -1600,6 +1667,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedConstrainedSchema => status(.unsupported, .unsupported_constrained_schema),
         error.UnsupportedGeneratedExtractionSchema => status(.unsupported, .unsupported_generated_extraction_schema),
         error.SchemaVersionChanged => status(.conflict, .schema_version_changed),
+        error.ForeignKeyGenerationPublicationRequired => status(.conflict, .foreign_key_generation_publication_required),
         error.CypherWriteRequestAlreadyUsed => status(.conflict, .cypher_write_request_already_used),
         error.InvalidCypherParameters => status(.invalid_argument, .invalid_cypher_parameters),
         error.MissingCypherParameter => status(.invalid_argument, .missing_cypher_parameter),
@@ -1897,6 +1965,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.VersionConflict => status(.conflict, .version_conflict),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
+        error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
         error.TransitionOperationsRetired => status(.retryable, .transition_operations_retired),
         error.TransitionOperationBusy => status(.retryable, .transition_operation_busy),
         error.UnknownSplitRuntime => status(.not_found, .unknown_split_runtime),
@@ -1904,6 +1973,34 @@ pub fn statusFromError(err: anyerror) Status {
         error.MissingSplitRuntime => status(.not_found, .missing_split_runtime),
         error.MissingMergeRuntime => status(.not_found, .missing_merge_runtime),
         error.MetadataSnapshotUnavailable => status(.retryable, .metadata_snapshot_unavailable),
+        error.QuorumUnavailable => status(.retryable, .quorum_unavailable),
+        error.ConflictingSplitTransition => status(.conflict, .conflicting_split_transition),
+        error.ConstraintValidationFailed => status(.conflict, .constraint_validation_failed),
+        error.GenerationRetired => status(.conflict, .generation_retired),
+        error.IdentityNamespaceMismatch => status(.conflict, .identity_namespace_mismatch),
+        error.LockEffectChanged => status(.conflict, .lock_effect_changed),
+        error.LockEffectExpired => status(.conflict, .lock_effect_expired),
+        error.LockEffectOutOfOrder => status(.conflict, .lock_effect_out_of_order),
+        error.LockOwnerChanged => status(.conflict, .lock_owner_changed),
+        error.LockOwnerNotRegistered => status(.conflict, .lock_owner_not_registered),
+        error.StaleSplitBootstrap => status(.conflict, .stale_split_bootstrap),
+        error.TemporalOverlapViolation => status(.conflict, .temporal_overlap_violation),
+        error.InvalidDagMutation => status(.invalid_argument, .invalid_dag_mutation),
+        error.InvalidLockClass => status(.invalid_argument, .invalid_lock_class),
+        error.InvalidLockEffect => status(.invalid_argument, .invalid_lock_effect),
+        error.InvalidLockOwner => status(.invalid_argument, .invalid_lock_owner),
+        error.InvalidLockResource => status(.invalid_argument, .invalid_lock_resource),
+        error.InvalidLockScope => status(.invalid_argument, .invalid_lock_scope),
+        error.LockPlanLimitExceeded => status(.invalid_argument, .lock_plan_limit_exceeded),
+        error.SqlArraySubscriptError => status(.invalid_argument, .sql_array_subscript_error),
+        error.SqlInvalidTextRepresentation => status(.invalid_argument, .sql_invalid_text_representation),
+        error.TemporalEmptyRange => status(.invalid_argument, .temporal_empty_range),
+        error.LockLimitExceeded => status(.retryable, .lock_limit_exceeded),
+        error.LockOwnerBusy => status(.retryable, .lock_owner_busy),
+        error.PrivateIndexTargetValidationRequired => status(.retryable, .private_index_target_validation_required),
+        error.SplitBootstrapIncomplete => status(.retryable, .split_bootstrap_incomplete),
+        error.SplitReplicationSequenceGap => status(.retryable, .split_replication_sequence_gap),
+        error.RowPolicyTopologyUnsupported => status(.unsupported, .row_policy_topology_unsupported),
         error.MetadataSnapshotHeadMismatch => status(.retryable, .metadata_snapshot_head_mismatch),
         error.SplitSourceProjectionNotReady => status(.retryable, .split_source_projection_not_ready),
         error.SplitSourceProjectionAdvanced => status(.retryable, .split_source_projection_advanced),
@@ -2280,6 +2377,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.MethodNotAllowed => status(.unsupported, .method_not_allowed),
         error.Unsupported => status(.unsupported, .unsupported),
         error.UnsupportedOperation => status(.unsupported, .unsupported_operation),
+        error.UnsupportedRaftBatchProtocolVersion => status(.unsupported, .unsupported_raft_batch_protocol_version),
         error.UnsupportedTensorType => status(.unsupported, .unsupported_tensor_type),
         error.UnsupportedTransformOperation => status(.invalid_argument, .unsupported_transform_operation),
         error.InvalidGraphEdges => status(.invalid_argument, .invalid_graph_edges),
@@ -2306,6 +2404,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.ConnectionTimedOut => status(.timeout, .connection_timed_out),
         error.Cancelled => status(.cancelled, .cancelled),
         error.Canceled => status(.cancelled, .canceled),
+        error.AddressUnavailable => status(.unavailable, .address_unavailable),
         error.ConnectionRefused => status(.unavailable, .connection_refused),
         error.ConnectionResetByPeer => status(.unavailable, .connection_reset_by_peer),
         error.NetworkUnreachable => status(.unavailable, .network_unreachable),
@@ -2444,7 +2543,11 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
+        error.IdentifiedGraphRequired => status(.conflict, .identified_graph_required),
         error.RequestConflict => status(.conflict, .request_conflict),
+        error.RequestExpired => status(.conflict, .request_expired),
+        error.RequestFromFuture => status(.conflict, .request_from_future),
+        error.WrongRequestScope => status(.conflict, .wrong_request_scope),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
         error.InferenceWorkerExecutableNotConfigured => status(.invalid_argument, .inference_worker_executable_not_configured),
@@ -2941,6 +3044,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_connection_credentials => "InvalidConnectionCredentials",
 
         .schema_version_changed => "SchemaVersionChanged",
+        .foreign_key_generation_publication_required => "ForeignKeyGenerationPublicationRequired",
         .cypher_write_request_already_used => "CypherWriteRequestAlreadyUsed",
         .invalid_cypher_parameters => "InvalidCypherParameters",
         .missing_cypher_parameter => "MissingCypherParameter",
@@ -3244,6 +3348,34 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .missing_split_runtime => "MissingSplitRuntime",
         .missing_merge_runtime => "MissingMergeRuntime",
         .metadata_snapshot_unavailable => "MetadataSnapshotUnavailable",
+        .quorum_unavailable => "QuorumUnavailable",
+        .conflicting_split_transition => "ConflictingSplitTransition",
+        .constraint_validation_failed => "ConstraintValidationFailed",
+        .generation_retired => "GenerationRetired",
+        .identity_namespace_mismatch => "IdentityNamespaceMismatch",
+        .lock_effect_changed => "LockEffectChanged",
+        .lock_effect_expired => "LockEffectExpired",
+        .lock_effect_out_of_order => "LockEffectOutOfOrder",
+        .lock_owner_changed => "LockOwnerChanged",
+        .lock_owner_not_registered => "LockOwnerNotRegistered",
+        .stale_split_bootstrap => "StaleSplitBootstrap",
+        .temporal_overlap_violation => "TemporalOverlapViolation",
+        .invalid_dag_mutation => "InvalidDagMutation",
+        .invalid_lock_class => "InvalidLockClass",
+        .invalid_lock_effect => "InvalidLockEffect",
+        .invalid_lock_owner => "InvalidLockOwner",
+        .invalid_lock_resource => "InvalidLockResource",
+        .invalid_lock_scope => "InvalidLockScope",
+        .lock_plan_limit_exceeded => "LockPlanLimitExceeded",
+        .sql_array_subscript_error => "SqlArraySubscriptError",
+        .sql_invalid_text_representation => "SqlInvalidTextRepresentation",
+        .temporal_empty_range => "TemporalEmptyRange",
+        .lock_limit_exceeded => "LockLimitExceeded",
+        .lock_owner_busy => "LockOwnerBusy",
+        .private_index_target_validation_required => "PrivateIndexTargetValidationRequired",
+        .split_bootstrap_incomplete => "SplitBootstrapIncomplete",
+        .split_replication_sequence_gap => "SplitReplicationSequenceGap",
+        .row_policy_topology_unsupported => "RowPolicyTopologyUnsupported",
         .metadata_snapshot_head_mismatch => "MetadataSnapshotHeadMismatch",
         .split_source_projection_not_ready => "SplitSourceProjectionNotReady",
         .split_source_projection_advanced => "SplitSourceProjectionAdvanced",
@@ -3256,6 +3388,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .version_conflict => "VersionConflict",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
+        .upstream_response_truncated => "UpstreamResponseTruncated",
         .transition_operations_retired => "TransitionOperationsRetired",
         .merge_transition_not_ready => "MergeTransitionNotReady",
         .merge_receiver_projection_not_ready => "MergeReceiverProjectionNotReady",
@@ -3556,6 +3689,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .method_not_allowed => "MethodNotAllowed",
         .unsupported => "Unsupported",
         .unsupported_operation => "UnsupportedOperation",
+        .unsupported_raft_batch_protocol_version => "UnsupportedRaftBatchProtocolVersion",
         .unsupported_tensor_type => "UnsupportedTensorType",
         .unsupported_query_request => "UnsupportedQueryRequest",
         .unsupported_node_filter_query => "UnsupportedNodeFilterQuery",
@@ -3571,6 +3705,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .connection_timed_out => "ConnectionTimedOut",
         .cancelled => "Cancelled",
         .canceled => "Canceled",
+        .address_unavailable => "AddressUnavailable",
         .connection_refused => "ConnectionRefused",
         .connection_reset_by_peer => "ConnectionResetByPeer",
         .network_unreachable => "NetworkUnreachable",
@@ -3849,7 +3984,11 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .ambiguous_semantic_index => "AmbiguousSemanticIndex",
         .ambiguous_text_index => "AmbiguousTextIndex",
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
+        .identified_graph_required => "IdentifiedGraphRequired",
         .request_conflict => "RequestConflict",
+        .request_expired => "RequestExpired",
+        .request_from_future => "RequestFromFuture",
+        .wrong_request_scope => "WrongRequestScope",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",
@@ -3916,6 +4055,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_rebuilding => "IndexRebuilding",
         .sql_statement_read_unavailable => "SqlStatementReadUnavailable",
         .unsupported_sql_execution => "UnsupportedSqlExecution",
+        .unsupported_sql_shape => "UnsupportedSqlShape",
         .conflicting_privacy_producer_options => "ConflictingPrivacyProducerOptions",
         .conflicting_privacy_producer_schema => "ConflictingPrivacyProducerSchema",
         .invalid_privacy_catalog => "InvalidPrivacyCatalog",
@@ -4062,6 +4202,9 @@ test "stable status preserves deterministic raft rejection and malformed respons
     try std.testing.expectEqualDeep(malformed, statusFromError(error.UnexpectedEof));
     try std.testing.expectEqual(@backingInt(Code.internal), malformed.code);
     try std.testing.expectEqual(error.InvalidResponse, errorFromStatus(malformed));
+    const truncated = statusFromError(error.UpstreamResponseTruncated);
+    try std.testing.expectEqual(@backingInt(Code.internal), truncated.code);
+    try std.testing.expectEqual(error.UpstreamResponseTruncated, errorFromStatus(truncated));
 }
 
 test "stable status preserves public boundary semantics" {
@@ -4369,6 +4512,12 @@ test "temporary SQL statement capture failure preserves retryable boundary ident
     try std.testing.expectEqual(@backingInt(Code.retryable), transported.code);
     try std.testing.expectEqual(error.SqlStatementReadUnavailable, errorFromStatus(transported));
     try std.testing.expect(errorHasStableDetail(error.SqlStatementReadUnavailable));
+}
+
+test "Raft decoder refusal crosses the callback boundary before proposal" {
+    const refusal = statusFromError(error.UnsupportedRaftBatchProtocolVersion);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), refusal.code);
+    try std.testing.expectEqual(error.UnsupportedRaftBatchProtocolVersion, errorFromStatus(refusal));
 }
 
 test "provisioning races retain metadata identity and canonical protocol availability" {
@@ -5004,6 +5153,22 @@ test "native lock recovery receives the external decision conflict across archiv
     const value = statusFromError(error.ExternalTransactionDecisionChanged);
     try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
     try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, errorFromStatus(value));
+}
+
+test "schema mutation callback preserves the foreign key publication preflight rejection" {
+    const err = error.ForeignKeyGenerationPublicationRequired;
+    const wire = statusFromError(err);
+    try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1243), wire.detail);
+    try std.testing.expectEqual(err, errorFromStatus(wire));
+    try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+}
+
+test "SQL shape rejection retains a definite unsupported error across runtime callbacks" {
+    const encoded = statusFromError(error.UnsupportedSqlShape);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), encoded.code);
+    try std.testing.expectEqual(@as(c_int, 1244), encoded.detail);
+    try std.testing.expectEqual(error.UnsupportedSqlShape, errorFromStatus(encoded));
 }
 
 test "storage capacity and resolver namespace errors survive compiled callbacks" {

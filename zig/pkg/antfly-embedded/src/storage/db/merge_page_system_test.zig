@@ -533,6 +533,89 @@ test "relational index system retained afterimages own original row timestamps a
     }
 }
 
+test "relational index system merge tail binds graph writes and reads grouped source effects" {
+    const catalog = @import("artifact_inventory.zig");
+    const graph = @import("enrichment/artifact_codec.zig");
+    const group_identity = @import("group_source_identity.zig");
+    const internal = @import("../internal_keys.zig");
+    const source = @import("online_source.zig");
+    var directory = try @import("../../common/test_directory.zig").TestDirectory.init("merge-tail-artifacts");
+    defer directory.cleanup();
+    var db = try db_mod.DB.open(alloc, directory.path(), .{ .identity_namespace = .{ .table_id = 11, .shard_id = 101, .range_id = 101 }, .online_source_authority = .raft, .start_optional_runtimes = false });
+    defer db.close();
+    try db.setSchemaJson(alloc, "{}");
+    try server_test_adapter.applyOrdered(&db, .{ .writes = &.{.{ .key = "bootstrap", .value = "{}" }} }, .{ .term = 1, .index = 1 });
+    try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}", .coverage_generation = 7 });
+    const identity = try db.relationalTopologyIdentity();
+    const scope: source.Scope = .{
+        .consumer_epoch = 1,
+        .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+        .receiver_namespace = .{ .table_id = 11, .shard_id = 102, .range_id = 102 },
+        .fence = .{ .role = .merge_source, .transition_id = 100, .attempt = 1, .peer_group_id = 102, .owner_group_id = 101, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest, .admission_epoch = identity.next_epoch },
+    };
+    const binding = binding: {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        const desired = try catalog.desiredCommand(alloc, &txn, scope.namespace(), try catalog.catalogs(&txn), try catalog.status(alloc, &txn, scope.namespace()), 16);
+        try catalog.stageOrdered(alloc, &txn, desired, 1);
+        try txn.commit();
+        break :binding desired.binding;
+    };
+    try server_test_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = binding } } }, .{ .term = 1, .index = 2 });
+    const edge = try internal.graphEdgeArtifactKeyAlloc(alloc, "doc", "g", "links", "target");
+    defer alloc.free(edge);
+    const stale = try graph.encodeGraphEdgeAlloc(alloc, null, 6, 1, 10, 11, "");
+    defer alloc.free(stale);
+    var marker: [16]u8 = undefined;
+    std.mem.writeInt(u64, marker[0..8], 1, .little);
+    std.mem.writeInt(u64, marker[8..16], 3, .little);
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        defer txn.abort();
+        try txn.put(&internal.ordered_document_applied_entry_key, &marker);
+        try txn.put(edge, stale);
+        try std.testing.expectError(error.InvalidBatchRequest, txn.commit());
+    }
+    try std.testing.expect(try db.beginMergeTailRead(scope, 0) == null);
+    {
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.NotFound, read.get(edge));
+        try std.testing.expectEqualDeep(db_mod.OrderedApplyReceipt{ .term = 1, .index = 2 }, (try db.orderedApplyReceipt()).?);
+    }
+
+    const current = try graph.encodeGraphEdgeAlloc(alloc, null, 7, 1, 10, 11, "");
+    defer alloc.free(current);
+    const anchor = try group_identity.anchor(alloc, identity.namespace.table_id, @splat(3), @splat(4));
+    defer alloc.free(anchor);
+    const ttl = try internal.ttlKeyAlloc(alloc, anchor);
+    defer alloc.free(ttl);
+    var stamp: [8]u8 = undefined;
+    std.mem.writeInt(u64, &stamp, 123, .little);
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(&internal.ordered_document_applied_entry_key, &marker);
+        try txn.put(edge, current);
+        try txn.put(ttl, &stamp);
+        try txn.commit();
+    }
+    var session = (try db.beginMergeTailRead(scope, 0)).?;
+    defer session.deinit();
+    var fragment = (try session.next(alloc, pages.max_rows, pages.max_bytes, .none)).?;
+    defer fragment.deinit();
+    try std.testing.expect(fragment.frame_complete);
+    try std.testing.expectEqual(@as(usize, 2), fragment.artifact_effects.len);
+    for (fragment.artifact_effects) |effect| {
+        if (std.mem.eql(u8, effect.key, edge)) {
+            try std.testing.expectEqualSlices(u8, current, effect.value.?);
+        } else {
+            try std.testing.expectEqualSlices(u8, ttl, effect.key);
+            try std.testing.expectEqualSlices(u8, &stamp, effect.value.?);
+        }
+    }
+}
+
 test "relational index system merge tail sessions decode bounded immutable fragments without live timestamp reads" {
     for ([_]bool{ false, true }) |relational| {
         var directory = try @import("../../common/test_directory.zig").TestDirectory.init("merge-tail-reader");

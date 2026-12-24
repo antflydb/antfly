@@ -627,6 +627,44 @@ test "relational index system schema reader requirements preserve precise column
     }
 }
 
+test "relational index system deferred CHECK reader preserves the v31 and v32 schema frames" {
+    const a = std.testing.allocator;
+    var schema: TableSchema = .{
+        .storage_mode = .relational,
+        .requires_public_schema = true,
+        .requires_deferred_constraints = true,
+    };
+    try std.testing.expectError(error.UnsupportedVersion, serializeSchemaFormat(a, schema, 31));
+    const bytes = try serializeSchemaFormat(a, schema, 32);
+    defer a.free(bytes);
+    const restored = try deserializeSchema(a, bytes);
+    defer freeSchema(a, restored);
+    try std.testing.expect(restored.requires_deferred_constraints);
+    try std.testing.expectEqual(@as(u32, 32), restored.decoded_format_version);
+    const requirements = readerRequirementsForSchema(restored);
+    try std.testing.expect(!(ReaderCapabilities{ .semantic_ceiling = 31, .encoding_ceiling = 32 }).supports(requirements));
+    try std.testing.expect(!(ReaderCapabilities{ .semantic_ceiling = 32, .encoding_ceiling = 31 }).supports(requirements));
+    for (0..bytes.len) |length| {
+        const truncated = deserializeSchema(a, bytes[0..length]) catch continue;
+        freeSchema(a, truncated);
+        return error.TestUnexpectedResult;
+    }
+    const corrupt = try a.dupe(u8, bytes);
+    defer a.free(corrupt);
+    corrupt[corrupt.len - 1] = 2;
+    try std.testing.expectError(error.InvalidSchema, deserializeSchema(a, corrupt));
+
+    schema.requires_deferred_constraints = false;
+    const legacy_bytes = try serializeSchemaFormat(a, schema, 31);
+    defer a.free(legacy_bytes);
+    try std.testing.expectEqual(legacy_bytes.len + 1, bytes.len);
+    try std.testing.expectEqualSlices(u8, legacy_bytes[8..], bytes[8 .. bytes.len - 1]);
+    const legacy = try deserializeSchema(a, legacy_bytes);
+    defer freeSchema(a, legacy);
+    try std.testing.expectEqual(@as(u32, 31), legacy.decoded_format_version);
+    try std.testing.expect(!legacy.requires_deferred_constraints);
+}
+
 /// Serialize a TableSchema to bytes. Caller owns the returned slice.
 pub fn serializeSchema(alloc: Allocator, schema: TableSchema) ![]u8 {
     return serializeSchemaFormat(alloc, schema, storage_format_version);

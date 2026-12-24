@@ -225,22 +225,47 @@ pub const ControlPlan = struct {
     failure: bool = false,
 };
 pub fn observeControlPlan(a: A, prior: Record, instance: Id, transaction: ?Id, now_ms: u64, nonce: Id, port: Port) !ControlPlan {
+    return (try observeControl(a, prior, instance, transaction, now_ms, nonce, port, false)).plan;
+}
+
+pub const FailureControl = union(enum) { cancel: authority.Request, plan: ControlPlan };
+
+/// One read determines whether to cancel a waiter or stage rollback. After
+/// cancellation the caller must reload the command and observe a fresh head.
+pub fn observeFailureControl(a: A, prior: Record, instance: Id, transaction: Id, now_ms: u64, nonce: Id, port: Port) !FailureControl {
+    return observeControl(a, prior, instance, transaction, now_ms, nonce, port, true);
+}
+
+fn observeControl(a: A, prior: Record, instance: Id, transaction: ?Id, now_ms: u64, nonce: Id, port: Port, comptime failure: bool) !FailureControl {
     try prior.validate(a);
     if (prior.phase != .executing or prior.pending != null or prior.recovery or prior.control_effect != null or
         prior.registration.lease.expires_at_ms <= now_ms or !std.mem.eql(u8, &prior.instance, &instance)) return error.SqlConnectionBusy;
-    var observed = try port.snapshot(a, prior);
+    var observed = try port.snapshotMode(a, prior, if (failure) .admission else .strict);
     defer observed.deinit();
     const scope = observed.value.scope orelse return error.SqlConnectionNotFound;
     const owner = observed.value.owner orelse return error.InvalidSqlBackendResponse;
     if (scope.state != .active or scope.releasing or scope.registration.lease.expires_at_ms <= now_ms or
-        !std.meta.eql(scope.command, @as(?authority.scopes.Command, prior.ticket.?.command)) or owner.state != .active or owner.waiting != null or owner.job != null) return error.SqlConnectionBusy;
+        !std.meta.eql(scope.command, @as(?authority.scopes.Command, prior.ticket.?.command)) or owner.state != .active or owner.job != null) return error.SqlConnectionBusy;
     if (scope.transaction) |bound| if (bound.decision != null or transaction == null or !std.mem.eql(u8, &bound.id, &transaction.?)) return error.InvalidLockScope;
     // The metadata ledger owns advisory references; a transaction with
     // only native data locks legitimately has no advisory transaction there.
     if (owner.transaction) |bound| {
         if (scope.transaction == null or !std.mem.eql(u8, &bound, &scope.transaction.?.id)) return error.InvalidLockScope;
     } else if (owner.transaction_resources != 0) return error.InvalidLockScope;
-    return .{ .prior = prior, .head = observed.value.head, .next_effect = owner.next_effect, .nonce = nonce, .now_ms = now_ms, .transaction = if (scope.transaction) |bound| bound.id else null };
+    if (owner.waiting) |waiting| {
+        if (!failure) return error.SqlConnectionBusy;
+        const registration = prior.registration;
+        return .{ .cancel = .{
+            .admission = .{ .head = observed.value.head, .nonce = nonce },
+            .incarnation = registration.lease.backend.incarnation,
+            .standalone = registration.standalone,
+            .database = registration.lease.database,
+            .actor = prior.actor,
+            .backend = registration.lease.backend,
+            .operation = .{ .cancel = .{ .command = prior.ticket.?.command, .effect = waiting } },
+        } };
+    }
+    return .{ .plan = .{ .failure = failure, .prior = prior, .head = observed.value.head, .next_effect = owner.next_effect, .nonce = nonce, .now_ms = now_ms, .transaction = if (scope.transaction) |bound| bound.id else null } };
 }
 
 pub fn stageSavepointTxn(a: A, txn: anytype, plan: ControlPlan, connection: [32]u8, transaction: Id, control: ?authority.scopes.ledger.Control) !void {
@@ -294,6 +319,68 @@ fn stageControlTxn(a: A, txn: anytype, plan: ControlPlan, connection: [32]u8, sc
         try putTxn(a, txn, next);
     }
 }
+
+pub const FailedRootProof = struct {
+    registration: authority.scopes.Registration,
+    transaction: Id,
+    command: authority.scopes.Command,
+    nonce: Id,
+
+    pub fn validate(self: FailedRootProof) !void {
+        try self.registration.validate(.{
+            .home = .metadata,
+            .group = self.registration.group,
+            .incarnation = self.registration.lease.backend.incarnation,
+        });
+        try self.command.validate();
+        if (std.mem.allEqual(u8, &self.transaction, 0) or std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidLockEffect;
+    }
+
+    pub fn read(self: FailedRootProof, store: *transactions.DurableSessionStore, a: A) !bool {
+        return switch (store.backend) {
+            .docstore => |backend| blk: {
+                var txn = try backend.beginReadTxn();
+                defer txn.abort();
+                break :blk try self.verifyTxn(a, &txn);
+            },
+            .runtime => |backend| blk: {
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    var txn = try backend.beginRead();
+                    defer txn.abort();
+                    break :blk self.verifyTxn(a, &txn) catch |err| {
+                        if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                }
+            },
+        };
+    }
+
+    /// The failed shell and exact control intent are published in one writer
+    /// transaction. Read them from the same snapshot.
+    pub fn verifyTxn(self: FailedRootProof, a: A, txn: anytype) !bool {
+        const key_bytes = try transactions.makeSessionKey(a, self.transaction);
+        defer a.free(key_bytes);
+        const raw = txn.get(key_bytes) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        };
+        var session = try transactions.decodeSessionRecord(a, self.transaction, raw);
+        defer session.deinit(a);
+        const sql = session.sql orelse return false;
+        if (!sql.failed or session.current_subtransaction != 0 or session.external_preparation != null or session.commit_execution_started or
+            session.connection_id == null or !std.mem.eql(u8, &session.connection_id.?, &self.registration.connection)) return false;
+        var intent = (try readTxn(a, txn, self.registration.connection)) orelse return false;
+        defer intent.deinit();
+        if (!sameRegistration(self.registration, intent.value.registration)) return false;
+        const effect = intent.value.control_effect orelse return false;
+        return std.meta.eql(intent.value.failure_control, @as(?Id, self.transaction)) and
+            intent.value.ticket != null and std.meta.eql(intent.value.ticket.?.command, self.command) and
+            std.mem.eql(u8, &effect.nonce, &self.nonce) and effect.action == .control and
+            effect.action.control == .rollback and effect.action.control.rollback.first_aborted == 0;
+    }
+};
 
 pub fn readTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
     const raw = txn.get(&key(prefix, id)) catch |err| switch (err) {
@@ -421,9 +508,15 @@ fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u
             break :blk try uncertainConnectionTxn(store, a, &txn, id);
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginRead();
-            defer txn.abort();
-            break :blk try uncertainConnectionTxn(store, a, &txn, id);
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginRead();
+                defer txn.abort();
+                break :blk uncertainConnectionTxn(store, a, &txn, id) catch |err| {
+                    if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                    return err;
+                };
+            }
         },
     };
 }
@@ -435,9 +528,19 @@ fn loadMode(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime
             break :blk if (indexed) try readIndexedTxn(a, &txn, id) else try readTxn(a, &txn, id);
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginRead();
-            defer txn.abort();
-            break :blk if (indexed) try readIndexedTxn(a, &txn, id) else try readTxn(a, &txn, id);
+            // A renewal can update the command record during a lock wait.
+            // Reopen the entire read (including its work index) before the
+            // caller checks the ticket. No command has been submitted here.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginRead();
+                defer txn.abort();
+                const loaded = if (indexed) readIndexedTxn(a, &txn, id) else readTxn(a, &txn, id);
+                break :blk loaded catch |err| {
+                    if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                    return err;
+                };
+            }
         },
     };
 }
@@ -464,10 +567,19 @@ fn change(store: *transactions.DurableSessionStore, id: [32]u8, principal: []con
             try txn.commit();
         },
         .runtime => |backend| {
-            var txn = try backend.beginWrite();
-            errdefer txn.abort();
-            try changeTxn(store, &txn, id, principal, node, action);
-            try txn.commit();
+            // A background renewal can win the compare between reading
+            // the source and publishing its next state. Recheck the same
+            // ticket and predecessor without executing the SQL command.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginWrite();
+                errdefer txn.abort();
+                changeTxn(store, &txn, id, principal, node, action) catch |err| {
+                    if (transactions.DurableSessionStore.retryRejectedSessionEdit(&txn, action != .create, attempt, err)) continue;
+                    return err;
+                };
+                if (try transactions.DurableSessionStore.commitSessionCompare(&txn, action != .create, attempt)) break;
+            }
         },
     }
 }
@@ -598,6 +710,24 @@ fn digest(a: A, record: Record) ![32]u8 {
     std.crypto.hash.Blake3.hash(bytes, &result, .{});
     return result;
 }
+/// Only a staged or acknowledged renewal may race idle admission. A changed
+/// executor, generation, transaction control or command must still conflict.
+pub fn idleRenewalOf(a: A, prior: Record, current: Record) !bool {
+    if (prior.phase != .idle or prior.pending != null or prior.recovery) return false;
+    var normalized = current;
+    if (current.pending) |request| {
+        if (request.operation != .renew or current.revision -| prior.revision != 1 or
+            current.registration.lease.expires_at_ms != prior.registration.lease.expires_at_ms) return false;
+        normalized.pending = null;
+    } else {
+        if (current.revision -| prior.revision != 2 or
+            current.registration.lease.expires_at_ms <= prior.registration.lease.expires_at_ms) return false;
+        normalized.registration.lease.expires_at_ms = prior.registration.lease.expires_at_ms;
+    }
+    normalized.revision = prior.revision;
+    return std.mem.eql(u8, &try digest(a, normalized), &try digest(a, prior));
+}
+
 fn replace(store: *transactions.DurableSessionStore, principal: []const u8, prior: Record, next_value: Record) !void {
     var next = next_value;
     if (next.recovery) try next.retireTemporaryOwner();
@@ -641,9 +771,12 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
     if (prior.phase != .idle or prior.pending != null or prior.recovery or prior.registration.lease.expires_at_ms <= now_ms or command.sequence != prior.next_command) return error.SqlConnectionBusy;
     const ticket: Ticket = .{ .instance = instance, .command = command, .body = body };
     try ticket.validate();
-    var observed = try port.snapshot(a, prior);
+    var observed = try port.snapshotMode(a, prior, .admission);
     defer observed.deinit();
-    const scope = observed.value.scope orelse return error.SqlConnectionBusy;
+    // The replicated lock scope can retire before the API owner has drained
+    // its local connection record. Report the authoritative closed state.
+    const scope = observed.value.scope orelse return error.SqlConnectionNotFound;
+    if (scope.state == .retired) return error.SqlConnectionNotFound;
     const owner = observed.value.owner orelse return error.InvalidSqlBackendResponse;
     if (scope.state != .active or scope.command != null or scope.releasing or scope.next_command != prior.next_command or
         owner.state != .active or owner.waiting != null or owner.job != null) return error.SqlConnectionBusy;
@@ -802,6 +935,9 @@ pub const Port = struct {
     call: *const fn (*anyopaque, A, Call) anyerror![]u8,
     retire_temporary: ?*const fn (*anyopaque, A, Record) anyerror!TemporaryProgress = null,
     pub fn snapshot(self: Port, a: A, value: Record) !std.json.Parsed(authority.Snapshot) {
+        return self.snapshotMode(a, value, .strict);
+    }
+    fn snapshotMode(self: Port, a: A, value: Record, mode: enum { strict, admission }) !std.json.Parsed(authority.Snapshot) {
         const bytes = try self.call(self.ptr, a, .{ .sql_lock_read = .{ .incarnation = value.registration.lease.backend.incarnation, .standalone = value.registration.standalone, .actor = value.actor, .database = value.registration.lease.database, .backend = value.registration.lease.backend, .effect = value.control_effect } });
         defer a.free(bytes);
         if (bytes.len > max_bytes) return error.InvalidSqlBackendResponse;
@@ -812,10 +948,6 @@ pub const Port = struct {
             try scope.validate(.{ .home = .metadata, .group = value.registration.group, .incarnation = parsed.value.incarnation });
             if (!sameRegistration(scope.registration, value.registration)) return error.InvalidSqlBackendResponse;
             if (scope.registration.lease.expires_at_ms < value.registration.lease.expires_at_ms) return error.InvalidSqlBackendResponse;
-            if (scope.registration.lease.expires_at_ms != value.registration.lease.expires_at_ms and !value.recovery) {
-                const pending = value.pending orelse return error.InvalidSqlBackendResponse;
-                if (pending.operation != .renew or scope.registration.lease.expires_at_ms != pending.operation.renew.expires_at_ms) return error.InvalidSqlBackendResponse;
-            }
             // Recovery is irreversible. A renewal that was already in flight
             // may win after its pending delivery was replaced by closure. Its
             // observed expiry changes no backend identity and cannot strand
@@ -825,6 +957,16 @@ pub const Port = struct {
             if (!std.meta.eql(owner.lease, scope.registration.lease)) return error.InvalidSqlBackendResponse;
         } else if (parsed.value.owner != null) return error.InvalidSqlBackendResponse;
         if (parsed.value.next_work != null) return error.InvalidSqlBackendResponse;
+        if (parsed.value.scope) |scope| {
+            if (scope.registration.lease.expires_at_ms != value.registration.lease.expires_at_ms and !value.recovery) {
+                // A renewal can reach metadata between loading the idle
+                // source and observing its scope. Reject this cut. Admission
+                // must prove the renewal in the source and obtain a new cut.
+                if (mode == .admission) return error.SqlConnectionChanged;
+                const pending = value.pending orelse return error.InvalidSqlBackendResponse;
+                if (pending.operation != .renew or scope.registration.lease.expires_at_ms != pending.operation.renew.expires_at_ms) return error.InvalidSqlBackendResponse;
+            }
+        }
         return parsed;
     }
     pub fn submit(self: Port, a: A, request: authority.Request) !authority.outcomes.Result {
@@ -1117,6 +1259,16 @@ fn expired(request: authority.Request, head: u64) bool {
 
 pub const WorkPage = struct { ids: [][32]u8, next_after: ?[32]u8 };
 pub fn scanWork(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize) !WorkPage {
+    return scanPage(store, a, after, limit, false);
+}
+
+// The upkeep queue carries hints only. advanceConnection reloads the source
+// and validates ownership before acting. Keep strict scans for drain callers.
+pub fn scanUpkeep(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, limit: usize) !WorkPage {
+    return scanPage(store, a, after, limit, true);
+}
+
+fn scanPage(store: anytype, a: A, after: ?[32]u8, limit: usize, comptime allow_partial: bool) !WorkPage {
     if (limit > 128) return error.SqlProgramLimitExceeded;
     var ids: std.ArrayListUnmanaged([32]u8) = .empty;
     errdefer ids.deinit(a);
@@ -1135,9 +1287,49 @@ pub fn scanWork(store: *transactions.DurableSessionStore, a: A, after: ?[32]u8, 
     };
     var visitor: Visitor = .{ .a = a, .ids = &ids, .limit = limit };
     const start = if (after) |id| key(work_prefix, id) else null;
-    try store.scanPrefixFromWithContext(work_prefix, if (start) |*address| address else null, &visitor, Visitor.run);
-    const next_after = if (ids.items.len == limit) ids.items[ids.items.len - 1] else null;
+    var interrupted = false;
+    store.scanPrefixFromWithContext(work_prefix, if (start) |*address| address else null, &visitor, Visitor.run) catch |err| {
+        if (!allow_partial or err != error.SessionLeaseLost or ids.items.len == 0) return err;
+        interrupted = true;
+    };
+    const next_after = if (interrupted or ids.items.len == limit) ids.items[ids.items.len - 1] else null;
     return .{ .ids = try ids.toOwnedSlice(a), .next_after = next_after };
+}
+
+test "SQL command producer native upkeep resumes after a changed session cut" {
+    const Mock = struct {
+        failure: anyerror = error.SessionLeaseLost,
+        empty: bool = false,
+        fn scanPrefixFromWithContext(self: *@This(), work_keys: []const u8, after: ?[]const u8, ctx: *anyopaque, visit: *const fn (*anyopaque, []const u8, []const u8) anyerror!bool) anyerror!void {
+            try std.testing.expectEqualStrings(work_prefix, work_keys);
+            const first = key(work_prefix, @splat(1));
+            if (after) |address| {
+                try std.testing.expectEqualSlices(u8, &first, address);
+                _ = try visit(ctx, &key(work_prefix, @splat(2)), "");
+                return;
+            }
+            if (!self.empty) _ = try visit(ctx, &first, "");
+            return self.failure;
+        }
+    };
+    var mock = Mock{};
+    const a = std.testing.allocator;
+    const page = try scanPage(&mock, a, null, 128, true);
+    defer a.free(page.ids);
+    try std.testing.expectEqual(@as(usize, 1), page.ids.len);
+    try std.testing.expectEqual(@as([32]u8, @splat(1)), page.ids[0]);
+    try std.testing.expectEqual(page.ids[0], page.next_after.?);
+    const rest = try scanPage(&mock, a, page.next_after, 128, true);
+    defer a.free(rest.ids);
+    try std.testing.expectEqual(@as(usize, 1), rest.ids.len);
+    try std.testing.expectEqual(@as([32]u8, @splat(2)), rest.ids[0]);
+    try std.testing.expect(rest.next_after == null);
+    try std.testing.expectError(error.SessionLeaseLost, scanPage(&mock, a, null, 128, false));
+    mock.empty = true;
+    try std.testing.expectError(error.SessionLeaseLost, scanPage(&mock, a, null, 128, true));
+    mock.empty = false;
+    mock.failure = error.InvalidSqlConnection;
+    try std.testing.expectError(error.InvalidSqlConnection, scanPage(&mock, a, null, 128, true));
 }
 
 /// Both standalone and routed metadata use the existing authenticated catalog
@@ -1487,7 +1679,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
 }
 
 test "SQL command producer native outbox aborts every staged write before WAL publication" {
-    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const native = @import("../../../metadata/storage/apply_store.zig");
     const DocStore = @import("antfly_local_sources").storage_docstore.DocStore;
     const Fault = struct {
         txn: *DocStore.Txn,
@@ -1518,7 +1710,7 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
         .ticket = .{ .instance = @splat(1), .command = .{ .sequence = 1, .nonce = @splat(5), .executor = @splat(6) }, .body = @splat(7) },
     };
     {
-        var metadata = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+        var metadata = try native.ApplyStore.init(a, .{ .root_dir = path });
         defer metadata.deinit();
         var txn = try metadata.store.beginWriteTxn();
         errdefer txn.abort();
@@ -1528,7 +1720,7 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
     const Target = enum { executing, retired, erased };
     for ([_]Target{ .executing, .retired, .erased }) |target| for (0..2) |cut| {
         {
-            var metadata = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+            var metadata = try native.ApplyStore.init(a, .{ .root_dir = path });
             defer metadata.deinit();
             var txn = try metadata.store.beginWriteTxn();
             var fault: Fault = .{ .txn = &txn, .remaining = cut };
@@ -1545,7 +1737,7 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
         }
         // Abort means no permit or retirement can escape into the WAL, even
         // when the record write succeeded before the work-index write failed.
-        var reopened = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+        var reopened = try native.ApplyStore.init(a, .{ .root_dir = path });
         defer reopened.deinit();
         var txn = try reopened.store.beginReadTxn();
         defer txn.abort();
@@ -1557,13 +1749,13 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
 }
 
 test "SQL command producer native begin observation cannot erase TEMP namespace cleanup ownership" {
-    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const native = @import("../../../metadata/storage/apply_store.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/source-owned-begin", .{tmp.sub_path});
     defer a.free(path);
-    var metadata = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+    var metadata = try native.ApplyStore.init(a, .{ .root_dir = path });
     defer metadata.deinit();
     const connection: connections.Record = .{ .id = @splat('a'), .wire_epoch = @splat(1), .principal = "alice", .owner_node_id = 0, .expires_at_ms = 1000, .database = "main", .namespace = "public" };
     var store = transactions.DurableSessionStore.init(a, &metadata.store);
@@ -1596,13 +1788,13 @@ test "SQL command producer native begin observation cannot erase TEMP namespace 
 }
 
 test "SQL command producer native restarted process adopts a durable connection with its open transaction" {
-    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const native = @import("../../../metadata/storage/apply_store.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/source-open-transaction-handoff", .{tmp.sub_path});
     defer a.free(path);
-    var metadata = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+    var metadata = try native.ApplyStore.init(a, .{ .root_dir = path });
     defer metadata.deinit();
     const open_txn: Id = @splat(9);
     const missing_txn: Id = @splat(12);
@@ -1678,7 +1870,7 @@ test "SQL command producer native restarted process adopts a durable connection 
 }
 
 test "SQL relation lifetime background pending controls rejoin only the current live TEMP owner" {
-    const storage = @import("../../../metadata/storage/raft_apply_store.zig");
+    const storage = @import("../../../metadata/storage/apply_store.zig");
     const lifetimes = @import("../catalog/relation_lifetimes.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

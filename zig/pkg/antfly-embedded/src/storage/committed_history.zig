@@ -22,6 +22,7 @@ const authority = @import("source_authority.zig");
 pub const frame = @import("committed_frame.zig");
 const intent_value = @import("transaction_intent_value.zig");
 const A = std.mem.Allocator;
+const History = @This();
 pub const state_key = "\x00\x00__committed_history__:state";
 /// The predecessor frontier at the ordered range cut. Storage publishes this
 /// witness alongside the new range and its apply receipt.
@@ -224,6 +225,35 @@ pub const MergeCut = struct {
 
     pub fn admissionFenced(txn: anytype) !bool {
         return (try optional(txn, admission_fence_key)) != null;
+    }
+
+    /// The caller has entered irrevocable cutover under an ordered source
+    /// fence. Fence new grants and capture the donor's last event together.
+    pub fn stageSeal(txn: anytype, namespace: frame.Namespace, transition: u64, receiver: u64, term: u64, index: u64, generation: u64) !void {
+        // A bootstrap root may have generation zero. The namespace and
+        // generation still bind its cut through reads and subsequent seals.
+        if (transition == 0 or receiver == 0 or term == 0 or index == 0)
+            return error.InvalidHistoryAdmission;
+        try txn.put(admission_fence_key, "1");
+        if (try MergeCut.load(txn, transition)) |previous| {
+            if (!std.mem.eql(u8, &previous.namespace, &namespace) or previous.receiver_group != receiver or previous.root_generation != generation)
+                return error.HistoryResynchronizationRequired;
+            return;
+        }
+        const frontier = (try History.load(txn)) orelse return;
+        if (!std.mem.eql(u8, &frontier.namespace, &namespace)) return error.HistoryResynchronizationRequired;
+        const cut: MergeCut = .{
+            .namespace = namespace,
+            .transition = transition,
+            .receiver_group = receiver,
+            .term = term,
+            .index = index,
+            .latest = frontier.latest,
+            .reclaimed = frontier.reclaimed,
+            .root_generation = generation,
+            .reserved_bytes = frontier.reserved_bytes,
+        };
+        try txn.put(&key(transition), &cut.encode());
     }
 
     pub fn key(transition: u64) Key {

@@ -893,9 +893,9 @@ const WriterLease = struct {
             .projection = if (separate and options.write_domain != .primary) store.projection_gate else null,
             .primary = if (separate and options.write_domain == .projection) null else gate,
         };
-        if (held.projection) |mutex| try lock(mutex, options.try_write_gate);
+        if (held.projection) |mutex| try lock(store, mutex, options.try_write_gate);
         errdefer if (held.projection) |mutex| mutex.unlock();
-        if (held.primary) |mutex| try lock(mutex, options.try_write_gate);
+        if (held.primary) |mutex| try lock(store, mutex, options.try_write_gate);
         if (trace.enabled()) {
             held.start = platform.time.monotonicNs();
             held.caller = caller;
@@ -903,8 +903,8 @@ const WriterLease = struct {
         return held;
     }
 
-    fn lock(mutex: *std.atomic.Mutex, nonblocking: bool) !void {
-        if (!nonblocking) return platform.sync.lockYielding(mutex);
+    fn lock(store: *const Store, mutex: *std.atomic.Mutex, nonblocking: bool) !void {
+        if (!nonblocking) return store.lockWriteGate(mutex);
         if (!mutex.tryLock()) {
             trace.deferred("serialized_write_gate", @intFromPtr(mutex), 0);
             return error.WriterLocked;
@@ -1566,6 +1566,18 @@ pub const Store = struct {
     write_gate: ?*std.atomic.Mutex = null,
     projection_gate: ?*std.atomic.Mutex = null,
     write_serialization: WriteSerialization = .unsupported,
+    /// Borrowed from the DB executor. A native sleep on its only thread
+    /// would prevent the current writer from running to commit or abort.
+    write_gate_io: ?std.Io = null,
+
+    fn lockWriteGate(self: *const Store, gate: *std.atomic.Mutex) void {
+        if (gate.tryLock()) return;
+        const io = self.write_gate_io orelse return platform.sync.lockYielding(gate);
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        // A zero duration can complete inline on cooperative executors.
+        while (!gate.tryLock()) io.sleep(.fromMicroseconds(100), .awake) catch std.atomic.spinLoopHint();
+    }
 
     pub fn writeSerialization(self: *const Store) WriteSerialization {
         return if (self.write_gate != null) .intrinsic else self.write_serialization;
@@ -1706,6 +1718,19 @@ pub const Store = struct {
 
     pub fn beginWrite(self: *Store) !WriteTxn {
         const held = try WriterLease.acquire(self, .{}, @returnAddress());
+        return self.openWriteWithLease(held);
+    }
+
+    /// Skip this attempt if another transaction holds a required gate.
+    /// The underlying backend open can still perform I/O.
+    pub fn tryBeginWrite(self: *Store) !?WriteTxn {
+        const held = WriterLease.acquire(self, .{ .try_write_gate = true }, @returnAddress()) catch |err| switch (err) {
+            error.WriterLocked => return null,
+        };
+        return try self.openWriteWithLease(held);
+    }
+
+    fn openWriteWithLease(self: *Store, held: WriterLease) !WriteTxn {
         errdefer held.release(held.primary, "open_failed");
         var txn = try BoundaryAbi.call("begin_write", self.boundary_dispatch, self.vtable.begin_write, .{ self.allocator, self.ptr });
         txn.write_gate = held.primary;
@@ -3325,6 +3350,8 @@ test "runtime store erases concrete single-namespace store handles" {
     try std.testing.expectEqualStrings("a", (try current_scan_cur.first()).?.key);
 
     var write = try store.beginWrite();
+    try std.testing.expect(!gate.tryLock());
+    try std.testing.expect(try store.tryBeginWrite() == null);
     try std.testing.expect(!gate.tryLock());
     try write.put("k", "w");
     try std.testing.expectEqualStrings("w", try write.get("k"));

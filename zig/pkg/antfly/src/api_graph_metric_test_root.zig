@@ -25,7 +25,7 @@ const indexes = @import("api/indexes.zig");
 const public_table_http = @import("api/public_table_http.zig");
 const http_client = @import("api/http_client.zig");
 const graph_exec = @import("antfly_local_sources").storage_db_query_graph_exec;
-const metadata_status_codec = @import("metadata/storage/raft_apply_store.zig");
+const metadata_status_codec = @import("metadata/storage/apply_store.zig");
 
 // Storage adapters resolve these declarations through their discovery root.
 pub const storage_backend_erased = @import("antfly_local_sources").storage_backend_erased;

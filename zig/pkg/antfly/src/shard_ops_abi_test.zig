@@ -22,13 +22,13 @@ extern fn shard_adapter_test_error_ordinal(errors.Status) callconv(.c) u16;
 extern fn shard_adapter_test_call_contract(*@import("antfly_runtime_abi").native_abi.CallContract) callconv(.c) void;
 extern fn shard_adapter_test_callback_name(*usize) callconv(.c) [*]const u8;
 extern fn restore_persistence_test_provider(*@import("api/restore_jobs.zig").ReplicatedPersistence) callconv(.c) void;
-extern fn routed_batch_test_provider(*@import("api/internal_group_operations.zig").RoutedRaftBatchWriter, *errors.Status) callconv(.c) void;
-extern fn raft_batcher_test_provider(*@import("api/table_writes.zig").RaftBatcher, *errors.Status) callconv(.c) void;
+extern fn routed_batch_test_provider(*@import("api/internal_group_operations.zig").RoutedBatchWriter, *errors.Status) callconv(.c) void;
+extern fn replicated_batcher_test_provider(*@import("api/table_writes.zig").ReplicatedBatcher, *errors.Status) callconv(.c) void;
 
-test "shard adapter archive boundary raft batcher translates every mutation and status callback" {
+test "shard adapter archive boundary replicated batcher translates mutation and status callbacks" {
     var failure: errors.Status = .ok;
-    var batcher: @import("api/table_writes.zig").RaftBatcher = undefined;
-    raft_batcher_test_provider(&batcher, &failure);
+    var batcher: @import("api/table_writes.zig").ReplicatedBatcher = undefined;
+    replicated_batcher_test_provider(&batcher, &failure);
     const alloc = std.testing.allocator;
     const fence: @import("metadata/api.zig").CatalogRouteFence = .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 1, .route = .{ .group_id = 17, .range_id = 19, .identity_namespace = .{ .table_id = 7, .shard_id = 17, .range_id = 19 } } };
     const txn: antfly_sources.selected_db.types.TxnId = @splat(3);
@@ -39,6 +39,7 @@ test "shard adapter archive boundary raft batcher translates every mutation and 
         try std.testing.expectError(err, batcher.batchGroup(alloc, 17, "rows", .{}));
         try std.testing.expectError(err, batcher.batchGroupWithCancellation(alloc, 17, "rows", .{}, .none));
         try std.testing.expectError(err, batcher.batchGroupRoutedWithCancellation(alloc, fence, "rows", .{}, .none));
+        try std.testing.expectError(err, batcher.batchGroupParticipant(alloc, fence, "rows", .{}, .none));
         try std.testing.expectError(err, batcher.batchGroupLocal(alloc, 17, "rows", .{}));
         try std.testing.expectError(err, batcher.batchGroupLocalWithCancellation(alloc, 17, "rows", .{}, .none));
         try std.testing.expectError(err, batcher.batchGroupLocalWithPreDecisionContext(alloc, 17, "rows", .{}, .{}));
@@ -52,6 +53,7 @@ test "shard adapter archive boundary raft batcher translates every mutation and 
     try batcher.batchGroup(alloc, 17, "rows", .{});
     try batcher.batchGroupWithCancellation(alloc, 17, "rows", .{}, .none);
     try batcher.batchGroupRoutedWithCancellation(alloc, fence, "rows", .{}, .none);
+    try batcher.batchGroupParticipant(alloc, fence, "rows", .{}, .none);
     try batcher.batchGroupLocal(alloc, 17, "rows", .{});
     try batcher.batchGroupLocalWithCancellation(alloc, 17, "rows", .{}, .none);
     try batcher.batchGroupLocalWithPreDecisionContext(alloc, 17, "rows", .{}, .{});
@@ -63,10 +65,18 @@ test "shard adapter archive boundary raft batcher translates every mutation and 
 
 test "shard adapter archive boundary routed writes preserve deterministic errors and optional success" {
     var failure: errors.Status = .ok;
-    var writer: @import("api/internal_group_operations.zig").RoutedRaftBatchWriter = undefined;
+    var writer: @import("api/internal_group_operations.zig").RoutedBatchWriter = undefined;
     routed_batch_test_provider(&writer, &failure);
     const request: @import("antfly_source_root").antfly_sources.selected_db.types.BatchRequest = .{ .writes = &.{.{ .key = "key", .value = "{\"id\":1}" }} };
     const forwarding: @import("api/internal_batch_forwarding.zig").Context = .{ .remaining_ms = 123, .forwards_remaining = 1, .campaign_allowed = false };
+    var exhausted = forwarding;
+    exhausted.remaining_ms = 0;
+    try std.testing.expectError(error.DeadlineExceeded, writer.write(std.testing.allocator, .transaction, 17, "rows", request, exhausted, .{}));
+    const other: @import("metadata/api.zig").CatalogRouteFence = .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 7, .topology_epoch = 1, .route = .{ .group_id = 18, .range_id = 19, .identity_namespace = .{ .table_id = 7, .shard_id = 18, .range_id = 19 } } };
+    try std.testing.expectError(error.TopologyChanged, writer.write(std.testing.allocator, .{ .catalog = other }, 17, "rows", request, forwarding, .{}));
+    const earlier = @import("antfly_platform").time.monotonicNs() +| 50 * std.time.ns_per_ms;
+    const bounded = try @TypeOf(writer).boundedRequest(.{ .deadline_ns = earlier }, forwarding);
+    try std.testing.expectEqual(earlier, bounded.deadline_ns.?);
     var distinct = false;
     inline for (.{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced, error.IntegrityTopologyBusy, error.TopologyChanged, error.RaftBatchWriteOutcomeUnknown, error.RetainedEffectsFull, error.VersionConflict, error.IntentConflict, error.MergePageRequired, error.InvalidResponse, error.InvalidEmbeddingDimensions }) |err| {
         failure = errors.statusFromError(err);
@@ -217,3 +227,31 @@ test "shard adapter archive boundary schema preparation retains actual admission
 
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
+
+test "shard adapter archive boundary replicated route execution accepts and preserves the historical wire tag" {
+    const local = @import("antfly_local_sources");
+    const RouteExecution = local.metadata_catalog_route_contract.RouteExecution;
+    const a = std.testing.allocator;
+    const wire = "{\"raft\":{}}";
+    const parsed = try std.json.parseFromSlice(RouteExecution, a, wire, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .replicated);
+
+    const value = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
+    defer value.deinit();
+    try std.testing.expect((try RouteExecution.jsonParseFromValue(a, value.value, .{})) == .replicated);
+
+    const ordinary = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(ordinary);
+    try std.testing.expectEqualStrings(wire, ordinary);
+
+    const Durable = struct {
+        value: RouteExecution,
+        pub fn jsonStringify(self: @This(), stream: anytype) !void {
+            return local.storage_db_relational_integrity_json.write(self.value, stream);
+        }
+    };
+    const durable = try std.json.Stringify.valueAlloc(a, Durable{ .value = parsed.value }, .{});
+    defer a.free(durable);
+    try std.testing.expectEqualStrings(wire, durable);
+}

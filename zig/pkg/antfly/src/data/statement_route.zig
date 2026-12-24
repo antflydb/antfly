@@ -77,7 +77,7 @@ pub const Record = struct {
         // lease prove identity. Still compare the full descriptor on replay.
         if (fence.topology_epoch == 0 or fence.catalog_revision == 0) return error.InvalidTimelineOwner;
         if (comptime @hasField(@TypeOf(fence.route), "execution")) {
-            if (fence.route.execution != .raft) return error.InvalidTimelineOwner;
+            if (fence.route.execution != .replicated) return error.InvalidTimelineOwner;
         }
         return range.bounds;
     }
@@ -109,7 +109,7 @@ pub const Record = struct {
             self.fence.topology_epoch == 0 or self.fence.catalog_revision == 0) return error.InvalidTimelineOwner;
         try self.target().validate();
         if (comptime @hasField(@TypeOf(self.fence.route), "execution")) {
-            if (self.fence.route.execution != .raft) return error.InvalidTimelineOwner;
+            if (self.fence.route.execution != .replicated) return error.InvalidTimelineOwner;
         }
     }
 

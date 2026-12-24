@@ -23,6 +23,8 @@ const catalog_api = @import("table_catalog.zig");
 const metadata = @import("../metadata/api.zig");
 const Context = local.api_operation.RequestContext;
 const A = std.mem.Allocator;
+const HistoryOwners = @import("history_owner_operations.zig");
+const HistoryControls = @import("history_control_operations.zig");
 pub const Input = struct {
     table_name: []const u8,
     group_id: u64,
@@ -44,8 +46,8 @@ pub const Result = struct {
 };
 const Route = struct { owner: completion.RoutedOwner, fence: metadata.CatalogRouteFence, table_name: []const u8, retention_limit_bytes: u64 };
 const Captured = struct { input: plan_mod.Input, fence: metadata.CatalogRouteFence, table_name: []const u8, retention_limit_bytes: u64 };
-/// An owned, read-only admission preparation. Source delivery retains the encoded
-/// plan before invoking commitPrepared; preparation itself issues no writes.
+/// The owned admission inputs, frozen before any transaction begins. Source
+/// delivery retains the encoded plan before invoking commitPrepared.
 pub const Prepared = struct {
     arena: std.heap.ArenaAllocator,
     plan: plan_mod.Plan,
@@ -57,17 +59,16 @@ pub const Prepared = struct {
         self.* = undefined;
     }
 };
-const owner_ops = @import("history_owner_operations.zig");
 
 // Only the data service opts into concurrent, read-only owner checks.
 // RoutingSession and the caller's allocator remain on the submitting task.
 // Reply is a value (owner identity and publication cut), with no arena loans.
 const OwnerCheck = struct {
     fence: metadata.CatalogRouteFence,
-    request: owner_ops.Request,
-    reply: anyerror!owner_ops.Reply = error.StorageReadTemporarilyUnavailable,
+    request: HistoryOwners.Request,
+    reply: anyerror!HistoryOwners.Reply = error.StorageReadTemporarilyUnavailable,
 
-    fn run(check: *OwnerCheck, port: owner_ops.Port, table: []const u8, context: Context) void {
+    fn run(check: *OwnerCheck, port: HistoryOwners.Port, table: []const u8, context: Context) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         check.reply = port.read(arena.allocator(), check.fence, table, check.request, context);
@@ -75,14 +76,16 @@ const OwnerCheck = struct {
 };
 
 pub const Coordinator = struct {
-    owners: owner_ops.Port,
+    owners: HistoryOwners.Port,
     // Leave null for callbacks with side effects (including policy provisioning).
     owner_io: ?std.Io = null,
     recovery: @import("completion_recovery.zig").Recovery,
+    policy_controls: ?HistoryControls.Port = null,
 
-    /// Null means every root explicitly lacks retained-history capability.
-    /// Mixed capability is rejected before BEGIN. Callers can persist the frozen
-    /// artifact and metadata reservation between preparation and admission.
+    /// Null means no participant currently supports retained history. When a
+    /// qualifying participant already retains history, an ordered policy
+    /// installation can qualify the remaining roots before any BEGIN. The
+    /// resulting frozen admission still binds every participant's owner.
     pub fn prepare(self: Coordinator, a: A, transaction_id: [16]u8, begin_timestamp: u64, inputs: []const Input, original: Context) !?Prepared {
         if (inputs.len == 0) return null;
         var context = try original.platformDeadline();
@@ -97,7 +100,8 @@ pub const Coordinator = struct {
         errdefer arena.deinit();
         const scratch = arena.allocator();
         var captured: std.ArrayList(Captured) = .empty;
-        var unsupported: usize = 0;
+        const Unqualified = struct { input: *const Input, fence: metadata.CatalogRouteFence, query: HistoryOwners.Request };
+        var unqualified: std.ArrayList(Unqualified) = .empty;
         const width = if (self.owner_io == null) 1 else @min(inputs.len, 8);
         const slots = try scratch.alloc(OwnerCheck, width);
         var offset: usize = 0;
@@ -129,29 +133,19 @@ pub const Coordinator = struct {
                 try group.await(io);
             }
             try context.ensureActive();
-            for (window, checks) |input, *check| {
+            for (window, checks) |*input, *check| {
                 const fence = check.fence;
                 const qualified = check.reply catch |err| switch (err) {
                     error.ChangefeedCapabilityUnsupported => {
-                        unsupported += 1;
+                        try unqualified.append(scratch, .{ .input = input, .fence = fence, .query = check.request });
                         continue;
                     },
                     else => return err,
                 };
-                var intent = input.intent;
-                if (intent.completion_owner) |expected| if (!std.meta.eql(expected, qualified.owner)) return error.SourceBindingConflict;
-                intent.completion_owner = qualified.owner;
-                const request = try intent.completionBatch(transaction_id, begin_timestamp, input.topology_epoch);
-                const locator = try local.api_local_transaction_contract.participantIdForGroup(scratch, input.table_name, input.group_id);
-                var roles: u8 = 0;
-                if (request.writes.len != 0 or request.deletes.len != 0 or request.transforms.len != 0 or request.graph_writes.len != 0 or request.graph_deletes.len != 0 or request.integrity.len != 0 or request.integrity_commands.len != 0 or request.relational_activation != null or request.relational_retirement != null or request.relational_index_maintenance != null) roles |= completion.Roles.effects;
-                if (request.predicates.len != 0 or request.range_guards.len != 0) roles |= completion.Roles.guards;
-                if (intent.completion_source_checkpoint != null) roles |= completion.Roles.checkpoint;
-                if (roles == 0) roles = completion.Roles.guards;
-                try captured.append(scratch, .{ .input = .{ .owner = qualified.owner, .locator = locator, .roles = roles, .prepare = request }, .fence = fence, .table_name = try scratch.dupe(u8, input.table_name), .retention_limit_bytes = qualified.observation.retention_limit_bytes });
+                try captured.append(scratch, try captureInput(scratch, input.*, fence, qualified, transaction_id, begin_timestamp));
             }
         }
-        if (unsupported == inputs.len) {
+        if (unqualified.items.len == inputs.len) {
             // Ordinary producer identity can travel through the non-history
             // route. The caller still requires a producer-aware worker, and
             // native PREPARE refuses that route once retention is active.
@@ -159,7 +153,15 @@ pub const Coordinator = struct {
             arena.deinit();
             return null;
         }
-        if (unsupported != 0) return error.ChangefeedCapabilityUnsupported;
+        if (unqualified.items.len != 0) {
+            const controls = self.policy_controls orelse return error.ChangefeedCapabilityUnsupported;
+            const provision: @import("history_policy_provisioning.zig").Provisioner = .{ .controls = controls, .owners = self.owners };
+            for (unqualified.items) |pending| {
+                const qualified = try provision.ensure(scratch, pending.fence, pending.input.table_name, pending.query, context);
+                try captured.append(scratch, try captureInput(scratch, pending.input.*, pending.fence, qualified, transaction_id, begin_timestamp));
+            }
+        }
+
         // Sort compact ordinals to avoid copying batch requests during comparisons
         // and swaps. Preserve input order if two owners compare equal.
         const order = try scratch.alloc(usize, captured.items.len);
@@ -196,6 +198,26 @@ pub const Coordinator = struct {
         }
         try context.ensureActive();
         return .{ .arena = arena, .plan = plan, .routes = routes, .coordinator_index = coordinator_index };
+    }
+
+    fn captureInput(a: A, input: Input, fence: metadata.CatalogRouteFence, qualified: HistoryOwners.Reply, transaction_id: [16]u8, begin_timestamp: u64) !Captured {
+        var intent = input.intent;
+        if (intent.completion_owner) |expected| if (!std.meta.eql(expected, qualified.owner)) return error.SourceBindingConflict;
+        intent.completion_owner = qualified.owner;
+        const request = try intent.completionBatch(transaction_id, begin_timestamp, input.topology_epoch);
+        const locator = try local.api_local_transaction_contract.participantIdForGroup(a, input.table_name, input.group_id);
+        var roles: u8 = 0;
+        if (request.writes.len != 0 or request.deletes.len != 0 or request.transforms.len != 0 or request.graph_writes.len != 0 or request.graph_deletes.len != 0 or request.integrity.len != 0 or request.integrity_commands.len != 0 or request.relational_activation != null or request.relational_retirement != null or request.relational_index_maintenance != null)
+            roles |= completion.Roles.effects;
+        if (request.predicates.len != 0 or request.range_guards.len != 0) roles |= completion.Roles.guards;
+        if (intent.completion_source_checkpoint != null) roles |= completion.Roles.checkpoint;
+        if (roles == 0) roles = completion.Roles.guards;
+        return .{
+            .input = .{ .owner = qualified.owner, .locator = locator, .roles = roles, .prepare = request },
+            .fence = fence,
+            .table_name = try a.dupe(u8, input.table_name),
+            .retention_limit_bytes = qualified.observation.retention_limit_bytes,
+        };
     }
 
     /// Reopen retained bytes without rebuilding effects or changing any owner.

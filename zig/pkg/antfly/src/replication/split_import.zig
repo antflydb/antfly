@@ -27,6 +27,7 @@ pub const Request = struct {
     catalog: @import("../metadata/api.zig").CatalogIdentity,
     replication: types.SplitReplicationContext,
     checkpoint: ?types.SplitReplicationCheckpoint = null,
+    relational_topology: ?local.storage_db_relational_integrity_topology_contract.Command = null,
     writes: []const types.BatchWrite = &.{},
     deletes: []const []const u8 = &.{},
 
@@ -35,6 +36,7 @@ pub const Request = struct {
             .sync_level = .write,
             .split_replication = self.replication,
             .split_checkpoint = self.checkpoint,
+            .relational_topology = self.relational_topology,
             .writes = self.writes,
             .deletes = self.deletes,
         };

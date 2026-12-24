@@ -18,7 +18,7 @@ const platform_clock = @import("antfly_platform").clock;
 const platform_time = @import("antfly_platform").time;
 const metadata_api = @import("api.zig");
 const metadata_table_manager = @import("table_manager.zig");
-const metadata_storage = @import("storage/raft_apply_store.zig");
+const metadata_storage = @import("storage/apply_store.zig");
 
 pub const CatalogProjectionReader = struct {
     mutex: std.Io.Mutex = .init,

@@ -250,6 +250,42 @@ type APIError struct {
 	RawBody json.RawMessage
 }
 
+// TransactionNotProposedError reports a stateless transaction or multi-table
+// batch that failed read-only preflight. The server proved this request did
+// not propose the mutation, so the caller can retry the same request.
+// RetryAfterSeconds is zero when the server supplied no positive delay.
+type TransactionNotProposedError struct {
+	StatusCode        int
+	RetryAfterSeconds int
+	cause             error
+}
+
+func (e *TransactionNotProposedError) Error() string {
+	if e.cause == nil {
+		return "transaction not proposed"
+	}
+	return e.cause.Error()
+}
+
+func (e *TransactionNotProposedError) Unwrap() error {
+	return e.cause
+}
+
+func statelessTransactionError(resp *http.Response, cause error) error {
+	if resp.StatusCode != http.StatusServiceUnavailable && resp.StatusCode != http.StatusGatewayTimeout {
+		return cause
+	}
+	proof := resp.Header.Values("X-Antfly-Txn-Pre-Decision-Outcome")
+	if len(proof) != 1 || proof[0] != "not-proposed-v1" {
+		return cause
+	}
+	return &TransactionNotProposedError{
+		StatusCode:        resp.StatusCode,
+		RetryAfterSeconds: queryRetryAfterSeconds(resp.Header),
+		cause:             cause,
+	}
+}
+
 // GraphQueryError preserves one graph-specific 422 response as its selected
 // generated OpenAPI model. Callers can switch on Detail.Kind and inspect the
 // corresponding non-nil generated value without reparsing wire JSON.

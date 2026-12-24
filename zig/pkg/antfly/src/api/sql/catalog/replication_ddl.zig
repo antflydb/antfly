@@ -116,10 +116,15 @@ pub fn execute(root: *Adapter, allocators: catalog.DdlAllocators, ddl: local.sql
     }
     const actor = try @import("../recovery/authorization_recovery.zig").actor(root.server, root.identity.*);
     const role = if (root.sql_authority) |authority| if (authority.principal.kind == .role) authority.principal else null else null;
+    const issuer = root.server.localSessionNodeId();
     const execution_actor: local.system_catalog_logical_replication_catalog.ExecutionActor = .{
         .session_user = actor.session_user,
         .credential = actor.credential,
         .current_role = role,
+        .credential_issuer_node = if (syntax == .create_subscription and actor.session_user.kind == .user and issuer != 0)
+            issuer
+        else
+            null,
     };
     const action: domain.Action = switch (syntax) {
         .create_subscription => .create,

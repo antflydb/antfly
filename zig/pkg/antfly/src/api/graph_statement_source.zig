@@ -113,6 +113,15 @@ pub const Statement = struct {
     fn admit(ptr: *anyopaque, target: cypher.distributed.Target) !void {
         const self = cast(ptr);
         const plan = try self.planFor(target);
+        // A primary-only cut has no graph projection to catch up. Admit the
+        // replica and retain its primary snapshot without waiting for unrelated
+        // enrichment or index publication.
+        if (plan.table.indexes) |indexes| {
+            if (indexes.len == 0) return switch (plan.route) {
+                .local => |source| source.admitStatementReadGroupLocal(self.a, target.group_id, target.table),
+                .remote => |remote| @import("retained_read_client.zig").Client.admit(self.a, remote.executor, remote.base_uri, target.table, plan.fence, plan.table.schema_version, self.input.deadline_ns),
+            };
+        }
         switch (plan.route) {
             .local => |source| {
                 if (try source.lookupGroupLocal(self.a, target.group_id, target.table, "", .{ .cypher_prepare = true, .execution_deadline_ns = self.input.deadline_ns, .cancellation = self.input.cancellation }, .read_index)) |response| {

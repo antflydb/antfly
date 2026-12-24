@@ -44,6 +44,21 @@ even if the variable changes; use the authenticated user-management API to
 rotate credentials. Configure each node's local auth store as appropriate for
 your distributed deployment; bootstrap is not a cluster-wide password update.
 
+For a new distributed cluster where the same administrator runs SQL across
+data and metadata servers, generate one random identifier with
+`openssl rand -hex 16`. Set `ANTFLY_BOOTSTRAP_ADMIN_INSTANCE` to that same
+32-digit hex value on every authenticated data and metadata node before
+first startup. Generate it independently of the password and use a different
+value for each cluster. This lets a metadata worker recheck the identity
+that submitted a background job such as `CREATE TABLE AS SELECT`. Each node
+still checks its own local credentials and grants.
+
+Without this setting each fresh store generates its own identity. Existing
+administrators keep their identity. Startup rejects a conflicting ID, an
+all-zero ID, or an attempt to reuse the bootstrap setting after deleting
+the provisioned administrator. Back up each local authentication store.
+Keep the original identifier for provisioning fresh nodes.
+
 **Upgrade from legacy defaults:** an auth-enabled instance with the old
 `admin:admin` credential refuses to start without a valid bootstrap password.
 Supplying the variable replaces that known default while preserving permissions.

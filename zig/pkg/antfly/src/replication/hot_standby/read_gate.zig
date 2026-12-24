@@ -62,6 +62,15 @@ pub const Decision = struct {
         return self.action == .serve_standby;
     }
 
+    pub fn requireLocalRead(self: Decision) !void {
+        switch (self.action) {
+            .serve_standby => {},
+            .wait_for_apply => return error.HAReadWaitForApply,
+            .wait_for_metadata => return error.HAReadWaitForMetadata,
+            .route_to_primary => return error.HAReadRequiresPrimary,
+        }
+    }
+
     pub fn shouldWait(self: Decision) bool {
         return self.action == .wait_for_apply or self.action == .wait_for_metadata;
     }
@@ -157,6 +166,7 @@ test "storage.hot_standby read gate serves stale reads at safe read lsn" {
 
     try std.testing.expectEqual(Action.serve_standby, decision.action);
     try std.testing.expect(decision.canServeStandby());
+    try decision.requireLocalRead();
     try std.testing.expectEqual(@as(?u64, 5), decision.serve_lsn);
     try std.testing.expectEqual(@as(u64, 0), decision.missing_lsn_count);
     try std.testing.expectEqual(@as(u64, 0), decision.metadata_missing_lsn_count);
@@ -173,6 +183,7 @@ test "storage.hot_standby read gate waits for read after write freshness" {
     });
     try std.testing.expectEqual(Action.wait_for_apply, waiting.action);
     try std.testing.expect(waiting.shouldWait());
+    try std.testing.expectError(error.HAReadWaitForApply, waiting.requireLocalRead());
     try std.testing.expectEqual(@as(?u64, null), waiting.serve_lsn);
     try std.testing.expectEqual(@as(u64, 1), waiting.missing_lsn_count);
     try std.testing.expectEqual(@as(u64, 1), waiting.metadata_missing_lsn_count);
@@ -219,6 +230,7 @@ test "storage.hot_standby read gate waits when metadata lags required snapshot" 
 
     try std.testing.expectEqual(Action.wait_for_metadata, decision.action);
     try std.testing.expect(decision.shouldWait());
+    try std.testing.expectError(error.HAReadWaitForMetadata, decision.requireLocalRead());
     try std.testing.expectEqual(@as(?u64, null), decision.serve_lsn);
     try std.testing.expectEqual(@as(u64, 0), decision.missing_lsn_count);
     try std.testing.expectEqual(@as(u64, 2), decision.metadata_missing_lsn_count);
@@ -252,6 +264,7 @@ test "storage.hot_standby read gate routes primary consistency away from standby
     });
 
     try std.testing.expectEqual(Action.route_to_primary, decision.action);
+    try std.testing.expectError(error.HAReadRequiresPrimary, decision.requireLocalRead());
     try std.testing.expectEqual(@as(?u64, null), decision.serve_lsn);
     try std.testing.expectEqual(@as(u64, 0), decision.missing_lsn_count);
 }

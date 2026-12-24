@@ -257,9 +257,12 @@ pub const PreparedIndexPublication = struct {
 /// negative witness lock), but must still admit constraint-checked repairs.
 /// Concurrent validation/retry cannot publish coverage from an old cut.
 pub fn repairPredicate(alloc: Allocator, txn: anytype, catalog: catalog_mod.Catalog) !transactions.VersionPredicate {
-    if (!hasActive(catalog)) return error.InvalidConstraintActivation;
+    // Repair was planned against an earlier diagnostic. A valid activation
+    // that no longer admits it is a transaction conflict on every replica.
+    // Keep malformed durable progress from status() a storage failure.
+    if (!hasActive(catalog)) return error.ConstraintActivationChanged;
     const progress = try status(txn, catalog);
-    if (progress.state != .invalid and !(progress.state == .validating and std.mem.eql(u8, progress.failure, "ForeignKeyParentMissing"))) return error.InvalidConstraintActivation;
+    if (progress.state != .invalid and !(progress.state == .validating and std.mem.eql(u8, progress.failure, "ForeignKeyParentMissing"))) return error.ConstraintActivationChanged;
     const current = (try optional(txn, key)) orelse return error.ConstraintActivationChanged;
     return .{ .key = key, .comparison = .exact_value, .expected_value = try alloc.dupe(u8, current) };
 }

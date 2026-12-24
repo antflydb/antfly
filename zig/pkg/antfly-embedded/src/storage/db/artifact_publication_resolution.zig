@@ -231,6 +231,8 @@ pub fn process(
             if (resource_manager) |owner|
                 try encoding_admission.preflight(owner, input, try transport_codec.encodedLength(selector));
 
+            var port = dispatcher orelse return error.ArtifactCatalogDrift;
+            port.work_token = try port.acquireWork();
             const output_key = try keys.resolutionArtifactKeyAlloc(work, parsed.resolution_scope_key, config.resolution_artifact);
             const control_key = try runtime.reviewOverrideArtifactKeyAlloc(work, parsed.resolution_scope_key, config.source_artifact, config.resolution_artifact);
             var recorder: RecordingStore(@TypeOf(store.*)) = .{ .store = store, .fallback = fallback, .token = &token, .output_key = output_key, .upstream_key = key, .control_key = control_key };
@@ -262,7 +264,6 @@ pub fn process(
                 try publication.validateArtifactSources(work, &read, token.namespace, token.sources(), token.preconditions.items);
             }
 
-            const port = dispatcher orelse return error.ArtifactCatalogDrift;
             var budget = if (resource_manager) |owner|
                 resources.BudgetedAllocator.initReclaiming(owner, .relational_preparation_working_set, alloc, 1)
             else
@@ -274,7 +275,8 @@ pub fn process(
             else
                 try transport_codec.encodeAlloc(transport, command);
             defer transport.free(bytes);
-            try port.submit(command.namespace, bytes);
+            var receipt = try port.submitTracked(command.namespace, bytes);
+            receipt.release();
             return error.ArtifactPublicationPending;
         }
     }

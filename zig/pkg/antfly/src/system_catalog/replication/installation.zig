@@ -433,6 +433,16 @@ pub const Command = struct {
     expected_revision: u64,
     action: Advance,
 
+    pub fn hasQuePaxaReceipt(self: Command) bool {
+        return switch (self.action) {
+            .bind => |receipts| for (receipts) |receipt| {
+                if (receipt.proof.quepaxa_prefix != null) break true;
+            } else false,
+            .receipt => |receipt| receipt.proof.quepaxa_prefix != null,
+            .publish, .cancel => false,
+        };
+    }
+
     pub fn validate(self: Command) !void {
         try self.address.owner.validate();
         if (zero(self.incarnation) or zero(self.address.operation) or

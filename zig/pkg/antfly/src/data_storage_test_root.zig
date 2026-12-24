@@ -18,7 +18,7 @@ const std = @import("std");
 pub const storage = @import("data/storage/mod.zig");
 pub const db_split_handoff = @import("data/storage/db_split_handoff.zig");
 
-const data_store = @import("data/storage/raft_apply_store.zig");
+const data_store = @import("data/storage/apply_store.zig");
 const doc_identity = @import("antfly_local_sources").storage_db_doc_identity;
 const range_transition = @import("data/storage/range_transition.zig");
 const raft_state_machine = @import("raft/state_machine/mod.zig");
@@ -49,6 +49,35 @@ test "raft snapshot durability tests are reachable" {
     std.testing.refAllDecls(snapshot_payload_store);
     std.testing.refAllDecls(persistent_replica_state);
     std.testing.refAllDecls(wal_replica_state);
+}
+
+test "FK retirement worker cold proof refuses schema, user data and mismatched identity" {
+    const local = @import("antfly_local_sources");
+    const publication = local.storage_db_relational_initial_child_publication;
+    const keys = local.storage_internal_keys;
+    const alloc = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try local.storage_docstore.DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    var txn = try store.beginWriteTxn();
+    defer txn.abort();
+    const expected: doc_identity.Namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 7 };
+    const user_key = try keys.documentKeyAlloc(alloc, "row");
+    defer alloc.free(user_key);
+
+    try std.testing.expect((try publication.inspectColdRetirement(&txn, expected)) == .unprovisioned);
+    try txn.put(keys.public_schema_json_key, "{}");
+    try std.testing.expectError(error.InitialChildPublicationChanged, publication.inspectColdRetirement(&txn, expected));
+    try txn.delete(keys.public_schema_json_key);
+    try txn.put(user_key, "{}");
+    try std.testing.expectError(error.InitialChildPublicationChanged, publication.inspectColdRetirement(&txn, expected));
+    try txn.delete(user_key);
+    try doc_identity.writeNamespaceTxn(&txn, expected);
+    try std.testing.expect((try publication.inspectColdRetirement(&txn, expected)) == .unprovisioned);
+    var replacement = expected;
+    replacement.range_id += 1;
+    try std.testing.expectError(error.InitialChildPublicationChanged, publication.inspectColdRetirement(&txn, replacement));
 }
 
 test "db merge coordinator reapplies target namespace for persisted reassignment opt-in" {

@@ -1,0 +1,204 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run the public route matrix against one combined Antfly executable."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+# These routes have explicit negative assertions in the distributed fixtures.
+# No other 4xx, including an incidental failure before a retry, earns credit.
+REJECTIONS = {
+    "GET /db/v1/connections/chatgpt/accounts": 403,
+    "GET /db/v1/connections/chatgpt/attempts/{attempt_id}": 403,
+    "GET /db/v1/connections/{connection_id}/chatgpt/models": 403,
+    "POST /db/v1/connections/chatgpt/authorize": 403,
+    "POST /db/v1/connections/{connection_id}/chatgpt/disconnect": 403,
+    "GET /db/v1/tables/{tableName}/storage/migrations/{jobId}": 400,
+    "POST /db/v1/tables/{tableName}/storage/migrations": 400,
+    "POST /db/v1/tables/{tableName}/storage/migrations/{jobId}": 400,
+}
+
+
+def scenarios(include_recovery=False):
+    cases = (ROOT / "replication_matrix.txt").read_text(encoding="utf-8").splitlines()
+    if include_recovery:
+        cases.extend(
+            (ROOT / "replication_recovery_matrix.txt")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+    return cases
+
+
+def node_ids(cases):
+    if not cases or len(set(cases)) != len(cases):
+        raise ValueError("Expected a nonempty list of unique matrix scenarios")
+    for case in cases:
+        if case.count("{engine}") != 1:
+            raise ValueError(f"Expected one engine parameter in {case}")
+        for engine in ("raft", "quepaxa"):
+            yield case.format(engine=engine)
+
+
+def failures(report, cases, digest):
+    """Reject mixed binaries, skipped fixtures and unpaired public operations."""
+    if report["excluded_binary_changes"]:
+        yield "A binary changed during the run"
+    if len(report["builds"]) != 1:
+        yield "Expected exactly one set of binaries"
+    else:
+        build = report["builds"][0]
+        for role in ("metadata", "data", "cli"):
+            if build[f"{role}_sha256"] != digest:
+                yield f"Unexpected {role} executable"
+        expected = set(node_ids(cases))
+        observed = set(build["tests"])
+        for node in sorted(expected - observed):
+            yield f"Missing passing case {node}"
+        for node in sorted(observed - expected):
+            yield f"Unexpected case {node}"
+
+    paired = set()
+    for operation, row in report["routes"].items():
+        paired.update(row["matched"])
+        if operation in REJECTIONS:
+            status = REJECTIONS[operation]
+            rejected = {
+                entry["test"]
+                for entry in row["matched_rejections"]
+                if entry["role"] == "data" and entry["status"] == status
+            }
+            if not rejected or any(row["observed"].values()):
+                yield f"Expected only paired HTTP {status} rejections for {operation}"
+            paired.update(rejected)
+        elif not row["matched"]:
+            yield f"No paired success for {operation}"
+    for operation in sorted(REJECTIONS.keys() - report["routes"].keys()):
+        yield f"Obsolete rejection expectation for {operation}"
+    for case in sorted(set(cases) - paired):
+        yield f"No common route on the same server role for {case}"
+
+
+def publish_report(output, report, *, incomplete=False):
+    if incomplete:
+        report = {
+            **report,
+            "matrix": {
+                "passed": False,
+                "failures": ["Matrix run incomplete"],
+                "pytest_exit_code": None,
+            },
+        }
+    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as stream:
+        path = Path(stream.name)
+    try:
+        path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        path.replace(output)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument(
+        "--include-recovery",
+        action="store_true",
+        help="Also require SQL, integrity and grouped-source recovery pairs (needs ANTFLY_WASMTIME_LIB)",
+    )
+    args = parser.parse_args()
+    if args.include_recovery and not os.environ.get("ANTFLY_WASMTIME_LIB"):
+        parser.error("--include-recovery requires ANTFLY_WASMTIME_LIB")
+    binary = args.binary.resolve(strict=True)
+    if binary.name != "antfly":
+        parser.error("The combined executable must be named antfly")
+    output = args.report.resolve()
+    if output == binary:
+        parser.error("The report must be separate from the server executable")
+    with binary.open("rb") as executable:
+        digest = hashlib.file_digest(executable, "sha256").hexdigest()
+    cases = scenarios(args.include_recovery)
+    env = os.environ.copy()
+    for name in (
+        "ANTFLY_E2E_METADATA_BIN",
+        "ANTFLY_E2E_DATA_BIN",
+        "ANTFLY_CLI_BIN",
+        "ANTFLY_E2E_ROLLING_TARGET_BIN",
+    ):
+        env.pop(name, None)
+    env.update(ANTFLY_BIN=str(binary), ANTFLY_E2E_QUEPAXA="1")
+    # Never leave a green verdict from an older invocation during a run.
+    publish_report(output, {}, incomplete=True)
+    # Only read a report produced by this process, even after collection errors.
+    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as stream:
+        path = Path(stream.name)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-n0",
+                "--tb=short",
+                "-p",
+                "replication_coverage",
+                f"--replication-progress={output}",
+                f"--replication-report={path}",
+                *node_ids(cases),
+            ],
+            env=env,
+            cwd=ROOT,
+            check=False,
+        )
+        if path.stat().st_size:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            errors = list(failures(report, cases, digest))
+        else:
+            # A killed pytest child can leave a partial report. It is
+            # diagnostic only, even if the last teardown was recorded.
+            report = json.loads(output.read_text(encoding="utf-8"))
+            errors = ["No final route observations were recorded"]
+        report["matrix"] = {
+            "include_recovery": args.include_recovery,
+            "binary_sha256": digest,
+            "pytest_exit_code": result.returncode,
+            "failures": errors,
+            "passed": result.returncode == 0 and not errors,
+        }
+        path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        path.replace(output)
+        for error in errors:
+            print(error, file=sys.stderr)
+        if "operations" not in report:
+            return result.returncode or 1
+        print(
+            f"{report['matched']} paired successes, {report['rejected_only']} paired rejections, {report['operations']} routes"
+        )
+        return result.returncode or int(bool(errors))
+    finally:
+        path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

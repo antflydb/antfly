@@ -87,7 +87,13 @@ pub fn expire(alloc: std.mem.Allocator, source: StatusSource, reader: reads.Tabl
     return result.expired;
 }
 
+pub const OwnedCommit = struct {
+    ptr: *anyopaque,
+    commit: *const fn (*anyopaque, std.mem.Allocator, []const contract.TableCommitRequest, []const u8, operation.RequestContext) anyerror!?contract.CommitOutcome,
+};
+
 pub const StepOptions = struct {
+    owned_commit: ?OwnedCommit = null,
     next_candidate: usize = 0,
     max_candidates: usize = 16,
     budget_ns: u64 = 5 * std.time.ns_per_s,
@@ -189,7 +195,11 @@ pub fn expireStep(alloc: std.mem.Allocator, source: StatusSource, reader: reads.
             return result;
         };
         try integrity.authorizePrimaryMutations(authorized, true, prepared.tables);
-        const outcome = (writer.commitBatchWithCancellation(alloc, prepared.tables, .write, commit_cancellation) catch |err| switch (err) {
+        const committed = if (options.owned_commit) |owned|
+            owned.commit(owned.ptr, alloc, prepared.tables, candidate.key, control)
+        else
+            writer.commitBatchWithCancellation(alloc, prepared.tables, .write, commit_cancellation);
+        const outcome = (committed catch |err| switch (err) {
             error.ForeignKeyReferenced, error.VersionConflict, error.PreparedReadSetChanged => continue,
             else => {
                 result.failedAttempt(err);
@@ -309,13 +319,29 @@ test "distributed txn ttl shares cascade restrict and set null semantics" {
         } }});
         defer inserted.deinit();
         _ = try Fixture.commit(&fixture, alloc, inserted.tables, .write);
-        const candidates = [_]expiry.Candidate{ try fixture.candidate("p"), try fixture.candidate("free") };
+        var candidates = [_]expiry.Candidate{ try fixture.candidate("p"), try fixture.candidate("free") };
         fixture.inject_refresh = inject_refresh;
         fixture.inject_timeout = inject_timeout;
         const request: expiry.Request = .{ .table_id = 500, .group_id = 501, .schema_version = 1, .ttl_duration_ns = 1, .ttl_field = "expires", .observed_at_unix_ns = 100, .grace_period_ns = 0, .candidates = &candidates };
         var stale = request;
         stale.schema_version = 2;
         try std.testing.expectError(error.PreparedGenerationChanged, expire(alloc, source, bound.source(), writer, stale, .none));
+        if (!inject_refresh and !inject_timeout) {
+            // An observation can wait in the maintenance queue across a
+            // rewrite with an unchanged key, schema and expiry timestamp.
+            var rewrite = try integrity.prepareWithCoverage(alloc, bound.source(), &fixture.tables, &fixture.ranges, &.{.{ .table_name = "rows", .writes = &.{.{
+                .key = "free",
+                .value = "{\"id\":3,\"parent\":null,\"expires\":\"1970-01-01T00:00:00.000000001Z\",\"note\":\"updated\"}",
+            }} }});
+            defer rewrite.deinit();
+            _ = try Fixture.commit(&fixture, alloc, rewrite.tables, .write);
+            var queued = request;
+            queued.candidates = candidates[1..];
+            try std.testing.expectEqual(@as(u32, 0), try expire(alloc, source, bound.source(), writer, queued, .none));
+            const fresh = try fixture.candidate("free");
+            try std.testing.expect(!std.mem.eql(u8, &fresh.expected_content_digest, &candidates[1].expected_content_digest));
+            candidates[1] = fresh;
+        }
         const count = if (inject_timeout) blk: {
             const first = try expireStep(alloc, source, bound.source(), writer, request, .none, .{ .max_candidates = 1 });
             try std.testing.expectEqual(@as(usize, 1), first.next_candidate);

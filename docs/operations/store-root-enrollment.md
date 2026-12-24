@@ -37,6 +37,10 @@ Enroll each participating data store before using these workflows.
    Enrollment is immutable for the exact store/root identity. Replacing a disk
    or changing its signing key requires explicit enrollment of the new root;
    possession of a service credential is insufficient.
+
+   A `503` with `X-Antfly-Raft-Mutation-Outcome: not-applied-v1` confirms
+   that the attempt did not apply. Retry the same proof after the delay in
+   `Retry-After`.
 4. If the response is lost or reports an uncertain outcome, check the same
    identity without submitting another mutation:
 

@@ -411,6 +411,14 @@ pub const SubscriptionAuthority = struct {
         if (self.refused_fn) |refused_fn|
             try Boundary.call("refused_fn", self.boundary_dispatch, refused_fn, .{self.ptr});
     }
+    /// Under the publisher slot lock, authorize only an outstanding advance.
+    /// A lost reply can leave the publisher exactly at the durable checkpoint.
+    pub fn pendingAdvance(self: @This(), confirmed: u64, expected: ?[]const u8) !?[]const u8 {
+        const durable = try requireSubscriptionCheckpoint(confirmed, expected);
+        try self.acknowledged(expected.?);
+        return if (confirmed == durable) null else expected;
+    }
+
     pub fn acknowledged(self: @This(), checkpoint: []const u8) !void {
         try self.check();
         try Boundary.call("acknowledged_fn", self.boundary_dispatch, self.acknowledged_fn, .{ self.ptr, checkpoint });

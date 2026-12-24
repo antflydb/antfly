@@ -110,7 +110,20 @@ pub const PlacementClass = enum {
 
 pub const TableRecord = @import("antfly_local_sources").metadata_local_catalog.TableRecord;
 
-pub const PrivacyWork = struct { table: TableRecord, term: u64 };
+/// Process-local authority captured before selecting a scan. Standalone HA
+/// fences the deployment epoch, while replicated catalogs fence the group.
+pub const PrivacyAuthority = union(enum) {
+    standalone: u64,
+    replicated: @import("antfly_local_sources").api_operation.GroupWorkToken,
+
+    pub fn generation(self: @This()) u64 {
+        return switch (self) {
+            .standalone => |epoch| epoch,
+            .replicated => |owner| owner.generation,
+        };
+    }
+};
+pub const PrivacyWork = struct { table: TableRecord, authority: PrivacyAuthority };
 pub const TableDefinition = TableRecord;
 
 /// Runtime progress has no effect on routing, planning, or owner definitions.

@@ -15,13 +15,14 @@
 
 pub const range_transition = @import("range_transition.zig");
 pub const shard_state_store = @import("shard_state_store.zig");
-pub const raft_apply_store = @import("raft_apply_store.zig");
+pub const apply_store = @import("apply_store.zig");
+pub const raft_apply_store = apply_store;
 pub const db_split_handoff = @import("db_split_handoff.zig");
-pub const ApplyStore = raft_apply_store.RaftApplyStore;
+pub const ApplyStore = apply_store.ApplyStore;
 pub const RaftApplyStore = ApplyStore;
-pub const ApplyStoreConfig = raft_apply_store.RaftApplyStoreConfig;
+pub const ApplyStoreConfig = apply_store.ApplyStoreConfig;
 pub const RaftApplyStoreConfig = ApplyStoreConfig;
-pub const AppliedDataBatch = raft_apply_store.AppliedDataBatch;
+pub const AppliedDataBatch = apply_store.AppliedDataBatch;
 pub const AppliedDataKV = shard_state_store.AppliedDataKV;
 pub const AppliedDataRange = shard_state_store.AppliedDataRange;
 pub const DataOperation = shard_state_store.DataOperation;

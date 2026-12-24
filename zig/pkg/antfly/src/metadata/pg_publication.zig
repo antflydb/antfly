@@ -156,8 +156,10 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, request: Context) !void
     _ = try svc.ensureTableTopologyProtocolReadyWithContext(request, protocol_version);
     try request.ensureActive();
     var submitted = false;
-    const receipt = svc.proposeTransitionCommandWithReceiptObserved(.{ .apply_pg_publication = encoded }, &submitted) catch |err|
+    const receipt = svc.proposeTransitionCommandWithReceiptObserved(.{ .apply_pg_publication = encoded }, &submitted) catch |err| {
+        if (err == error.MetadataMutationNotApplied) return err;
         return if (submitted) error.MetadataMutationOutcomeUnknown else err;
+    };
     svc.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
     var after = readOnService(svc, a, write.next.database, write.next.name, request) catch return error.MetadataMutationOutcomeUnknown;
     defer if (after) |*record| record.deinit();

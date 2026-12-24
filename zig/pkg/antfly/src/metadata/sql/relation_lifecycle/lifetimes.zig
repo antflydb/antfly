@@ -142,6 +142,28 @@ pub fn stageAdopted(a: A, txn: anytype, group: u64, proof: @import("attestation.
     try txn.put(try tableKey(&buffer, group, entry.table_id), writer.buffered());
 }
 
+fn schemaObservationKey(buffer: []u8, group: u64, table: u64) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "\x00\x00__metadata__:system_catalog:{d}:native_schema_observation:{x:0>16}", .{ group, table });
+}
+
+/// Bind the accepted runtime payload to the exact initialized owner proof.
+/// This internal metadata key is separate from the lifetime paging protocol.
+pub fn stageSchemaObservation(txn: anytype, group: u64, proof: @import("attestation.zig").SignedBinding, digest: [32]u8) !void {
+    var buffer: [160]u8 = undefined;
+    const key = try schemaObservationKey(&buffer, group, proof.binding.table_id);
+    const encoded = (try proof.digest()) ++ digest;
+    if (try optional(txn, key)) |previous| if (std.mem.eql(u8, previous, &encoded)) return;
+    try txn.put(key, &encoded);
+}
+
+pub fn schemaObservation(reader: anytype, group: u64, proof: @import("attestation.zig").SignedBinding) !?[32]u8 {
+    var buffer: [160]u8 = undefined;
+    const encoded = (try optional(reader, try schemaObservationKey(&buffer, group, proof.binding.table_id))) orelse return null;
+    if (encoded.len != 64) return error.InvalidSqlRelationPersistence;
+    if (!std.mem.eql(u8, encoded[0..32], &try proof.digest())) return null;
+    return encoded[32..64].*;
+}
+
 fn requireIndex(reader: anytype, key: []const u8, fingerprint: [32]u8) !void {
     const value = (try optional(reader, key)) orelse return error.InvalidSqlRelationPersistence;
     if (!std.mem.eql(u8, value, &fingerprint)) return error.InvalidSqlRelationPersistence;
@@ -181,6 +203,8 @@ pub fn stageTable(a: A, txn: anytype, group: u64, before: ?Table, after: ?Table)
     var buffer: [256]u8 = undefined;
     var parent: [256]u8 = undefined;
     if (previous) |value| {
+        const observation = try schemaObservationKey(&buffer, group, table);
+        if (try optional(txn, observation) != null) try txn.delete(observation);
         try txn.delete(try indexKey(&buffer, try nodePrefix(&parent, group, value.owner_node_id), table));
         if (value.owner) |owner| {
             try txn.delete(try indexKey(&buffer, try connectionPrefix(&parent, group, owner), table));

@@ -46,26 +46,65 @@ pub fn stage(a: A, overlay: *mutations.Overlay, command: contract.Command, next_
         .finish => {
             const value = command.finish.?;
             const observed = (try state.readSnapshot(a, overlay, value.held.group, value.held.partition)) orelse return error.EnrichmentSourceChanged;
-            if (observed.sequence != value.through_sequence or !std.mem.eql(u8, &observed.input_digest, &value.input_digest) or observed.revision != value.held.lease.revision) return error.EnrichmentSourceChanged;
+            if (!matchesFinishedSnapshot(observed, value, overlay.source_revision != null)) return error.EnrichmentSourceChanged;
             for (observed.units) |document| if (!try overlay.sourceSettled(document)) return error.ArtifactPublicationPending;
             for (observed.retired) |document| if (!try overlay.sourceSettled(document)) return error.ArtifactPublicationPending;
             try state.finish(a, overlay, value.held.group, value.held.partition, value.held.lease, value.held.now_ms, value.publication);
             for (observed.retired) |document| try @import("artifact_completion_progress.zig").clearGroupReady(overlay, overlay.completion_root, document);
         },
-        .acknowledge => {
+        .acknowledge, .acknowledge_at_local_cut => {
             const value = command.acknowledge.?;
             const selected = try decode(a, value.key_base64);
             const raw = try decode(a, value.observed_base64);
             const event = try index.readInvalidation(a, selected, raw);
             if (!std.meta.eql(event.definition, command.definition) or !std.mem.eql(u8, event.document, value.document)) return error.InvalidGroupedSourceCommand;
+            const observed = if (command.action == .acknowledge_at_local_cut) local: {
+                if (overlay.source_revision == null) return error.InvalidGroupedSourceCommand;
+                break :local (try index.observationAtLocalCut(a, overlay, selected, raw, event)) orelse return empty;
+            } else raw;
             if (value.delivery) |delivered| {
-                _ = try index.setDelivery(a, overlay, selected, raw, delivered);
-            } else _ = try index.acknowledge(a, overlay, selected, raw);
+                _ = try index.setDelivery(a, overlay, selected, observed, delivered);
+            } else _ = try index.acknowledge(a, overlay, selected, observed);
         },
         .backfill, .retire, .activate, .activate_catalog => return error.GroupedSourceBaselinePending,
     }
     return empty;
 }
+fn matchesFinishedSnapshot(observed: state.Snapshot, finish: contract.Finish, ordered: bool) bool {
+    const receiver_local = ordered and finish.through_sequence == contract.Finish.receiver_local_sequence;
+    return (receiver_local or observed.sequence == finish.through_sequence) and
+        observed.revision == finish.held.lease.revision and
+        std.mem.eql(u8, &observed.input_digest, &finish.input_digest);
+}
+
+test "grouped sources production finish verifies the receiver replay cut" {
+    const definition: index.Definition = .{ .table_incarnation = 5, .configuration = @splat(1) };
+    const observed: state.Snapshot = .{ .revision = 8, .input_digest = @splat(2), .units = &.{}, .sequence = 44 };
+    var finish: contract.Finish = .{
+        .held = .{
+            .group = .{ .definition = definition, .key = "group" },
+            .partition = .{ .group = "group", .segment = "turn", .cell = 0 },
+            .lease = .{ .owner = @splat(3), .token = 1, .revision = 8, .partition = @splat(4), .expires_ms = 100 },
+            .now_ms = 10,
+        },
+        .input_digest = observed.input_digest,
+        .through_sequence = 41,
+        .publication = @splat(5),
+    };
+    try std.testing.expect(!matchesFinishedSnapshot(observed, finish, true));
+    finish.through_sequence = observed.sequence;
+    try std.testing.expect(matchesFinishedSnapshot(observed, finish, false));
+
+    finish.through_sequence = contract.Finish.receiver_local_sequence;
+    try std.testing.expect(matchesFinishedSnapshot(observed, finish, true));
+    try std.testing.expect(!matchesFinishedSnapshot(observed, finish, false));
+    finish.held.lease.revision += 1;
+    try std.testing.expect(!matchesFinishedSnapshot(observed, finish, true));
+    finish.held.lease.revision -= 1;
+    finish.input_digest = @splat(6);
+    try std.testing.expect(!matchesFinishedSnapshot(observed, finish, true));
+}
+
 fn decode(a: A, raw: []const u8) ![]u8 {
     const decoder = std.base64.standard.Decoder;
     const bytes = try a.alloc(u8, decoder.calcSizeForSlice(raw) catch return error.InvalidGroupedSourceCommand);

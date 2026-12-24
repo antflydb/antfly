@@ -51,6 +51,7 @@ pub const Cache = struct {
 };
 
 fn expectedNamespace(request: wire.Request) @import("doc_identity_namespace.zig").Namespace {
+    if (request.operation == .dag_handoff_publication_status) return request.operation.dag_handoff_publication_status.namespace;
     return if (request.ownerGroup() == request.scope.fence.owner_group_id) request.scope.fence.namespace else request.scope.receiver_namespace;
 }
 
@@ -72,6 +73,53 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
             defer command.catalogs.deinit(alloc);
             break :blk try std.json.Stringify.valueAlloc(alloc, command, .{});
         },
+        .dag_handoff_export => |export_request| dagHandoffExportJson(db, alloc, export_request, cancellation),
+        .dag_handoff_plan => |query| blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const plan = try source.readDagHandoffPlan(arena.allocator(), &read, request.scope, query.catalog_incarnation, query.final_cut_digest);
+            try cancellation.check();
+            break :blk std.json.Stringify.valueAlloc(alloc, plan, .{ .emit_strings_as_arrays = true });
+        },
+        .dag_handoff_scan => |query| blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const scan = try source.prepareDagManifestScan(arena.allocator(), &read, query.seal, query.domain_index);
+            try cancellation.check();
+            break :blk std.json.Stringify.valueAlloc(alloc, scan, .{ .emit_strings_as_arrays = true });
+        },
+        .dag_handoff_import_status => |query| blk: {
+            const handoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            try @import("artifact_inventory.zig").requireDagHandoffReceiverCut(arena.allocator(), &read, .{
+                .publication = query.publication,
+                .final_cut_digest = query.final_cut_digest,
+                .step = .begin,
+            });
+            const manifests = query.publication.manifests;
+            const receipts = try arena.allocator().alloc(?handoff.Receiver.Status, manifests.len);
+            for (receipts, manifests) |*receipt, manifest| {
+                receipt.* = handoff.Receiver.status(&read, manifest) catch |err| if (err == error.NotFound) null else return err;
+                if (receipt.*) |*status|
+                    status.next_export = try handoff.Receiver.exportCursor(arena.allocator(), &read, manifest);
+            }
+            try cancellation.check();
+            break :blk try std.json.Stringify.valueAlloc(alloc, receipts, .{ .emit_strings_as_arrays = true });
+        },
+        .dag_handoff_publication_status => |query| blk: {
+            var read = try db.core.store.beginReadTxn();
+            defer read.abort();
+            const receipt = try @import("artifact_inventory.zig").readDagHandoffPublication(alloc, &read, @import("online_source_contract.zig").namespaceBytes(query.namespace), query.publication);
+            try cancellation.check();
+            break :blk std.json.Stringify.valueAlloc(alloc, receipt, .{ .emit_strings_as_arrays = true });
+        },
         .source_catalog => blk: {
             const progress = try db.onlineSourceStatus(request.scope);
             if (progress.phase == .released or progress.snapshot_phase != .published) return error.OnlineSourceScopeChanged;
@@ -90,6 +138,7 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
         .rewrite_tail => |page| rewriteTailJson(db, alloc, request.scope, page.after, page.offset, page.max_bytes, cancellation),
         .snapshot, .integrity => |value| @import("online_merge_snapshot.zig").executeJson(db, alloc, request.scope, value.receipt, value.certificate, cancellation),
         .cleanup, .checkpoint => @import("online_merge_receiver.zig").executeJson(db, alloc, request, cancellation),
+        .proof_adoption => @import("online_merge_receiver.zig").proofAdoptionJson(db, alloc, request, cancellation),
         .artifact => |operation| @import("source_artifact_transfer.zig").executeJson(db, alloc, operation, cancellation),
         .revoke => std.json.Stringify.valueAlloc(alloc, wire.Prepared{ .scope = request.scope, .request = .{ .relational_topology = .{ .fence = request.scope.fence, .action = .abort_transition } } }, .{}),
         .publication => blk: {
@@ -97,6 +146,41 @@ pub fn executeJson(db: *DB, alloc: Allocator, request: wire.Request, cancellatio
             break :blk std.json.Stringify.valueAlloc(alloc, certificate, .{});
         },
     };
+}
+
+fn dagHandoffExportJson(db: *DB, alloc: Allocator, request: wire.DagHandoffExport, cancellation: types.CancellationToken) ![]u8 {
+    const authority = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    const progress = try source.status(&read, request.seal.scope);
+    const receipt = progress.dag_handoff_seal orelse return error.GraphConstraintNotReady;
+    if (progress.phase != .fenced or !std.meta.eql(receipt, try request.seal.receipt()))
+        return error.GraphConstraintAttemptConflict;
+    const cut = request.seal.cuts[request.domain_index];
+    const options: std.json.Stringify.Options = .{ .emit_strings_as_arrays = true };
+    switch (request.offset) {
+        .page => |cursor| {
+            var page = try authority.readPage(alloc, &read, cut, cursor, .{
+                .scanned = 128,
+                .bytes = request.max_bytes_per_reply,
+                .report_oversized = true,
+            });
+            defer page.deinit();
+            try cancellation.check();
+            return std.json.Stringify.valueAlloc(alloc, wire.DagHandoffExport.Page{
+                .activation_certificate = page.activation_certificate,
+                .rows = page.rows,
+                .next = page.next,
+                .oversized = page.oversized,
+            }, options);
+        },
+        .row => |range| {
+            const bytes = try authority.readRowChunk(alloc, &read, cut, range.cursor, range.offset, request.max_bytes_per_reply);
+            defer alloc.free(bytes);
+            try cancellation.check();
+            return std.json.Stringify.valueAlloc(alloc, bytes, options);
+        },
+    }
 }
 
 fn rewriteTailJson(db: *DB, alloc: Allocator, scope: source.Scope, after: u64, offset: u32, max_bytes: u32, cancellation: types.CancellationToken) ![]u8 {
@@ -128,6 +212,12 @@ fn rewriteTailJson(db: *DB, alloc: Allocator, scope: source.Scope, after: u64, o
 
 fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancellation: types.CancellationToken) ![]u8 {
     try advanceArtifactFootprintBounded(db);
+    // Scan an immutable read view without holding the apply lock. Below, the
+    // graph-family epoch and exact catalog binding must still match the scan.
+    const graph_proof = if (request.scope.authority == .raft and request.scope.fence.role == .merge_source)
+        try graphFootprintProof(db, alloc, request.scope, cancellation)
+    else
+        null;
     db.core.lockApplyShared();
     defer db.core.unlockApplyShared();
     var txn = try db.core.store.beginReadTxn();
@@ -162,22 +252,40 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
             integrity_ready = (try activation.status(&txn, compiled)).state == .enforced;
         }
     }
-    var eligible = table_facts.mode_initialized and
-        integrity_ready and !try @import("relational/integrity/retirement.zig").active(&txn) and
-        try rowDerivedTransferIndexesAssumeApply(db, alloc, request.scope.authority == .raft);
     var artifact_preview = db.artifactInventoryCommand(alloc) catch |err| switch (err) {
         error.OnlineMergeArtifactTailsUnsupported => null,
         else => return err,
     };
     defer if (artifact_preview) |*preview| preview.catalogs.deinit(alloc);
     const artifact_ready = if (artifact_preview) |preview| try db.artifactMaterializationsReady(&txn, preview.catalogs) else false;
-    if (request.scope.authority == .raft and request.scope.fence.role == .merge_source) {
-        eligible = eligible and artifact_ready;
-        if (artifact_preview) |preview| if (preview.binding.effect_protocol >= 16) {
-            const active = try @import("artifact_publication.zig").authority(&txn);
-            const baseline = try @import("artifact_producer_obligations.zig").load(&txn);
-            eligible = eligible and active != null and baseline != null and baseline.?.baseline_complete and active.?.epoch == preview.binding.epoch and std.mem.eql(u8, &active.?.catalog_digest, &preview.binding.digest);
-        };
+    const dag_enrollment = if (request.scope.authority == .raft and request.scope.fence.role == .merge_source and artifact_ready)
+        try discoverDagEnrollment(alloc, &txn, expectedNamespace(request), request.scope)
+    else
+        null;
+    if (graph_proof) |proof| {
+        const footprint = @import("../artifact_footprint.zig");
+        if (!artifact_ready or !std.meta.eql(proof.binding, artifact_preview.?.binding) or
+            !std.meta.eql(proof.dag_enrollment, dag_enrollment) or
+            (try footprint.load(&txn)).epochs[@backingInt(footprint.Family.graph)] != proof.epoch)
+            return error.StorageReadTemporarilyUnavailable;
+    }
+    const transferable_graph = graph_proof != null;
+    var eligible = table_facts.mode_initialized and
+        integrity_ready and !try @import("relational/integrity/retirement.zig").active(&txn) and
+        try transferIndexesAssumeApply(db, alloc, request.scope.authority == .raft, transferable_graph, transferable_graph and dag_enrollment != null);
+    if (eligible and request.scope.authority == .raft and request.scope.fence.role == .merge_source) {
+        if (artifact_preview) |preview| {
+            // Catalog withdrawal and the successor baseline can finish in
+            // separate apply turns. Keep the queued merge retryable while the
+            // new catalog is being installed and its baseline is verified.
+            if (!artifact_ready) return error.StorageReadTemporarilyUnavailable;
+            if (preview.binding.effect_protocol >= 16) {
+                const active = (try @import("artifact_publication.zig").authority(&txn)) orelse return error.StorageReadTemporarilyUnavailable;
+                const baseline = (try @import("artifact_producer_obligations.zig").load(&txn)) orelse return error.StorageReadTemporarilyUnavailable;
+                if (!baseline.baseline_complete or active.epoch != preview.binding.epoch or
+                    !std.mem.eql(u8, &active.catalog_digest, &preview.binding.digest)) return error.StorageReadTemporarilyUnavailable;
+            }
+        } else eligible = false;
     }
     if (try topology.current(&txn) != null) return error.IntegrityTopologyBusy;
     if (retained) |value| if (value.active()) {
@@ -235,6 +343,7 @@ fn admissionFactsJson(db: *DB, alloc: Allocator, request: wire.Request, cancella
         .eligible = eligible,
         .catalog_digest = digest,
         .integrity = integrity_binding,
+        .dag_enrollment = dag_enrollment,
         .artifact_catalog = if (artifact_ready) artifact_preview.?.binding else null,
         .next_topology_epoch = try topology.nextEpoch(&txn),
         .next_consumer_epoch = next_consumer,
@@ -390,6 +499,20 @@ test "relational index system online admission facts are unbound read only and r
     try std.testing.expect(released.eligible);
     try std.testing.expectEqual(@as(u64, 2), released.donor_term);
     try std.testing.expectEqual(@as(u64, 2), released.next_consumer_epoch);
+
+    artifact_command.previous = artifact_command.binding;
+    artifact_command.binding.epoch += 1;
+    artifact_command.binding.effect_protocol = 16;
+    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_catalog = artifact_command }, .{ .term = 2, .index = 7 });
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, Fetch.run(&db, request));
+    {
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        const active = (try @import("artifact_publication.zig").authority(&txn)).?;
+        try @import("artifact_producer_obligations.zig").advanceBaseline(alloc, &txn, active, "", "", true);
+        try txn.commit();
+    }
+    try std.testing.expect((try Fetch.run(&db, request)).eligible);
     try db.batch(.{ .merge_checkpoint = checkpoint });
     const typed_path = try std.fmt.allocPrint(alloc, "{s}-typed", .{path});
     defer alloc.free(typed_path);
@@ -634,6 +757,15 @@ test "relational index system native source admission resumes bounded footprint 
     try std.testing.expect(!try footprint.reconcilePage(alloc, db.core.store));
     const cursor = try db.core.store.get(alloc, footprint.scan_key);
     defer alloc.free(cursor);
+    // A maintenance pass sharing a cooperative executor must return to the
+    // foreground writer without advancing the scan or releasing its gate.
+    {
+        var writer = try db.core.store.beginWriteTxn();
+        defer writer.abort();
+        try std.testing.expect(!try footprint.reconcilePage(alloc, db.core.store));
+        try std.testing.expect(try db.core.store.tryBeginWriteTxn() == null);
+        try std.testing.expectEqualSlices(u8, cursor, try writer.get(footprint.scan_key));
+    }
     db.close();
     db = try DB.open(alloc, path, options);
     const reopened_cursor = try db.core.store.get(alloc, footprint.scan_key);
@@ -758,6 +890,24 @@ fn sourceStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellation
     };
     const retained = try @import("../retained_effects.zig").load(&txn);
     if (retained) |value| if (!std.mem.eql(u8, &value.namespace, &scope.namespace())) return error.OnlineSourceScopeChanged;
+    const preserve_dag = if (progress) |current| dag: {
+        const enrollment = current.dag_enrollment orelse break :dag false;
+        if (current.phase == .released) break :dag false;
+        if (current.dag_handoff_seal == null)
+            try source.requireDagEnrollment(alloc, &txn, scope, enrollment, .materialized);
+        break :dag true;
+    } else false;
+    const transferable_graph = graph: {
+        if (scope.authority != .raft or scope.fence.role != .merge_source) break :graph false;
+        const inventory = @import("artifact_inventory.zig");
+        if (progress) |current| {
+            const observed = try inventory.status(alloc, &txn, scope.namespace());
+            const binding = observed.ordered orelse break :graph false;
+            if (!observed.ready or !binding.supportsProducerWitnesses() or !std.meta.eql(current.artifact_catalog, observed.ordered))
+                break :graph false;
+        }
+        break :graph try graphCatalogTransferable(alloc, try inventory.catalogs(&txn), preserve_dag);
+    };
     const response: wire.SourceStatus = .{
         .scope = scope,
         .certificate = if (progress != null and progress.?.phase != .released) progress.?.published_certificate orelse certificate else null,
@@ -767,8 +917,11 @@ fn sourceStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellation
         .retained_reclaimable = if (retained) |value| value.reclaimableThrough() else 0,
         .fence = try topology.current(&txn),
         .next_epoch = try topology.nextEpoch(&txn),
-        .drained = !try @import("../transactions.zig").TxnManager.hasTopologySensitiveTransactionsInView(alloc, &txn),
-        .row_derived_indexes = try rowDerivedTransferIndexesAssumeApply(db, alloc, scope.authority == .raft),
+        .drained = !if (preserve_dag)
+            try @import("../transactions.zig").TxnManager.hasRelationLifetimeDebtInView(alloc, &txn)
+        else
+            try @import("../transactions.zig").TxnManager.hasTopologySensitiveTransactionsInView(alloc, &txn),
+        .row_derived_indexes = try transferIndexesAssumeApply(db, alloc, scope.authority == .raft, transferable_graph, preserve_dag),
     };
     try cancellation.check();
     return std.json.Stringify.valueAlloc(alloc, response, .{});
@@ -812,6 +965,927 @@ pub fn requireAdmissibleSourceAtCommitAssumeApply(db: *DB, alloc: Allocator) !vo
 }
 
 fn rowDerivedTransferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: bool) !bool {
+    return transferIndexesAssumeApply(db, alloc, coordinated, false, false);
+}
+
+const GraphFootprintProof = struct {
+    binding: @import("artifact_inventory.zig").Binding,
+    epoch: u64,
+    dag_enrollment: ?@import("artifact_inventory.zig").DagMergeEnrollment,
+};
+
+fn discoverDagEnrollment(alloc: Allocator, txn: anytype, namespace: @import("doc_identity_namespace.zig").Namespace, scope: source.Scope) !?@import("artifact_inventory.zig").DagMergeEnrollment {
+    return @import("artifact_inventory.zig").dagMergeEnrollment(alloc, txn, @import("online_source_contract.zig").namespaceBytes(namespace), scope, .materialized) catch |err| switch (err) {
+        // The catalog treats a negative eligibility answer as terminal.
+        // Keep the intent queued while an activation or local repair progresses.
+        error.GraphConstraintBusy,
+        error.GraphConstraintNotReady,
+        error.ArtifactCatalogDrift,
+        => error.StorageReadTemporarilyUnavailable,
+        error.GraphConstraintOwnerChanged,
+        error.GraphConstraintRevisionChanged,
+        error.InvalidArtifactCatalogCommand,
+        => null,
+        else => return err,
+    };
+}
+
+fn graphFootprintProof(db: *DB, alloc: Allocator, scope: source.Scope, cancellation: types.CancellationToken) !?GraphFootprintProof {
+    const footprint = @import("../artifact_footprint.zig");
+    const inventory = @import("artifact_inventory.zig");
+    var read = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+    defer read.abort();
+    const dag_enrollment = try discoverDagEnrollment(alloc, &read, db.core.identity_namespace, scope);
+    if (dag_enrollment == null and try inventory.requiresDagCohort(alloc, &read)) return null;
+    const catalogs = try inventory.catalogs(&read);
+    if (!try graphCatalogTransferable(alloc, catalogs, dag_enrollment != null)) return null;
+    const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
+    const observed = try inventory.status(alloc, &read, namespace);
+    // A first transfer may order the binding together with source admission.
+    // The metadata plan and the ordered command carry this exact inventory.
+    const binding = (try inventory.desiredCommand(alloc, &read, namespace, catalogs, observed, 14)).binding;
+    if (!binding.supportsProducerWitnesses()) return null;
+    var plan = try @import("online_graph_artifacts.zig").Plan.init(alloc, catalogs, binding, catalogs, binding);
+    defer plan.deinit();
+    const keys = @import("../internal_keys.zig");
+    var cursor = try read.openPhysicalKeyCursorAdapter();
+    defer cursor.close();
+    var entry = try cursor.seekAtOrAfter(&.{keys.user_namespace});
+    while (entry) |item| : (entry = try cursor.next()) {
+        try cancellation.check();
+        if (!keys.isInternalUserKey(item.key)) break;
+        if (footprint.classify(item.key) != .graph) continue;
+        const value = try read.get(item.key);
+        plan.validateSource(alloc, item.key, value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        const limits = @import("source_artifact_batch.zig");
+        if (item.key.len > limits.max_key_bytes or value.len +| item.key.len +| 12 > limits.max_bytes) return null;
+    }
+    const facts = try footprint.load(&read);
+    return .{ .binding = binding, .epoch = facts.epochs[@backingInt(footprint.Family.graph)], .dag_enrollment = dag_enrollment };
+}
+
+test "relational index system online merge proves active graph footprint against the ordered catalog" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/active-graph", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try DB.open(a, path, .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .primary_backend = .{ .lsm = .{} },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.setSchemaJson(a, "{}");
+    try db.updateRange(.{ .start = "a", .end = "m" });
+    try db.addIndex(.{ .name = "graph", .kind = .graph, .config_json = "{}" });
+    try db.batch(.{
+        .writes = &.{.{ .key = "doc", .value = "{}" }},
+        .graph_writes = &.{.{ .index_name = "graph", .source = "doc", .target = "neighbor", .edge_type = "links" }},
+    });
+    const request: wire.Request = .{ .scope = .{
+        .fence = .{ .admission_epoch = 0, .attempt = 0, .transition_id = 7, .owner_group_id = 2, .peer_group_id = 3, .role = .merge_source, .namespace = db.core.identity_namespace, .catalog_digest = @splat(0) },
+        .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 },
+        .consumer_epoch = 0,
+        .copy_attempt = .{},
+    }, .operation = .{ .admission = .donor } };
+    const Fetch = struct {
+        fn eligible(owner: *DB, input: wire.Request) !bool {
+            const raw = try executeJson(owner, a, input, .none);
+            defer a.free(raw);
+            const parsed = try std.json.parseFromSlice(wire.AdmissionFacts, a, raw, .{});
+            defer parsed.deinit();
+            return parsed.value.eligible;
+        }
+    };
+    try std.testing.expect(try Fetch.eligible(&db, request));
+    var command = try db.artifactInventoryCommand(a);
+    defer command.catalogs.deinit(a);
+    try std.testing.expect(command.binding.supportsProducerWitnesses());
+    try @import("artifact_reconcile.zig").validateDesired(a, command);
+    try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_catalog = command }, .{ .term = 1, .index = 1 });
+    try std.testing.expect(try Fetch.eligible(&db, request));
+
+    const keys = @import("../internal_keys.zig");
+    const unbound = try keys.graphEdgeArtifactKeyAlloc(a, "doc", "retired", "links", "neighbor");
+    defer a.free(unbound);
+    try db.core.store.put(unbound, "a graph key outside the ordered catalog");
+    try std.testing.expect(!try Fetch.eligible(&db, request));
+    try db.core.store.delete(unbound);
+    try std.testing.expect(try Fetch.eligible(&db, request));
+}
+
+test "relational index system online merge verifies a DAG enrollment on both roots" {
+    try testDagMergeEnrollment(false);
+    try testDagMergeEnrollment(true);
+}
+
+fn testDagMergeEnrollment(third_shard: bool) !void {
+    const a = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    const authority = @import("../../graph/dag_authority.zig");
+    const publication = @import("artifact_publication.zig");
+    const doc_identity = @import("doc_identity.zig");
+    const contract = @import("online_source_contract.zig");
+    const physical = @import("catalog/index_manager.zig");
+    const Namespace = @import("doc_identity_namespace.zig").Namespace;
+    const donor_ns: Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 };
+    const receiver_ns: Namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 };
+    const receiver = contract.namespaceBytes(receiver_ns);
+    const third: Namespace = .{ .table_id = receiver_ns.table_id, .shard_id = 4, .range_id = 14 };
+    const authority_namespace = if (third_shard) contract.namespaceBytes(third) else receiver;
+    const scope: contract.Scope = .{
+        .fence = .{ .transition_id = 11, .attempt = 0, .admission_epoch = 0, .owner_group_id = 2, .peer_group_id = 3, .role = .merge_source, .namespace = donor_ns, .catalog_digest = @splat(0) },
+        .receiver_namespace = receiver_ns,
+        .consumer_epoch = 0,
+        .copy_attempt = .{},
+    };
+    const fence: authority.SourceFence = .{ .activation = @splat(7), .snapshot = @splat(8) };
+    const Enroll = struct {
+        fn root(db: *DB, namespace: Namespace, generation: u64, remote: ?[24]u8) !void {
+            const encoded_ns = contract.namespaceBytes(namespace);
+            const config = "{\"edge_types\":[{\"name\":\"parents\",\"topology\":\"dag\",\"field\":\"parents\"}]}";
+            const indexes = try physical.catalogWithGraphDeclaration(a, "", .{ .name = "g", .config_json = config, .kind = .graph, .coverage_generation = generation });
+            defer a.free(indexes);
+            var txn = try db.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            try doc_identity.writeNamespaceTxn(&txn, namespace);
+            try txn.put(inventory.index_key, indexes);
+            const value: publication.LocalDagBinding = .{ .table_identity = @splat(1), .edge_types = &.{"parents"}, .fields = &.{.{ .edge_type = "parents", .field_name = "parents" }}, .authority_namespace = remote };
+            if (remote != null) {
+                try fence.acquire(&txn);
+                try value.stageRemoteSource(a, &txn, encoded_ns, "g", generation, fence);
+                try fence.release(&txn);
+            } else {
+                const id = try authority.domain(value.table_identity, generation, "g", "parents");
+                try authority.Storage.create(&txn, id, 1);
+                try authority.Storage.activateNewIncarnation(&txn, id, 1);
+                try value.stage(a, &txn, .{
+                    .producer_kind = .graph,
+                    .namespace = encoded_ns,
+                    .authority_epoch = 1,
+                    .catalog_digest = @splat(1),
+                    .producer_name = "g",
+                    .producer_generation = generation,
+                    .sources = &.{},
+                    .mutations = &.{},
+                    .publication_digest = @splat(0),
+                });
+            }
+            const observed = try inventory.status(a, &txn, encoded_ns);
+            const command = try inventory.desiredCommand(a, &txn, encoded_ns, try inventory.catalogs(&txn), observed, 16);
+            try inventory.stageOrdered(a, &txn, command, 1);
+            try txn.commit();
+        }
+
+        fn evidence(db: *DB, namespace: Namespace, attempt: contract.Scope) !?inventory.DagMergeEnrollment {
+            var txn = try db.core.store.beginReadTxn();
+            defer txn.abort();
+            return inventory.dagMergeEnrollment(a, &txn, contract.namespaceBytes(namespace), attempt, .materialized);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const donor_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-donor", .{tmp.sub_path});
+    defer a.free(donor_path);
+    const receiver_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-receiver", .{tmp.sub_path});
+    defer a.free(receiver_path);
+    const other_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-stale", .{tmp.sub_path});
+    defer a.free(other_path);
+    var donor = try DB.open(a, donor_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer donor.close();
+    var survivor = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer survivor.close();
+    var stale = try DB.open(a, other_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer stale.close();
+    try donor.setSchemaJson(a, "{}");
+    try Enroll.root(&survivor, receiver_ns, 5, if (third_shard) authority_namespace else null);
+    try Enroll.root(&donor, donor_ns, 5, authority_namespace);
+    try Enroll.root(&stale, donor_ns, 4, receiver);
+
+    const proof = (try Enroll.evidence(&survivor, receiver_ns, scope)).?;
+    try std.testing.expect(proof.survives(donor_ns, receiver_ns));
+    try std.testing.expectEqual(authority_namespace, proof.authority_namespace);
+    try std.testing.expectEqualDeep(@as(?inventory.DagMergeEnrollment, proof), try Enroll.evidence(&donor, donor_ns, scope));
+    try std.testing.expect(!std.meta.eql(proof, (try Enroll.evidence(&stale, donor_ns, scope)).?));
+    var reverse = scope;
+    reverse.fence.namespace = receiver_ns;
+    reverse.fence.owner_group_id = 3;
+    reverse.fence.peer_group_id = 2;
+    reverse.receiver_namespace = donor_ns;
+    const reversed = (try Enroll.evidence(&survivor, receiver_ns, reverse)).?;
+    try std.testing.expectEqual(authority_namespace, reversed.authority_namespace);
+    try std.testing.expectEqual(third_shard, reversed.survives(receiver_ns, donor_ns));
+    try std.testing.expect(reversed.matchesMerge(receiver_ns, donor_ns));
+    try std.testing.expect(!std.meta.eql(proof, reversed));
+    try std.testing.expectEqualDeep(@as(?inventory.DagMergeEnrollment, reversed), try Enroll.evidence(&donor, donor_ns, reverse));
+    var old_identity = receiver_ns;
+    old_identity.range_id += 1;
+    try std.testing.expectEqual(third_shard, reversed.matchesMerge(old_identity, donor_ns));
+
+    var next = scope;
+    next.fence.transition_id += 1;
+    try std.testing.expect(!std.meta.eql(proof, (try Enroll.evidence(&survivor, receiver_ns, next)).?));
+
+    const portable = @import("../portable_backup.zig");
+    var sink = std.Io.Writer.Discarding.init(&.{});
+    try std.testing.expectError(error.CoordinatedConstraintPortableBackupUnsupported, portable.exportPortableToWriterWithOptions(a, donor.core.store, &sink.writer, .{}));
+
+    var admitted = scope;
+    admitted.fence.catalog_digest = @splat(0);
+    admitted.fence.admission_epoch = 1;
+    admitted.fence.attempt = 1;
+    admitted.consumer_epoch = 1;
+    admitted.copy_attempt = .{ .donor_term = 1, .sequence = 1 };
+    const binding = blk: {
+        var txn = try donor.core.store.beginReadTxn();
+        defer txn.abort();
+        const catalog = try topology.catalogForFence(&txn, admitted.fence);
+        std.crypto.hash.Blake3.hash(catalog, &admitted.fence.catalog_digest, .{});
+        break :blk (try inventory.status(a, &txn, admitted.namespace())).ordered.?;
+    };
+    const command: source.Command = .{ .admit = .{ .scope = admitted, .artifact_catalog = binding, .dag_enrollment = proof } };
+    {
+        var txn = try donor.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        var forged = command;
+        forged.admit.dag_enrollment.?.digest[0] ^= 1;
+        try std.testing.expectError(error.OnlineSourceScopeChanged, source.stage(&txn, forged, 8));
+        try source.stage(&txn, command, 8);
+        try txn.commit();
+    }
+    {
+        var txn = try donor.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try source.stage(&txn, command, 8);
+        var unbound = command;
+        unbound.admit.dag_enrollment = null;
+        try std.testing.expectError(error.OnlineSourceScopeChanged, source.stage(&txn, unbound, 8));
+        try txn.commit();
+    }
+    try std.testing.expectEqualDeep(@as(?inventory.DagMergeEnrollment, proof), (try donor.onlineSourceStatus(admitted)).dag_enrollment);
+
+    var certificate: ?@import("../source_snapshot.zig").Certificate = null;
+    const progress = try donor.onlineSourceStatus(admitted);
+    try portable.exportPortableToWriterWithOptions(a, donor.core.store, &sink.writer, .{
+        .source_copy = .{ .scope = admitted, .applied_index = 8, .retained_start = progress.start },
+        .source_certificate = .{ .cut = .{ .namespace = donor_ns, .applied_index = 8, .retained_start = progress.start }, .output = &certificate },
+    });
+    try std.testing.expect(certificate != null);
+    const page_source: pages.Source = .{
+        .namespace = donor_ns,
+        .pin_digest = try certificate.?.digest(),
+        .applied_index = 8,
+        .retention = .{ .epoch = admitted.consumer_epoch, .after_sequence = progress.start },
+        .artifact_catalog = binding,
+        .dag_enrollment = proof,
+    };
+    const receiving: pages.Progress = .{
+        .version = 2,
+        .transition_id = admitted.fence.transition_id,
+        .donor_group_id = admitted.fence.owner_group_id,
+        .receiver_group_id = admitted.fence.peer_group_id,
+        .receiver_namespace = receiver_ns,
+        .attempt = admitted.copy_attempt,
+        .source = page_source,
+    };
+    var finalize: types.MergeReplicationCheckpoint = .{
+        .kind = .finalize,
+        .transition_id = receiving.transition_id,
+        .donor_group_id = receiving.donor_group_id,
+        .receiver_group_id = receiving.receiver_group_id,
+        .receiver_base_start = "m",
+        .receiver_base_end = "",
+        .merged_start = "",
+        .merged_end = "",
+        .copy_attempt = receiving.attempt,
+    };
+    const encoded = try pages.encode(a, receiving);
+    defer a.free(encoded);
+    var decoded = try pages.decode(a, encoded);
+    defer decoded.deinit();
+    try std.testing.expect(page_source.eql(decoded.value.source));
+    {
+        var txn = try survivor.core.store.beginReadTxn();
+        defer txn.abort();
+        try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized);
+        var forged_source = page_source;
+        forged_source.dag_enrollment.?.digest[0] ^= 1;
+        try std.testing.expectError(error.OnlineSourceScopeChanged, forged_source.requireDagReceiver(a, &txn, receiving.transition_id, receiver_ns, .materialized));
+    }
+    {
+        var txn = try survivor.core.store.beginWriteTxn();
+        defer txn.abort();
+        // A follower can have the ordered DAG bindings before its local
+        // resolver catalog has been aligned with the committed inventory.
+        try txn.put(inventory.resolver_key, "[ ]");
+        try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .ordered);
+        try std.testing.expectError(error.ArtifactCatalogDrift, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized));
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, discoverDagEnrollment(a, &txn, receiver_ns, scope));
+    }
+
+    const held: authority.SourceFence = .{ .activation = @splat(12), .snapshot = @splat(13) };
+    {
+        var txn = try survivor.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try held.acquire(&txn);
+        try txn.commit();
+    }
+    try std.testing.expectError(error.GraphConstraintBusy, Enroll.evidence(&survivor, receiver_ns, scope));
+    var txn = try survivor.core.store.beginReadTxn();
+    defer txn.abort();
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, discoverDagEnrollment(a, &txn, receiver_ns, scope));
+    try std.testing.expectError(error.OnlineSourceScopeChanged, pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized));
+    finalize.copy_attempt.sequence -= 1;
+    try pages.requireDagCheckpoint(a, &txn, finalize, decoded.value, receiver_ns, .materialized);
+}
+
+test "relational index system DAG authority handoff resumes on reopened LSM roots" {
+    const a = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    const apply = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered;
+    const authority = @import("../../graph/dag_authority.zig");
+    const handoff = authority.AuthorityHandoff;
+    const transactions = @import("../transactions.zig");
+    const source_contract = @import("online_source_contract.zig");
+    const namespaceBytes = source_contract.namespaceBytes;
+    const Namespace = @import("doc_identity_namespace.zig").Namespace;
+    const donor_ns: Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 };
+    const receiver_ns: Namespace = .{ .table_id = 1, .shard_id = 4, .range_id = 5 };
+    const source_ns: Namespace = .{ .table_id = 1, .shard_id = 6, .range_id = 7 };
+    const id = try authority.domain(@splat(1), 1, "network", "links");
+    const versions: authority.Digest = @splat(2);
+    const replacements: []const authority.Contributions.Replacement = &.{.{ .owner = @splat(3), .source = "a", .targets = &.{"b"} }};
+    const attempt: authority.Attempt = .{
+        .id = @splat(4),
+        .transaction = @splat(5),
+        .candidate = authority.Contributions.candidate(versions, replacements),
+    };
+    const cut: handoff.Cut = .{
+        .domain = id,
+        .transition = 12,
+        .donor = namespaceBytes(donor_ns),
+        .receiver = namespaceBytes(receiver_ns),
+        .catalog_incarnation = @splat('6'),
+        .owner_epoch = 3,
+        .revision = 1,
+    };
+    const decision_owner: transactions.ExternalDecisionOwner = .{
+        .metadata_incarnation = cut.catalog_incarnation,
+        .operation_id = @splat(9),
+        .admission_digest = @splat(10),
+        .expires_at_unix_ns = 100,
+    };
+    const foreign_archive_key = authority.TransactionParticipant.accepted_prefix.* ++ attempt.transaction ++ @as(authority.Digest, @splat(0x01));
+    const Clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    const Enroll = struct {
+        fn seed(txn: anytype, namespace: Namespace, donor: [24]u8) !authority.Digest {
+            const config = "{\"edge_types\":[{\"name\":\"links\",\"topology\":\"dag\",\"field\":\"neighbors\"}]}";
+            const indexes = try @import("catalog/index_manager.zig").catalogWithGraphDeclaration(a, "", .{
+                .name = "network",
+                .kind = .graph,
+                .config_json = config,
+                .coverage_generation = 1,
+            });
+            defer a.free(indexes);
+            const encoded = namespaceBytes(namespace);
+            try @import("doc_identity.zig").writeNamespaceTxn(txn, namespace);
+            try txn.put(inventory.index_key, indexes);
+            const fence: authority.SourceFence = .{ .activation = @splat(7), .snapshot = @splat(8) };
+            const local_authority = std.meta.eql(encoded, donor);
+            const binding: @import("artifact_publication.zig").LocalDagBinding = .{
+                .table_identity = @splat(1),
+                .edge_types = &.{"links"},
+                .fields = &.{.{ .edge_type = "links", .field_name = "neighbors" }},
+                .authority_namespace = if (local_authority) null else donor,
+            };
+            if (local_authority) {
+                try binding.stage(a, txn, .{
+                    .producer_kind = .graph,
+                    .namespace = encoded,
+                    .authority_epoch = 1,
+                    .catalog_digest = @splat(1),
+                    .producer_name = "network",
+                    .producer_generation = 1,
+                    .sources = &.{},
+                    .mutations = &.{},
+                    .publication_digest = @splat(0),
+                });
+            } else {
+                try fence.acquire(txn);
+                try binding.stageRemoteSource(a, txn, encoded, "network", 1, fence);
+                try fence.release(txn);
+            }
+            const observed = try inventory.status(a, txn, encoded);
+            const command = try inventory.desiredCommand(a, txn, encoded, try inventory.catalogs(txn), observed, 16);
+            try inventory.stageOrdered(a, txn, command, 1);
+            return command.binding.semantic_digest;
+        }
+
+        fn check(txn: anytype, namespace: Namespace, domain: authority.Digest, owner: [24]u8) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            const encoded = namespaceBytes(namespace);
+            const domains = try inventory.boundDagDomains(scratch, txn, encoded);
+            try std.testing.expectEqualDeep(@as([]const inventory.BoundDagDomain, &.{.{ .id = domain, .authority_namespace = owner }}), domains);
+            const effects = @import("dag_graph_effects.zig");
+            var fields: effects.FieldPreimages = .empty;
+            try fields.put(scratch, try @import("../internal_keys.zig").documentKeyAlloc(scratch, "sample"), null);
+            var budget: authority.validation_kernel.Budget = .{ .clock = .{ .context = txn, .now = Clock.now } };
+            const changes = try effects.withFieldChanges(scratch, txn, encoded, &fields, &.{}, .legacy_projection, &budget);
+            try std.testing.expectEqual(1, changes.len);
+            try std.testing.expectEqual(domain, changes[0].domain);
+            try std.testing.expectEqual(owner, changes[0].authority_namespace.?);
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-frozen-source", .{tmp.sub_path});
+    defer a.free(source_path);
+    const receiver_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-incoming", .{tmp.sub_path});
+    defer a.free(receiver_path);
+    const Unrelated = struct {
+        const count = 130;
+        fn key(ordinal: usize) [authority.TransactionParticipant.accepted_prefix.len + 48]u8 {
+            var transaction: [16]u8 = @splat(2);
+            transaction[15] = @intCast(ordinal);
+            return authority.TransactionParticipant.accepted_prefix.* ++ transaction ++ @as(authority.Digest, @splat(2));
+        }
+    };
+    var skipped_key: [authority.TransactionParticipant.accepted_prefix.len + 48]u8 = undefined;
+    var skipped_digest: authority.Digest = undefined;
+    var donor_scope: source_contract.Scope = undefined;
+    var donor_seal_receipt: authority.Digest = undefined;
+    {
+        var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+        defer donor.close();
+        try donor.setSchemaJson(a, "{}");
+        const owner = try donor.relationalTopologyIdentity();
+        const scope: source_contract.Scope = .{
+            .fence = .{ .admission_epoch = owner.next_epoch, .transition_id = cut.transition, .attempt = 1, .peer_group_id = receiver_ns.shard_id, .owner_group_id = donor_ns.shard_id, .role = .merge_source, .namespace = donor_ns, .catalog_digest = owner.catalog_digest },
+            .receiver_namespace = receiver_ns,
+            .consumer_epoch = 1,
+            .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+        };
+        donor_scope = scope;
+        var manager = try transactions.TxnManager.init(a, donor.core.store);
+        defer manager.deinit();
+        const extra: transactions.MutationExtraBatch = .{ .external_decision_owner = decision_owner };
+        try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(attempt.transaction, 10, 1, &.{"self"}, true, true, extra);
+        try manager.writeIntentsExtraBatch(attempt.transaction, &.{}, &.{}, extra);
+        try manager.activateExternalDecision(attempt.transaction, decision_owner, extra);
+        _ = try manager.resolveIntentsWithExtraBatch(attempt.transaction, .committed, 20, .{ .external_decision_owner = decision_owner });
+        try manager.markParticipantsResolvedExtraBatch(attempt.transaction, &.{"self"}, extra);
+        var write = try donor.core.store.beginWriteTxn();
+        errdefer write.abort();
+        try authority.Storage.create(&write, id, cut.owner_epoch);
+        try authority.Storage.activateNewIncarnation(&write, id, cut.owner_epoch);
+        const token = (try authority.Storage.begin(&write, id, cut.owner_epoch, 0, attempt)).reserved;
+        var budget: authority.validation_kernel.Budget = .{ .clock = .{ .context = &write, .now = Clock.now } };
+        var witness: authority.validation_kernel.Witness = .{};
+        try authority.TransactionParticipant.prepare(a, &write, token, versions, replacements, &budget, &witness);
+        _ = try authority.TransactionParticipant.resolveRetainingVote(a, &write, id, cut.owner_epoch, attempt, .accepted);
+        try write.put(&foreign_archive_key, "other domain");
+        for (0..Unrelated.count) |ordinal| try write.put(&Unrelated.key(ordinal), "other domain");
+        _ = try Enroll.seed(&write, donor_ns, cut.donor);
+        try write.commit();
+    }
+    {
+        var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+        defer donor.close();
+        const projection = donor.core.index_manager.graphIndex("network") orelse return error.TestUnexpectedResult;
+        try projection.index.addEdge("a", "b", "links", 1, 1, 1, "{}");
+        const scope = donor_scope;
+        var write = try donor.core.store.beginWriteTxn();
+        errdefer write.abort();
+        const donor_catalog = (try inventory.status(a, &write, cut.donor)).ordered.?;
+        try source.stage(&write, .{ .admit = .{ .scope = scope, .artifact_catalog = donor_catalog } }, 1);
+        try source.stagePinned(&write, scope, @splat(12));
+        try source.stageCertificate(&write, scope, .{
+            .cut = .{ .namespace = donor_ns, .applied_index = 1, .retained_start = 0 },
+            .objects = 1,
+            .content_bytes = 64,
+            .schema_manifest_digest = @splat(13),
+            .ordered_content_digest = @splat(14),
+            .provenance_required = true,
+        });
+        try topology.stageBegin(&write, scope.fence);
+        const final_cut_digest = source_contract.finalCutDigest(scope, 0, 2);
+        const seal: source_contract.SealDagHandoff = .{ .scope = scope, .final_cut_digest = final_cut_digest, .cuts = &.{cut} };
+        try std.testing.expectError(error.SourceSnapshotCutMismatch, source.stage(&write, .{ .seal_dag_handoff = seal }, 3));
+        try source.stage(&write, .{ .final_fence = .{ .scope = scope, .expected_sequence = 0 } }, 2);
+        try write.commit();
+
+        var stale = cut;
+        stale.revision += 1;
+        var changed = seal;
+        changed.cuts = &.{stale};
+        try std.testing.expectError(error.GraphConstraintRevisionChanged, apply(&donor, .{ .online_source = .{ .seal_dag_handoff = changed } }, .{ .term = 1, .index = 3 }));
+        changed = seal;
+        changed.final_cut_digest[0] ^= 1;
+        try std.testing.expectError(error.SourceSnapshotCutMismatch, apply(&donor, .{ .online_source = .{ .seal_dag_handoff = changed } }, .{ .term = 1, .index = 3 }));
+        const request: types.BatchRequest = .{ .online_source = .{ .seal_dag_handoff = seal } };
+        try apply(&donor, request, .{ .term = 1, .index = 3 });
+        try apply(&donor, request, .{ .term = 1, .index = 4 });
+        donor_seal_receipt = try seal.receipt();
+        try std.testing.expectEqual(donor_seal_receipt, (try donor.onlineSourceStatus(scope)).dag_handoff_seal.?);
+        changed = seal;
+        changed.cuts = &.{stale};
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, apply(&donor, .{ .online_source = .{ .seal_dag_handoff = changed } }, .{ .term = 1, .index = 5 }));
+
+        const plan_json = try executeJson(&donor, a, .{ .scope = scope, .operation = .{ .dag_handoff_plan = .{
+            .catalog_incarnation = cut.catalog_incarnation,
+            .final_cut_digest = final_cut_digest,
+        } } }, .none);
+        defer a.free(plan_json);
+        const plan = try std.json.parseFromSlice(source.DagHandoffPlan, a, plan_json, .{});
+        defer plan.deinit();
+        try std.testing.expect(plan.value.sealed);
+        try std.testing.expectEqualDeep(seal, plan.value.seal);
+        try std.testing.expectEqual(@as(u64, 0), plan.value.domains[0].step);
+        const scan_json = try executeJson(&donor, a, .{ .scope = scope, .operation = .{ .dag_handoff_scan = .{ .seal = seal, .domain_index = 0 } } }, .none);
+        defer a.free(scan_json);
+        const scan = try std.json.parseFromSlice(source_contract.DagHandoffManifestScan, a, scan_json, .{});
+        defer scan.deinit();
+        try std.testing.expectEqual(@as(u64, 0), scan.value.progress.hashed.rows);
+        const skip = scan.value.progress.next.?;
+        @memcpy(&skipped_key, skip.after);
+        skipped_digest = skip.digest;
+        try apply(&donor, .{ .online_source = .{ .scan_dag_handoff_manifest = scan.value } }, .{ .term = 1, .index = 5 });
+        try apply(&donor, .{ .online_source = .{ .scan_dag_handoff_manifest = scan.value } }, .{ .term = 1, .index = 6 });
+    }
+
+    var donor = try DB.open(a, source_path, .{ .identity_namespace = donor_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer donor.close();
+    try std.testing.expectEqual(donor_seal_receipt, (try donor.onlineSourceStatus(donor_scope)).dag_handoff_seal.?);
+    const edges = try donor.getEdges(a, "network", "a", "links", .out);
+    defer @import("../../graph/graph.zig").GraphIndex.freeEdges(a, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqualStrings("b", edges[0].target);
+    {
+        var scan = try donor.core.store.beginReadTxn();
+        defer scan.abort();
+        try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireActive(&scan, id));
+        try std.testing.expectError(error.GraphConstraintOwnerChanged, handoff.requireSealedProjection(&scan, id, cut.donor, cut.transition + 1, receiver_ns.shard_id));
+    }
+    const completed_manifest = blk: {
+        const scope = donor_scope;
+        const progress = try donor.onlineSourceStatus(scope);
+        const seal: source_contract.SealDagHandoff = .{ .scope = scope, .final_cut_digest = progress.cut_digest, .cuts = &.{cut} };
+        const request: wire.Request = .{ .scope = scope, .operation = .{ .dag_handoff_plan = .{
+            .catalog_incarnation = cut.catalog_incarnation,
+            .final_cut_digest = progress.cut_digest,
+        } } };
+        const scan_json = try executeJson(&donor, a, .{ .scope = scope, .operation = .{ .dag_handoff_scan = .{ .seal = seal, .domain_index = 0 } } }, .none);
+        defer a.free(scan_json);
+        const scan = try std.json.parseFromSlice(source_contract.DagHandoffManifestScan, a, scan_json, .{});
+        defer scan.deinit();
+        try std.testing.expectEqual(@as(u64, 2), scan.value.progress.step);
+        try std.testing.expectEqual(@as(u64, 5), scan.value.progress.hashed.rows);
+        try std.testing.expect(scan.value.progress.next == null);
+        try apply(&donor, .{ .online_source = .{ .scan_dag_handoff_manifest = scan.value } }, .{ .term = 1, .index = 7 });
+        const plan_json = try executeJson(&donor, a, request, .none);
+        defer a.free(plan_json);
+        const plan = try std.json.parseFromSlice(source.DagHandoffPlan, a, plan_json, .{});
+        defer plan.deinit();
+        var cleanup = try donor.core.store.beginWriteTxn();
+        errdefer cleanup.abort();
+        for (0..Unrelated.count) |ordinal| try cleanup.delete(&Unrelated.key(ordinal));
+        try cleanup.commit();
+        break :blk plan.value.domains[0].manifest.?;
+    };
+    var before_cleanup = blk: {
+        var scan = try donor.core.store.beginReadTxn();
+        defer scan.abort();
+        const page = try handoff.readPage(a, &scan, cut, null, .{ .scanned = 1, .bytes = 4096 });
+        break :blk page;
+    };
+    defer before_cleanup.deinit();
+    try std.testing.expectEqual(@as(usize, 0), before_cleanup.rows.len);
+    try std.testing.expectEqualSlices(u8, &foreign_archive_key, before_cleanup.next.?.after);
+    {
+        var manager = try transactions.TxnManager.init(a, donor.core.store);
+        defer manager.deinit();
+        try std.testing.expect(try manager.cleanupTransactionMetadataIfEligible(attempt.transaction, 101, 101));
+    }
+    var read = try donor.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectError(error.NotFound, read.get(&foreign_archive_key));
+    var vote_scratch = std.heap.ArenaAllocator.init(a);
+    defer vote_scratch.deinit();
+    try std.testing.expect((try authority.TransactionParticipant.readAcceptedVote(vote_scratch.allocator(), &read, attempt.transaction, id)) != null);
+    const donor_receipt = try authority.Storage.requireAccepted(&read, id, 0, attempt);
+    var complete = try handoff.readPage(a, &read, cut, null, .{ .scanned = 16, .bytes = 4096 });
+    defer complete.deinit();
+    try std.testing.expect(complete.next == null);
+    try std.testing.expectEqual(5, complete.rows.len);
+    var resumed = try handoff.readPage(a, &read, cut, before_cleanup.next.?, .{ .scanned = 16, .bytes = 4096 });
+    defer resumed.deinit();
+    try std.testing.expect(resumed.next == null);
+    var export_request: wire.Request = .{
+        .scope = donor_scope,
+        .operation = .{ .dag_handoff_export = .{
+            .seal = .{ .scope = donor_scope, .final_cut_digest = (try donor.onlineSourceStatus(donor_scope)).cut_digest, .cuts = &.{cut} },
+            .domain_index = 0,
+            .offset = .{ .page = null },
+            .max_bytes_per_reply = 4096,
+        } },
+    };
+    {
+        const reply = try executeJson(&donor, a, export_request, .none);
+        defer a.free(reply);
+        const page = try std.json.parseFromSlice(wire.DagHandoffExport.Page, a, reply, .{});
+        defer page.deinit();
+        try std.testing.expectEqualDeep(complete.activation_certificate, page.value.activation_certificate);
+        try std.testing.expectEqualDeep(complete.rows, page.value.rows);
+        try std.testing.expect(page.value.next == null and page.value.oversized == null);
+    }
+    export_request.operation.dag_handoff_export.max_bytes_per_reply = 16;
+    {
+        const reply = try executeJson(&donor, a, export_request, .none);
+        defer a.free(reply);
+        const page = try std.json.parseFromSlice(wire.DagHandoffExport.Page, a, reply, .{});
+        defer page.deinit();
+        const oversized = page.value.oversized orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualDeep(oversized.cursor, page.value.next.?);
+        try std.testing.expectEqual(complete.rows[0].value.len, oversized.value_bytes);
+        try std.testing.expectEqualSlices(u8, complete.rows[0].key, oversized.cursor.after);
+        export_request.operation.dag_handoff_export.offset = .{ .row = .{ .cursor = oversized.cursor, .offset = 16 } };
+        const response = try executeJson(&donor, a, export_request, .none);
+        defer a.free(response);
+        const chunk = try std.json.parseFromSlice([]const u8, a, response, .{});
+        defer chunk.deinit();
+        try std.testing.expectEqualSlices(u8, complete.rows[0].value[16..32], chunk.value);
+        export_request.operation.dag_handoff_export.offset.row.cursor.digest[0] ^= 1;
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, executeJson(&donor, a, export_request, .none));
+    }
+    export_request.operation.dag_handoff_export.offset = .{ .page = null };
+    export_request.operation.dag_handoff_export.seal.final_cut_digest[0] ^= 1;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, executeJson(&donor, a, export_request, .none));
+
+    const initial = try handoff.Progress.start(cut, complete.activation_certificate);
+    const resumed_progress = try (try initial.advance(before_cleanup.rows)).advance(resumed.rows);
+    try std.testing.expectEqualDeep(try initial.advance(complete.rows), resumed_progress);
+    const manifest: handoff.Manifest = .{
+        .cut = cut,
+        .activation_certificate = complete.activation_certificate,
+        .final = try initial.advance(complete.rows),
+    };
+    try std.testing.expectEqualDeep(manifest, completed_manifest);
+    var first = try handoff.readPage(a, &read, cut, null, .{ .scanned = 2, .bytes = 4096 });
+    defer first.deinit();
+    var second = try handoff.readPage(a, &read, cut, first.next.?, .{ .scanned = 16, .bytes = 4096 });
+    defer second.deinit();
+    try std.testing.expect(second.next == null);
+
+    var publication: handoff.Publication = .{ .catalog_semantics = undefined, .manifests = &.{manifest} };
+    const donor_progress = try donor.onlineSourceStatus(donor_scope);
+    const final_cut_digest = donor_progress.cut_digest;
+    var import_request: types.BatchRequest = undefined;
+    var receiver_enrollment: inventory.DagMergeEnrollment = undefined;
+    const first_result = try initial.advance(first.rows);
+    {
+        var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
+        defer receiver.close();
+        {
+            var write = try receiver.core.store.beginWriteTxn();
+            errdefer write.abort();
+            publication.catalog_semantics = try Enroll.seed(&write, receiver_ns, cut.donor);
+            receiver_enrollment = (try inventory.dagMergeEnrollment(a, &write, cut.receiver, donor_scope, .materialized)).?;
+            try std.testing.expectError(error.OnlineSourceScopeChanged, inventory.requireDagReceiverPublication(&write, cut.transition, receiver_enrollment));
+            try write.commit();
+        }
+        import_request = .{ .dag_source_fence = .{
+            .namespace = cut.receiver,
+            .action = .handoff_import,
+            .fence = try publication.fence(),
+            .handoff_import = .{ .publication = publication, .final_cut_digest = final_cut_digest, .step = .begin },
+        } };
+        try std.testing.expectError(error.GraphConstraintNotReady, apply(&receiver, import_request, .{ .term = 1, .index = 1 }));
+        {
+            var write = try receiver.core.store.beginWriteTxn();
+            errdefer write.abort();
+            const merge = @import("merge_state.zig");
+            var state: std.ArrayList(u8) = .empty;
+            defer state.deinit(a);
+            try merge.encode(&state, a, .{
+                .phase = .finalized,
+                .transition_id = cut.transition,
+                .donor_group_id = donor_ns.shard_id,
+                .receiver_group_id = receiver_ns.shard_id,
+                .receiver_base_range = .{ .start = "m", .end = "z" },
+                .merged_range = .{ .start = "a", .end = "z" },
+                .bootstrap_complete = true,
+                .bootstrap_applied_index = donor_progress.applied_index,
+                .copy_attempt = donor_scope.copy_attempt,
+            });
+            try write.put(merge.key, state.items);
+            const progress = try pages.encode(a, .{
+                .version = 2,
+                .transition_id = cut.transition,
+                .donor_group_id = donor_ns.shard_id,
+                .receiver_group_id = receiver_ns.shard_id,
+                .receiver_namespace = receiver_ns,
+                .attempt = donor_scope.copy_attempt,
+                .source = .{
+                    .namespace = donor_ns,
+                    .pin_digest = donor_progress.snapshot_certificate,
+                    .applied_index = donor_progress.admitted_applied_index,
+                    .retention = .{ .epoch = donor_scope.consumer_epoch, .after_sequence = donor_progress.start },
+                    .artifact_catalog = donor_progress.artifact_catalog,
+                },
+                .phase = .complete,
+                .tail_sequence = donor_progress.through_sequence,
+                .final_applied_index = donor_progress.applied_index,
+                .final_cut_digest = final_cut_digest,
+            });
+            defer a.free(progress);
+            try write.put(pages.key, progress);
+            try write.commit();
+        }
+        var wrong_cut = import_request;
+        wrong_cut.dag_source_fence.?.handoff_import.?.final_cut_digest[0] ^= 1;
+        try std.testing.expectError(error.GraphConstraintRevisionChanged, apply(&receiver, wrong_cut, .{ .term = 1, .index = 1 }));
+        try apply(&receiver, import_request, .{ .term = 1, .index = 1 });
+        var skip = import_request;
+        skip.dag_source_fence.?.handoff_import.?.step = .{ .skip = .{
+            .domain_index = 0,
+            .expected = initial,
+            .cursor = .{ .after = &skipped_key, .digest = skipped_digest },
+        } };
+        try apply(&receiver, skip, .{ .term = 1, .index = 2 });
+        try apply(&receiver, skip, .{ .term = 1, .index = 3 });
+        {
+            var checkpoint = try receiver.core.store.beginReadTxn();
+            defer checkpoint.abort();
+            const cursor = (try handoff.Receiver.exportCursor(a, &checkpoint, manifest)).?;
+            defer a.free(cursor.after);
+            try std.testing.expectEqualSlices(u8, &skipped_key, cursor.after);
+            try std.testing.expectEqualDeep(initial, (try handoff.Receiver.status(&checkpoint, manifest)).progress);
+        }
+        const first_row = first.rows[0];
+        var fragment = import_request;
+        fragment.dag_source_fence.?.handoff_import.?.step = .{ .fragment = .{
+            .domain_index = 0,
+            .expected = initial,
+            .chunk = .{ .key = first_row.key, .total = @intCast(first_row.value.len), .offset = 0, .bytes = first_row.value },
+        } };
+        try apply(&receiver, fragment, .{ .term = 1, .index = 4 });
+        try apply(&receiver, fragment, .{ .term = 1, .index = 5 });
+        var page = import_request;
+        page.dag_source_fence.?.handoff_import.?.step = .{ .page = .{ .domain_index = 0, .expected = try initial.advance(first.rows[0..1]), .rows = first.rows[1..] } };
+        try apply(&receiver, page, .{ .term = 1, .index = 6 });
+    }
+
+    const receiver_release: types.BatchRequest = .{ .dag_source_fence = .{
+        .namespace = cut.receiver,
+        .action = .release,
+        .fence = try publication.fence(),
+        .authority_handoff = publication,
+    } };
+    {
+        var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
+        defer receiver.close();
+        const status_query: wire.Request = .{
+            .scope = donor_scope,
+            .operation = .{ .dag_handoff_import_status = .{ .publication = publication, .final_cut_digest = final_cut_digest } },
+        };
+        const raw_status = try executeJson(&receiver, a, status_query, .none);
+        defer a.free(raw_status);
+        const parsed_status = try std.json.parseFromSlice([]const ?handoff.Receiver.Status, a, raw_status, .{});
+        defer parsed_status.deinit();
+        try std.testing.expectEqual(@as(usize, 1), parsed_status.value.len);
+        try std.testing.expectEqualDeep(first_result, parsed_status.value[0].?.progress);
+        try std.testing.expect(!parsed_status.value[0].?.activated);
+        try std.testing.expectError(error.GraphConstraintNotReady, apply(&receiver, receiver_release, .{ .term = 1, .index = 7 }));
+        var page = import_request;
+        page.dag_source_fence.?.handoff_import.?.step = .{ .page = .{ .domain_index = 0, .expected = first_result, .rows = second.rows } };
+        try apply(&receiver, page, .{ .term = 1, .index = 7 });
+        try apply(&receiver, page, .{ .term = 1, .index = 8 });
+        {
+            var pending = try receiver.core.store.beginReadTxn();
+            defer pending.abort();
+            try std.testing.expectEqualDeep(manifest.final, (try handoff.Receiver.status(&pending, manifest)).progress);
+            try std.testing.expectError(error.GraphConstraintNotReady, authority.Storage.requireAccepted(&pending, id, 0, attempt));
+            try Enroll.check(&pending, receiver_ns, id, cut.donor);
+        }
+        try apply(&receiver, receiver_release, .{ .term = 1, .index = 9 });
+        try apply(&receiver, receiver_release, .{ .term = 1, .index = 10 });
+
+        var changed = publication;
+        changed.catalog_semantics[0] ^= 1;
+        var conflicting = receiver_release;
+        conflicting.dag_source_fence.?.authority_handoff = changed;
+        conflicting.dag_source_fence.?.fence = try changed.fence();
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, apply(&receiver, conflicting, .{ .term = 1, .index = 11 }));
+    }
+
+    var receiver = try DB.open(a, receiver_path, .{ .identity_namespace = receiver_ns, .start_index_workers = false, .start_optional_runtimes = false });
+    defer receiver.close();
+    var receiver_read = try receiver.core.store.beginReadTxn();
+    defer receiver_read.abort();
+    try std.testing.expectEqualDeep(donor_receipt, try authority.Storage.requireAccepted(&receiver_read, id, 0, attempt));
+    const state = try authority.Storage.requireActive(&receiver_read, id);
+    try std.testing.expectEqual(try cut.successorEpoch(), state.owner_epoch);
+    try std.testing.expectEqual(cut.revision, state.revision);
+    try Enroll.check(&receiver_read, receiver_ns, id, cut.receiver);
+    try inventory.requireDagReceiverPublication(&receiver_read, cut.transition, receiver_enrollment);
+    var foreign_enrollment = receiver_enrollment;
+    foreign_enrollment.digest[0] ^= 1;
+    try std.testing.expectError(error.OnlineSourceScopeChanged, inventory.requireDagReceiverPublication(&receiver_read, cut.transition, foreign_enrollment));
+    try std.testing.expect((try authority.SourceFence.read(&receiver_read)) == null);
+
+    const other_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/dag-other-producer", .{tmp.sub_path});
+    defer a.free(other_path);
+    const producer_options: @import("antfly_source_root").antfly_sources.physical_db.OpenOptions = .{ .identity_namespace = source_ns, .start_index_workers = false, .start_optional_runtimes = false };
+    var other = try DB.open(a, other_path, producer_options);
+    var other_open = true;
+    defer if (other_open) other.close();
+    {
+        var write = try other.core.store.beginWriteTxn();
+        errdefer write.abort();
+        try std.testing.expectEqual(publication.catalog_semantics, try Enroll.seed(&write, source_ns, cut.donor));
+        try write.commit();
+    }
+    var source_release = receiver_release;
+    source_release.dag_source_fence.?.namespace = namespaceBytes(source_ns);
+    const query: wire.Request = .{ .scope = donor_scope, .operation = .{ .dag_handoff_publication_status = .{
+        .group_id = source_ns.shard_id,
+        .namespace = source_ns,
+        .publication = publication,
+        .final_cut_digest = final_cut_digest,
+    } } };
+    const before = try executeJson(&other, a, query, .none);
+    defer a.free(before);
+    const unbound = try std.json.parseFromSlice(handoff.ProducerStatus, a, before, .{});
+    defer unbound.deinit();
+    try std.testing.expectEqual(.unbound, std.meta.activeTag(unbound.value));
+    try std.testing.expectError(error.GraphConstraintNotReady, apply(&other, source_release, .{ .term = 1, .index = 1 }));
+    var acquire = source_release;
+    acquire.dag_source_fence.?.action = .acquire;
+    try apply(&other, acquire, .{ .term = 1, .index = 1 });
+    other.close();
+    other_open = false;
+    other = try DB.open(a, other_path, producer_options);
+    other_open = true;
+    const fenced = try executeJson(&other, a, query, .none);
+    defer a.free(fenced);
+    const fenced_status = try std.json.parseFromSlice(handoff.ProducerStatus, a, fenced, .{});
+    defer fenced_status.deinit();
+    try std.testing.expectEqual(.fenced, std.meta.activeTag(fenced_status.value));
+    try apply(&other, source_release, .{ .term = 1, .index = 2 });
+    try apply(&other, acquire, .{ .term = 1, .index = 3 });
+    const raw = try executeJson(&other, a, query, .none);
+    defer a.free(raw);
+    const parsed = try std.json.parseFromSlice(handoff.ProducerStatus, a, raw, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(handoff.PublicationReceipt{ .namespace = namespaceBytes(source_ns), .fence = try publication.fence() }, parsed.value.published);
+    var wrong = query;
+    wrong.operation.dag_handoff_publication_status.publication.catalog_semantics[0] ^= 1;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, executeJson(&other, a, wrong, .none));
+    var receiver_query = query;
+    receiver_query.operation.dag_handoff_publication_status.group_id = receiver_ns.shard_id;
+    receiver_query.operation.dag_handoff_publication_status.namespace = receiver_ns;
+    const receiver_raw = try executeJson(&receiver, a, receiver_query, .none);
+    defer a.free(receiver_raw);
+    const receiver_proof = try std.json.parseFromSlice(handoff.ProducerStatus, a, receiver_raw, .{});
+    defer receiver_proof.deinit();
+    try std.testing.expectEqual(namespaceBytes(receiver_ns), receiver_proof.value.published.namespace);
+    var other_read = try other.core.store.beginReadTxn();
+    defer other_read.abort();
+    try Enroll.check(&other_read, source_ns, id, cut.receiver);
+    try std.testing.expectError(error.NotFound, authority.Storage.load(&other_read, id));
+    try std.testing.expect((try authority.SourceFence.read(&other_read)) == null);
+}
+
+fn graphCatalogTransferable(alloc: Allocator, catalogs: @import("artifact_inventory.zig").Catalogs, preserve_dag: bool) !bool {
+    if (catalogs.indexes.len == 0) return false;
+    const indexes = @import("catalog/index_manager.zig");
+    var found = false;
+    var view = try @import("artifact_catalog_view.zig").Iterator.init(catalogs.indexes);
+    while (try view.next()) |entry| {
+        if (entry.kind != 3) continue;
+        var config = try indexes.parseGraphConfig(alloc, entry.config);
+        defer config.deinit(alloc);
+        for (config.edge_type_configs) |edge| {
+            if (edge.topology == .dag and !preserve_dag) return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+fn transferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: bool, transferable_graph: bool, preserve_dag: bool) !bool {
     // Protocol support alone does not prove that this owner's backend can
     // produce and retain the immutable native source pin.
     if (db.backend_runtime.filesystemIo() == null or db.physical_root_mode != .filesystem_managed or db.local_execution.source_vectors.load(.acquire) != null) return false;
@@ -842,12 +1916,14 @@ fn rowDerivedTransferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: 
         var read = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
         // A fenced or certified DAG can precede any materialized graph row.
-        // This handoff carries no enrollment for the successor source.
-        if (try @import("artifact_inventory.zig").requiresDagCohort(alloc, &read)) return false;
+        // Only exact ordered donor enrollment preserves that cohort.
+        if (!preserve_dag and try @import("artifact_inventory.zig").requiresDagCohort(alloc, &read)) return false;
         const facts = try footprint.load(&read);
-        // Protocol 14 carries direct vectors, never latent graph/generated/
-        // resolver records. A graph-free catalog is not evidence of absence.
-        const required = footprint.all & ~(if (coordinated) footprint.bit(.vector) else @as(u8, 0));
+        // Only omit the graph absence requirement after validating its
+        // physical records against the bound transfer catalog.
+        const allowed = (if (coordinated) footprint.bit(.vector) else @as(u8, 0)) |
+            (if (transferable_graph) footprint.bit(.graph) else @as(u8, 0));
+        const required = footprint.all & ~allowed;
         if (facts.certified & facts.present & required != 0) return false;
         if (facts.certified & required != required) return error.StorageReadTemporarilyUnavailable;
     }
@@ -877,6 +1953,7 @@ fn rowDerivedTransferIndexesAssumeApply(db: *DB, alloc: Allocator, coordinated: 
     const indexes = try db.core.listIndexes(alloc);
     defer types.freeIndexConfigs(alloc, indexes);
     for (indexes) |index| if (index.kind != .full_text) {
+        if (index.kind == .graph and transferable_graph) continue;
         // Native rewrite authorities do not order vector publication through
         // a Raft marker. Only the distributed merge family can retain REF4.
         if (!coordinated or !@import("online_vector_artifacts.zig").isEnabled() or
@@ -918,20 +1995,27 @@ pub fn requireRowDerivedIndexes(db: *DB, alloc: Allocator) !void {
 
 /// Coordinated transfer is authorized by the immutable published certificate,
 /// never by relaxing automatic admission or trusting a caller's live catalog.
-pub fn requireSnapshotIndexes(db: *DB, alloc: Allocator, identity: pages.Source, certificate: @import("../source_snapshot.zig").Certificate) !void {
+pub fn requireSnapshotIndexes(db: *DB, alloc: Allocator, scope: source.Scope, identity: pages.Source, certificate: @import("../source_snapshot.zig").Certificate) !void {
     if (!std.meta.eql(identity.integrity, certificate.integrity) or identity.provenance_required != certificate.provenance_required or !std.mem.eql(u8, &identity.pin_digest, &try certificate.digest())) return error.SourceSnapshotCutMismatch;
     db.core.lockApplyShared();
     defer db.core.unlockApplyShared();
-    if (!try rowDerivedTransferIndexesAssumeApply(db, alloc, certificate.integrity != null or identity.artifact_catalog != null)) return error.TableTopologyProtocolUpgradeRequired;
-    if (identity.artifact_catalog) |binding| {
-        var txn = try db.core.store.beginProbeTxn();
-        defer txn.abort();
-        try @import("artifact_inventory.zig").requireReady(alloc, &txn, scope_namespace: {
-            var namespace: [24]u8 = undefined;
-            @import("doc_identity.zig").encodeNamespace(&namespace, identity.namespace);
-            break :scope_namespace namespace;
-        }, binding);
-    }
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    const progress = try source.status(&read, scope);
+    if (!identity.namespace.eql(scope.fence.namespace) or !std.meta.eql(identity.artifact_catalog, progress.artifact_catalog) or !std.meta.eql(identity.dag_enrollment, progress.dag_enrollment) or
+        progress.published_certificate == null or !progress.published_certificate.?.eql(certificate)) return error.SourceSnapshotCutMismatch;
+    const preserve_dag = if (progress.dag_enrollment) |enrollment| dag: {
+        try source.requireDagEnrollment(alloc, &read, scope, enrollment, .materialized);
+        break :dag true;
+    } else false;
+    const transferable_graph = graph: {
+        const binding = identity.artifact_catalog orelse break :graph false;
+        const inventory = @import("artifact_inventory.zig");
+        try inventory.requireReady(alloc, &read, scope.namespace(), binding);
+        break :graph binding.supportsProducerWitnesses() and try graphCatalogTransferable(alloc, try inventory.catalogs(&read), preserve_dag);
+    };
+    if (!try transferIndexesAssumeApply(db, alloc, certificate.integrity != null or identity.artifact_catalog != null, transferable_graph, preserve_dag))
+        return error.TableTopologyProtocolUpgradeRequired;
     if (certificate.integrity != null) {
         var txn = try db.core.store.beginProbeTxn();
         defer txn.abort();
@@ -967,7 +2051,7 @@ fn receiverStatusJson(db: *DB, alloc: Allocator, scope: source.Scope, cancellati
 }
 
 fn validatePublished(scope: source.Scope, progress: source.Progress, identity: pages.Source) !void {
-    if (!std.meta.eql(progress.artifact_catalog, identity.artifact_catalog)) return error.SourceSnapshotCutMismatch;
+    if (!std.meta.eql(progress.artifact_catalog, identity.artifact_catalog) or !std.meta.eql(progress.dag_enrollment, identity.dag_enrollment)) return error.SourceSnapshotCutMismatch;
     if (progress.phase == .released or progress.snapshot_phase != .published or identity.retention == null or
         !identity.namespace.eql(scope.fence.namespace) or identity.retention.?.epoch != scope.consumer_epoch or identity.retention.?.after_sequence != progress.start or
         identity.applied_index != progress.admitted_applied_index or !std.mem.eql(u8, &identity.pin_digest, &progress.snapshot_certificate)) return error.SourceSnapshotCutMismatch;
