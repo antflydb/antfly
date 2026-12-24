@@ -131,13 +131,19 @@ class Rotation:
                 if observed.get(field) != expected.get(field):
                     raise RuntimeError(f"unexpected {group} {field}")
 
-    def checked_logs(self, step, uid, expected_exit):
+    def checked_logs(self, step, uid, expected_exit, *, binding=None):
         # kubectl logs addresses a name, not a UID. Re-check after reading
         # before using the output to pin a checkpoint or advance rotation.
         output = self.run(self.kube + ["logs", self.name, "-c", step])
         current = self.get("pod", self.name)
         if not current or self.check_pod(current, step, expected_exit) != uid:
             raise RuntimeError(f"rotation pod changed while reading {step} logs")
+        desired = {
+            "prepare-rotation": self.preparation,
+            "interrupt-rotation": self.interruption,
+            "rotate": self.replacement,
+        }[step]
+        self.check_manifest(current, desired, binding)
         return output
 
     def clean_inventory(self, output, *, checkpoint=False):
@@ -195,6 +201,21 @@ class Rotation:
             raise RuntimeError("rotation checkpoint changed")
         self.check_claim(binding)
 
+    def verify_interruption(self, pod, before, binding):
+        if not pod:
+            raise RuntimeError("missing interrupted rotation pod")
+        self.check_manifest(pod, self.interruption, binding)
+        uid = self.check_pod(pod, "interrupt-rotation", 78)
+        output = self.checked_logs("interrupt-rotation", uid, 78, binding=binding)
+        if output.rstrip().splitlines()[-1:] != ["rotation-interrupted"]:
+            raise RuntimeError("missing interruption marker")
+        if self.clean_inventory(output) != self.clean_inventory(
+            before, checkpoint=True
+        ):
+            raise RuntimeError("interrupted rotation changed predecessor inventory")
+        self.check_binding(binding)
+        return uid
+
     def reconcile(self, boundary=lambda _: None, *, inject=False):
         # A fresh worker receives only the plan. In particular it cannot
         # reconstruct missing predecessor evidence from the current keys.
@@ -240,16 +261,7 @@ class Rotation:
             boundary("deleted")
             pod = None
         if pod and pod["spec"]["initContainers"][0]["name"] == "interrupt-rotation":
-            self.check_manifest(pod, self.interruption, binding)
-            uid = self.check_pod(pod, "interrupt-rotation", 78)
-            output = self.checked_logs("interrupt-rotation", uid, 78)
-            if output.rstrip().splitlines()[-1:] != ["rotation-interrupted"]:
-                raise RuntimeError("missing interruption marker")
-            if self.clean_inventory(output) != self.clean_inventory(
-                before, checkpoint=True
-            ):
-                raise RuntimeError("interrupted rotation changed predecessor inventory")
-            self.check_binding(binding)
+            uid = self.verify_interruption(pod, before, binding)
             delete_resource(self.run, self.kube, "pods", self.name, uid)
             pod = None
         if pod is None:
@@ -299,10 +311,22 @@ class Rotation:
             worker.join()
             if worker.exitcode != expected:
                 raise RuntimeError(f"rotation worker missed {cut} boundary")
-            if cut == "rewrapped":
-                # The supervisor records this UID for the report only. Recovery
-                # in the next worker has no access to supervisor observations.
-                interrupted = self.check_pod(
-                    self.get("pod", self.name), "interrupt-rotation", 78
+            if cut == "checkpointed":
+                _, before, original = self.load(
+                    self.get("configmap", self.name + "-rotation")
                 )
-        return interrupted, *self.reconcile()
+            else:
+                # Workers recover using Kubernetes state alone. Independently
+                # check that the supervisor observed one checkpoint throughout,
+                # even if both the PVC annotation and ConfigMap are replaced.
+                self.check_binding(original)
+            if cut == "rewrapped":
+                # The pod can disappear before the next worker starts. Its UID
+                # and exit status alone cannot establish the intended crash.
+                interrupted = self.verify_interruption(
+                    self.get("pod", self.name), before, original
+                )
+        prepared, inventory, binding, pod = self.reconcile()
+        if binding != original:
+            raise RuntimeError("rotation checkpoint changed across restart")
+        return interrupted, prepared, inventory, binding, pod

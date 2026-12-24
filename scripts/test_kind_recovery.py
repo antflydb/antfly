@@ -800,6 +800,12 @@ fi
         "false_interruption",
         "changed_preflight",
         "missing_preflight",
+        "prepare_image_race",
+        "interrupt_image_race",
+        "resume_image_race",
+        "substituted_binding",
+        "lost_interruption",
+        "unverified_interruption",
         "prepare_log_race",
         "prepare_checkpoint_race",
         "interrupt_log_race",
@@ -906,6 +912,15 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
             return ""
         if args[0] == "logs":
             events.append(args[-1])
+            if (
+                fault
+                == {
+                    "prepare-rotation": "prepare_image_race",
+                    "interrupt-rotation": "interrupt_image_race",
+                    "rotate": "resume_image_race",
+                }[args[-1]]
+            ):
+                objects["pod"]["spec"]["initContainers"][0]["image"] = "other"
             if args[-1] == "rotate":
                 if fault == "resume_checkpoint_race":
                     objects["configmap"]["metadata"]["uid"] = "substituted"
@@ -923,7 +938,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                     objects["configmap"]["metadata"]["uid"] = "substituted"
                 if fault == "interrupt_log_race":
                     objects["pod"]["metadata"]["uid"] = "substituted"
-                if fault == "false_interruption":
+                if fault in ("false_interruption", "unverified_interruption"):
                     return "missing rotation-interrupted"
                 if fault == "missing_preflight":
                     return "rotation-interrupted"
@@ -1012,7 +1027,41 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         return interrupted, *self.reconcile()
 
     monkeypatch.setattr(voters, "run", run)
-    monkeypatch.setattr(Rotation, "exercise", simulate)
+    if fault in (
+        None,
+        "substituted_binding",
+        "lost_interruption",
+        "unverified_interruption",
+    ):
+        # Exercise the real supervisor while cutting workers at exactly the
+        # same durable boundaries, without starting a cluster or subprocess.
+        import multiprocessing
+
+        class Worker:
+            def __init__(self, *, target, args):
+                self.rotation = target.__self__
+                self.cut, self.exitcode = args
+
+            def start(self):
+                def stop(step):
+                    assert step == self.cut
+                    interrupt(step)
+
+                with pytest.raises(Interrupted):
+                    self.rotation.reconcile(stop, inject=self.cut == "rewrapped")
+
+            def join(self):
+                if fault == "substituted_binding" and self.cut == "deleted":
+                    config = objects["configmap"]
+                    config["metadata"]["uid"] = "other"
+                    _, _, pin = self.rotation.load(config)
+                    objects["annotations"] = {"antfly.io/rotation-checkpoint": pin}
+                if fault == "lost_interruption" and self.cut == "rewrapped":
+                    del objects["pod"]
+
+        monkeypatch.setattr(multiprocessing.get_context("spawn"), "Process", Worker)
+    else:
+        monkeypatch.setattr(Rotation, "exercise", simulate)
     monkeypatch.setattr(drill, "launch", launch)
     monkeypatch.setattr(drill, "connect", lambda node: events.append("connect"))
     targets = [("wal", "wal", "journal")]
@@ -1020,10 +1069,13 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         with pytest.raises((ValueError, RuntimeError)):
             drill.restart_rotation(3, targets)
         assert not drill.restarts
-        if fault == "prepare_log_race":
+        if fault in ("prepare_log_race", "prepare_image_race"):
             assert "create-configmap" not in events
         if fault in {
             "interrupt_log_race",
+            "interrupt_image_race",
+            "lost_interruption",
+            "unverified_interruption",
             "false_interruption",
             "missing_preflight",
             "changed_preflight",
@@ -1048,6 +1100,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
             "missing_checkpoint",
             "lost_claim",
             "claim_pin_lost",
+            "substituted_binding",
             "replaced_before_launch",
         }:
             assert "create-pod" not in events
@@ -1064,6 +1117,7 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         "deleted",
         "create-pod",
         "rewrapped",
+        "interrupt-rotation",
         "interrupt-rotation",
         "delete",
         "create-pod",

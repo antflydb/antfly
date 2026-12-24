@@ -482,7 +482,7 @@ class Drill:
             or resumed != pod["metadata"]["uid"]
         ):
             raise RuntimeError("unexpected replacement pod")
-        after = rotation.checked_logs("rotate", resumed, 0)
+        after = rotation.checked_logs("rotate", resumed, 0, binding=binding)
         rotation.check_binding(binding)
         receipts = rotation_evidence(before, after, node, targets, checkpoint=True)
         self.restarts.append(
