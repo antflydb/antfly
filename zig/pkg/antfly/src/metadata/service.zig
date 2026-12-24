@@ -12347,7 +12347,12 @@ pub const MetadataHttpService = struct {
                         if (copying) {
                             try result.verify(probe.role, probe.signed, table_id, group_id, candidate.replica_root_public_key);
                         } else if (probe) |signed| {
-                            try proof.verify(signed, table_id, group_id, candidate.replica_root_public_key);
+                            if (member.record.bootstrap_mode == .quepaxa_genesis) {
+                                if (proof.replacement or selection != .selected or !std.meta.eql(selection.selected.quepaxa, proof.config()))
+                                    return error.InvalidTimelineOwner;
+                                const catalog = svc.projectedStore() orelse return error.MissingMetadataStore;
+                                try catalog.verifyMountedStatementOwner(svc.metadata_group_id, table_id, group_id, signed, proof, .{ .deadline_ns = deadline, .cancellation = self.request.cancellation });
+                            } else try proof.verify(signed, table_id, group_id, candidate.replica_root_public_key);
                         } else {
                             if (member.record.bootstrap_mode == .quepaxa_genesis) {
                                 if (proof.replacement) {
@@ -12432,7 +12437,7 @@ pub const MetadataHttpService = struct {
                 if (base.digest) |logical| if (!std.meta.eql(logical, intent.logicalDigest())) return error.InvalidTableTransitionFence;
                 const challenge = intent.logicalDigest();
                 for (ranges) |*dest| {
-                    const found = try self.discoverOwner(name, table_id, dest.group, challenge, placements, stores, false, if (pending == null) .initial else .raft_only) orelse return error.InvalidTimelineOwner;
+                    const found = try self.discoverOwner(name, table_id, dest.group, challenge, placements, stores, false, .initial) orelse return error.InvalidTimelineOwner;
                     dest.primary_root = found.primary_root;
                     dest.placement = found.placement;
                     dest.quepaxa = found.config();
@@ -12511,7 +12516,7 @@ pub const MetadataHttpService = struct {
         const signed = TimelineActivation.splitBarrierChallenge(nonce, activation);
         var debt = false;
         for (prior.ranges) |route| {
-            const proof = try driver.discoverProof(false, row.table_contract.table_name, prior.table, route.group, nonce, placements, stores, false, signed, .raft_only) orelse return error.ReadUnavailable;
+            const proof = try driver.discoverProof(false, row.table_contract.table_name, prior.table, route.group, nonce, placements, stores, false, signed, .{ .selected = route }) orelse return error.ReadUnavailable;
             if (!std.meta.eql(proof.placement, route.placement) or proof.primary_root != route.primary_root) return error.StatementPlacementChanged;
             debt = debt or !proof.drained;
         }

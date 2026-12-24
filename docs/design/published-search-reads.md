@@ -647,14 +647,33 @@ nomination disabled until the following cases pass together.
   outdated archive assertion and a catalog timeout. Compare both archives
   against the compacted position and convert the peer deadline into the
   catalog clock domain before calling legacy routing callbacks.
-- [ ] Exercise a wrapped claim after offline compaction and retry against
-  the retained projection. Run 1559 tested legacy compaction and wrapped
-  reply loss separately. Verify same-term remount rejection in the Raft
-  preflight suite and run sustained recovery during voter replacement.
+- [x] Run 1562 rejected expiry authority after a same-term Raft remount.
+- [ ] Diagnose Raft writer admission. Runs 1562 and 1563 returned
+  `RaftApplyWriterUnavailable` during the mounted receipt test. Both
+  Raft tests passed 30 consecutive direct runs and the unchanged build
+  passed in 1564. Isolate the stage and force contention before closing.
+- [x] Runs 1563 and 1564 recovered a wrapped claim after lost reply,
+  offline compaction and restart. The decision, assignment and logical
+  position survived without consuming another slot. Voters may retain
+  payloads for outstanding consensus obligations. Run 1564 passed 89/89
+  steps and 35 tests with no skips or reported leaks.
+- [x] The mounted voter fixture inspects active parent proofs without a
+  write and orders a separate barrier under a fresh grant. It checks
+  stale rounds, outstanding votes, unchanged closed time and rejection
+  of a reused predecessor. Run 1562 exposed a lost mount generation after
+  prefix validation. Admission now uses the validated host proof.
+  Run 1565 also passed all 14 frontier and 16 metadata worker tests
+  with no skips or reported leaks. These cover the existing Raft split
+  protocol. SSF1 and SSD1 still exclude mounted parents.
+- [ ] Verify barrier discovery with real metadata and sustained recovery
+  during voter replacement. Exercise remote catalog grants and leadership
+  changes before permitting split reservations.
 - [ ] Encode prepare, start and acknowledgment as ordered source control
   on an exact mounted prefix. Require the current split work claim and
   metadata grant, installed route, drained unsealed head and follower
-  preflight. Reconcile a lost chosen reply before considering a retry.
+  preflight. The shared preflight and mounted dispatch compile. Exercise
+  each action with real grants and reconcile a lost chosen reply before
+  considering a retry.
 - [ ] Pin source pages and deltas through the freeze. Authenticate each
   owner's prefix in the same cover, then verify destination quorum,
   incarnation, import boundary, successor and metadata publication.

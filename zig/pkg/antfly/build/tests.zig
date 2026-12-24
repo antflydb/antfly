@@ -1397,7 +1397,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const mounted_batch_tests = @import("linked_tests.zig").add(b, .{
         .name = "raft-mounted-batch-writer",
         .root_module = data_consumer_module,
-        .filters = &.{"Raft mounted batch writer reports"},
+        .filters = &.{ "Raft mounted batch writer reports", "statement protocol preflight rejects expiry authority after a same-term remount" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const mounted_batch_run = mounted_batch_tests.run(b);

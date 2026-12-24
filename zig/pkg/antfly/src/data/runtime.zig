@@ -17435,6 +17435,11 @@ pub const DataServer = struct {
         return inspectStatementPhase(ptr, group, table, table_id, nonce, deadline, false, false, true);
     }
 
+    fn authorizeMountedBarrier(ptr: *anyopaque, a: std.mem.Allocator, input: antfly.metadata_http_routes.StatementPreparationRequest, request: antfly.public_api.operation.RequestContext) anyerror!antfly.metadata_http_routes.StatementBarrierGrant {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.barrierAuthority(a, input, request);
+    }
+
     fn inspectStatementPhase(ptr: *anyopaque, group: u64, table: []const u8, table_id: u64, digest: [32]u8, deadline: u64, drain: bool, allow_upgrade: bool, barrier: bool) anyerror!ActivationControl.OwnerProof {
         var challenge = digest;
         var ready = drain;
@@ -17454,7 +17459,6 @@ pub const DataServer = struct {
             .mounted => |mounted| {
                 // Split barriers use a different challenge and cannot
                 // authorize a baseline transition.
-                if (barrier or fence.statement_timeline != null) return error.InvalidTimelineOwner;
                 const expires = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
                 var desc = try owner.loadDescriptorWithDeadline(a, group, table, expires);
                 defer desc.deinit(a);
@@ -17469,7 +17473,17 @@ pub const DataServer = struct {
                     .deadline_ns = deadline,
                 };
                 const stage = try mounted.baselinePhase(group);
-                const result = if (stage == .legacy and !drain)
+                const result = if (fence.statement_timeline != null) ordered: {
+                    if (stage != .installed) return error.InvalidTimelineOwner;
+                    const before_barrier = try mounted.observeStatement(read);
+                    break :ordered try mounted.orderBarrier(read, before_barrier, .{
+                        .ptr = self,
+                        .authorize = authorizeMountedBarrier,
+                        .mode = if (barrier) .order else .inspect,
+                        .round = digest,
+                        .signer = identity,
+                    });
+                } else if (stage == .legacy and !drain)
                     try mounted.inspectLegacyOwner(read, digest, identity)
                 else blk: {
                     const prepared = try self.loadDrainPreparation(a, table, table_id, digest, deadline);
@@ -18139,7 +18153,7 @@ pub const DataServer = struct {
         return last_error;
     }
 
-    fn sourceStepAuthority(self: *DataServer, a: std.mem.Allocator, input: antfly.metadata_http_routes.StatementPreparationRequest, request: antfly.public_api.operation.RequestContext) !antfly.metadata_http_routes.StatementSourceGrant {
+    pub fn sourceStepAuthority(self: *DataServer, a: std.mem.Allocator, input: antfly.metadata_http_routes.StatementPreparationRequest, request: antfly.public_api.operation.RequestContext) !antfly.metadata_http_routes.StatementSourceGrant {
         if (self.metadata_http_service) |svc| {
             if (svc.statementLeaderTerm(request)) |term| {
                 return svc.statementSourceGrant(a, term, input, request);
@@ -18173,6 +18187,45 @@ pub const DataServer = struct {
     /// projecting deltas. BEGIN samples that same slot before checking
     /// metadata and PREPARE requires a local BEGIN. Once a fully drained
     /// source consumes the slot neither can bring an old vote across it.
+    // Both consensus engines must preflight exactly the command that will
+    // occupy the successor of the authorized, drained prefix. Uses an arena.
+    pub fn prepareStatementSourceStep(a: std.mem.Allocator, store: anytype, owner: anytype, desc: anytype, target: @import("statement_entry.zig").Target, bounds: [32]u8, deadline: u64, term: u64, index: u64, grant: antfly.metadata_http_routes.StatementSourceGrant, step: antfly.metadata_http_routes.StatementSourceStep, boundary: []const u8, sequence: ?u64, routed: ?@import("statement_entry.zig").SourceControl.Original) ![]const u8 {
+        const entries = @import("statement_entry.zig");
+        const table = target.table;
+        const fence = target.fence;
+        const group = fence.route.group_id;
+        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        if (index == std.math.maxInt(u64)) return error.InvalidTimelinePosition;
+        if (grant.metadata_group != fence.metadata_group_id or grant.source != group or
+            !std.meta.eql(grant.incarnation, fence.metadata_incarnation orelse return error.InvalidTimelineOwner) or
+            !std.meta.eql(step, grant.step) or !std.meta.eql(step.boundary, antfly.metadata_http_routes.StatementSourceStep.keyDigest(boundary)) or
+            (step.kind == .acknowledge) != (sequence != null)) return error.InvalidTableTransitionFence;
+        const digest = try target.admissionDigest(a);
+        const transition = step.transition;
+        const attempt = step.attempt;
+        const destination = step.destination;
+        const kind = step.kind;
+        const verifier = owner.statementVerifier(group, table, desc, deadline);
+        const point = try verifier.drainedParent(timeline.lineage, bounds);
+        const observed = try store.observeMergeMembership(a, group);
+        const head = observed.statement_head orelse return error.InvalidTimelineOwner;
+        if (observed.applied_index != index or !std.meta.eql(head.position, point.position) or point.seal != null or head.seal != null or
+            !std.meta.eql(observed.statement_target orelse return error.InvalidTimelineOwner, digest)) return error.ReadUnavailable;
+        const close = try entries.encode(a, target, .{ .close = point.closed }, null);
+        const original: ?entries.SourceControl.Original = if (kind == .prepare) routed orelse blk: {
+            const r = try store.currentRange(a, group);
+            break :blk .{ .start = r.start, .end = r.end };
+        } else null;
+        const control = entries.SourceControl{ .original = original, .transition = transition, .attempt = attempt, .destination = destination, .prior = grant.activation, .boundary = boundary, .sequence = sequence, .kind = switch (kind) {
+            .start => .start,
+            .prepare => .prepare,
+            .acknowledge => .acknowledge,
+        } };
+        const bytes = try control.encode(a, close);
+        try store.checkStatementHandoff(a, group, term, index + 1, bytes);
+        return bytes;
+    }
+
     fn appendStatementSourceStep(self: *DataServer, group: u64, table: []const u8, transition: u64, attempt: u64, destination: u64, boundary: []const u8, kind: @FieldType(antfly.metadata_http_routes.StatementSourceStep, "kind"), sequence: ?u64) !void {
         if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
         if (!statementProtocolReady()) return error.UnsupportedRaftBatchProtocolVersion;
@@ -18192,14 +18245,21 @@ pub const DataServer = struct {
         const target = record.value.target();
         if (!std.mem.eql(u8, table, target.table) or boundary.len == 0) return error.InvalidTimelineOwner;
         const fence = try self.statementGroupFence(a, table, group, deadline);
-        const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+        const step = antfly.metadata_http_routes.StatementSourceStep{
+            .transition = transition,
+            .attempt = attempt,
+            .destination = destination,
+            .boundary = antfly.metadata_http_routes.StatementSourceStep.keyDigest(boundary),
+            .kind = kind,
+        };
         const grant = try self.sourceStepAuthority(a, .{
             .table = fence.table_id,
             .name = table,
             .digest = record.value.logical_digest,
             .split_receiver = group,
-            .source_step = .{ .transition = transition, .attempt = attempt, .destination = destination, .boundary = antfly.metadata_http_routes.StatementSourceStep.keyDigest(boundary), .kind = kind },
+            .source_step = step,
         }, request);
+        if (!std.meta.eql(grant.activation, record.value.logical_digest)) return error.InvalidTableTransitionFence;
         const entries = @import("statement_entry.zig");
         const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
         var desc = try owner.loadDescriptorWithDeadline(a, group, table, until);
@@ -18207,21 +18267,8 @@ pub const DataServer = struct {
         const current = entries.Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
         const digest = try target.admissionDigest(a);
         if (!std.meta.eql(digest, try current.admissionDigest(a))) return error.InvalidTimelineOwner;
-        const verifier = owner.statementVerifier(group, table, desc, deadline);
-        const point = try verifier.drainedParent(timeline.lineage, record.value.bounds);
-        const observed = try store.observeMergeMembership(a, group);
-        const head = observed.statement_head orelse return error.InvalidTimelineOwner;
-        if (observed.applied_index != before.applied_index or !std.meta.eql(head.position, point.position) or point.seal != null or head.seal != null or
-            !std.meta.eql(observed.statement_target orelse return error.InvalidTimelineOwner, digest)) return error.ReadUnavailable;
-        const close = try entries.encode(a, target, .{ .close = point.closed }, null);
-        const original = if (kind == .prepare) try store.currentRange(a, group) else null;
-        const control = entries.SourceControl{ .original = if (original) |r| .{ .start = r.start, .end = r.end } else null, .transition = transition, .attempt = attempt, .destination = destination, .prior = grant.activation, .boundary = boundary, .sequence = sequence, .kind = switch (kind) {
-            .start => .start,
-            .prepare => .prepare,
-            .acknowledge => .acknowledge,
-        } };
-        const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = try control.encode(a, close), .previous = digest, .kind = .source };
-        try store.checkStatementHandoff(a, group, before.term, permit.index, permit.bytes);
+        const bytes = try prepareStatementSourceStep(a, store, owner, desc, target, record.value.bounds, deadline, before.term, before.applied_index, grant, step, boundary, sequence, null);
+        const permit = SplitPermit{ .term = before.term, .index = before.applied_index + 1, .bytes = bytes, .previous = digest, .kind = .source };
         try self.applyStatementBarrier(a, group, before, apply, grant.record, permit, deadline);
     }
 
@@ -30062,6 +30109,38 @@ pub const DataServer = struct {
         };
     }
 
+    fn orderMountedSource(self: *DataServer, mount: *@import("quepaxa_table.zig").TableHost, fence: antfly.metadata_api.CatalogRouteFence, token: @import("quepaxa_table.zig").WorkToken, record: antfly.metadata.SplitTransitionRecord, kind: antfly.db.types.SplitTransitionMutation.Kind, sequence: ?u64, context: antfly.public_api.operation.RequestContext) !void {
+        if (comptime !linked_storage) return error.UnsupportedRaftBatchProtocolVersion;
+        if (!statementProtocolReady() or (kind != .prepare and kind != .start)) return error.UnsupportedRaftBatchProtocolVersion;
+        var request = try context.platformDeadline();
+        if (request.deadline_ns == null) request.deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        try request.ensureActive();
+        const deadline = request.deadline_ns orelse return error.DeadlineExceeded;
+        const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        const table = record.table_contract.table_name;
+        const group = record.source_group_id;
+        if (group != fence.route.group_id or try transitionHasCoordinatedConstraints(self.alloc, record.table_contract)) return error.InvalidTableTransitionFence;
+        const until = owner.catalog.budget(null).nowNs() +| (deadline -| platform_time.monotonicNs());
+        var desc = try owner.loadDescriptorWithDeadline(self.alloc, group, table, until);
+        defer desc.deinit(self.alloc);
+        const read = @import("quepaxa_table.zig").TableHost.StatementRead{
+            .owner = owner,
+            .descriptor = desc,
+            .table = table,
+            .fence = fence,
+            .participant = null,
+            .deadline_ns = deadline,
+            .cancellation = request.cancellation,
+        };
+        const before = try mount.observeStatement(read);
+        _ = try mount.submitStatement(read, before, .{ .source = .{
+            .server = self,
+            .token = token,
+            .sequence = sequence,
+            .command = .{ .kind = kind, .transition_id = record.transition_id, .attempt_epoch = record.attempt_epoch, .destination_group_id = record.destination_group_id, .split_key = record.split_key orelse return error.TopologyChanged },
+        } });
+    }
+
     fn submitQuePaxaSplitSource(self: *DataServer, op: anytype, kind: antfly.db.types.SplitTransitionMutation.Kind) !bool {
         if (comptime !linked_storage) return false;
         const group = op.source_group_id;
@@ -30095,6 +30174,14 @@ pub const DataServer = struct {
             return error.TopologyChanged;
         antfly.public_api.table_catalog.narrowRouteFenceBudget(&fence, budget);
         const token = try self.splitSourceWork(mount, group);
+        if (fence.statement_timeline != null) {
+            try self.orderMountedSource(mount, fence, token, selected, kind, null, .{
+                .deadline_ns = budget.deadline_ns,
+                .deadline_io = budget.io,
+                .cancellation = budget.cancellation,
+            });
+            return true;
+        }
         const coordinated = try transitionHasCoordinatedConstraints(self.alloc, selected.table_contract);
         if (kind == .prepare and coordinated)
             try self.prepareQuePaxaSplitSourceIntegrity(mount, fence, token, selected, .{
@@ -30706,6 +30793,8 @@ pub const DataServer = struct {
 
         fn acknowledge(self: *const @This(), sequence: u64) !void {
             const record = self.record;
+            if (self.fence.statement_timeline != null)
+                return self.server.orderMountedSource(self.mount, self.fence, self.token, record, .start, sequence, self.context);
             try self.mount.batchOwned(self.alloc, self.fence, record.table_contract.table_name, .{ .sync_level = .write, .split_checkpoint = .{
                 .kind = .source_ack,
                 .transition_id = record.transition_id,
@@ -60488,6 +60577,16 @@ fn consumerTests() type {
         }
 
         test "Raft mounted batch writer reports accepted committed applied and rejected shard commands" {
+            // Keep the linked debug server fixture off the test runner's
+            // main stack, as in the multi-voter recovery scenarios.
+            var worker = std.Io.Threaded.init(std.testing.allocator, .{ .stack_size = 32 * 1024 * 1024 });
+            defer worker.deinit();
+            const io = worker.io();
+            var scenario = try io.concurrent(runMountedBatchWriter, .{});
+            try scenario.await(io);
+        }
+
+        fn runMountedBatchWriter() !void {
             const a = std.testing.allocator;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();

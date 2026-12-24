@@ -5829,6 +5829,45 @@ const QuePaxaWorkHandoff = struct {
                 return err;
             };
             try voters[1].expectRow(io, "{\"count\":5}");
+            // The barrier closes the old admission slot. Outstanding votes
+            // must still be reported to metadata so it can roll back.
+            const BarrierFixture = struct {
+                const routes = @import("metadata/http_routes.zig");
+                reject: bool = true,
+                active: [32]u8 = undefined,
+
+                fn authorize(raw: *anyopaque, _: std.mem.Allocator, input: routes.StatementPreparationRequest, context: app.public_api.operation.RequestContext) anyerror!routes.StatementBarrierGrant {
+                    const fixture: *@This() = @ptrCast(@alignCast(raw));
+                    try context.ensureActive();
+                    try input.validate();
+                    fixture.active = input.digest;
+                    return .{
+                        .metadata_group = binding.metadata_group,
+                        .incarnation = binding.metadata_incarnation,
+                        .round = if (fixture.reject) @splat(0) else input.barrier_round.?,
+                        .activation = input.digest,
+                        .receiver = input.split_receiver.?,
+                    };
+                }
+            };
+            var barrier_fixture = BarrierFixture{};
+            var barrier = mounted.TableHost.Barrier{ .ptr = &barrier_fixture, .authorize = BarrierFixture.authorize, .round = @splat(61), .signer = signer };
+            const pending_cut = try successor.observeStatement(request);
+            try std.testing.expectError(error.InvalidTableTransitionFence, successor.orderBarrier(request, pending_cut, barrier));
+            try std.testing.expectEqual(pending_cut.proof.applied_index, try voters[1].replica.appliedIndex());
+            var inspection = barrier;
+            inspection.mode = .inspect;
+            inspection.round = barrier_fixture.active;
+            const inspected = try successor.orderBarrier(request, pending_cut, inspection);
+            try std.testing.expect(!inspected.drained);
+            try inspected.verifyPrefix(inspection.round, binding.table_id, group, signer.public_key, replacement_route.quepaxa.?);
+            try std.testing.expectEqual(pending_cut.proof.applied_index, try voters[1].replica.appliedIndex());
+            barrier_fixture.reject = false;
+            const pending_proof = try successor.orderBarrier(request, pending_cut, barrier);
+            try std.testing.expect(!pending_proof.drained);
+            try std.testing.expectEqual(pending_cut.proof.applied_index + 1, pending_proof.quepaxa.?.index);
+            try pending_proof.verifyPrefix(activation.splitBarrierChallenge(barrier.round, barrier_fixture.active), binding.table_id, group, signer.public_key, replacement_route.quepaxa.?);
+            try std.testing.expectError(error.PrefixChanged, successor.orderBarrier(request, pending_cut, barrier));
             writer.batchGroupRoutedWithCancellation(a, request.fence, binding.table, .{
                 .sync_level = .write,
                 .transaction = .{ .resolve = .{ .txn_id = txn_id, .status = .committed, .commit_version = 21 } },
@@ -5862,14 +5901,38 @@ const QuePaxaWorkHandoff = struct {
             voters[1].apply.test_faults.work_reply_lost_once_at_index = retired.proof.applied_index + 1;
             try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, successor.claimWork(group, suspended.generation, .none));
             try std.testing.expectEqual(null, voters[1].apply.test_faults.work_reply_lost_once_at_index);
+            // Lose the reply and replace the WAL generation. Compaction
+            // may retain payloads for outstanding consensus obligations.
+            // Recovery must identify the same decision in either case.
+            const holder = &voters[1];
+            const claim_index = retired.proof.applied_index + 1;
+            const decided = try holder.replica.log.committedPosition(claim_index);
+            var recovery_options = holder.replicaOptions(holder.layout.root_dir, group, 1, null, null, null);
+            recovery_options.mode = .recover;
+            holder.host.retire(group);
+            try Replica.compactOffline(successor, recovery_options);
+            holder.replica = try Replica.open(successor, &network.router, recovery_options);
+            holder.host.publish(group, .{ .three = holder.replica }, null);
+            try std.testing.expectEqual(claim_index, holder.replica.log.compacted_snapshot.?.index);
+            try std.testing.expectEqualDeep(decided, try holder.replica.log.committedPosition(claim_index));
             const claimed = try successor.claimWork(group, suspended.generation, .none);
-            try std.testing.expectEqual(retired.proof.applied_index + 1, claimed.generation);
+            try std.testing.expectEqual(claim_index, claimed.generation);
+            try std.testing.expectEqual(decided.value, claimed.decision);
             try std.testing.expect(try voters[1].replica.log.matchesCommittedSlotBound(claimed.generation, claimed.decision));
             try std.testing.expectEqualDeep(claimed, try successor.claimWork(group, suspended.generation, .none));
             const observed = try successor.observeStatement(request);
             try std.testing.expectEqual(claimed.generation, observed.proof.applied_index);
             try std.testing.expectEqual(claimed.generation, observed.observed.progress.progress.position.index);
             try std.testing.expectEqual(retired.observed.progress.progress.closed, observed.observed.progress.progress.closed);
+            barrier.round = @splat(62);
+            const drained_proof = try successor.orderBarrier(request, observed, barrier);
+            try std.testing.expect(drained_proof.drained);
+            try drained_proof.verifyPrefix(activation.splitBarrierChallenge(barrier.round, barrier_fixture.active), binding.table_id, group, signer.public_key, replacement_route.quepaxa.?);
+            const barrier_cut = try successor.observeStatement(request);
+            try std.testing.expectEqual(claimed.generation + 1, barrier_cut.proof.applied_index);
+            try std.testing.expectEqual(barrier_cut.proof.applied_index, drained_proof.quepaxa.?.index);
+            try std.testing.expectEqualDeep(barrier_cut.proof.quepaxa.?.prefix, drained_proof.quepaxa.?.hash);
+            try std.testing.expectEqualDeep(observed.observed.progress.progress.closed, barrier_cut.observed.progress.progress.closed);
             network.isolated.store(0, .release);
             try std.testing.expectError(error.ShardWorkChanged, original.acquireWork(group, .none));
             try std.testing.expectEqualDeep(claimed, try successor.acquireWork(group, .none));
