@@ -1957,6 +1957,46 @@ def _check_rerank_revision(api, server, path, query, reader, filter_path, marker
     return fresh
 
 
+def _check_rerank_key_revocation(api, server, path, query, reader, markers):
+    # Revoke only the credential after the model received the candidates.
+    # The owner's unchanged grants cannot authorize any part of the response.
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    keys = f"/auth/v1/users/{reader}/api-keys"
+    token = api.post(keys, {"name": "rerank-revocation"})
+    bearer = {"Authorization": f"Bearer {token['encoded']}"}
+    revoked = threading.Event()
+
+    def revoke_key():
+        server.before_reply = None
+        api.delete(f"{keys}/{token['key_id']}")
+        revoked.set()
+
+    server.before_reply = revoke_key
+    try:
+        blocked = requests.post(api.url + path, headers=bearer, json=query, timeout=30)
+    finally:
+        server.before_reply = None
+    assert revoked.is_set(), blocked.text
+    assert blocked.status_code in (401, 403), blocked.text
+    before = server.requests_received
+    retry = requests.post(api.url + path, headers=bearer, json=query, timeout=30)
+    assert retry.status_code == 401, retry.text
+    assert server.requests_received == before
+    for response in (blocked, retry):
+        for marker in (
+            '"hits"',
+            '"graph_results"',
+            '"_highlights"',
+            '"profile"',
+            *markers,
+        ):
+            assert marker not in response.text, response.text
+    _as(api, reader, reader)
+    fresh = api.post(path, query)["responses"][0]
+    assert fresh["profile"]["reranker"]["documents_reranked"] > 0, fresh
+    return fresh
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
 def test_artifact_vector_search_requires_source_access(
@@ -2342,38 +2382,14 @@ def test_artifact_vector_search_requires_source_access(
     )
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
 
-    # Revoke only the credential during sparse vector reranking. The owner's
-    # unchanged grants cannot authorize the in-flight hits or parent buckets.
-    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
-    key_path = "/auth/v1/users/vector_reader/api-keys"
-    token = api.post(key_path, {"name": "vector-search"})
-    bearer = {"Authorization": f"Bearer {token['encoded']}"}
-    revoked = threading.Event()
-
-    def revoke_key():
-        inference_reranker_server.before_reply = None
-        api.delete(f"{key_path}/{token['key_id']}")
-        revoked.set()
-
-    inference_reranker_server.before_reply = revoke_key
-    try:
-        blocked = requests.post(
-            api.url + query_path, headers=bearer, json=reranked, timeout=30
-        )
-    finally:
-        inference_reranker_server.before_reply = None
-    assert revoked.is_set(), blocked.text
-    assert blocked.status_code in (401, 403), blocked.text
-    for marker in ('"hits"', '"generated"', '"aggregations"', '"buckets"', '"profile"'):
-        assert marker not in blocked.text
-    before = inference_reranker_server.requests_received
-    retry = requests.post(
-        api.url + query_path, headers=bearer, json=reranked, timeout=30
+    fresh = _check_rerank_key_revocation(
+        api,
+        inference_reranker_server,
+        query_path,
+        reranked,
+        "vector_reader",
+        ("Protected vector input", '"generated"', '"aggregations"', '"buckets"'),
     )
-    assert retry.status_code == 401, retry.text
-    assert inference_reranker_server.requests_received == before
-    _as(api, "vector_reader", "vector_reader")
-    fresh = api.post(query_path, reranked)["responses"][0]
     assert fresh["aggregations"]["owners"]["buckets"][0]["key"] == "generated", fresh
 
     # A source filter that still admits the input row permits point projection
@@ -3565,6 +3581,32 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
         else:
             assert [hit["_id"] for hit in fresh["hits"]["hits"]] == ["origin"]
         assert [n["key"] for n in fresh["graph_results"]["walk"]["nodes"]] == ["fact"]
+    # Invalidate a bearer credential while reranking the protected text.
+    # The same response carries a generated MATCH and two dependent manual
+    # traversals. None of their bindings may survive the revocation.
+    fresh = _check_rerank_key_revocation(
+        api,
+        inference_reranker_server,
+        query_path,
+        {
+            **search,
+            **bound_chain,
+            "profile": True,
+            "reranker": {
+                "provider": "antfly",
+                "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                "url": inference_reranker_server.url,
+                "field": "statement",
+            },
+        },
+        reader,
+        ("classified", '"fact"', '"origin"', '"rows"', '"nodes"'),
+    )
+    _assert_artifact_highlight({"responses": [fresh]}, "origin", "brief", "classified")
+    results = fresh["graph_results"]
+    assert {row["b"]["key"] for row in results["seed"]["rows"]} == {"fact"}
+    assert [node["key"] for node in results["back"]["nodes"]] == ["origin"]
+    assert [node["key"] for node in results["forward"]["nodes"]] == ["fact"]
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     permissions = f"/auth/v1/users/{reader}/permissions"
     removed = api.request_raw(
