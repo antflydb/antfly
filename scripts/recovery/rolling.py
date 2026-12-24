@@ -138,6 +138,13 @@ def group_quorums(stage, voters):
                 raise ValueError("invalid quorum for one-at-a-time rotation")
             groups.append((members, quorum))
             covered.update(members)
+    # A retained or pre-positioned replica is still a live recovery
+    # participant. It cannot count towards either side of a quorum.
+    if "nonvoting" in stage:
+        inactive = string_set(stage["nonvoting"])
+        if not inactive or covered & inactive:
+            raise ValueError("invalid nonvoting replica roster")
+        covered.update(inactive)
     if covered != voters:
         raise ValueError("consensus membership differs from voter roster")
     return groups
@@ -147,6 +154,8 @@ def membership_schedule(pin, voters):
     """Validate future stages before advising even the first restart."""
     stages = {0: (pin, group_quorums(pin, voters))}
     if "membership_transitions" not in pin:
+        if "nonvoting" in pin:
+            raise ValueError("nonvoting replicas require an audited handoff")
         return stages
     changes = pin["membership_transitions"]
     if (
@@ -163,7 +172,8 @@ def membership_schedule(pin, voters):
     for change in changes:
         if (
             not isinstance(change, dict)
-            or change.keys() != {"membership_sha256", "groups", "after_restarts"}
+            or change.keys() - {"nonvoting"}
+            != {"membership_sha256", "groups", "after_restarts"}
             or type(change["after_restarts"]) is not int
             or not next(reversed(stages)) < change["after_restarts"] < len(voters)
             or not isinstance(change["membership_sha256"], str)
@@ -198,6 +208,16 @@ def membership_schedule(pin, voters):
         prior = groups
     if joint is not None:
         raise ValueError("unfinished joint membership")
+    if any("nonvoting" in stage for stage, _ in stages.values()):
+        if pin.get("membership_format") != "catalog-groups-v1":
+            raise ValueError("nonvoting replicas require catalog membership")
+        # The physical inventory must cover the union of the actual
+        # memberships. A permanent observer cannot stand in for a voter.
+        assigned = set().union(
+            *(members for _, groups in stages.values() for members, _ in groups)
+        )
+        if assigned != voters:
+            raise ValueError("unassigned replica in membership schedule")
     return stages
 
 
@@ -287,6 +307,8 @@ def rotation_step(
                 from_membership_sha256=previous["membership_sha256"],
                 required_local_reads=sorted(order),
             )
+        if "nonvoting" in stage:
+            step["nonvoting"] = sorted(stage["nonvoting"])
         joint = {
             name: group
             for name, group in stage["groups"].items()
@@ -514,6 +536,7 @@ def check_rolling_recovery(
             - {
                 "membership_transitions",
                 "membership_format",
+                "nonvoting",
             }
             != {"membership_sha256", "order", "groups", "initial_processes", "keyrings"}
             or not isinstance(pin["membership_sha256"], str)

@@ -135,6 +135,9 @@ The final dependency manifest carries the same digest on the restarted
 voter's live stores. For native catalog exports,
 the union of incoming and outgoing voters across all stages must match the
 physical groups from the audited Raft or QuePaxa directories.
+A single-shard handoff may name an already audited, readable replica as
+`nonvoting` while it awaits admission or after it leaves. This keeps its
+store keys in scope without counting it toward a majority.
 A four-voter fixture covers
 checkpoint resume and final reconciliation. Live membership changes
 during rotation still require operational qualification.

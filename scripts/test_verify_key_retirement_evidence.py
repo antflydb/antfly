@@ -12940,13 +12940,36 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
 
 
 @pytest.mark.parametrize("voter_plan", [4], indirect=True)
-def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tmp_path):
+@pytest.mark.parametrize("backend", [None, "raft", "quepaxa"])
+def test_membership_handoff_keeps_departing_replica_in_manifest(
+    voter_plan, rolling_plan, tmp_path, backend
+):
     plan, _, document, reconcile = rolling_plan
     pin = bind_rolling_processes(plan, document)
     order = pin["order"]
     pin["keyrings"] = {v: ["new"] for v in order}
-    original = pin["groups"]["shard"] = dict(voters=order[:3], quorum=2)
+    original = dict(voters=order[:3], quorum=2)
     incoming = dict(voters=order[1:], quorum=2)
+    if backend is None:
+        pin["groups"]["shard"] = original
+    else:
+        _bind_live_owners(
+            voter_plan,
+            {
+                f"live-{v}": (
+                    f"antfly/data-raft/wal/v1/{int(v):032x}/17/{v}"
+                    if backend == "raft"
+                    else f"quepaxa-wal/{'61' * 32}/0/17/1/{v}"
+                )
+                for v in order
+            },
+        )
+        pin.update(
+            membership_format="catalog-groups-v1",
+            groups={"17": original},
+            nonvoting=[order[-1]],
+        )
+        pin["membership_sha256"] = canonical_json_sha256(["cluster-1", pin["groups"]])
     previous = pin["membership_sha256"]
     stages = pin["membership_transitions"] = []
     processes = pin["initial_processes"].copy()
@@ -12958,15 +12981,17 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tm
             for row in voters
         }
 
+    voters[0]["restart"]["membership_sha256"] = previous
     for i, shard in enumerate([dict(incoming, outgoing=original), incoming], 1):
-        target = f"{i:02x}" * 32
-        stages.append(
-            dict(
-                after_restarts=i,
-                membership_sha256=target,
-                groups=dict(pin["groups"], shard=shard),
-            )
-        )
+        if backend is None:
+            groups = dict(pin["groups"], shard=shard)
+            target = f"{i:02x}" * 32
+        else:
+            groups = {"17": shard}
+            target = canonical_json_sha256(["cluster-1", groups])
+        stages.append(dict(after_restarts=i, membership_sha256=target, groups=groups))
+        if backend is not None and i == 2:
+            stages[-1]["nonvoting"] = [order[0]]
         processes[order[i - 1]] = voters[i - 1]["restart"]["after_process"]
         voters[i]["restart"].update(
             membership_sha256=target,

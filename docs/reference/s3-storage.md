@@ -858,11 +858,19 @@ any membership change requires a fresh plan and new evidence.
 For a planned reassignment among **already audited voters**, pin
 `initial_processes`, `keyrings` and `membership_transitions` in the
 cluster plan. Finish auditing every voter before the first restart.
-Keep all stores and voters in scope throughout. For example, if a shard
-moves from voters 4, 5, 6 to 5, 6, 7, another group must still cover
-voter 7 initially and voter 4 after the change. Each stage must cover
+Keep all stores and voters in scope throughout. Each stage must cover
 exactly the audited fleet. Changes to physical stores, keys, the group
 list or the fleet roster require a new plan and audits.
+
+For a single shard moving from voters 4, 5, 6 to 5, 6, 7, use
+`catalog-groups-v1` with all four replicas already provisioned and audited.
+Add `"nonvoting": ["7"]` alongside the initial `groups`. Omit `nonvoting`
+in the joint stage, then add `"nonvoting": ["4"]` alongside the final
+`groups`. Each list must exactly cover replicas absent from every incoming
+and outgoing voter set at that stage. Omit the field when the set is empty.
+Every replica must vote at some stage. The verifier still requires readiness,
+process continuity, local reads and key evidence for nonvoting replicas.
+They contribute no votes. A missing disk cannot use this classification.
 
 Start with stable groups. Each entry in `membership_transitions` contains
 `after_restarts`, a distinct `membership_sha256` and the entire new

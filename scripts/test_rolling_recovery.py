@@ -429,6 +429,100 @@ def bind_catalog_groups(handoff):
     return pin
 
 
+def single_shard_handoff(handoff):
+    recovery, _, _, _, _ = handoff
+    pin = recovery["rolling"]["primary"]
+    for stage in [pin, *pin["membership_transitions"]]:
+        stage["groups"] = {"17": stage["groups"]["data"]}
+    pin["nonvoting"] = ["d"]
+    pin["membership_transitions"][1]["nonvoting"] = ["a"]
+    return bind_catalog_groups(handoff)
+
+
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_single_shard_prepositioned_and_retained_replicas(handoff, backend):
+    _, observed, _, check, _ = handoff
+    from recovery.replica_roster import LiveReplicaOwners
+
+    pin = single_shard_handoff(handoff)
+    owners = LiveReplicaOwners()
+    for node, voter in enumerate(pin["order"], 1):
+        owner = (
+            f"antfly/data-raft/wal/v1/{node:032x}/17/{node}"
+            if backend == "raft"
+            else f"quepaxa-wal/{'61' * 32}/10/17/1/{node}"
+        )
+        owners.record({"cluster": "primary", "voter": voter, "node_id": node}, owner)
+    owners.check_catalog_membership({"primary": pin})
+    assert check(0)["nonvoting"] == ["d"]
+    joint = check(1, {"primary": observed["primary", "b"]["restart"]["transition"]})
+    assert "nonvoting" not in joint
+    assert joint["joint_groups"]["17"]["outgoing"]["voters"] == list("abc")
+    stable = check(2, {"primary": observed["primary", "c"]["restart"]["transition"]})
+    assert stable["nonvoting"] == ["a"]
+    assert stable["required_ready"] == list("abcd")
+    assert check()["next_check"] == "verify_retirement"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "voting",
+        "unknown",
+        "empty",
+        "duplicate",
+        "missing",
+        "opaque",
+        "unplanned",
+        "outgoing",
+        "read",
+        "quorum",
+        "live",
+    ],
+)
+def test_single_shard_handoff_preserves_full_inventory_and_both_majorities(
+    handoff, fault
+):
+    _, observed, final, check, _ = handoff
+    pin = single_shard_handoff(handoff)
+    joint, stable = pin["membership_transitions"]
+    if fault == "voting":
+        pin["nonvoting"].append("a")
+    elif fault == "unknown":
+        stable["nonvoting"].append("e")
+    elif fault == "empty":
+        joint["nonvoting"] = []
+    elif fault == "duplicate":
+        stable["nonvoting"].append("a")
+    elif fault == "missing":
+        del stable["nonvoting"]
+    elif fault == "opaque":
+        del pin["membership_format"]
+    elif fault == "unplanned":
+        del pin["membership_transitions"]
+    elif fault == "outgoing":
+        joint["nonvoting"] = ["a"]
+    elif fault == "read":
+        final["local_reads"] = list("bcd")
+    elif fault == "quorum":
+        # Incoming majority without the outgoing majority.
+        observed["primary", "b"]["restart"]["ready_during"] = list("cd")
+    elif fault == "live":
+        del final["live_inputs"]["a"]
+    with pytest.raises(ValueError):
+        check()
+
+
+def test_membership_schedule_rejects_permanent_observer(handoff):
+    from recovery.rolling import membership_schedule
+
+    pin = single_shard_handoff(handoff)
+    for stage in [pin, *pin["membership_transitions"]]:
+        stage.setdefault("nonvoting", []).append("e")
+    with pytest.raises(ValueError, match="unassigned replica"):
+        membership_schedule(pin, set("abcde"))
+
+
 @pytest.mark.parametrize("stage_index", [0, 1, 2])
 def test_catalog_export_binds_every_stage_before_rotation(handoff, stage_index):
     _, _, _, check, _ = handoff
