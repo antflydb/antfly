@@ -573,7 +573,7 @@ pub const Host = struct {
                 var req = try p.parse_query_fn(p.ptr, a, name, body.request);
                 req.include_stored = true;
                 req.include_all_fields = true;
-                const primary_table_id = if (source) |table| try bindRankedPrimary(a, table, shape, &req) else null;
+                const proof: RankedEvidence = if (source) |table| (try bindRankedText(a, table, shape, &req, p.collect)) orelse .{} else .{};
                 if (req.limit == 0 or req.limit > body.k) req.limit = body.k;
                 const response = (try p.reads_fn(p.ptr).query(alloc, name, req, .read_index)) orelse return error.ContextSearchUnavailable;
                 defer alloc.free(response.json);
@@ -584,7 +584,7 @@ pub const Host = struct {
                     const rows = try hydrateRows(p, alloc, a, name, keys);
                     return host_json.encodePageAlloc(alloc, rows, true);
                 }
-                return hitsPageAlloc(alloc, a, response.json, primary_table_id);
+                return hitsPageAlloc(alloc, a, response.json, proof);
             },
             .topology => {
                 const tables = try p.tables_fn(p.ptr, a);
@@ -777,9 +777,79 @@ fn physicalTextFence(catalog: std.json.Value, name: []const u8, field: ?[]const 
     return .{ .name = name, .incarnation = incarnation };
 }
 
+const RankedEvidence = struct {
+    primary: ?u64 = null,
+    producer: ?local.storage_db_enrichment_context_resolution.RankedProducerAudience = null,
+};
+
+const RankedProducer = struct {
+    fence: db_types.IndexAliasFence,
+    audience: db_types.RecordedContextAudience,
+    sources: []const u64,
+};
+
+/// Only direct document producers can be covered by their declared table
+/// identities alone. The owner checks all retained memberships against this
+/// exact set under the same index lease as the search, including empty pages.
+fn rankedProducer(a: Allocator, table: TableInfo, catalog: std.json.Value, name: []const u8, field: []const u8, collect: CollectEnrichments) !?RankedProducer {
+    if (catalog != .object or name.len == 0) return null;
+    const config = catalog.object.get(name) orelse return null;
+    if (config != .object) return null;
+    for (config.object.keys()) |key| {
+        if (!std.mem.eql(u8, key, "name") and !std.mem.eql(u8, key, "type") and !std.mem.eql(u8, key, "sources") and !std.mem.eql(u8, key, "_index_incarnation")) return null;
+    }
+    if (config.object.get("name")) |physical| {
+        if (physical != .string or !std.mem.eql(u8, physical.string, name)) return null;
+    }
+    const kind = config.object.get("type") orelse return null;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "full_text")) return null;
+    const incarnation = local.api_coverage_policy.incarnation(config) orelse return null;
+    if (incarnation == 0) return null;
+    const inputs = config.object.get("sources") orelse return null;
+    if (inputs != .array or inputs.array.items.len == 0) return null;
+    const configs = try collect.collect_fn(a, table.indexes_json);
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var ids: std.StringArrayHashMapUnmanaged(u64) = .empty;
+    const store = local.storage_db_enrichment_context_dependency_store;
+    for (inputs.array.items) |input| {
+        if (input != .object or input.object.count() != 2) return null;
+        const selected = input.object.get("field") orelse return null;
+        if (selected != .string or !std.mem.eql(u8, selected.string, field)) return null;
+        const artifact = input.object.get("artifact") orelse return null;
+        if (artifact != .string or artifact.string.len == 0) return null;
+        if ((try names.getOrPut(a, artifact.string)).found_existing) continue;
+        const cfg = for (configs) |candidate| {
+            if (std.mem.eql(u8, candidate.name, artifact.string)) break candidate;
+        } else return null;
+        if (cfg.kind != .asset or cfg.source_artifact_name.len != 0 or cfg.source != null or
+            cfg.neighbor_context != null or cfg.prior_context != null or cfg.context_sources_json.len == 0) return null;
+        var declaration = try ctx.parseStoredJson(a, cfg.context_sources_json);
+        defer declaration.deinit();
+        if (declaration.sources.len == 0) return null;
+        for (declaration.sources) |source| {
+            if (source.kind != .document or source.artifact_names.len != 0) return null;
+            const id = if (source.table_id.len == 0) table.table_id else store.parseServerTableIdentity(source.table_id) orelse return null;
+            if (!ids.contains(source.table_id)) try ids.put(a, try a.dupe(u8, source.table_id), id);
+        }
+    }
+    const allowed = try a.dupe([]const u8, ids.keys());
+    std.mem.sort([]const u8, allowed, {}, @import("context_index_access.zig").lessThan);
+    return .{
+        .fence = .{ .name = name, .incarnation = incarnation },
+        .audience = .{ .artifacts = names.keys(), .allowed_source_ids = allowed },
+        .sources = ids.values(),
+    };
+}
+
+fn bindRankedPrimary(a: Allocator, table: TableInfo, request: std.json.Value, req: *db_types.SearchRequest) !?u64 {
+    const evidence = try bindRankedText(a, table, request, req, null) orelse return null;
+    return evidence.primary;
+}
+
 /// Bind every physical index before attesting. Unsupported shapes leave
 /// the original request unchanged and cannot establish inherited access.
-fn bindRankedPrimary(a: Allocator, table: TableInfo, request: std.json.Value, req: *db_types.SearchRequest) !?u64 {
+fn bindRankedText(a: Allocator, table: TableInfo, request: std.json.Value, req: *db_types.SearchRequest, collect: ?CollectEnrichments) !?RankedEvidence {
+    if (req.recorded_context_audience != null) return null;
     if (req.full_text_queries.len != 1 or req.index_alias_fences.len != 0 or table.table_id == 0) return null;
     const name = req.full_text_queries[0].index_name;
     if (request != .object) return null;
@@ -795,7 +865,9 @@ fn bindRankedPrimary(a: Allocator, table: TableInfo, request: std.json.Value, re
     const term = search.object.get("match") orelse return null;
     if (term != .string or !primaryField(field)) return null;
     const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, table.indexes_json, .{});
-    const ranked = physicalTextFence(catalog, name, field.string) orelse return null;
+    const primary_fence = physicalTextFence(catalog, name, field.string);
+    const producer = if (primary_fence == null) try rankedProducer(a, table, catalog, name, field.string, collect orelse return null) orelse return null else null;
+    const ranked = primary_fence orelse producer.?.fence;
     if (request.object.get("filter_query")) |predicate| {
         if (!primaryPredicate(predicate, 0)) return null;
         const primary = table.primary_text_index orelse return null;
@@ -808,10 +880,14 @@ fn bindRankedPrimary(a: Allocator, table: TableInfo, request: std.json.Value, re
         if (req.filter_query_json.len != 0 or req.filter_text != null) return null;
         req.index_alias_fences = try a.dupe(db_types.IndexAliasFence, &.{ranked});
     }
-    return table.table_id;
+    if (producer) |bound| {
+        req.recorded_context_audience = bound.audience;
+        return .{ .producer = .{ .corpus = table.table_id, .sources = bound.sources } };
+    }
+    return .{ .primary = table.table_id };
 }
 
-fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8, primary_table_id: ?u64) ![]u8 {
+fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8, proof: RankedEvidence) ![]u8 {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
     var rows = std.ArrayListUnmanaged(local.storage_db_enrichment_context_resolution.Row).empty;
     hits: {
@@ -831,7 +907,7 @@ fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8, primary_table
             try rows.append(a, .{ .key = try a.dupe(u8, id.string), .value = try std.json.Stringify.valueAlloc(a, source, .{}) });
         }
     }
-    return host_json.encodeRankedPageAlloc(alloc, rows.items, true, primary_table_id);
+    return host_json.encodeRankedPageAlloc(alloc, rows.items, true, proof.primary, proof.producer);
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,7 +1408,7 @@ test "ranked primary source identity survives empty hits without claiming row co
     for ([_]?u64{ null, 42 }) |id| {
         const encoded = try hitsPageAlloc(a, a,
             \\{"responses":[{"hits":{"hits":[]}}],"ranked_primary_table_id":77}
-        , id);
+        , .{ .primary = id });
         const page = try std.json.parseFromSliceLeaky(host_json.WirePage, a, encoded, .{});
         try std.testing.expectEqual(id, page.ranked_primary_table_id);
         try std.testing.expectEqual(@as(usize, 0), page.rows.len);
@@ -1350,6 +1426,9 @@ test "ranked primary source requires negotiated evidence for the exact corpus" {
         }
         fn unused(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!resolution.CapturedArtifactInputs {
             return error.TestUnexpectedResult;
+        }
+        fn generated(_: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: u32) anyerror!resolution.Page {
+            return .{ .rows = try a.alloc(resolution.Row, 0), .exhausted = true, .ranked_producer_audience = .{ .corpus = 42, .sources = try a.dupe(u64, &.{17}) } };
         }
         fn request(_: *anyopaque, a: Allocator, table: []const u8, _: []const u8, _: u32) anyerror!resolution.Page {
             return .{ .rows = try a.alloc(resolution.Row, 0), .exhausted = true, .ranked_primary_table_id = if (std.mem.eql(u8, table, "srv:17")) 17 else 42 };
@@ -1387,6 +1466,29 @@ test "ranked primary source requires negotiated evidence for the exact corpus" {
         try std.testing.expectEqual(@as(usize, 0), current.inherited_rows.len);
         try std.testing.expectEqual(matches, !std.mem.eql(u8, &old.rendered.fingerprint, &current.rendered.fingerprint));
     }
+
+    reader.request_fn = Fixture.generated;
+    for ([_][]const u8{ "srv:42", "srv:43" }) |target| {
+        @constCast(&config.sources[0]).table_id = target;
+        var bindings = try ctx.bindForKeyAlloc(a, &config, "dep", document);
+        defer bindings.deinit();
+        reader.artifact_inputs_ready_fn = Fixture.legacy;
+        var old = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer old.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), old.inherited_source_table_ids.len);
+        reader.artifact_inputs_ready_fn = Fixture.ready;
+        if (std.mem.eql(u8, target, "srv:43")) {
+            try std.testing.expectError(error.InvalidDependencyState, resolution.resolveAlloc(a, reader, &bindings, .{}));
+            continue;
+        }
+        var current = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer current.deinit(a);
+        try std.testing.expect(current.inherited_audience_complete);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:17", "srv:42" }), current.inherited_source_table_ids);
+        try std.testing.expectEqual(@as(usize, 0), current.inherited_rows.len);
+        try std.testing.expect(!current.queries[0].complete);
+    }
+    reader.request_fn = Fixture.request;
 
     var pair = try ctx.parsePublicJson(a,
         \\{"first":{"query":{"table":"one","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["title"]},"second":{"query":{"table":"two","full_text_index":"titles","full_text_search":{"field":"title","match":"moon"},"limit":1},"fields":["title"]}}
@@ -1537,5 +1639,59 @@ test "ranked primary and captured artifact audiences activate together and remai
             try std.testing.expectEqualStrings("srv:17", ids[0]);
             try std.testing.expectEqualStrings(local.storage_db_enrichment_context_dependency_store.incomplete_inherited_audience, ids[ids.len - 1]);
         }
+    }
+}
+
+test "ranked generated source pins every producer and ignores response claims" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const collect = CollectEnrichments{ .collect_fn = testCollect };
+    const tables = [_]TableInfo{
+        .{ .table_id = 42, .name = "docs", .indexes_json = "{}" },
+        .{ .table_id = 17, .name = "refs", .indexes_json = "{}" },
+        .{ .table_id = 9, .name = "more", .indexes_json = "{}" },
+    };
+    const sources = try admitAlloc(a, &tables, collect, "docs", "note", try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"x":{"document":{"table":"more","key_from":"/other"},"fields":["title"]},"y":{"document":{"table":"refs","key_from":"/ref"},"fields":["title"]}}
+    , .{}), null, null);
+    const shape = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"full_text_index":"notes","full_text_search":{"field":"statement","match":"moon"}}
+    , .{});
+    const base: db_types.SearchRequest = .{ .full_text_queries = &.{.{ .name = "search", .index_name = "notes", .query = .match_all }} };
+    for ([_][]const u8{
+        \\[{"artifact":"note","field":"statement"}]
+        ,
+        \\[{"artifact":"note","field":"statement"},{"artifact":"missing","field":"statement"}]
+        ,
+        \\[{"artifact":"note","field":"other"}]
+        ,
+        \\[{"artifact":"note","field":"statement","extra":true}]
+        ,
+    }, 0..) |inputs, i| {
+        var owner = tables[0];
+        owner.indexes_json = try std.fmt.allocPrint(a, "{{\"notes\":{{\"type\":\"full_text\",\"_index_incarnation\":21,\"sources\":{s}}},\"enrichments\":[{{\"name\":\"note\",\"context_sources_json\":{f}}}]}}", .{ inputs, std.json.fmt(sources, .{}) });
+        var req = base;
+        const proof = try bindRankedText(a, owner, shape, &req, collect);
+        if (i != 0) {
+            try std.testing.expect(proof == null);
+            try std.testing.expect(req.recorded_context_audience == null and req.index_alias_fences.len == 0);
+            continue;
+        }
+        try std.testing.expect(proof.?.primary == null);
+        try std.testing.expectEqual(@as(u64, 21), req.index_alias_fences[0].incarnation);
+        const scope = req.recorded_context_audience.?;
+        try scope.validate();
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{"note"}), scope.artifacts);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:17", "srv:9" }), scope.allowed_source_ids);
+        const encoded = try hitsPageAlloc(a, a,
+            \\{"responses":[{"hits":{"hits":[]}}],"ranked_producer_audience":{"corpus":99,"sources":[80]}}
+        , proof.?);
+        const page = try std.json.parseFromSliceLeaky(host_json.WirePage, a, encoded, .{});
+        try std.testing.expect(page.ranked_primary_table_id == null);
+        try std.testing.expectEqual(@as(u64, 42), page.ranked_producer_audience.?.corpus);
+        const ids = page.ranked_producer_audience.?.sources;
+        try std.testing.expectEqual(@as(usize, 2), ids.len);
+        for ([_]u64{ 17, 9 }) |id| try std.testing.expect(std.mem.indexOfScalar(u64, ids, id) != null);
     }
 }

@@ -47,7 +47,16 @@ pub const Row = struct {
     }
 };
 
+/// The routed host binds a generated text index and the complete set of
+/// source tables admitted by its owner-side publication check. A separate
+/// wire field keeps older readers from treating it as primary-only evidence.
+pub const RankedProducerAudience = struct {
+    corpus: u64,
+    sources: []const u64,
+};
+
 pub const Page = struct {
+    ranked_producer_audience: ?RankedProducerAudience = null,
     ranked_primary_table_id: ?u64 = null,
     rows: []Row,
     /// True when the host has no rows after this page.
@@ -57,6 +66,7 @@ pub const Page = struct {
     indexed_rows: ?u32 = null,
 
     pub fn deinit(self: *Page, alloc: Allocator) void {
+        if (self.ranked_producer_audience) |proof| alloc.free(proof.sources);
         for (self.rows) |row| {
             alloc.free(row.key);
             alloc.free(row.value);
@@ -1050,7 +1060,17 @@ fn resolveSearch(work: *Workspace, reader: Reader, bound: *const ctx.Bound, atte
     };
     defer page.deinit(alloc);
     const identity = reader.identity(source.table_id);
-    if (attest and page.ranked_primary_table_id != null and
+    if (attest and page.ranked_producer_audience != null) {
+        const proof = page.ranked_producer_audience.?;
+        if (page.ranked_primary_table_id != null or proof.corpus == 0 or proof.sources.len == 0 or
+            store.parseServerTableIdentity(identity) != proof.corpus) return error.InvalidDependencyState;
+        try audience.includeCorpus(work.keep, identity);
+        var buf: [store.max_server_table_identity_len]u8 = undefined;
+        for (proof.sources) |id| {
+            if (id == 0) return error.InvalidDependencyState;
+            try audience.includeCorpus(work.keep, store.formatServerTableIdentity(&buf, id));
+        }
+    } else if (attest and page.ranked_primary_table_id != null and
         page.ranked_primary_table_id.? != 0 and store.parseServerTableIdentity(identity) == page.ranked_primary_table_id)
     {
         // Include the corpus in the generation fingerprint and durable audience.

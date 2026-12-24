@@ -3397,6 +3397,21 @@ class QueryAuthorizationPolicy(unittest.TestCase):
 
         ranked = function("resolveSearch")
         self.assertIn("constaudience=work.audience;", ranked)
+        generated = ranked[
+            ranked.index(
+                "if(attestandpage.ranked_producer_audience!=null)"
+            ) : ranked.index("elseif(attestandpage.ranked_primary_table_id")
+        ]
+        self.assertIn(
+            "page.ranked_primary_table_id!=nullorproof.corpus==0orproof.sources.len==0orstore.parseServerTableIdentity(identity)!=proof.corpus",
+            generated,
+        )
+        self.assertIn("tryaudience.includeCorpus(work.keep,identity);", generated)
+        self.assertIn("for(proof.sources)|id|", generated)
+        self.assertIn(
+            "tryaudience.includeCorpus(work.keep,store.formatServerTableIdentity(&buf,id));",
+            generated,
+        )
         self.assertIn(
             "if(attestandpage.ranked_primary_table_id!=nulland"
             "page.ranked_primary_table_id.?!=0and"
@@ -3870,14 +3885,17 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         # page sources (including ordinary graph hydration) must omit it.
         evidence = "ranked_primary_table_id"
         encode = "encodeRankedPageAlloc"
-        fields = {evidence, encode}
+        generated = "ranked_producer_audience"
+        fields = {evidence, generated, encode}
         observed = []
         for tree in ("antfly/src", "antfly-embedded/src"):
             for path in (ROOT / tree).rglob("*.zig"):
                 source = path.read_text()
                 if not any(field in source for field in fields):
                     continue
-                for owner, name in operations(source, fields, writes_only={evidence}):
+                for owner, name in operations(
+                    source, fields, writes_only={evidence, generated}
+                ):
                     if name in fields:
                         observed.append(
                             (path.relative_to(ROOT).as_posix(), owner, name)
@@ -3885,6 +3903,11 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertCountEqual(
             observed,
             [
+                (
+                    "antfly-embedded/src/storage/db/context_host_json.zig",
+                    "pageFrom",
+                    generated,
+                ),
                 ("antfly/src/api/context_host.zig", "hitsPageAlloc", encode),
                 (
                     "antfly-embedded/src/storage/db/context_host_json.zig",

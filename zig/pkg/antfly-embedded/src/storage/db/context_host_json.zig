@@ -249,7 +249,15 @@ fn pageFrom(alloc: Allocator, owned: []u8) !resolution.Page {
         dst.* = .{ .key = key, .value = try alloc.dupe(u8, src.value), .primary_image = src.primary_image };
         filled += 1;
     }
-    return .{ .rows = rows, .exhausted = parsed.value.exhausted, .ranked_primary_table_id = parsed.value.ranked_primary_table_id };
+    return .{
+        .rows = rows,
+        .exhausted = parsed.value.exhausted,
+        .ranked_primary_table_id = parsed.value.ranked_primary_table_id,
+        .ranked_producer_audience = if (parsed.value.ranked_producer_audience) |proof| .{
+            .corpus = proof.corpus,
+            .sources = try alloc.dupe(u64, proof.sources),
+        } else null,
+    };
 }
 
 test "json host adapter round trips pages and lookups" {

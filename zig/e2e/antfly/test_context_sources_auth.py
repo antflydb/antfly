@@ -1818,9 +1818,9 @@ def test_ranked_snapshot_descendant_requires_unfiltered_source_access(
             == expected_status
         )
 
-    # Neither an indirect field nor a generated index proves primary-only ranking.
+    # A non-simple filter cannot establish the complete set of ranking inputs.
     # Inherited audiences must then deny even an administrator.
-    unproven = predicate in ("unproven", "partial", "generated_index")
+    unproven = predicate in ("unproven", "partial")
     check_unfiltered = assert_ranked_denied if unproven else assert_ranked_allowed
     assert _wait_until(
         lambda: any(

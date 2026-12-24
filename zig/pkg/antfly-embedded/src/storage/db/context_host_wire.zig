@@ -186,16 +186,18 @@ pub const WirePage = struct {
     rows: []const struct { key: []const u8, value: []const u8, primary_image: bool = false } = &.{},
     exhausted: bool = true,
     ranked_primary_table_id: ?u64 = null,
+    ranked_producer_audience: ?resolution.RankedProducerAudience = null,
 };
 
 /// Encode a resolution page for the wire (hosts answering query/request).
 pub fn encodePageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool) ![]u8 {
-    return encodeRankedPageAlloc(alloc, rows, exhausted, null);
+    return encodeRankedPageAlloc(alloc, rows, exhausted, null, null);
 }
 
-/// Only the routed query host can attest to a fenced primary-field index.
+/// Only the routed query host can attest to a fenced ranking index.
 /// A complete table audience never implies complete ranked row evidence.
-pub fn encodeRankedPageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool, primary_table_id: ?u64) ![]u8 {
+pub fn encodeRankedPageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted: bool, primary_table_id: ?u64, producer: ?resolution.RankedProducerAudience) ![]u8 {
+    if (primary_table_id != null and producer != null) return error.InvalidDependencyState;
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "{\"rows\":[");
@@ -206,6 +208,7 @@ pub fn encodeRankedPageAlloc(alloc: Allocator, rows: []const resolution.Row, exh
         try out.append(alloc, '}');
     }
     try out.print(alloc, "],\"exhausted\":{}", .{exhausted});
+    if (producer) |proof| try out.print(alloc, ",\"ranked_producer_audience\":{f}", .{std.json.fmt(proof, .{})});
     if (primary_table_id) |id| try out.print(alloc, ",\"ranked_primary_table_id\":{d}", .{id});
     try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);

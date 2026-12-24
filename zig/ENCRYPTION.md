@@ -6575,9 +6575,16 @@ the whole operation. It combines the captured asset's source tables
 with the ranked corpus. A change to either audience changes the
 publication fingerprint even if the rendered bytes are identical.
 An incomplete capture or missing corpus proof leaves an explicit
-incomplete marker on the captured dependencies. A generated index used
-to rank hits, traversals that opt into generated edges and additional
-query stages still need independent evidence.
+incomplete marker on the captured dependencies.
+
+A full-text ranking index over named generated assets can establish a
+complete table audience when every producer uses only direct document
+inputs. The host pins the physical index incarnation and sends the
+producer names and declared table identities to storage. Storage checks
+retained publication memberships under the same lease as the search.
+The descendant requires unrestricted access to the corpus and every
+producer table, including for an empty page. Generated edges, indirect
+producers and additional query stages still need independent evidence.
 
 When a ranked source and a traversal share a publication, the resolver
 includes the traversal table in the inherited audience even for an empty
@@ -13043,11 +13050,11 @@ including regular and streaming responses on both storage configurations.
 The [ranked context tests](e2e/antfly/test_context_sources_auth.py) include
 a two-hop traversal whose start and end remain readable while the middle
 node is hidden. They also rank a generated note and use the result to
-generate a second artifact. A reader with both source grants can read
-the first result. The descendant stays hidden because a generated ranking
-index lacks a complete record of its contributing sources. After a cold
-restart the tests revoke each source grant separately and recheck the
-same bearer key, including highlights and dependency reports.
+generate a second artifact. The tests require both the ranked result
+and its descendant to be readable with unrestricted grants on both
+source tables. After a cold restart the tests revoke each source grant
+separately and recheck the same bearer key, including highlights and
+dependency reports.
 
 The [standby promotion test](e2e/antfly/test_standby.py) binds a search
 alias before seeding. It checks the alias against the physical index on
