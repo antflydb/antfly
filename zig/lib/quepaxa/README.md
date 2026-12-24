@@ -1729,7 +1729,7 @@ built with `-Dstrip=true` and SHA-256
 `ac65d2e8a6ed16f3abb7cc15a734954c688490cf1da4b7df6cbc1fc36d2019ec`.
 Run with `--include-recovery` and Wasmtime C API v45.0.2 to include the
 SQL extension and recovery cases. The passing run took 55 minutes 22 seconds.
-The [route report](../../bench/consensus/results/hosted-public-matrix-2026-12-19-macos-arm64.json)
+The [route report](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-19-macos-arm64.json)
 records the role and scenario for each observation. An earlier stripped build passed
 [16 matched performance and failover trials](../../bench/consensus/README.md#paired-releasefast-results-on-macos-arm64-december-19).
 The independent-document workload favored QuePaxa in both rounds. Shared
@@ -1750,7 +1750,7 @@ times. One unscoped Raft run timed out after 90 seconds with two of three
 schema acknowledgments. The third voter reported replay at sequence 2
 with a target of 3. The CHECK scan had already enforced the constraint.
 
-A later [stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-19-debug-macos-arm64.json)
+A later [stripped Debug run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-19-debug-macos-arm64.json)
 at `f25d3faaa4` passed all 156 tests in 1 hour 3 minutes 13 seconds. It
 covered the same 249 operations and exercised SQL foreign-key validation
 after cold restart. The paired schema repair stress run at `ea15972b7a`
@@ -1802,7 +1802,7 @@ skipped because the fixture requires QuePaxa shard ownership. All three
 five-voter DAG placements passed, as did four additional paired repetitions
 of the active graph cutover. The full matrix above predates this read fix.
 
-The [90-scenario stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-19-90-debug-macos-arm64.json)
+The [90-scenario stripped Debug run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-19-90-debug-macos-arm64.json)
 at `6f1fe42d3f` passed all 180 cases on December 19, 2026 on macOS arm64
 in 1 hour 20 minutes 27 seconds. The executable SHA-256 was
 `c4688009d63c1cc70515e7b128966fda901b0ac71cc3a501b0a858c53ff72be0`.
@@ -1814,7 +1814,7 @@ fix and tenant gateway merge. A separate run on `66d392e69e` passed the
 eight new cases for the gateway SDK, tools, data-only outage and snapshot
 log.
 
-The [94-scenario stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-20-94-debug-macos-arm64.json)
+The [94-scenario stripped Debug run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-20-94-debug-macos-arm64.json)
 on December 20, 2026 passed all 188 cases on macOS arm64 in 1 hour
 29 minutes 24 seconds. All three roles used the same executable built
 at `66d392e69e` with SHA-256
@@ -1893,7 +1893,7 @@ failed the clean shutdown assertion. Both failures remain unexplained.
 These two Debug builds exercise a development upgrade within the first
 QuePaxa release series.
 
-The [117-scenario stripped ReleaseFast run](../../bench/consensus/results/hosted-public-matrix-2026-12-21-117-releasefast-macos-arm64.json)
+The [117-scenario stripped ReleaseFast run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-21-117-releasefast-macos-arm64.json)
 used the macOS arm64 counter benchmark executable from `9cc01a39ab` with
 fixtures at `11acf5b11a`. All 234 cases passed in 6,137.51 seconds with
 recovery enabled. Both engines succeeded on 241 routes. Eight routes have
@@ -1919,7 +1919,7 @@ the row becomes readable with exactly one proposal. Both exact replays
 passed, including graph reads after cutover. The [matched crash trials](../../bench/consensus/README.md#dispatch-and-recovery-december-22)
 also checked acknowledged and unacknowledged writes on cold quorums.
 
-The [December 22 stripped ReleaseFast run](../../bench/consensus/results/hosted-public-matrix-2026-12-22-117-releasefast-macos-arm64.json)
+The [December 22 stripped ReleaseFast run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-22-117-releasefast-macos-arm64.json)
 used the macOS arm64 server from `e2baa972b6` and fixtures at `5be88e462a`.
 All 117 scenarios passed on both engines with recovery enabled (234 cases
 in 6,359.44 seconds). Both engines succeeded on 241 routes. Eight routes
@@ -1930,7 +1930,7 @@ read-committed transaction once if its first read receives the retryable
 snapshot refusal (SQLSTATE `40001`). The original repeatable-read snapshot
 check still runs once.
 
-The [December 22 stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-22-120-debug-macos-arm64.json)
+The [December 22 stripped Debug run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-22-120-debug-macos-arm64.json)
 at `3675dc1e5f` passed all 120 pairs with recovery enabled (240 cases
 in 7,488.05 seconds). Both engines succeeded on 241 routes and had
 rejection coverage only on eight. The run includes the rolling index
@@ -1941,7 +1941,7 @@ The 12 catalog pairs added in `e3f93ab13d` passed separately on that
 binary, along with two mixed-backend cases and six PostgreSQL cases.
 The archived report covers the 120 pairs selected at launch.
 
-The [December 23 stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-23-137-debug-macos-arm64.json)
+The [December 23 stripped Debug run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-23-137-debug-macos-arm64.json)
 at `6ca611ee1e` passed all 137 pairs with recovery enabled (274 cases in
 8,354.86 seconds). The metadata, data and CLI processes used SHA-256
 `47b79a7e0d8094a3e58827e22343e8e0e01d9f509d3090cc37e3bc84d73bf75c`.
@@ -1970,7 +1970,7 @@ removal after pinning, and stale pages after progress collection. This
 change prevents the observed divergence on fresh installs. It does not
 repair counters that already diverged in earlier builds.
 
-The [December 24 stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-24-137-debug-macos-arm64.json)
+The [December 24 stripped Debug run](https://github.com/antflydb/antfly/blob/d27f72234f7c4fce1e6a865ce02961a3e2b32918/zig/bench/consensus/results/hosted-public-matrix-2026-12-24-137-debug-macos-arm64.json)
 passed 274 cases in 7,744.32 seconds with recovery enabled. The combined
 executable had SHA-256
 `3131c93f3bbe2376b9d8233eef28526c75421dba14147e33fcdd9dd777ce5b31`.
