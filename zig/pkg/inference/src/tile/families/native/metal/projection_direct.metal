@@ -40,11 +40,31 @@ kernel void antfly_apply_linear_bias_2d(device float *output [[buffer(0)]], devi
     uint col = gid - (gid / p.out_dim) * p.out_dim;
     output[gid] += bias[col];
 }
+// plan-2106 structural-gap investigation: this stages half weight/input
+// tiles via antfly_qmm_q6_k (zig/lib/tile/src/quant_matmul.zig), like
+// the dense Q4_K kernel and Q6_K's own grouped/routed-expert path;
+// Apple GPU simdgroup_matrix throughput for half is well above float,
+// and parity against a float tile measured bit-identical token ids on
+// every model whose weights reach this kernel. The tile element type
+// is a property of that shared description, not of this kernel body;
+// moving the kernel itself into the quant_matmul family's generated
+// entries (as the structurally identical Q4_K kernel already is) is
+// unsafe here without also relocating this family's other, physically
+// non-sequential generated regions: deleting this native-program:entry
+// from the middle of this file once (to do exactly that) shifted every
+// later entry's index, and the numbered region some such entry lands
+// in is not guaranteed to sit after every hand-written symbol it
+// calls - it scrambled antfly_i2_s_linear_i8 ahead of its
+// antfly_i2_s_projection helper and failed the Metal compile. Keeping
+// this entry at its original position avoids that; only the shared
+// tile type changed.
 // native-program:entry antfly_q6_k_high_row_mm_matrix_m64_n64
 // native-program:indent 11
 kernel void antfly_q6_k_high_row_mm_matrix_m64_n64(device const float *input [[buffer(0)]], device const uchar *weight_q6_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
-    threadgroup uchar shared[16384];
-    antfly_k_mm_matrix_m64_n64<float, float, true>(input, weight_q6_k, output, rows, in_dim, out_dim, thread_pos, group_pos, simdgroup_id, shared);
+    threadgroup float shared_f[2048];
+    const uint first_o = group_pos.x * 64u, first_r = group_pos.y * 64u;
+    if (in_dim <= 0 || (uint(in_dim) & 255u) != 0u || first_r >= uint(rows) || first_o >= uint(out_dim)) return;
+    antfly_qmm_tile<antfly_qmm_q6_k, float, false>(input, weight_q6_k, output, uint(in_dim), uint(out_dim), first_o, first_r, uint(rows), nullptr, 0u, 0u, thread_pos.x, simdgroup_id, shared_f);
 }
 // native-program:entry antfly_q8_0_qkv_linear_mmv
 // native-program:indent 11
@@ -373,3 +393,12 @@ kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(
 kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant antfly_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
     antfly_project_bf16_pair_split_k<16>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
 }
+// native-program:entry antfly_f32_affine_gelu_exact_tile16x64
+// native-program:indent 8
+kernel void antfly_f32_affine_gelu_exact_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,1>(x,w,bias,bias,y,p,group); }
+// native-program:entry antfly_f32_affine_residual_tile16x64
+// native-program:indent 8
+kernel void antfly_f32_affine_residual_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant Params&p[[buffer(4)]],device float*residual[[buffer(5)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,2>(x,w,bias,residual,y,p,group); }
+// native-program:entry antfly_f32_product_tile16x64
+// native-program:indent 8
+kernel void antfly_f32_product_tile16x64(device float*x[[buffer(0)]],device float*w[[buffer(1)]],device float*y[[buffer(2)]],constant Params&p[[buffer(3)]],uint2 group[[threadgroup_position_in_grid]]){ antfly_mpp_affine_epilogue<16,64,4,0>(x,w,y,y,y,p,group); }

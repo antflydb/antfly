@@ -36,6 +36,64 @@ pub const CUstreamCaptureStatus = c_uint;
 pub const CUgraphGetNodesFn = *const fn (CUgraph, ?[*]CUgraphNode, *usize) callconv(.c) CUresult;
 pub const CUgraphNodeGetTypeFn = *const fn (CUgraphNode, *c_uint) callconv(.c) CUresult;
 pub const CUgraphChildGraphNodeGetGraphFn = *const fn (CUgraphNode, *CUgraph) callconv(.c) CUresult;
+pub const CU_GRAPH_NODE_TYPE_KERNEL: c_uint = 0;
+pub const CU_GRAPH_NODE_TYPE_MEMCPY: c_uint = 1;
+pub const CU_GRAPH_NODE_TYPE_MEMSET: c_uint = 2;
+pub const CU_GRAPH_NODE_TYPE_EMPTY: c_uint = 5;
+/// `CUDA_KERNEL_NODE_PARAMS_v2`.
+pub const CUDA_KERNEL_NODE_PARAMS = extern struct {
+    func: CUfunction = null,
+    gridDimX: c_uint = 0,
+    gridDimY: c_uint = 0,
+    gridDimZ: c_uint = 0,
+    blockDimX: c_uint = 0,
+    blockDimY: c_uint = 0,
+    blockDimZ: c_uint = 0,
+    sharedMemBytes: c_uint = 0,
+    kernelParams: ?[*]?*const anyopaque = null,
+    extra: ?[*]?*anyopaque = null,
+    kern: ?*anyopaque = null,
+    ctx: ?*anyopaque = null,
+};
+pub const CUDA_MEMCPY3D = extern struct {
+    srcXInBytes: usize = 0,
+    srcY: usize = 0,
+    srcZ: usize = 0,
+    srcLOD: usize = 0,
+    srcMemoryType: c_uint = 0,
+    srcHost: ?*const anyopaque = null,
+    srcDevice: CUdeviceptr = 0,
+    srcArray: ?*anyopaque = null,
+    reserved0: ?*anyopaque = null,
+    srcPitch: usize = 0,
+    srcHeight: usize = 0,
+    dstXInBytes: usize = 0,
+    dstY: usize = 0,
+    dstZ: usize = 0,
+    dstLOD: usize = 0,
+    dstMemoryType: c_uint = 0,
+    dstHost: ?*anyopaque = null,
+    dstDevice: CUdeviceptr = 0,
+    dstArray: ?*anyopaque = null,
+    reserved1: ?*anyopaque = null,
+    dstPitch: usize = 0,
+    dstHeight: usize = 0,
+    WidthInBytes: usize = 0,
+    Height: usize = 0,
+    Depth: usize = 0,
+};
+pub const CUDA_MEMSET_NODE_PARAMS = extern struct {
+    dst: CUdeviceptr = 0,
+    pitch: usize = 0,
+    value: c_uint = 0,
+    elementSize: c_uint = 0,
+    width: usize = 0,
+    height: usize = 0,
+};
+pub const CUgraphKernelNodeGetParamsFn = *const fn (CUgraphNode, *CUDA_KERNEL_NODE_PARAMS) callconv(.c) CUresult;
+pub const CUgraphMemcpyNodeGetParamsFn = *const fn (CUgraphNode, *CUDA_MEMCPY3D) callconv(.c) CUresult;
+pub const CUgraphMemsetNodeGetParamsFn = *const fn (CUgraphNode, *CUDA_MEMSET_NODE_PARAMS) callconv(.c) CUresult;
+pub const CUfuncGetParamInfoFn = *const fn (CUfunction, usize, *usize, *usize) callconv(.c) CUresult;
 
 pub const CUgraphExecUpdateResult = c_uint;
 pub const CUgraphInstantiateResult = c_uint;
@@ -196,6 +254,10 @@ pub const CudaDriver = struct {
         cuGraphGetNodes: ?CUgraphGetNodesFn = null,
         cuGraphNodeGetType: ?CUgraphNodeGetTypeFn = null,
         cuGraphChildGraphNodeGetGraph: ?CUgraphChildGraphNodeGetGraphFn = null,
+        cuGraphKernelNodeGetParams: ?CUgraphKernelNodeGetParamsFn = null,
+        cuGraphMemcpyNodeGetParams: ?CUgraphMemcpyNodeGetParamsFn = null,
+        cuGraphMemsetNodeGetParams: ?CUgraphMemsetNodeGetParamsFn = null,
+        cuFuncGetParamInfo: ?CUfuncGetParamInfoFn = null,
         cuGraphInstantiate: *const fn (phGraphExec: *CUgraphExec, hGraph: CUgraph, flags: c_ulonglong) callconv(.c) CUresult,
         cuGraphInstantiateWithParams: ?*const fn (phGraphExec: *CUgraphExec, hGraph: CUgraph, instantiateParams: *CUDA_GRAPH_INSTANTIATE_PARAMS) callconv(.c) CUresult,
         cuGraphExecUpdate: ?CUgraphExecUpdateFn,
@@ -262,6 +324,12 @@ pub const CudaDriver = struct {
                 .cuGraphGetNodes = lookupOptional(&lib, CUgraphGetNodesFn, "cuGraphGetNodes"),
                 .cuGraphNodeGetType = lookupOptional(&lib, CUgraphNodeGetTypeFn, "cuGraphNodeGetType"),
                 .cuGraphChildGraphNodeGetGraph = lookupOptional(&lib, CUgraphChildGraphNodeGetGraphFn, "cuGraphChildGraphNodeGetGraph"),
+                // The `_v2` entry takes the struct with `kern` and `ctx`; the
+                // unversioned one is the shorter CUDA 11 layout.
+                .cuGraphKernelNodeGetParams = lookupOptional(&lib, CUgraphKernelNodeGetParamsFn, "cuGraphKernelNodeGetParams_v2"),
+                .cuGraphMemcpyNodeGetParams = lookupOptional(&lib, CUgraphMemcpyNodeGetParamsFn, "cuGraphMemcpyNodeGetParams"),
+                .cuGraphMemsetNodeGetParams = lookupOptional(&lib, CUgraphMemsetNodeGetParamsFn, "cuGraphMemsetNodeGetParams"),
+                .cuFuncGetParamInfo = lookupOptional(&lib, CUfuncGetParamInfoFn, "cuFuncGetParamInfo"),
                 .cuGraphInstantiate = lookup(&lib, @TypeOf(@as(Table, undefined).cuGraphInstantiate), "cuGraphInstantiateWithFlags") catch return error.CudaSymbolMissing,
                 .cuGraphInstantiateWithParams = lookupOptional(&lib, *const fn (phGraphExec: *CUgraphExec, hGraph: CUgraph, instantiateParams: *CUDA_GRAPH_INSTANTIATE_PARAMS) callconv(.c) CUresult, "cuGraphInstantiateWithParams"),
                 .cuGraphExecUpdate = lookupGraphExecUpdate(&lib),

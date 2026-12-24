@@ -38,6 +38,9 @@ pub const metal_runtime = if (build_options.enable_metal) @import("backends/meta
 pub const metal_native_provider = if (build_options.enable_metal) @import("backends/metal_native_provider.zig") else struct {};
 pub const metal_tensor = if (build_options.enable_metal) @import("backends/metal_tensor.zig") else struct {};
 pub const graph = @import("graph/root.zig");
+pub const native_transnetv2 = @import("native_transnetv2.zig");
+pub const native_nemotron3_diarization = @import("native_nemotron3_diarization.zig");
+pub const plan = @import("plan/root.zig");
 pub const io = @import("io/io.zig");
 pub const ops = @import("ops/ops.zig");
 pub const run = @import("run/root.zig");
@@ -51,6 +54,9 @@ pub const native_backend_choice = @import("native_backend_choice.zig");
 pub const metal_generated_quant_stats = @import("metal_generated_quant_stats.zig");
 pub const kernel_jit_profile_output = @import("kernel_jit_profile_output.zig");
 pub const server = struct {
+    pub const gemmarilla = @import("server/gemmarilla_service.zig");
+    pub const memorilla = @import("server/memorilla_service.zig");
+    pub const memorilla_dispatch = @import("server/memorilla_dispatch.zig");
     pub const model_manager = @import("server/model_manager.zig");
 };
 pub const pipelines = struct {
@@ -58,6 +64,7 @@ pub const pipelines = struct {
     pub const generation = @import("pipelines/generation.zig");
     pub const image = @import("pipelines/image.zig");
     pub const media_chunking = @import("pipelines/media_chunking.zig");
+    pub const shot_boundaries = @import("pipelines/shot_boundaries.zig");
     pub const embedding_gemma2 = @import("pipelines/embedding_gemma2.zig");
     pub const embedding_gemma2_video = @import("pipelines/embedding_gemma2_video.zig");
     pub const audio = @import("pipelines/audio.zig");
@@ -68,6 +75,7 @@ pub const pipelines = struct {
     pub const gliner_boundary_pipeline = @import("pipelines/gliner_boundary_pipeline.zig");
 };
 pub const finetune = struct {
+    pub const gemma4_head_cuda = @import("finetune/gemma4_head_cuda.zig");
     pub const embedding_gemma2_job = @import("finetune/embedding_gemma2_job.zig");
     pub const embedding_gemma2_runner = @import("finetune/embedding_gemma2_runner.zig");
     pub const embedding_gemma2_data = @import("finetune/embedding_gemma2_data.zig");
@@ -86,6 +94,7 @@ pub const finetune = struct {
     pub const embedding_gemma2_export = @import("finetune/embedding_gemma2_export.zig");
     pub const embedding_gemma2_checkpoint = @import("finetune/embedding_gemma2_checkpoint.zig");
     pub const embedding_gemma2_adapter_state = @import("finetune/embedding_gemma2_adapter_state.zig");
+    pub const glide_merge = @import("finetune/glide_merge.zig");
     pub const glide_training = @import("finetune/glide_training.zig");
     pub const laya_job = @import("finetune/laya/job.zig");
     pub const laya_evaluate = @import("finetune/laya/evaluate.zig");
@@ -102,6 +111,7 @@ pub const finetune = struct {
     pub const gliner2 = @import("finetune/gliner2.zig");
     pub const gliner2_boundary = @import("finetune/gliner2_boundary.zig");
     pub const gliner2_data = @import("finetune/gliner2_data.zig");
+    pub const gliner2_qat = @import("finetune/gliner2_qat.zig");
     pub const gliner2_run_validation = @import("finetune/gliner2_run_validation.zig");
     pub const entity_cleanup_data = @import("finetune/entity_cleanup_data.zig");
     pub const entity_cleanup_gliner_cache = @import("finetune/entity_cleanup_gliner_cache.zig");
@@ -113,6 +123,7 @@ pub const finetune = struct {
     pub const gemma4_multimodal_real_autodiff = @import("finetune/gemma4_multimodal_real_autodiff.zig");
     pub const text_encoder_boundary = @import("finetune/text_encoder_boundary.zig");
     pub const gliner2_real_autodiff = @import("finetune/gliner2_real_autodiff.zig");
+    pub const moe_qat = @import("finetune/moe_qat.zig");
     pub const real_autodiff_trainer = @import("finetune/real_autodiff_trainer.zig");
     pub const graph_weight_bridge = @import("finetune/graph_weight_bridge.zig");
     pub const graph_input_binder = @import("finetune/graph_input_binder.zig");
@@ -217,6 +228,33 @@ test "model aware media audio projector declarations" {
     _ = @import("architectures/gemma4_projector.zig");
 }
 
+test "transnetv2 shot detection declarations" {
+    _ = pipelines.shot_boundaries;
+    _ = native_transnetv2;
+    _ = native_nemotron3_diarization;
+    _ = @import("pipelines/log_mel_graph.zig");
+    _ = @import("native_parakeet.zig");
+}
+
+test "plan compute declarations" {
+    _ = plan;
+}
+
 test {
+    _ = finetune.recipe;
+    _ = @import("finetune/qat.zig");
+    _ = @import("finetune/gliner/boundary_qat.zig");
+    _ = @import("finetune/qat_cuda_test.zig");
+    _ = @import("finetune/qat_codec.zig");
+    _ = @import("finetune/lora_merge.zig");
+    _ = finetune.gliner2_qat;
+    _ = finetune.moe_qat;
+    _ = @import("finetune/inkling2_training_state.zig");
+    _ = @import("finetune/cuda_lora_checkpoint.zig");
+    _ = @import("finetune/test/bert_integration_test.zig");
+    _ = @import("finetune/test/qwen2_integration_test.zig");
+    _ = @import("finetune/test/deberta_integration_test.zig");
+    _ = @import("finetune/test/layoutlmv3_integration_test.zig");
+    _ = @import("finetune/test/fused_chunker_integration_test.zig");
     _ = execution;
 }

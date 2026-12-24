@@ -32,11 +32,25 @@ pub fn nativeTextEncoderRequest(input_bytes: usize, rows: usize, dimensions: usi
     };
 }
 
+/// The most rows a compact encoder forward takes (`forwardPackedPooledEmbeddingsCT`).
+pub const max_compact_cohort = 64;
+
+/// Flat texts one encoder forward takes. A padded forward keeps four. A
+/// compact forward holds only active rows, each text attending within its
+/// own rows, so a request's short texts share one forward instead of one per
+/// four. `ANTFLY_EMBEDDINGGEMMA2_TEXT_COHORT` sets the limit; 4 restores the
+/// earlier grouping.
+pub fn textCohortLimit(compact: bool) usize {
+    if (!compact) return 4;
+    const requested = @import("antfly_platform").env.getenvUsize("ANTFLY_EMBEDDINGGEMMA2_TEXT_COHORT") orelse return 32;
+    return @min(@max(requested, 1), max_compact_cohort);
+}
+
 pub fn cohortCount(lengths: []const usize, maximum: usize, compact: bool) usize {
     var count: usize = 0;
     var tokens: usize = 0;
     var longest: usize = 0;
-    for (lengths[0..@min(lengths.len, @min(maximum, 4))]) |length| {
+    for (lengths[0..@min(lengths.len, @min(maximum, max_compact_cohort))]) |length| {
         if (length == 0 or length > 8192) break;
         const next = @max(longest, length);
         if (if (compact) tokens + length > 8192 else next * (count + 1) > 8192 or (count > 0 and next * (count + 1) * 4 > (tokens + length) * 5)) break;
@@ -96,6 +110,16 @@ test "prepared text cohorts share packet geometry and reserve their actual compa
     try std.testing.expectEqual(compact.request.input_bytes, padded.request.input_bytes);
     try std.testing.expectEqual(compact.request.output_bytes, padded.request.output_bytes);
     try std.testing.expectError(error.ResourceLimitExceeded, textCohort(&.{ 32, 48 }, std.math.maxInt(usize), true));
+}
+
+test "compact text cohorts take a request's short texts in one forward" {
+    const short: [40]usize = @splat(14);
+    try std.testing.expectEqual(@as(usize, 32), cohortCount(&short, 32, true));
+    try std.testing.expectEqual(@as(usize, 4), cohortCount(&short, 4, true));
+    try std.testing.expectEqual(@as(usize, 40), cohortCount(&short, max_compact_cohort, true));
+    const long: [32]usize = @splat(510);
+    try std.testing.expectEqual(@as(usize, 16), cohortCount(&long, 32, true));
+    try std.testing.expectEqual(@as(usize, 4), textCohortLimit(false));
 }
 
 test "admission native text groups use token rows within the default CPU scratch envelope" {

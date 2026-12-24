@@ -191,6 +191,36 @@ pub fn glinerBoundaryFusedFfnOp(ctx: *anyopaque, request: *const ops.gliner_boun
     return result;
 }
 
+/// Copy each private tensor into a mapped landing buffer inside the open
+/// scope frame. A tensor that cannot be staged keeps its ordinary download.
+pub fn glinerBoundaryStageDownloadsOp(ctx: *anyopaque, tensors: []const CT) void {
+    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+    if (!self.boundary_scope.stats.active) return;
+    const runtime = self.provider_impl.raw_decode_runtime orelse return;
+    if (!metal_runtime.hasActiveFrame(runtime) or metal_runtime.hasSubmittedFrame(runtime)) return;
+    self.boundary_staged_download_count = 0;
+    for (tensors) |ct| {
+        const slot = self.boundary_staged_download_count;
+        if (slot == self.boundary_staged_downloads.len) return;
+        const source = MetalCompute.boundaryFloatDevice(ct) catch continue;
+        const handle = source.deviceHandle() orelse continue;
+        // Mapped storage is read in place once the frame finishes.
+        if (metal_runtime.antfly_metal_buffer_contents(handle) != null) continue;
+        const bytes = source.deviceByteLen();
+        if (bytes == 0) continue;
+        if (self.boundary_download_staging[slot] == null or self.boundary_download_staging[slot].?.deviceByteLen() < bytes) {
+            const elements = std.math.cast(i32, bytes / @sizeOf(f32)) orelse continue;
+            const grown = MetalTensor.deviceAllocateFresh(runtime, bytes, .shared, &.{elements}) catch continue;
+            if (self.boundary_download_staging[slot]) |*staging| staging.deinit();
+            self.boundary_download_staging[slot] = grown;
+        }
+        const staging = self.boundary_download_staging[slot].?.deviceHandle() orelse continue;
+        if (metal_runtime.antfly_metal_buffer_copy(runtime, handle, source.deviceByteOffset(), staging, 0, bytes) != 0) continue;
+        self.boundary_staged_downloads[slot] = .{ .handle = handle, .byte_offset = source.deviceByteOffset(), .byte_len = bytes };
+        self.boundary_staged_download_count += 1;
+    }
+}
+
 pub fn glinerBoundaryScopeOp(ctx: *anyopaque, request: *const ops.gliner_boundary_device.ScopeRequest) anyerror!ops.gliner_boundary_device.ScopeStats {
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
     switch (request.*) {
@@ -211,6 +241,8 @@ pub fn glinerBoundaryScopeOp(ctx: *anyopaque, request: *const ops.gliner_boundar
             next.stats.generation = generation;
             try metal_runtime.beginFrame(runtime);
             self.boundary_scope = next;
+            // A staged copy describes a tensor as the previous scope left it.
+            self.boundary_staged_download_count = 0;
         },
         .finish => |finish| {
             try self.boundary_scope.validateGeneration(finish.generation);
@@ -582,7 +614,9 @@ fn exerciseLegacyGlinerMps(mode: enum { parity, allocation }) !void {
                 .{ .rows = 17, .framed = true },
                 .{ .rows = 3, .framed = false },
             };
-            for (cases) |case| {
+            for ([_]metal_compute_mod.TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| for (cases) |case| {
+                const route_env = try route.apply();
+                defer route_env.restore();
                 const values = try a.alloc(f32, case.rows * dim);
                 defer a.free(values);
                 for (values, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13) % 37)) - 18)) * 0.071;
@@ -621,7 +655,10 @@ fn exerciseLegacyGlinerMps(mode: enum { parity, allocation }) !void {
                 try std.testing.expectEqual(before_transfer.host_mirror_download_bytes, after_transfer.host_mirror_download_bytes);
                 try std.testing.expectEqual(before_transfer.to_host_device_calls, after_transfer.to_host_device_calls);
                 if (case.framed) {
-                    try std.testing.expectEqual(before_dispatch.mps_dense_linear_active_frame_calls + 5, after_dispatch.mps_dense_linear_active_frame_calls);
+                    // From 16 rows the encoder tile takes every projection
+                    // but the packed pair, which stays one vendor product.
+                    const vendor_calls: u64 = if (case.rows >= 16 and route == .encoder_tile) 1 else 5;
+                    try std.testing.expectEqual(before_dispatch.mps_dense_linear_active_frame_calls + vendor_calls, after_dispatch.mps_dense_linear_active_frame_calls);
                     try std.testing.expectEqual(before_dispatch.mps_dense_linear_standalone_calls, after_dispatch.mps_dense_linear_standalone_calls);
                 } else {
                     try std.testing.expectEqual(before_dispatch.mps_dense_linear_standalone_calls + 6, after_dispatch.mps_dense_linear_standalone_calls);
@@ -646,7 +683,7 @@ fn exerciseLegacyGlinerMps(mode: enum { parity, allocation }) !void {
                     defer a.free(actual);
                     for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-5);
                 }
-            }
+            };
         }
     }
     try std.testing.expectEqual(initial.device_owned_live_bytes, metal_tensor_mod.memoryStatsSnapshot().device_owned_live_bytes);

@@ -249,6 +249,13 @@ pub const MmapRegion = struct {
         advise(@constCast(bytes.ptr), bytes.len, .dont_need);
     }
 
+    /// For bounded importers that fund a single transfer window. A failed
+    /// release must stop the importer before it starts the next window.
+    pub fn releaseMappedPages(bytes: []const u8) !void {
+        if (bytes.len != 0 and !tryAdvise(@constCast(bytes.ptr), bytes.len, .dont_need))
+            return error.MappedPageReleaseFailed;
+    }
+
     /// Release clean pages for a consumed file-backed range. The mapping stays
     /// valid: a later access faults the bytes back from the file. This is an
     /// advisory Linux optimization and deliberately cannot fail allocation or
@@ -697,6 +704,32 @@ pub fn prefetchFile(
     return prefetchFileContents(io, allocator, fd, file_size, workers);
 }
 
+/// Read a file once, in order, so the page cache holds it before a loader
+/// that consumes every byte touches the mapping. A cold mapping is otherwise
+/// read through page faults: one readahead window per fault where access is
+/// sequential and one page per fault where the tensor region is advised
+/// random, both several times slower than a plain read stream. Returns the
+/// bytes read; zero where the platform has no file advice.
+pub fn readAheadFile(allocator: std.mem.Allocator, path: []const u8) !u64 {
+    if (comptime !supports_posix_file_advice) return 0;
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+    const fd = try openReadOnlyZ(path_z);
+    defer closeFd(fd);
+    const file_size = try fileSizeFromFd(fd);
+    if (file_size == 0) return 0;
+    _ = c.posix_fadvise(fd, 0, @intCast(file_size), c.POSIX_FADV_SEQUENTIAL);
+    const buffer = try std.heap.page_allocator.alloc(u8, 8 * 1024 * 1024);
+    defer std.heap.page_allocator.free(buffer);
+    var offset: u64 = 0;
+    while (offset < file_size) {
+        const n = try readAt(fd, buffer[0..@intCast(@min(file_size - offset, buffer.len))], offset);
+        if (n == 0) return error.IncompleteRead;
+        offset += n;
+    }
+    return offset;
+}
+
 fn prefetchFileContents(io: std.Io, allocator: std.mem.Allocator, fd: std.posix.fd_t, file_size: u64, workers: usize) !FilePrefetchResult {
     const Worker = struct {
         fd: std.posix.fd_t,
@@ -934,6 +967,10 @@ fn writeAllAt(fd: std.posix.fd_t, bytes: []const u8, offset: u64) !void {
 }
 
 fn advise(ptr: [*]u8, len: usize, advice: Advice) void {
+    _ = tryAdvise(ptr, len, advice);
+}
+
+fn tryAdvise(ptr: [*]u8, len: usize, advice: Advice) bool {
     if (comptime builtin.link_libc) {
         const c_advice: u32 = switch (advice) {
             .sequential => c.MADV_SEQUENTIAL,
@@ -941,16 +978,17 @@ fn advise(ptr: [*]u8, len: usize, advice: Advice) void {
             .dont_need => c.MADV_DONTNEED,
             // Linux UAPI MADV_POPULATE_READ, introduced in 5.14. The Zig
             // standard library currently exposes the constants through PAGEOUT.
-            .populate_read => if (comptime supports_posix_file_advice) 22 else return,
+            .populate_read => if (comptime supports_posix_file_advice) 22 else return false,
         };
-        const page_size = std.heap.page_size_min;
+        const page_size = std.heap.pageSize();
         const start = @intFromPtr(ptr);
         const aligned_start = std.mem.alignBackward(usize, start, page_size);
         const prefix = start - aligned_start;
         const advised_len = len + prefix;
-        const aligned_ptr: *align(page_size) anyopaque = @ptrFromInt(aligned_start);
-        _ = c.madvise(aligned_ptr, advised_len, c_advice);
+        const aligned_ptr: *align(std.heap.page_size_min) anyopaque = @ptrFromInt(aligned_start);
+        return c.madvise(aligned_ptr, advised_len, c_advice) == 0;
     }
+    return false;
 }
 
 /// Join a directory and filename, then check existence.
@@ -1093,6 +1131,8 @@ test "prefetchFile reads every byte with bounded workers" {
     try file.writeStreamingAll(std.testing.io, payload);
     file.close(std.testing.io);
 
+    if (comptime supports_posix_file_advice) try std.testing.expectEqual(@as(u64, payload.len), try readAheadFile(allocator, path));
+
     var inline_io = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
     defer inline_io.deinit();
     for ([_]std.Io{ std.testing.io, inline_io.io() }) |io| {
@@ -1163,6 +1203,10 @@ test "Gemma4 CUDA uploaded mapping advice preserves unaligned bytes and neighbor
     for (bytes, 0..) |*byte, i| byte.* = @truncate(i * 37);
     var region = try mmapTempCopy(a, "uploaded-mapping", bytes);
     defer region.deinit();
+    if (comptime supports_posix_file_advice) {
+        try MmapRegion.releaseMappedPages(region.data[13..8197]);
+        try MmapRegion.releaseMappedPages(&.{});
+    }
     MmapRegion.adviseBytesDontNeed(region.data[13..8197]);
     MmapRegion.adviseBytesDontNeed(&.{});
     try std.testing.expectEqualSlices(u8, bytes, region.data);

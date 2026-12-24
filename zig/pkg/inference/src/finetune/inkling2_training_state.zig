@@ -14,131 +14,156 @@
 // limitations under the License.
 
 //! The FP32 adapter and AdamW state used to continue an Inkling 2 CUDA run.
-const builtin = @import("builtin");
 const std = @import("std");
 const cuda = @import("../ops/cuda/buffer.zig");
-const frozen = @import("frozen_head_lora_cuda.zig");
 const inkling = @import("inkling2_lora_cuda.zig");
-const safetensors = @import("../models/safetensors.zig");
-const writer = @import("safetensors_checkpoint.zig");
+const controls = @import("training_controls.zig");
+pub const finish = state.finish;
+const state = @import("cuda_lora_state.zig");
 
-pub const file_name = "training_state.safetensors";
-pub const Digest = [32]u8;
-pub const Hasher = std.crypto.hash.Blake3;
-const version: f32 = 1;
-const names = [_][]const u8{
-    "attention.values", "attention.adam_m", "attention.adam_v",
-    "head_a.values",    "head_a.adam_m",    "head_a.adam_v",
-    "head_b.values",    "head_b.adam_m",    "head_b.adam_v",
-};
+pub const file_name = state.file_name;
+pub const Digest = state.Digest;
+pub const Hasher = state.Hasher;
+pub const hashInt = state.hashInt;
 
-pub fn hashInt(hash: *Hasher, comptime T: type, value: T) void {
-    var bytes: [@sizeOf(T)]u8 = undefined;
-    std.mem.writeInt(T, &bytes, value, .little);
-    hash.update(&bytes);
-}
-
-fn slot(param: frozen.Parameter) [3]cuda.DeviceBuffer {
-    return .{ param.values, param.first_moment, param.second_moment };
-}
-
-fn slots(trainer: *inkling.Trainer) [names.len]cuda.DeviceBuffer {
-    return slot(trainer.parameters) ++ slot(trainer.head.a) ++ slot(trainer.head.b);
-}
-
-fn stateMetadata(steps: u32, digest: Digest) [2 + digest.len]f32 {
-    var data: [2 + digest.len]f32 = undefined;
-    data[0] = version;
-    data[1] = @floatFromInt(steps);
-    for (digest, data[2..]) |byte, *value| value.* = @floatFromInt(byte);
-    return data;
+pub fn slots(trainer: *inkling.Trainer) [9]cuda.DeviceBuffer {
+    return state.slot(trainer.parameters) ++ state.headSlots(trainer.head);
 }
 
 pub fn save(a: std.mem.Allocator, io: std.Io, output: []const u8, trainer: *inkling.Trainer, steps: u32, digest: Digest) !void {
-    const ctx = trainer.model.ctx;
-    const buffers = slots(trainer);
-    var bytes: usize = 0;
-    for (buffers) |device| bytes = try std.math.add(usize, bytes, device.len);
-    var host = try cuda.HostBuffer.alloc(ctx, bytes);
-    defer host.free(ctx);
-    errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    var tensors: [names.len + 1]writer.NamedTensor = undefined;
-    var shapes: [names.len][1]usize = undefined;
-    var offset: usize = 0;
-    for (names, buffers, &shapes, tensors[0..names.len]) |name, device, *shape, *tensor| {
-        const data = host.bytes()[offset..][0..device.len];
-        try device.copyToHost(ctx, data);
-        shape.* = .{device.len / 4};
-        tensor.* = .{ .name = name, .data = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(data))), .shape = shape };
-        offset += device.len;
-    }
-    try ctx.synchronize();
-    const metadata = stateMetadata(steps, digest);
-    tensors[names.len] = .{ .name = "trainer", .data = &metadata, .shape = &.{metadata.len} };
-
-    const final = try std.fs.path.join(a, &.{ output, file_name });
-    defer a.free(final);
-    var nonce: [16]u8 = undefined;
-    try std.Io.randomSecure(io, &nonce);
-    const temporary = try std.fmt.allocPrint(a, "{s}.{s}.tmp", .{ final, std.fmt.bytesToHex(nonce, .lower) });
-    defer a.free(temporary);
-    try writer.saveControlled(a, temporary, &tensors, null, true);
-    errdefer std.Io.Dir.cwd().deleteFile(io, temporary) catch {};
-    try std.Io.Dir.renamePreserve(std.Io.Dir.cwd(), temporary, std.Io.Dir.cwd(), final, io);
-    if (builtin.os.tag == .linux) {
-        try syncDirectory(io, output);
-        const parent = std.fs.path.dirname(output) orelse if (std.fs.path.isAbsolute(output)) "/" else ".";
-        try syncDirectory(io, parent);
-    }
-}
-
-fn syncDirectory(io: std.Io, path: []const u8) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    defer dir.close(io);
-    while (true) switch (std.posix.errno(std.posix.system.fsync(dir.handle))) {
-        .SUCCESS => return,
-        .INTR => continue,
-        else => |err| return std.posix.unexpectedErrno(err),
-    };
-}
-
-fn readValues(reader: *const safetensors.MMapReader, name: []const u8, count: usize) ![]const f32 {
-    const meta = reader.header.tensors.get(name) orelse return error.InvalidInkling2TrainingState;
-    if (meta.dtype != .f32 or meta.shape.len != 1 or meta.shape[0] != count) return error.InvalidInkling2TrainingState;
-    const raw = try reader.rawTensorBytes(name);
-    if (raw.len != count * 4 or @intFromPtr(raw.ptr) % @alignOf(f32) != 0) return error.InvalidInkling2TrainingState;
-    return std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(raw)));
+    try state.save(a, io, output, trainer.model.ctx, slots(trainer), steps, digest);
 }
 
 pub fn restore(a: std.mem.Allocator, io: std.Io, path: []const u8, trainer: *inkling.Trainer, total_steps: u32, digest: Digest) !u32 {
-    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
-    defer a.free(absolute);
-    const buffers = slots(trainer);
-    var file_limit: usize = 8192;
-    for (buffers) |device| file_limit = try std.math.add(usize, file_limit, device.len);
-    var reader = try safetensors.MMapReader.openFileAbsoluteLimited(a, absolute, file_limit, 8192);
-    defer reader.deinit();
-    try safetensors.validateReader(a, &reader);
-    if (reader.header.tensors.count() != names.len + 1) return error.InvalidInkling2TrainingState;
-    const metadata = try readValues(&reader, "trainer", 2 + digest.len);
-    const steps = metadata[1];
-    if (metadata[0] != version or !std.math.isFinite(steps) or steps < 1 or steps >= @as(f32, @floatFromInt(total_steps)) or @trunc(steps) != steps)
-        return error.InvalidInkling2TrainingState;
-    for (metadata[2..], digest) |value, byte| {
-        if (value != @as(f32, @floatFromInt(byte))) return error.Inkling2TrainingStateConfigurationMismatch;
-    }
-    var payload: [names.len][]const f32 = undefined;
-    for (names, buffers, &payload, 0..) |name, device, *data, i| {
-        data.* = try readValues(&reader, name, device.len / 4);
-        const second_moment = i % 3 == 2;
-        for (data.*) |value| {
-            if (!std.math.isFinite(value) or (second_moment and value < 0)) return error.InvalidInkling2TrainingState;
-        }
+    return state.restore(a, io, path, trainer.model.ctx, slots(trainer), total_steps, digest) catch |err| switch (err) {
+        error.InvalidLoraTrainingState => error.InvalidInkling2TrainingState,
+        error.LoraTrainingStateConfigurationMismatch => error.Inkling2TrainingStateConfigurationMismatch,
+        else => err,
+    };
+}
+
+/// Counts global token assignments and pre-clip gradients at optimizer boundaries.
+/// A resumed legacy state has no evidence for steps before tracked_from_step.
+pub const ExpertActivity = struct {
+    tracked_from_step: u32 = 1,
+    routed_tokens: u64 = 0,
+    routed_updates: u32 = 0,
+    active_updates: u32 = 0,
+    max_gradient_norm: f64 = 0,
+
+    pub fn observe(self: *ExpertActivity, routes: u64, norm: f64) !void {
+        if (!std.math.isFinite(norm) or norm < 0 or (routes == 0 and norm > 0)) return error.InvalidExpertGradient;
+        self.routed_tokens = try std.math.add(u64, self.routed_tokens, routes);
+        if (routes != 0) self.routed_updates += 1;
+        if (norm > 0) self.active_updates += 1;
+        self.max_gradient_norm = @max(self.max_gradient_norm, norm);
     }
 
-    const ctx = trainer.model.ctx;
-    errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    for (buffers, payload) |device, data| try device.copyFromHost(ctx, std.mem.sliceAsBytes(data));
-    try ctx.synchronize();
-    return @intFromFloat(steps);
+    pub fn check(self: ExpertActivity, strict: bool) !void {
+        if (strict and (self.routed_updates == 0 or self.active_updates == 0)) return error.InactiveQatExpert;
+    }
+
+    pub const Snapshot = [28]u8;
+    pub fn snapshot(self: ExpertActivity) Snapshot {
+        var bytes: Snapshot = undefined;
+        std.mem.writeInt(u32, bytes[0..4], self.tracked_from_step, .little);
+        std.mem.writeInt(u64, bytes[4..12], self.routed_tokens, .little);
+        std.mem.writeInt(u32, bytes[12..16], self.routed_updates, .little);
+        std.mem.writeInt(u32, bytes[16..20], self.active_updates, .little);
+        std.mem.writeInt(u64, bytes[20..28], @bitCast(self.max_gradient_norm), .little);
+        return bytes;
+    }
+
+    fn decode(bytes: Snapshot, completed: u32) !ExpertActivity {
+        const result = ExpertActivity{
+            .tracked_from_step = std.mem.readInt(u32, bytes[0..4], .little),
+            .routed_tokens = std.mem.readInt(u64, bytes[4..12], .little),
+            .routed_updates = std.mem.readInt(u32, bytes[12..16], .little),
+            .active_updates = std.mem.readInt(u32, bytes[16..20], .little),
+            .max_gradient_norm = @bitCast(std.mem.readInt(u64, bytes[20..28], .little)),
+        };
+        if (result.tracked_from_step == 0 or result.tracked_from_step > completed or
+            result.routed_updates > completed - result.tracked_from_step + 1 or
+            result.routed_updates > result.routed_tokens or result.active_updates > result.routed_updates or
+            (result.routed_tokens == 0) != (result.routed_updates == 0) or
+            (result.active_updates == 0) != (result.max_gradient_norm == 0) or
+            !std.math.isFinite(result.max_gradient_norm) or result.max_gradient_norm < 0)
+            return error.InvalidExpertHistory;
+        return result;
+    }
+};
+
+test "QAT expert coverage survives idle updates and resume and rejects invalid history" {
+    var stats: ExpertActivity = .{};
+    try stats.observe(0, 0);
+    try stats.observe(15, 0);
+    try stats.check(false);
+    try std.testing.expectError(error.InactiveQatExpert, stats.check(true));
+    try stats.observe(4, 0.5);
+    var restored = try ExpertActivity.decode(stats.snapshot(), 3);
+    try restored.observe(0, 0);
+    try restored.check(true);
+    try std.testing.expectEqualDeep(stats, restored);
+    try std.testing.expectEqual(@as(u64, 19), restored.routed_tokens);
+    try std.testing.expectError(error.InvalidExpertHistory, ExpertActivity.decode(stats.snapshot(), 1));
+    try std.testing.expectError(error.InvalidExpertGradient, restored.observe(1, std.math.nan(f64)));
+}
+
+const monitor_bytes = @sizeOf(controls.Monitor.Snapshot);
+const ExpertHistory = [monitor_bytes + @sizeOf(ExpertActivity.Snapshot)]u8;
+
+pub fn saveState(a: std.mem.Allocator, io: std.Io, output: []const u8, trainer: *inkling.Trainer, step: u32, digest: state.Digest, monitor: controls.Monitor, activity: ?ExpertActivity) !void {
+    if (activity) |stats| {
+        const validation: controls.Monitor.Snapshot = if (monitor.best_step != 0) monitor.snapshot() else @splat(0);
+        const history: ExpertHistory = validation ++ stats.snapshot();
+        return state.saveProgress(a, io, output, trainer.model.ctx, slots(trainer), step, digest, &history);
+    }
+    if (monitor.best_step == 0) return save(a, io, output, trainer, step, digest);
+    const snapshot = monitor.snapshot();
+    try state.saveProgress(a, io, output, trainer.model.ctx, slots(trainer), step, digest, &snapshot);
+}
+
+pub fn restoreState(a: std.mem.Allocator, io: std.Io, path: []const u8, config: controls.Config, steps: u32, trainer: *inkling.Trainer, digest: state.Digest, monitor: *controls.Monitor, activity: *?ExpertActivity) !u32 {
+    if (activity.*) |*stats| {
+        var history: ExpertHistory = undefined;
+        const step = state.restoreProgress(a, io, path, trainer.model.ctx, slots(trainer), steps, digest, &history) catch |err| {
+            if (err != error.MissingExpertHistory) return err;
+            const previous = try restoreLegacy(a, io, path, config, steps, trainer, digest, monitor);
+            stats.tracked_from_step = previous + 1;
+            return previous;
+        };
+        if (config.eval_every != 0 and step >= config.eval_every)
+            try monitor.restore(history[0..monitor_bytes].*, config, step);
+        stats.* = try ExpertActivity.decode(history[monitor_bytes..].*, step);
+        return step;
+    }
+    return restoreLegacy(a, io, path, config, steps, trainer, digest, monitor);
+}
+
+fn restoreLegacy(a: std.mem.Allocator, io: std.Io, path: []const u8, config: controls.Config, steps: u32, trainer: *inkling.Trainer, digest: state.Digest, monitor: *controls.Monitor) !u32 {
+    if (config.eval_every == 0) return restore(a, io, path, trainer, steps, digest);
+    var snapshot: controls.Monitor.Snapshot = undefined;
+    const step = try state.restoreProgress(a, io, path, trainer.model.ctx, slots(trainer), steps, digest, &snapshot);
+    try monitor.restore(snapshot, config, step);
+    return step;
+}
+
+pub fn checkpointHash(a: std.mem.Allocator, source: *const @import("../architectures/inkling2_checkpoint.zig").Checkpoint) !Hasher {
+    var hash = Hasher.init(.{});
+    const config = try std.json.Stringify.valueAlloc(a, source.config.value, .{});
+    defer a.free(config);
+    hashInt(&hash, u64, config.len);
+    hash.update(config);
+    const bytes = source.reader.file_bytes;
+    hashInt(&hash, u64, bytes.len);
+    @import("../util/c_file.zig").MmapRegion.adviseBytesSequential(bytes);
+    hash.update(bytes);
+    return hash;
+}
+
+pub fn checkpointHex(prefix: Hasher) [64]u8 {
+    var hash = prefix;
+    var digest: Digest = undefined;
+    hash.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
 }

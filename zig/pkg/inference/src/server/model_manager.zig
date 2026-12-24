@@ -484,6 +484,42 @@ test "embedding asset gate admits concurrent readers and excludes writers" {
     gate.unlockExclusive();
 }
 
+test "embedding asset controlled acquisition unwinds cancellation at every lock" {
+    const Probe = struct {
+        checks: usize = 0,
+        fail_at: usize,
+
+        fn check(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.checks += 1;
+            if (self.checks == self.fail_at) return error.Cancelled;
+        }
+    };
+    for (1..4) |fail_at| {
+        var gate = EmbeddingAssetGate{};
+        var probe = Probe{ .fail_at = fail_at };
+        try std.testing.expectError(error.Cancelled, gate.lockSharedWithControl(.{ .ptr = &probe, .check_fn = Probe.check }));
+        try std.testing.expectEqual(@as(usize, 0), gate.reader_count);
+        try std.testing.expect(gate.tryLockExclusive());
+        gate.unlockExclusive();
+    }
+    for (1..3) |fail_at| {
+        var gate = EmbeddingAssetGate{};
+        var probe = Probe{ .fail_at = fail_at };
+        try std.testing.expectError(error.Cancelled, gate.lockExclusiveWithControl(.{ .ptr = &probe, .check_fn = Probe.check }));
+        try std.testing.expect(gate.tryLockShared());
+        gate.unlockShared();
+    }
+    var gate = EmbeddingAssetGate{};
+    gate.lockExclusive();
+    var queued = Probe{ .fail_at = 2 };
+    try std.testing.expectError(error.Cancelled, gate.lockSharedWithControl(.{ .ptr = &queued, .check_fn = Probe.check }));
+    try std.testing.expect(!gate.tryLockShared());
+    gate.unlockExclusive();
+    try std.testing.expect(gate.tryLockExclusive());
+    gate.unlockExclusive();
+}
+
 test "embedding asset lease downgrades exclusive access without an ownership gap" {
     var gate = EmbeddingAssetGate{};
     gate.lockExclusive();
@@ -1497,7 +1533,6 @@ pub const ModelManager = struct {
         try self.ensureResourceOwnerReady();
         var artifacts = try PublishedArtifacts.init(self.allocator, io, model_dir, .{ .publication = provided_man.managed_publication });
         defer artifacts.deinit();
-        artifacts.verification_cache = &self.verified_artifacts;
         var proof = ComponentConstruction.borrowingUnderLease(io, &artifacts);
         defer proof.deinit();
         // Tokenizer-only preparation shares session construction's identity,
@@ -1579,12 +1614,16 @@ pub const ModelManager = struct {
                 const manager: *ModelManager = @ptrCast(@alignCast(context));
                 manager.retireLoadedModel(model);
             }
+            fn tryReserve(context: *anyopaque, limits: runtime.tier.memory.Limits, amounts: runtime.tier.memory.AdmissionAmounts) !runtime.tier.memory.AdmissionLease {
+                const manager: *ModelManager = @ptrCast(@alignCast(context));
+                return manager.admissionController().tryAcquire(.cpu, manager.physicalRunLimits(.cpu, limits), amounts, true);
+            }
             fn reserve(context: *anyopaque, backend: runtime.tier.memory.BackendClass, limits: runtime.tier.memory.Limits, amounts: runtime.tier.memory.AdmissionAmounts) !runtime.tier.memory.AdmissionLease {
                 const manager: *ModelManager = @ptrCast(@alignCast(context));
                 return manager.acquireRunResourceAmounts(backend, limits, amounts);
             }
         };
-        return .{ .context = self, .session_loading = SessionLoadHost.services(self), .retire = Services.retire, .reserve = Services.reserve };
+        return .{ .context = self, .session_loading = SessionLoadHost.services(self), .retire = Services.retire, .reserve = Services.reserve, .try_reserve = Services.tryReserve };
     }
 
     pub const HostCacheReclaimer = struct {
@@ -1877,7 +1916,6 @@ pub const ModelManager = struct {
     ) = .empty,
     component_plan_cache_lock: std.atomic.Mutex = .unlocked,
     merged_decoder_membership: MergedDecoderMembershipCache = .{},
-    verified_artifacts: @import("../registry/published_artifacts.zig").VerificationCache = .{},
     unhealthy_backend_lock: std.atomic.Mutex = .unlocked,
     unhealthy_model_backends: std.AutoHashMapUnmanaged(ModelBackendHealthKey, u64) = .empty,
     tokenizer_cache_config_mutex: std.atomic.Mutex = .unlocked,
@@ -1905,7 +1943,6 @@ pub const ModelManager = struct {
             .loaded = LoadedModelMap{},
             .loaded_aliases = LoadedModelMap{},
             .runtime_epoch = runtime_epoch,
-            .verified_artifacts = .{ .owner_allocator = allocator },
         };
     }
 
@@ -2676,6 +2713,17 @@ pub const ModelManager = struct {
                     };
                 }
             }
+        }
+        // Buffers a backend kept from its last run are already in the host's
+        // memory sample. Each session's credit goes to one run at a time.
+        errdefer result.cancelRetained();
+        for (requests, 0..) |request, i| {
+            const workspace = request.session.retained_run_workspace orelse continue;
+            const entry = workspace.enter(remaining[i].amounts);
+            result.retained[i] = .{ .workspace = workspace, .entry = entry };
+            remaining[i].resident_live_bytes = entry.resident_live_bytes;
+            if (entry.resident_live_bytes != 0 and platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
+                std.log.info("generation_admission_resident request_backend_bytes={d} resident_live_bytes={d}", .{ remaining[i].amounts.backendTotalBytes(), entry.resident_live_bytes });
         }
         result.resources = try self.acquireRunResourceEstimates(remaining[0..requests.len]);
         return result;
@@ -3468,7 +3516,7 @@ pub const ModelManager = struct {
         );
         for (requests, 0..) |request, index| {
             std.log.warn(
-                "inference run admission request index={d} backend={s} host_bytes={d} backend_bytes={d} kv_bytes={d} scratch_bytes={d} host_limit_bytes={d} backend_limit_bytes={d} combined_limit_bytes={d} kv_limit_bytes={d} scratch_limit_bytes={d}",
+                "inference run admission request index={d} backend={s} host_bytes={d} backend_bytes={d} kv_bytes={d} scratch_bytes={d} resident_live_bytes={d} host_limit_bytes={d} backend_limit_bytes={d} combined_limit_bytes={d} kv_limit_bytes={d} scratch_limit_bytes={d}",
                 .{
                     index,
                     @tagName(request.backend_class),
@@ -3476,6 +3524,7 @@ pub const ModelManager = struct {
                     request.amounts.backendTotalBytes(),
                     request.amounts.kvTotalBytes(),
                     request.amounts.scratchTotalBytes(),
+                    request.resident_live_bytes,
                     request.limits.host_limit_bytes,
                     request.limits.backend_limit_bytes,
                     request.limits.combined_limit_bytes,
@@ -4396,7 +4445,6 @@ pub const ModelManager = struct {
         while (component_plan_it.next()) |entry| entry.value_ptr.*.release();
         self.component_plan_cache.deinit(self.allocator);
         self.merged_decoder_membership.deinit(self.allocator);
-        self.verified_artifacts.deinit(self.allocator);
         self.unhealthy_model_backends.deinit(self.allocator);
         var composite_assets_it = self.composite_assets.iterator();
         while (composite_assets_it.next()) |entry| {
@@ -5764,7 +5812,6 @@ pub const ModelManager = struct {
         // held, before another cancellation/progress callback can replace it.
         var artifacts = try PublishedArtifacts.init(self.allocator, io, model_dir, .{ .publication = publication });
         defer artifacts.deinit();
-        artifacts.verification_cache = &self.verified_artifacts;
         try control.check();
         self.lockLoadedModels();
         const backend_snapshot = self.session_manager;
@@ -5777,7 +5824,6 @@ pub const ModelManager = struct {
             .tokenizer_admission = resources.tokenizer_admission,
             .admission_enabled = resources.host.session_loading.admission_enabled,
             .expected_publication = publication,
-            .verification_cache = &self.verified_artifacts,
             .borrowed_artifacts = &artifacts,
         }, control);
     }
@@ -7133,12 +7179,28 @@ pub const GenerationAdmissionRequest = struct {
 };
 
 pub const GenerationAdmissionLease = struct {
+    const RetainedRunWorkspace = runtime.tier.memory.RetainedRunWorkspace;
+
     resources: ?runtime.tier.memory.AdmissionLease = null,
     workspace: [2]?runtime.tier.memory.AdmissionLease = .{ null, null },
+    /// The sessions whose retained buffers this run may reuse.
+    retained: [2]?struct { workspace: *RetainedRunWorkspace, entry: RetainedRunWorkspace.Entry } = .{ null, null },
 
     pub fn release(self: *@This()) void {
         if (self.resources) |*lease| lease.release();
         for (&self.workspace) |*slot| if (slot.*) |*lease| lease.release();
+        for (&self.retained) |*slot| if (slot.*) |held| {
+            held.workspace.leave(held.entry);
+            slot.* = null;
+        };
+    }
+
+    /// The admission was refused, so no run follows.
+    fn cancelRetained(self: *@This()) void {
+        for (&self.retained) |*slot| if (slot.*) |held| {
+            held.workspace.cancel();
+            slot.* = null;
+        };
     }
 };
 
@@ -7237,6 +7299,9 @@ pub fn projectorRunAdmissionAmounts(
 ) !runtime.tier.memory.AdmissionAmounts {
     const projector = session_factory.getSessionProjector(session);
     var amounts = try projectorRunAdmissionAmountsForOwnership(man, projector != null, backend, media);
+    // Provider-kept projector slots are funded by the model's load lease.
+    if (session.backend() == .metal and @import("../execution/gemma4_native_plan.zig").metalProjectorProviderSlots(session_factory.getGptConfig(session)))
+        amounts.backend_weight_bytes = 0;
     if (projector) |shared| {
         amounts.host_scratch_bytes = std.math.add(usize, amounts.host_scratch_bytes, shared.request_host_scratch) catch return error.ResourceLimitExceeded;
     }
@@ -7290,6 +7355,13 @@ test "A4B GPU admission lease equals the configured memory envelope" {
     const metal_plan = a4bGpuModelLoadAdmission(config, 1234, .metal);
     try std.testing.expectEqual(@as(usize, @intCast(config.memory_budget_bytes)), metal_plan.resident.backendTotalBytes());
     try std.testing.expectEqual(metal_plan.resident, metal_plan.peak);
+    // Provider-kept projector slots add their bytes to the lease and the floor.
+    const with_slots = try load_plan.withMetalProjectorSlotAdmission(metal_plan, 4096);
+    try std.testing.expectEqual(metal_plan.resident.backendTotalBytes() + 4096, with_slots.resident.backendTotalBytes());
+    try std.testing.expectEqual(with_slots.resident, with_slots.peak);
+    try std.testing.expectEqual(metal_plan.limit_floor.backend_limit_bytes + 4096, with_slots.limit_floor.backend_limit_bytes);
+    try std.testing.expectEqual(metal_plan.limit_floor.combined_limit_bytes + 4096, with_slots.limit_floor.combined_limit_bytes);
+    try std.testing.expectEqual(metal_plan.limit_floor.kv_limit_bytes, with_slots.limit_floor.kv_limit_bytes);
     const cuda_plan = a4bGpuModelLoadAdmission(config, 1234, .cuda);
     try std.testing.expectEqual(cuda_plan.resident.backendTotalBytes(), cuda_plan.peak.backendTotalBytes());
     try std.testing.expectEqual(@as(usize, 1234), cuda_plan.peak.host_weight_bytes);
@@ -7499,7 +7571,6 @@ const SessionLoadHost = struct {
         return .{
             .context = manager,
             .admission_enabled = manager.admission_enabled,
-            .verification_cache = &manager.verified_artifacts,
             .preflight = manager.model_load_preflight,
             .unhealthy_fn = unhealthy,
             .limits_fn = limitsForPath,
@@ -7557,6 +7628,27 @@ const SessionLoadHost = struct {
         try manager.attachSessionResourcePin(session);
     }
 };
+
+const memorillaBackendOrder = session_loader.memorillaBackendOrder;
+
+pub fn memorillaServingBackend(manager: *const ModelManager, control: InferenceExecutionControl) !backends.BackendType {
+    const sessions = &manager.session_manager;
+    var available_scratch: backends.BackendOrderBuffer = undefined;
+    const available = try sessions.executionBackendOrder(&available_scratch, sessions.preferred_backends, control);
+    var required_scratch: [1]backends.BackendType = undefined;
+    const candidates = try sessions.requiredBackendCandidates(available, &required_scratch);
+    var scratch: [1]backends.BackendType = undefined;
+    return (try memorillaBackendOrder(.qwen3_encoder_f32_v1, candidates, &scratch))[0];
+}
+
+test "Memorilla managed models allow Metal without changing ordinary fallback order" {
+    var scratch: [1]backends.BackendType = undefined;
+    const ordinary: []const backends.BackendType = &.{ .native, .cuda, .metal };
+    try std.testing.expectEqualSlices(backends.BackendType, ordinary, try memorillaBackendOrder(null, ordinary, &scratch));
+    try std.testing.expectEqualSlices(backends.BackendType, &.{.cuda}, try memorillaBackendOrder(.qwen3_encoder_f32_v1, ordinary, &scratch));
+    try std.testing.expectEqualSlices(backends.BackendType, &.{.metal}, try memorillaBackendOrder(.qwen3_decoder_f32_kv_f32_v1, &.{ .native, .metal }, &scratch));
+    try std.testing.expectError(error.UnsupportedMemorillaBackend, memorillaBackendOrder(.qwen3_decoder_f32_kv_f32_v1, &.{.native}, &scratch));
+}
 
 fn loadSessionForPreferredBackends(
     manager: *ModelManager,
@@ -12061,6 +12153,75 @@ test "embeddinggemma2 planning precision follows required backend before prefere
     try std.testing.expectEqual(backends.BackendType.native, embeddingPlanningBackend(manager));
 }
 
+test "memory encoder recipe identity fences EOS policy and manifest changes in chunk planning" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "same tokenizer bytes" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data = "{\"embedding_trailing_eos_id\":151643}" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const tokenizer = try std.fs.path.join(a, &.{ root, "tokenizer.json" });
+    defer a.free(tokenizer);
+    const declaration = try std.fs.path.join(a, &.{ root, "model_manifest.json" });
+    defer a.free(declaration);
+    var manifest: manifest_mod.ModelManifest = .{ .allocator = a, .tokenizer_json_path = tokenizer, .model_manifest_path = declaration, .model_type = .embedder, .embedding_style = .qwen3_embedding };
+    const legacy = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    manifest.embedding_trailing_eos_id = 151643;
+    const original = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    try std.testing.expect(!std.mem.eql(u8, &legacy.digest, &original.digest));
+    manifest.embedding_trailing_eos_id = 151645;
+    const other = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    try std.testing.expect(!std.mem.eql(u8, &original.digest, &other.digest));
+    manifest.embedding_trailing_eos_id = 151643;
+    try tmp.dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data = "{\"embedding_trailing_eos_id\":151645,\"changed\":true}" });
+    const changed_file = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    try std.testing.expect(!std.mem.eql(u8, &original.signature, &changed_file.signature));
+    try std.testing.expect(!std.mem.eql(u8, &original.digest, &changed_file.digest));
+    manifest.embedding_trailing_eos_id = null;
+    const same_legacy = try chunkPlanningSnapshot(a, io, manifest, @splat(0));
+    try std.testing.expectEqual(legacy.digest, same_legacy.digest);
+    try std.testing.expectEqual(legacy.signature, same_legacy.signature);
+}
+
+test "memory encoder recipe identity includes managed manifest prefix and EOS bytes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const weights = "identical fake BF16 weights";
+    const memory = @import("../registry/memorilla_catalog.zig").encoder_manifest;
+    const other_eos = try std.mem.replaceOwned(u8, a, memory, "151643", "151645");
+    defer a.free(other_eos);
+    const retrieval = try std.mem.replaceOwned(u8, a, memory, "\"prefix\":\"\"", "\"prefix\":\"Query: \"");
+    defer a.free(retrieval);
+    var identities: [3][32]u8 = undefined;
+    for ([_][]const u8{ memory, other_eos, retrieval }, 0..) |body, index| {
+        const leaf = try std.fmt.allocPrint(a, "recipe-{d}", .{index});
+        defer a.free(leaf);
+        try tmp.dir.createDirPath(io, leaf);
+        var dir = try tmp.dir.openDir(io, leaf, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = weights });
+        try dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data = body });
+        var weight_digest: [32]u8 = undefined;
+        var manifest_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(weights, &weight_digest, .{});
+        std.crypto.hash.sha2.Sha256.hash(body, &manifest_digest, .{});
+        const weight_hex = std.fmt.bytesToHex(weight_digest, .lower);
+        const manifest_hex = std.fmt.bytesToHex(manifest_digest, .lower);
+        const receipt = try std.json.Stringify.valueAlloc(a, managed_receipt.DownloadReceipt{ .version = 2, .artifacts = &.{ .{ .path = "model.safetensors", .size = weights.len, .sha256 = &weight_hex }, .{ .path = "model_manifest.json", .size = body.len, .sha256 = &manifest_hex } } }, .{});
+        defer a.free(receipt);
+        try dir.writeFile(io, .{ .sub_path = managed_receipt.complete_filename, .data = receipt });
+        const path = try dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        identities[index] = try modelIdentity(a, io, path, .{ .allocator = a });
+    }
+    try std.testing.expect(!std.mem.eql(u8, &identities[0], &identities[1]));
+    try std.testing.expect(!std.mem.eql(u8, &identities[0], &identities[2]));
+}
+
 test "chunk planning survives metadata-only re-pulls and rejects changed tokenizer bytes" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -13893,12 +14054,12 @@ test "model selection composite ignores unlisted merged decoders and preserves l
     try std.testing.expectEqual(.merged_kv, optimized.get().decoder_execution);
     try manager.validateCompositeAssetsCurrent(&optimized, root, &.{ paths.encoder, paths.decoder });
     // A listed but corrupt optional graph must fail closed, not silently fall
-    // back to an ordinary decoder under the same receipt.
+    // back to an ordinary decoder under the same receipt. A load only
+    // authenticates size and kind, so shrink the file to keep this caught.
     const corrupt = try a.dupe(u8, merged_bytes);
     defer a.free(corrupt);
-    corrupt[0] ^= 1;
-    try @import("../registry/download.zig").writeFileAtomically(a, io, raw, corrupt);
-    try std.testing.expectError(error.ChecksumMismatch, manager.acquireCompositeRuntime(root, &.{ paths.encoder, paths.decoder }, .seq2seq, included.bind(InferenceExecutionControl{ .io = io, .request_owned = false, .native_call_policy = .in_process })));
+    try @import("../registry/download.zig").writeFileAtomically(a, io, raw, corrupt[0 .. corrupt.len - 1]);
+    try std.testing.expectError(error.InvalidManagedDownload, manager.acquireCompositeRuntime(root, &.{ paths.encoder, paths.decoder }, .seq2seq, included.bind(InferenceExecutionControl{ .io = io, .request_owned = false, .native_call_policy = .in_process })));
 
     // An authentic publication can have the right merged signature and an
     // unsupported body. It must still select the admitted ordinary decoder.
@@ -14026,7 +14187,7 @@ test "model selection unchanged preparation permits warm execution metadata" {
     try std.testing.expectEqual(selected.publication, during.managed_publication);
 }
 
-test "model selection primary ONNX requires receipted external weights and verifies their checksum" {
+test "model selection primary ONNX requires receipted external weights and their declared size" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -14084,14 +14245,15 @@ test "model selection primary ONNX requires receipted external weights and verif
         a.free(outputs);
     }
     try std.testing.expectEqualSlices(f32, &values, outputs[0].asFloat32());
+    // A load authenticates external tensor data by size and kind, not by
+    // rehashing it; only a size change is still caught.
     const corrupt = try a.dupe(u8, exported.external_data.?.bytes);
     defer a.free(corrupt);
-    corrupt[0] ^= 1;
-    try tmp.dir.writeFile(io, .{ .sub_path = "weights.data", .data = corrupt });
+    try tmp.dir.writeFile(io, .{ .sub_path = "weights.data", .data = corrupt[0 .. corrupt.len - 1] });
     var corrupt_manager = ModelManager.init(a, sm);
     defer corrupt_manager.deinit();
     corrupt_manager.configureServingPolicy(.{ .allow_unknown = true });
-    try std.testing.expectError(error.ChecksumMismatch, corrupt_manager.acquireFromDirWithControl(root, included_control));
+    try std.testing.expectError(error.InvalidManagedDownload, corrupt_manager.acquireFromDirWithControl(root, included_control));
 }
 
 test "model selection lazy ONNX sessions enforce graph and external tensor receipts" {
@@ -14173,7 +14335,7 @@ test "model selection lazy ONNX sessions enforce graph and external tensor recei
         a.free(outputs);
     }
     try std.testing.expectEqualSlices(f32, &values, outputs[0].asFloat32());
-    // Bundle loaders reuse checksum proofs across component construction.
+    // Bundle loaders reuse one open file handle across component construction.
     const Opens = struct {
         var count: usize = 0;
         var original: @FieldType(std.Io.VTable, "dirOpenFile") = undefined;
@@ -14216,19 +14378,24 @@ test "model selection lazy ONNX sessions enforce graph and external tensor recei
     var absent_lease: ?runtime.tier.memory.AdmissionLease = null;
     try std.testing.expectError(error.InvalidManagedDownload, model.ensureOptionalSessionWithControl(.vision, &absent, &absent_lease, unlisted, current_control));
     try std.testing.expect(absent == null and absent_lease == null);
+    // External tensor data is authenticated by size and kind at load, not by
+    // rehashing it; shrink it so the receipt's declared size still catches
+    // the tamper.
     const corrupt = try a.dupe(u8, exported.external_data.?.bytes);
     defer a.free(corrupt);
-    corrupt[0] ^= 1;
     const external_path = try tmp.dir.realPathFileAlloc(io, "unlisted.data", a);
     defer a.free(external_path);
-    try @import("../registry/download.zig").writeFileAtomically(a, io, external_path, corrupt);
+    try @import("../registry/download.zig").writeFileAtomically(a, io, external_path, corrupt[0 .. corrupt.len - 1]);
     // The already materialized generation stays usable; a new cold component
     // cannot adopt bytes that disagree with that generation's receipt.
     try std.testing.expect(!try model.ensureOptionalSessionWithControl(.text_projection, &slot, &lease, optional, current_control));
     var fresh: ?backends.Session = null;
     var fresh_lease: ?runtime.tier.memory.AdmissionLease = null;
-    try std.testing.expectError(error.ChecksumMismatch, model.ensureOptionalSessionWithControl(.vision, &fresh, &fresh_lease, optional, current_control));
+    try std.testing.expectError(error.InvalidManagedDownload, model.ensureOptionalSessionWithControl(.vision, &fresh, &fresh_lease, optional, current_control));
     try std.testing.expect(fresh == null and fresh_lease == null);
+    // Restore the external tensor data to its receipted size before testing
+    // the generation/pin check below in isolation from the size check above.
+    try @import("../registry/download.zig").writeFileAtomically(a, io, external_path, corrupt);
     const replacement = try a.dupe(u8, complete);
     defer a.free(replacement);
     const pin = std.mem.indexOf(u8, replacement, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").?;
@@ -14497,7 +14664,9 @@ test "model selection composite metadata rejects declared checksum mismatches" {
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = replacement });
     var artifacts = try PublishedArtifacts.init(a, io, root, .{ .publication = selected.publication });
     defer artifacts.deinit();
-    try std.testing.expectError(error.ChecksumMismatch, artifacts.verifyFile("config.json"));
+    // verifyFile only authenticates size and kind; the same-size edit below
+    // is still caught when composite construction actually reads the bytes.
+    try artifacts.verifyFile("config.json");
     var sm = backends.SessionManager.initWithIo(a, io);
     sm.preferred_backends = &.{.native};
     sm.native_call_policy = .in_process;
@@ -14568,8 +14737,11 @@ test "model selection native directory constructors reject corrupt GGUF and reta
     var manager = ModelManager.init(a, sm);
     defer manager.deinit();
     const control = selected.bind(InferenceExecutionControl{ .io = io, .native_call_policy = .in_process, .request_owned = false });
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = changed });
-    try std.testing.expectError(error.ChecksumMismatch, manager.loadManagedSessionWithAdmission(root, &.{.native}, null, control, selected, null));
+    // A load authenticates the GGUF weights by size and kind, never by
+    // rehashing them; shrink the file so the receipt's declared size still
+    // catches the tamper.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = changed[0 .. changed.len - 1] });
+    try std.testing.expectError(error.InvalidManagedDownload, manager.loadManagedSessionWithAdmission(root, &.{.native}, null, control, selected, null));
     try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, manager.currentAdmissionAmounts());
     try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = original });
     var loaded = try manager.loadManagedSessionWithAdmission(root, &.{.native}, null, control, selected, null);
@@ -14594,10 +14766,14 @@ test "model selection native directory proof authenticates single and sharded sa
         defer proof.deinit();
         try proof.verifyDirectory(root, .native);
         try proof.finish();
+        // Directory proof authentication is metadata-only: a same-size
+        // replacement is accepted, but a size change is still caught.
         try tmp.dir.writeFile(io, .{ .sub_path = payload, .data = "bbbb" });
-        try std.testing.expectError(error.ChecksumMismatch, proof.verifyDirectory(root, .native));
+        try proof.verifyDirectory(root, .native);
+        try tmp.dir.writeFile(io, .{ .sub_path = payload, .data = "b" });
+        try std.testing.expectError(error.InvalidManagedDownload, proof.verifyDirectory(root, .native));
+        try tmp.dir.writeFile(io, .{ .sub_path = payload, .data = "aaaa" });
         if (sharded) {
-            try tmp.dir.writeFile(io, .{ .sub_path = payload, .data = "aaaa" });
             try tmp.dir.writeFile(io, .{ .sub_path = "unused.onnx", .data = "data" });
             try writeArtifactIdentityTestReceipt(tmp.dir, &.{ "model.safetensors.index.json", "unused.onnx" });
             var incomplete = try ComponentConstruction.init(a, io, .{ .path = root, .publication = try managed_receipt.publicationGeneration(a, io, root) }, null, null);
@@ -14739,7 +14915,10 @@ test "model selection embedded SentencePiece accounts and verifies independent o
         var valid = try manager.loadGenerationTokenizerAssets(root, &man);
         defer valid.deinit();
         try std.testing.expectEqual(@as(?i32, 10), valid.sp_tok.?.extra_reserved_map.get("<extra>"));
-        try std.testing.expectEqual(@as(usize, 1), Probe.opens);
+        // The embedded GGUF tokenizer is read through a raw mmap, never the
+        // hooked Io path; authentication is metadata-only, so model.gguf is
+        // never opened through dirOpenFile here.
+        try std.testing.expectEqual(@as(usize, 0), Probe.opens);
     }
     {
         var shared = try PublishedArtifacts.init(a, counted_io, root, null);
@@ -14753,7 +14932,7 @@ test "model selection embedded SentencePiece accounts and verifies independent o
             a.destroy(tokenizer);
         }
         try shared.verify();
-        try std.testing.expectEqual(@as(usize, 1), Probe.opens);
+        try std.testing.expectEqual(@as(usize, 0), Probe.opens);
     }
     const changed = try a.dupe(u8, overlay);
     defer a.free(changed);
@@ -14762,9 +14941,11 @@ test "model selection embedded SentencePiece accounts and verifies independent o
     try std.testing.expectError(error.ChecksumMismatch, manager.loadGenerationTokenizerAssets(root, &man));
     try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, manager.currentAdmissionAmounts());
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = overlay });
-    weights[std.mem.indexOf(u8, weights, "hello").?] = 'j';
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = weights });
-    try std.testing.expectError(error.ChecksumMismatch, manager.loadGenerationTokenizerAssets(root, &man));
+    // The embedded GGUF tokenizer metadata is mmapped directly and
+    // authenticated by receipt size and kind, never rehashed; a size
+    // change is still caught.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = weights[0 .. weights.len - 1] });
+    try std.testing.expectError(error.InvalidManagedDownload, manager.loadGenerationTokenizerAssets(root, &man));
 }
 
 test "model selection managed and standalone direct GGUF tokenizer paths preserve publication" {
@@ -14877,7 +15058,7 @@ test "model selection tokenizer quota rejects before configuration allocation" {
     try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, manager.currentAdmissionAmounts());
 }
 
-test "model selection repeated chunk planning reuses stamped checkpoint proofs" {
+test "model selection repeated chunk planning never reopens weights to authenticate them" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -14910,21 +15091,30 @@ test "model selection repeated chunk planning reuses stamped checkpoint proofs" 
         defer planning.deinit();
         try planning.verify();
     }
-    // The first acquisition authenticates the bytes; later acquisitions only
-    // revalidate stamps, including when the legacy identity cache was warm.
-    try std.testing.expectEqual(@as(usize, 1), Probe.weight_opens);
+    // Weight authentication is metadata-only: chunk planning never opens the
+    // GGUF file to check it, on the first acquisition or any later one.
+    try std.testing.expectEqual(@as(usize, 0), Probe.weight_opens);
     const original = try tmp.dir.readFileAlloc(io, "model.gguf", a, .limited(1024 * 1024));
     defer a.free(original);
     const changed = try a.dupe(u8, original);
     defer a.free(changed);
     changed[changed.len - 1] ^= 1;
     try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = changed });
-    try std.testing.expectError(error.ChecksumMismatch, manager.loadChunkPlanningAssets(root, counted, .{ .io = counted }));
+    // A same-size change to the weights is accepted; chunk planning only
+    // authenticates their declared size, never their bytes.
+    var tampered = try manager.loadChunkPlanningAssets(root, counted, .{ .io = counted });
+    defer tampered.deinit();
+    try tampered.verify();
+    try std.testing.expectEqual(@as(usize, 0), Probe.weight_opens);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = original });
+    // A size change is still rejected.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = original[0 .. original.len - 1] });
+    try std.testing.expectError(error.InvalidManagedDownload, manager.loadChunkPlanningAssets(root, counted, .{ .io = counted }));
     try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = original });
     var restored = try manager.loadChunkPlanningAssets(root, counted, .{ .io = counted });
     defer restored.deinit();
     try restored.verify();
-    try std.testing.expectEqual(@as(usize, 3), Probe.weight_opens);
+    try std.testing.expectEqual(@as(usize, 0), Probe.weight_opens);
 }
 
 test "model selection native Whisper consumes only authenticated prompt sidecars" {
@@ -15077,9 +15267,17 @@ test "component and primary construction reject same-receipt namespace retargets
                 switched: bool = false,
                 var current: *@This() = undefined;
                 var original: @FieldType(std.Io.VTable, "dirOpenFile") = undefined;
+                var original_stat: @FieldType(std.Io.VTable, "dirStatFile") = undefined;
                 fn open(raw: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
                     if (std.mem.endsWith(u8, path, "/first/model.gguf")) current.hashed_first = true;
                     return original(raw, dir, path, options);
+                }
+                // Metadata-only authentication stats the member instead of
+                // opening and hashing it, so the capture point for "first"
+                // has been touched must follow the stat, not the open.
+                fn stat(raw: ?*anyopaque, dir: std.Io.Dir, path: []const u8, options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+                    if (std.mem.endsWith(u8, path, "/first/model.gguf")) current.hashed_first = true;
+                    return original_stat(raw, dir, path, options);
                 }
                 fn check(raw: ?*anyopaque) !void {
                     const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -15096,6 +15294,8 @@ test "component and primary construction reject same-receipt namespace retargets
             Probe.current = &probe;
             Probe.original = table.dirOpenFile;
             table.dirOpenFile = Probe.open;
+            Probe.original_stat = table.dirStatFile;
+            table.dirStatFile = Probe.stat;
             const counted = std.Io{ .userdata = io.userdata, .vtable = &table };
             var sm = backends.SessionManager.initWithIo(a, counted);
             sm.preferred_backends = &.{.native};
@@ -15112,9 +15312,7 @@ test "component and primary construction reject same-receipt namespace retargets
                     {
                         var artifacts = try PublishedArtifacts.init(tracking.allocator(), counted, alias, null);
                         defer artifacts.deinit();
-                        artifacts.verification_cache = &manager.verified_artifacts;
                         try std.testing.expectError(error.ModelArtifactsChanging, loadSessionForPreferredBackendsWithArtifacts(&manager, &.{.native}, alias, man, &manager.session_manager, control, &artifacts, .{}));
-                        try std.testing.expect(manager.verified_artifacts.entries.count() > 0);
                     }
                     try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
                 } else try std.testing.expectError(error.ModelArtifactsChanging, loadSessionForPreferredBackends(&manager, &.{.native}, alias, man, &manager.session_manager, control));
@@ -15127,7 +15325,9 @@ test "component and primary construction reject same-receipt namespace retargets
             defer a.free(second);
             var actual = try PublishedArtifacts.init(a, io, second, null);
             defer actual.deinit();
-            try std.testing.expectError(error.ChecksumMismatch, actual.verifyFile("model.gguf"));
+            // "second/model.gguf" differs from the receipt's declared digest,
+            // but at the same declared size; a load trusts it.
+            try actual.verifyFile("model.gguf");
         }
     }
 }
@@ -15824,10 +16024,11 @@ test "model selection native architecture config is bound and authenticated" {
     defer a.free(original);
     const changed = try a.dupe(u8, original);
     defer a.free(changed);
-    changed[changed.len - 2] = '7'; // Valid JSON, same size, changed position_buckets.
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = changed });
-    try std.testing.expectError(error.ChecksumMismatch, manager.loadArtifactSession(root, man));
-    try std.testing.expectError(error.ChecksumMismatch, manager.loadArtifactSession(man.gguf_path.?, man));
+    // Native construction authenticates config.json by receipt size and
+    // kind, not content; only a size change is still caught at load.
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = changed[0 .. changed.len - 1] });
+    try std.testing.expectError(error.InvalidManagedDownload, manager.loadArtifactSession(root, man));
+    try std.testing.expectError(error.InvalidManagedDownload, manager.loadArtifactSession(man.gguf_path.?, man));
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = original });
     var good = try manager.loadArtifactSession(root, man);
     defer good.deinit();
@@ -16024,9 +16225,6 @@ test "model selection lazy projector authenticates before opening and reuses its
     try std.testing.expect(man.gguf_projector_path != null);
     const payload = try tmp.dir.readFileAlloc(io, "mmproj.gguf", a, .limited(1024 * 1024));
     defer a.free(payload);
-    const original_byte = payload[payload.len - 1];
-    payload[payload.len - 1] = 1;
-    try tmp.dir.writeFile(io, .{ .sub_path = "mmproj.gguf", .data = payload });
     const selected = ResolvedModel{ .path = root, .publication = man.managed_publication };
     var proof = try ComponentConstruction.init(a, io, selected, null, null);
     defer proof.deinit();
@@ -16066,9 +16264,11 @@ test "model selection lazy projector authenticates before opening and reuses its
         .native_generation_graph_cache = .init(a),
     };
     const control = selected.bind(InferenceExecutionControl{ .io = io });
-    try std.testing.expectError(error.ChecksumMismatch, model.ensureProjectorStoreWithControl(control));
+    // The lazy projector store authenticates mmproj.gguf by size and kind,
+    // never by rehashing it; shrink it so this is still caught.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mmproj.gguf", .data = payload[0 .. payload.len - 1] });
+    try std.testing.expectError(error.InvalidManagedDownload, model.ensureProjectorStoreWithControl(control));
     try std.testing.expect(model.projector_store == null);
-    payload[payload.len - 1] = original_byte;
     try tmp.dir.writeFile(io, .{ .sub_path = "mmproj.gguf", .data = payload });
     const store = (try model.ensureProjectorStoreWithControl(control)).?;
     defer store.close();
@@ -16153,14 +16353,13 @@ test "model selection Jina adapters authenticate both files and account backend 
     const session = try session_factory.createSessionFromManifest(a, native.path, native.manifest.?, .native, .{}, .dynamic, null, null, false);
     defer session.close();
     try bound.finish(&proof);
+    // Both adapter files are authenticated by receipt size and kind, not by
+    // rehashing them; shrink each one so this stays caught.
     inline for (.{ "adapters/retrieval/adapter_config.json", "adapters/retrieval/adapter_model.safetensors" }) |name| {
         const original = try tmp.dir.readFileAlloc(io, name, a, .limited(1024 * 1024));
         defer a.free(original);
-        const changed = try a.dupe(u8, original);
-        defer a.free(changed);
-        changed[changed.len - 2] +%= 1;
-        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = changed });
-        try std.testing.expectError(error.ChecksumMismatch, bound.verify(&proof, .native));
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = original[0 .. original.len - 1] });
+        try std.testing.expectError(error.InvalidManagedDownload, bound.verify(&proof, .native));
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = original });
     }
     try bound.verify(&proof, .native);
@@ -16356,8 +16555,10 @@ test "model selection direct ONNX artifacts share directory data and tokenizer c
             try bound.finish(&proof);
         }
         if (managed_model) {
-            try tmp.dir.writeFile(io, .{ .sub_path = "weights.data", .data = std.mem.asBytes(&other) });
-            try std.testing.expectError(error.ChecksumMismatch, manager.loadArtifactSession(direct, man));
+            // External tensor data is authenticated by size and kind at
+            // load, never rehashed; shrink it so this stays caught.
+            try tmp.dir.writeFile(io, .{ .sub_path = "weights.data", .data = std.mem.asBytes(&other)[0 .. @sizeOf(@TypeOf(other)) - 1] });
+            try std.testing.expectError(error.InvalidManagedDownload, manager.loadArtifactSession(direct, man));
             try writeArtifactIdentityTestReceipt(tmp.dir, &.{ "model.onnx", "tokenizer.json" });
             var incomplete = try manifest_mod.loadFromDir(a, root);
             defer incomplete.deinit();
@@ -16756,6 +16957,52 @@ test "model processor resampling fences declared and implicit image routes" {
     try std.testing.expectEqual(siglip, imagePreprocessingRevision(manifest, artifacts));
     inputs[0] = "audio";
     try std.testing.expectEqual(artifacts, imagePreprocessingRevision(manifest, artifacts));
+}
+
+test "generation admission does not take a session's retained device buffers from the host again" {
+    // Backend bytes are host memory only where the device shares it.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const memory = runtime.tier.memory;
+    const MiB = 1024 * 1024;
+    var manager = ModelManager.init(std.testing.allocator, backends.SessionManager.init(std.testing.allocator));
+    defer manager.deinit();
+    try manager.ensureResourceOwnerReady();
+    const controller = manager.admissionController();
+    controller.configureSharedLimits(.{});
+    var workspace = memory.RetainedRunWorkspace{};
+    const session = backends.Session{ .ptr = controller, .vtable = undefined, .retained_run_workspace = &workspace };
+    // The long A4B request on a 36 GiB host, which keeps 9 GiB back.
+    const run = memory.AdmissionAmounts{ .backend_kv_bytes = 2618818560, .backend_scratch_bytes = 199229440, .host_scratch_bytes = 5868 };
+    const request = GenerationAdmissionRequest{ .session = session, .resources = .{ .backend_class = .gpu, .limits = .{}, .amounts = run } };
+    const held = memory.RetainedRunWorkspace.Bytes{ .kv_bytes = 2300 * MiB, .scratch_bytes = 180 * MiB };
+    const before: usize = 13 * 1024 * MiB;
+
+    controller.configureLiveMemoryForTesting(.{ .total_bytes = 36 * 1024 * MiB, .available_bytes = before, .availability_basis = .macos_memory_pressure });
+    var first = try manager.acquireGenerationResources(&.{request});
+    try std.testing.expectEqual(run.backendTotalBytes() + run.hostTotalBytes(), first.resources.?.live_reserved_bytes);
+    // The run ends: the backend reports what it keeps, then admission is released.
+    workspace.record(held);
+    first.release();
+
+    // Those buffers now count against the host, and the same request arrives.
+    controller.configureLiveMemoryForTesting(.{ .total_bytes = 36 * 1024 * MiB, .available_bytes = before - held.kv_bytes - held.scratch_bytes, .availability_basis = .macos_memory_pressure });
+    for (0..3) |_| {
+        var again = try manager.acquireGenerationResources(&.{request});
+        try std.testing.expectEqual(run.backendTotalBytes() + run.hostTotalBytes() - held.kv_bytes - held.scratch_bytes, again.resources.?.live_reserved_bytes);
+        try std.testing.expectEqual(run.backendTotalBytes(), controller.snapshot().backendTotalBytes());
+        workspace.record(held);
+        again.release();
+    }
+
+    // A run that needs planes the backend does not hold is still refused.
+    var larger = request;
+    larger.resources.amounts.backend_kv_bytes += 1024 * MiB;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, manager.acquireGenerationResources(&.{larger}));
+    try std.testing.expectEqualStrings("live_host", manager.memoryAdmissionDiagnostic().pressure);
+    try std.testing.expectEqual(@as(usize, 0), workspace.active);
+    // The refusal leaves the credit for the request that fits.
+    var fits = try manager.acquireGenerationResources(&.{request});
+    fits.release();
 }
 
 test "generation admission includes required model residency without charging it twice" {

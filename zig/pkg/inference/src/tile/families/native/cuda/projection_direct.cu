@@ -246,21 +246,7 @@ extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows(
     antfly_store_q4_0_cols_warp_sum_warps<4u, 8u, true, true>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 // native-program:entry antfly_linear_q4_0_q8_1_f32_tile8
-extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
-    const unsigned int cols = 8u;
-    unsigned int col_tile = blockIdx.x * cols;
-    unsigned int row = blockIdx.y;
-    if (row >= rows) return;
-    unsigned int tid = threadIdx.x;
-    unsigned int lane = tid & 31u;
-    unsigned int warp = tid >> 5;
-    unsigned int row_blocks = in_dim / 32u;
-    __shared__ float warp_partial[8][4];
-    float acc[8];
-    bool full_tile = col_tile + 7u < out_dim;
-    antfly_q4_0_q8_1_cols_partial<8u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
-    antfly_store_q4_0_cols_warp_sum_warps<8u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
-}
+{{q4q8_linear_tile8}}
 // native-program:entry antfly_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4
 extern "C" __global__ void antfly_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4(
     float* dst,

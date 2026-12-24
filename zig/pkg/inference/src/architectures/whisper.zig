@@ -189,7 +189,7 @@ fn encoderForwardOutput(
     errdefer frame.deinit();
     const MetalCompute = @import("../ops/metal_compute.zig").MetalCompute;
     const linear_scope = if (comptime @import("build_options").enable_metal)
-        if (frame.owns and qualifiedMetalSmall(config))
+        if (frame.owns)
             MetalCompute.beginDenseLinearScope(cb, platform.env.getenvBoolDefault("ANTFLY_WHISPER_METAL_LOSSLESS_F16_LINEAR", true))
         else
             null
@@ -197,9 +197,23 @@ fn encoderForwardOutput(
     defer if (comptime @import("build_options").enable_metal) {
         if (linear_scope) |scope| scope.deinit();
     };
+    const norm_scope = if (comptime @import("build_options").enable_metal)
+        if (frame.owns and !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_ENCODER_HOST_NORM_SLOTS")) MetalCompute.beginHostVisibleLayerNormScope(cb) else null
+    else {};
+    defer if (comptime @import("build_options").enable_metal) {
+        if (norm_scope) |scope| scope.deinit();
+    };
     var profile = EncoderProfile{ .enabled = frame.owns and whisperMetalProfileEnabled(), .frame_active = &frame.owns };
+    const stream_layers: usize = if (frame.owns and !profile.enabled) whisperMetalEncoderStreamLayers() else 0;
     profile.start();
     defer profile.finish();
+    // Inside the scope the projections alias the model slots that
+    // `prepareModelEncoderSlots` published; one it could not publish is
+    // prepared on the request as before.
+    const model_slot: ModelSlot = if (comptime @import("build_options").enable_metal)
+        (if (linear_scope != null and modelEncoderSlotsEnabled()) .reuse else .request)
+    else
+        .request;
 
     var fetcher = WeightFetcher{ .cb = cb, .allocator = allocator, .prefix = "model.encoder.layers" };
     defer fetcher.release(cb);
@@ -220,12 +234,12 @@ fn encoderForwardOutput(
     const conv2_b = try fetcher.fetch("model.encoder.conv2.bias");
     var hidden: CT = undefined;
     var hidden_live = false;
-    if (try convViaIm2col(cb, conv1_w, conv1_b, mel, batch, config.num_mel_bins, d_model, time_steps, 3, 1, 1, false)) |conv1_out| {
+    if (try convViaIm2col(cb, conv1_w, conv1_b, mel, batch, config.num_mel_bins, d_model, time_steps, 3, 1, 1, false, model_slot)) |conv1_out| {
         defer cb.free(conv1_out);
         const conv1_act = try cb.gelu(conv1_out);
         defer cb.free(conv1_act);
         profile.mark(cb, "conv1");
-        if (try convViaIm2col(cb, conv2_w, conv2_b, conv1_act, batch, d_model, d_model, time_steps, 3, 2, 1, true)) |conv2_out| {
+        if (try convViaIm2col(cb, conv2_w, conv2_b, conv1_act, batch, d_model, d_model, time_steps, 3, 2, 1, true, model_slot)) |conv2_out| {
             defer cb.free(conv2_out);
             hidden = try cb.gelu(conv2_out);
             hidden_live = true;
@@ -286,7 +300,13 @@ fn encoderForwardOutput(
         const residual = stream.sum;
         profile.mark(cb, "ln1");
 
-        const proj = try projectEncoderQkv(cb, &w, normed, total, d_model);
+        if (model_slot == .reuse) {
+            // The generic projections below find these aliases by weight.
+            _ = try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.o.w, .bias = w.o.b, .in_dim = d_model, .out_dim = d_model, .model_slot = .reuse });
+            _ = try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.fc1.w, .bias = w.fc1.b, .in_dim = d_model, .out_dim = ffn_dim, .model_slot = .reuse });
+            _ = try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.fc2.w, .bias = w.fc2.b, .in_dim = ffn_dim, .out_dim = d_model, .model_slot = .reuse });
+        }
+        const proj = try projectEncoderQkv(cb, &w, normed, total, d_model, model_slot);
         defer {
             cb.free(proj.q);
             cb.free(proj.k);
@@ -317,6 +337,7 @@ fn encoderForwardOutput(
         stream.sum = after_attn.sum;
         after_attn_sum_live = false;
         stream.pending = fc2_out;
+        if (stream_layers != 0 and (layer + 1) % stream_layers == 0) cb.decoderRuntimeStreamFrame();
     }
 
     // 4. Final layer norm, then read the hidden states back.
@@ -328,8 +349,18 @@ fn encoderForwardOutput(
     defer if (comptime !resident) cb.free(normed);
     errdefer if (comptime resident) cb.free(normed);
     profile.mark(cb, "final_norm");
+    if (comptime resident) {
+        // The hidden states stay on the device, so nothing here needs the
+        // frame complete: the decoder's host setup runs while the encoder
+        // does, and its first frame waits for this one.
+        if (frame.owns and !profile.enabled and whisperMetalDeferEncoderWait()) {
+            var pending = @import("../execution/submission.zig").Pending{ .backend = cb };
+            try frame.submitInto(&pending);
+            if (!deferSubmittedFrameWait(cb)) try pending.wait();
+        } else try frame.finish();
+        return normed;
+    }
     try frame.finish();
-    if (comptime resident) return normed;
     const result = try cb.toFloat32(normed, allocator);
     profile.mark(cb, "readback");
     return result;
@@ -351,13 +382,14 @@ fn convViaIm2col(
     stride: usize,
     padding: usize,
     time_major: bool,
+    model_slot: ModelSlot,
 ) !?CT {
     const trace = whisperMetalProfileEnabled();
     const availability = try cb.conv1dIm2colAvailability(&.{ .batch = batch, .channels = in_channels, .time = time_steps, .kernel = kernel_size, .stride = stride, .padding = padding, .time_major = time_major });
     const certified = availability orelse false;
     if (availability == false) return null;
     const in_dim = in_channels * kernel_size;
-    const request = ops.DecoderRuntimeEnsureLinearSlotRequest{ .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_channels };
+    const request = ops.DecoderRuntimeEnsureLinearSlotRequest{ .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_channels, .model_slot = model_slot };
     const has_slots = cb.vtable.regions.decoder.ensureLinearSlot != null;
     // Providers with an admission query can decline before unfolding.
     var slot: ?usize = null;
@@ -380,6 +412,59 @@ fn convViaIm2col(
     return out;
 }
 
+const ModelSlot = ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot;
+
+fn modelEncoderSlotsEnabled() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_ENCODER_SLOTS");
+}
+
+/// Publish the encoder's projections and unfolded convolutions as model
+/// slots in the storage the encoder forward runs them in, so a request
+/// aliases them instead of converting and uploading every encoder weight for
+/// each audio window. The model cache charges and evicts them with the
+/// model. Returns the number published; the rest stay request slots.
+pub fn prepareModelEncoderSlots(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !usize {
+    if (comptime !@import("build_options").enable_metal) return 0;
+    if (!modelEncoderSlotsEnabled()) return 0;
+    const MetalCompute = @import("../ops/metal_compute.zig").MetalCompute;
+    const scope = MetalCompute.beginDenseLinearScope(cb, platform.env.getenvBoolDefault("ANTFLY_WHISPER_METAL_LOSSLESS_F16_LINEAR", true)) orelse return 0;
+    defer scope.deinit();
+    var fetcher = WeightFetcher{ .cb = cb, .allocator = allocator, .prefix = "model.encoder.layers" };
+    defer fetcher.release(cb);
+    var name: [256]u8 = undefined;
+    const width = config.d_model;
+    const ffn = config.encoder_ffn_dim;
+    var count: usize = 0;
+    const stem = [_]struct { weight: []const u8, bias: []const u8, in_dim: usize }{
+        .{ .weight = "model.encoder.conv1.weight", .bias = "model.encoder.conv1.bias", .in_dim = config.num_mel_bins * 3 },
+        .{ .weight = "model.encoder.conv2.weight", .bias = "model.encoder.conv2.bias", .in_dim = width * 3 },
+    };
+    for (stem) |conv| {
+        const linear = Linear{ .w = try fetcher.fetch(conv.weight), .b = try fetcher.fetch(conv.bias) };
+        if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = conv.in_dim, .out_dim = width, .model_slot = .publish })) != null) count += 1;
+    }
+    for (0..config.encoder_layers) |layer| {
+        const projections = [_]struct { suffix: []const u8, in_dim: usize, out_dim: usize }{
+            .{ .suffix = "self_attn.q_proj", .in_dim = width, .out_dim = width },
+            .{ .suffix = "self_attn.k_proj", .in_dim = width, .out_dim = width },
+            .{ .suffix = "self_attn.v_proj", .in_dim = width, .out_dim = width },
+            .{ .suffix = "self_attn.out_proj", .in_dim = width, .out_dim = width },
+            .{ .suffix = "fc1", .in_dim = width, .out_dim = ffn },
+            .{ .suffix = "fc2", .in_dim = ffn, .out_dim = width },
+        };
+        var published: [projections.len]usize = undefined;
+        for (projections, &published) |projection, *slot| {
+            const linear = try fetcher.linear(layer, projection.suffix, &name);
+            slot.* = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = projection.in_dim, .out_dim = projection.out_dim, .model_slot = .publish })) orelse return count;
+            count += 1;
+        }
+        // The encoder projects Q, K and V from one pack. Made now, the pack
+        // is the three weights' only device copy before the first window.
+        _ = MetalCompute.packModelQkvSlots(cb, published[0..3].*, width, width, width);
+    }
+    return count;
+}
+
 const EncoderLayerWeights = struct {
     self_ln: Norm,
     q: Linear,
@@ -393,10 +478,10 @@ const EncoderLayerWeights = struct {
 
 /// Q/K/V over all encoder rows from one fused dispatch when the backend has
 /// slots for the three projections, otherwise three linears.
-fn projectEncoderQkv(cb: *const ComputeBackend, w: *const EncoderLayerWeights, normed: CT, rows: usize, d_model: usize) !Projections {
-    if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.q.w, .bias = w.q.b, .in_dim = d_model, .out_dim = d_model })) |q_slot| {
-        if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.k.w, .bias = w.k.b, .in_dim = d_model, .out_dim = d_model })) |k_slot| {
-            if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.v.w, .bias = w.v.b, .in_dim = d_model, .out_dim = d_model })) |v_slot| {
+fn projectEncoderQkv(cb: *const ComputeBackend, w: *const EncoderLayerWeights, normed: CT, rows: usize, d_model: usize, model_slot: ModelSlot) !Projections {
+    if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.q.w, .bias = w.q.b, .in_dim = d_model, .out_dim = d_model, .model_slot = model_slot })) |q_slot| {
+        if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.k.w, .bias = w.k.b, .in_dim = d_model, .out_dim = d_model, .model_slot = model_slot })) |k_slot| {
+            if (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = w.v.w, .bias = w.v.b, .in_dim = d_model, .out_dim = d_model, .model_slot = model_slot })) |v_slot| {
                 if (q_slot != k_slot and q_slot != v_slot and k_slot != v_slot) {
                     if (try cb.decoderRuntimeApplyLinearQkv(&.{
                         .q_slot = q_slot,
@@ -671,15 +756,49 @@ fn whisperMetalFramesEnabled() bool {
     return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_FRAMES");
 }
 
-fn qualifiedMetalSmall(config: Config) bool {
-    return config.d_model == 768 and config.encoder_layers == 12 and
-        config.decoder_layers == 12 and config.decoder_attention_heads == 12 and config.num_mel_bins == 80;
-}
-
-pub fn metalPackedPrefillEnabled(config: Config) bool {
+/// Every Whisper geometry publishes its projections as model slots and packs
+/// its Q/K/V triples at load. What decides each slot is the provider: a
+/// weight it cannot alias from the checkpoint, a pack its cache has no room
+/// for, or a slot table that is full leaves that projection on the request.
+/// `ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV=0` leaves all of them there.
+pub fn metalPackedPrefillEnabled() bool {
     return whisperMetalFramesEnabled() and
         !platform.env.getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED") and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV", qualifiedMetalSmall(config));
+        platform.env.getenvBoolDefault("ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV", true);
+}
+
+/// Layers a decoder frame encodes between hand-offs to the device.
+/// `ANTFLY_WHISPER_METAL_STREAM_LAYERS` overrides it; 0 keeps each frame
+/// whole until it is submitted.
+fn whisperMetalStreamLayers() usize {
+    const default_layers: usize = 2;
+    const value = platform.env.getenv("ANTFLY_WHISPER_METAL_STREAM_LAYERS") orelse return default_layers;
+    return std.fmt.parseInt(usize, value, 10) catch default_layers;
+}
+
+/// Layers the encoder frame encodes between hand-offs to the device, so the
+/// device works while the host encodes the rest.
+/// `ANTFLY_WHISPER_METAL_ENCODER_STREAM_LAYERS` overrides it; 0 hands the
+/// frame over whole.
+/// The resident encoder leaves its frame running when it returns
+/// (`ANTFLY_WHISPER_METAL_DISABLE_DEFERRED_ENCODER_WAIT=1` waits for it).
+fn whisperMetalDeferEncoderWait() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_DEFERRED_ENCODER_WAIT");
+}
+
+fn deferSubmittedFrameWait(cb: *const ComputeBackend) bool {
+    if (comptime !@import("build_options").enable_metal) return false;
+    return @import("../ops/metal_compute.zig").MetalCompute.deferSubmittedFrameWait(cb);
+}
+
+fn whisperMetalEncoderStreamLayers() usize {
+    return platform.env.getenvUsize("ANTFLY_WHISPER_METAL_ENCODER_STREAM_LAYERS") orelse 1;
+}
+
+/// `ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS=1` keeps the ordered
+/// one-row kernels in decoder frames.
+fn whisperMetalParallelRowKernels() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_PARALLEL_ROW_KERNELS");
 }
 
 fn whisperMetalProfileEnabled() bool {
@@ -736,7 +855,7 @@ const StepProfile = struct {
 
     fn report(self: *const StepProfile, step: usize, rows: usize) void {
         if (!self.enabled) return;
-        std.debug.print("whisper_metal_step position={d} rows={d} fused_qkv={d} fused_add_norm={d} in_place_kv={d} device_choice={} planned_scope={}", .{ step, rows, self.fused_qkv, self.fused_add_norm, self.in_place_kv, self.device_choice, self.planned_scope });
+        std.debug.print("whisper_metal_step position={d} rows={d} fused_qkv={d} fused_add_norm={d} in_place_kv={d} device_choice={} planned_scope={} schedule={}", .{ step, rows, self.fused_qkv, self.fused_add_norm, self.in_place_kv, self.device_choice, self.planned_scope, self.assigned != null });
         for (std.enums.values(Bucket), 0..) |bucket, i| {
             std.debug.print(" {s}={d}us", .{ @tagName(bucket), self.totals[i] / std.time.ns_per_us });
         }
@@ -746,8 +865,30 @@ const StepProfile = struct {
 
 const Submission = @import("../execution/submission.zig").Scope;
 
+/// Host-side accounting of one decoder construction, enabled with
+/// ANTFLY_WHISPER_TRACE_SETUP=1. Each mark prints the time since the
+/// previous one; diagnosis only.
+pub const SetupTrace = struct {
+    enabled: bool,
+    last_ns: u64,
+
+    pub fn begin() SetupTrace {
+        const enabled = platform.env.getenvBool("ANTFLY_WHISPER_TRACE_SETUP");
+        return .{ .enabled = enabled, .last_ns = if (enabled) platform.time.monotonicNs() else 0 };
+    }
+
+    pub fn mark(self: *SetupTrace, comptime label: []const u8) void {
+        if (!self.enabled) return;
+        const now = platform.time.monotonicNs();
+        std.debug.print("whisper_setup: " ++ label ++ " us={d}\n", .{(now -| self.last_ns) / std.time.ns_per_us});
+        self.last_ns = now;
+    }
+};
+
 fn beginWhisperMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime, pipelined: bool, planned_compute: bool) !Submission {
-    if (cb.kind() != .metal or !whisperMetalFramesEnabled()) return .{ .backend = cb };
+    // Metal's decoder frames: a backend whose frames hold buffers until
+    // submission. A plan's backend has no frames of its own.
+    if (!cb.traits().frames_hold_buffers or cb.vtable.regions.commands.beginFrame == null or !whisperMetalFramesEnabled()) return .{ .backend = cb };
     return Submission.beginDecoder(cb, regime, pipelined, planned_compute);
 }
 
@@ -1101,6 +1242,69 @@ pub const PreparedDecoderWeights = struct {
         return count;
     }
 
+    const ExactF16DecoderScope = if (@import("build_options").enable_metal) ?@import("../ops/metal_compute.zig").MetalCompute.ExactF16LinearScope else void;
+
+    /// A decode step reads every decoder projection once per token and is
+    /// bound by the bytes it reads. A checkpoint whose weights are exact F16
+    /// values (the released Whisper checkpoints are) is published at half the
+    /// bytes with unchanged results. ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER=1
+    /// keeps F32 slots. The self Q/K/V and cross K/V slots stay F32: their
+    /// fused and matrix-product kernels read F32.
+    fn beginExactF16DecoderScope(cb: *const ComputeBackend) ExactF16DecoderScope {
+        if (comptime !@import("build_options").enable_metal) return {};
+        if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_EXACT_F16_DECODER")) return null;
+        return @import("../ops/metal_compute.zig").MetalCompute.beginExactF16LinearScope(cb);
+    }
+
+    fn endExactF16DecoderScope(scope: ExactF16DecoderScope) void {
+        if (comptime !@import("build_options").enable_metal) return;
+        if (scope) |active| active.deinit();
+    }
+
+    /// Publish the decode schedule's remaining projections (attention
+    /// outputs, cross Q/K/V, the FFN pair and the token head) as model slots,
+    /// so a request aliases them instead of copying the decoder's weights
+    /// into request slots for every audio window. A projection the model
+    /// cache declines stays a request slot. Returns the number published.
+    pub fn prepareModelScheduleSlots(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !usize {
+        var fetcher = WeightFetcher{ .cb = cb, .allocator = allocator };
+        defer fetcher.release(cb);
+        var name: [256]u8 = undefined;
+        const width = config.d_model;
+        var count: usize = 0;
+        for (0..config.decoder_layers) |layer| {
+            {
+                const exact = beginExactF16DecoderScope(cb);
+                defer endExactF16DecoderScope(exact);
+                for ([_][]const u8{ "self_attn.out_proj", "encoder_attn.q_proj", "encoder_attn.out_proj" }) |suffix| {
+                    if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, suffix, &name), width, width, .publish)) return count;
+                    count += 1;
+                }
+            }
+            // The cross K/V projections run once per window over every
+            // encoder row and never on a single decode row.
+            const many_rows = !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_CROSS_KV_MATRIX_PRODUCT");
+            for ([_][]const u8{ "encoder_attn.k_proj", "encoder_attn.v_proj" }) |suffix| {
+                const linear = try fetcher.linear(layer, suffix, &name);
+                if ((try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = width, .out_dim = width, .model_slot = .publish, .many_rows = many_rows })) == null) return count;
+                count += 1;
+            }
+            const exact = beginExactF16DecoderScope(cb);
+            defer endExactF16DecoderScope(exact);
+            if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, "fc1", &name), width, config.decoder_ffn_dim, .publish)) return count;
+            if (!try prepareScheduleLinear(cb, try fetcher.linear(layer, "fc2", &name), config.decoder_ffn_dim, width, .publish)) return count + 1;
+            count += 2;
+        }
+        const head = fetcher.fetch("proj_out.weight") catch |err| switch (err) {
+            error.MissingWeight, error.WeightNotFound => try fetcher.fetch("model.decoder.embed_tokens.weight"),
+            else => return err,
+        };
+        const exact = beginExactF16DecoderScope(cb);
+        defer endExactF16DecoderScope(exact);
+        if (try prepareScheduleLinear(cb, .{ .w = head, .b = null }, width, config.vocab_size, .publish)) count += 1;
+        return count;
+    }
+
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, resolve_cross: bool) !PreparedDecoderWeights {
         return initWithSource(cb, allocator, config, resolve_cross, null);
     }
@@ -1130,7 +1334,7 @@ pub const PreparedDecoderWeights = struct {
         // Fused Q/K/V projection: one dispatch per layer instead of three.
         // Slots live in the backend runtime; a backend without them (or one
         // that ran out of slots) leaves the separate projections in place.
-        const model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot = if (cb.kind() == .metal and metalPackedPrefillEnabled(config)) .reuse else .request;
+        const model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot = if (cb.kind() == .metal and metalPackedPrefillEnabled()) .reuse else .request;
         for (layer_weights) |*lw| {
             lw.qkv_slots = (try ensureQkvSlots(cb, .{ lw.q, lw.k, lw.v }, d_model, model_slot)) orelse break;
         }
@@ -1169,6 +1373,13 @@ pub const PreparedDecoderWeights = struct {
         const cross = self.cross orelse return false;
         const w = self.weights;
         const width = config.d_model;
+        // A published model slot is aliased; anything else is prepared on
+        // the request. The token head goes first: it shares its matrix with
+        // the token table, and a model slot is matched on the borrowed
+        // checkpoint value before the table gains device storage.
+        const model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot =
+            if (platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_MODEL_SCHEDULE_SLOTS")) .request else .reuse;
+        if (!try prepareScheduleLinear(cb, .{ .w = w.lm_head, .b = null }, width, config.vocab_size, model_slot)) return false;
         if (!try dense_backend.prepareEmbeddingF32(cb, model, w.embed) or
             !try dense_backend.prepareEmbeddingF32(cb, model, w.positions)) return false;
         for (w.layers, cross) |layer, projections| {
@@ -1177,21 +1388,20 @@ pub const PreparedDecoderWeights = struct {
                 if (!try prepareScheduleNorm(cb, norm, width)) return false;
             }
             for ([_]Linear{ layer.o, layer.cross_q, layer.cross_o, projections.k, projections.v }) |linear| {
-                if (!try prepareScheduleLinear(cb, linear, width, width)) return false;
+                if (!try prepareScheduleLinear(cb, linear, width, width, model_slot)) return false;
             }
-            if (!try prepareScheduleLinear(cb, layer.fc1, width, config.decoder_ffn_dim) or
-                !try prepareScheduleLinear(cb, layer.fc2, config.decoder_ffn_dim, width)) return false;
+            if (!try prepareScheduleLinear(cb, layer.fc1, width, config.decoder_ffn_dim, model_slot) or
+                !try prepareScheduleLinear(cb, layer.fc2, config.decoder_ffn_dim, width, model_slot)) return false;
         }
-        return try prepareScheduleNorm(cb, w.final_ln, width) and
-            try prepareScheduleLinear(cb, .{ .w = w.lm_head, .b = null }, width, config.vocab_size);
+        return try prepareScheduleNorm(cb, w.final_ln, width);
     }
 
     fn prepareScheduleNorm(cb: *const ComputeBackend, norm: Norm, width: usize) !bool {
-        return (try cb.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm.w, .bias = norm.b, .hidden_size = width })) != null;
+        return (try cb.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm.w, .bias = norm.b, .hidden_size = width, .host_visible_storage = !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_HOST_VISIBLE_NORM_SLOTS") })) != null;
     }
 
-    fn prepareScheduleLinear(cb: *const ComputeBackend, linear: Linear, in_dim: usize, out_dim: usize) !bool {
-        return (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = in_dim, .out_dim = out_dim })) != null;
+    fn prepareScheduleLinear(cb: *const ComputeBackend, linear: Linear, in_dim: usize, out_dim: usize, model_slot: ops.DecoderRuntimeEnsureLinearSlotRequest.ModelSlot) !bool {
+        return (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear.w, .bias = linear.b, .in_dim = in_dim, .out_dim = out_dim, .model_slot = model_slot })) != null;
     }
 
     pub fn deinit(self: *PreparedDecoderWeights) void {
@@ -1464,6 +1674,7 @@ pub const PreparedSingleToken = struct {
         const geometry = try CacheGeometry.init(config, rows);
         if (config.decoder_attention_heads == 0 or config.d_model % config.decoder_attention_heads != 0 or rows > std.math.maxInt(i32) or geometry.capacity > std.math.maxInt(i32) or config.d_model > std.math.maxInt(i32) or config.decoder_ffn_dim > std.math.maxInt(i32) or config.vocab_size > std.math.maxInt(i32) or embed_shape.dims[0] <= 0 or position_shape.dims[0] <= 0) return null;
         if (spec.phase != .decode or spec.geometry.query_rows != 1) return error.DenseDefinitionChanged;
+        var trace = SetupTrace.begin();
         const slabs = try a.alloc(Slab, config.decoder_layers);
         var built: usize = 0;
         errdefer {
@@ -1485,8 +1696,11 @@ pub const PreparedSingleToken = struct {
             slab.* = .{ .k = pair.k, .v = pair.v, .cross_k = cross.k, .cross_v = cross.v };
             built += 1;
         }
+        trace.mark("program.slabs");
         try validateCrossDestinations(cb, source_data, config, encoder, rows, weights, slabs);
+        trace.mark("program.validate_cross");
         const authored = try authorPhase(cb, source_data, a, config, rows, weights, slabs, preparation, spec, storage);
+        trace.mark("program.author_phase");
         errdefer authored.schedule.deinit(.{ .outside_execution = true });
         const cache_layers = try a.alloc(DecodeCache.LayerCache, config.decoder_layers);
         errdefer a.free(cache_layers);
@@ -1715,6 +1929,14 @@ pub const DecodeCache = struct {
             built += 1;
         }
         try cb.checkExecutionControl();
+        // Behind an encoder frame whose wait was deferred, hand the
+        // projections over now: the device prepares their fresh destination
+        // buffers while the encoder still runs.
+        if (frame.owns and whisperMetalDeferEncoderWait() and whisperPipelinedStreamAhead()) {
+            setStreamAhead(cb, true);
+            cb.decoderRuntimeStreamFrame();
+            setStreamAhead(cb, false);
+        }
         try frame.finish();
 
         // Preallocated self-cache slabs, when the backend supports them.
@@ -1791,7 +2013,7 @@ pub const DecodeCache = struct {
         self.* = undefined;
     }
 
-    fn preallocated(self: *const DecodeCache) bool {
+    pub fn preallocated(self: *const DecodeCache) bool {
         return self.capacity > 0;
     }
 };
@@ -1833,12 +2055,27 @@ pub const StepResult = union(enum) {
     encoded,
 };
 
-/// Encode-ahead decoding is opt-in: with one frame in flight the backend
-/// hides only the host encode, which is not on the critical path (whisper
-/// tiny: 2.2 ms/token either way, 1.8 ms of it GPU time), so the proven
-/// synchronous path stays the default.
+/// Encode-ahead decoding: step p+1 is encoded while step p runs, with the
+/// token chosen on the device. On its own this hides only the host encode;
+/// together with stream-ahead (below) it removes the host turnaround between
+/// tokens. `ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE=1` restores the
+/// synchronous step.
 fn whisperPipelinedDecodeEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_WHISPER_ENABLE_PIPELINED_DECODE");
+    return !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_PIPELINED_DECODE");
+}
+
+/// A pipelined step is handed to the device as soon as it is encoded,
+/// behind the step still running, so the device goes from one token to the
+/// next without waiting for the host to collect the first.
+/// `ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD=1` holds each step until
+/// the host has awaited its predecessor.
+fn whisperPipelinedStreamAhead() bool {
+    return !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_PIPELINED_STREAM_AHEAD");
+}
+
+fn setStreamAhead(cb: *const ComputeBackend, enabled: bool) void {
+    if (comptime !@import("build_options").enable_metal) return;
+    @import("../ops/metal_compute.zig").MetalCompute.setFrameStreamAhead(cb, enabled);
 }
 
 fn pipelineTrace(comptime fmt: []const u8, args: anytype) void {
@@ -1850,10 +2087,15 @@ fn pipelineTrace(comptime fmt: []const u8, args: anytype) void {
 /// cannot pipeline; the cache must own preallocated slabs so no step
 /// reallocates while another is in flight.
 pub fn setPipelinedDecode(cb: *const ComputeBackend, cache: *const DecodeCache, enabled: bool) bool {
-    if (!enabled) return cb.decoderRuntimeSetPipelinedFrames(false);
+    if (!enabled) {
+        setStreamAhead(cb, false);
+        return cb.decoderRuntimeSetPipelinedFrames(false);
+    }
     if (cb.kind() != .metal or !whisperMetalFramesEnabled() or !whisperPipelinedDecodeEnabled()) return false;
     if (!cache.preallocated() or whisperMetalProfileEnabled()) return false;
-    return cb.decoderRuntimeSetPipelinedFrames(true);
+    if (!cb.decoderRuntimeSetPipelinedFrames(true)) return false;
+    setStreamAhead(cb, whisperPipelinedStreamAhead());
+    return true;
 }
 
 /// Decode `tokens` at positions `[cache.positions, cache.positions + len)`.
@@ -1972,6 +2214,22 @@ fn stepEmbedding(cb: *const ComputeBackend, profile: *StepProfile, weight: CT, i
         if (rows != ids.len) return error.DenseScheduleOrderChanged;
         return preparedEmbedding(schedule, weight, rows);
     }
+    return deviceLookup(cb, weight, ids, rows, width);
+}
+
+/// Rows of `weight` for `ids`, gathered on the device from uploaded ids
+/// where the backend can (`embeddingLookupTensor`): the upload runs ahead of
+/// a plan segment, so the segment holds no host copy and can be captured.
+/// Otherwise the ids go with the lookup.
+fn deviceLookup(cb: *const ComputeBackend, weight: CT, ids: []const i64, rows: usize, width: usize) !CT {
+    var narrow: [64]i32 = undefined;
+    if (cb.vtable.embeddingLookupTensor != null and ids.len == rows and rows <= narrow.len) {
+        for (narrow[0..rows], ids) |*out, id| out.* = std.math.cast(i32, id) orelse return error.InvalidInputShape;
+        if (try cb.fromInt32Shape(narrow[0..rows], &.{@intCast(rows)})) |device_ids| {
+            defer cb.free(device_ids);
+            if (try cb.embeddingLookupTensor(weight, device_ids, rows, width)) |rows_ct| return rows_ct;
+        }
+    }
     return cb.embeddingLookup(weight, ids, rows, width);
 }
 // An identical CT names the same retained header and therefore the same
@@ -1984,6 +2242,20 @@ fn validatePrefixRows(cb: *const ComputeBackend, actual: CT, whole: CT, bytes: u
     if (observed.backing == null or !std.meta.eql(observed.backing, full.backing) or observed.byte_offset != full.byte_offset or observed.readable_bytes < bytes) return error.PreparedDensePrefixBindingChanged;
 }
 
+/// The shared decode attention schedule sums in a different order from the
+/// split kernels. With the exact F16 projections and the parallel row
+/// kernels it changed the transcript of three one-second tone files (speech
+/// fixtures were identical), so it is opt-in:
+/// `ANTFLY_WHISPER_METAL_SHARED_DECODE_ATTENTION=1`.
+var shared_decode_attention_state = std.atomic.Value(u8).init(0);
+fn sharedDecodeAttentionEnabled() bool {
+    const state = shared_decode_attention_state.load(.monotonic);
+    if (state != 0) return state == 2;
+    const enabled = platform.env.getenvBool("ANTFLY_WHISPER_METAL_SHARED_DECODE_ATTENTION");
+    shared_decode_attention_state.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
 fn stepPrefix(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v: CT, live: usize, heads: usize, dim: usize) !CT {
     if (profile.assigned) |schedule| {
         if ((try schedule.nextDescriptor()).operation == .dense_attention_rows) return stepCrossRows(cb, profile, q, k, v, 1, live, heads, dim);
@@ -1991,7 +2263,7 @@ fn stepPrefix(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v:
         const whole_k = schedule.values[node.inputs[1]] orelse return error.MissingValue;
         const whole_v = schedule.values[node.inputs[2]] orelse return error.MissingValue;
         for ([_]CT{ k, v }, [_]CT{ whole_k, whole_v }) |actual, whole| try validatePrefixRows(cb, actual, whole, live * heads * dim * 4);
-        const attention = ops.AttentionContext{ .total_sequence_len = live, .query_sequence_len = 1, .kv_sequence_len = live, .dense_attention_prefix = .{ .live_key_rows = live } };
+        const attention = ops.AttentionContext{ .total_sequence_len = live, .query_sequence_len = 1, .kv_sequence_len = live, .dense_attention_prefix = .{ .live_key_rows = live, .shared_decode_schedule = sharedDecodeAttentionEnabled() } };
         return schedule.execute(&.{ q, whole_k, whole_v }, &attention);
     }
     return cb.crossAttention(q, k, v, null, 1, 1, live, heads, dim);
@@ -2006,7 +2278,7 @@ fn stepCausal(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v:
 }
 fn stepCrossRows(cb: *const ComputeBackend, profile: *StepProfile, q: CT, k: CT, v: CT, rows: usize, keys: usize, heads: usize, dim: usize) !CT {
     if (profile.assigned) |schedule| {
-        const attention = ops.AttentionContext{ .total_sequence_len = keys, .query_sequence_len = rows, .kv_sequence_len = keys, .dense_attention_rows = .{} };
+        const attention = ops.AttentionContext{ .total_sequence_len = keys, .query_sequence_len = rows, .kv_sequence_len = keys, .dense_attention_rows = .{ .shared_decode_schedule = sharedDecodeAttentionEnabled() } };
         return schedule.execute(&.{ q, k, v }, &attention);
     }
     return cb.crossAttention(q, k, v, null, 1, rows, keys, heads, dim);
@@ -2050,6 +2322,11 @@ fn decodeBlockCached(
     const pipelined = output == .pipelined;
     var frame = try beginWhisperMetalFrame(cb, if (start == 0) .prefill else .decode, pipelined, true);
     errdefer frame.deinit();
+    // The projections of a decoder frame take the kernels that spread one
+    // input row over every SIMD group; the choice is made as each is encoded.
+    const parallel_rows = frame.owns and whisperMetalParallelRowKernels();
+    if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(true);
+    defer if (parallel_rows) cb.decoderRuntimeSetParallelRowKernels(false);
     if (pipelined and (!frame.owns or n != 1)) {
         pipelineTrace("step declined: frame_active={} tokens={d}", .{ frame.owns, n });
         return error.UnsupportedOperation;
@@ -2087,7 +2364,7 @@ fn decodeBlockCached(
         const ids = if (n <= inline_ids.len) inline_ids[0..n] else try allocator.alloc(i64, n);
         defer if (n > inline_ids.len) allocator.free(ids);
         for (ids, start..) |*id, position| id.* = @intCast(position);
-        break :pos try cb.embeddingLookup(weights.positions, ids, n, d_model);
+        break :pos try deviceLookup(cb, weights.positions, ids, n, d_model);
     };
     defer stepRelease(cb, &profile, pos_emb);
     var stream = ResidualStream{ .sum = try stepAdd(cb, &profile, embedded, pos_emb), .assigned = profile.assigned };
@@ -2096,8 +2373,13 @@ fn decodeBlockCached(
     embedded_live = false;
     profile.mark(cb, .embed);
 
+    // Hand the device each group of layers as it is encoded: a frame held
+    // back until the whole step is encoded leaves the GPU idle meanwhile,
+    // and an idle Apple GPU clocks down.
+    const stream_layers: usize = if (frame.owns and !pipelined and !profile.enabled) whisperMetalStreamLayers() else 0;
     for (0..config.decoder_layers) |layer| {
         try decoderBlockCached(cb, allocator, config, &stream, &cache.layers[layer], &weights.layers[layer], cache, n, start, attend_to_cache, &profile);
+        if (stream_layers != 0 and (layer + 1) % stream_layers == 0) cb.decoderRuntimeStreamFrame();
     }
 
     if (output == .none) {
@@ -2133,6 +2415,8 @@ fn decodeBlockCached(
         }
         // The frame stays open; the caller submits it once the previous
         // step has been awaited (the backend keeps one frame in flight).
+        // Its commands go to the device now.
+        if (whisperPipelinedStreamAhead()) cb.decoderRuntimeStreamFrame();
         try frame.handoff();
         return .encoded;
     }
@@ -2184,8 +2468,8 @@ fn appendSelfCache(
     if (cache.preallocated()) {
         const slab = slot.* orelse return error.InvalidInputShape;
         if (total > cache.capacity) return error.SequenceTooLong;
-        const copied = try cb.copyRows2D(allocator, slab, start, fresh, 0, dec_seq, d_model);
-        if (!copied) return error.UnsupportedOperation;
+        // An in-place cache write, which a plan keeps as an ordered node.
+        try cb.cacheWrite(slab, fresh, start, dec_seq, d_model);
         if (full_capacity) return .{ .tensor = slab, .owned_view = false };
         const view = try cb.sliceRows2D(allocator, slab, 0, total, d_model);
         return .{ .tensor = view, .owned_view = true };
@@ -2498,6 +2782,56 @@ test "incremental resident encoder and real Metal KV steps match Native referenc
     try helper.onMetal(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkIncrementalResidentEncoder);
 }
 
+test "whisper decode steps through a plan match eager steps over the same cache" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkPlannedDecodeSteps);
+}
+
+test "whisper decode steps through a plan on Metal match eager steps" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkPlannedDecodeSteps);
+}
+
+fn checkPlannedDecodeSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/incremental_encoder_decoder.zig");
+    const config = fixture.config;
+    const encoder = [_]f32{ 0.2, 0.5, -0.1, 0.4, 0.3, -0.2, 0.7, 0.1 };
+    var eager_cache = try fixture.referenceCache(&cb, a, config, &encoder, 2);
+    defer eager_cache.deinit(&cb);
+    var planned_cache = try fixture.referenceCache(&cb, a, config, &encoder, 2);
+    defer planned_cache.deinit(&cb);
+    try std.testing.expect(planned_cache.preallocated());
+    var options = plan_mod.optionsFor(&cb);
+    options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(a, cb, options);
+    defer plan.destroy();
+    const forward = plan.backend();
+    const steps = [_][]const i64{ &.{ 0, 1 }, &.{2}, &.{3}, &.{1}, &.{0}, &.{2} };
+    for (steps) |tokens| {
+        const want = try decoderStepCachedLogits(&cb, a, config, tokens, &eager_cache);
+        defer a.free(want);
+        const position = planned_cache.positions;
+        plan.beginDynamic(plan_mod.key("whisper-step", &.{tokens.len}), &.{ position, position + tokens.len });
+        const got = try decoderStepCachedLogits(&forward, a, config, tokens, &planned_cache);
+        defer a.free(got);
+        try plan.end();
+        try std.testing.expectEqual(want.len, got.len);
+        for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-5);
+    }
+    try std.testing.expectEqual(eager_cache.positions, planned_cache.positions);
+    // The cache writes stayed inside the segments: one segment per step,
+    // ending at the logits readback.
+    // Steps of one width share a key, the position being an input, so a
+    // step follows the plan an earlier one recorded. Positions equal to the
+    // fixture's own widths (2 and 4) collide with the dynamic values; such a
+    // step runs unguided and records afresh.
+    try std.testing.expect(plan.stats.guided_forwards >= 1);
+    std.debug.print("whisper plan: {d} segments, {d} nodes, {d} eager calls, {d} guided over {d} steps\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, plan.stats.guided_forwards, steps.len });
+}
+
 test "incremental canonical cache geometry bounds full encoder constructor and rejects overflow" {
     const config: Config = .{ .d_model = 64, .decoder_layers = 2, .decoder_attention_heads = 2, .decoder_ffn_dim = 128, .max_target_positions = 8, .vocab_size = 4 };
     const geometry = try CacheGeometry.init(config, 1024);
@@ -2534,7 +2868,7 @@ test "CUDA optional convolution preflight preserves direct default and composes 
     const cb = compute.computeBackend();
     const before = compute.ctx.device_allocations.snapshot();
     const slots = compute.decoder_runtime_linear_slots.count();
-    try std.testing.expect((try convViaIm2col(&cb, @ptrFromInt(8), @ptrFromInt(16), @ptrFromInt(24), 2, 2, 2, 4, 3, 2, 1, false)) == null);
+    try std.testing.expect((try convViaIm2col(&cb, @ptrFromInt(8), @ptrFromInt(16), @ptrFromInt(24), 2, 2, 2, 4, 3, 2, 1, false, .request)) == null);
     try std.testing.expectEqual(slots, compute.decoder_runtime_linear_slots.count());
     try std.testing.expectEqualDeep(before, compute.ctx.device_allocations.snapshot());
     try compute.configureSeq2seqPolicy(.{ .im2col = true });
@@ -2553,7 +2887,7 @@ test "CUDA optional convolution preflight preserves direct default and composes 
     defer cb.free(x);
     const direct = try cb.conv1d(x, w, b, 2, 2, 2, 4, 3, 2, 1);
     defer cb.free(direct);
-    const unfolded = (try convViaIm2col(&cb, w, b, x, 2, 2, 2, 4, 3, 2, 1, false)) orelse return error.ExpectedUnfoldedConvolution;
+    const unfolded = (try convViaIm2col(&cb, w, b, x, 2, 2, 2, 4, 3, 2, 1, false, .request)) orelse return error.ExpectedUnfoldedConvolution;
     defer cb.free(unfolded);
     const direct_values = try cb.toFloat32(direct, a);
     defer a.free(direct_values);

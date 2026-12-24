@@ -405,6 +405,14 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     const run_head = ctx.addRunArtifact(head_tests);
     run_head.setEnvironmentVariable("ANTFLY_TEST_CUDA_GEMMA_PAIRED_HEAD", "1");
     ctx.step("test-gemma-paired-head", "Verify paired Gemma output-head arithmetic on CUDA hardware").dependOn(&run_head.step);
+    const training_graph_root = b.createModule(.{ .root_source_file = ctx.path("src/test_training_graph.zig"), .target = ctx.target, .optimize = ctx.optimize, .link_libc = true });
+    var training_graph_imports = suite.tests.root_module.import_table.iterator();
+    while (training_graph_imports.next()) |entry| training_graph_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+    const training_graph_tests = b.addTest(.{
+        .root_module = training_graph_root,
+        .filters = &.{ "plan compute", "primitive elementwise", "GLiDE CUDA vision", "GLiDE CUDA hybrid adjoints", "CUDA generic paged attention reads authoritative", "CUDA eager paged attention splits", "stateful: paged attention", "stateful: causal attention", "CompiledTrainSession", "seeded training", "recomputed training", "buildForwardGraph:", "qwen3_5", "decoder graph cache", "cached decoder graph preparation", "model program capture", "TracingCompute", "arena placement", "buffer plan", "EmbeddingGemma2 CUDA tape", "EmbeddingGemma2 projection", "EmbeddingGemma2 objective", "EmbeddingGemma2 checkpoint", "EmbeddingGemma2 SplitMix", "EmbeddingGemma2 optimizer", "EmbeddingGemma2 resident adapter", "packed Adam", "EG2 checkpoint", "owned staging", "CUDA command workspace", "layout planner" },
+    });
+    ctx.step("test-training-graph", "Check semantic plan capture, autodiff, buffer reuse and checkpoint layouts").dependOn(&ctx.addRunArtifact(training_graph_tests).step);
     const lifecycle_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_allocation_lifecycle.zig"), .target = ctx.target, .optimize = ctx.optimize });
     var lifecycle_imports = suite.tests.root_module.import_table.iterator();
     while (lifecycle_imports.next()) |entry| lifecycle_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
@@ -537,7 +545,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     var microbatch_imports = suite.tests.root_module.import_table.iterator();
     while (microbatch_imports.next()) |entry| microbatch_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     microbatch_root.link_libc = true;
-    // Native ARM macOS peaks: Debug Metal 5,225,381,888 bytes,
+    // Native ARM macOS peaks: Debug Metal 5,827,739,648 bytes,
     // ReleaseSafe CPU 5,713,297,408 bytes and Metal
     // 7,442,055,168 bytes, ReleaseFast CPU 5,376,081,920 bytes and Metal
     // 6,102,368,256 bytes.
@@ -547,7 +555,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         ctx.target.result.os.tag == .macos and ctx.target.result.cpu.arch == .aarch64 and
         ctx.backend.enable_native and !ctx.backend.enable_cuda and !ctx.backend.enable_pjrt;
     const microbatch_compile_mib: usize = if (measured_microbatch_macos and ctx.optimize == .debug and ctx.backend.enable_metal)
-        5504
+        6144
     else if (measured_microbatch_macos and ctx.optimize == .safe)
         if (ctx.backend.enable_metal) 7808 else 6016
     else if (measured_microbatch_macos and ctx.optimize == .fast)
@@ -580,9 +588,10 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     if (ctx.target.result.os.tag == .linux or ctx.target.result.os.tag == .macos) {
         const fixture = b.addExecutable(.{
             .name = "inference-cancellation-fixture",
-            // The CPU fixture reached 4.74 GB after the runtime I/O migration.
-            // Keep headroom so parallel builds reserve its observed footprint.
-            .max_rss = @as(usize, if (ctx.hasAccelerator()) 7 else 6) * 1024 * 1024 * 1024,
+            // The CPU fixture reached 4.74 GB after the runtime I/O migration,
+            // and the Debug Metal fixture 9,414,246,400 bytes. Keep headroom
+            // so parallel builds reserve its observed footprint.
+            .max_rss = @as(usize, if (ctx.hasAccelerator()) 10 else 6) * 1024 * 1024 * 1024,
             .root_module = b.createModule(.{
                 .root_source_file = ctx.path("tests/cancellation_fixture.zig"),
                 .target = ctx.target,

@@ -1558,8 +1558,10 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     }));
     const after_fused = metal.runtimeMemorySnapshot(runtime);
     try std.testing.expectEqual(before_fused.frame_submit_count + 1, after_fused.frame_submit_count);
-    try std.testing.expectEqual(@as(u64, 1), after_fused.last_frame_planned_compute_scope_count);
-    try std.testing.expectEqual(@as(u64, 1), after_fused.last_frame_blit_encoder_count);
+    // The frame's one small device copy is a compute dispatch in a scope of
+    // its own rather than a blit encoder.
+    try std.testing.expectEqual(@as(u64, 2), after_fused.last_frame_planned_compute_scope_count);
+    try std.testing.expectEqual(@as(u64, 0), after_fused.last_frame_blit_encoder_count);
     try std.testing.expect(after_fused.last_frame_compute_encoder_count < 12);
     try std.testing.expectEqual(@as(usize, 2), fused.state.sequence.committed_tokens);
     fused.releasePrefill();

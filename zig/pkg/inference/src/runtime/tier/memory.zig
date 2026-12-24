@@ -899,6 +899,11 @@ pub const AdmissionRequest = struct {
     /// Already admitted residency required by this operation. Used only for
     /// intrinsic feasibility, never charged again. Callers must own its leases.
     required_residency: Residency = .{},
+    /// Backend bytes of `amounts` that this process already holds and the
+    /// run reuses (`RetainedRunWorkspace`). The host's availability sample
+    /// already counts them, so the live-memory check does not reserve them
+    /// again. Every policy limit still charges `amounts` in full.
+    resident_live_bytes: usize = 0,
     /// Optional request-local diagnostic; never retained by the controller.
     limit_exceeded: ?*?AdmissionAmounts.LimitExceeded = null,
     failure: ?*AdmissionFailure = null,
@@ -926,6 +931,9 @@ const AdmissionPlan = struct {
     limits_by_backend: [backend_class_count]Limits = .{ .{}, .{} },
     active_backends: [backend_class_count]bool = .{ false, false },
     amounts: AdmissionAmounts = .{},
+    /// Backend bytes of `amounts` the process already holds; see
+    /// `AdmissionRequest.resident_live_bytes`.
+    resident_live_bytes: usize = 0,
 
     fn init(requests: []const AdmissionRequest) !AdmissionPlan {
         var plan = AdmissionPlan{};
@@ -940,6 +948,8 @@ const AdmissionPlan = struct {
             plan.limits_by_backend[index] = if (plan.active_backends[index]) intersectAdmissionLimits(plan.limits_by_backend[index], request.limits) else request.limits;
             plan.active_backends[index] = true;
             plan.amounts = plan.amounts.merge(request.amounts) catch return error.ResourceLimitExceeded;
+            // A request cannot be credited more than its own backend demand.
+            plan.resident_live_bytes +|= @min(request.resident_live_bytes, request.amounts.backendTotalBytesChecked() catch return error.ResourceLimitExceeded);
         }
         return plan;
     }
@@ -1042,6 +1052,218 @@ pub const ReservedGenerationWorkspace = struct {
         return lease;
     }
 };
+
+/// Device KV and scratch that a backend keeps allocated after a run and hands
+/// to the next run on the same session. The process already holds those
+/// bytes, so the host's availability sample already counts them, and a run
+/// that reuses them must not reserve them from that sample a second time.
+///
+/// The backend measures what it holds when a run ends, while it still
+/// excludes other device work on the session, and publishes it here. Credit
+/// goes to one run at a time, and only for demand the held buffers have
+/// already served: a larger run allocates its buffers before the old ones
+/// are released, so it is charged in full. A run that ends without a
+/// measurement leaves nothing known, and the next run is charged in full.
+pub const RetainedRunWorkspace = struct {
+    pub const Bytes = struct {
+        kv_bytes: usize = 0,
+        scratch_bytes: usize = 0,
+
+        fn of(amounts: AdmissionAmounts) Bytes {
+            return .{ .kv_bytes = amounts.backend_kv_bytes, .scratch_bytes = amounts.backend_scratch_bytes };
+        }
+    };
+
+    /// Reads what the backend holds now. Called only by `publish`, whose
+    /// caller excludes the session's device work.
+    pub const Probe = struct {
+        context: *anyopaque,
+        /// Null when the backend cannot be read now.
+        measure: *const fn (*anyopaque) ?Bytes,
+    };
+
+    /// One admitted run's membership; returned to `leave` or `cancel`.
+    pub const Entry = struct {
+        /// For `AdmissionRequest.resident_live_bytes`.
+        resident_live_bytes: usize,
+        publications: u64,
+    };
+
+    probe: ?Probe = null,
+    mutex: std.atomic.Mutex = .unlocked,
+    /// The last measurement.
+    resident: Bytes = .{},
+    /// The largest admitted demand the resident buffers have served.
+    served: Bytes = .{},
+    active: usize = 0,
+    /// Demand of the one run in flight; null while runs overlap.
+    solo_demand: ?Bytes = null,
+    publications: u64 = 0,
+
+    /// Join before admission. The credit is nonzero only when no other run
+    /// of this session is admitted, so two runs never share one buffer's credit.
+    pub fn enter(self: *RetainedRunWorkspace, amounts: AdmissionAmounts) Entry {
+        const demand = Bytes.of(amounts);
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        const credit = if (self.active == 0) self.creditLocked(demand) else 0;
+        self.solo_demand = if (self.active == 0) demand else null;
+        self.active += 1;
+        return .{ .resident_live_bytes = credit, .publications = self.publications };
+    }
+
+    /// The admission was refused: nothing ran, so what is known still holds.
+    pub fn cancel(self: *RetainedRunWorkspace) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        self.active -= 1;
+        if (self.active == 0) self.solo_demand = null;
+    }
+
+    /// The admitted run is over. A run that no measurement followed may have
+    /// released or replaced buffers unseen.
+    pub fn leave(self: *RetainedRunWorkspace, entry: Entry) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        self.active -= 1;
+        if (self.active == 0) self.solo_demand = null;
+        if (self.publications == entry.publications) {
+            self.resident = .{};
+            self.served = .{};
+        }
+    }
+
+    /// Measure and record what the backend holds. The caller holds the lock
+    /// that excludes this session's device work.
+    pub fn publish(self: *RetainedRunWorkspace) void {
+        const probe = self.probe orelse return;
+        self.record(probe.measure(probe.context) orelse return);
+    }
+
+    pub fn record(self: *RetainedRunWorkspace, measured: Bytes) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        // Smaller than before means buffers were released: what they served
+        // says nothing about the ones that remain.
+        if (measured.kv_bytes < self.resident.kv_bytes) self.served.kv_bytes = 0;
+        if (measured.scratch_bytes < self.resident.scratch_bytes) self.served.scratch_bytes = 0;
+        if (self.active == 1) if (self.solo_demand) |demand| {
+            self.served.kv_bytes = @max(self.served.kv_bytes, demand.kv_bytes);
+            self.served.scratch_bytes = @max(self.served.scratch_bytes, demand.scratch_bytes);
+        };
+        self.resident = measured;
+        self.publications +%= 1;
+    }
+
+    fn creditLocked(self: *const RetainedRunWorkspace, demand: Bytes) usize {
+        const kv = if (demand.kv_bytes <= self.served.kv_bytes) @min(demand.kv_bytes, self.resident.kv_bytes) else 0;
+        const scratch = if (demand.scratch_bytes <= self.served.scratch_bytes) @min(demand.scratch_bytes, self.resident.scratch_bytes) else 0;
+        return kv +| scratch;
+    }
+};
+
+test "live admission does not take reused device buffers from the host again" {
+    // Backend bytes are host memory only where the device shares it.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    var workspace = RetainedRunWorkspace{};
+    const run = AdmissionAmounts{ .backend_kv_bytes = mib(2500), .backend_scratch_bytes = mib(200) };
+    const held = RetainedRunWorkspace.Bytes{ .kv_bytes = mib(2400), .scratch_bytes = mib(190) };
+    const Host = struct {
+        // A 36 GiB host keeps 9 GiB back from each sample.
+        fn available(target: *AdmissionController, bytes: usize) void {
+            target.configureLiveMemoryForTesting(.{ .total_bytes = gib(36), .available_bytes = bytes, .availability_basis = .macos_memory_pressure });
+        }
+        fn acquire(target: *AdmissionController, amounts: AdmissionAmounts, resident: usize, pressure: *?AdmissionPressure) !AdmissionLease {
+            return target.tryAcquireRequestsWithPressure(&.{.{ .backend_class = .gpu, .limits = .{}, .amounts = amounts, .resident_live_bytes = resident }}, true, pressure);
+        }
+    };
+    var pressure: ?AdmissionPressure = null;
+
+    // The first run finds nothing resident and takes all of its bytes.
+    Host.available(&controller, gib(14));
+    const first = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 0), first.resident_live_bytes);
+    var first_lease = try Host.acquire(&controller, run, first.resident_live_bytes, &pressure);
+    try std.testing.expectEqual(mib(2700), first_lease.live_reserved_bytes);
+    workspace.record(held);
+    first_lease.release();
+    workspace.leave(first);
+
+    // The backend keeps the buffers, so the host now reports that much less.
+    Host.available(&controller, gib(14) - mib(2590));
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, Host.acquire(&controller, run, 0, &pressure));
+    try std.testing.expectEqual(AdmissionPressure.live_host, pressure.?);
+    const second = workspace.enter(run);
+    try std.testing.expectEqual(mib(2590), second.resident_live_bytes);
+    var second_lease = try Host.acquire(&controller, run, second.resident_live_bytes, &pressure);
+    try std.testing.expectEqual(mib(110), second_lease.live_reserved_bytes);
+    // Policy limits still see the whole run.
+    try std.testing.expectEqual(mib(2700), controller.snapshot().backendTotalBytes());
+
+    // One run at a time reuses them; a refused admission changes nothing.
+    const overlapping = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 0), overlapping.resident_live_bytes);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, Host.acquire(&controller, run, overlapping.resident_live_bytes, &pressure));
+    workspace.cancel();
+    workspace.record(held);
+    second_lease.release();
+    workspace.leave(second);
+
+    // A run larger than any the planes have served allocates new ones while
+    // the old are still held, so it is charged for them and refused.
+    const larger = AdmissionAmounts{ .backend_kv_bytes = mib(3000), .backend_scratch_bytes = mib(200) };
+    const third = workspace.enter(larger);
+    try std.testing.expectEqual(mib(190), third.resident_live_bytes);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, Host.acquire(&controller, larger, third.resident_live_bytes, &pressure));
+    try std.testing.expectEqual(AdmissionPressure.live_host, pressure.?);
+    workspace.cancel();
+
+    // A smaller run fits in what is held.
+    const smaller = AdmissionAmounts{ .backend_kv_bytes = mib(300), .backend_scratch_bytes = mib(64) };
+    const fourth = workspace.enter(smaller);
+    try std.testing.expectEqual(mib(364), fourth.resident_live_bytes);
+    workspace.cancel();
+}
+
+test "retained run workspace credit follows what the backend measured" {
+    var workspace = RetainedRunWorkspace{};
+    const run = AdmissionAmounts{ .backend_kv_bytes = 100, .backend_scratch_bytes = 20, .host_scratch_bytes = 7 };
+
+    // The estimate is an upper bound: credit stops at what is resident.
+    const first = workspace.enter(run);
+    workspace.record(.{ .kv_bytes = 90, .scratch_bytes = 30 });
+    workspace.leave(first);
+    const second = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 110), second.resident_live_bytes);
+
+    // A run that no measurement followed may have released buffers unseen.
+    workspace.leave(second);
+    const third = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 0), third.resident_live_bytes);
+
+    // Runs that overlap do not say which of them the buffers served.
+    const fourth = workspace.enter(run);
+    workspace.record(.{ .kv_bytes = 180, .scratch_bytes = 30 });
+    workspace.leave(third);
+    workspace.record(.{ .kv_bytes = 180, .scratch_bytes = 30 });
+    workspace.leave(fourth);
+    const fifth = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 0), fifth.resident_live_bytes);
+    workspace.record(.{ .kv_bytes = 180, .scratch_bytes = 30 });
+    workspace.leave(fifth);
+    const sixth = workspace.enter(run);
+    try std.testing.expectEqual(@as(usize, 120), sixth.resident_live_bytes);
+
+    // Released planes take their history with them.
+    workspace.record(.{ .kv_bytes = 40, .scratch_bytes = 30 });
+    workspace.leave(sixth);
+    const seventh = workspace.enter(.{ .backend_kv_bytes = 200, .backend_scratch_bytes = 20 });
+    try std.testing.expectEqual(@as(usize, 20), seventh.resident_live_bytes);
+    workspace.cancel();
+    try std.testing.expectEqual(@as(usize, 0), workspace.active);
+}
 
 /// The exact transient constraint that rejected an admission. Callers that can
 /// reclaim resident resources use this to choose a victim that can actually
@@ -1440,8 +1662,11 @@ pub const AdmissionLease = struct {
             try controller.retainExternalLease(self.external_lease, retained);
         const wake: AdmissionController.LiveWake = if (std.meta.eql(released, AdmissionAmounts{})) .immediate else .with_policy_refund;
         if (self.live_reserved_bytes != 0) {
-            self.live_settled_epoch = controller.settleLiveReservation(self.live_reserved_bytes, retained_live_bytes, wake);
-            self.live_settled_bytes = retained_live_bytes;
+            // A lease admitted with resident credit reserved fewer live bytes
+            // than its amounts; it can settle at most what it reserved.
+            const settled = @min(retained_live_bytes, self.live_reserved_bytes);
+            self.live_settled_epoch = controller.settleLiveReservation(self.live_reserved_bytes, settled, wake);
+            self.live_settled_bytes = settled;
         } else if (retained_live_bytes < self.live_settled_bytes) {
             controller.refundLiveCapacity(0, self.live_settled_epoch, self.live_settled_bytes - retained_live_bytes, wake);
             self.live_settled_bytes = retained_live_bytes;
@@ -2070,7 +2295,7 @@ pub const AdmissionController = struct {
             // accounted against the backend budget and must not also be charged to
             // Linux MemAvailable, or a valid device-resident model is rejected merely
             // because its VRAM footprint exceeds free host RAM.
-            const live_host_incremental = liveHostBytes(amounts) catch {
+            const live_host_incremental = liveHostBytesBeyondResident(amounts, plan.resident_live_bytes) catch {
                 self.release(amounts_by_backend, amounts, external_lease);
                 return error.ResourceLimitExceeded;
             };
@@ -2568,6 +2793,18 @@ pub fn liveHostBytes(amounts: AdmissionAmounts) !usize {
     );
 }
 
+/// The live bytes an admission still has to take from the host: backend bytes
+/// the process already holds are in the availability sample, not ahead of it.
+fn liveHostBytesBeyondResident(amounts: AdmissionAmounts, resident_backend_bytes: usize) !usize {
+    const host = try amounts.hostTotalBytesChecked();
+    if (builtin.os.tag != .macos) return host;
+    return std.math.add(
+        usize,
+        host,
+        (try amounts.backendTotalBytesChecked()) -| resident_backend_bytes,
+    );
+}
+
 /// Preserve the release default on large hosts while guaranteeing that a
 /// container or smaller machine can use at least half of its effective memory.
 /// A fixed multi-GiB floor cannot be applied after cgroup constraints: when the
@@ -2624,6 +2861,14 @@ fn liveHostAdmissionReserve(info: SystemMemoryInfo) usize {
     };
 }
 
+/// The bytes one more live admission may take from this availability sample:
+/// what `checkLiveHostMemoryWithInfo` admits, for callers that choose between
+/// envelopes before they ask. Null when the host reports no availability.
+pub fn liveHostAdmissionCapacity(info: SystemMemoryInfo) ?usize {
+    const available = info.available_bytes orelse return null;
+    return available -| liveHostAdmissionReserve(info);
+}
+
 fn checkLiveHostMemoryWithInfo(info: SystemMemoryInfo, incremental_bytes: usize) !void {
     const available = info.available_bytes orelse return;
     const reserve = liveHostAdmissionReserve(info);
@@ -2646,6 +2891,20 @@ pub fn withAutomaticScratchFloor(limits: Limits, explicit_scratch_limit: usize, 
         result.scratch_limit_bytes = @max(result.scratch_limit_bytes, required);
     }
     return result;
+}
+
+test "live admission capacity is exactly what the live check admits" {
+    // A 36 GiB Mac at 69 and 70 percent of memory free: the node headroom
+    // leaves just under and just over a 16 GiB envelope.
+    const total: usize = 38_654_705_664;
+    const tight: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = 26_671_746_908, .availability_basis = .macos_memory_pressure };
+    const roomy: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = total / 100 * 70, .availability_basis = .macos_memory_pressure };
+    try std.testing.expectEqual(@as(usize, 17_008_070_492), liveHostAdmissionCapacity(tight).?);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, checkLiveHostMemoryWithInfo(tight, gib(16)));
+    try checkLiveHostMemoryWithInfo(tight, liveHostAdmissionCapacity(tight).?);
+    try std.testing.expect(liveHostAdmissionCapacity(roomy).? >= gib(16));
+    try checkLiveHostMemoryWithInfo(roomy, gib(16));
+    try std.testing.expect(liveHostAdmissionCapacity(.{ .total_bytes = total }) == null);
 }
 
 test "model scratch floors preserve explicit caps and physical memory envelopes" {
@@ -3835,7 +4094,7 @@ fn recurrentStateProduct(values: []const usize) EstimateError!usize {
 /// Persistent CUDA recurrent histories are page-owned, not shared decoder
 /// workspace. Serial generation and reader cohorts use this same envelope.
 pub fn gptRecurrentBackendStateBytes(backend: kv_pool.BackendKind, config: gpt_mod.Config) EstimateError!usize {
-    if (backend != .cuda or !config.qwen35_device_only_state or !config.isQwen35()) return 0;
+    if (backend != .cuda or !config.recurrent_device_only_state or !config.isQwen35()) return 0;
     const key_dim = try recurrentStateProduct(&.{ config.qwen35_linear_num_key_heads, config.qwen35_linear_key_head_dim });
     const value_dim = try recurrentStateProduct(&.{ config.qwen35_linear_num_value_heads, config.qwen35_linear_value_head_dim });
     const conv_dim = std.math.add(usize, try recurrentStateProduct(&.{ key_dim, 2 }), value_dim) catch return error.ResourceLimitExceeded;
@@ -6001,7 +6260,7 @@ test "physical memory clamping bounds unspecified unlimited domains" {
 test "LightOnOCR3 automatic CUDA recurrent state has serial admission and rollback" {
     var cfg = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../../models/testdata/lightonocr3/config-4b.json"));
     const host_state = try estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
-    cfg.qwen35_device_only_state = true;
+    cfg.recurrent_device_only_state = true;
     const device_state = try estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
     const retained = try gptRecurrentBackendStateBytes(.cuda, cfg);
     try std.testing.expect(retained > 0);

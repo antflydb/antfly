@@ -117,3 +117,18 @@ export fn diarization_stream_close(stream: u32) void {
 export fn diarization_unload(handle: u32) void {
     api.unload(handle);
 }
+
+/// Run the forwards of models finalized from now on through plan execution
+/// (1) or eagerly (0). The browser has no ANTFLY_INFERENCE_PLAN.
+export fn inference_set_plans(enabled: u32) void {
+    @import("../plan/root.zig").host_override = enabled != 0;
+}
+
+/// Plan statistics for `handle` into `out` (forwards, guided forwards,
+/// segments, nodes, divergences). Returns 0 when its forwards run eagerly.
+export fn diarization_plan_stats(handle: u32, out: [*]f64) u32 {
+    const model = api.get(handle) catch return 0;
+    const stats = model.planStats() orelse return 0;
+    for ([_]u64{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.divergences }, 0..) |value, i| out[i] = @floatFromInt(value);
+    return 1;
+}

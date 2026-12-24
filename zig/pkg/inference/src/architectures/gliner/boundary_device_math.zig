@@ -113,10 +113,62 @@ pub const Context = struct {
     scope_generation: ?u64 = null,
     scope_start_dispatches: u64 = 0,
     trace: Trace = .{},
+    /// Dispatches of one segment. A fenced segment (`max_segment_dispatches`)
+    /// is submitted and waited for before the host encodes the next one, so
+    /// the device idles for every segment's encode. A streamed segment keeps
+    /// one scope open up to `streamed_segment_dispatches` and commits its
+    /// command stream every `stream_period_dispatches` without waiting; the
+    /// request then waits only where it reads results back.
+    /// `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STREAMED_SEGMENTS=1` restores
+    /// fenced segments.
+    /// Stage the downloads that follow a segment inside its frame
+    /// (`ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STAGED_DOWNLOADS=1` gives each
+    /// download its own command buffer and wait).
+    stage_downloads: bool = false,
+    segment_dispatches: usize = max_segment_dispatches,
+    /// A streamed segment takes a full product workspace again without
+    /// draining (`ScopeLimits.recycle_workspace_pending_bytes`). The
+    /// workspace holds two encoder layers of products, so without this a
+    /// streamed encoder still waited for the device every two layers. The
+    /// budget bounds what the undrained scope holds: past it (a passage-sized
+    /// input after a few layers) the workspace drains as before, where the
+    /// device, not the host, is the limit anyway.
+    /// `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_WORKSPACE_RECYCLE=1` drains at
+    /// every full workspace.
+    recycle_workspace_pending_bytes: usize = 0,
+    stream_period: usize = 0,
+    streamed_dispatches: u64 = 0,
     const max_segment_dispatches: usize = 64;
+    const streamed_segment_dispatches: usize = 1024;
+    const recycle_workspace_budget_bytes: usize = 64 * 1024 * 1024;
+    /// The device takes about as long per dispatch as an optimized host takes
+    /// to encode several, and a host that falls behind (a Debug build, a busy
+    /// machine) starves it: at 16 a Debug passage request took 82 ms against
+    /// 62 ms at 4, while 1 to 4 measured the same.
+    const stream_period_dispatches: usize = 4;
+
+    /// `ANTFLY_METAL_GLINER_BOUNDARY_STREAM_PERIOD` sets the dispatches
+    /// between commits of a streamed segment (1 to 256, default 4).
+    fn streamPeriod() usize {
+        const value = platform.env.getenv("ANTFLY_METAL_GLINER_BOUNDARY_STREAM_PERIOD") orelse return stream_period_dispatches;
+        const period = std.fmt.parseInt(usize, value, 10) catch return stream_period_dispatches;
+        return if (period >= 1 and period <= 256) period else stream_period_dispatches;
+    }
 
     pub fn create(allocator: std.mem.Allocator, cb: *const compute.ComputeBackend, limits: Limits, control: ?Control) !*Context {
-        if (cb.decoderRuntimeHasActiveFrame()) return error.GlinerBoundaryExternalFrame;
+        return createAfter(allocator, cb, limits, control, null);
+    }
+
+    /// `create` for a context that follows `donor` in one request: the only
+    /// frame allowed to be open is the donor's own streamed segment, which
+    /// `adoptSegment` then continues.
+    pub fn createAfter(allocator: std.mem.Allocator, cb: *const compute.ComputeBackend, limits: Limits, control: ?Control, donor: ?*Context) !*Context {
+        if (cb.decoderRuntimeHasActiveFrame()) {
+            const open = if (donor) |context| context.scope_generation else null;
+            const generation = open orelse return error.GlinerBoundaryExternalFrame;
+            const snapshot = try cb.glinerBoundaryScope(&.snapshot);
+            if (!snapshot.active or snapshot.generation != generation) return error.GlinerBoundaryExternalFrame;
+        }
         const self = try allocator.create(Context);
         self.* = .{ .allocator = allocator, .cb = cb.*, .limits = limits, .control = control };
         return self;
@@ -180,6 +232,18 @@ pub const Context = struct {
             !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV");
         self.fused_ffn_enabled = policy == .optimized_v2 and self.cb.kind() == .metal and
             !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN");
+        const streamed = policy == .optimized_v2 and self.cb.kind() == .metal and
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STREAMED_SEGMENTS") and
+            // Layer-stage tracing fences every stage to time it.
+            !platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_LAYER_STAGES");
+        self.stage_downloads = policy == .optimized_v2 and self.cb.kind() == .metal and
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_STAGED_DOWNLOADS");
+        self.segment_dispatches = if (streamed) streamed_segment_dispatches else max_segment_dispatches;
+        self.stream_period = if (streamed) streamPeriod() else 0;
+        self.recycle_workspace_pending_bytes = if (streamed and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_WORKSPACE_RECYCLE"))
+            @min(recycle_workspace_budget_bytes, self.limits.max_device_bytes)
+        else
+            0;
         if (policy == .optimized_v2 and self.cb.kind() == .metal and
             (platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_STAGES") or
                 platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_LAYER_STAGES")))
@@ -247,6 +311,35 @@ pub const Context = struct {
         try self.check();
     }
 
+    /// A point where the fenced schedule waits for the device. A streamed
+    /// segment hands over what is encoded and keeps encoding instead, so the
+    /// device never idles behind the host between encoder layers.
+    pub fn segmentBoundary(self: *Context) !void {
+        if (self.stream_period == 0) return self.finishSegment();
+        if (self.scope_generation == null) return self.check();
+        const snapshot = try self.cb.glinerBoundaryScope(&.snapshot);
+        if (!snapshot.active) return self.finishSegment();
+        const used_dispatches = snapshot.dispatches - self.scope_start_dispatches;
+        if (used_dispatches > self.streamed_dispatches) {
+            self.cb.decoderRuntimeStreamFrame();
+            self.streamed_dispatches = used_dispatches;
+        }
+        try self.check();
+    }
+
+    /// Continue `donor`'s open streamed segment in this context: the head
+    /// encodes behind the encoder without a wait between them. A donor this
+    /// context cannot continue is finished instead.
+    pub fn adoptSegment(self: *Context, donor: *Context) !void {
+        const generation = donor.scope_generation orelse return;
+        if (self.stream_period == 0 or donor.stream_period == 0 or self.scope_generation != null or !self.scoped_commands) return donor.finishSegment();
+        self.scope_generation = generation;
+        self.scope_start_dispatches = donor.scope_start_dispatches;
+        self.streamed_dispatches = donor.streamed_dispatches;
+        if (self.trace.enabled) self.trace.scope_start = donor.trace.scope_start;
+        donor.scope_generation = null;
+    }
+
     fn updateTraceScope(self: *Context, scope: device.ScopeStats) void {
         if (!self.trace.enabled) return;
         self.stats.scope_submissions +|= scope.submissions -| self.trace.scope_start.submissions;
@@ -258,31 +351,39 @@ pub const Context = struct {
 
     fn ensureSegmentForDispatches(self: *Context, additional_dispatches: usize) !void {
         if (!self.scoped_commands) return;
-        if (!segmentCanFitDispatches(0, additional_dispatches)) return error.ResourceLimitExceeded;
+        const limit = self.segment_dispatches;
+        if (!segmentCanFitDispatches(limit, 0, additional_dispatches)) return error.ResourceLimitExceeded;
         var snapshot = try self.cb.glinerBoundaryScope(&.snapshot);
         if (self.scope_generation) |generation| {
             if (snapshot.active and snapshot.generation != generation) return error.GlinerBoundaryExternalFrame;
             const used_dispatches = snapshot.dispatches - self.scope_start_dispatches;
-            if (!snapshot.active or !segmentCanFitDispatches(used_dispatches, additional_dispatches)) {
+            if (!snapshot.active or !segmentCanFitDispatches(limit, used_dispatches, additional_dispatches)) {
                 try self.finishSegment();
                 snapshot = try self.cb.glinerBoundaryScope(&.snapshot);
+            } else if (self.stream_period != 0 and used_dispatches - self.streamed_dispatches >= self.stream_period) {
+                // Hand the device what is encoded so far; the scope, its
+                // buffers and its dispatch budget stay as they are.
+                self.cb.decoderRuntimeStreamFrame();
+                self.streamed_dispatches = used_dispatches;
             }
         }
         if (self.scope_generation == null) {
             if (snapshot.active) return error.GlinerBoundaryExternalFrame;
             const scope = try self.cb.glinerBoundaryScope(&.{ .begin = .{
                 .max_pending_device_bytes = self.limits.max_device_bytes,
-                .max_dispatches = max_segment_dispatches,
+                .max_dispatches = limit,
+                .recycle_workspace_pending_bytes = self.recycle_workspace_pending_bytes,
             } });
             self.scope_generation = scope.generation;
             self.scope_start_dispatches = scope.dispatches;
+            self.streamed_dispatches = 0;
             if (self.trace.enabled) self.trace.scope_start = scope;
         }
     }
 
-    fn segmentCanFitDispatches(used_dispatches: u64, additional_dispatches: usize) bool {
-        if (additional_dispatches == 0 or additional_dispatches > max_segment_dispatches) return false;
-        return used_dispatches <= @as(u64, @intCast(max_segment_dispatches - additional_dispatches));
+    fn segmentCanFitDispatches(limit: usize, used_dispatches: u64, additional_dispatches: usize) bool {
+        if (additional_dispatches == 0 or additional_dispatches > limit) return false;
+        return used_dispatches <= @as(u64, @intCast(limit - additional_dispatches));
     }
 
     fn ensureSegment(self: *Context) !void {
@@ -623,6 +724,20 @@ pub const Context = struct {
         return nbytes;
     }
 
+    /// `tensors` are downloaded next, in any order: copy them to mapped
+    /// storage in the open segment so its one wait serves them all.
+    pub fn stageDownloads(self: *Context, tensors: []const ?CT) void {
+        if (!self.stage_downloads or self.scope_generation == null) return;
+        var staged: [4]CT = undefined;
+        var n: usize = 0;
+        for (tensors) |maybe| if (maybe) |tensor| {
+            if (n == staged.len) break;
+            staged[n] = tensor;
+            n += 1;
+        };
+        if (n != 0) self.cb.glinerBoundaryStageDownloads(staged[0..n]);
+    }
+
     pub fn downloadInto(self: *Context, tensor: CT, output: []f32, proposal: bool) !void {
         const download_started_ns = self.traceNow();
         try self.finishSegment();
@@ -656,12 +771,14 @@ pub const Context = struct {
 };
 
 test "gliner boundary packed QKV fences before crossing the logical dispatch limit" {
-    try std.testing.expect(Context.segmentCanFitDispatches(61, 3));
-    try std.testing.expect(!Context.segmentCanFitDispatches(62, 3));
-    try std.testing.expect(Context.segmentCanFitDispatches(59, 5));
-    try std.testing.expect(!Context.segmentCanFitDispatches(60, 5));
-    try std.testing.expect(Context.segmentCanFitDispatches(63, 1));
-    try std.testing.expect(!Context.segmentCanFitDispatches(64, 1));
-    try std.testing.expect(!Context.segmentCanFitDispatches(0, 0));
-    try std.testing.expect(!Context.segmentCanFitDispatches(0, 65));
+    try std.testing.expect(Context.segmentCanFitDispatches(Context.max_segment_dispatches, 61, 3));
+    try std.testing.expect(!Context.segmentCanFitDispatches(Context.max_segment_dispatches, 62, 3));
+    try std.testing.expect(Context.segmentCanFitDispatches(Context.max_segment_dispatches, 59, 5));
+    try std.testing.expect(!Context.segmentCanFitDispatches(Context.max_segment_dispatches, 60, 5));
+    try std.testing.expect(Context.segmentCanFitDispatches(Context.max_segment_dispatches, 63, 1));
+    try std.testing.expect(!Context.segmentCanFitDispatches(Context.max_segment_dispatches, 64, 1));
+    try std.testing.expect(!Context.segmentCanFitDispatches(Context.max_segment_dispatches, 0, 0));
+    try std.testing.expect(!Context.segmentCanFitDispatches(Context.max_segment_dispatches, 0, 65));
+    try std.testing.expect(Context.segmentCanFitDispatches(Context.streamed_segment_dispatches, 1019, 5));
+    try std.testing.expect(!Context.segmentCanFitDispatches(Context.streamed_segment_dispatches, 1020, 5));
 }

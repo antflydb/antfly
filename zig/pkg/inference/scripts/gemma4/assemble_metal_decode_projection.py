@@ -93,12 +93,37 @@ def assemble_head(native, ggml):
     return PREAMBLE + HEAD_TYPES + host + reference + HEAD_WRAPPERS
 
 
+LEGACY_DECLARATION = "template<uint ROW_BLOCKS, uint OUT_DIM, bool PerRouteInput"
+FAMILY_DECLARATIONS = (
+    "template<uint ROW_BLOCKS, uint NQ, bool PerRouteInput>",
+    "template<uint EXPERTS, uint TOP_K, uint ROW_BLOCKS, uint OUT_DIM, uint NQ, bool PerRouteInput> __attribute__((always_inline)) inline void q4_0_routed_expert_gemv_impl",
+)
+FAMILY_NAMES = ("q4_0_routed_expert_accumulate", "q4_0_routed_expert_gemv_impl")
+# The A4B instance of the routed-expert family, under the name the wrappers
+# below call.
+A4B_SHIM = """template<uint ROW_BLOCKS, uint OUT_DIM, bool PerRouteInput> __attribute__((always_inline)) inline void antfly_q4_0_a4b_projection_impl(device const float *input, device const uchar *weight, device float *output, device const uint *expert_ids, constant antfly_metal_linear_id_params &p, ushort lane, ushort sgitg, uint3 tg, uint groups) {
+    q4_0_routed_expert_gemv_impl<128u, 8u, ROW_BLOCKS, OUT_DIM, 16u, PerRouteInput>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);
+}
+"""
+
+
+def projection(source):
+    """The A4B projection template from a metal_kernels.m, before or after
+    the routed-expert family replaced it, as `antfly_q4_0_a4b_projection_impl`."""
+    if '"' + FAMILY_DECLARATIONS[0] in source:
+        return (
+            "".join(native_function(source, d) for d in FAMILY_DECLARATIONS) + A4B_SHIM
+        )
+    return native_function(source, LEGACY_DECLARATION)
+
+
 def assemble(native, ggml, control):
-    declaration = "template<uint ROW_BLOCKS, uint OUT_DIM, bool PerRouteInput"
-    body = native_function(native, declaration)
-    frozen = native_function(control, declaration).replace(
+    body = projection(native)
+    frozen = projection(control).replace(
         "antfly_q4_0_a4b_projection_impl", "control_projection_impl"
     )
+    for name in FAMILY_NAMES:
+        frozen = frozen.replace(name, "control_" + name)
     dot = function(ggml, "inline float block_q_n_dot_y(device const block_q4_0")
     mv = function(
         ggml,

@@ -51,7 +51,6 @@ pub const ModelLoadPreflight = struct {
     check: *const fn (*anyopaque, []const u8, *const manifest_mod.ModelManifest, backends.BackendType, ?@import("../graph/backend_contracts.zig").A4bInferenceRequest) anyerror!ModelLoadAdmission,
 };
 pub const Host = struct {
-    verification_cache: ?*@import("../registry/published_artifacts.zig").VerificationCache = null,
     preflight: ?ModelLoadPreflight = null,
     context: *anyopaque,
     admission_enabled: bool,
@@ -90,7 +89,7 @@ fn reserveLoadPlan(host: Host, path: []const u8, backend: backends.BackendRuntim
         allow_automatic.* = false;
         return host.reserve_fn(host.context, path, backend, limits, plan.*, host.required_residency, failure);
     };
-    allow_automatic.* = optional;
+    allow_automatic.* = optional or plan.automatic_cuda_plan_unfunded;
     return reservation;
 }
 
@@ -197,6 +196,35 @@ pub fn rememberPreferredLoadError(selected: *?anyerror, candidate: anyerror) voi
     }
 }
 
+fn requiresManagedModelAdmission(enabled: bool, admission: ModelLoadAdmission, profile: ?@import("../models/memorilla_qualification.zig").Profile) bool {
+    return enabled or admission == .managed or profile != null;
+}
+
+test "Memorilla model profiles require retained admission in an unconfigured manager" {
+    try std.testing.expect(!requiresManagedModelAdmission(false, .preflight_checked, null));
+    try std.testing.expect(requiresManagedModelAdmission(true, .preflight_checked, null));
+    try std.testing.expect(requiresManagedModelAdmission(false, .managed, null));
+    try std.testing.expect(requiresManagedModelAdmission(false, .preflight_checked, .qwen3_encoder_f32_v1));
+    try std.testing.expect(requiresManagedModelAdmission(false, .preflight_checked, .qwen3_decoder_f32_kv_f32_v1));
+}
+
+pub fn memorillaBackendOrder(
+    profile: ?@import("../models/memorilla_qualification.zig").Profile,
+    candidates: []const backends.BackendType,
+    scratch: *[1]backends.BackendType,
+) ![]const backends.BackendType {
+    if (profile == null) return candidates;
+    for (candidates) |candidate| if (candidate == .cuda) {
+        scratch[0] = .cuda;
+        return scratch;
+    };
+    for (candidates) |candidate| if (candidate == .metal) {
+        scratch[0] = .metal;
+        return scratch;
+    };
+    return error.UnsupportedMemorillaBackend;
+}
+
 pub fn loadPreferred(
     allocator: std.mem.Allocator,
     host: Host,
@@ -247,7 +275,6 @@ fn loadPreferredWithArtifactsImpl(
         borrowed,
     );
     defer proof.deinit();
-    if (proof.owned != null) proof.artifacts().verification_cache = host.verification_cache;
     const construction_root = try proof.artifacts().constructionPath(model_dir);
     defer proof.artifacts().allocator.free(construction_root);
     // Bind explicit selections once, before any backend policy or admission.
@@ -264,7 +291,8 @@ fn loadPreferredWithArtifactsImpl(
         available_backends,
         &required_backend_scratch,
     );
-    const effective_backends = policy_backends;
+    var memorilla_backend_scratch: [1]backends.BackendType = undefined;
+    const effective_backends = try memorillaBackendOrder(man.memorilla_profile, policy_backends, &memorilla_backend_scratch);
     const fail_closed_cuda_a4b = source_session_manager.a4b_inference_request == null and
         backends.backendOrderSelectsCudaBeforeCpu(effective_backends) and
         (try session_factory.resolveCudaA4bInferenceConfigForModelListing(
@@ -307,6 +335,14 @@ fn loadPreferredWithArtifactsImpl(
         }
         // GLiDE decoders require Metal or CUDA. Skip CPU backends before artifact
         // verification and load admission reserve their weights.
+        if (man.decider_joint and backend != .cuda) {
+            rememberPreferredLoadError(&first_err, error.UnsupportedGlideBackend);
+            continue;
+        }
+        if (man.glide_midloop and backend != .cuda) {
+            rememberPreferredLoadError(&first_err, error.UnsupportedGlideLoopedCheckpoint);
+            continue;
+        }
         if (man.glide_declared and man.glide_backbone == .decoder and backend != .metal and backend != .cuda) {
             rememberPreferredLoadError(&first_err, error.GlideDecoderRequiresGpu);
             continue;
@@ -345,7 +381,7 @@ fn loadPreferredWithArtifactsImpl(
             }
         else
             .preflight_checked;
-        const managed_admission = host.admission_enabled or load_admission == .managed;
+        const managed_admission = requiresManagedModelAdmission(host.admission_enabled, load_admission, man.memorilla_profile);
         var single_backend = [_]backends.BackendType{backend};
         var backend_session_manager = source_session_manager.withPreferredBackends(allocator, single_backend[0..]);
         const backend_runtime = backend_session_manager.resolveBackendRuntime(backend) catch |err| {
@@ -438,7 +474,7 @@ fn loadPreferredWithArtifactsImpl(
         else if (diarizer)
             diarization_session.open(allocator, backend_session_manager.io, proof.artifacts(), selected_man, backend, control orelse .{})
         else
-            backend_session_manager.loadModelSource(source, null);
+            backend_session_manager.loadModelSourceWithControl(source, null, control);
         if (opened) |loaded_session| {
             var loaded = ManagedSession{ .session = loaded_session, .resource_lease = resource_lease };
             std.debug.assert(loaded.session.close_protection == null);
@@ -545,7 +581,6 @@ fn loadComponentImpl(
     const io = if (control) |active| active.io orelse source_session_manager.io orelse std.Options.debug_io else source_session_manager.io orelse std.Options.debug_io;
     var construction_proof = try ComponentConstruction.init(allocator, io, selected, control, borrowed);
     defer construction_proof.deinit();
-    if (construction_proof.owned != null) construction_proof.artifacts().verification_cache = host.verification_cache;
     var bound = try BoundModelSource.init(&construction_proof, model_path, ModelSource.kindForPath(model_path), null, null);
     defer bound.deinit();
     var device_order_scratch: backends.BackendOrderBuffer = undefined;
@@ -755,7 +790,8 @@ pub const ComponentConstruction = struct {
         if (adapter) |selected| try self.artifacts().verifyPath(selected.weights);
         if (man.glide_declared) if (man.config_path) |config| if (std.fs.path.dirname(config)) |root| {
             const glide_mod = @import("glide.zig");
-            for ([_][]const u8{ glide_mod.readout_file, glide_mod.decision_config_file }) |name| {
+            const files = [_][]const u8{ glide_mod.readout_file, glide_mod.decision_config_file, glide_mod.joint_config_file };
+            for (files[0..if (man.decider_joint) @as(usize, 3) else 2]) |name| {
                 const path = try std.fs.path.join(self.artifacts().allocator, &.{ root, name });
                 defer self.artifacts().allocator.free(path);
                 try self.artifacts().verifyPath(path);

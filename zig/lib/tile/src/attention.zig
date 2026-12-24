@@ -14,10 +14,14 @@
 // limitations under the License.
 
 //! Tile attention: for each head h and query i,
-//!   out[i, h] = softmax_j(scale * q[i, h] · k[j, h]) · v[j, h]
+//!   out[i, h] = softmax_j(scale * q[i, h] · k[j, g(h)]) · v[j, g(h)]
 //! over keys j < tk, and with `causal`, j <= q_offset + i. Rows are token
 //! rows with heads side by side (`ld_*` floats per row, head h at column
-//! h * head_dim), which is the layout the projections produce.
+//! h * head_dim), which is the layout the projections produce. With
+//! grouped-query attention, `kv_group` query heads share a key head:
+//! g(h) = h / kv_group, and key and value rows hold heads / kv_group heads.
+//! Over a KV cache, `tk` is the cache's live length and `ld_k` its row width,
+//! so the live rows are read in place.
 //!
 //! Flash-style: keys are visited in tiles with an online softmax (running
 //! max and sum, the same state as the RowReduce logsumexp channel), so the
@@ -32,6 +36,8 @@ pub const Attention = struct {
     head_dim: u32,
     /// GPU: SIMD-groups (one query row each) per block.
     queries_per_block: u32 = 4,
+    /// Query heads per key head (grouped-query attention).
+    kv_group: u32 = 1,
 };
 
 pub const Args = struct {
@@ -65,7 +71,7 @@ pub fn reference(comptime att: Attention, a: Args) !void {
         var hi: f64 = -std.math.inf(f64);
         for (0..limit) |j| {
             var s: f64 = 0;
-            for (0..d) |e| s += @as(f64, a.q[i * a.ld_q + h * d + e]) * a.k[j * a.ld_k + h * d + e];
+            for (0..d) |e| s += @as(f64, a.q[i * a.ld_q + h * d + e]) * a.k[j * a.ld_k + (h / att.kv_group) * d + e];
             scores[j] = s * a.scale;
             hi = @max(hi, scores[j]);
         }
@@ -76,7 +82,7 @@ pub fn reference(comptime att: Attention, a: Args) !void {
         }
         for (0..d) |e| {
             var o: f64 = 0;
-            for (0..limit) |j| o += scores[j] * a.v[j * a.ld_v + h * d + e];
+            for (0..limit) |j| o += scores[j] * a.v[j * a.ld_v + (h / att.kv_group) * d + e];
             a.out[i * a.ld_o + h * d + e] = @floatCast(o / total);
         }
     };
@@ -112,7 +118,7 @@ fn query(comptime att: Attention, a: Args, h: usize, i: usize) void {
         var scores: [key_tile]f32 = @splat(-std.math.inf(f32));
         const n = @min(key_tile, limit - j0);
         for (0..n) |t| {
-            const krow = a.k[(j0 + t) * a.ld_k + h * att.head_dim ..];
+            const krow = a.k[(j0 + t) * a.ld_k + (h / att.kv_group) * att.head_dim ..];
             var dot: V = @splat(0);
             inline for (0..chunks) |c| dot = @mulAdd(V, q[c], krow[c * lanes ..][0..lanes].*, dot);
             scores[t] = @reduce(.Add, dot);
@@ -125,7 +131,7 @@ fn query(comptime att: Attention, a: Args, h: usize, i: usize) void {
         const probs: [key_tile]f32 = p;
         inline for (0..chunks) |c| o[c] *= @as(V, @splat(corr));
         for (0..n) |t| {
-            const vrow = a.v[(j0 + t) * a.ld_v + h * att.head_dim ..];
+            const vrow = a.v[(j0 + t) * a.ld_v + (h / att.kv_group) * att.head_dim ..];
             inline for (0..chunks) |c| o[c] = @mulAdd(V, @splat(probs[t]), vrow[c * lanes ..][0..lanes].*, o[c]);
         }
         m = m_new;

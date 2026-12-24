@@ -228,10 +228,13 @@ fn execute(comptime windows: bool, cb: *const ops.ComputeBackend, allocator: std
     options.backend = cb.kind();
     try checkBackend(cb);
     const admitted = try plan(config, prepared, schemas, options);
-    var encoded = try engine.encodeDevice(cb, allocator, config, prepared, encoderOptions(options));
+    var encoder_options = encoderOptions(options);
+    encoder_options.hand_off_segment = admitted.head != null;
+    var encoded = try engine.encodeDevice(cb, allocator, config, prepared, encoder_options);
     defer encoded.deinit();
     var headed: ?head.Result = if (admitted.head != null) blk: {
         var input = try encoded.asHeadInput(options.pipeline.control);
+        input.segment_donor = encoded.math;
         if (options.execution_policy == .optimized_v2 or cb.kind() == .cuda) input.required_outputs = requiredHeadOutputs(schemas);
         break :blk try head.forwardDevice(cb, allocator, config, input, options.limits.head);
     } else null;

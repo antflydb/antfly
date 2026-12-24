@@ -365,7 +365,7 @@ pub fn validateLightOnNormFundingForEpoch(cb: *const ops.ComputeBackend, expecte
 
 pub fn lightOnAdjustedNormWeight(cb: *const ops.ComputeBackend, weight: CT, dim: usize, offset: f32) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.capability_profile != .lightonocr3 or !self.lighton.norm_weight_cache_enabled or
         self.lazy_host_store != null or offset != 1 or
@@ -631,7 +631,7 @@ pub const LightOnTokenBurst = struct {
 
 pub fn beginLightOnTokenBurst(cb: *const ops.ComputeBackend, embedding_weight: CT, rows: usize, steps: usize, hidden: usize, vocab: usize, suppress_ids: []const i32) !?LightOnTokenBurst {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.capability_profile != .lightonocr3 or self.lazy_host_store != null or self.resident_training_cache or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -753,7 +753,7 @@ pub fn lightOnProjectionResidual(cb: *const ops.ComputeBackend, input_ct: CT, we
 /// Keep layer-norm output compact until the existing QKV GEMM. The
 /// projection, bias, residual and downstream attention retain F32 policy.
 pub fn lightOnVisionNormQkv(cb: *const ops.ComputeBackend, input_ct: CT, weights: [4]CT, rows: usize, dim: usize, eps: f32) !?CT {
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.lightOnVisionQkvEnabled() or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -798,7 +798,7 @@ pub fn lightOnVisionNormQkv(cb: *const ops.ComputeBackend, input_ct: CT, weights
 
 pub fn lightOnVisionMlp(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6]CT, rows: usize, dim: usize, hidden: usize, eps: f32) !?CT {
     if (comptime !cuda_enabled) return null;
-    if (cb.kind() != .cuda) return null;
+    if (!cb.isDirect(.cuda)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.lightOnVisionMlpEnabled() or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or rows == 0 or rows > 65536 or
@@ -1191,6 +1191,7 @@ fn lightOnFfnBf16Down(self: *CudaCompute, sources: LightOnActivationSources, dow
 pub fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.glide.cuda) return glideGatedFfnNoBias(self, request);
+    if (request.pre_norm_residual != null) return null;
     if ((!self.lighton.fused_ffn and !self.lighton.ffn_bf16_inputs) or self.capability_profile != .lightonocr3 or
         self.lazy_host_store != null or // Paired source addresses must remain immutable.
         !lightOnDevice(self).portableKernels() or
@@ -2874,11 +2875,11 @@ test "CUDA NativeState teardown publishes KV retirement and preserves host owner
     state.kv_lock = &mutex;
     try state.notePrefill(1);
     const sequence = state.sequence_id orelse return error.MissingActualKvSequence;
-    try state.ensureQwen35LinearCache(.{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 });
+    try state.ensureRecurrentStateCache(.{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4 });
     try state.moe_runtime.prepareLayer(0, 1);
     const original_live = compute.ctx.device_allocations.snapshot().live;
     const root = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 64);
-    state.qwen35_linear_cache.?.layers[0].cuda_device = .{ .ctx = &compute.ctx, .release_context = &compute, .release_buffer = &recycleLightOnStateBuffer, .prepare_release_with_cleanup = &prepareLightOnStateReleaseWithCleanup, .release_buffer_with_cleanup = &recycleLightOnStateBufferWithCleanup, .owns_weights = @splat(false), .packed_storage = root };
+    state.recurrent_state_cache.?.layers[0].cuda_device = .{ .ctx = &compute.ctx, .release_context = &compute, .release_buffer = &recycleLightOnStateBuffer, .prepare_release_with_cleanup = &prepareLightOnStateReleaseWithCleanup, .release_buffer_with_cleanup = &recycleLightOnStateBufferWithCleanup, .owns_weights = @splat(false), .packed_storage = root };
     const Free = struct {
         fn fail(_: driver_mod.CUdeviceptr) callconv(.c) driver_mod.CUresult {
             return 700;
@@ -2896,14 +2897,14 @@ test "CUDA NativeState teardown publishes KV retirement and preserves host owner
     try std.testing.expectError(error.CudaDriverError, state.deinitWithCleanup(.{ .boundary = &epoch }));
     try std.testing.expect(state.sequence_id == null and state.kv_view == null);
     try std.testing.expect(manager.tokenCount(sequence) == null and storage.tokenCount(sequence) == null);
-    try std.testing.expectEqual(root.ptr, state.qwen35_linear_cache.?.layers[0].cuda_device.packed_storage.ptr);
+    try std.testing.expectEqual(root.ptr, state.recurrent_state_cache.?.layers[0].cuda_device.packed_storage.ptr);
     try std.testing.expectEqual(@as(usize, 1), state.moe_runtime.layers.items.len);
     try std.testing.expect(state.kv_block_ids.items.len != 0);
     try std.testing.expectEqual(original_live + 64, compute.ctx.device_allocations.snapshot().live);
     compute.ctx.driver.fns.cuMemFree = actual_free;
     try state.deinitWithCleanup(.{ .boundary = &epoch });
     live = false;
-    try std.testing.expect(state.qwen35_linear_cache == null and state.kv_manager == null and state.kv_storage == null);
+    try std.testing.expect(state.recurrent_state_cache == null and state.kv_manager == null and state.kv_storage == null);
     try std.testing.expectEqual(@as(usize, 0), state.kv_block_ids.capacity);
     try std.testing.expectEqual(@as(usize, 0), state.selection_queries.capacity);
     try std.testing.expectEqual(@as(usize, 0), state.moe_runtime.layers.items.len);

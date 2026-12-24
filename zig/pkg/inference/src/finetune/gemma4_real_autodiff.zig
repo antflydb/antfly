@@ -633,7 +633,6 @@ fn makeTrainerInputForExamplesWeighted(
             .targets_shape = ctx.targetsShape(rows),
             .batch = batch,
             .seq_len = seq_len,
-            .bind_arch_inputs = null,
             .remap_graph_nodes = &GemmaAutodiffCtx.remapGraphNodes,
         },
     };
@@ -878,7 +877,7 @@ pub fn materializeTeacherTopKTargets(
     return summary;
 }
 
-fn forwardTeacherLogitsForExample(
+pub fn forwardTeacherLogitsForExample(
     allocator: std.mem.Allocator,
     cb: *const ComputeBackend,
     graph: *const Graph,

@@ -452,7 +452,8 @@ fn noteDeviceOwnedCreate(handle: *anyopaque, byte_len: usize, dims: []const i32)
     noteOwnedAllocationRecord(handle, byte_len, dims);
     const previous_peak = memoryLoad(.device_owned_peak_live_bytes);
     memoryPeak(.device_owned_peak_live_bytes, live_bytes);
-    const limit = traceOwnedAllocLimit();
+    // Both traces imply `recording`, which is read once per process.
+    const limit = if (recording) traceOwnedAllocLimit() else 0;
     if (limit > 0 and owned_alloc_trace_count < limit and byte_len >= traceOwnedAllocMinBytes()) {
         owned_alloc_trace_count += 1;
         std.debug.print(
@@ -465,7 +466,7 @@ fn noteDeviceOwnedCreate(handle: *anyopaque, byte_len: usize, dims: []const i32)
         }
         std.debug.print("]\n", .{});
     }
-    if (memoryLoad(.device_owned_peak_live_bytes) > previous_peak) printOwnedPeakSnapshot();
+    if (recording and memoryLoad(.device_owned_peak_live_bytes) > previous_peak) printOwnedPeakSnapshot();
 }
 
 fn noteDeviceOwnedRelease(handle: *anyopaque, byte_len: usize) void {

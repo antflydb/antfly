@@ -31,8 +31,6 @@ const CT = metal_compute_mod.CT;
 const MetalTensor = metal_compute_mod.MetalTensor;
 const ParameterIdentity = metal_compute_mod.ParameterIdentity;
 const a4bConfigAllowsPreparedResidentMoe = metal_compute_mod.a4bConfigAllowsPreparedResidentMoe;
-const a4bExplicitCandidateEnabled = metal_compute_mod.a4bExplicitCandidateEnabled;
-const a4bHighMemoryFeatureEnabled = metal_compute_mod.a4bHighMemoryFeatureEnabled;
 const disableRuntimeElementwise = metal_compute_mod.disableRuntimeElementwise;
 const getenvBool = metal_compute_mod.getenvBool;
 const sameMetalRuntime = metal_compute_mod.sameMetalRuntime;
@@ -319,12 +317,12 @@ pub fn prepareA4bMoeLayer(
     cb: *const ops.ComputeBackend,
     request: *const A4bPreparedMoeLayerRequest,
 ) !bool {
-    if (cb.kind() != .metal or
-        !a4bHighMemoryFeatureEnabled(
-            "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE",
-            "ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE",
-        )) return false;
+    if (cb.kind() != .metal) return false;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    if (!metal_compute_mod.residentExpertsFeatureEnabled(
+        self,
+        "prepared_decode",
+    )) return false;
     const config = self.data.a4b_inference orelse return false;
     if (!a4bConfigAllowsPreparedResidentMoe(config)) return false;
     if (request.layer_index >= self.a4b_prepared_moe_layers.len or
@@ -402,7 +400,7 @@ pub fn applyPleResidual(
     eps: f32,
     activation: ops.DecoderRuntimeActivationKind,
 ) !?CT {
-    if (cb.kind() != .metal) return null;
+    if (!cb.isDirect(.metal)) return null;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     var hidden_tensor = try self.ownedMetalTensorFromCt(hidden);
     defer hidden_tensor.deinit();
@@ -985,10 +983,7 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
     defer self.retireTemporaryWorkspaceValue(&ffn_region);
     // The scoped concurrent encoder requires sole ownership of the current frame.
     // Pipelined decode can already have the previous frame in flight.
-    const use_a4b_ffn_interleave = a4bExplicitCandidateEnabled(
-        "ANTFLY_METAL_ENABLE_A4B_FFN_INTERLEAVE",
-        "ANTFLY_METAL_DISABLE_A4B_FFN_INTERLEAVE",
-    ) and metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and
+    const use_a4b_ffn_interleave = false and metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and
         !metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime);
     var a4b_ffn_scope_active = false;
     defer if (a4b_ffn_scope_active) {
@@ -999,7 +994,7 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         a4b_ffn_scope_active = true;
         if (!self.a4b_ffn_interleave_reported) {
             std.debug.print(
-                "metal_a4b_ffn_interleave: enabled=1 dispatch=concurrent class=A rollback=ANTFLY_METAL_DISABLE_A4B_FFN_INTERLEAVE\n",
+                "metal_a4b_ffn_interleave: enabled=1 dispatch=concurrent class=A off=ANTFLY_A4B_SCHEDULE_OFF:ffn_interleave\n",
                 .{},
             );
             self.a4b_ffn_interleave_reported = true;
@@ -1226,7 +1221,7 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
 }
 
 pub fn prefillSplitHeadsAvailable(cb: *const ops.ComputeBackend) bool {
-    if (cb.kind() != .metal) return false;
+    if (!cb.isDirect(.metal)) return false;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     return metal_runtime.antfly_metal_prefill_heads_pages_available(self.provider_impl.raw_decode_runtime);
 }
@@ -1313,6 +1308,114 @@ pub fn trySplitHeadPrefillAttention(cb: *const ops.ComputeBackend, q: CT, k: CT,
     return try self.takeTensor(output);
 }
 
+/// Q, K and V straight from their projections, for the fused head kernel that
+/// also stores K and V in the cache (`antfly_qkv_head_rms_rope_f16_pages_sg32`).
+pub const A4bRawHeads = struct {
+    q_slot: usize,
+    k_slot: usize,
+    rotary_width: usize,
+    theta: f32,
+    freq_scale: f32,
+    v_eps: f32,
+};
+
+var fused_cache_decline_reported = std.atomic.Value(bool).init(false);
+
+fn fusedCacheDecline(comptime reason: []const u8) ?MetalTensor {
+    if (getenvBool("ANTFLY_METAL_TRACE_FUSED_CACHE_HEADS") and !fused_cache_decline_reported.swap(true, .monotonic))
+        std.debug.print("metal_fused_cache_heads: declined reason={s}\n", .{reason});
+    return null;
+}
+
+/// Runs the fused head kernel inside the KV store's suffix write. Null when
+/// the store cannot take it; the caller then normalizes heads separately.
+fn a4bFusedHeadsAttention(
+    self: *MetalCompute,
+    request: *const ops.DecoderRuntimeDecodeRequest,
+    layer: *const ops.DecoderRuntimeLayerSpec,
+    layer_index: usize,
+    q: MetalTensor,
+    k: MetalTensor,
+    v: MetalTensor,
+    attention: ops.AttentionContext,
+    heads: A4bRawHeads,
+) !?MetalTensor {
+    const kv = attention.kv_cache orelse return fusedCacheDecline("no-kv-cache");
+    const storage = attention.kv_storage orelse return fusedCacheDecline("no-kv-storage");
+    const runtime = self.provider_impl.raw_decode_runtime orelse return fusedCacheDecline("no-runtime");
+    if (attention.skip_kv_write or attention.read_only_kv_owner != null or kv.pool_id != storage.poolId() or
+        (kv.kv_storage != null and kv.kv_storage != storage)) return fusedCacheDecline("kv-ownership");
+    if (!metal_runtime.antfly_metal_qkv_heads_pages_available(runtime)) return fusedCacheDecline("pipeline-unavailable");
+    const qw = metal_runtime.rmsNormSlotView(runtime, heads.q_slot) orelse return fusedCacheDecline("q-norm-slot");
+    const kw = metal_runtime.rmsNormSlotView(runtime, heads.k_slot) orelse return fusedCacheDecline("k-norm-slot");
+    const store = @import("../../../backends/metal_kv_storage.zig").MetalKvStorage;
+    const write: @import("../../../runtime/kv/storage_runtime.zig").KvSuffixWrite = .{
+        .sequence_id = kv.sequence_id,
+        .layer_index = attention.layer_index,
+        .total_token_count = attention.kv_sequence_len,
+        .suffix_token_count = 1,
+        .position_offset = attention.kv_position_offset,
+        .num_kv_heads = @intCast(layer.kv_heads),
+        .head_dim = @intCast(layer.head_dim),
+        .sliding_window = attention.sliding_window,
+        .max_inflight_tokens = kv.max_inflight_tokens,
+        .allow_swa_ring = kv.allow_swa_ring,
+    };
+    if (!(try self.ensurePagedKvDevicePrefixFromBackendCache(attention, layer.kv_heads, layer.head_dim))) return fusedCacheDecline("device-prefix");
+    const owner = store.prefillHeadOwner(storage, runtime, write) orelse return fusedCacheDecline("store-owner");
+    for ([_]MetalTensor{ q, k, v }) |t| try t.retainForActiveFrame();
+    var query = try MetalTensor.deviceAllocate(runtime, request.num_attention_heads * layer.head_dim * 4, .shared, &.{ 1, @intCast(request.num_attention_heads * layer.head_dim) });
+    errdefer self.retireTemporaryWorkspaceValue(&query);
+    try query.retainForActiveFrame();
+    const view = metal_runtime.HeadBufferView.from;
+    const transforms: metal_runtime.PrefillSplitHeads = .{
+        .query = view(q),
+        .query_weight = qw,
+        .key_weight = kw,
+        .query_output = view(query),
+        .rotary_width = @intCast(heads.rotary_width),
+        .position = @intCast(attention.total_sequence_len - 1),
+        .theta = heads.theta,
+        .freq_scale = heads.freq_scale,
+        .eps = heads.v_eps,
+        .query_scale = @sqrt(@as(f32, @floatFromInt(layer.head_dim))),
+    };
+    const ref = struct {
+        fn of(t: MetalTensor) @import("../../../runtime/kv/storage_runtime.zig").DeviceKvRef {
+            return .{ .handle = t.deviceHandle().?, .byte_offset = t.deviceByteOffset(), .byte_len = t.deviceByteLen() };
+        }
+    };
+    const kv_position = attention.total_sequence_len - 1;
+    // One fused dispatch: Q/K/V head norms with RoPE and the paged KV write.
+    self.beginA4bRooflineOp(request, .q_head_norm_rope, layer_index, kv_position, &.{ 1, @intCast(request.num_attention_heads + 2 * layer.kv_heads), @intCast(layer.head_dim) }, rooflineF32Bytes((request.num_attention_heads + 2 * layer.kv_heads) * layer.head_dim, 2));
+    const pages = (try owner.tryWritePrefillHeads(storage, write, ref.of(k), ref.of(v), &transforms)) orelse {
+        self.retireTemporaryWorkspaceValue(&query);
+        return fusedCacheDecline("store-write");
+    };
+    defer pages.deinit();
+    defer self.retireTemporaryWorkspaceValue(&query);
+    self.beginA4bRooflineOp(request, .paged_attention, layer_index, kv_position, &.{ 1, @intCast(request.num_attention_heads), @intCast(attention.kv_sequence_len), @intCast(layer.head_dim) }, rooflineMul(&.{ attention.kv_sequence_len, layer.kv_heads, layer.head_dim, 2, @sizeOf(f16) }));
+    const output = (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(self.provider_impl, .{
+        .q = query,
+        .slot = pages.slot,
+        .format = @as(u32, 3),
+        .block_token_offsets = pages.offsets.values(),
+        .page_size = pages.page_size,
+        .kv_tokens = attention.kv_sequence_len,
+        .num_heads = request.num_attention_heads,
+        .num_kv_heads = layer.kv_heads,
+        .head_dim = layer.head_dim,
+        .key_row_bytes = pages.layout.key_row_bytes,
+        .base_key_row_bytes = pages.layout.base_key_row_bytes,
+        .query_position = attention.total_sequence_len - 1,
+        .query_position_offset = attention.total_sequence_len - 1,
+        .kv_position_offset = attention.kv_position_offset,
+        .sliding_window = attention.sliding_window,
+    })) orelse return error.PreparedPagedAttentionFailed;
+    try commitPagedKvLayerDeviceWrite(attention);
+    return output;
+}
+
 pub fn runActiveA4bMoeLayerDeviceMt(
     self: *MetalCompute,
     request: *const ops.DecoderRuntimeDecodeRequest,
@@ -1325,12 +1428,47 @@ pub fn runActiveA4bMoeLayerDeviceMt(
     attention: ops.AttentionContext,
     ple: ?MetalTensor,
     output_scale_value: ?f32,
+    raw_heads: ?A4bRawHeads,
 ) !?ActiveLayerDeviceResult {
     if (request.contract != .gemma4_a4b_shared_kv or layer.moe == null) return null;
     if (attention.mode != .paged_decode or attention.query_sequence_len != 1 or
         attention.attn_or_mask != null or attention.kv_cache == null or attention.kv_storage == null) return null;
     if (!q.isDevice() or !residual.isDevice()) return null;
     const kv_position = attention.total_sequence_len - 1;
+    if (raw_heads) |heads| {
+        try residual.retainForActiveFrame();
+        if (try a4bFusedHeadsAttention(self, request, layer, layer_index, q, k orelse return null, v orelse return null, attention, heads)) |fused_out| {
+            var attn_out = fused_out;
+            defer self.retireTemporaryWorkspaceValue(&attn_out);
+            const output = (try self.finishA4bMoeLayerFromAttentionOutputMt(request, layer, layer_index, kv_position, attn_out, residual, ple, output_scale_value)) orelse return null;
+            return .{ .tensor = output, .output_mt_used = false };
+        }
+        // The store declined: normalize the heads apart and take the seeded path.
+        var separate = (try metal_runtime.decoderRuntimeApplyQkvHeads(self.provider_impl, .{
+            .q = q,
+            .k = k.?,
+            .v = v.?,
+            .k_dest = null,
+            .v_dest = null,
+            .q_slot = heads.q_slot,
+            .k_slot = heads.k_slot,
+            .heads = request.num_attention_heads,
+            .kv_heads = layer.kv_heads,
+            .width = layer.head_dim,
+            .rotary_width = heads.rotary_width,
+            .position = attention.total_sequence_len - 1,
+            .theta = heads.theta,
+            .freq_scale = heads.freq_scale,
+            .q_scale = @sqrt(@as(f32, @floatFromInt(layer.head_dim))),
+            .v_eps = heads.v_eps,
+        })) orelse return null;
+        defer {
+            separate.q.deinit();
+            separate.k.deinit();
+            separate.v.deinit();
+        }
+        return runActiveA4bMoeLayerDeviceMt(self, request, layer, layer_index, separate.q, separate.k, separate.v, residual, attention, ple, output_scale_value, null);
+    }
     if (!attention.skip_kv_write) {
         self.beginA4bRooflineOp(
             request,

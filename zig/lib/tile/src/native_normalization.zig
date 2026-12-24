@@ -73,7 +73,7 @@ fn packedRowRms(comptime gather: bool) []const u8 {
     \\        const uint vectors = p.hidden_size / 4u;
     \\        float inv_rms = 0.0f;
     ++ "\n" ++ (if (gather)
-        \\        if (cooperative && grid.x == 32u && p.hidden_size == 2816u && (p.rows == 896u || p.rows == 166u)) {
+        \\        if (cooperative && grid.x == 32u && (vectors & 31u) == 0u) {
         \\            // Stage consecutive packed vectors while retaining the scalar sum order.
         \\            float sum = 0.0f;
         \\            for (uint base = 0; base < vectors; base += 32u) {
@@ -126,8 +126,38 @@ pub fn metalSerialRms(comptime name: []const u8, comptime rows: bool, comptime p
         \\
     else
         "";
-    const body = setup ++ packed_rows ++ (if (rows) "    float inv_rms = 0.0f;\n    if (lane == 0u) {\n" else "") ++ sum ++
-        (if (rows) "    inv_rms = rsqrt(mean_square + p.eps);\n    }\n    if (cooperative) inv_rms = simd_broadcast_first(inv_rms);\n    for (uint i = lane; i < p.hidden_size; i += cooperative ? grid.x : 1u) " else "    float inv_rms = rsqrt(mean_square + p.eps);\n    for (uint i = 0; i < p.hidden_size; ++i) ") ++ "output[" ++ base ++ "] = " ++ normalized ++ ";\n";
+    // One row per 32-lane SIMD group: every lane loads its own four values and
+    // the group adds the squares in element order through lane shuffles, so the
+    // sum is the serial loop's, bit for bit, without one lane walking the row
+    // alone (0.05 against 0.29 ms for 2048 rows of 1536 on an M4 Max).
+    const staged_rows =
+        \\    float inv_rms = 0.0f;
+        \\    if (cooperative && grid.x == 32u && (p.hidden_size & 3u) == 0u) {
+        \\        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);
+        \\        const uint vectors = p.hidden_size / 4u;
+        \\        float mean_square = 0.0f;
+        \\        for (uint base = 0u; base < vectors; base += 32u) {
+        \\            const float4 loaded = base + lane < vectors ? float4(values[base + lane]) : float4(0.0f);
+        \\            const uint count = min(32u, vectors - base);
+        \\            #pragma clang loop unroll(full)
+        \\            for (ushort source_lane = 0; source_lane < 32u; ++source_lane) {
+        \\                if (uint(source_lane) < count) {
+        \\                    float4 x = simd_shuffle(loaded, source_lane);
+        \\                    mean_square += x.x * x.x;
+        \\                    mean_square += x.y * x.y;
+        \\                    mean_square += x.z * x.z;
+        \\                    mean_square += x.w * x.w;
+        \\                }
+        \\            }
+        \\        }
+        \\        mean_square /= float(p.hidden_size);
+        \\        inv_rms = rsqrt(mean_square + p.eps);
+        \\    } else {
+        \\    if (lane == 0u) {
+        \\
+    ;
+    const body = setup ++ packed_rows ++ (if (rows) staged_rows else "") ++ sum ++
+        (if (rows) "    inv_rms = rsqrt(mean_square + p.eps);\n    }\n    if (cooperative) inv_rms = simd_broadcast_first(inv_rms);\n    }\n    for (uint i = lane; i < p.hidden_size; i += cooperative ? grid.x : 1u) " else "    float inv_rms = rsqrt(mean_square + p.eps);\n    for (uint i = 0; i < p.hidden_size; ++i) ") ++ "output[" ++ base ++ "] = " ++ normalized ++ ";\n";
     return gpu.nativeMetalExport(name, &.{ .{ .name = "input" }, .{ .name = "weight" }, .{ .name = "output", .writable = true } }, params_type, attrs, body);
 }
 

@@ -91,6 +91,27 @@ pub const Expanded = struct {
     }
 };
 
+/// A validated projection whose expanded bank is live on this stream.
+/// Keep the validated input and output views together across dispatches.
+pub const Prepared = struct {
+    request: Request,
+    direction: Direction,
+
+    pub fn project(self: *const Prepared, ctx: *Context, blas: *Blas) !void {
+        const r = self.request;
+        const g = r.geometry;
+        switch (self.direction) {
+            .forward => try blas.matmulBf16WeightBf16Out(ctx, r.output, r.input, r.expansion, r.workspace, r.rows, g.in_dim, g.out_dim),
+            .input_gradient => _ = try blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, r.output, r.input, r.expansion, r.workspace, r.rows, g.in_dim, g.out_dim, .{}),
+        }
+    }
+
+    pub fn weight(self: *const Prepared) Expanded {
+        const r = self.request;
+        return .{ .geometry = r.geometry, .packed_weights = r.weight, .rows = r.rows, .expansion = r.expansion, .workspace = r.workspace };
+    }
+};
+
 pub const Module = struct {
     program: Program = .{},
 
@@ -98,14 +119,49 @@ pub const Module = struct {
         self.program.deinit(ctx);
     }
 
-    pub fn run(self: *Module, ctx: *Context, blas: *Blas, r: Request, direction: Direction) !void {
-        _ = try self.expandAndRun(ctx, blas, r, direction);
+    pub const Nf4Conversion = enum { encode_bf16, decode_f16 };
+
+    pub fn convertNf4Block64(self: *Module, ctx: *Context, direction: Nf4Conversion, dense: Buffer, codes: Buffer, scales: Buffer, count: u32, levels: [16]f32) !void {
+        if (count == 0) return error.InvalidShape;
+        const pairs = (count - 1) / 2 + 1;
+        const blocks = (count - 1) / 64 + 1;
+        const dense_bytes = @as(usize, count) * 2;
+        const scale_bytes = @as(usize, blocks) * 4;
+        switch (direction) {
+            .encode_bf16 => try buffer.validateRegions(3, .{ dense, codes, scales }, .{ dense_bytes, pairs, scale_bytes }, .{ 2, 1, 4 }, 1),
+            .decode_f16 => try buffer.validateRegions(3, .{ codes, scales, dense }, .{ pairs, scale_bytes, dense_bytes }, .{ 1, 4, 4 }, 2),
+        }
+        try self.program.init(ctx);
+        var pointers: [3]u64 = switch (direction) {
+            .encode_bf16 => .{ codes.ptr, scales.ptr, dense.ptr },
+            .decode_f16 => .{ dense.ptr, codes.ptr, scales.ptr },
+        };
+        var elements = count;
+        var codebook = levels;
+        var args = [_]?*anyopaque{ &pointers[0], &pointers[1], &pointers[2], &elements, &codebook };
+        try self.program.launch(ctx, if (direction == .decode_f16) .nf4 else .encode_nf4, (pairs - 1) / threads + 1, 1, threads, &args);
     }
 
-    pub fn expandAndRun(self: *Module, ctx: *Context, blas: *Blas, r: Request, direction: Direction) !Expanded {
+    pub fn run(self: *Module, ctx: *Context, blas: *Blas, r: Request, direction: Direction) !void {
+        const prepared = try self.expand(ctx, r, direction);
+        try prepared.project(ctx, blas);
+    }
+
+    pub fn expand(self: *Module, ctx: *Context, r: Request, direction: Direction) !Prepared {
+        if (r.rows == 0) return error.InvalidShape;
+        try self.decodeRequest(ctx, r, direction);
+        return .{ .request = r, .direction = direction };
+    }
+
+    /// Materialize an immutable training base without scheduling a projection.
+    pub fn decode(self: *Module, ctx: *Context, geometry: Geometry, bank: projection.PackedWeights, expert: u32, dst: Buffer) !void {
+        try self.decodeRequest(ctx, .{ .geometry = geometry, .weight = bank, .expert = expert, .expansion = dst, .rows = 0, .input = .{}, .output = .{}, .workspace = .{} }, .forward);
+    }
+
+    fn decodeRequest(self: *Module, ctx: *Context, r: Request, direction: Direction) !void {
         const g = r.geometry;
         const elements = try g.elements();
-        if (r.weight.interleaved or r.expert >= g.experts or r.rows == 0) return error.InvalidShape;
+        if (r.weight.interleaved or r.expert >= g.experts) return error.InvalidShape;
         if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
         const nvfp4 = g.format == .nvfp4;
         const value_stride: usize = if (nvfp4) elements / 2 else elements;
@@ -137,11 +193,5 @@ pub const Module = struct {
             var fp4_args = args[0..3].* ++ [_]?*anyopaque{ &pointers[3], &pointers[4] } ++ args[3..].*;
             try self.program.launch(ctx, .nvfp4, grid, 1, threads, &fp4_args);
         } else try self.program.launch(ctx, .mxfp8, grid, 1, threads, &args);
-
-        switch (direction) {
-            .forward => try blas.matmulBf16WeightBf16Out(ctx, r.output, r.input, r.expansion, r.workspace, r.rows, g.in_dim, g.out_dim),
-            .input_gradient => _ = try blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, r.output, r.input, r.expansion, r.workspace, r.rows, g.in_dim, g.out_dim, .{}),
-        }
-        return .{ .geometry = g, .packed_weights = r.weight, .rows = r.rows, .expansion = r.expansion, .workspace = r.workspace };
     }
 };

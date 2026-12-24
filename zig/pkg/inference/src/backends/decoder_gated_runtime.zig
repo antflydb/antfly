@@ -20,6 +20,7 @@ const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 const gpt_arch = @import("../architectures/gpt.zig");
 const contracts = @import("../graph/backend_contracts.zig");
 const model_runtime = @import("../execution/model_runtime.zig");
+const decoder_routes = @import("../execution/decoder_routes.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const decoder_rms_runtime = @import("decoder_rms_runtime.zig");
 const decoder_tail_runtime = @import("decoder_tail_runtime.zig");
@@ -1328,7 +1329,8 @@ fn encodePleVectors(
     })) orelse return null;
     finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.prefill_ple_model_proj_nanos += finished_at - started_at;
-    defer cb.free(model_proj_raw);
+    var owns_model_proj = true;
+    defer if (owns_model_proj) cb.free(model_proj_raw);
 
     started_at = monotonicNowNs();
     stage = "projection_normalization";
@@ -1352,6 +1354,23 @@ fn encodePleVectors(
     stage = "combine";
     const embed_scale_val = @sqrt(@as(f32, @floatFromInt(ple_dim)));
     const combine_scale_val: f32 = 1.0 / @sqrt(2.0);
+    // The projection is dead once it has been normalized, and every one of
+    // these values is rows x layers x ple_dim, so the combined vectors are
+    // written over it instead of into a fourth buffer of that size.
+    if (try cb.decoderRuntimeApplyScaledAddScale(&.{
+        .output = model_proj_raw,
+        .lhs = token_embd_raw,
+        .rhs = normed_proj,
+        .dim = total * ple_total_dim,
+        .lhs_scale = embed_scale_val,
+        .output_scale = combine_scale_val,
+    })) |combined_scaled| {
+        std.debug.assert(combined_scaled == model_proj_raw);
+        owns_model_proj = false;
+        finished_at = monotonicNowNs();
+        if (finished_at > started_at) timing_stats.prefill_ple_combine_nanos += finished_at - started_at;
+        return combined_scaled;
+    }
     if (try cb.decoderRuntimeApplyScaledAddScale(&.{
         .lhs = token_embd_raw,
         .rhs = normed_proj,
@@ -2297,11 +2316,11 @@ fn forwardFinalHiddenTensorGemmaDirect(
         .shared_last => if (cb.kind() == .metal and phase == .prefill and gpt_arch.metalSharedKvTextPrefillContextEligible(decode_context.*)) gpt_config.num_hidden_layers else return null,
         .kv_only => limit: {
             if (cb.kind() != .metal or phase != .prefill or decode_context.query_sequence_len <= 1) return null;
-            break :limit gpt_config.sharedKvPrefillDonorLayers() orelse return null;
+            break :limit decoder_routes.metalKvOnlyDonorLayers(gpt_config) orelse return null;
         },
         .shared_donor_only => limit: {
             if (cb.kind() != .metal or phase != .prefill or !gpt_arch.metalSharedKvTextPrefillContextEligible(decode_context.*)) return null;
-            break :limit gpt_config.metalE2bSharedKvPrefillDonorLayers() orelse gpt_config.sharedKvPrefillDonorLayers() orelse return null;
+            break :limit decoder_routes.metalKvOnlyDonorLayers(gpt_config) orelse return null;
         },
     };
     const should_use_decoder_frame = shouldUseDecoderRuntimeFrame(phase, gpt_config, configured_layer_count, decode_context);
@@ -6532,9 +6551,11 @@ pub fn forwardPrefillLastPreparedTail(
     decode_context: *const gpt_arch.DecodeContext,
     options: PrefillTailOptions,
 ) !?PrefillPreparedTail {
-    if (options.prefer_shared_kv_last_row and options.execution == .compatible and options.input_embeddings == null and
-        metalSharedKvLastRowEligible(cb, gpt_config, input_ids, seq_len, decode_context))
-    {
+    const shared_last_eligible = if (options.input_embeddings == null)
+        metalSharedKvLastRowEligible(cb, gpt_config, input_ids, seq_len, decode_context)
+    else
+        decode_context.query_sequence_len == input_ids.len and metalSharedKvEmbeddingLastRowEligible(cb, gpt_config, seq_len, decode_context);
+    if (options.prefer_shared_kv_last_row and options.execution == .compatible and shared_last_eligible) {
         if (try forwardPrefillPreparedTail(cb, allocator, gpt_config, configured_layer_count, input_ids, seq_len, decode_context, options, .shared_last)) |tail| return tail;
     }
     const keep_final_tile = options.prefer_shared_kv_last_row and options.execution == .compatible and options.input_embeddings == null and
@@ -6763,27 +6784,36 @@ fn forwardPrefillPreparedTail(
     errdefer cb.free(last_hidden);
     cb.free(final_hidden);
     owns_final_hidden = false;
+    var greedy_token_id: ?i64 = null;
+    const suppressed = gpt_config.suppressTokenIds();
+    const greedy_tail: ?ops.DecoderRuntimeApplyRmsNormLinearArgmaxRequest = if (options.prefer_greedy_token and (gpt_config.final_logit_softcapping <= 0 or suppressed.len == 0)) .{
+        .input = last_hidden,
+        .norm_slot = finalNormSlot(configured_layer_count),
+        .linear_slot = finalLmHeadSlot(configured_layer_count),
+        .hidden_size = gpt_config.hidden_size,
+        .eps = gpt_config.norm_eps,
+        .out_dim = gpt_config.vocab_size,
+        .suppress_token_ids = suppressed,
+    } else null;
     const frame_finish_started_at = monotonicNowNs();
+    // A frame planned with its tail takes the first token's norm, LM-head and
+    // argmax into the prefill's own command buffer and completes it. Asked
+    // after the frame instead, the tail costs command buffers of its own with
+    // the device idle between them.
+    if (decoder_frame_active) if (greedy_tail) |*tail| {
+        if (try cb.decoderRuntimeApplyRmsNormLinearArgmax(tail)) |token_id| {
+            greedy_token_id = @intCast(token_id);
+            decoder_frame_active = false;
+        }
+    };
     try completeDecoderRuntimeFrame(cb, &decoder_frame_active);
     const frame_finish_finished_at = monotonicNowNs();
     if (frame_finish_finished_at > frame_finish_started_at) {
         timing_stats.prefill_frame_finish_nanos += frame_finish_finished_at - frame_finish_started_at;
     }
-    var greedy_token_id: ?i64 = null;
-    const suppressed = gpt_config.suppressTokenIds();
-    if (options.prefer_greedy_token and (gpt_config.final_logit_softcapping <= 0 or suppressed.len == 0)) {
-        if (try cb.decoderRuntimeApplyRmsNormLinearArgmax(&.{
-            .input = last_hidden,
-            .norm_slot = finalNormSlot(configured_layer_count),
-            .linear_slot = finalLmHeadSlot(configured_layer_count),
-            .hidden_size = gpt_config.hidden_size,
-            .eps = gpt_config.norm_eps,
-            .out_dim = gpt_config.vocab_size,
-            .suppress_token_ids = suppressed,
-        })) |token_id| {
-            greedy_token_id = @intCast(token_id);
-        }
-    }
+    if (greedy_token_id == null) if (greedy_tail) |*tail| {
+        if (try cb.decoderRuntimeApplyRmsNormLinearArgmax(tail)) |token_id| greedy_token_id = @intCast(token_id);
+    };
     return .{
         .final_hidden = last_hidden,
         .final_norm_slot = finalNormSlot(configured_layer_count),
@@ -7189,6 +7219,41 @@ pub fn metalSharedKvLastRowEligible(
     return enabled and metalSharedKvTextRowsEligible(cb, config, input_ids, seq_len, context);
 }
 
+/// Media prompts arrive as prepared embeddings. E2B and E4B attend causally
+/// over media rows, so the shared-KV suffix needs only the last row, as for
+/// text.
+pub fn metalSharedKvEmbeddingLastRowEligible(
+    cb: *const ops.ComputeBackend,
+    config: gpt_mod.Config,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+) bool {
+    const enabled = if (config.isGemma4E2bDenseLayout())
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E2B_SHARED_KV_LAST_ROW", true)
+    else
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E4B_SHARED_KV_LAST_ROW", true);
+    return enabled and metalSharedKvRowsEligible(cb, config, context.query_sequence_len, seq_len, context);
+}
+
+fn metalSharedKvRowsEligible(
+    cb: *const ops.ComputeBackend,
+    config: gpt_mod.Config,
+    query_len: usize,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+) bool {
+    if (cb.kind() != .metal or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true) or
+        !gpt_arch.metalSharedKvTextPrefillContextEligible(context.*)) return false;
+    if (config.metalE2bSharedKvPrefillDonorLayers() == null and config.sharedKvPrefillDonorLayers() == null) return false;
+    if (context.query_sequence_len != query_len or context.total_sequence_len != seq_len or
+        gatedFamilyCompareRequested() or gatedFamilyDumpLayer() != null)
+        return false;
+    const storage = context.kv_storage orelse return false;
+    const view = context.kv_cache orelse return false;
+    const pool = storage.getPool(view.pool_id) orelse return false;
+    return pool.config.dtype == .f16;
+}
+
 fn metalSharedKvTextRowsEligible(
     cb: *const ops.ComputeBackend,
     config: gpt_mod.Config,
@@ -7196,16 +7261,7 @@ fn metalSharedKvTextRowsEligible(
     seq_len: usize,
     context: *const gpt_arch.DecodeContext,
 ) bool {
-    if (cb.kind() != .metal or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true) or
-        !gpt_arch.metalSharedKvTextPrefillContextEligible(context.*)) return false;
-    if (config.metalE2bSharedKvPrefillDonorLayers() == null and config.sharedKvPrefillDonorLayers() == null) return false;
-    if (context.query_sequence_len != input_ids.len or context.total_sequence_len != seq_len or
-        gatedFamilyCompareRequested() or gatedFamilyDumpLayer() != null)
-        return false;
-    const storage = context.kv_storage orelse return false;
-    const view = context.kv_cache orelse return false;
-    const pool = storage.getPool(view.pool_id) orelse return false;
-    if (pool.config.dtype != .f16) return false;
+    if (!metalSharedKvRowsEligible(cb, config, input_ids.len, seq_len, context)) return false;
     for (input_ids) |id| {
         if (id == config.image_token_index or id == config.video_token_index or id == config.boi_token_index or id == config.eoi_token_index)
             return false;

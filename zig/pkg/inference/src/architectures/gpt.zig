@@ -31,7 +31,7 @@ const is_freestanding = @import("builtin").os.tag == .freestanding;
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const qwen35_execution = @import("qwen35_execution.zig");
-const a4b_feature_flags = @import("../util/a4b_feature_flags.zig");
+const resident_experts = @import("../util/resident_experts.zig");
 const ops = @import("../ops/ops.zig");
 const backend_contracts = @import("../graph/backend_contracts.zig");
 const resident_ops = @import("../graph/resident_ops.zig");
@@ -57,8 +57,8 @@ fn debugPrint(comptime fmt: []const u8, args: anytype) void {
     std.debug.print(fmt, args);
 }
 
-pub const Qwen35LinearLayerState = struct {
-    device: metal_compute_mod.Qwen35LinearState = .{},
+pub const RecurrentLayerState = struct {
+    device: metal_compute_mod.MetalRecurrentState = .{},
     cuda_device: if (build_options.enable_cuda) @import("../ops/cuda/gated_delta.zig").State else struct {
         pub fn deinit(_: *@This()) void {}
         pub fn reset(_: *@This()) void {}
@@ -68,10 +68,10 @@ pub const Qwen35LinearLayerState = struct {
     recurrent: []f32 = &.{},
     initialized: bool = false,
 
-    pub fn validateCleanup(self: *const Qwen35LinearLayerState, current: @import("../execution/cleanup_context.zig").Context) !void {
+    pub fn validateCleanup(self: *const RecurrentLayerState, current: @import("../execution/cleanup_context.zig").Context) !void {
         if (comptime build_options.enable_cuda) try self.cuda_device.validateCleanup(current);
     }
-    pub fn deinitWithCleanup(self: *Qwen35LinearLayerState, allocator: std.mem.Allocator, current: @import("../execution/cleanup_context.zig").Context) !void {
+    pub fn deinitWithCleanup(self: *RecurrentLayerState, allocator: std.mem.Allocator, current: @import("../execution/cleanup_context.zig").Context) !void {
         try self.validateCleanup(current);
         self.device.deinit();
         if (comptime build_options.enable_cuda) try self.cuda_device.deinitWithCleanup(current);
@@ -80,7 +80,7 @@ pub const Qwen35LinearLayerState = struct {
         self.* = .{};
     }
 
-    pub fn deinit(self: *Qwen35LinearLayerState, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *RecurrentLayerState, allocator: std.mem.Allocator) void {
         self.device.deinit();
         self.cuda_device.deinit();
         if (self.conv.len > 0) allocator.free(self.conv);
@@ -88,7 +88,7 @@ pub const Qwen35LinearLayerState = struct {
         self.* = .{};
     }
 
-    fn reset(self: *Qwen35LinearLayerState) void {
+    fn reset(self: *RecurrentLayerState) void {
         self.device.reset();
         self.cuda_device.reset();
         if (self.conv.len > 0) @memset(self.conv, 0);
@@ -97,9 +97,9 @@ pub const Qwen35LinearLayerState = struct {
     }
 };
 
-pub const Qwen35LinearCache = struct {
+pub const RecurrentStateCache = struct {
     allocator: std.mem.Allocator,
-    layers: []Qwen35LinearLayerState,
+    layers: []RecurrentLayerState,
     /// Present only for the actual cold-owned Native request cache. No quota
     /// or creation boundary is stored in ordinary raw cache instances.
     host_cleanup: ?HostCleanup = null,
@@ -112,20 +112,20 @@ pub const Qwen35LinearCache = struct {
         };
     };
 
-    pub fn init(allocator: std.mem.Allocator, config: Config) !Qwen35LinearCache {
+    pub fn init(allocator: std.mem.Allocator, config: Config) !RecurrentStateCache {
         const layer_count: usize = @intCast(config.num_hidden_layers);
-        const layers = try allocator.alloc(Qwen35LinearLayerState, layer_count);
+        const layers = try allocator.alloc(RecurrentLayerState, layer_count);
         for (layers) |*state| state.* = .{};
         errdefer {
             for (layers) |*state| state.deinit(allocator);
             allocator.free(layers);
         }
 
-        const geometry = try @import("../models/qwen35_state_layout.zig").Layout.init(config, @sizeOf(Qwen35LinearLayerState), @alignOf(Qwen35LinearLayerState));
+        const geometry = try @import("../models/qwen35_state_layout.zig").Layout.init(config, @sizeOf(RecurrentLayerState), @alignOf(RecurrentLayerState));
 
         for (layers, 0..) |*state, layer| {
             if (!config.layerUsesQwen35LinearAttention(layer)) continue;
-            state.device_only = config.qwen35_device_only_state;
+            state.device_only = config.recurrent_device_only_state;
             if (state.device_only) continue;
             state.conv = try allocator.alloc(f32, geometry.conv_elements);
             @memset(state.conv, 0);
@@ -138,7 +138,7 @@ pub const Qwen35LinearCache = struct {
 
     /// Called at the numerical decoder entry, never in an inner kernel. The
     /// current worker copies owned facts; it retains no cache/parent pointer.
-    pub fn registerOwnershipObservation(self: *const Qwen35LinearCache) void {
+    pub fn registerOwnershipObservation(self: *const RecurrentStateCache) void {
         const registry = @import("../execution/allocation_registry.zig");
         if (!registry.enabled()) return;
         if (self.host_cleanup) |host| {
@@ -150,29 +150,29 @@ pub const Qwen35LinearCache = struct {
         } else registry.missing(.compute);
     }
 
-    pub fn validateCleanup(self: *const Qwen35LinearCache, current: @import("../execution/cleanup_context.zig").Context) !void {
+    pub fn validateCleanup(self: *const RecurrentStateCache, current: @import("../execution/cleanup_context.zig").Context) !void {
         if (self.host_cleanup) |host| try host.access(host.ptr, .{ .cleanup = current });
         for (self.layers) |*state| try state.validateCleanup(current);
     }
-    pub fn deinitWithCleanup(self: *Qwen35LinearCache, current: @import("../execution/cleanup_context.zig").Context) !void {
+    pub fn deinitWithCleanup(self: *RecurrentStateCache, current: @import("../execution/cleanup_context.zig").Context) !void {
         try self.validateCleanup(current);
         for (self.layers) |*state| try state.deinitWithCleanup(self.allocator, current);
         self.allocator.free(self.layers);
         self.* = undefined;
     }
 
-    pub fn deinit(self: *Qwen35LinearCache) void {
+    pub fn deinit(self: *RecurrentStateCache) void {
         if (self.host_cleanup) |host| host.access(host.ptr, .{ .cleanup = .{ .outside_execution = true } }) catch platform.inference_process_supervisor.restartWorker();
         for (self.layers) |*state| state.deinit(self.allocator);
         self.allocator.free(self.layers);
         self.* = undefined;
     }
 
-    pub fn reset(self: *Qwen35LinearCache) void {
+    pub fn reset(self: *RecurrentStateCache) void {
         for (self.layers) |*state| state.reset();
     }
 
-    fn layerState(self: *Qwen35LinearCache, layer: usize) ?*Qwen35LinearLayerState {
+    fn layerState(self: *RecurrentStateCache, layer: usize) ?*RecurrentLayerState {
         if (layer >= self.layers.len) return null;
         if (!self.layers[layer].device_only and
             (self.layers[layer].conv.len == 0 or self.layers[layer].recurrent.len == 0)) return null;
@@ -182,8 +182,11 @@ pub const Qwen35LinearCache = struct {
 
 fn monotonicNowNs() u64 {
     if (comptime @import("builtin").os.tag == .freestanding) return 0;
+    // These stamps bracket stages of every layer. Darwin answers MONOTONIC
+    // through gettimeofday; UPTIME_RAW reads the tick counter alone.
+    const clock: std.posix.clockid_t = if (comptime @import("builtin").os.tag.isDarwin()) .UPTIME_RAW else .MONOTONIC;
     var ts: std.posix.timespec = undefined;
-    switch (std.posix.errno(std.posix.system.clock_gettime(.MONOTONIC, &ts))) {
+    switch (std.posix.errno(std.posix.system.clock_gettime(clock, &ts))) {
         .SUCCESS => return @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec),
         else => return 0,
     }
@@ -334,12 +337,133 @@ test "ReservedHiddenCarrier does not free carrier slots during replacement" {
 
 const decoder_override_layer_capacity: usize = 256;
 
-fn decoderOverrideLayerSlot(slots: [decoder_override_layer_capacity]?usize, layer: usize) ?usize {
+fn decoderOverrideLayerSlot(slots: *const [decoder_override_layer_capacity]?usize, layer: usize) ?usize {
     if (layer >= decoder_override_layer_capacity) return null;
     return slots[layer];
 }
 
+/// Request-scoped low-rank adapters on the Qwen3 self-attention q/v
+/// projections (PEFT-style LoRA applied at run time; resident weights are
+/// never modified). For every layer `l` and projection `p` in {q, v}:
+/// `y = W_p x + scale * B_p (A_p x)` with `A_p [rank, hidden]` and
+/// `B_p [out_p, rank]`, added to the raw projection output before the Q/K head
+/// norms and RoPE, exactly where a merged weight `W_p + scale * B_p A_p` would
+/// act. The caller owns the device tensors and frees them after the run.
+pub const EncoderLora = struct {
+    rank: usize,
+    scale: f32,
+    /// One entry per decoder layer, `config.num_hidden_layers` long.
+    layers: []const Layer,
+
+    pub const Layer = struct { q_a: CT, q_b: CT, v_a: CT, v_b: CT };
+    pub const Projection = enum { q, v };
+
+    /// Elements of one layer in the packed host layout
+    /// `[q_A (rank x hidden), q_B (q_out x rank), v_A (rank x hidden), v_B (v_out x rank)]`
+    /// (row-major, PyTorch `[out, in]` orientation).
+    pub fn packedLayerElements(hidden: usize, q_out: usize, v_out: usize, rank: usize) !usize {
+        const down = try std.math.mul(usize, rank, hidden);
+        return std.math.add(usize, try std.math.mul(usize, down, 2), try std.math.mul(usize, try std.math.add(usize, q_out, v_out), rank));
+    }
+
+    /// Dense Qwen3 projection widths `(hidden, q_out, v_out)` of `config`.
+    pub fn projectionWidths(config: Config) [3]usize {
+        const head_dim: usize = config.headDim();
+        return .{ config.hidden_size, @as(usize, config.num_attention_heads) * head_dim, @as(usize, config.effectiveKVHeads()) * head_dim };
+    }
+
+    /// Adapter rank implied by a packed layer of `elements` values, or an
+    /// error when the size does not divide into whole rank-r adapters.
+    pub fn packedRank(config: Config, elements: usize) !usize {
+        const widths = projectionWidths(config);
+        const per_rank = 2 * widths[0] + widths[1] + widths[2];
+        if (elements == 0 or elements % per_rank != 0) return error.InvalidEncoderLora;
+        const rank = elements / per_rank;
+        if (rank > @min(widths[0], @min(widths[1], widths[2]))) return error.InvalidEncoderLora;
+        return rank;
+    }
+
+    /// `base + scale * B (A input)`. On success `base` is released (unless the
+    /// backend added in place) and the adapted projection is returned; on
+    /// error `base` stays owned by the caller.
+    pub fn adapt(self: *const EncoderLora, cb: *const ComputeBackend, layer: usize, projection: Projection, input: CT, base: CT, rows: usize, in_dim: usize, out_dim: usize) !CT {
+        if (layer >= self.layers.len or self.rank == 0 or !std.math.isFinite(self.scale)) return error.InvalidEncoderLora;
+        const entry = self.layers[layer];
+        const down_weight, const up_weight = switch (projection) {
+            .q => .{ entry.q_a, entry.q_b },
+            .v => .{ entry.v_a, entry.v_b },
+        };
+        const down = try cb.linearNoBias(input, down_weight, rows, in_dim, self.rank);
+        defer cb.free(down);
+        // Fused epilogue when the backend has one (one pass over `base`).
+        if (try cb.loraUpAdd(base, down, up_weight, rows, self.rank, out_dim, self.scale)) |adapted| {
+            if (adapted != base) cb.free(base);
+            return adapted;
+        }
+        const up = try cb.linearNoBias(down, up_weight, rows, self.rank, out_dim);
+        defer cb.free(up);
+        const scaled = (try cb.multiplyScalar(up, self.scale)) orelse return error.UnsupportedEncoderLora;
+        defer if (scaled != up) cb.free(scaled);
+        const adapted = try cb.add(base, scaled);
+        if (adapted != base) cb.free(base);
+        return adapted;
+    }
+};
+
+/// Device copies of a packed adapter set, owned by one run.
+pub const OwnedEncoderLora = struct {
+    allocator: std.mem.Allocator,
+    layers: []EncoderLora.Layer,
+    lora: EncoderLora,
+
+    /// Uploads `layers x packedLayerElements` host values (see
+    /// `EncoderLora.packedLayerElements`) to `cb`. Values must be finite.
+    pub fn upload(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, values: []const f32, layer_count: usize, scale: f32) !OwnedEncoderLora {
+        if (config.family != .qwen3 or layer_count != config.num_hidden_layers or layer_count == 0 or values.len % layer_count != 0) return error.UnsupportedEncoderLora;
+        if (!std.math.isFinite(scale)) return error.InvalidEncoderLora;
+        for (values) |value| if (!std.math.isFinite(value)) return error.InvalidEncoderLora;
+        const per_layer = values.len / layer_count;
+        const rank = try EncoderLora.packedRank(config, per_layer);
+        const widths = EncoderLora.projectionWidths(config);
+        const layers = try allocator.alloc(EncoderLora.Layer, layer_count);
+        errdefer allocator.free(layers);
+        var built: usize = 0;
+        errdefer for (layers[0..built]) |entry| freeLayer(cb, entry);
+        for (layers, 0..) |*entry, index| {
+            const packed_layer = values[index * per_layer ..][0..per_layer];
+            const down = rank * widths[0];
+            const q_up = widths[1] * rank;
+            const q_a = try cb.fromFloat32Shape(packed_layer[0..down], &.{ @intCast(rank), @intCast(widths[0]) });
+            errdefer cb.free(q_a);
+            const q_b = try cb.fromFloat32Shape(packed_layer[down..][0..q_up], &.{ @intCast(widths[1]), @intCast(rank) });
+            errdefer cb.free(q_b);
+            const v_a = try cb.fromFloat32Shape(packed_layer[down + q_up ..][0..down], &.{ @intCast(rank), @intCast(widths[0]) });
+            errdefer cb.free(v_a);
+            const v_b = try cb.fromFloat32Shape(packed_layer[2 * down + q_up ..][0 .. widths[2] * rank], &.{ @intCast(widths[2]), @intCast(rank) });
+            entry.* = .{ .q_a = q_a, .q_b = q_b, .v_a = v_a, .v_b = v_b };
+            built += 1;
+        }
+        return .{ .allocator = allocator, .layers = layers, .lora = .{ .rank = rank, .scale = scale, .layers = layers } };
+    }
+
+    fn freeLayer(cb: *const ComputeBackend, entry: EncoderLora.Layer) void {
+        cb.free(entry.q_a);
+        cb.free(entry.q_b);
+        cb.free(entry.v_a);
+        cb.free(entry.v_b);
+    }
+
+    pub fn deinit(self: *OwnedEncoderLora, cb: *const ComputeBackend) void {
+        for (self.layers) |entry| freeLayer(cb, entry);
+        self.allocator.free(self.layers);
+        self.* = undefined;
+    }
+};
+
 pub const Layer0DecoderOverrides = struct {
+    /// Run-scoped Qwen3 q/v adapters (`EncoderLora`); null on every ordinary
+    /// path. Only the eager split-projection route accepts them.
+    encoder_lora: ?*const EncoderLora = null,
     /// Borrowed only for this synchronous forward; never stored in model/cache.
     cleanup: ?*const @import("../execution/cleanup_context.zig").Context = null,
     attn_norm: ?CT = null,
@@ -661,6 +785,270 @@ pub const PackedTerminalRows = struct {
     }
 };
 
+/// Whether a step over a `PlainKvCache` is this model's whole decode step:
+/// rotary positions, every layer attending the full cache, and no state
+/// between steps besides the cache (linear-attention or compressed caches,
+/// multimodal positions). Expert routing qualifies only as device-only ops
+/// (`moeSelectRoutesTensor`, `moeRoutedExperts`) for a qualified A4B model,
+/// opted in with ANTFLY_GPT_PLAIN_KV_MOE=1 until its speed gate passes.
+pub fn plainKvServes(config: *const Config) bool {
+    if (config.position_encoding != .rope) return false;
+    if (config.usesMoe() and !(gemma4_runtime.isQualifiedA4bArchitecture(config.*) and getenvBool("ANTFLY_GPT_PLAIN_KV_MOE")))
+        return false;
+    return switch (config.family) {
+        .llama, .mistral, .phi, .qwen2, .qwen3 => config.sliding_window == 0,
+        // Sliding layers pass their window to the cache ops; layers that
+        // share another layer's KV read its view.
+        .gemma => config.usesGemma4Channels(),
+        else => false,
+    };
+}
+
+/// Per-layer key and value rows of one sequence in plain tensors, written
+/// with `cacheWrite` and read with `cacheAttention`: the cached decode a
+/// plan can hold, where paged KV goes through a `KvManager` it cannot.
+/// Batch 1, without sinks or masks.
+pub const PlainKvCache = struct {
+    allocator: std.mem.Allocator,
+    k: []CT,
+    v: []CT,
+    capacity: usize,
+    kv_width: usize,
+    /// Rows written so far; the driver advances it after each forward.
+    positions: usize = 0,
+
+    pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, layers: usize, capacity: usize, kv_width: usize) !PlainKvCache {
+        const zeros = try allocator.alloc(f32, capacity * kv_width);
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        const k = try allocator.alloc(CT, layers);
+        errdefer allocator.free(k);
+        const v = try allocator.alloc(CT, layers);
+        errdefer allocator.free(v);
+        var made: usize = 0;
+        errdefer for (k[0..made], v[0..made]) |key, value| {
+            cb.free(key);
+            cb.free(value);
+        };
+        const shape = [_]i32{ @intCast(capacity), @intCast(kv_width) };
+        // Device resident from the start: a cache write is a device row
+        // copy, which a backend declines for a host destination.
+        while (made < layers) : (made += 1) {
+            k[made] = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zeros, &shape));
+            errdefer cb.free(k[made]);
+            v[made] = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zeros, &shape));
+        }
+        return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
+    }
+
+    /// The cache over key and value tensors the caller made (one per layer,
+    /// `capacity` rows of `kv_width`); the cache owns the slices and frees
+    /// the tensors with itself.
+    pub fn initBorrowed(allocator: std.mem.Allocator, k: []CT, v: []CT, capacity: usize, kv_width: usize) PlainKvCache {
+        return .{ .allocator = allocator, .k = k, .v = v, .capacity = capacity, .kv_width = kv_width };
+    }
+
+    /// A sequence's ring policy for sliding layers, as its prefill set it.
+    pub const Ring = struct { max_inflight_tokens: usize = 0, allow_swa_ring: bool = false };
+
+    /// The same cache over a sequence's paged KV storage: one paged view
+    /// per layer for keys and for values (`ComputeBackend.pagedKvView`).
+    /// Positions are the sequence's, and the storage owns the rows.
+    pub fn initPaged(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: *const Config, manager: *runtime.kv.manager.KvManager, kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime, sequence_id: runtime.kv.manager.SequenceId, pool_id: runtime.kv.block.KvPoolId, ring: Ring) !?PlainKvCache {
+        const layers = config.kvStorageLayerCount();
+        const kv_width = @as(usize, config.effectiveKVHeads()) * config.headDim();
+        const k = try allocator.alloc(CT, layers);
+        errdefer allocator.free(k);
+        const v = try allocator.alloc(CT, layers);
+        errdefer allocator.free(v);
+        var made: usize = 0;
+        errdefer for (k[0..made], v[0..made]) |key, value| {
+            cb.free(key);
+            cb.free(value);
+        };
+        // Compact Qwen 3.5 storage holds only the full-attention layers.
+        var model_layer: usize = 0;
+        while (made < layers) : ({
+            made += 1;
+            model_layer += 1;
+        }) {
+            while (config.compactQwen35KvStorageLayerIndex(model_layer) == null) model_layer += 1;
+            // Layers differ in width where a model mixes head sizes.
+            const kv_heads: usize = config.effectiveKVHeadsForLayer(model_layer);
+            const head_dim: usize = config.effectiveHeadDimForLayer(model_layer);
+            k[made] = (try cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .keys, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim, .max_inflight_tokens = ring.max_inflight_tokens, .allow_swa_ring = ring.allow_swa_ring })) orelse {
+                for (k[0..made], v[0..made]) |key, value| {
+                    cb.free(key);
+                    cb.free(value);
+                }
+                allocator.free(k);
+                allocator.free(v);
+                return null;
+            };
+            v[made] = (cb.pagedKvView(&.{ .manager = manager, .sequence_id = sequence_id, .pool_id = pool_id, .layer_index = made, .plane = .values, .kv_storage = kv_storage, .kv_heads = kv_heads, .head_dim = head_dim, .max_inflight_tokens = ring.max_inflight_tokens, .allow_swa_ring = ring.allow_swa_ring }) catch |err| {
+                cb.free(k[made]);
+                return err;
+            }) orelse {
+                cb.free(k[made]);
+                return error.UnsupportedOperation;
+            };
+        }
+        return .{ .allocator = allocator, .k = k, .v = v, .capacity = std.math.maxInt(usize), .kv_width = kv_width };
+    }
+
+    pub fn deinit(self: *PlainKvCache, cb: *const ComputeBackend) void {
+        for (self.k, self.v) |key, value| {
+            cb.free(key);
+            cb.free(value);
+        }
+        self.allocator.free(self.k);
+        self.allocator.free(self.v);
+    }
+
+    /// Write this forward's rows of `layer` at `positions`, then attend over
+    /// everything cached so far, or its last `window` positions. With
+    /// `skip_write`, `layer` is the layer whose rows are read.
+    fn attend(self: *const PlainKvCache, cb: *const ComputeBackend, layer: usize, q: CT, k: CT, v: CT, q_rows: usize, heads: usize, kv_heads: usize, head_dim: usize, skip_write: bool, window: usize) !CT {
+        if (layer >= self.k.len or self.positions + q_rows > self.capacity) return error.SequenceTooLong;
+        if (!skip_write) return cb.cacheAppendAttention(self.allocator, q, k, v, self.k[layer], self.v[layer], self.positions, q_rows, heads, kv_heads, head_dim, window);
+        return cb.cacheAttention(self.allocator, q, self.k[layer], self.v[layer], self.positions + q_rows, q_rows, heads, kv_heads, head_dim, true, window);
+    }
+};
+
+/// Whether a planned step serves Qwen 3.5: its linear layers advance
+/// `PlainRecurrentState` through `gatedDeltaStep` and its full-attention layers
+/// read the compact paged KV. Text positions only: a sequence whose M-RoPE
+/// positions run ahead of its rows (`plainKvStepServes`) decodes eagerly.
+pub fn qwen35PlainStepServes(config: *const Config) bool {
+    return config.family == .qwen3_5 and config.position_encoding == .rope and config.sliding_window == 0 and
+        !config.usesMoe() and config.qwen35_linear_key_head_dim == 128 and config.qwen35_linear_value_head_dim == 128 and
+        config.qwen35_linear_conv_kernel_dim == 4 and config.norm_eps == 1e-6;
+}
+
+/// Each recurrent layer's state (a Gated DeltaNet layer's conv history and
+/// recurrent matrix) in two slots, for a sequence's planned steps: the step at position `p` reads
+/// slot `p % 2` and writes the other. A step run again (a declined or
+/// retried frame, a dropped step ahead) reads the same input, so it gives
+/// the same state; a plan records one step per parity, each with fixed
+/// operands. The slots start as copies of the sequence's eager state, and
+/// `writeBack` returns the committed state to it.
+pub const PlainRecurrentState = struct {
+    const CopyFrame = @import("../execution/submission.zig").Scope;
+
+    allocator: std.mem.Allocator,
+    cache: *RecurrentStateCache,
+    conv: [][2]?CT,
+    recurrent: [][2]?CT,
+    /// Positions whose state the slots hold: `committed % 2` is the state
+    /// after the last accepted step.
+    committed: usize,
+    conv_elements: usize,
+    recurrent_elements: usize,
+
+    fn views(cb: *const ComputeBackend, state: *RecurrentLayerState) !?[2]CT {
+        if (comptime build_options.enable_cuda) {
+            if (cb.kind() == .cuda) return @import("../ops/cuda/cuda_compute.zig").CudaCompute.recurrentStateViews(cb, &state.cuda_device);
+        }
+        if (comptime build_options.enable_metal) return metal_compute_mod.MetalCompute.recurrentStateViews(cb, &state.device);
+        return null;
+    }
+
+    fn copy(cb: *const ComputeBackend, dst: CT, src: CT, elements: usize) !void {
+        if (!try cb.copyRows2D(std.heap.page_allocator, dst, 0, src, 0, 1, elements)) return error.UnsupportedOperation;
+    }
+
+    /// Null when the backend keeps no device state to copy. `position` is
+    /// the first row the planned steps will write.
+    pub fn borrow(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: *const Config, cache: *RecurrentStateCache, position: usize) !?PlainRecurrentState {
+        const layers = cache.layers.len;
+        const conv = try allocator.alloc([2]?CT, layers);
+        errdefer allocator.free(conv);
+        const recurrent = try allocator.alloc([2]?CT, layers);
+        errdefer allocator.free(recurrent);
+        @memset(conv, .{ null, null });
+        @memset(recurrent, .{ null, null });
+        const key_heads: usize = @intCast(config.qwen35_linear_num_key_heads);
+        const value_heads: usize = @intCast(config.qwen35_linear_num_value_heads);
+        const key_dim: usize = @intCast(config.qwen35_linear_key_head_dim);
+        const value_dim: usize = @intCast(config.qwen35_linear_value_head_dim);
+        var made = PlainRecurrentState{
+            .allocator = allocator,
+            .cache = cache,
+            .conv = conv,
+            .recurrent = recurrent,
+            .committed = position,
+            .conv_elements = (key_heads * key_dim * 2 + value_heads * value_dim) * config.qwen35_linear_conv_kernel_dim,
+            .recurrent_elements = value_heads * key_dim * value_dim,
+        };
+        errdefer made.release(cb);
+        const slot = position % 2;
+        for (cache.layers, 0..) |_, layer| {
+            if (!config.layerHasRecurrentState(layer)) continue;
+            for ([_]*[2]?CT{ &conv[layer], &recurrent[layer] }, [_]usize{ made.conv_elements, made.recurrent_elements }) |slots, elements| {
+                for (slots) |*value| value.* = (try cb.allocUninitF32Shape(&.{ 1, @intCast(elements) })) orelse {
+                    made.deinit(cb);
+                    return null;
+                };
+            }
+        }
+        // The slots exist before the frame opens, so none of them is a
+        // frame allocation.
+        var frame = try copyFrame(cb);
+        defer frame.deinit();
+        for (cache.layers, 0..) |*state, layer| {
+            if (!config.layerHasRecurrentState(layer)) continue;
+            const pair = (try views(cb, state)) orelse {
+                frame.deinit();
+                made.deinit(cb);
+                return null;
+            };
+            defer for (pair) |view| cb.free(view);
+            try copy(cb, conv[layer][slot].?, pair[0], made.conv_elements);
+            try copy(cb, recurrent[layer][slot].?, pair[1], made.recurrent_elements);
+        }
+        try frame.finish();
+        return made;
+    }
+
+    /// One command frame for every layer's state copies. Unframed, each
+    /// copy is its own submission and waits for it: two per recurrent layer
+    /// when a request's planned steps begin and again when they end.
+    /// `ANTFLY_GPT_PLAIN_RECURRENT_COPY_FRAME=0` restores that.
+    fn copyFrame(cb: *const ComputeBackend) !CopyFrame {
+        if (!platform.env.getenvBoolDefault("ANTFLY_GPT_PLAIN_RECURRENT_COPY_FRAME", true)) return .{ .backend = cb };
+        return CopyFrame.begin(cb);
+    }
+
+    /// Copy the committed state into the sequence's eager state, which
+    /// eager decode and later requests read.
+    pub fn writeBack(self: *const PlainRecurrentState, cb: *const ComputeBackend) !void {
+        const slot = self.committed % 2;
+        var frame = try copyFrame(cb);
+        defer frame.deinit();
+        for (self.cache.layers, self.conv, self.recurrent) |*state, conv, recurrent| {
+            if (conv[0] == null) continue;
+            const pair = (try views(cb, state)) orelse return error.UnsupportedOperation;
+            defer for (pair) |view| cb.free(view);
+            try copy(cb, pair[0], conv[slot].?, self.conv_elements);
+            try copy(cb, pair[1], recurrent[slot].?, self.recurrent_elements);
+        }
+        try frame.finish();
+    }
+
+    fn release(self: *PlainRecurrentState, cb: *const ComputeBackend) void {
+        for (self.conv, self.recurrent) |*conv, *recurrent| for ([_]*[2]?CT{ conv, recurrent }) |slots| for (slots) |*value| {
+            if (value.*) |tensor| cb.free(tensor);
+            value.* = null;
+        };
+    }
+
+    pub fn deinit(self: *PlainRecurrentState, cb: *const ComputeBackend) void {
+        self.release(cb);
+        self.allocator.free(self.conv);
+        self.allocator.free(self.recurrent);
+    }
+};
+
 pub const DecodeContext = struct {
     pub const SelectionQueryCapture = struct {
         pub const Metrics = struct {
@@ -699,6 +1087,17 @@ pub const DecodeContext = struct {
 
     /// Actual caller B for this synchronous decoder invocation only. Never
     /// retained in a model, graph cache, KV cache or prepared numerical program.
+    /// Plain per-layer KV for batch-1 cached decode (`PlainKvCache`).
+    plain_kv: ?*const PlainKvCache = null,
+    /// One plain cache per sequence of a batched step: item b of the batch
+    /// is one query row of sequence b, at that cache's `positions`.
+    plain_kv_batch: ?[]const *const PlainKvCache = null,
+    /// Recurrent layers' state for a step over `plain_kv`.
+    plain_recurrent: ?*const PlainRecurrentState = null,
+    /// How far a plain step's rotary position runs ahead of its cache row:
+    /// Qwen 3.5's M-RoPE text positions after an image, whose three axes
+    /// agree and so rotate as one ordinary position.
+    position_delta: i64 = 0,
     cleanup: @import("../execution/cleanup_context.zig").Context = .{},
 
     /// Set only by a reader whose admission includes retained decode plans.
@@ -726,8 +1125,8 @@ pub const DecodeContext = struct {
     kv_batch: ?[]const KvBatchView = null,
     deepseek_v4_compressed_cache: ?*DeepSeekV4CompressedCache = null,
     moe_runtime: ?*runtime.moe.runtime.MoeRuntime = null,
-    qwen35_linear_cache: ?*Qwen35LinearCache = null,
-    qwen35_linear_batch: ?[]const ?*Qwen35LinearCache = null,
+    recurrent_state_cache: ?*RecurrentStateCache = null,
+    qwen35_linear_batch: ?[]const ?*RecurrentStateCache = null,
     /// Logical page lengths in a physically contiguous [1, sum(lengths)] query.
     /// Attention and recurrent state must split at these boundaries; dense
     /// projections operate on the complete tensor without padding.
@@ -770,6 +1169,263 @@ pub const DecodeContext = struct {
         return batch[0].per_item_query_len != null;
     }
 };
+
+test "GPT plain KV cache steps match full recomputation, eager and through a plan" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvSteps);
+}
+
+fn checkPlainKvSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/decoder.zig");
+    const cfg = fixture.config();
+    const ids = [_]i64{ 1, 0, 0, 1, 1, 0, 1, 1, 0, 0 };
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    for ([_]bool{ false, true }) |planned| {
+        var cache = try PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        defer cache.deinit(&cb);
+        var options = plan_mod.optionsFor(&cb);
+        options.adopt_foreign = true;
+        const plan = if (planned) try plan_mod.PlanCompute.create(a, cb, options) else null;
+        defer if (plan) |p| p.destroy();
+        const forward_cb = if (plan) |p| p.backend() else cb;
+        // A two-token prefill, then one token per step.
+        var position: usize = 0;
+        while (position < ids.len) {
+            const rows: usize = if (position == 0) 2 else 1;
+            const step_ids = ids[position..][0..rows];
+            const ctx = DecodeContext{ .total_sequence_len = position + rows, .query_sequence_len = rows, .kv_sequence_len = position + rows, .plain_kv = &cache };
+            if (plan) |p| p.beginDynamic(plan_mod.key("gpt-step", &.{rows}), &.{ position, position + rows });
+            const logits = try forward(&forward_cb, a, cfg, step_ids, 1, rows, &ctx);
+            defer a.free(logits);
+            if (plan) |p| try p.end();
+            const want = try fixture.eager(cb, cfg, ids[0 .. position + rows]);
+            defer a.free(want);
+            const got = logits[(rows - 1) * cfg.vocab_size ..][0..cfg.vocab_size];
+            for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
+            cache.positions += rows;
+            position += rows;
+        }
+        if (plan) |p| {
+            try std.testing.expect(p.stats.guided_forwards >= 1);
+            std.debug.print("gpt plain kv plan: {d} forwards ({d} guided), {d} segments, {d} nodes, {d} eager calls\n", .{ p.stats.forwards, p.stats.guided_forwards, p.stats.segments, p.stats.nodes, p.stats.eager_calls });
+        }
+    }
+}
+
+test "GPT plain KV caches step several sequences as one batch" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
+}
+
+test "GPT plain KV caches step several sequences as one batch on Metal" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
+}
+
+test "GPT plain KV caches step several sequences as one batch on CUDA" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onCuda(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
+}
+
+fn checkPlainKvBatchSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const fixture = @import("../execution/testing/decoder.zig");
+    const cfg = fixture.config();
+    // Two sequences at different lengths: each prefills alone, then they
+    // step together.
+    const histories = [_][]const i64{ &.{ 1, 0, 0, 1, 1, 0, 1 }, &.{ 0, 1, 1, 0, 0, 1, 1, 0, 1, 0 } };
+    const prompts = [_]usize{ 2, 5 };
+    const kv_width = @as(usize, cfg.effectiveKVHeads()) * @as(usize, cfg.headDim());
+    for ([_]bool{ false, true }) |planned| {
+        var caches: [2]PlainKvCache = undefined;
+        var made: usize = 0;
+        defer for (caches[0..made]) |*cache| cache.deinit(&cb);
+        while (made < caches.len) : (made += 1) caches[made] = try PlainKvCache.init(&cb, a, @intCast(cfg.num_hidden_layers), 16, kv_width);
+        var options = plan_mod.optionsFor(&cb);
+        options.adopt_foreign = true;
+        const plan = if (planned) try plan_mod.PlanCompute.create(a, cb, options) else null;
+        defer if (plan) |p| p.destroy();
+        const forward_cb = if (plan) |p| p.backend() else cb;
+        for (&caches, histories, prompts) |*cache, history, rows| {
+            const ctx = DecodeContext{ .total_sequence_len = rows, .query_sequence_len = rows, .kv_sequence_len = rows, .plain_kv = cache };
+            const logits = try forward(&cb, a, cfg, history[0..rows], 1, rows, &ctx);
+            a.free(logits);
+            cache.positions = rows;
+        }
+        const steps = histories[0].len - prompts[0];
+        for (0..steps) |step| {
+            _ = step;
+            var ids: [2]i64 = undefined;
+            const views = [_]*const PlainKvCache{ &caches[0], &caches[1] };
+            for (&ids, histories, &caches) |*id, history, *cache| id.* = history[cache.positions];
+            const ctx = DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = &views };
+            // Mirrors `PlannedBatch.forward`'s own retry: a CUDA frame can
+            // decline mid-capture (a per-item rope launch uploads positions
+            // from the host, which a captured graph refuses) and the plan
+            // replays the step unframed. Without this retry the step sees
+            // only the synthetic `PlanDiverged` the decline raises.
+            const logits = logits: while (true) {
+                if (plan) |p| p.beginDynamic(plan_mod.key("gpt-batch-step", &.{2}), &.{ caches[0].positions, caches[1].positions });
+                const out = forward(&forward_cb, a, cfg, &ids, 2, 1, &ctx) catch |err| {
+                    const p = plan orelse return err;
+                    p.abandon();
+                    if (p.takeFrameDeclined()) continue;
+                    return err;
+                };
+                if (plan) |p| p.end() catch |err| {
+                    a.free(out);
+                    p.abandon();
+                    if (p.takeFrameDeclined()) continue;
+                    return err;
+                };
+                break :logits out;
+            };
+            defer a.free(logits);
+            for (histories, &caches, 0..) |history, *cache, item| {
+                const want = try fixture.eager(cb, cfg, history[0 .. cache.positions + 1]);
+                defer a.free(want);
+                const got = logits[item * cfg.vocab_size ..][0..cfg.vocab_size];
+                for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
+                cache.positions += 1;
+            }
+        }
+        if (plan) |p| try std.testing.expect(p.stats.guided_forwards >= 1);
+    }
+}
+
+fn populateHeadNorm(store: *native_compute_mod.WeightStore) !void {
+    try @import("../ops/media_residency_test.zig").putWeight(store, "head_norm", &.{128}, null);
+}
+
+/// The query norm of one token row as the model writes it: split the row
+/// into heads, normalize each, join them, rotate.
+fn headNormRopeRow(cb: *const ComputeBackend, a: std.mem.Allocator, row: []const f32, heads: usize, head_dim: usize, position: usize) ![]f32 {
+    const input = try cb.fromFloat32Shape(row, &.{ 1, @intCast(heads * head_dim) });
+    defer cb.free(input);
+    const weight = try cb.getWeight("head_norm");
+    defer cb.free(weight);
+    // The intermediates are released before the readback, as the model does:
+    // a result the caller still holds cannot be folded into a fused kernel.
+    const rotated = rotated: {
+        const split = (try cb.reshape2d(input, heads, head_dim)) orelse return error.ReshapeFailed;
+        defer cb.free(split);
+        const normed = try cb.rmsNorm(split, weight, head_dim, 1e-6);
+        defer cb.free(normed);
+        const joined = (try cb.cloneTensorShape(normed, &.{ 1, @intCast(heads * head_dim) })) orelse return error.ReshapeFailed;
+        defer cb.free(joined);
+        break :rotated try cb.rope(joined, 1, head_dim, head_dim, 1_000_000, 1, position, false);
+    };
+    defer cb.free(rotated);
+    return cb.toFloat32(rotated, a);
+}
+
+fn checkHeadNormRopeRewrite(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const plan_mod = @import("../plan/root.zig");
+    const heads = 6;
+    const head_dim = 128;
+    var row: [heads * head_dim]f32 = undefined;
+    for (&row, 0..) |*value, i| value.* = (@as(f32, @floatFromInt((i * 37 + 11) % 101)) - 50) * 0.02;
+    const plan = try plan_mod.PlanCompute.create(a, cb, plan_mod.optionsFor(&cb));
+    defer plan.destroy();
+    const planned = plan.backend();
+    for ([_]usize{ 0, 1, 7, 300, 4100 }, 0..) |position, step| {
+        const want = try headNormRopeRow(&cb, a, &row, heads, head_dim, position);
+        defer a.free(want);
+        const rewritten = plan.stats.rewritten_nodes;
+        plan.beginDynamic(plan_mod.key("head-norm-rope", &.{1}), &.{position});
+        const got = try headNormRopeRow(&planned, a, &row, heads, head_dim, position);
+        defer a.free(got);
+        try plan.end();
+        for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 2e-5);
+        // The first step asks the optional entries; every later one records
+        // the four nodes and runs them as one.
+        if (step != 0) try std.testing.expectEqual(rewritten + 4, plan.stats.rewritten_nodes);
+    }
+}
+
+fn checkHeadNormRopeRewriteOnDevice(cb: ComputeBackend, reference: ComputeBackend) !void {
+    // The model's row comes from a device projection; a host row would have
+    // the backend decline the join before the plan ever records it.
+    const metal: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    metal.upload_f32_inputs = true;
+    try checkHeadNormRopeRewrite(cb, reference);
+}
+
+test "GPT head norm and RoPE of one row run as the fused kernel through a Metal plan" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(populateHeadNorm, checkHeadNormRopeRewriteOnDevice);
+}
+
+/// Qwen 3.5 adds an offset to its head norm weights, so every decode step
+/// hands the fused kernel a host weight with a new identity. The backend
+/// keeps one device copy per distinct set of values; a weight with other
+/// values gets its own copy rather than the first one's.
+fn checkHeadNormRopeKeepsHostWeight(cb: ComputeBackend, reference: ComputeBackend) !void {
+    const a = std.testing.allocator;
+    const metal: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    metal.frame_parallel_row_kernels = true;
+    const heads = 6;
+    const head_dim = 128;
+    var row: [heads * head_dim]f32 = undefined;
+    for (&row, 0..) |*value, i| value.* = (@as(f32, @floatFromInt((i * 37 + 11) % 101)) - 50) * 0.02;
+    const before = metal.host_norm_weight_device_cache.count();
+    for ([_]f32{ 1.0, 0.25 }, 1..) |offset, distinct| {
+        var values: [head_dim]f32 = undefined;
+        for (&values, 0..) |*value, i| value.* = offset + @as(f32, @floatFromInt(i % 13)) * 0.03125;
+        for ([_]usize{ 0, 1, 7, 300 }) |position| {
+            const want = want: {
+                const input = try reference.fromFloat32Shape(&row, &.{ heads, head_dim });
+                defer reference.free(input);
+                const weight = try reference.fromFloat32Shape(&values, &.{head_dim});
+                defer reference.free(weight);
+                const normed = try reference.rmsNorm(input, weight, head_dim, 1e-6);
+                defer reference.free(normed);
+                const flat = try reference.toFloat32(normed, a);
+                defer a.free(flat);
+                const joined = try reference.fromFloat32Shape(flat, &.{ 1, heads * head_dim });
+                defer reference.free(joined);
+                const rotated = try reference.rope(joined, 1, head_dim, head_dim, 1_000_000, 1, position, false);
+                defer reference.free(rotated);
+                break :want try reference.toFloat32(rotated, a);
+            };
+            defer a.free(want);
+            // The weight stays on the host, as the model's adjusted weight
+            // does; the row comes from a device projection.
+            metal.upload_f32_inputs = false;
+            const weight = try cb.fromFloat32Shape(&values, &.{head_dim});
+            defer cb.free(weight);
+            metal.upload_f32_inputs = true;
+            const input = try cb.fromFloat32Shape(&row, &.{ 1, heads * head_dim });
+            defer cb.free(input);
+            const rotated = (try cb.rmsNormHeadsRope(input, weight, 1, heads * head_dim, head_dim, head_dim, 1e-6, 1_000_000, 1, position, 1, false, 1)) orelse return error.TestUnexpectedResult;
+            defer cb.free(rotated);
+            const got = try cb.toFloat32(rotated, a);
+            defer a.free(got);
+            // The fused kernel sums a head's squares in another order than
+            // the host norm.
+            for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
+            if (!platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_HOST_NORM_WEIGHT_DEVICE_CACHE", false))
+                try std.testing.expectEqual(before + distinct, metal.host_norm_weight_device_cache.count());
+        }
+    }
+}
+
+test "GPT head norm keeps one device copy of a host weight rebuilt every step on Metal" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(populateHeadNorm, checkHeadNormRopeKeepsHostWeight);
+}
+
+test "GPT head norm and RoPE of one row run as the fused kernel through a CUDA plan" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onCuda(populateHeadNorm, checkHeadNormRopeRewrite);
+}
 
 test "Gemma4LayerSpecCache matches only exact spec shape" {
     var layers: [35]backend_contracts.DecoderRuntimeLayerSpec = undefined;
@@ -885,7 +1541,7 @@ pub fn forwardHiddenOnly(
         effective_decode_context != null and effective_decode_context.?.attention_mode == .paged_prefill and
         effective_decode_context.?.kv_batch == null and effective_decode_context.?.selection_query_capture == null and
         effective_decode_context.?.packed_terminal_rows == null and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL", a4b_feature_flags.resident_decode_request and query_seq_len == 896))
+        platform.env.getenvBoolDefault("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL", resident_experts.resident_decode_request and query_seq_len == 896))
     blk: {
         cache_context = effective_decode_context.?.*;
         cache_context.discard_a4b_prefill_tail = true;
@@ -1164,6 +1820,39 @@ pub fn forwardGreedyLastTokenFromTokenTensor(
     defer if (ple_vectors) |pv| cb.free(pv);
 
     return try forwardGreedyLastTokenTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors);
+}
+
+/// The previous token of a greedy decode step: a host id, or the device
+/// token tensor the previous step chose.
+pub const StepInput = union(enum) { id: i64, tensor: CT };
+
+/// One greedy decode step (batch 1, one query row) that leaves its token on
+/// the device, where the next step's embedding reads it, so no host read
+/// sits between steps. Null when the backend has no device argmax.
+pub fn forwardGreedyTokenTensor(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input: StepInput,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+) !?CT {
+    const logits = switch (input) {
+        .id => |id| try forwardLogitsTensor(cb, allocator, config, &[_]i64{id}, 1, seq_len, decode_context),
+        .tensor => |token| logits: {
+            const embed_w = try getEmbeddingWeight(cb, config);
+            defer cb.free(embed_w);
+            const hidden = (try lookupScaledTokenEmbeddingsTensor(cb, allocator, config, embed_w, token, 1, config.hidden_size)) orelse return null;
+            const ple_vectors = computePleVectorsFromTokenTensor(cb, allocator, config, token, hidden, 1) catch |err| {
+                cb.free(hidden);
+                return err;
+            };
+            defer if (ple_vectors) |pv| cb.free(pv);
+            break :logits (try forwardLogitsTensorFromEmbeddings(cb, allocator, config, hidden, 1, seq_len, decode_context, ple_vectors)).logits;
+        },
+    };
+    defer cb.free(logits);
+    return cb.argmaxTokenTensor(logits, config.vocab_size, config.suppressTokenIds());
 }
 
 pub fn forwardGreedyLastTokenTensorOnlyFromTokenTensor(
@@ -2349,10 +3038,11 @@ fn forwardFinalHiddenTensorFromEmbeddingsWithReplayLabel(
     replay_label: []const u8,
 ) !HiddenTensorResult {
     // Recurrent history needs capture-aware argument patching and lifetime
-    // tracking. This candidate explicitly declines CUDA replay until qualified.
-    if (cb.kind() == .cuda and config.family == .qwen3_5 and config.qwen35_has_linear_attention)
-        return forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden_input, batch, seq_len, decode_context, ple_vectors);
-    if (!cudaCaptureFinalHiddenProbeEnabled(cb, batch, seq_len, decode_context)) {
+    // tracking, so a linear-attention model declines the capture until that
+    // is qualified.
+    if ((config.family == .qwen3_5 and config.qwen35_has_linear_attention) or
+        !cudaCaptureFinalHiddenProbeEnabled(cb, batch, seq_len, decode_context))
+    {
         return forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden_input, batch, seq_len, decode_context, ple_vectors);
     }
 
@@ -3483,6 +4173,21 @@ pub fn forwardFinalHiddenWithSharedKvOutput(
     return forwardFinalHiddenWithSharedKvOutputAndFinalNorm(cb, allocator, config, hidden_input, provided_overrides, batch, seq_len, provided_decode_context, ple_vectors, pre_norm_out, trace_sink, output, true);
 }
 
+/// Layers one Metal prefill frame carries for a chunk of `rows` tokens: the
+/// whole stack up to the qualified 896-row chunk, then fewer in proportion.
+fn prefillStackFrameLayers(layers: usize, rows: usize) usize {
+    const qualified_rows: usize = 896;
+    if (rows <= qualified_rows) return layers;
+    return @max(1, layers * qualified_rows / rows);
+}
+
+test "Metal prefill stack frames shrink with chunks above the qualified rows" {
+    try std.testing.expectEqual(@as(usize, 30), prefillStackFrameLayers(30, 19));
+    try std.testing.expectEqual(@as(usize, 30), prefillStackFrameLayers(30, 896));
+    try std.testing.expectEqual(@as(usize, 15), prefillStackFrameLayers(30, 1792));
+    try std.testing.expectEqual(@as(usize, 1), prefillStackFrameLayers(30, 100_000));
+}
+
 pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -3498,6 +4203,8 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     output: SharedKvPrefillOutput,
     final_norm: bool,
 ) anyerror!HiddenTensorResult {
+    const env_scope = ForwardEnvScope.enter();
+    defer env_scope.exit();
     var hidden = hidden_input;
     var owns_hidden = true;
     errdefer if (owns_hidden) cb.free(hidden);
@@ -3511,7 +4218,8 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     var forward_kv: ?@import("../execution/forward_kv_reuse.zig").Scope = null;
     defer if (forward_kv) |*scope| scope.deinit();
     var complete_context = if (provided_decode_context) |context| context.* else DecodeContext{ .total_sequence_len = seq_len, .query_sequence_len = seq_len, .kv_sequence_len = seq_len };
-    if (config.num_kv_shared_layers != 0 and !disableSharedKvDebug() and complete_context.attention_mode == .full_recompute and complete_context.forward_kv_reuse == null) {
+    // A plain cache reads a shared layer's rows from its donor's view.
+    if (config.num_kv_shared_layers != 0 and !disableSharedKvDebug() and complete_context.attention_mode == .full_recompute and complete_context.forward_kv_reuse == null and complete_context.plain_kv == null and complete_context.plain_kv_batch == null) {
         const ownership = decoderOverridesWithCleanup(provided_overrides, provided_decode_context);
         forward_kv = try @import("../execution/forward_kv_reuse.zig").Scope.init(allocator, cb, config.num_hidden_layers, ownership.cleanup);
         complete_context.forward_kv_reuse = forward_kv.?.context();
@@ -3618,27 +4326,46 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // A4B keeps one frame across the stack so routing misses can be
     // resolved from a checkpoint after the terminal wait.
     const Submission = @import("../execution/submission.zig").Scope;
+    // A planned step's frames belong to the plan, and its routes never miss
+    // (they stay on the device), so it takes neither the frame nor a checkpoint.
     const frame_needed = cb.kind() == .metal and isDecodeStep(decode_context) and
+        decode_context.?.plain_kv == null and decode_context.?.plain_kv_batch == null and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
-        !getenvBool("ANTFLY_METAL_DISABLE_A4B_LAYER_FRAME") and
-        !getenvBool("ANTFLY_METAL_DISABLE_A4B_FORWARD_FRAME");
+        !@import("../util/resident_experts.zig").scheduleOff("layer_frame") and
+        !@import("../util/resident_experts.zig").scheduleOff("forward_frame");
     const a4b_metal_prefill = cb.kind() == .metal and batch == 1 and trace_sink == null and
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
-        gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
-        !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
+        gemma4_runtime.isQualifiedA4bArchitecture(config) and resident_experts.fastPathFor(config.resident_experts) and
+        !@import("../util/resident_experts.zig").scheduleOff("prefill_layer_frame");
     const prefill_frame_layers: usize = if (a4b_metal_prefill) blk: {
         // These resident prompt chunks fit one command frame on the qualified M4 Max.
-        const resident_chunk = a4b_feature_flags.resident_decode_request and
+        const resident_chunk = resident_experts.resident_decode_request and
             decode_context.?.kv_batch == null and decode_context.?.selection_query_capture == null and
             (query_seq_len == 870 or query_seq_len == 896 or query_seq_len == 166);
-        const large_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES", resident_chunk);
+        // Every other single-sequence chunk also takes the stack in one frame:
+        // a frame per layer costs a wait and a synchronous hidden-state copy
+        // per layer with the device idle through both, which is most of a
+        // short prompt's prefill. Chunks above the qualified 896 rows take
+        // proportionally fewer layers per frame, so a frame's device time
+        // does not grow with the chunk.
+        const stack_chunk = !resident_chunk and decode_context.?.kv_batch == null and
+            decode_context.?.selection_query_capture == null and
+            !@import("../util/resident_experts.zig").scheduleOff("prefill_stack_frame");
+        const large_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES", resident_chunk or stack_chunk);
         const limit: usize = if (large_frames) @max(8, config.num_hidden_layers) else 8;
         const default_layers: usize = if (platform.env.getenv("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS") != null)
             if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1
-        else if (large_frames and resident_chunk) config.num_hidden_layers else 1;
+        else if (large_frames and resident_chunk)
+            config.num_hidden_layers
+        else if (large_frames and stack_chunk)
+            prefillStackFrameLayers(config.num_hidden_layers, query_seq_len)
+        else
+            1;
         break :blk std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse default_layers, 1, limit);
     } else 1;
     const group_prefill_layers = prefill_frame_layers > 1;
+    const stream_prefill_layers = group_prefill_layers and
+        !@import("../util/resident_experts.zig").scheduleOff("prefill_stream_layers");
     if (trace_cpu) metalPrefillTimestamp("frame_begin", trace_rows);
     var a4b_frame: Submission = if (frame_needed or group_prefill_layers) try Submission.begin(cb) else .{ .backend = cb };
     defer a4b_frame.deinit();
@@ -3686,6 +4413,15 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             metal_compute_mod.MetalCompute.lightOnPreparedStreamReady(cb, config, batch)) layers else 0;
     } else 0;
     const stream_chunks = prefill_stream_layers != 0 or (if (comptime build_options.enable_metal) metal_compute_mod.MetalCompute.lightOnStreamChunksEnabled(cb) else false);
+    // A Qwen3.5 prompt that is one frame used to reach the device only after
+    // the host had encoded every layer of it: about 15 ms of a 0.8B page
+    // prompt with the device idle. Each layer's commands now go to the device
+    // when the layer is encoded; the frame, its storage and its one wait are
+    // unchanged. `ANTFLY_METAL_DISABLE_QWEN35_PREFILL_STREAM_LAYERS=1`
+    // commits the frame whole again.
+    const qwen_prefill_stream_layers = qwen_frame.owns and stream_first_layers == 0 and cb.kind() == .metal and
+        qwen35_forward_frame and !isDecodeStep(decode_context) and trace_sink == null and
+        !getenvBool("ANTFLY_METAL_DISABLE_QWEN35_PREFILL_STREAM_LAYERS");
     if (comptime build_options.enable_metal) metal_compute_mod.MetalCompute.setLightOnExpectedStreamFrames(cb, @intCast(lightOnStreamFrameCount(config.num_hidden_layers, stream_first_layers, stream_chunks)));
     // At most one submitted prefix and one active suffix exist. Drain the
     // submitted prefix on every exit before releasing any borrowed context.
@@ -3793,7 +4529,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             layer,
             layer_context,
             layer_ple,
-            effective_overrides,
+            &effective_overrides,
             layer0_attn_norm_pending,
             layer0_fused_qkv_pending,
             layer0_q_pending,
@@ -3874,7 +4610,13 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             deferred_a4b_hidden_frees.clearRetainingCapacity();
             try cb.checkExecutionControl();
             a4b_frame = try Submission.beginDecoder(cb, .prefill, false, false);
+        } else if (group_prefill_layers and a4b_frame.owns and stream_prefill_layers and layer + 1 < config.num_hidden_layers) {
+            // Hand the device this layer while the host encodes the next:
+            // a stack that is committed whole leaves the device idle for the
+            // encode and the scheduling of all of it.
+            cb.decoderRuntimeStreamFrame();
         }
+        if (qwen_prefill_stream_layers and layer + 1 < config.num_hidden_layers) cb.decoderRuntimeStreamFrame();
         if (lightOnStreamBoundary(layer + 1, config.num_hidden_layers, stream_first_layers, stream_chunks)) {
             try cb.checkExecutionControl();
             // Finish the prior submitted group before promoting this active
@@ -4033,6 +4775,66 @@ pub fn hiddenForward(
     return cb.toFloat32(hidden, allocator);
 }
 
+/// Host F32 hidden states with an optional intermediate-layer tap.
+/// `last_hidden_state` is the output after the final norm, `[batch, seq, H]`.
+/// `tap` is HF `hidden_states[k]`: the residual stream after 0-based decoder
+/// layer `k - 1`, before the final norm, same geometry. Null when no tap was
+/// requested.
+pub const TappedHidden = struct {
+    last_hidden_state: []f32,
+    tap: ?[]f32,
+
+    pub fn deinit(self: *TappedHidden, allocator: std.mem.Allocator) void {
+        allocator.free(self.last_hidden_state);
+        if (self.tap) |values| allocator.free(values);
+        self.* = undefined;
+    }
+};
+
+/// Resident variant of `TappedHidden`: the final hidden stays on the backend,
+/// the tap is already a host F32 copy (taken right after its layer ran).
+pub const TappedResident = struct {
+    hidden: CT,
+    tap: ?[]f32,
+};
+
+/// `hiddenForward` plus HF `hidden_states[tap_layer]` as a second host tensor.
+/// `tap_layer` must be in `1..=num_hidden_layers` (`0`, the embeddings, is not
+/// served); a null tap takes exactly the `hiddenForward` path.
+pub fn hiddenForwardTapped(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input_ids: []const i64,
+    batch: usize,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+    tap_layer: ?usize,
+) !TappedHidden {
+    return hiddenForwardTappedWithLora(cb, allocator, config, input_ids, batch, seq_len, decode_context, tap_layer, null);
+}
+
+/// `hiddenForwardTapped` with optional run-scoped q/v adapters (`EncoderLora`,
+/// one entry per layer). A null adapter set takes exactly the plain path.
+pub fn hiddenForwardTappedWithLora(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input_ids: []const i64,
+    batch: usize,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+    tap_layer: ?usize,
+    lora: ?*const EncoderLora,
+) !TappedHidden {
+    if (lora) |set| if (config.family != .qwen3 or set.layers.len != config.num_hidden_layers) return error.UnsupportedEncoderLora;
+    const resident = try hiddenForwardResidentWithOverridesTapped(cb, allocator, config, input_ids, batch, seq_len, decode_context, .{ .encoder_lora = lora }, tap_layer);
+    defer cb.free(resident.hidden);
+    errdefer if (resident.tap) |values| allocator.free(values);
+    const last_hidden_state = try cb.toFloat32(resident.hidden, allocator);
+    return .{ .last_hidden_state = last_hidden_state, .tap = resident.tap };
+}
+
 pub fn hiddenForwardResident(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -4084,7 +4886,7 @@ fn finishQwenForwardFrame(cb: *const ComputeBackend, track_prefill: bool, frame:
 
 fn lightOnPrefillSplitEligible(config: Config, batch: usize, query: usize, paged_prefill: bool, owns_frame: bool, layers: usize) bool {
     return paged_prefill and owns_frame and batch == 1 and query > 1 and query <= 1024 and
-        config.qwen35_device_only_state and layers >= 1 and layers <= 16 and
+        config.recurrent_device_only_state and layers >= 1 and layers <= 16 and
         layers < config.num_hidden_layers and config.hasQwen35VisionArchitectureContract() and
         ((config.hidden_size == 1024 and config.num_hidden_layers == 24) or
             (config.hidden_size == 2560 and config.num_hidden_layers == 32));
@@ -4094,7 +4896,7 @@ test "LightOnOCR3 prefill streaming preserves prompt and frame eligibility" {
     inline for (.{ "../models/testdata/lightonocr3/config.json", "../models/testdata/lightonocr3/config-4b.json" }) |path| {
         var config = try gpt_config.parseConfig(std.testing.allocator, @embedFile(path));
         try std.testing.expect(!lightOnPrefillSplitEligible(config, 1, 512, true, true, 8));
-        config.qwen35_device_only_state = true;
+        config.recurrent_device_only_state = true;
         for ([_]usize{ 2, 432, 554, 662, 1024 }) |query| {
             for ([_]usize{ 1, 2, 4, 8, 16 }) |layers| {
                 try std.testing.expect(lightOnPrefillSplitEligible(config, 1, query, true, true, layers));
@@ -4824,6 +5626,22 @@ pub fn hiddenForwardResidentWithOverrides(
     decode_context: ?*const DecodeContext,
     provided_overrides: Layer0DecoderOverrides,
 ) !CT {
+    const result = try hiddenForwardResidentWithOverridesTapped(cb, allocator, config, input_ids, batch, seq_len, decode_context, provided_overrides, null);
+    std.debug.assert(result.tap == null);
+    return result.hidden;
+}
+
+pub fn hiddenForwardResidentWithOverridesTapped(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input_ids: []const i64,
+    batch: usize,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+    provided_overrides: Layer0DecoderOverrides,
+    tap_layer: ?usize,
+) !TappedResident {
     const raw_overrides = decoderOverridesWithCleanup(provided_overrides, decode_context);
     try validateDecoderForwardCleanup(cb, raw_overrides.cleanup, decode_context);
     const hidden_size = config.hidden_size;
@@ -4840,7 +5658,7 @@ pub fn hiddenForwardResidentWithOverrides(
     const ple_vectors = try computePleVectors(cb, allocator, config, input_ids, hidden, total);
     defer if (ple_vectors) |pv| freeTensorWithCleanup(cb, pv, raw_overrides.cleanup);
 
-    return hiddenForwardFromEmbeddingsResidentWithOverrides(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors, raw_overrides);
+    return hiddenForwardFromEmbeddingsResidentWithOverridesTapped(cb, allocator, config, hidden, batch, seq_len, decode_context, ple_vectors, raw_overrides, tap_layer);
 }
 
 pub fn hiddenForwardFromEmbeddings(
@@ -4882,6 +5700,28 @@ pub fn hiddenForwardFromEmbeddingsResidentWithOverrides(
     ple_vectors: ?CT,
     provided_overrides: Layer0DecoderOverrides,
 ) !CT {
+    const result = try hiddenForwardFromEmbeddingsResidentWithOverridesTapped(cb, allocator, config, hidden_input, batch, seq_len, decode_context, ple_vectors, provided_overrides, null);
+    std.debug.assert(result.tap == null);
+    return result.hidden;
+}
+
+/// `tap_layer` (HF `hidden_states[k]` index, `1..=num_hidden_layers`) copies
+/// the residual stream to host F32 right after decoder layer `k - 1` ran and
+/// before the final norm. Null performs no extra work and no allocation.
+pub fn hiddenForwardFromEmbeddingsResidentWithOverridesTapped(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    hidden_input: CT,
+    batch: usize,
+    seq_len: usize,
+    decode_context: ?*const DecodeContext,
+    ple_vectors: ?CT,
+    provided_overrides: Layer0DecoderOverrides,
+    tap_layer: ?usize,
+) !TappedResident {
+    const env_scope = ForwardEnvScope.enter();
+    defer env_scope.exit();
     const raw_overrides = decoderOverridesWithCleanup(provided_overrides, decode_context);
     try validateDecoderForwardCleanup(cb, raw_overrides.cleanup, decode_context);
     const hidden_size = config.hidden_size;
@@ -4889,6 +5729,11 @@ pub fn hiddenForwardFromEmbeddingsResidentWithOverrides(
     const total = batch * query_seq_len;
     var hidden = hidden_input;
     errdefer freeTensorWithCleanup(cb, hidden, raw_overrides.cleanup);
+    if (tap_layer) |k| {
+        if (k == 0 or k > config.num_hidden_layers) return error.InvalidHiddenStateTap;
+    }
+    var tap_host: ?[]f32 = null;
+    errdefer if (tap_host) |values| allocator.free(values);
 
     // 2. Position embeddings (absolute only)
     if (config.position_encoding == .absolute) {
@@ -4928,7 +5773,7 @@ pub fn hiddenForwardFromEmbeddingsResidentWithOverrides(
             layer,
             decode_context,
             ple_vectors,
-            raw_overrides,
+            &raw_overrides,
             null,
             null,
             null,
@@ -4955,6 +5800,10 @@ pub fn hiddenForwardFromEmbeddingsResidentWithOverrides(
             freeTensorWithCleanup(cb, hidden, raw_overrides.cleanup);
             hidden = cloned_hidden;
         }
+        if (tap_layer) |k| {
+            // HF hidden_states[k]: output of 0-based layer k-1, pre final norm.
+            if (k == layer + 1) tap_host = try cb.toFloat32(hidden, allocator);
+        }
         if (shouldEvalDecoderLayer(eval_stride, layer, config.num_hidden_layers)) {
             try cb.evalTensor(hidden);
         }
@@ -4975,7 +5824,8 @@ pub fn hiddenForwardFromEmbeddingsResidentWithOverrides(
     if (final_hidden != hidden) freeTensorWithCleanup(cb, hidden, raw_overrides.cleanup);
     hidden = final_hidden;
 
-    return hidden;
+    if (tap_layer != null and tap_host == null) return error.InvalidHiddenStateTap;
+    return .{ .hidden = hidden, .tap = tap_host };
 }
 
 // --- Decoder block ---
@@ -6757,6 +7607,8 @@ pub fn forwardA4bStage(
     end: usize,
     context: *const DecodeContext,
 ) !CT {
+    const env_scope = ForwardEnvScope.enter();
+    defer env_scope.exit();
     var hidden = input;
     errdefer cb.free(hidden);
     if (!gemma4_runtime.isQualifiedA4bArchitecture(config) or config.num_kv_shared_layers != 0 or
@@ -6773,7 +7625,7 @@ pub fn forwardA4bStage(
     defer frame.deinit();
     if (frame.owns) try retained.ensureTotalCapacity(allocator, end - begin);
     for (begin..end) |layer| {
-        const next = try decoderBlock(cb, allocator, config, hidden, 1, context.total_sequence_len, config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer), layer, context, null, .{}, null, null, null, null, null, null);
+        const next = try decoderBlock(cb, allocator, config, hidden, 1, context.total_sequence_len, config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer), layer, context, null, &.{}, null, null, null, null, null, null);
         if (next != hidden) {
             if (frame.owns) retained.appendAssumeCapacity(hidden) else cb.free(hidden);
         }
@@ -6795,7 +7647,7 @@ fn decoderBlock(
     layer: usize,
     decode_context: ?*const DecodeContext,
     ple_vectors: ?CT,
-    raw_overrides: Layer0DecoderOverrides,
+    raw_overrides: *const Layer0DecoderOverrides,
     layer0_attn_norm_override: ?CT,
     layer0_fused_qkv_override: ?CT,
     layer0_q_override: ?CT,
@@ -6812,17 +7664,17 @@ fn decoderBlock(
         if (cb.kind() != .metal) break :regime null;
         const decode = isDecodeStep(decode_context);
         if (decode and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-            !getenvBool("ANTFLY_METAL_DISABLE_A4B_LAYER_FRAME")) break :regime .decode;
+            !@import("../util/resident_experts.zig").scheduleOff("layer_frame")) break :regime .decode;
         if (batch == 1 and decode_context != null and decode_context.?.attention_mode == .paged_prefill and
             decode_context.?.query_sequence_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-            !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
+            !@import("../util/resident_experts.zig").scheduleOff("prefill_layer_frame") and
             (getenvBool("ANTFLY_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
-                a4b_feature_flags.highMemoryFastPathEnabled())) break :regime .prefill;
+                resident_experts.fastPathFor(config.resident_experts))) break :regime .prefill;
         if (config.family == .qwen3_vl) {
             if (decode and qwen3VlMetalDecodeFrameEnabled()) break :regime .decode;
             if (qwen3VlMetalPrefillFastPathEnabled() and
-                decoderOverrideLayerSlot(raw_overrides.attn_q_slots, layer) != null and
-                decoderOverrideLayerSlot(raw_overrides.mlp_down_slots, layer) != null and
+                decoderOverrideLayerSlot(&raw_overrides.attn_q_slots, layer) != null and
+                decoderOverrideLayerSlot(&raw_overrides.mlp_down_slots, layer) != null and
                 decode_context != null and decode_context.?.attention_mode == .paged_prefill and
                 decode_context.?.query_sequence_len > 1) break :regime .prefill;
         }
@@ -6881,7 +7733,7 @@ fn decoderBlockImpl(
     layer: usize,
     decode_context: ?*const DecodeContext,
     ple_vectors: ?CT,
-    raw_overrides: Layer0DecoderOverrides,
+    raw_overrides: *const Layer0DecoderOverrides,
     layer0_attn_norm_override: ?CT,
     layer0_fused_qkv_override: ?CT,
     layer0_q_override: ?CT,
@@ -6909,10 +7761,10 @@ fn decoderBlockImpl(
         } and
             layer0_attn_norm_override == null and layer0_fused_qkv_override == null and layer0_q_override == null and layer0_k_override == null and layer0_v_override == null)
         {
-            var states: [64]*metal_compute_mod.Qwen35LinearState = undefined;
+            var states: [64]*metal_compute_mod.MetalRecurrentState = undefined;
             var count: usize = 0;
             if (batch == 1) {
-                if (decode_context.?.qwen35_linear_cache) |cache| if (cache.layerState(layer)) |state| {
+                if (decode_context.?.recurrent_state_cache) |cache| if (cache.layerState(layer)) |state| {
                     states[0] = &state.device;
                     count = 1;
                 };
@@ -6938,20 +7790,20 @@ fn decoderBlockImpl(
     }
 
     var name_buf: [256]u8 = undefined;
-    var attn_norm_slot = decoderOverrideLayerSlot(raw_overrides.attn_norm_slots, layer);
-    var attn_q_slot = decoderOverrideLayerSlot(raw_overrides.attn_q_slots, layer);
-    var attn_k_slot = decoderOverrideLayerSlot(raw_overrides.attn_k_slots, layer);
-    var attn_v_slot = decoderOverrideLayerSlot(raw_overrides.attn_v_slots, layer);
-    var fused_qkv_linear_slot = decoderOverrideLayerSlot(raw_overrides.fused_qkv_linear_slots, layer);
-    var attn_out_proj_linear_slot = decoderOverrideLayerSlot(raw_overrides.attn_out_proj_linear_slots, layer);
-    var attn_sub_norm_slot = decoderOverrideLayerSlot(raw_overrides.attn_sub_norm_slots, layer);
-    var ffn_norm_slot = decoderOverrideLayerSlot(raw_overrides.ffn_norm_slots, layer);
-    var mlp_fc1_slot = decoderOverrideLayerSlot(raw_overrides.mlp_fc1_slots, layer);
-    var mlp_fc2_slot = decoderOverrideLayerSlot(raw_overrides.mlp_fc2_slots, layer);
-    var mlp_gate_slot = decoderOverrideLayerSlot(raw_overrides.mlp_gate_slots, layer);
-    var mlp_up_slot = decoderOverrideLayerSlot(raw_overrides.mlp_up_slots, layer);
-    var mlp_sub_norm_slot = decoderOverrideLayerSlot(raw_overrides.mlp_sub_norm_slots, layer);
-    var mlp_down_slot = decoderOverrideLayerSlot(raw_overrides.mlp_down_slots, layer);
+    var attn_norm_slot = decoderOverrideLayerSlot(&raw_overrides.attn_norm_slots, layer);
+    var attn_q_slot = decoderOverrideLayerSlot(&raw_overrides.attn_q_slots, layer);
+    var attn_k_slot = decoderOverrideLayerSlot(&raw_overrides.attn_k_slots, layer);
+    var attn_v_slot = decoderOverrideLayerSlot(&raw_overrides.attn_v_slots, layer);
+    var fused_qkv_linear_slot = decoderOverrideLayerSlot(&raw_overrides.fused_qkv_linear_slots, layer);
+    var attn_out_proj_linear_slot = decoderOverrideLayerSlot(&raw_overrides.attn_out_proj_linear_slots, layer);
+    var attn_sub_norm_slot = decoderOverrideLayerSlot(&raw_overrides.attn_sub_norm_slots, layer);
+    var ffn_norm_slot = decoderOverrideLayerSlot(&raw_overrides.ffn_norm_slots, layer);
+    var mlp_fc1_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_fc1_slots, layer);
+    var mlp_fc2_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_fc2_slots, layer);
+    var mlp_gate_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_gate_slots, layer);
+    var mlp_up_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_up_slots, layer);
+    var mlp_sub_norm_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_sub_norm_slots, layer);
+    var mlp_down_slot = decoderOverrideLayerSlot(&raw_overrides.mlp_down_slots, layer);
     if (disablePreparedDecoderSlotsDebug()) {
         attn_norm_slot = null;
         attn_q_slot = null;
@@ -7214,7 +8066,7 @@ fn decoderBlockImpl(
         prepared_rope: bool = false,
         gate_sigmoid: bool = false,
     };
-    const projected: AttentionProjectionSet = if (fused_qkv_override_active) blk: {
+    var projected: AttentionProjectionSet = if (fused_qkv_override_active) blk: {
         const fused_qkv = layer0_fused_qkv_override.?;
         defer freeTensorWithCleanup(cb, fused_qkv, raw_overrides.cleanup);
         const q = try cb.sliceLastDim(fused_qkv, 0, q_dim);
@@ -7294,7 +8146,7 @@ fn decoderBlockImpl(
             try attnProject(cb, allocator, config, normed, total, hidden_size, @intCast(q_projection_dim), layer, "q", &name_buf);
         var q_projected_owned = true;
         defer if (q_projected_owned) freeTensorWithCleanup(cb, q_projected, raw_overrides.cleanup);
-        const separate_kv_prefill = cb.kind() == .metal and a4b_feature_flags.resident_decode_request and
+        const separate_kv_prefill = cb.kind() == .metal and resident_experts.resident_decode_request and
             total > 1 and hidden_size == 2816 and num_kv_heads * head_dim == 2048 and
             (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_SEPARATE_KV") or
                 (total == 870 and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_F32_KV")));
@@ -7383,6 +8235,20 @@ fn decoderBlockImpl(
         };
         break :blk .{ .q = q, .q_gate = q_gate, .k = k, .v_omitted = v_omitted_local, .v = v_local };
     };
+    if (raw_overrides.encoder_lora) |lora| {
+        errdefer {
+            cb.free(projected.q);
+            if (projected.q_gate) |gate| cb.free(gate);
+            cb.free(projected.k);
+            if (!projected.v_omitted) cb.free(projected.v);
+        }
+        // Adapters act on raw dense Qwen3 projections only: no fused, gated,
+        // shared or pre-roped route may silently skip them.
+        if (config.family != .qwen3 or shares_kv or fused_qkv_override_active or fused_qkv_linear_slot_active or split_qkv_override_active or
+            projected.prepared_rope or projected.q_gate != null or projected.v_omitted) return error.UnsupportedEncoderLora;
+        projected.q = try lora.adapt(cb, layer, .q, normed, projected.q, total, hidden_size, q_dim);
+        projected.v = try lora.adapt(cb, layer, .v, normed, projected.v, total, hidden_size, kv_dim);
+    }
     const Q = projected.q;
     const K = projected.k;
     const V = projected.v;
@@ -7403,7 +8269,7 @@ fn decoderBlockImpl(
         const metal = @import("../ops/metal/families/gemma4.zig");
         if (!metal.prefillSplitHeadsAvailable(cb) or debugTensorStatsEnabled() or debugLastRowEnabled() or shouldDumpGatedLayer(layer) or
             getenvBool("ANTFLY_METAL_DISABLE_PAGED_SLOT_ATTENTION") or getenvBool("ANTFLY_METAL_DISABLE_RUNTIME_ATTENTION_F32") or
-            getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED") or getenvBool("ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION")) break :fused null;
+            getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED") or @import("../util/resident_experts.zig").scheduleOff("head_norm_rope_fusion")) break :fused null;
         var weights: [2]CT = undefined;
         var count: usize = 0;
         defer for (weights[0..count]) |weight| cb.free(weight);
@@ -8273,7 +9139,7 @@ pub fn debugDecoderBlockNoOverrides(
         layer,
         decode_context,
         ple_vectors,
-        .{},
+        &.{},
         null,
         null,
         null,
@@ -8671,25 +9537,63 @@ fn shouldScaleGemma4QBeforeAttention(config: Config, qk_already_roped: bool) boo
     return true;
 }
 
-fn getenvBool(comptime name: [*:0]const u8) bool {
-    if (comptime is_freestanding) return false;
-    return platform.env.getenvBool(name);
+/// The switches below are debugging aids that a forward consults for every
+/// layer, several times each. Inside a forward each name is read from the
+/// process environment once. Outside one every read is live, so a caller that
+/// changes the environment between forwards sees the change.
+const ForwardEnvScope = struct {
+    outer: u32,
+
+    threadlocal var active: u32 = 0;
+    threadlocal var last: u32 = 0;
+
+    fn enter() ForwardEnvScope {
+        if (comptime is_freestanding) return .{ .outer = 0 };
+        const outer = active;
+        if (outer == 0) {
+            last = if (last == std.math.maxInt(u32)) 1 else last + 1;
+            active = last;
+        }
+        return .{ .outer = outer };
+    }
+
+    fn exit(self: ForwardEnvScope) void {
+        if (comptime is_freestanding) return;
+        active = self.outer;
+    }
+};
+
+fn ForwardEnvSlot(comptime name: [*:0]const u8, comptime T: type) type {
+    return struct {
+        const env_name = name;
+        threadlocal var scope: u32 = 0;
+        threadlocal var value: T = undefined;
+    };
 }
 
-fn a4bHighMemoryFeatureEnabled(
-    comptime enable_name: [*:0]const u8,
-    comptime disable_name: [*:0]const u8,
-) bool {
-    return a4b_feature_flags.highMemoryFeatureEnabled(enable_name, disable_name);
+fn forwardEnv(comptime name: [*:0]const u8, comptime T: type, comptime read: fn ([*:0]const u8) T) T {
+    const scope = ForwardEnvScope.active;
+    if (scope == 0) return read(name);
+    const Slot = ForwardEnvSlot(name, T);
+    if (Slot.scope != scope) {
+        Slot.value = read(name);
+        Slot.scope = scope;
+    }
+    return Slot.value;
+}
+
+fn getenvBool(comptime name: [*:0]const u8) bool {
+    if (comptime is_freestanding) return false;
+    return forwardEnv(name, bool, platform.env.getenvBool);
 }
 
 fn a4bParallelFfnFusionEnabled(
     cb: *const ComputeBackend,
-    comptime metal_enable_name: [*:0]const u8,
-    comptime metal_disable_name: [*:0]const u8,
+    config: Config,
+    comptime property: []const u8,
 ) bool {
     return switch (cb.kind()) {
-        .metal => a4bHighMemoryFeatureEnabled(metal_enable_name, metal_disable_name),
+        .metal => resident_experts.featureFor(config.resident_experts, property),
         .cuda => true,
         else => false,
     };
@@ -8697,12 +9601,19 @@ fn a4bParallelFfnFusionEnabled(
 
 fn getenvUsize(comptime name: [*:0]const u8) ?usize {
     if (comptime is_freestanding) return null;
-    return platform.env.getenvUsize(name);
+    return forwardEnv(name, ?usize, platform.env.getenvUsize);
 }
 
 fn isDecodeStep(decode_context: ?*const DecodeContext) bool {
     const dc = decode_context orelse return false;
+    // A row-batched plain-KV step (`plain_kv_batch`) carries each sequence's
+    // real length in its own cache, not in `kv_sequence_len`/
+    // `total_sequence_len` (those stay 1, one query row per sequence): it is
+    // still a decode step and must take the same one-planned-frame path as
+    // a single plain-KV decode, or the mid-stack eval-stride fallback below
+    // mistakes it for prefill and splits it into per-layer-group segments.
     return dc.attention_mode == .paged_decode or
+        dc.plain_kv_batch != null or
         (dc.query_sequence_len == 1 and dc.kv_sequence_len > dc.query_sequence_len);
 }
 
@@ -8771,7 +9682,10 @@ fn applyQwen3VlDeepstack(
 
 fn decoderLayerEvalStride(config: Config, decode_context: ?*const DecodeContext) usize {
     if (isDecodeStep(decode_context)) {
-        if (config.usesMoe()) {
+        // A plain-KV step (single or row-batched) routes experts on the
+        // device and runs as one planned frame; evaluating mid-step would
+        // split it into submit-and-wait pieces.
+        if (config.usesMoe() and decode_context.?.plain_kv == null and decode_context.?.plain_kv_batch == null) {
             const stride = getenvUsize("ANTFLY_MOE_DECODE_EVAL_STRIDE") orelse default_moe_decode_eval_stride;
             return @max(@as(usize, 1), stride);
         }
@@ -8784,6 +9698,45 @@ fn decoderLayerEvalStride(config: Config, decode_context: ?*const DecodeContext)
 fn shouldEvalDecoderLayer(eval_stride: usize, layer: usize, num_hidden_layers: usize) bool {
     if (eval_stride == 0) return false;
     return layer % eval_stride == eval_stride - 1 or layer == num_hidden_layers - 1;
+}
+
+test "a row-batched plain-KV decode step is recognized as decode, same as a single plain-KV step" {
+    const fixture = @import("../execution/testing/decoder.zig");
+    const dense_cfg = fixture.config();
+    try std.testing.expect(!dense_cfg.usesMoe());
+    var moe_cfg = dense_cfg;
+    moe_cfg.num_local_experts = 8;
+    moe_cfg.num_experts_per_tok = 2;
+    try std.testing.expect(moe_cfg.usesMoe());
+
+    var cache: PlainKvCache = undefined;
+    const solo = DecodeContext{ .total_sequence_len = 5, .query_sequence_len = 1, .kv_sequence_len = 5, .plain_kv = &cache };
+    const views = [_]*const PlainKvCache{&cache};
+    // Mirrors `PlannedBatch.forward`/`checkPlainKvBatchSteps`: the batch's
+    // scalar lengths stay 1 (one query row per sequence); each sequence's
+    // real length lives in its own cache, not here.
+    const batched = DecodeContext{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1, .plain_kv_batch = &views };
+
+    try std.testing.expect(isDecodeStep(&solo));
+    try std.testing.expect(isDecodeStep(&batched));
+
+    // Dense: both stay unbounded (eval_stride 0) so a guided decode step
+    // keeps the whole stack lazy and stays one plan segment.
+    try std.testing.expectEqual(@as(usize, 0), decoderLayerEvalStride(dense_cfg, &solo));
+    try std.testing.expectEqual(@as(usize, 0), decoderLayerEvalStride(dense_cfg, &batched));
+
+    // MoE: both take the same bounded mid-stack eval stride, since expert
+    // routing on a plain-KV step (solo or row-batched) stays on the device
+    // either way.
+    try std.testing.expectEqual(
+        decoderLayerEvalStride(moe_cfg, &solo),
+        decoderLayerEvalStride(moe_cfg, &batched),
+    );
+
+    // A step with no plain-KV cache at all (ordinary prefill/non-decode)
+    // keeps the old "not yet known to be one planned frame" fallback.
+    const prefill = DecodeContext{ .total_sequence_len = 8, .query_sequence_len = 8, .kv_sequence_len = 8 };
+    try std.testing.expect(!isDecodeStep(&prefill));
 }
 
 fn disableSlidingAttentionDebug() bool {
@@ -9453,12 +10406,12 @@ fn qwen35LinearAttentionWithResidual(
                 if (batch == 1) {
                     if (getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) break :core null;
                     const dc = decode_context orelse break :core null;
-                    const cache = dc.qwen35_linear_cache orelse break :core null;
+                    const cache = dc.recurrent_state_cache orelse break :core null;
                     const state = cache.layerState(layer) orelse break :core null;
                     break :core try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, &state.device, request);
                 }
                 if (batch > 16 or !metal_compute_mod.MetalCompute.lightOnDirectCoreOutputEnabled(cb)) break :core null;
-                var states: [16]*metal_compute_mod.Qwen35LinearState = undefined;
+                var states: [16]*metal_compute_mod.MetalRecurrentState = undefined;
                 for (decode_context.?.qwen35_linear_batch.?, 0..) |cache, row| {
                     const state = cache.?.layerState(layer) orelse break :core null;
                     states[row] = &state.device;
@@ -9487,8 +10440,42 @@ fn qwen35LinearAttentionWithResidual(
     const norm_w = try getModelWeight(cb, config, norm_w_name);
     defer cb.free(norm_w);
 
+    if (decode_context) |dc| if (dc.plain_kv != null or dc.plain_kv_batch != null) {
+        // A planned step's state lives in `plain_recurrent`, never the eager cache.
+        const plain = dc.plain_recurrent orelse return error.UnsupportedPlainKvAttention;
+        if (packed_lengths != null or batch != 1 or total != 1 or layer >= plain.conv.len) return error.UnsupportedPlainKvAttention;
+        // The step at row `p` reads slot `p % 2` (`PlainRecurrentState`).
+        const parity = (dc.total_sequence_len - 1) % 2;
+        const core = (try cb.gatedDeltaStep(&.{
+            .mixed = mixed,
+            .z = z,
+            .beta = beta_proj,
+            .a = a_proj,
+            .conv_weight = conv_w,
+            .a_log = a_log_w,
+            .dt_bias = dt_bias_w,
+            .norm_weight = norm_w,
+            .conv_in = plain.conv[layer][parity] orelse return error.UnsupportedPlainKvAttention,
+            .conv_out = plain.conv[layer][1 - parity] orelse return error.UnsupportedPlainKvAttention,
+            .recurrent_in = plain.recurrent[layer][parity] orelse return error.UnsupportedPlainKvAttention,
+            .recurrent_out = plain.recurrent[layer][1 - parity] orelse return error.UnsupportedPlainKvAttention,
+            .rows = total,
+            .key_heads = key_heads,
+            .value_heads = value_heads,
+            .key_head_dim = key_head_dim,
+            .value_head_dim = value_head_dim,
+            .kernel = config.qwen35_linear_conv_kernel_dim,
+            .eps = config.norm_eps,
+        })) orelse return error.UnsupportedPlainKvAttention;
+        defer cb.free(core);
+        const out_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.out_proj.weight", .{layer}) catch return error.NameTooLong;
+        const out_weight = try getModelWeight(cb, config, out_name);
+        defer cb.free(out_weight);
+        return qwen35OutputProjection(cb, core, out_weight, residual, total, value_dim, hidden_size);
+    };
+
     if (comptime build_options.enable_cuda) {
-        if (packed_lengths == null and seq_len > 1 and batch > 1 and batch <= 16 and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_PREFIX") and cb.kind() == .cuda and config.qwen35_device_only_state) {
+        if (packed_lengths == null and seq_len > 1 and batch > 1 and batch <= 16 and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_PREFIX") and cb.kind() == .cuda and config.recurrent_device_only_state) {
             var states: [16]*@import("../ops/cuda/gated_delta.zig").State = undefined;
             var count: usize = 0;
             if (decode_context) |dc| if (dc.qwen35_linear_batch) |caches| {
@@ -9527,7 +10514,7 @@ fn qwen35LinearAttentionWithResidual(
         }
     }
     if (comptime build_options.enable_cuda) {
-        if (packed_lengths == null and seq_len == 1 and batch > 1 and batch <= 64 and cb.kind() == .cuda and config.qwen35_device_only_state) {
+        if (packed_lengths == null and seq_len == 1 and batch > 1 and batch <= 64 and cb.kind() == .cuda and config.recurrent_device_only_state) {
             var states: [64]*@import("../ops/cuda/gated_delta.zig").State = undefined;
             var count: usize = 0;
             if (decode_context) |dc| if (dc.qwen35_linear_batch) |caches| {
@@ -9572,7 +10559,7 @@ fn qwen35LinearAttentionWithResidual(
         return qwen35OutputProjection(cb, core, out_weight, residual, total, value_dim, hidden_size);
     }
     if (packed_lengths == null and batch == 1) {
-        const state = if (decode_context) |dc| if (dc.qwen35_linear_cache) |cache| cache.layerState(layer) else null else null;
+        const state = if (decode_context) |dc| if (dc.recurrent_state_cache) |cache| cache.layerState(layer) else null else null;
         const core = try qwen35ProjectedCore(cb, allocator, config, mixed, z, beta_proj, a_proj, conv_w, a_log_w, dt_bias_w, norm_w, state, seq_len, null);
         defer cb.free(core);
         const out_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.out_proj.weight", .{layer}) catch return error.NameTooLong;
@@ -9603,7 +10590,7 @@ fn qwen35LinearAttentionWithResidual(
             assembled = try cb.allocUninitF32Shape(&.{ @intCast(total), @intCast(value_dim) });
     }
     if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and config.qwen35_device_only_state and
+        if (cb.kind() == .cuda and config.recurrent_device_only_state and
             key_head_dim == 128 and value_head_dim == 128 and config.qwen35_linear_conv_kernel_dim == 4)
         {
             var resident_states = true;
@@ -9626,7 +10613,7 @@ fn qwen35LinearAttentionWithResidual(
     };
     for (0..batch) |row| {
         const state = if (decode_context) |dc| blk: {
-            const cache = if (dc.qwen35_linear_batch) |caches| caches[row] else dc.qwen35_linear_cache;
+            const cache = if (dc.qwen35_linear_batch) |caches| caches[row] else dc.recurrent_state_cache;
             break :blk if (cache) |c| c.layerState(layer) else null;
         } else null;
         const mixed_row = try cb.sliceRows2D(allocator, mixed, row * seq_len, seq_len, conv_dim);
@@ -9706,7 +10693,7 @@ fn qwen35PackedProjectedCore(
     if (comptime build_options.enable_cuda) {
         const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
         const verified: ?*CudaCompute.VerifiedPair = if (context.verified_greedy_transaction) |ptr| @ptrCast(@alignCast(ptr)) else null;
-        if (config.qwen35_device_only_state and CudaCompute.lightOnRaggedCoreEnabled(cb)) ragged: {
+        if (config.recurrent_device_only_state and CudaCompute.lightOnRaggedCoreEnabled(cb)) ragged: {
             if (caches.len != lengths.len) return error.InvalidPackedQueryShape;
             var states: [max_packed_qwen_items]*@import("../ops/cuda/gated_delta.zig").State = undefined;
             for (caches, 0..) |cache, index| {
@@ -9753,7 +10740,7 @@ fn qwen35PackedProjectedCore(
                 var count: usize = 1;
                 while (count < metal_compute_mod.MetalCompute.lightOnRecurrentGroupRows(cb) and index + count < lengths.len and lengths[index + count] == 1) : (count += 1) {}
                 if (count < 2) break :grouped;
-                var states: [64]*metal_compute_mod.Qwen35LinearState = undefined;
+                var states: [64]*metal_compute_mod.MetalRecurrentState = undefined;
                 for (0..count) |row| {
                     const cache = caches[index + row] orelse break :grouped;
                     const state = cache.layerState(layer) orelse break :grouped;
@@ -9779,7 +10766,7 @@ fn qwen35PackedProjectedCore(
             }
         }
         if (comptime build_options.enable_cuda) {
-            if (cb.kind() == .cuda and config.qwen35_device_only_state and lengths[index] == 1 and
+            if (cb.kind() == .cuda and config.recurrent_device_only_state and lengths[index] == 1 and
                 key_dim == 128 and value_head_dim == 128 and key_heads == 16 and
                 (value_heads == 16 or value_heads == 32) and config.qwen35_linear_conv_kernel_dim == 4)
             cuda_grouped: {
@@ -9858,7 +10845,7 @@ fn qwen35ProjectedCore(
     a_log_w: CT,
     dt_bias_w: CT,
     norm_w: CT,
-    maybe_state: ?*Qwen35LinearLayerState,
+    maybe_state: ?*RecurrentLayerState,
     seq_len: usize,
     destination: ?CT,
 ) !CT {
@@ -9889,13 +10876,13 @@ fn qwen35ProjectedCore(
         })) |core| return core;
     }
     if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and (config.qwen35_device_only_state or
+        if (cb.kind() == .cuda and (config.recurrent_device_only_state or
             (maybe_state != null and (maybe_state.?.cuda_device.initialized or maybe_state.?.cuda_device.failed))))
         {
             // Session.run, comparison tools and other full-prefix forwards
             // have no decode cache. Give that invocation a fresh device owner;
             // unlike cached histories it has no caller-owned persistent lease.
-            var temporary_state: Qwen35LinearLayerState = undefined;
+            var temporary_state: RecurrentLayerState = undefined;
             const state = maybe_state orelse state: {
                 temporary_state = .{ .device_only = true };
                 break :state &temporary_state;
@@ -9957,8 +10944,13 @@ fn qwen35ProjectedCore(
 
     // A resident page has no host matrices to fall back to. Never restart its
     // history from zero, or allocate unadmitted host state after a GPU decline.
-    if (config.qwen35_device_only_state or
-        (maybe_state != null and maybe_state.?.device_only)) return error.ResidentImageOperationUnavailable;
+    if (config.recurrent_device_only_state or
+        (maybe_state != null and maybe_state.?.device_only))
+    {
+        if (getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("LIGHTONOCR3 recurrent_core_declined backend={s} direct_metal={} state={} rows={d} key_dim={d} value_dim={d} conv_kernel={d} eps={e}\n", .{ @tagName(cb.kind()), cb.isDirect(.metal), maybe_state != null, seq_len, key_head_dim, value_head_dim, conv_kernel, config.norm_eps });
+        return error.ResidentImageOperationUnavailable;
+    }
 
     // Decode rows are small: collect the four projection results on-device
     // and read them in one transfer. Prefill keeps separate dense host views
@@ -10083,6 +11075,50 @@ fn qwen35ProjectedCore(
     return core_ct;
 }
 
+/// `ops.GatedDeltaStepRequest` over host slices, as the host decode path
+/// computes it: causal conv with SiLU from the carried history, the gated
+/// delta recurrence on the carried state, then the gated RMS norm. Both
+/// states are updated in place; zero states are a fresh sequence.
+pub fn gatedDeltaStepHost(
+    mixed: []const f32,
+    z: []const f32,
+    beta: []const f32,
+    a: []const f32,
+    conv_weight: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    norm_weight: []const f32,
+    conv_state: []f32,
+    recurrent_state: []f32,
+    output: []f32,
+    rows: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    kernel: usize,
+    eps: f32,
+    head_map: ops.GatedDeltaStepRequest.HeadMap,
+    gate: ops.GatedDeltaStepRequest.Gate,
+) !void {
+    const conv_dim = key_heads * key_head_dim * 2 + value_heads * value_head_dim;
+    const conv_out = try std.heap.page_allocator.alloc(f32, rows * conv_dim);
+    defer std.heap.page_allocator.free(conv_out);
+    try qwen35CausalDepthwiseConv1d(mixed, conv_weight, conv_state, true, conv_out, rows, conv_dim, kernel);
+    try gatedDeltaRuleHost(null, conv_out, beta, a, a_log, dt_bias, recurrent_state, true, output, rows, key_heads, value_heads, key_head_dim, value_head_dim, null, head_map == .tiled);
+    switch (gate) {
+        .silu => qwen35RmsNormGatedHost(output, z, norm_weight, eps, rows, value_heads, value_head_dim),
+        .sigmoid => for (0..rows * value_heads) |head| {
+            const chunk = output[head * value_head_dim ..][0..value_head_dim];
+            var sum_sq: f32 = 0;
+            for (chunk) |value| sum_sq += value * value;
+            const inv_rms = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(value_head_dim)) + eps);
+            for (chunk, z[head * value_head_dim ..][0..value_head_dim], 0..) |*value, gate_value, i|
+                value.* = value.* * inv_rms * norm_weight[i] * (1.0 / (1.0 + @exp(-gate_value)));
+        },
+    }
+}
+
 fn qwen35CausalDepthwiseConv1d(
     input: []const f32,
     weight: []const f32,
@@ -10155,6 +11191,29 @@ fn qwen35RecurrentGatedDeltaRuleHost(
     value_head_dim: usize,
     stencil: ?DeltaHeadStream.Stencil,
 ) !void {
+    return gatedDeltaRuleHost(io, input, beta_projection, a_projection, a_log, dt_bias, state, state_initialized, output, seq_len, key_heads, value_heads, key_head_dim, value_head_dim, stencil, false);
+}
+
+/// The Gated DeltaNet recurrence over a token stream on the host. With
+/// `tiled_heads` value head `h` reads key head `h % key_heads`.
+fn gatedDeltaRuleHost(
+    io: ?std.Io,
+    input: []const f32,
+    beta_projection: []const f32,
+    a_projection: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    state: ?[]f32,
+    state_initialized: bool,
+    output: []f32,
+    seq_len: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    stencil: ?DeltaHeadStream.Stencil,
+    tiled_heads: bool,
+) !void {
     const key_dim = key_heads * key_head_dim;
     const value_dim = value_heads * value_head_dim;
     const conv_dim = key_dim * 2 + value_dim;
@@ -10198,6 +11257,7 @@ fn qwen35RecurrentGatedDeltaRuleHost(
         .value_heads = value_heads,
         .key_head_dim = key_head_dim,
         .value_head_dim = value_head_dim,
+        .tiled_heads = tiled_heads,
     };
     const pool = @import("inference_linalg").pool;
     if (@import("builtin").os.tag == .linux and @import("builtin").cpu.arch == .aarch64 and
@@ -10240,6 +11300,8 @@ const DeltaHeadStream = struct {
     value_heads: usize,
     key_head_dim: usize,
     value_head_dim: usize,
+    /// Value head `h` reads key head `h % key_heads` instead of `h / repeat`.
+    tiled_heads: bool = false,
 
     const Range = struct {
         stream: *const DeltaHeadStream,
@@ -10271,7 +11333,7 @@ const DeltaHeadStream = struct {
         // self.recurrent matrix is hot in L1, instead of cycling through every head's
         // matrix for each token.
         for (begin..end) |vh| {
-            const kh = vh / repeat;
+            const kh = if (self.tiled_heads) vh % self.key_heads else vh / repeat;
             const offsets = [3]usize{ kh * self.key_head_dim, key_dim + kh * self.key_head_dim, 2 * key_dim + vh * self.value_head_dim };
             const Filter = @import("../ops/gated_delta_recurrence.zig").CausalFourTap128;
             var filters: if (fused) [3]Filter else void = undefined;
@@ -10404,9 +11466,9 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
     var compute = try metal_compute_mod.MetalCompute.init(a, &store, null);
     defer compute.deinit();
     const cb = compute.computeBackend();
-    var state: metal_compute_mod.Qwen35LinearState = .{};
+    var state: metal_compute_mod.MetalRecurrentState = .{};
     defer state.deinit();
-    var peer_state: metal_compute_mod.Qwen35LinearState = .{};
+    var peer_state: metal_compute_mod.MetalRecurrentState = .{};
     defer peer_state.deinit();
     const seq = 6;
     const key_heads = 1;
@@ -10888,6 +11950,12 @@ pub fn applyPreparedAttention(
     attention.skip_kv_write = skip_kv_write;
     setLayerAttentionWindow(&attention, config, layer, decode_context);
     if (disableSlidingAttentionDebug()) attention.sliding_window = 0;
+    if (decode_context) |dc| if (dc.plain_kv) |plain| {
+        // Heads already normalized and rotated (Gemma's fused head norm).
+        if (batch == 1 and attention.attn_or_mask == null)
+            return plain.attend(cb, kv_layer_index, Q, K, V, attention.query_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window);
+        return error.UnsupportedPlainKvAttention;
+    };
     if (config.hasQwen35VisionArchitectureContract() and attention.sliding_window == 0) {
         if (decode_context) |dc| if (dc.packed_query_lengths) |lengths| {
             if (batch != 1 or try packedQueryRowCount(lengths) != attention.query_sequence_len) return error.InvalidPackedQueryShape;
@@ -11236,6 +12304,12 @@ fn applyAttentionWithSinkWithCleanup(
     // Mixed batch: per-item RoPE with different position offsets.
     const is_mixed = if (decode_context) |dc| dc.isMixedBatch() else false;
 
+    if (decode_context) |dc| if (dc.plain_kv_batch) |caches| {
+        if (config.position_encoding != .rope or dc.plain_kv != null or sink_metadata.hasMetadata() or attention.attn_or_mask != null or
+            caches.len != batch or attention.query_sequence_len != 1) return error.UnsupportedPlainKvAttention;
+        return plainKvBatchAttention(cb, config, Q, K, V, caches, kv_layer_index, num_heads, num_kv_heads, head_dim, rope_dim, rope_theta, rope_consecutive_pairs, skip_kv_write, attention.sliding_window, cleanup);
+    };
+
     if (config.position_encoding == .rope) {
         if (config.isQwen3Vl() or (config.isQwen35() and decode_context != null and decode_context.?.mrope_positions != null)) {
             if (!config.hasQwen3VlArchitectureContract() and !config.hasQwen35VisionArchitectureContract()) return error.InvalidQwen3VlArchitectureContract;
@@ -11371,6 +12445,11 @@ fn applyAttentionWithSinkWithCleanup(
         try maybeDebugLayerTensor(cb, std.heap.page_allocator, layer, "k_rope", K_rope);
         if (!config.layerUsesSlidingAttention(layer))
             try captureSelectionQueries(cb, decode_context, Q_rope, kv_layer_index, layer, num_heads, head_dim);
+        if (decode_context) |dc| if (dc.plain_kv) |plain| {
+            if (batch == 1 and !sink_metadata.hasMetadata() and attention.attn_or_mask == null)
+                return plain.attend(cb, kv_layer_index, Q_rope, K_rope, V, attention.query_sequence_len, num_heads, num_kv_heads, head_dim, skip_kv_write, attention.sliding_window);
+            return error.UnsupportedPlainKvAttention;
+        };
         if (attention.forward_kv_reuse == null and !sink_metadata.hasMetadata() and attention.mode == .dense_causal and attention.sliding_window == 0 and attention.attn_or_mask == null) {
             const gqa_started_at = monotonicNowNs();
             const result = try cb.gqaCausalAttention(Q_rope, K_rope, V, null, batch, attention.query_sequence_len, num_heads, num_kv_heads, head_dim);
@@ -11734,6 +12813,62 @@ pub fn applyPreparedAttentionResidual(
 /// Input tensor is [batch * max_q_len, num_heads_dim]. Each item is padded to max_q_len.
 /// Returns a new tensor with RoPE applied per-item using each item's position offset.
 ///
+/// A batched step over plain caches: each sequence's one query row is
+/// rotated at that sequence's position, then attends over its own cache.
+/// The rows come back in batch order.
+fn plainKvBatchAttention(
+    cb: *const ComputeBackend,
+    config: Config,
+    Q: CT,
+    K: CT,
+    V: CT,
+    caches: []const *const PlainKvCache,
+    kv_layer_index: usize,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    rope_dim: usize,
+    rope_theta: f32,
+    consecutive_pairs: bool,
+    skip_kv_write: bool,
+    window: usize,
+    cleanup: ?*const @import("../execution/cleanup_context.zig").Context,
+) !CT {
+    const allocator = caches[0].allocator;
+    const rows = try allocator.alloc(usize, caches.len * 2);
+    defer allocator.free(rows);
+    const lengths = rows[0..caches.len];
+    const positions = rows[caches.len..];
+    @memset(lengths, 1);
+    for (caches, positions) |cache, *position| position.* = cache.positions;
+    const q_rotated = try cb.ropePerItem(Q, caches.len, 1, head_dim, rope_dim, rope_theta, config.rope_freq_scale, lengths, positions, consecutive_pairs);
+    defer freeTensorWithCleanup(cb, q_rotated, cleanup);
+    const q_scaled: ?CT = if (attentionQueryRopeScale(config.global_head_dim, head_dim)) |scale| blk: {
+        if (try cb.multiplyScalar(q_rotated, scale)) |scaled| break :blk scaled;
+        const scale_ct = try cb.fromFloat32Shape(&[_]f32{scale}, &.{1});
+        defer freeTensorWithCleanup(cb, scale_ct, cleanup);
+        break :blk try cb.multiply(q_rotated, scale_ct);
+    } else null;
+    defer if (q_scaled) |scaled| freeTensorWithCleanup(cb, scaled, cleanup);
+    const queries = q_scaled orelse q_rotated;
+    // A layer reading another's rows has none of its own to rotate.
+    const keys: ?CT = if (skip_kv_write) null else try cb.ropePerItem(K, caches.len, 1, head_dim, rope_dim, rope_theta, config.rope_freq_scale, lengths, positions, consecutive_pairs);
+    defer if (keys) |rotated| freeTensorWithCleanup(cb, rotated, cleanup);
+    const views = try allocator.alloc(CT, caches.len * 2);
+    defer allocator.free(views);
+    const k_views = views[0..caches.len];
+    const v_views = views[caches.len..];
+    for (caches, k_views, v_views) |cache, *k_view, *v_view| {
+        if (kv_layer_index >= cache.k.len or cache.positions + 1 > cache.capacity) return error.SequenceTooLong;
+        k_view.* = cache.k[kv_layer_index];
+        v_view.* = cache.v[kv_layer_index];
+    }
+    if (keys) |rotated| return cb.cacheAppendAttentionRows(allocator, queries, rotated, V, k_views, v_views, positions, num_heads, num_kv_heads, head_dim, window);
+    // Each sequence reads through its own newest row.
+    for (positions) |*position| position.* += 1;
+    return cb.cacheAttentionRows(allocator, queries, k_views, v_views, positions, num_heads, num_kv_heads, head_dim, window);
+}
+
 fn applyPerItemRope(
     cb: *const ComputeBackend,
     input: CT,
@@ -11881,7 +13016,9 @@ fn actualQuerySeqLen(seq_len: usize, decode_context: ?*const DecodeContext) usiz
 pub fn positionOffset(seq_len: usize, query_seq_len: usize, decode_context: ?*const DecodeContext) usize {
     const dc = decode_context orelse return 0;
     _ = seq_len;
-    return dc.total_sequence_len - query_seq_len;
+    const row = dc.total_sequence_len - query_seq_len;
+    if (dc.position_delta == 0) return row;
+    return @intCast(@as(i64, @intCast(row)) + dc.position_delta);
 }
 
 // --- Feed-forward network ---
@@ -12023,6 +13160,36 @@ fn feedForwardWithCleanup(
                 ((hidden_size == 1024 and inter_size == 3584 and config.num_hidden_layers == 24) or
                     (hidden_size == 2560 and inter_size == 9216 and config.num_hidden_layers == 32)))
             {
+                if (try cb.gatedFfnNoBias(&.{
+                    .input = input,
+                    .gate_weight = gate_w,
+                    .up_weight = up_w,
+                    .down_weight = down_w,
+                    .rows = total,
+                    .hidden_size = hidden_size,
+                    .intermediate_size = inter_size,
+                    .activation = decoderRuntimeActivationKind(config.activation),
+                })) |fused| return fused;
+            }
+            // Multi-row CUDA SiLU FFNs offer the backend its fused gated FFN
+            // first (the Memorilla BF16-matrix research mode takes it; every
+            // other CUDA profile declines). The vision-contract OCR decoders
+            // keep their own guarded call above.
+            if (cb.kind() == .cuda and total > 1 and config.activation == .silu and !config.hasQwen35VisionArchitectureContract()) {
+                if (try cb.gatedFfnNoBias(&.{
+                    .input = input,
+                    .gate_weight = gate_w,
+                    .up_weight = up_w,
+                    .down_weight = down_w,
+                    .rows = total,
+                    .hidden_size = hidden_size,
+                    .intermediate_size = inter_size,
+                    .activation = .silu,
+                })) |fused| return fused;
+            }
+            // A multi-row Gemma 4 FFN over Q4_0 weights is one CUDA program
+            // on int8 activation tiles; the backend declines every other case.
+            if (cb.kind() == .cuda and total > 1 and config.usesGemma4Channels() and config.activation != .silu) {
                 if (try cb.gatedFfnNoBias(&.{
                     .input = input,
                     .gate_weight = gate_w,
@@ -12254,7 +13421,7 @@ fn moeFeedForwardInner(
     // Backends own the exact activation/geometry qualification for this
     // optional whole-MoE contract. In particular, qualified Gemma A4B uses
     // gelu_new rather than SiLU.
-    if (cb.kind() != .graph and cb.vtable.runMoeBlock != null) {
+    if (cb.kind() != .graph and cb.vtable.moeRoutedExperts != null) {
         const trace_moe_weights = total > 1 and cb.kind() == .metal and getenvBool("ANTFLY_INFERENCE_METAL_TRACE_ROUTED_PREFILL_HOST");
         const weights_start = if (trace_moe_weights) monotonicNowNs() else 0;
         const w1 = try optionalMoeExpertWeight(cb, config, layer, 0, "w1", name_buf);
@@ -12272,7 +13439,7 @@ fn moeFeedForwardInner(
             if (trace_moe_weights) std.debug.print("metal_routed_prefill_weights: layer={d} rows={d} lookup_ns={d}\n", .{
                 layer, total, monotonicNowNs() -| weights_start,
             });
-            if (try cb.runMoeBlock(&.{
+            const moe_request: ops.MoeForwardFusedRequest = .{
                 .layer_index = layer,
                 .input = input,
                 .router_logits = router_logits_ct,
@@ -12287,9 +13454,24 @@ fn moeFeedForwardInner(
                 .top_k = top_k,
                 .router_logit_scale = router_logit_scale,
                 .activation = decoderRuntimeActivationKind(config.activation),
-            })) |routed_output| {
+            };
+            // A planned step records the routes as tensors and has no host
+            // readback to fall back on.
+            if (decode_context != null and decode_context.?.plain_kv != null) {
+                const routed_output = (try cb.moeDeviceRouted(&moe_request)) orelse return error.PlanMoeRoutesUnavailable;
                 if (skip_shared_expert) return routed_output;
                 return maybeAddSharedExpert(cb, allocator, config, input, routed_output, total, layer, name_buf);
+            }
+            // Device-routed experts: the backend picks a model's tuned
+            // schedule (A4B's mapped decode and grouped prefill) or the
+            // generic routed experts (any packed Q4_0/Q4_K/Q6_K geometry,
+            // grouped tiles for prompts). ANTFLY_GPT_HOST_MOE_ROUTES=1 keeps
+            // host routing.
+            if (!platform.env.getenvBool("ANTFLY_GPT_HOST_MOE_ROUTES")) {
+                if (try cb.moeDeviceRouted(&moe_request)) |routed_output| {
+                    if (skip_shared_expert) return routed_output;
+                    return maybeAddSharedExpert(cb, allocator, config, input, routed_output, total, layer, name_buf);
+                }
             }
         }
     }
@@ -13416,11 +14598,11 @@ fn applyGemmaParallelFfnPreNorms(
     const ordered_prefill = cb.kind() == .metal and rows > 32 and rows <= 896 and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
         getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS") and
-        !getenvBool("ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS");
+        !@import("../util/resident_experts.zig").scheduleOff("parallel_ffn_norms");
     if (!ordered_prefill and !a4bParallelFfnFusionEnabled(
         cb,
-        "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
-        "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
+        config,
+        "parallel_ffn_norms",
     )) return null;
 
     var shared_primary_buf: [256]u8 = undefined;
@@ -13506,8 +14688,8 @@ fn applyGemmaParallelFfnPostResidual(
 ) !?CT {
     if (!a4bParallelFfnFusionEnabled(
         cb,
-        "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
-        "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
+        config,
+        "parallel_ffn_post_fusion",
     )) return null;
 
     var shared_primary_buf: [256]u8 = undefined;
@@ -14047,7 +15229,7 @@ pub fn getModelEmbeddingWeight(cb: *const ComputeBackend, config: Config, name: 
 
 pub fn getPerLayerEmbeddingWeight(cb: *const ComputeBackend, config: Config) !CT {
     return getModelEmbeddingWeight(cb, config, "model.per_layer_input.per_layer_token_embd.weight") catch |err| switch (err) {
-        error.MissingWeight => getModelEmbeddingWeight(cb, config, "model.embed_tokens_per_layer.weight"),
+        error.MissingWeight, error.WeightNotFound => getModelEmbeddingWeight(cb, config, "model.embed_tokens_per_layer.weight"),
         else => err,
     };
 }
@@ -14417,7 +15599,7 @@ fn computePleVectorsFromTokenEmbeddingTensorPath(
 ) !?CT {
     if (cb.kind() != .cuda) return null;
     const proj_w = getModelWeight(cb, config, "model.per_layer_input.per_layer_model_proj.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelWeight(cb, config, "model.per_layer_model_projection.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelWeight(cb, config, "model.per_layer_model_projection.weight"),
         else => return err,
     };
     defer cb.free(proj_w);
@@ -14426,7 +15608,7 @@ fn computePleVectorsFromTokenEmbeddingTensorPath(
     defer cb.free(model_proj_raw);
 
     const proj_norm_base_w = getModelWeight(cb, config, "model.per_layer_input.per_layer_proj_norm.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelWeight(cb, config, "model.per_layer_projection_norm.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelWeight(cb, config, "model.per_layer_projection_norm.weight"),
         else => return err,
     };
     defer cb.free(proj_norm_base_w);
@@ -14470,7 +15652,7 @@ fn computePleVectorsFromTokenPath(
     // Context-aware path: project hidden → all-layer PLE space,
     // then scale by 1/sqrt(hidden_size).
     const proj_w = getModelWeight(cb, config, "model.per_layer_input.per_layer_model_proj.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelWeight(cb, config, "model.per_layer_model_projection.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelWeight(cb, config, "model.per_layer_model_projection.weight"),
         else => return err,
     };
     defer cb.free(proj_w);
@@ -14483,7 +15665,7 @@ fn computePleVectorsFromTokenPath(
     // [total, ple_total_dim] → [total*num_layers, ple_dim] so weight [ple_dim] matches,
     // then reshape back after normalization.
     const proj_norm_base_w = getModelWeight(cb, config, "model.per_layer_input.per_layer_proj_norm.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelWeight(cb, config, "model.per_layer_projection_norm.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelWeight(cb, config, "model.per_layer_projection_norm.weight"),
         else => return err,
     };
     defer cb.free(proj_norm_base_w);
@@ -14575,7 +15757,7 @@ pub fn applyPle(
     // 1. Gate: project hidden → ple_dim and apply the model's configured activation.
     const gate_name = std.fmt.bufPrint(buf, "model.layers.{d}.per_layer_input.inp_gate.weight", .{layer}) catch return error.NameTooLong;
     const gate_w = getModelWeight(cb, config, gate_name) catch |err| switch (err) {
-        error.MissingWeight => blk: {
+        error.MissingWeight, error.WeightNotFound => blk: {
             var fallback_buf: [256]u8 = undefined;
             const fallback = std.fmt.bufPrint(&fallback_buf, "model.layers.{d}.per_layer_input_gate.weight", .{layer}) catch return error.NameTooLong;
             break :blk try getModelWeight(cb, config, fallback);
@@ -14604,7 +15786,7 @@ pub fn applyPle(
     var proj_buf: [256]u8 = undefined;
     const proj_name = std.fmt.bufPrint(&proj_buf, "model.layers.{d}.per_layer_input.proj.weight", .{layer}) catch return error.NameTooLong;
     const proj_w = getModelWeight(cb, config, proj_name) catch |err| switch (err) {
-        error.MissingWeight => blk: {
+        error.MissingWeight, error.WeightNotFound => blk: {
             var fallback_buf: [256]u8 = undefined;
             const fallback = std.fmt.bufPrint(&fallback_buf, "model.layers.{d}.per_layer_projection.weight", .{layer}) catch return error.NameTooLong;
             break :blk try getModelWeight(cb, config, fallback);
@@ -14616,7 +15798,7 @@ pub fn applyPle(
     var norm_name_buf: [256]u8 = undefined;
     const norm_name = std.fmt.bufPrint(&norm_name_buf, "model.layers.{d}.per_layer_input.post_norm.weight", .{layer}) catch return error.NameTooLong;
     const post_norm_base_w = getModelWeight(cb, config, norm_name) catch |err| switch (err) {
-        error.MissingWeight => blk: {
+        error.MissingWeight, error.WeightNotFound => blk: {
             var fallback_buf: [256]u8 = undefined;
             const fallback = std.fmt.bufPrint(&fallback_buf, "model.layers.{d}.post_per_layer_input_norm.weight", .{layer}) catch return error.NameTooLong;
             break :blk try getModelWeight(cb, config, fallback);
@@ -14993,7 +16175,6 @@ test "host grouped MoE result is accumulated once with and without request routi
     var compute = native_compute_mod.NativeCompute.init(allocator, &store, null);
     defer compute.deinit();
     var table = native_compute_mod.vtable_impl;
-    table.runMoeBlock = null;
     table.moeScatterAdd = null;
     table.moeLinearNoBiasPair = null;
     table.moeLinearNoBias = struct {
@@ -15493,14 +16674,14 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
     try putDenseTestWeight(a, &store, prefix ++ "A_log", &.{1}, &.{-0.2});
     try putDenseTestWeight(a, &store, prefix ++ "dt_bias", &.{1}, &.{0.1});
     try putDenseTestWeight(a, &store, prefix ++ "norm.weight", &.{2}, &.{ 1, 0.8 });
-    var caches: [4]Qwen35LinearCache = undefined;
-    for (&caches) |*cache| cache.* = try Qwen35LinearCache.init(a, cfg);
+    var caches: [4]RecurrentStateCache = undefined;
+    for (&caches) |*cache| cache.* = try RecurrentStateCache.init(a, cfg);
     defer for (&caches) |*cache| cache.deinit();
     var manager = runtime.kv.manager.KvManager.init(a);
     defer manager.deinit();
     var views: [2]DecodeContext.KvBatchView = undefined;
     for (&views, 0..) |*view, row| view.* = .{ .kv_manager = &manager, .kv_cache = .{ .sequence_id = @intCast(row), .pool_id = 0, .logical_block_count = 0, .tail_tokens = 0 } };
-    const batch_caches = [_]?*Qwen35LinearCache{ &caches[2], &caches[3] };
+    const batch_caches = [_]?*RecurrentStateCache{ &caches[2], &caches[3] };
     var name: [256]u8 = undefined;
     // Equal-length prefill batches must preserve each page's complete history.
     const prefix_len = 3;
@@ -15516,7 +16697,7 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
     for (0..2) |row| {
         const input = try cb.fromFloat32Shape(prefix_values[row * 12 ..][0..12], &.{ 3, 4 });
         defer cb.free(input);
-        const context = DecodeContext{ .total_sequence_len = prefix_len, .query_sequence_len = prefix_len, .kv_sequence_len = 0, .qwen35_linear_cache = &caches[row] };
+        const context = DecodeContext{ .total_sequence_len = prefix_len, .query_sequence_len = prefix_len, .kv_sequence_len = 0, .recurrent_state_cache = &caches[row] };
         const output = try qwen35LinearAttention(&cb, a, cfg, input, 1, prefix_len, 0, &context, &name);
         defer cb.free(output);
         const expected = try cb.toFloat32(output, a);
@@ -15538,7 +16719,7 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
         for (0..2) |row| {
             const single_input = try cb.fromFloat32Shape(values[row * 4 ..][0..4], &.{ 1, 4 });
             defer cb.free(single_input);
-            const single_context = DecodeContext{ .total_sequence_len = step + prefix_len + 1, .query_sequence_len = 1, .kv_sequence_len = step + prefix_len, .qwen35_linear_cache = &caches[row] };
+            const single_context = DecodeContext{ .total_sequence_len = step + prefix_len + 1, .query_sequence_len = 1, .kv_sequence_len = step + prefix_len, .recurrent_state_cache = &caches[row] };
             const single = try qwen35LinearAttention(&cb, a, cfg, single_input, 1, 1, 0, &single_context, &name);
             defer cb.free(single);
             const expected = try cb.toFloat32(single, a);
@@ -15565,7 +16746,7 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
     for (packed_lengths, 0..) |len, row| {
         const single_input = try cb.fromFloat32Shape(packed_values[packed_offset * 4 ..][0 .. len * 4], &.{ @intCast(len), 4 });
         defer cb.free(single_input);
-        const single_context = DecodeContext{ .total_sequence_len = 7 + len, .query_sequence_len = len, .kv_sequence_len = 7, .qwen35_linear_cache = &caches[row] };
+        const single_context = DecodeContext{ .total_sequence_len = 7 + len, .query_sequence_len = len, .kv_sequence_len = 7, .recurrent_state_cache = &caches[row] };
         const single = try qwen35LinearAttention(&cb, a, cfg, single_input, 1, len, 0, &single_context, &name);
         defer cb.free(single);
         const expected = try cb.toFloat32(single, a);
@@ -15584,8 +16765,8 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
 
 test "LightOnOCR3 device recurrent cache omits CPU matrices and refuses host fallback" {
     const a = std.testing.allocator;
-    const cfg = Config{ .family = .qwen3_5, .hidden_size = 4, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 };
-    var cache = try Qwen35LinearCache.init(a, cfg);
+    const cfg = Config{ .family = .qwen3_5, .hidden_size = 4, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 };
+    var cache = try RecurrentStateCache.init(a, cfg);
     defer cache.deinit();
     for (cache.layers, 0..) |layer, index| {
         try std.testing.expectEqual(cfg.layerUsesQwen35LinearAttention(index), layer.device_only);
@@ -15628,7 +16809,7 @@ test "LightOnOCR3 device recurrent cache omits CPU matrices and refuses host fal
 test "LightOnOCR3 device recurrent cache unwinds descriptor allocation failure" {
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var cache = try Qwen35LinearCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
+            var cache = try RecurrentStateCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
             defer cache.deinit();
         }
     };
@@ -15638,7 +16819,7 @@ test "LightOnOCR3 device recurrent cache unwinds descriptor allocation failure" 
 test "LightOnOCR3 page cache initialization releases every earlier layer on allocation failure" {
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
-            var cache = try Qwen35LinearCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
+            var cache = try RecurrentStateCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
             defer cache.deinit();
         }
     };
@@ -15921,8 +17102,8 @@ test "LightOnOCR3 packed metadata rejects aliases and malformed later pages befo
     var manager = runtime.kv.manager.KvManager.init(std.testing.allocator);
     defer manager.deinit();
     // Metadata validation never dereferences a layer cache or a KV block.
-    var cache_storage: [2]Qwen35LinearCache = undefined;
-    var caches = [_]?*Qwen35LinearCache{ &cache_storage[0], &cache_storage[1] };
+    var cache_storage: [2]RecurrentStateCache = undefined;
+    var caches = [_]?*RecurrentStateCache{ &cache_storage[0], &cache_storage[1] };
     const lengths = [_]usize{ 3, 1 };
     const positions: [12]u32 = @splat(0);
     var views: [2]DecodeContext.KvBatchView = undefined;
@@ -16213,7 +17394,7 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
         compute.lighton.fused_batch_recurrent = true;
         compute.lighton.cached_recurrent_gates = true;
         const cb = compute.computeBackend();
-        const cfg = Config{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = vh, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .norm_eps = 1e-6 };
+        const cfg = Config{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = vh, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .norm_eps = 1e-6 };
         const channels = (32 + vh) * 128;
         const width = vh * 128;
         const counts = [_]usize{ channels * 4, vh, vh, 128 };
@@ -16238,11 +17419,11 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
             } else weights[wi] = try cb.fromFloat32(values);
             loaded += 1;
         }
-        var caches: [6]Qwen35LinearCache = undefined;
+        var caches: [6]RecurrentStateCache = undefined;
         var initialized: usize = 0;
         defer for (caches[0..initialized]) |*cache| cache.deinit();
         for (&caches) |*cache| {
-            cache.* = try Qwen35LinearCache.init(a, cfg);
+            cache.* = try RecurrentStateCache.init(a, cfg);
             initialized += 1;
         }
         // Seed every state through the independently qualified single-page
@@ -16299,7 +17480,7 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
                 inputs[which] = try cb.fromFloat32Shape(values, &.{ @intCast(total), @intCast(dim) });
                 filled += 1;
             }
-            var pages: [3]?*Qwen35LinearCache = undefined;
+            var pages: [3]?*RecurrentStateCache = undefined;
             for (&pages, order) |*page, id| page.* = &caches[id];
             const context = DecodeContext{ .total_sequence_len = total, .query_sequence_len = total, .kv_sequence_len = total, .qwen35_linear_batch = &pages, .packed_recurrent_groups = &group_count, .packed_recurrent_rows = &group_rows };
             if (ragged and round == 2) {
@@ -16396,7 +17577,7 @@ test "LightOnOCR3 default CUDA dispatch keeps admitted recurrent histories on de
         defer lease.release();
         compute.ctx.video_cache_budget.admission = .{ .controller = &controller, .limits = limits, .check_live_memory = false };
         defer compute.ctx.video_cache_budget.admission = null;
-        var cache = try Qwen35LinearCache.init(a, cfg);
+        var cache = try RecurrentStateCache.init(a, cfg);
         defer cache.deinit();
         try std.testing.expectEqual(@as(usize, 0), cache.layers[0].conv.len);
         try std.testing.expectEqual(@as(usize, 0), cache.layers[0].recurrent.len);
@@ -16500,9 +17681,9 @@ test "LightOnOCR3 CUDA uncached hidden and logits forwards own admitted temporar
     {
         var lease = try controller.tryAcquire(.gpu, limits, .{ .backend_scratch_bytes = try runtime.tier.memory.gptRecurrentBackendStateBytes(.cuda, cfg) }, false);
         defer lease.release();
-        var cache = try Qwen35LinearCache.init(a, cfg);
+        var cache = try RecurrentStateCache.init(a, cfg);
         defer cache.deinit();
-        const context = DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = ids.len, .kv_sequence_len = 0, .qwen35_linear_cache = &cache };
+        const context = DecodeContext{ .total_sequence_len = ids.len, .query_sequence_len = ids.len, .kv_sequence_len = 0, .recurrent_state_cache = &cache };
         const cached = try forward(&cb, a, cfg, &ids, 1, ids.len, &context);
         defer a.free(cached);
         try std.testing.expectEqualSlices(f32, logits, cached);
@@ -16513,6 +17694,231 @@ test "LightOnOCR3 CUDA uncached hidden and logits forwards own admitted temporar
     try std.testing.expectError(error.ResourceLimitExceeded, forward(&cb, a, cfg, &ids, 1, ids.len, null));
     try std.testing.expectEqual(downloads, compute.stats.d2h_bytes);
     try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, controller.snapshot());
+}
+
+const EncoderLoraTestModel = struct {
+    const hidden: usize = 8;
+    const heads: usize = 2;
+    const kv_heads: usize = 1;
+    const head_dim: usize = 4;
+    const inter: usize = 16;
+    const vocab: usize = 16;
+    const layers: usize = 2;
+    const rank: usize = 2;
+    const scale: f32 = 2.0;
+    const q_dim = heads * head_dim;
+    const kv_dim = kv_heads * head_dim;
+
+    fn config() Config {
+        return .{ .family = .qwen3, .hidden_size = hidden, .intermediate_size = inter, .num_hidden_layers = layers, .num_attention_heads = heads, .num_key_value_heads = kv_heads, .attention_head_dim = head_dim, .vocab_size = vocab, .max_position_embeddings = 64, .norm_type = .rms_norm, .position_encoding = .rope, .activation = .silu };
+    }
+
+    /// Deterministic pseudo-random values in roughly [-amp, amp].
+    fn fill(values: []f32, seed: u32, amp: f32) void {
+        for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i * 7 + seed * 131 + 1)) * 0.37) * amp;
+    }
+
+    fn adapter(which: EncoderLora.Projection, layer: usize, part: enum { a, b }, out: []f32) void {
+        fill(out, @intCast(1000 + layer * 10 + @as(usize, @backingInt(which)) * 4 + @as(usize, @backingInt(part))), 0.3);
+    }
+
+    /// `merged = true` stores `W + scale * B A` for q/v, the offline merge the
+    /// research encoder used; otherwise the stock W.
+    fn build(a: std.mem.Allocator, store: *native_compute_mod.WeightStore, merged: bool) !void {
+        var embed: [vocab * hidden]f32 = undefined;
+        fill(&embed, 1, 0.5);
+        try putDenseTestWeight(a, store, "model.embed_tokens.weight", &.{ vocab, hidden }, &embed);
+        var norm: [hidden]f32 = undefined;
+        for (&norm, 0..) |*value, i| value.* = 1 + 0.05 * @as(f32, @floatFromInt(i));
+        try putDenseTestWeight(a, store, "model.norm.weight", &.{hidden}, &norm);
+        var name: [128]u8 = undefined;
+        for (0..layers) |layer| {
+            const seed: u32 = @intCast(layer * 50);
+            try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.input_layernorm.weight", .{layer}), &.{hidden}, &norm);
+            try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.post_attention_layernorm.weight", .{layer}), &.{hidden}, &norm);
+            var head_norm: [head_dim]f32 = undefined;
+            for (&head_norm, 0..) |*value, i| value.* = 0.9 + 0.04 * @as(f32, @floatFromInt(i));
+            try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.self_attn.q_norm.weight", .{layer}), &.{head_dim}, &head_norm);
+            try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.self_attn.k_norm.weight", .{layer}), &.{head_dim}, &head_norm);
+            inline for (.{ .{ "q", q_dim, EncoderLora.Projection.q }, .{ "v", kv_dim, EncoderLora.Projection.v } }) |spec| {
+                var weight: [spec[1] * hidden]f32 = undefined;
+                fill(&weight, seed + @as(u32, if (spec[2] == .q) 2 else 3), 0.4);
+                if (merged) {
+                    var down: [rank * hidden]f32 = undefined;
+                    var up: [spec[1] * rank]f32 = undefined;
+                    adapter(spec[2], layer, .a, &down);
+                    adapter(spec[2], layer, .b, &up);
+                    for (0..spec[1]) |o| for (0..hidden) |i| {
+                        var delta: f32 = 0;
+                        for (0..rank) |r| delta += up[o * rank + r] * down[r * hidden + i];
+                        weight[o * hidden + i] += scale * delta;
+                    };
+                }
+                try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.self_attn." ++ spec[0] ++ "_proj.weight", .{layer}), &.{ spec[1], hidden }, &weight);
+            }
+            var k: [kv_dim * hidden]f32 = undefined;
+            fill(&k, seed + 4, 0.4);
+            try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.self_attn.k_proj.weight", .{layer}), &.{ kv_dim, hidden }, &k);
+            var o: [hidden * q_dim]f32 = undefined;
+            fill(&o, seed + 5, 0.3);
+            try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.self_attn.o_proj.weight", .{layer}), &.{ hidden, q_dim }, &o);
+            var gate: [inter * hidden]f32 = undefined;
+            fill(&gate, seed + 6, 0.3);
+            try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.mlp.gate_proj.weight", .{layer}), &.{ inter, hidden }, &gate);
+            var up_w: [inter * hidden]f32 = undefined;
+            fill(&up_w, seed + 7, 0.3);
+            try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.mlp.up_proj.weight", .{layer}), &.{ inter, hidden }, &up_w);
+            var down_w: [hidden * inter]f32 = undefined;
+            fill(&down_w, seed + 8, 0.3);
+            try putDenseTestWeight(a, store, try std.fmt.bufPrint(&name, "model.layers.{d}.mlp.down_proj.weight", .{layer}), &.{ hidden, inter }, &down_w);
+        }
+    }
+
+    fn maxRelativeError(actual: []const f32, expected: []const f32) f32 {
+        var worst: f32 = 0;
+        var scale_max: f32 = 0;
+        for (expected) |value| scale_max = @max(scale_max, @abs(value));
+        for (actual, expected) |got, want| worst = @max(worst, @abs(got - want));
+        return worst / @max(scale_max, 1e-12);
+    }
+};
+
+test "encoder LoRA at run time equals the merged q/v weights and leaves the plain forward unchanged" {
+    const a = std.testing.allocator;
+    const M = EncoderLoraTestModel;
+    const cfg = M.config();
+    var stock_store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(a, &stock_store);
+    try M.build(a, &stock_store, false);
+    var merged_store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(a, &merged_store);
+    try M.build(a, &merged_store, true);
+    var stock_compute = native_compute_mod.NativeCompute.init(a, &stock_store, null);
+    defer stock_compute.deinit();
+    const stock = stock_compute.computeBackend();
+    var merged_compute = native_compute_mod.NativeCompute.init(a, &merged_store, null);
+    defer merged_compute.deinit();
+    const merged = merged_compute.computeBackend();
+
+    // Two right-padded rows, as the per-token encoder batch is laid out.
+    const ids = [_]i64{ 1, 5, 9, 3, 2, 7, 4, 4, 11, 6 };
+    const batch: usize = 2;
+    const seq_len: usize = 5;
+
+    // Packed host layout per layer: q_A, q_B, v_A, v_B.
+    const per_layer = comptime EncoderLora.packedLayerElements(M.hidden, M.q_dim, M.kv_dim, M.rank) catch unreachable;
+    try std.testing.expectEqual(@as(usize, 2 * (2 * 8) + (8 + 4) * 2), per_layer);
+    try std.testing.expectEqual(M.rank, try EncoderLora.packedRank(cfg, per_layer));
+    try std.testing.expectError(error.InvalidEncoderLora, EncoderLora.packedRank(cfg, per_layer + 1));
+    try std.testing.expectError(error.InvalidEncoderLora, EncoderLora.packedRank(cfg, 0));
+    var packed_values: [M.layers * per_layer]f32 = undefined;
+    for (0..M.layers) |layer| {
+        const out = packed_values[layer * per_layer ..][0..per_layer];
+        const down = M.rank * M.hidden;
+        M.adapter(.q, layer, .a, out[0..down]);
+        M.adapter(.q, layer, .b, out[down..][0 .. M.q_dim * M.rank]);
+        M.adapter(.v, layer, .a, out[down + M.q_dim * M.rank ..][0..down]);
+        M.adapter(.v, layer, .b, out[2 * down + M.q_dim * M.rank ..][0 .. M.kv_dim * M.rank]);
+    }
+    var owned = try OwnedEncoderLora.upload(&stock, a, cfg, &packed_values, M.layers, M.scale);
+    defer owned.deinit(&stock);
+    const lora = owned.lora;
+    try std.testing.expectEqual(M.rank, lora.rank);
+    try std.testing.expectError(error.UnsupportedEncoderLora, OwnedEncoderLora.upload(&stock, a, cfg, &packed_values, 1, M.scale));
+    try std.testing.expectError(error.InvalidEncoderLora, OwnedEncoderLora.upload(&stock, a, cfg, packed_values[0 .. 2 * per_layer - 2], M.layers, M.scale));
+    var poisoned = packed_values;
+    poisoned[3] = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidEncoderLora, OwnedEncoderLora.upload(&stock, a, cfg, &poisoned, M.layers, M.scale));
+
+    var adapted = try hiddenForwardTappedWithLora(&stock, a, cfg, &ids, batch, seq_len, null, 1, &lora);
+    defer adapted.deinit(a);
+    var reference = try hiddenForwardTapped(&merged, a, cfg, &ids, batch, seq_len, null, 1);
+    defer reference.deinit(a);
+    try std.testing.expect(M.maxRelativeError(adapted.last_hidden_state, reference.last_hidden_state) <= 1e-5);
+    try std.testing.expect(M.maxRelativeError(adapted.tap.?, reference.tap.?) <= 1e-5);
+
+    // No adapters: the tapped plain path equals the ordinary hidden forward
+    // bit for bit and differs from the adapted one.
+    var plain = try hiddenForwardTappedWithLora(&stock, a, cfg, &ids, batch, seq_len, null, 1, null);
+    defer plain.deinit(a);
+    const ordinary = try hiddenForward(&stock, a, cfg, &ids, batch, seq_len, null);
+    defer a.free(ordinary);
+    try std.testing.expectEqualSlices(f32, ordinary, plain.last_hidden_state);
+    try std.testing.expect(M.maxRelativeError(plain.last_hidden_state, adapted.last_hidden_state) > 1e-3);
+
+    // The adapter set must cover every layer of a dense Qwen3 model.
+    const short = EncoderLora{ .rank = M.rank, .scale = M.scale, .layers = owned.layers[0..1] };
+    try std.testing.expectError(error.UnsupportedEncoderLora, hiddenForwardTappedWithLora(&stock, a, cfg, &ids, batch, seq_len, null, 1, &short));
+    var other = cfg;
+    other.family = .llama;
+    try std.testing.expectError(error.UnsupportedEncoderLora, hiddenForwardTappedWithLora(&stock, a, other, &ids, batch, seq_len, null, 1, &lora));
+}
+
+/// Native backend whose FFN projections fail (out_dim 16, the test layer's
+/// intermediate size), as a CUDA FFN fails when a request exhausts its device
+/// budget.
+const FailingFfnTestBackend = struct {
+    const vtable = blk: {
+        var vt = native_compute_mod.vtable_impl;
+        vt.linearNoBias = linearNoBias;
+        vt.linearNoBiasPair = null;
+        break :blk vt;
+    };
+
+    fn linearNoBias(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!CT {
+        if (out_dim == 16) return error.ResourceLimitExceeded;
+        return native_compute_mod.vtable_impl.linearNoBias(ctx, input, weight, rows, in_dim, out_dim);
+    }
+};
+
+test "dense decoder block releases its attention residual when the FFN fails" {
+    // A Qwen3-shaped layer on the native backend whose FFN projections fail
+    // after the attention residual exists. Plan 8.28: on CUDA a span batch
+    // exhausted its device budget in the FFN, the residual leaked and the
+    // request cleanup panicked. The testing allocator reports any leak.
+    const a = std.testing.allocator;
+    var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(a, &store);
+    const config: Config = .{ .family = .qwen3, .hidden_size = 8, .intermediate_size = 16, .num_hidden_layers = 1, .num_attention_heads = 2, .num_key_value_heads = 1, .attention_head_dim = 4, .vocab_size = 16, .max_position_embeddings = 64, .norm_type = .rms_norm, .position_encoding = .rope, .activation = .silu };
+    const Weight = struct { name: []const u8, rows: i64, cols: i64 };
+    const weights = [_]Weight{
+        .{ .name = "model.layers.0.input_layernorm.weight", .rows = 8, .cols = 0 },
+        .{ .name = "model.layers.0.self_attn.q_proj.weight", .rows = 8, .cols = 8 },
+        .{ .name = "model.layers.0.self_attn.k_proj.weight", .rows = 4, .cols = 8 },
+        .{ .name = "model.layers.0.self_attn.v_proj.weight", .rows = 4, .cols = 8 },
+        .{ .name = "model.layers.0.self_attn.o_proj.weight", .rows = 8, .cols = 8 },
+        .{ .name = "model.layers.0.self_attn.q_norm.weight", .rows = 4, .cols = 0 },
+        .{ .name = "model.layers.0.self_attn.k_norm.weight", .rows = 4, .cols = 0 },
+        .{ .name = "model.layers.0.post_attention_layernorm.weight", .rows = 8, .cols = 0 },
+        .{ .name = "model.layers.0.mlp.gate_proj.weight", .rows = 16, .cols = 8 },
+        .{ .name = "model.layers.0.mlp.up_proj.weight", .rows = 16, .cols = 8 },
+        .{ .name = "model.layers.0.mlp.down_proj.weight", .rows = 8, .cols = 16 },
+    };
+    var values: [16 * 16]f32 = undefined;
+    for (&values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i64, @intCast((i * 7) % 13)) - 6)) / 16.0;
+    for (weights) |w| {
+        const count: usize = @intCast(if (w.cols == 0) w.rows else w.rows * w.cols);
+        if (w.cols == 0) {
+            try putDenseTestWeight(a, &store, w.name, &.{w.rows}, values[0..count]);
+        } else {
+            try putDenseTestWeight(a, &store, w.name, &.{ w.rows, w.cols }, values[0..count]);
+        }
+    }
+    var compute = native_compute_mod.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const hidden_values = values[0..24];
+    // The same layer runs on the plain native backend.
+    {
+        const cb = compute.computeBackend();
+        const hidden = try cb.fromFloat32Shape(hidden_values, &.{ 3, 8 });
+        defer cb.free(hidden);
+        const out = try debugDecoderBlockNoOverrides(&cb, a, config, hidden, 1, 3, 1, 4, 0, null, null);
+        cb.free(out);
+    }
+    const failing = ComputeBackend{ .ptr = &compute, .vtable = &FailingFfnTestBackend.vtable };
+    const hidden = try failing.fromFloat32Shape(hidden_values, &.{ 3, 8 });
+    defer failing.free(hidden);
+    try std.testing.expectError(error.ResourceLimitExceeded, debugDecoderBlockNoOverrides(&failing, a, config, hidden, 1, 3, 1, 4, 0, null, null));
 }
 
 test "Qwen explicit cleanup refuses absent authority before backend or model access" {
@@ -16730,4 +18136,251 @@ test "decoder cleanup fallback preserves explicit override authority" {
     const inherited = decoderOverridesWithCleanup(.{}, &decode);
     try std.testing.expect(inherited.cleanup == &decode.cleanup);
     try std.testing.expect(decoderOverridesWithCleanup(.{}, null).cleanup == null);
+}
+
+test "forward env scope reads a switch once per forward and live outside one" {
+    if (comptime is_freestanding) return error.SkipZigTest;
+    const c = struct {
+        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+        extern "c" fn unsetenv([*:0]const u8) c_int;
+    };
+    const name = "ANTFLY_GPT_TEST_FORWARD_ENV_SCOPE";
+    try std.testing.expectEqual(@as(c_int, 0), c.setenv(name, "1", 1));
+    defer _ = c.unsetenv(name);
+    try std.testing.expect(getenvBool(name));
+    {
+        const scope = ForwardEnvScope.enter();
+        defer scope.exit();
+        try std.testing.expect(getenvBool(name));
+        try std.testing.expectEqual(@as(c_int, 0), c.setenv(name, "0", 1));
+        try std.testing.expect(getenvBool(name));
+        // A forward that runs inside another one keeps the outer scope.
+        const nested = ForwardEnvScope.enter();
+        try std.testing.expect(getenvBool(name));
+        nested.exit();
+        try std.testing.expect(getenvBool(name));
+    }
+    try std.testing.expect(!getenvBool(name));
+    {
+        const scope = ForwardEnvScope.enter();
+        defer scope.exit();
+        try std.testing.expect(!getenvBool(name));
+        try std.testing.expectEqual(@as(c_int, 0), c.setenv(name, "1", 1));
+        try std.testing.expect(!getenvBool(name));
+    }
+    try std.testing.expect(getenvBool(name));
+}
+
+test "gated delta step carries conv and recurrent state across chunks exactly" {
+    const a = std.testing.allocator;
+    var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(a, &store);
+    var compute = native_compute_mod.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute_mod.vtable_impl };
+    const kh = 2;
+    const vh = 2;
+    const dk = 8;
+    const dv = 8;
+    const kernel = 4;
+    const rows = 8;
+    const conv_dim = kh * dk * 2 + vh * dv;
+    const value_dim = vh * dv;
+    var prng = std.Random.DefaultPrng.init(0x9a7ed);
+    const random = prng.random();
+    const fill = struct {
+        fn f(r: std.Random, buf: []f32, scale: f32) void {
+            for (buf) |*v| v.* = (r.float(f32) * 2 - 1) * scale;
+        }
+    }.f;
+    var mixed: [rows * conv_dim]f32 = undefined;
+    var z: [rows * value_dim]f32 = undefined;
+    var beta: [rows * vh]f32 = undefined;
+    var a_proj: [rows * vh]f32 = undefined;
+    var conv_w: [conv_dim * kernel]f32 = undefined;
+    var a_log: [vh]f32 = undefined;
+    var dt_bias: [vh]f32 = undefined;
+    var norm_w: [dv]f32 = undefined;
+    fill(random, &mixed, 1);
+    fill(random, &z, 1);
+    fill(random, &beta, 1);
+    fill(random, &a_proj, 1);
+    fill(random, &conv_w, 0.5);
+    fill(random, &a_log, 0.5);
+    fill(random, &dt_bias, 0.5);
+    fill(random, &norm_w, 1);
+    const Run = struct {
+        fn chunks(backend: *const ComputeBackend, allocator: std.mem.Allocator, sizes: []const usize, inputs: anytype, out: []f32) !void {
+            const zero_conv = @as([conv_dim * kernel]f32, @splat(0));
+            const zero_rec = @as([vh * dk * dv]f32, @splat(0));
+            const conv_states = [_]CT{ try backend.fromFloat32Shape(&zero_conv, &.{ conv_dim, kernel }), try backend.fromFloat32Shape(&zero_conv, &.{ conv_dim, kernel }) };
+            defer for (conv_states) |state| backend.free(state);
+            const rec_states = [_]CT{ try backend.fromFloat32Shape(&zero_rec, &.{ vh, dk * dv }), try backend.fromFloat32Shape(&zero_rec, &.{ vh, dk * dv }) };
+            defer for (rec_states) |state| backend.free(state);
+            var parity: usize = 0;
+            const conv_weight = try backend.fromFloat32Shape(inputs.conv_w, &.{ conv_dim, kernel });
+            defer backend.free(conv_weight);
+            const a_log_t = try backend.fromFloat32Shape(inputs.a_log, &.{vh});
+            defer backend.free(a_log_t);
+            const dt_t = try backend.fromFloat32Shape(inputs.dt_bias, &.{vh});
+            defer backend.free(dt_t);
+            const norm_t = try backend.fromFloat32Shape(inputs.norm_w, &.{dv});
+            defer backend.free(norm_t);
+            var at: usize = 0;
+            for (sizes) |n| {
+                const mixed_t = try backend.fromFloat32Shape(inputs.mixed[at * conv_dim ..][0 .. n * conv_dim], &.{ @intCast(n), conv_dim });
+                defer backend.free(mixed_t);
+                const z_t = try backend.fromFloat32Shape(inputs.z[at * value_dim ..][0 .. n * value_dim], &.{ @intCast(n), value_dim });
+                defer backend.free(z_t);
+                const beta_t = try backend.fromFloat32Shape(inputs.beta[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh });
+                defer backend.free(beta_t);
+                const a_t = try backend.fromFloat32Shape(inputs.a_proj[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh });
+                defer backend.free(a_t);
+                const core = (try backend.gatedDeltaStep(&.{
+                    .mixed = mixed_t,
+                    .z = z_t,
+                    .beta = beta_t,
+                    .a = a_t,
+                    .conv_weight = conv_weight,
+                    .a_log = a_log_t,
+                    .dt_bias = dt_t,
+                    .norm_weight = norm_t,
+                    .conv_in = conv_states[parity],
+                    .conv_out = conv_states[1 - parity],
+                    .recurrent_in = rec_states[parity],
+                    .recurrent_out = rec_states[1 - parity],
+                    .rows = n,
+                    .key_heads = kh,
+                    .value_heads = vh,
+                    .key_head_dim = dk,
+                    .value_head_dim = dv,
+                    .kernel = kernel,
+                    .eps = 1e-6,
+                })) orelse return error.TestUnexpectedResult;
+                defer backend.free(core);
+                const values = try backend.toFloat32(core, allocator);
+                defer allocator.free(values);
+                @memcpy(out[at * value_dim ..][0 .. n * value_dim], values);
+                at += n;
+                parity = 1 - parity;
+            }
+        }
+    };
+    const inputs = .{ .mixed = &mixed, .z = &z, .beta = &beta, .a_proj = &a_proj, .conv_w = &conv_w, .a_log = &a_log, .dt_bias = &dt_bias, .norm_w = &norm_w };
+    var whole: [rows * value_dim]f32 = undefined;
+    var stepped: [rows * value_dim]f32 = undefined;
+    try Run.chunks(&cb, a, &.{rows}, inputs, &whole);
+    try Run.chunks(&cb, a, &.{ 5, 1, 1, 1 }, inputs, &stepped);
+    try std.testing.expectEqualSlices(f32, &whole, &stepped);
+}
+
+test "gated delta step with tiled heads and sigmoid gate carries state across chunks exactly" {
+    // Qwen4's recurrent layers use head_map=.tiled (value head h reads key
+    // head h % key_heads, so value_heads is a multiple of key_heads, unlike
+    // the .grouped default) and gate=.sigmoid (not .silu). Neither is
+    // exercised by the test above; repeat its exact chunking-equivalence
+    // check under Qwen4's actual configuration before qwen4_ops.zig's
+    // multi-row prefill relies on it.
+    const a = std.testing.allocator;
+    var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(a, &store);
+    var compute = native_compute_mod.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute_mod.vtable_impl };
+    const kh = 4;
+    const vh = 8;
+    const dk = 8;
+    const dv = 8;
+    const kernel = 4;
+    const rows = 8;
+    const conv_dim = kh * dk * 2 + vh * dv;
+    const value_dim = vh * dv;
+    var prng = std.Random.DefaultPrng.init(0x9a7ed2026);
+    const random = prng.random();
+    const fill = struct {
+        fn f(r: std.Random, buf: []f32, scale: f32) void {
+            for (buf) |*v| v.* = (r.float(f32) * 2 - 1) * scale;
+        }
+    }.f;
+    var mixed: [rows * conv_dim]f32 = undefined;
+    var z: [rows * value_dim]f32 = undefined;
+    var beta: [rows * vh]f32 = undefined;
+    var a_proj: [rows * vh]f32 = undefined;
+    var conv_w: [conv_dim * kernel]f32 = undefined;
+    var a_log: [vh]f32 = undefined;
+    var dt_bias: [vh]f32 = undefined;
+    var norm_w: [dv]f32 = undefined;
+    fill(random, &mixed, 1);
+    fill(random, &z, 1);
+    fill(random, &beta, 1);
+    fill(random, &a_proj, 1);
+    fill(random, &conv_w, 0.5);
+    fill(random, &a_log, 0.5);
+    fill(random, &dt_bias, 0.5);
+    fill(random, &norm_w, 1);
+    const Run = struct {
+        fn chunks(backend: *const ComputeBackend, allocator: std.mem.Allocator, sizes: []const usize, inputs: anytype, out: []f32) !void {
+            const zero_conv = @as([conv_dim * kernel]f32, @splat(0));
+            const zero_rec = @as([vh * dk * dv]f32, @splat(0));
+            const conv_states = [_]CT{ try backend.fromFloat32Shape(&zero_conv, &.{ conv_dim, kernel }), try backend.fromFloat32Shape(&zero_conv, &.{ conv_dim, kernel }) };
+            defer for (conv_states) |state| backend.free(state);
+            const rec_states = [_]CT{ try backend.fromFloat32Shape(&zero_rec, &.{ vh, dk * dv }), try backend.fromFloat32Shape(&zero_rec, &.{ vh, dk * dv }) };
+            defer for (rec_states) |state| backend.free(state);
+            var parity: usize = 0;
+            const conv_weight = try backend.fromFloat32Shape(inputs.conv_w, &.{ conv_dim, kernel });
+            defer backend.free(conv_weight);
+            const a_log_t = try backend.fromFloat32Shape(inputs.a_log, &.{vh});
+            defer backend.free(a_log_t);
+            const dt_t = try backend.fromFloat32Shape(inputs.dt_bias, &.{vh});
+            defer backend.free(dt_t);
+            const norm_t = try backend.fromFloat32Shape(inputs.norm_w, &.{dv});
+            defer backend.free(norm_t);
+            var at: usize = 0;
+            for (sizes) |n| {
+                const mixed_t = try backend.fromFloat32Shape(inputs.mixed[at * conv_dim ..][0 .. n * conv_dim], &.{ @intCast(n), conv_dim });
+                defer backend.free(mixed_t);
+                const z_t = try backend.fromFloat32Shape(inputs.z[at * value_dim ..][0 .. n * value_dim], &.{ @intCast(n), value_dim });
+                defer backend.free(z_t);
+                const beta_t = try backend.fromFloat32Shape(inputs.beta[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh });
+                defer backend.free(beta_t);
+                const a_t = try backend.fromFloat32Shape(inputs.a_proj[at * vh ..][0 .. n * vh], &.{ @intCast(n), vh });
+                defer backend.free(a_t);
+                const core = (try backend.gatedDeltaStep(&.{
+                    .mixed = mixed_t,
+                    .z = z_t,
+                    .beta = beta_t,
+                    .a = a_t,
+                    .conv_weight = conv_weight,
+                    .a_log = a_log_t,
+                    .dt_bias = dt_t,
+                    .norm_weight = norm_t,
+                    .conv_in = conv_states[parity],
+                    .conv_out = conv_states[1 - parity],
+                    .recurrent_in = rec_states[parity],
+                    .recurrent_out = rec_states[1 - parity],
+                    .rows = n,
+                    .key_heads = kh,
+                    .value_heads = vh,
+                    .key_head_dim = dk,
+                    .value_head_dim = dv,
+                    .kernel = kernel,
+                    .eps = 1e-6,
+                    .head_map = .tiled,
+                    .gate = .sigmoid,
+                })) orelse return error.TestUnexpectedResult;
+                defer backend.free(core);
+                const values = try backend.toFloat32(core, allocator);
+                defer allocator.free(values);
+                @memcpy(out[at * value_dim ..][0 .. n * value_dim], values);
+                at += n;
+                parity = 1 - parity;
+            }
+        }
+    };
+    const inputs = .{ .mixed = &mixed, .z = &z, .beta = &beta, .a_proj = &a_proj, .conv_w = &conv_w, .a_log = &a_log, .dt_bias = &dt_bias, .norm_w = &norm_w };
+    var whole: [rows * value_dim]f32 = undefined;
+    var stepped: [rows * value_dim]f32 = undefined;
+    try Run.chunks(&cb, a, &.{rows}, inputs, &whole);
+    try Run.chunks(&cb, a, &.{ 5, 1, 1, 1 }, inputs, &stepped);
+    try std.testing.expectEqualSlices(f32, &whole, &stepped);
 }

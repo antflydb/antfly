@@ -37,6 +37,8 @@ pub const Input = struct {
     execution_policy: device_math.ExecutionPolicy = .reference_v1,
     required_outputs: RequiredHeadOutputs = .{},
     control: ?Control = null,
+    /// The encoder context whose open streamed segment this head continues.
+    segment_donor: ?*device_math.Context = null,
 };
 
 pub const RequiredHeadOutputs = struct {
@@ -168,6 +170,7 @@ pub const Prepared = struct {
         const q = o.input.queries;
         const n = o.input.text_length + 1;
         const d = o.config.head.boundary_dim;
+        o.math.stageDownloads(&.{ self.marginals.start_logits, self.marginals.end_logits, self.projected_starts, self.projected_ends });
         const start = try o.math.download(self.marginals.start_logits, try count(&.{ b, q, n }), true);
         defer o.allocator.free(start);
         const end = try o.math.download(self.marginals.end_logits, start.len, true);
@@ -298,9 +301,10 @@ pub fn prepare(cb: *const compute.ComputeBackend, allocator: std.mem.Allocator, 
 }
 
 fn createOwner(cb: *const compute.ComputeBackend, allocator: std.mem.Allocator, config: *const boundary.Config, input: Input, limits: Limits) !*Owner {
-    const math = try device_math.Context.create(allocator, cb, limits, input.control);
+    const math = try device_math.Context.createAfter(allocator, cb, limits, input.control, input.segment_donor);
     errdefer math.destroy();
     math.configure(input.execution_policy);
+    if (input.segment_donor) |donor| try math.adoptSegment(donor);
     if (input.experimental_bf16_linears) {
         if (cb.kind() != .cuda or input.execution_policy != .reference_v1) return error.UnsupportedGlinerBoundaryPrecision;
         math.encoder_precision = .bf16;
@@ -694,6 +698,7 @@ pub fn forwardDevice(cb: *const compute.ComputeBackend, allocator: std.mem.Alloc
     _ = try prepared.propose();
     var result = try score(&prepared);
     errdefer result.deinit();
+    result.context().stageDownloads(&.{ result.pair_logits, result.null_logits, result.count_log_rates });
     try result.context().finishSegment();
     return result;
 }

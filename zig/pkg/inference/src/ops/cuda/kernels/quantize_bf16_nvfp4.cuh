@@ -3,8 +3,9 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -21,27 +22,15 @@
 #include <math.h>
 #include <stdint.h>
 #include "row_program.cuh"
+#include "block_scaled_formats.cuh"
 
 namespace antfly_nvfp4 {
 
-__device__ inline float e4m3(uint32_t code) {
-    const uint32_t mag = code & 127u;
-    const uint32_t exp = mag >> 3;
-    const uint32_t fraction = mag & 7u;
-    if (mag == 127u) return __uint_as_float(0x7fc00000u);
-    const float value = exp == 0u
-        ? (float)fraction * (1.0f / 512.0f)
-        : __uint_as_float(((exp + 120u) << 23) | (fraction << 20));
-    return code & 128u ? -value : value;
-}
+__device__ inline float e4m3(uint32_t code) { return antfly_decode_e4m3(code); }
 
 // E2M1 values are exact multiples of one half. Sum each 16-element inner
 // product as integers before applying the two block scales and the factor 1/4.
-__device__ inline int e2m1_twice(uint32_t code) {
-    const uint32_t mag = code & 7u;
-    const int value = mag < 4u ? (int)mag : (2 + (int)(mag & 1u)) << ((mag >> 1) - 1);
-    return code & 8u ? -value : value;
-}
+__device__ inline int e2m1_twice(uint32_t code) { return antfly_decode_e2m1_twice(code); }
 
 __device__ inline uint8_t encode_e2m1(float x) {
     const float v = fabsf(x);
@@ -114,21 +103,34 @@ template<bool Native>
 __device__ inline void quantize_nvfp4_rows(
     uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
     const uint32_t* ids, const float* weight_amax, const float* weight_denominator,
-    uint32_t width, uint32_t repeat, uint32_t expert_count
+    uint32_t width, uint32_t repeat, uint32_t expert_count,
+    // A fixed per-expert checkpoint scale (ModelOpt NVFP4 exports ship this
+    // as the projection's `input_scale`) in place of the row's own peak
+    // magnitude. e2m1_block's `amax` and the final outer scale both already
+    // divide by 1536 at the point they would otherwise multiply by the
+    // dynamic `maximum`, so scaling the calibrated value up by 1536 here
+    // reuses every line below unchanged.
+    const float* calibrated_scale = nullptr
 ) {
     const unsigned row = blockIdx.x;
     const unsigned tid = threadIdx.x;
     const __nv_bfloat16* source = input + (size_t)(row / repeat) * width;
-    __shared__ float warp_maxima[8];
-    const unsigned lane = tid % 32;
-    float maximum = 0.0f;
-    for (unsigned i = tid; i < width; i += blockDim.x)
-        maximum = fmaxf(maximum, fabsf(__bfloat162float(source[i])));
-    maximum = antfly_row_warp_max(maximum);
-    if (lane == 0) warp_maxima[tid / 32] = maximum;
-    __syncthreads();
-    maximum = antfly_row_warp_max(lane < blockDim.x / 32 ? warp_maxima[lane] : 0.0f);
-    maximum = __shfl_sync(0xffffffffu, maximum, 0);
+    float maximum;
+    if (calibrated_scale != nullptr) {
+        const uint32_t calibrated_expert = ids[row];
+        maximum = calibrated_expert < expert_count ? calibrated_scale[calibrated_expert] * 1536.0f : 0.0f;
+    } else {
+        __shared__ float warp_maxima[8];
+        const unsigned lane = tid % 32;
+        maximum = 0.0f;
+        for (unsigned i = tid; i < width; i += blockDim.x)
+            maximum = fmaxf(maximum, fabsf(__bfloat162float(source[i])));
+        maximum = antfly_row_warp_max(maximum);
+        if (lane == 0) warp_maxima[tid / 32] = maximum;
+        __syncthreads();
+        maximum = antfly_row_warp_max(lane < blockDim.x / 32 ? warp_maxima[lane] : 0.0f);
+        maximum = __shfl_sync(0xffffffffu, maximum, 0);
+    }
     const unsigned group_count = width / 16u;
     for (unsigned group = tid; group < group_count; group += blockDim.x) {
         uint8_t* dst = values + (size_t)row * (width / 2u) + group * 8u;

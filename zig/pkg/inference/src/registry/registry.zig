@@ -41,6 +41,7 @@ pub const model_store = @import("model_store.zig");
 pub const install_layout = @import("install_layout.zig");
 pub const qwen3vl_catalog = @import("qwen3vl_catalog.zig");
 pub const qwen3_embedding_catalog = @import("qwen3_embedding_catalog.zig");
+pub const memorilla_catalog = @import("memorilla_catalog.zig");
 pub const embedding_gemma2_catalog = @import("embedding_gemma2_catalog.zig");
 pub const qwen3_reranker_catalog = @import("qwen3_reranker_catalog.zig");
 
@@ -81,6 +82,7 @@ test {
     _ = download;
     _ = qwen3vl_catalog;
     _ = qwen3_embedding_catalog;
+    _ = memorilla_catalog;
     _ = embedding_gemma2_catalog;
     _ = qwen3_reranker_catalog;
 }
@@ -94,6 +96,9 @@ pub const FriendlyAlias = struct {
 
 pub const bge_m3_pinned_revision = "84790c1a606f60d06c6932e4ecdd174b466d84ac";
 pub const bge_m3_pinned_ref = "BAAI/bge-m3:safetensors@" ++ bge_m3_pinned_revision;
+/// TransNet V2 shot-boundary detection (MIT): the ONNX export, pinned.
+pub const transnetv2_pinned_revision = "4b2cef0e4f246904228785e9f0a693a2363e0a6b";
+pub const transnetv2_pinned_ref = "edgetools/transnetv2:transnetv2.onnx@" ++ transnetv2_pinned_revision;
 pub const embeddinggemma2_pinned_ref = "google/embeddinggemma-2:safetensors@914f7f89142e33e77833254d9c9b90c3cef7303b";
 
 pub const friendly_aliases = [_]FriendlyAlias{
@@ -101,6 +106,7 @@ pub const friendly_aliases = [_]FriendlyAlias{
     .{ .alias = "lightonocr3-4b", .ref = lightonocr3.pinned_ref_4b },
     .{ .alias = "bge-m3", .ref = "BAAI/bge-m3" },
     .{ .alias = "nemotron-3-diarization", .ref = "nvidia/Nemotron-3-Diarization:safetensors" },
+    .{ .alias = "transnetv2", .ref = transnetv2_pinned_ref },
     .{ .alias = "gemma4-e2b", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
     .{ .alias = "gemma-4-e2b", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
     .{ .alias = "gemma4-e2b-it", .ref = "google/gemma-4-E2B-it-qat-q4_0-gguf:gguf" },
@@ -155,6 +161,13 @@ test "friendly alias refs parse as public model refs" {
             try std.testing.expect(immutableHubRevision(selection.revision.?));
             const expected_revision = if (std.mem.eql(u8, entry.alias, "lightonocr3-0.8b")) lightonocr3.revision else if (std.mem.eql(u8, entry.alias, "lightonocr3-4b")) lightonocr3.revision_4b else return error.UnexpectedLightOnAlias;
             try std.testing.expectEqualStrings(expected_revision, selection.revision.?);
+        } else if (std.mem.eql(u8, entry.alias, "nemotron-3-diarization")) {
+            try std.testing.expectEqualStrings("safetensors", ref.variant);
+        } else if (std.mem.eql(u8, entry.alias, "transnetv2")) {
+            const selection = try download.parseVariantRevision(ref.variant);
+            try std.testing.expectEqualStrings("transnetv2.onnx", selection.variant);
+            try std.testing.expectEqualStrings(transnetv2_pinned_revision, selection.revision.?);
+            try std.testing.expect(immutableHubRevision(selection.revision.?));
         } else {
             try std.testing.expectEqualStrings("gguf", ref.variant);
         }
@@ -202,6 +215,8 @@ test "Qwen model refs require canonical repositories and preserve bundle variant
     }
     const embedding = try parsePullModelRef("Qwen/Qwen3-Embedding-0.6B-GGUF:f16-bundle-v1");
     try std.testing.expect(qwen3_embedding_catalog.findBundleForHubRef(embedding.owner, embedding.name, embedding.variant) != null);
+    const memory = try parsePullModelRef("Qwen/Qwen3-Embedding-4B:memorilla-f32-safetensors-bundle-v1");
+    try std.testing.expect(memorilla_catalog.findBundleForHubRef(memory.owner, memory.name, memory.variant) != null);
     const reranker = try parsePullModelRef("ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:q8-0-bundle-v1");
     try std.testing.expect(qwen3_reranker_catalog.findBundleForHubRef(reranker.owner, reranker.name, reranker.variant) != null);
     const explicit = try parsePullModelRef("Qwen/Qwen3-Embedding-0.6B-GGUF:f16-bundle-v1@main");
@@ -689,6 +704,11 @@ pub const ModelRegistry = struct {
                     .artifacts = &qwen3vl_catalog.rerankerArtifacts(),
                     .generated = &.{.{ .path = download.bundle_descriptor_filename, .bytes = qwen3vl_catalog.reranker_bundle_manifest }},
                 }, store_config, progress_sink)
+            else if (memorilla_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
+                try download.installedPinnedBundleMatches(self.allocator, io, dest, .{
+                    .artifacts = bundle.artifacts(),
+                    .generated = &.{.{ .path = "model_manifest.json", .bytes = bundle.generated_model_manifest.? }},
+                }, store_config, progress_sink)
             else if (qwen3_embedding_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
                 try download.installedPinnedBundleMatches(self.allocator, io, dest, .{ .artifacts = bundle.artifacts() }, store_config, progress_sink)
             else if (embedding_gemma2_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
@@ -750,6 +770,18 @@ pub const ModelRegistry = struct {
                 ref.owner,
                 ref.name,
                 ref.variant,
+                transaction.staging,
+                store_config,
+                progress_sink,
+            );
+        } else if (memorilla_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle| {
+            try download.downloadPinnedQwen3EmbeddingBundle(
+                self.allocator,
+                io,
+                ref.owner,
+                ref.name,
+                ref.variant,
+                bundle,
                 transaction.staging,
                 store_config,
                 progress_sink,
@@ -933,6 +965,8 @@ pub const ModelRegistry = struct {
     ) !void {
         var existing = try manifest_mod.loadFromManagedPlanDir(self.allocator, dest_dir);
         defer existing.deinit();
+        if (existing.memorilla_profile != null and (tasks_csv != null or capabilities_csv != null))
+            return error.UnsupportedMemorillaArtifact;
         if (existing.model_manifest_path != null and tasks_csv == null and capabilities_csv == null and
             !isGlinerDecisionCandidate(&existing) and existing.gliner_specialty_profile == null)
         {

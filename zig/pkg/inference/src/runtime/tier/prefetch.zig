@@ -52,6 +52,19 @@ pub fn Queue(comptime Item: type) type {
         priority_fn: ?*const fn (item: Item) u64 = null,
         process_with_lock: bool = true,
 
+        /// A queue nobody has installed: no allocator, executor or callback,
+        /// and both mutexes unlocked, so an owner that takes the queue lock
+        /// around single-threaded work gets it without waiting. As a field
+        /// default this replaces `undefined`, whose mutex words were whatever
+        /// the storage held before and could read as locked: the lock then
+        /// parked forever with nobody to release it.
+        pub const uninstalled: Self = .{
+            .allocator = undefined,
+            .io_impl = undefined,
+            .process_ctx = undefined,
+            .process_fn = undefined,
+        };
+
         pub fn init(
             allocator: std.mem.Allocator,
             process_ctx: *anyopaque,

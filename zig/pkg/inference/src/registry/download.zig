@@ -31,6 +31,7 @@ const qwen3_embedding_catalog = @import("qwen3_embedding_catalog.zig");
 const embedding_gemma2_catalog = @import("embedding_gemma2_catalog.zig");
 const artifact_dependencies = @import("artifact_dependencies.zig");
 const qwen3_reranker_catalog = @import("qwen3_reranker_catalog.zig");
+const gguf_merge = @import("../gguf/merge.zig");
 
 pub const default_max_artifact_bytes: u64 = 64 * 1024 * 1024 * 1024;
 pub const default_max_model_bytes: u64 = 128 * 1024 * 1024 * 1024;
@@ -809,6 +810,8 @@ fn appendBestRequestedGgufPayload(
 
 /// Find the best .gguf file in the repo. If quant_filter is set (e.g. "Q4_K_M"),
 /// pick the file whose name contains that substring. Otherwise pick by preference order.
+/// A candidate that is one shard of a split checkpoint (`<prefix>-00001-of-000NN.gguf`)
+/// is only ever selected as its complete shard set -- see `appendGgufArtifactFiles`.
 fn appendBestGgufFile(
     allocator: std.mem.Allocator,
     to_download: *std.ArrayListUnmanaged(HubFile),
@@ -822,8 +825,7 @@ fn appendBestGgufFile(
                 !isGgufProjectorFile(f.name) and
                 ggufQuantSuffixMatches(f.name, filter))
             {
-                try to_download.append(allocator, f);
-                return true;
+                if (try appendGgufArtifactFiles(allocator, to_download, files, f)) return true;
             }
         }
         return false;
@@ -835,19 +837,64 @@ fn appendBestGgufFile(
                 !isGgufProjectorFile(f.name) and
                 ggufQuantSuffixMatches(f.name, quant))
             {
-                try to_download.append(allocator, f);
-                return true;
+                if (try appendGgufArtifactFiles(allocator, to_download, files, f)) return true;
             }
         }
     }
     // Fallback: any .gguf file.
     for (files) |f| {
         if (isGgufFile(f.name) and !isGgufProjectorFile(f.name)) {
-            try to_download.append(allocator, f);
-            return true;
+            if (try appendGgufArtifactFiles(allocator, to_download, files, f)) return true;
         }
     }
     return false;
+}
+
+/// The basename's "-<index>-of-<count>.gguf" split-shard suffix, if any.
+/// Shared with `gguf/merge.zig` so a shard name is recognized identically
+/// here (selection) and there (the merge pull performs after download).
+fn parseGgufSplitName(name: []const u8) ?gguf_merge.SplitName {
+    return gguf_merge.parseSplitName(basename(name));
+}
+
+fn findHubFile(files: []const HubFile, name: []const u8) ?HubFile {
+    for (files) |f| {
+        if (std.mem.eql(u8, f.name, name)) return f;
+    }
+    return null;
+}
+
+/// Append the complete GGUF artifact `candidate` belongs to: just itself,
+/// unless it is one shard of a split checkpoint, in which case every sibling
+/// shard (in shard order) is resolved from `files` and appended together.
+/// Returns false -- appending nothing -- when `candidate` is a split shard
+/// but the repository does not list a complete set of its siblings, so a
+/// caller never downloads a single shard as if it were the whole model.
+fn appendGgufArtifactFiles(
+    allocator: std.mem.Allocator,
+    to_download: *std.ArrayListUnmanaged(HubFile),
+    files: []const HubFile,
+    candidate: HubFile,
+) !bool {
+    const split = parseGgufSplitName(candidate.name) orelse {
+        try to_download.append(allocator, candidate);
+        return true;
+    };
+    const dir = std.fs.path.dirname(candidate.name) orelse "";
+    const shards = try allocator.alloc(HubFile, split.shard_count);
+    defer allocator.free(shards);
+    for (0..split.shard_count) |i| {
+        const shard_index: u32 = @intCast(i + 1);
+        if (shard_index == split.shard_index) {
+            shards[i] = candidate;
+            continue;
+        }
+        const shard_name = try split.pathFor(allocator, dir, shard_index);
+        defer allocator.free(shard_name);
+        shards[i] = findHubFile(files, shard_name) orelse return false;
+    }
+    try to_download.appendSlice(allocator, shards);
+    return true;
 }
 
 /// Find the best external multimodal projector GGUF, if the repo provides one.
@@ -2198,6 +2245,109 @@ pub fn downloadPinnedQwen3RerankerBundle(
     }
 }
 
+/// A split GGUF checkpoint merged after download, replacing its shards in
+/// the receipt. `name` and `sha256` are owned by the caller.
+const MergedGgufArtifact = struct {
+    name: []u8,
+    sha256: []u8,
+};
+
+/// Merge every complete split GGUF checkpoint found in `to_download` into
+/// one `<prefix>.gguf` file in `dest_dir`, replacing its shard entries in
+/// both `to_download` and `receipts` (which stay index-aligned with it) with
+/// a single entry for the merged file. Shards are deleted only once the
+/// merged file has been independently re-parsed and validated -- see
+/// `gguf.merge.verifyMergedOutput` -- so a merge that fails or is
+/// interrupted (`mergeSplitGguf` writes through a temp file and renames only
+/// on success) leaves every shard in place and no partial file under the
+/// merged name; a retried pull resumes from exactly that state. Returns the
+/// heap allocations backing the inserted entries' `name`/`sha256` fields, for
+/// the caller to free once it is done serializing them.
+fn mergeDownloadedSplitGgufShards(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dest_dir: []const u8,
+    to_download: *std.ArrayListUnmanaged(HubFile),
+    receipts: *std.ArrayListUnmanaged(ManagedArtifactReceipt),
+) !std.ArrayListUnmanaged(MergedGgufArtifact) {
+    var owned = std.ArrayListUnmanaged(MergedGgufArtifact).empty;
+    errdefer {
+        for (owned.items) |artifact| {
+            allocator.free(artifact.name);
+            allocator.free(artifact.sha256);
+        }
+        owned.deinit(allocator);
+    }
+
+    var index: usize = 0;
+    while (index < to_download.items.len) {
+        const split = parseGgufSplitName(to_download.items[index].name) orelse {
+            index += 1;
+            continue;
+        };
+        // Selection (`appendGgufArtifactFiles`) only ever appends a split
+        // set as one complete, contiguous, shard-ordered run; nothing else
+        // in `downloadModel` interleaves other files into that run.
+        if (split.shard_index != 1 or index + split.shard_count > to_download.items.len)
+            return error.IncompleteGgufSplitSet;
+        const group = to_download.items[index .. index + split.shard_count];
+        for (group, 0..) |shard, offset| {
+            const shard_index: u32 = @intCast(offset + 1);
+            const shard_split = parseGgufSplitName(shard.name) orelse return error.IncompleteGgufSplitSet;
+            if (shard_split.shard_index != shard_index or
+                shard_split.shard_count != split.shard_count or
+                !std.mem.eql(u8, shard_split.prefix, split.prefix))
+                return error.IncompleteGgufSplitSet;
+        }
+
+        const dir = std.fs.path.dirname(group[0].name) orelse "";
+        const merged_name = if (dir.len == 0)
+            try std.fmt.allocPrint(allocator, "{s}.gguf", .{split.prefix})
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}.gguf", .{ dir, split.prefix });
+        errdefer allocator.free(merged_name);
+
+        const first_shard_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, group[0].name });
+        defer allocator.free(first_shard_path);
+        const output_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, merged_name });
+        defer allocator.free(output_path);
+
+        const stats = try gguf_merge.mergeSplitGguf(allocator, io, first_shard_path, output_path);
+        const verified = gguf_merge.verifyMergedOutput(allocator, output_path, stats.tensor_count) catch |err| {
+            // The merge itself reports success only once its atomic rename
+            // lands, but a failure here means the bytes it produced did not
+            // hold up to an independent re-parse. Remove them rather than
+            // leave an unverified file sitting at the final name alongside
+            // the shards it was supposed to replace.
+            std.Io.Dir.cwd().deleteFile(io, output_path) catch {};
+            allocator.free(merged_name);
+            return err;
+        };
+
+        // Only now, with the merged replacement re-parsed and validated from
+        // the bytes actually on disk, may the shards it replaces disappear.
+        for (group) |shard| {
+            const shard_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, shard.name });
+            defer allocator.free(shard_path);
+            try std.Io.Dir.cwd().deleteFile(io, shard_path);
+        }
+
+        const sha256_hex = try allocator.dupe(u8, &verified.sha256);
+        errdefer allocator.free(sha256_hex);
+        try owned.append(allocator, .{ .name = merged_name, .sha256 = sha256_hex });
+
+        var removed: usize = 0;
+        while (removed < split.shard_count) : (removed += 1) {
+            _ = to_download.orderedRemove(index);
+            _ = receipts.orderedRemove(index);
+        }
+        try to_download.insert(allocator, index, .{ .name = merged_name, .size = verified.output_bytes, .sha256 = sha256_hex });
+        try receipts.insert(allocator, index, .{ .path = merged_name, .size = verified.output_bytes, .sha256 = sha256_hex });
+        index += 1;
+    }
+    return owned;
+}
+
 /// Download a model from HuggingFace Hub.
 pub fn downloadModel(
     allocator: std.mem.Allocator,
@@ -2452,6 +2602,19 @@ pub fn downloadModel(
             }, progress.context);
         }
         try progress.checkCancelled();
+    }
+
+    // Every shard of a selected split GGUF checkpoint is now on disk (see
+    // `appendGgufArtifactFiles`: selection never downloads an incomplete
+    // set). Merge it into one file before this pull's receipt or manifest
+    // are ever written, so every later consumer sees exactly one `.gguf`.
+    var merged_gguf_artifacts = try mergeDownloadedSplitGgufShards(allocator, io, dest_dir, &to_download, &receipts);
+    defer {
+        for (merged_gguf_artifacts.items) |artifact| {
+            allocator.free(artifact.name);
+            allocator.free(artifact.sha256);
+        }
+        merged_gguf_artifacts.deinit(allocator);
     }
 
     if (try writeSyntheticMetadata(allocator, io, dest_dir, synthetic_metadata)) |metadata_receipt| {
@@ -3887,6 +4050,250 @@ test "gguf selection prefers smaller q4_k variants by default" {
 
     try std.testing.expectEqual(@as(usize, 1), to_download.items.len);
     try std.testing.expectEqualStrings("gemma-4-26B-A4B-it-Q4_K_M.gguf", to_download.items[0].name);
+}
+
+test "gguf selection treats a complete split checkpoint as one artifact" {
+    const allocator = std.testing.allocator;
+
+    const files = [_]HubFile{
+        .{ .name = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q8_0-00001-of-00004.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q8_0-00002-of-00004.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q8_0-00003-of-00004.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q8_0-00004-of-00004.gguf" },
+    };
+
+    var to_download = std.ArrayListUnmanaged(HubFile).empty;
+    defer to_download.deinit(allocator);
+
+    // Default selection prefers Q4_K_M (gguf_quant_preference) over Q8_0:
+    // every one of its three shards is selected, not just the one whose
+    // name first matched the preferred quant substring.
+    try std.testing.expect(try appendBestGgufFile(allocator, &to_download, &files, null));
+    try std.testing.expectEqual(@as(usize, 3), to_download.items.len);
+    try std.testing.expectEqualStrings("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", to_download.items[0].name);
+    try std.testing.expectEqualStrings("Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf", to_download.items[1].name);
+    try std.testing.expectEqualStrings("Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf", to_download.items[2].name);
+}
+
+test "gguf selection honors an explicit quant filter for a split checkpoint" {
+    const allocator = std.testing.allocator;
+
+    const files = [_]HubFile{
+        .{ .name = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q8_0-00001-of-00004.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q8_0-00002-of-00004.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q8_0-00003-of-00004.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q8_0-00004-of-00004.gguf" },
+    };
+
+    var to_download = std.ArrayListUnmanaged(HubFile).empty;
+    defer to_download.deinit(allocator);
+
+    try std.testing.expect(try appendBestGgufFile(allocator, &to_download, &files, "Q8_0"));
+    try std.testing.expectEqual(@as(usize, 4), to_download.items.len);
+    for (to_download.items, 1..) |file, shard_index| {
+        var name_buf: [64]u8 = undefined;
+        const expected = std.fmt.bufPrint(&name_buf, "Qwen4-35B-A3B-Q8_0-{d:0>5}-of-00004.gguf", .{shard_index}) catch unreachable;
+        try std.testing.expectEqualStrings(expected, file.name);
+    }
+}
+
+test "gguf selection never downloads a single shard of an incomplete split checkpoint" {
+    const allocator = std.testing.allocator;
+
+    // Only two of the declared three shards are listed -- a truncated Hub
+    // listing, or a quant whose shard set a publisher never finished
+    // uploading. Selection must not treat shard 1 alone as the model.
+    const files = [_]HubFile{
+        .{ .name = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" },
+        .{ .name = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf" },
+        .{ .name = "unrelated-Q8_0.gguf" },
+    };
+
+    var to_download = std.ArrayListUnmanaged(HubFile).empty;
+    defer to_download.deinit(allocator);
+
+    try std.testing.expect(try appendBestGgufFile(allocator, &to_download, &files, null));
+    try std.testing.expectEqual(@as(usize, 1), to_download.items.len);
+    try std.testing.expectEqualStrings("unrelated-Q8_0.gguf", to_download.items[0].name);
+}
+
+fn appendLeForTest(comptime T: type, allocator: std.mem.Allocator, data: *std.ArrayListUnmanaged(u8), value: T) !void {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buf, value, .little);
+    try data.appendSlice(allocator, &buf);
+}
+
+fn appendStringForTest(allocator: std.mem.Allocator, data: *std.ArrayListUnmanaged(u8), value: []const u8) !void {
+    try appendLeForTest(u64, allocator, data, value.len);
+    try data.appendSlice(allocator, value);
+}
+
+const SplitTestMetaValue = union(enum) { string: []const u8, u32: u32 };
+const SplitTestMeta = struct { key: []const u8, value: SplitTestMetaValue };
+const SplitTestTensor = struct { name: []const u8, data: []const f32 };
+
+/// Build the raw bytes of a minimal GGUF shard (32-byte aligned, F32
+/// tensors only), for exercising `mergeDownloadedSplitGgufShards` against
+/// real files on disk without a real split checkpoint. Mirrors
+/// `gguf/merge_test.zig`'s fixture builder; kept separate because it is
+/// test-only and this file cannot import that one's private helpers.
+fn buildGgufShardBytesForTest(allocator: std.mem.Allocator, metadata: []const SplitTestMeta, tensors: []const SplitTestTensor) ![]u8 {
+    var data = std.ArrayListUnmanaged(u8).empty;
+    errdefer data.deinit(allocator);
+
+    try data.appendSlice(allocator, "GGUF");
+    try appendLeForTest(u32, allocator, &data, 3);
+    try appendLeForTest(u64, allocator, &data, tensors.len);
+    try appendLeForTest(u64, allocator, &data, metadata.len);
+
+    for (metadata) |entry| {
+        try appendStringForTest(allocator, &data, entry.key);
+        switch (entry.value) {
+            .string => |s| {
+                try appendLeForTest(u32, allocator, &data, 8); // MetadataValueType.string
+                try appendStringForTest(allocator, &data, s);
+            },
+            .u32 => |v| {
+                try appendLeForTest(u32, allocator, &data, 4); // MetadataValueType.u32
+                try appendLeForTest(u32, allocator, &data, v);
+            },
+        }
+    }
+
+    const offsets = try allocator.alloc(u64, tensors.len);
+    defer allocator.free(offsets);
+    var cursor: u64 = 0;
+    for (tensors, 0..) |tensor, i| {
+        offsets[i] = cursor;
+        cursor += tensor.data.len * @sizeOf(f32);
+        if (cursor % 32 != 0) cursor += 32 - (cursor % 32);
+    }
+
+    for (tensors, offsets) |tensor, offset| {
+        try appendStringForTest(allocator, &data, tensor.name);
+        try appendLeForTest(u32, allocator, &data, 1); // n_dims
+        try appendLeForTest(u64, allocator, &data, tensor.data.len);
+        try appendLeForTest(u32, allocator, &data, 0); // KnownTensorType.F32
+        try appendLeForTest(u64, allocator, &data, offset);
+    }
+
+    while (data.items.len % 32 != 0) try data.append(allocator, 0);
+    const data_region_start = data.items.len;
+    for (tensors, offsets) |tensor, offset| {
+        while (data.items.len < data_region_start + offset) try data.append(allocator, 0);
+        try data.appendSlice(allocator, std.mem.sliceAsBytes(tensor.data));
+    }
+
+    return data.toOwnedSlice(allocator);
+}
+
+test "pull merges a complete split GGUF checkpoint and replaces its shards in the receipt" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dest_dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const tensor_a = [_]f32{ 1.0, 2.0 };
+    const tensor_b = [_]f32{ 3.0, 4.0, 5.0 };
+
+    const shard1 = try buildGgufShardBytesForTest(allocator, &.{
+        .{ .key = "general.architecture", .value = .{ .string = "qwen4exp" } },
+        .{ .key = "split.count", .value = .{ .u32 = 2 } },
+        .{ .key = "split.tensors.count", .value = .{ .u32 = 2 } },
+    }, &.{});
+    defer allocator.free(shard1);
+    const shard2 = try buildGgufShardBytesForTest(allocator, &.{}, &.{
+        .{ .name = "blk.0", .data = &tensor_a },
+        .{ .name = "blk.1", .data = &tensor_b },
+    });
+    defer allocator.free(shard2);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-Q4_K_M-00001-of-00002.gguf", .data = shard1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-Q4_K_M-00002-of-00002.gguf", .data = shard2 });
+
+    var to_download = std.ArrayListUnmanaged(HubFile).empty;
+    defer to_download.deinit(allocator);
+    try to_download.append(allocator, .{ .name = "model-Q4_K_M-00001-of-00002.gguf", .size = shard1.len });
+    try to_download.append(allocator, .{ .name = "model-Q4_K_M-00002-of-00002.gguf", .size = shard2.len });
+
+    var receipts = std.ArrayListUnmanaged(ManagedArtifactReceipt).empty;
+    defer receipts.deinit(allocator);
+    try receipts.append(allocator, .{ .path = "model-Q4_K_M-00001-of-00002.gguf", .size = shard1.len });
+    try receipts.append(allocator, .{ .path = "model-Q4_K_M-00002-of-00002.gguf", .size = shard2.len });
+
+    var merged = try mergeDownloadedSplitGgufShards(allocator, io, dest_dir, &to_download, &receipts);
+    defer {
+        for (merged.items) |artifact| {
+            allocator.free(artifact.name);
+            allocator.free(artifact.sha256);
+        }
+        merged.deinit(allocator);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), to_download.items.len);
+    try std.testing.expectEqualStrings("model-Q4_K_M.gguf", to_download.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), receipts.items.len);
+    try std.testing.expectEqualStrings("model-Q4_K_M.gguf", receipts.items[0].path);
+
+    // The shards are gone; only the merged file remains at the final name.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "model-Q4_K_M-00001-of-00002.gguf", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "model-Q4_K_M-00002-of-00002.gguf", .{}));
+    try std.testing.expect((try tmp.dir.statFile(io, "model-Q4_K_M.gguf", .{})).kind == .file);
+}
+
+test "pull leaves every shard in place and the receipt untouched when a split GGUF checkpoint fails to merge" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dest_dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const tensor_a = [_]f32{1.0};
+    const shard1 = try buildGgufShardBytesForTest(allocator, &.{
+        .{ .key = "general.architecture", .value = .{ .string = "qwen4exp" } },
+        .{ .key = "split.count", .value = .{ .u32 = 2 } },
+        .{ .key = "split.tensors.count", .value = .{ .u32 = 99 } }, // disagrees with the shards
+    }, &.{});
+    defer allocator.free(shard1);
+    const shard2 = try buildGgufShardBytesForTest(allocator, &.{}, &.{
+        .{ .name = "blk.0", .data = &tensor_a },
+    });
+    defer allocator.free(shard2);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken-00001-of-00002.gguf", .data = shard1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken-00002-of-00002.gguf", .data = shard2 });
+
+    var to_download = std.ArrayListUnmanaged(HubFile).empty;
+    defer to_download.deinit(allocator);
+    try to_download.append(allocator, .{ .name = "broken-00001-of-00002.gguf", .size = shard1.len });
+    try to_download.append(allocator, .{ .name = "broken-00002-of-00002.gguf", .size = shard2.len });
+
+    var receipts = std.ArrayListUnmanaged(ManagedArtifactReceipt).empty;
+    defer receipts.deinit(allocator);
+    try receipts.append(allocator, .{ .path = "broken-00001-of-00002.gguf", .size = shard1.len });
+    try receipts.append(allocator, .{ .path = "broken-00002-of-00002.gguf", .size = shard2.len });
+
+    try std.testing.expectError(
+        error.TensorCountMismatch,
+        mergeDownloadedSplitGgufShards(allocator, io, dest_dir, &to_download, &receipts),
+    );
+
+    try std.testing.expect((try tmp.dir.statFile(io, "broken-00001-of-00002.gguf", .{})).kind == .file);
+    try std.testing.expect((try tmp.dir.statFile(io, "broken-00002-of-00002.gguf", .{})).kind == .file);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "broken.gguf", .{}));
+    try std.testing.expectEqual(@as(usize, 2), to_download.items.len);
+    try std.testing.expectEqual(@as(usize, 2), receipts.items.len);
 }
 
 test "gguf selection keeps clipclap clip and clap pair together" {

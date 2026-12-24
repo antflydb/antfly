@@ -263,6 +263,11 @@ pub const Tape = struct {
     pub fn linear(t: *Tape, x: Value, w: Value, rows: u32, scale: f32) !Value {
         return t.linearWithOrder(x, w, rows, scale, false);
     }
+    const Linear = @import("ml").graph.training.Linear;
+    fn linearGradient(t: *Tape, p: Linear.Product, dy: *const Tensor, rhs: *const Tensor, dst: *const Tensor, store: ProductStore) !void {
+        try t.product(true, dy, rhs, dst, @intCast(p.m), @intCast(p.n), @intCast(p.k), p.transpose_left, false, store, 1);
+    }
+
     pub fn linearWithOrder(t: *Tape, x: Value, w: Value, rows: u32, scale: f32, ordered: bool) !Value {
         const k = x.len() / rows;
         const n = w.len() / k;
@@ -276,8 +281,9 @@ pub const Tape = struct {
             // The forward scale follows the dot. Its adjoint scales the
             // upstream value before either transposed matrix product.
             const upstream = if (scale == 1) dy else try t.tensor(.f32, y.len());
-            if (x.g) |dx| try t.product(true, upstream, w.v, dx, rows, k, n, false, false, if (x.bf16) .add_bf16 else .add, 1);
-            if (w.g) |dw| try t.product(true, upstream, x.v, dw, n, k, rows, true, false, .add, 1);
+            const linear_op = Linear{ .rows = rows, .inputs = k, .outputs = n };
+            if (x.g) |dx| try t.linearGradient(linear_op.inputGradient(), upstream, w.v, dx, if (x.bf16) .add_bf16 else .add);
+            if (w.g) |dw| try t.linearGradient(linear_op.weightGradient(), upstream, x.v, dw, .add);
             if (scale != 1) try t.point(true, .copy, .{ .rows = 1, .width = y.len(), .stride = y.len(), .flags = 32, .scale = scale }, &.{ dy, upstream }, y.len());
         }
         return y;

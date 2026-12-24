@@ -17,44 +17,7 @@
 
 const program = @import("../../native_program.zig");
 const row_schedules = @import("../../q4_q8_schedule.zig");
-
-const program_0 =
-    \\extern "C" __global__ void {{name}}(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
-    \\    unsigned int col_tile = blockIdx.x * 4u;
-    \\    unsigned int row = blockIdx.y;
-    \\    if (row >= rows) return;
-    \\    unsigned int tid = threadIdx.x;
-    \\    unsigned int lane = tid & 31u;
-    \\    unsigned int warp = tid >> 5;
-    \\    unsigned int row_blocks = in_dim / 32u;
-    \\    __shared__ float warp_partial[4][{{literal_5}}];
-    \\    float acc[4];
-    \\    bool full_tile = col_tile + 3u < out_dim;
-    \\    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
-    \\    antfly_store_q4_0_cols_warp_sum_warps<4u, {{literal_10}}>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
-    \\}
-    \\
-;
-
-const program_1 =
-    \\extern "C" __global__ void {{name}}(
-    \\    float* dst,
-    \\    const unsigned char* q8_input,
-    \\    const unsigned char* weight
-    \\) {
-    \\    const unsigned int cols = 4u;
-    \\    const unsigned int row_blocks = {{literal_1}};
-    \\    unsigned int col_tile = blockIdx.x * cols;
-    \\    unsigned int tid = threadIdx.x;
-    \\    unsigned int lane = tid & 31u;
-    \\    unsigned int warp = tid >> 5;
-    \\    __shared__ float warp_partial[4][{{literal_5}}];
-    \\    float acc[4];
-    \\    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
-    \\    antfly_store_q4_0_cols_warp_sum_warps<4u, {{literal_12}}, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
-    \\}
-    \\
-;
+const q4_q8 = @import("antfly_tile").q4_q8_projection;
 
 const program_2 =
     \\extern "C" __global__ void {{name}}(ANTFLY_CUDA_LINEAR_Q4_0_ACTIVATION_SLICE_LAST_DIM_F32_TILE4_PARAMS) {
@@ -110,22 +73,22 @@ pub const source_0 = program.join(&.{
 });
 
 pub const source_1 = program.join(&.{
-    program.render(program_0, .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4", .literal_5 = "4", .literal_10 = "4u" }),
+    q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4")),
 
     \\
     \\
     ,
-    program.render(program_1, .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_2048", .literal_1 = "64u", .literal_5 = "4", .literal_12 = "4u" }),
+    q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_2048")),
 
     \\
     \\
     ,
-    program.render(program_1, .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_4096", .literal_1 = "128u", .literal_5 = "4", .literal_12 = "4u" }),
+    q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_4096")),
 
     \\
     \\
     ,
-    program.render(program_0, .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_w8", .literal_5 = "8", .literal_10 = "8u" }),
+    q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_w8")),
 
     \\
     \\#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -211,10 +174,10 @@ pub const source_2 = program.join(&.{
     \\
     \\
     ,
-    program.render(program_1, .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down", .literal_1 = "320u", .literal_5 = "8", .literal_12 = "8u" }),
+    q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down")),
 });
 
-pub const source_3 = program.render(program_1, .{ .name = "antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down", .literal_1 = "320u", .literal_5 = "10", .literal_12 = "10u" });
+pub const source_3 = q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down"));
 
 pub const source_4 =
     \\extern "C" __global__ void antfly_linear_q4_0_f32_tile8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {

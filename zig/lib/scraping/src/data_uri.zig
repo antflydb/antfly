@@ -36,6 +36,9 @@ pub const Parsed = struct {
     encoding: Encoding,
     has_explicit_media_type: bool,
 
+    /// Validate the whole payload and return its decoded size. Every call
+    /// scans the payload; a caller that also decodes, or that hands the URI
+    /// to another layer, should call `validate` once and pass the result.
     pub fn decodedSize(self: Parsed) !usize {
         return switch (self.encoding) {
             .base64 => validateCanonicalStandardBase64(self.payload),
@@ -201,28 +204,51 @@ pub fn mediaTypesCompatible(declared: []const u8, attachment: []const u8) bool {
     return declared_type.isCompatibleDeclaration(attachment_type);
 }
 
-pub fn decodeAlloc(alloc: std.mem.Allocator, value: []const u8) !Decoded {
-    const parsed = try parseRequired(value);
-    const effective_media_type = if (parsed.has_explicit_media_type)
-        try alloc.dupe(u8, parsed.media_type)
-    else if (parsed.media_type.len == 0)
-        try alloc.dupe(u8, "text/plain;charset=US-ASCII")
-    else
-        try std.fmt.allocPrint(alloc, "text/plain{s}", .{parsed.media_type});
-    errdefer alloc.free(effective_media_type);
-    const decoded_len = try parsed.decodedSize();
-    const decoded = try alloc.alloc(u8, decoded_len);
-    errdefer alloc.free(decoded);
-    switch (parsed.encoding) {
-        .base64 => std.base64.standard.Decoder.decode(decoded, parsed.payload) catch return error.InvalidBase64,
-        .percent => try percentDecode(decoded, parsed.payload),
+/// A parsed data URI whose complete payload passed validation. Holding one is
+/// the evidence that the payload is well formed (canonical padded standard
+/// base64, or complete percent escapes) and decodes to `decoded_size` bytes.
+/// It borrows the URI text, which must not change while the value is in use.
+/// Build it only through `validate`, and pass it down instead of the URI text
+/// so each layer of one request reuses the single validation.
+pub const Validated = struct {
+    uri: []const u8,
+    parsed: Parsed,
+    decoded_size: usize,
+
+    pub fn decodeAlloc(self: Validated, alloc: std.mem.Allocator) !Decoded {
+        const parsed = self.parsed;
+        const effective_media_type = if (parsed.has_explicit_media_type)
+            try alloc.dupe(u8, parsed.media_type)
+        else if (parsed.media_type.len == 0)
+            try alloc.dupe(u8, "text/plain;charset=US-ASCII")
+        else
+            try std.fmt.allocPrint(alloc, "text/plain{s}", .{parsed.media_type});
+        errdefer alloc.free(effective_media_type);
+        const decoded = try alloc.alloc(u8, self.decoded_size);
+        errdefer alloc.free(decoded);
+        switch (parsed.encoding) {
+            // The standard decoder checks the alphabet and padding as it
+            // goes, so a value that did not come from `validate` still fails.
+            .base64 => std.base64.standard.Decoder.decode(decoded, parsed.payload) catch return error.InvalidBase64,
+            .percent => try percentDecode(decoded, parsed.payload),
+        }
+        return .{
+            .media_type = effective_media_type,
+            .media_type_essence = effective_media_type[0 .. std.mem.indexOfScalar(u8, effective_media_type, ';') orelse effective_media_type.len],
+            .data = decoded,
+            .has_explicit_media_type = parsed.has_explicit_media_type,
+        };
     }
-    return .{
-        .media_type = effective_media_type,
-        .media_type_essence = effective_media_type[0 .. std.mem.indexOfScalar(u8, effective_media_type, ';') orelse effective_media_type.len],
-        .data = decoded,
-        .has_explicit_media_type = parsed.has_explicit_media_type,
-    };
+};
+
+/// Parse a data URI and validate its whole payload, once.
+pub fn validate(value: []const u8) !Validated {
+    const parsed = try parseRequired(value);
+    return .{ .uri = value, .parsed = parsed, .decoded_size = try parsed.decodedSize() };
+}
+
+pub fn decodeAlloc(alloc: std.mem.Allocator, value: []const u8) !Decoded {
+    return (try validate(value)).decodeAlloc(alloc);
 }
 
 fn validMediaTypeEssence(value: []const u8) bool {
@@ -342,8 +368,7 @@ pub fn validateCanonicalStandardBase64(data: []const u8) !usize {
     while (padding < data.len and data[data.len - 1 - padding] == '=') : (padding += 1) {}
     if (padding > 2) return error.InvalidBase64;
     const content_end = data.len - padding;
-    for (data[0..content_end]) |byte| _ = standardBase64Index(byte) orelse return error.InvalidBase64;
-    for (data[content_end..]) |byte| if (byte != '=') return error.InvalidBase64;
+    if (!isStandardBase64Alphabet(data[0..content_end])) return error.InvalidBase64;
     if (padding == 1) {
         if (content_end < 3 or (standardBase64Index(data[content_end - 1]).? & 0x03) != 0)
             return error.InvalidBase64;
@@ -352,6 +377,28 @@ pub fn validateCanonicalStandardBase64(data: []const u8) !usize {
             return error.InvalidBase64;
     }
     return decoded_size;
+}
+
+/// True when every byte is in the standard base64 alphabet (no padding).
+/// Inline media payloads run to megabytes, so whole blocks are classified
+/// with vector compares; the scalar tail uses the same table as the decoder.
+fn isStandardBase64Alphabet(data: []const u8) bool {
+    const lanes = 32;
+    const Block = @Vector(lanes, u8);
+    var index: usize = 0;
+    while (data.len - index >= lanes) : (index += lanes) {
+        const block: Block = data[index..][0..lanes].*;
+        // Fold case: bit 0x20 separates 'A'...'Z' from 'a'...'z'.
+        const letter = (block | @as(Block, @splat(0x20))) -% @as(Block, @splat('a')) < @as(Block, @splat(26));
+        const digit = block -% @as(Block, @splat('0')) < @as(Block, @splat(10));
+        const plus = block == @as(Block, @splat('+'));
+        const slash = block == @as(Block, @splat('/'));
+        const yes: @Vector(lanes, bool) = @splat(true);
+        const valid = @select(bool, letter, yes, @select(bool, digit, yes, @select(bool, plus, yes, slash)));
+        if (!@reduce(.And, valid)) return false;
+    }
+    for (data[index..]) |byte| _ = standardBase64Index(byte) orelse return false;
+    return true;
 }
 
 fn standardBase64Index(byte: u8) ?u8 {
@@ -459,4 +506,80 @@ fn decodeAllocationFixture(alloc: std.mem.Allocator) !void {
 
 test "RFC 2397 decoder is allocation-failure safe" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeAllocationFixture, .{});
+}
+
+test "validated data URI carries its size and decodes once" {
+    const alloc = std.testing.allocator;
+    const uri = "data:audio/wav;base64,AQIDBA==";
+    const validated = try validate(uri);
+    try std.testing.expectEqualStrings(uri, validated.uri);
+    try std.testing.expectEqual(@as(usize, 4), validated.decoded_size);
+    try std.testing.expectEqual(try validated.parsed.decodedSize(), validated.decoded_size);
+    var decoded = try validated.decodeAlloc(alloc);
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqualStrings("audio/wav", decoded.media_type);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, decoded.data);
+
+    const percent = try validate("data:,a%20b");
+    try std.testing.expectEqual(@as(usize, 3), percent.decoded_size);
+    var percent_decoded = try percent.decodeAlloc(alloc);
+    defer percent_decoded.deinit(alloc);
+    try std.testing.expectEqualStrings("a b", percent_decoded.data);
+
+    // Validation fails before any decoded allocation is made.
+    try std.testing.expectError(error.InvalidBase64, validate("data:audio/wav;base64,AQID*A=="));
+    try std.testing.expectError(error.InvalidBase64, validate("data:audio/wav;base64,AQIDBB=="));
+    try std.testing.expectError(error.InvalidBase64, validate("data:audio/wav;base64,AQIDBA="));
+    try std.testing.expectError(error.InvalidDataUri, validate("data:,a%2"));
+    try std.testing.expectError(error.InvalidDataUri, validate("https://example.com/a.wav"));
+    try std.testing.expectError(error.InvalidBase64, decodeAlloc(std.testing.failing_allocator, "data:audio/wav;base64,AQIDBB=="));
+}
+
+test "canonical base64 validation matches a scalar reference at every length and position" {
+    const Reference = struct {
+        fn validate(data: []const u8) !usize {
+            const decoded_size = std.base64.standard.Decoder.calcSizeForSlice(data) catch
+                return error.InvalidBase64;
+            var padding: usize = 0;
+            while (padding < data.len and data[data.len - 1 - padding] == '=') : (padding += 1) {}
+            if (padding > 2) return error.InvalidBase64;
+            const content_end = data.len - padding;
+            for (data[0..content_end]) |byte| _ = standardBase64Index(byte) orelse return error.InvalidBase64;
+            if (padding == 1) {
+                if (content_end < 3 or (standardBase64Index(data[content_end - 1]).? & 0x03) != 0)
+                    return error.InvalidBase64;
+            } else if (padding == 2) {
+                if (content_end < 2 or (standardBase64Index(data[content_end - 1]).? & 0x0f) != 0)
+                    return error.InvalidBase64;
+            }
+            return decoded_size;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var raw: [150]u8 = undefined;
+    for (&raw, 0..) |*byte, index| byte.* = @truncate(index *% 151 +% 17);
+    var encoded_buffer: [200]u8 = undefined;
+    // Lengths cross the 32-byte block boundary with every padding form.
+    for (0..raw.len + 1) |len| {
+        const encoded = std.base64.standard.Encoder.encode(&encoded_buffer, raw[0..len]);
+        try std.testing.expectEqual(len, try validateCanonicalStandardBase64(encoded));
+        const copy = try alloc.dupe(u8, encoded);
+        defer alloc.free(copy);
+        // Every byte value at every position agrees with the scalar rule,
+        // including non-canonical trailing bits and misplaced padding.
+        for (copy, 0..) |original, position| {
+            for (0..256) |value| {
+                copy[position] = @intCast(value);
+                const expected = Reference.validate(copy);
+                const actual = validateCanonicalStandardBase64(copy);
+                try std.testing.expectEqual(expected, actual);
+            }
+            copy[position] = original;
+        }
+    }
+    try std.testing.expectError(error.InvalidBase64, validateCanonicalStandardBase64("AQID\n"));
+    try std.testing.expectError(error.InvalidBase64, validateCanonicalStandardBase64("AQ=="[0..3]));
+    try std.testing.expectError(error.InvalidBase64, validateCanonicalStandardBase64("A==="));
+    try std.testing.expectError(error.InvalidBase64, validateCanonicalStandardBase64("AR=="));
+    try std.testing.expectError(error.InvalidBase64, validateCanonicalStandardBase64("AQJ="));
 }

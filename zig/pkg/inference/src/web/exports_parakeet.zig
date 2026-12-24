@@ -133,3 +133,12 @@ export fn parakeet_last_stats(handle: u32, out_ptr: [*]f64, out_capacity: Len) u
 export fn parakeet_unload(handle: u32) void {
     api.unload(handle);
 }
+
+/// Encoder plan statistics for `handle` into `out` (forwards, guided
+/// forwards, segments, nodes, divergences). Returns 0 when it runs eagerly.
+export fn parakeet_plan_stats(handle: u32, out: [*]f64) u32 {
+    const model = api.get(handle) catch return 0;
+    const stats = model.planStats() orelse return 0;
+    for ([_]u64{ stats.forwards, stats.guided_forwards, stats.segments, stats.nodes, stats.divergences }, 0..) |value, i| out[i] = @floatFromInt(value);
+    return 1;
+}

@@ -35,6 +35,7 @@ enum { ANTFLY_PURPOSE_UNCLASSIFIED, ANTFLY_PURPOSE_KV_STATE,
        ANTFLY_PURPOSE_MODEL_CACHE, ANTFLY_PURPOSE_COMMAND_WORKSPACE,
        ANTFLY_PURPOSE_COUNT };
 static uint64_t antfly_buffer_purpose_live[ANTFLY_PURPOSE_COUNT];
+static const char *const antfly_buffer_purpose_names[ANTFLY_PURPOSE_COUNT] = { "unclassified", "kv_state", "model_cache", "command_workspace" };
 // All root mutations and interval list updates share one lock. Allocation/free
 // paths already operate once per real buffer, never per kernel/tile/element.
 // No SDK call, allocator, callback or provider lock runs while this lock is held.
@@ -125,6 +126,7 @@ _Static_assert(sizeof(AntflyObservationLayoutBefore) == sizeof(AntflyObservation
     uint8_t purpose;
 }
 @end
+static uint64_t antfly_buffer_trace_min_bytes(void);
 @implementation AntflyMetalBufferObservation
 - (void)dealloc {
     pthread_mutex_lock(&antfly_buffer_root_mutex);
@@ -144,6 +146,12 @@ _Static_assert(sizeof(AntflyObservationLayoutBefore) == sizeof(AntflyObservation
     }
     antfly_buffer_interval_update();
     pthread_mutex_unlock(&antfly_buffer_root_mutex);
+    const uint64_t trace_min = antfly_buffer_trace_min_bytes();
+    if (trace_min != 0 && !alias && bytes >= trace_min) {
+        fprintf(stderr, "metal_buffer_free: mb=%.1f purpose=%s owned_live_mb=%.1f\n", (double)bytes / 1048576.0,
+            antfly_buffer_purpose_names[purpose],
+            (double)atomic_load_explicit(&antfly_buffer_memory[ANTFLY_BUFFER_OWNED_LIVE], memory_order_relaxed) / 1048576.0);
+    }
 }
 @end
 
@@ -155,6 +163,24 @@ static id<MTLBuffer> antfly_observe_metal_buffer(id<MTLBuffer> __attribute__((ns
 static id<MTLBuffer> antfly_observe_metal_buffer(id<MTLBuffer> __attribute__((ns_consumed)) buffer, int kind) {
     return antfly_observe_metal_buffer_purpose(buffer, kind, ANTFLY_PURPOSE_UNCLASSIFIED);
 }
+// ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=<n> prints every owned buffer of at
+// least n MiB as it is created (its allocated size, storage mode, purpose and
+// the owned total after it) and again as it is destroyed, so the buffers a
+// process still holds are the lines without a match. A graph plan slot also
+// prints its index when it is allocated or grown. No-copy aliases of mapped
+// files are not printed.
+static uint64_t antfly_buffer_trace_min_bytes(void) {
+    static _Atomic uint64_t cached = UINT64_MAX;
+    uint64_t value = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (value == UINT64_MAX) {
+        const char *raw = getenv("ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB");
+        const long parsed = raw != NULL && raw[0] != '\0' ? strtol(raw, NULL, 10) : 0;
+        value = parsed > 0 ? (uint64_t)parsed * 1024u * 1024u : 0;
+        atomic_store_explicit(&cached, value, memory_order_relaxed);
+    }
+    return value;
+}
+
 static id<MTLBuffer> antfly_observe_metal_buffer_purpose(id<MTLBuffer> __attribute__((ns_consumed)) buffer, int kind, uint8_t purpose) {
     if (buffer == nil || objc_getAssociatedObject(buffer, &antfly_buffer_observation_key) != nil) return buffer;
     AntflyMetalBufferObservation *owner = [AntflyMetalBufferObservation new];
@@ -184,6 +210,14 @@ static id<MTLBuffer> antfly_observe_metal_buffer_purpose(id<MTLBuffer> __attribu
     }
     antfly_buffer_interval_update();
     pthread_mutex_unlock(&antfly_buffer_root_mutex);
+    const uint64_t trace_min = antfly_buffer_trace_min_bytes();
+    if (trace_min != 0 && !owner->alias && owner->bytes >= trace_min) {
+        fprintf(stderr, "metal_buffer_alloc: mb=%.1f storage=%s purpose=%s initialized=%d owned_live_mb=%.1f\n",
+            (double)owner->bytes / 1048576.0,
+            buffer.storageMode == MTLStorageModePrivate ? "private" : "shared",
+            antfly_buffer_purpose_names[owner->purpose], kind == ANTFLY_BUFFER_INITIALIZED ? 1 : 0,
+            (double)atomic_load_explicit(&antfly_buffer_memory[ANTFLY_BUFFER_OWNED_LIVE], memory_order_relaxed) / 1048576.0);
+    }
     // The token has no reference to its buffer. Retained views/commands keep the
     // association alive; releasing one caller handle never decrements early.
     objc_setAssociatedObject(buffer, &antfly_buffer_observation_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);

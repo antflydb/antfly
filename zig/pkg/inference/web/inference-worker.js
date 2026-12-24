@@ -18,7 +18,7 @@ import { streamRegisterSafetensors } from './runtime/safetensors-stream.js';
 import { streamRegisterGguf } from './runtime/gguf-stream.js';
 import { ExtractionSession } from './runtime/extraction-session.js';
 import { WhisperSession } from './runtime/whisper-session.js';
-import { blobReader, diarize, loadDiarizer, openDiarizationStream, unloadDiarizer } from './runtime/diarization-session.js';
+import { blobReader, diarize, diarizerPlanStats, loadDiarizer, openDiarizationStream, unloadDiarizer } from './runtime/diarization-session.js';
 import { ParakeetSession } from './runtime/parakeet-session.js';
 
 // Replaced with a content identity when preparing the npm runtime assets.
@@ -239,6 +239,7 @@ function getGpuImports(memoryFn) {
     gpu_conv1d_im2col: (input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor) => gpuAsync({ cmd: 'conv1d_im2col', input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor }),
     gpu_relative_attention: (qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale) => gpuAsync({ cmd: 'relative_attention', qContent, qPosition, k, v, positions, out, seqLen, heads, headDim, scale }),
     gpu_attention_local: (q, k, v, mask, out, batch, seqLen, numHeads, headDim, window) => gpuAsync({ cmd: 'attention_local', q, k, v, mask, out, batch, seqLen, numHeads, headDim, window }),
+    gpu_flash_attention: (q, k, v, out, batch, qLen, kvLen, heads, kvHeads, headDim, causal, window) => gpuAsync({ cmd: 'flash_attention', q, k, v, out, batch, qLen, kvLen, heads, kvHeads, headDim, causal, window }),
 
     gpu_add: (a, b, out, len) => {
       gpuAsync({ cmd: 'add', a, b, out, len });
@@ -628,6 +629,7 @@ self.onmessage = async (e) => {
             gpu_matmul_transb_iq3_s_mmv: () => {},
             gpu_attention: () => {},
             gpu_attention_local: () => {},
+            gpu_flash_attention: () => {},
             gpu_matmul_transb_f16: () => {},
             gpu_kernel: () => {},
             gpu_flush: () => {},
@@ -1326,8 +1328,12 @@ self.onmessage = async (e) => {
       // --- Parakeet worker handlers ---
 
       case 'parakeet-load': {
-        const model = await parakeet.load(e.data.files, e.data.precision, progress => self.postMessage({ type: 'progress', id, ...progress }));
+        const model = await parakeet.load(e.data.files, e.data.precision, progress => self.postMessage({ type: 'progress', id, ...progress }), { plans: e.data.plans !== false });
         self.postMessage({ type: 'parakeet-load-done', id, model });
+        break;
+      }
+      case 'parakeet-plan-stats': {
+        self.postMessage({ type: 'parakeet-plan-stats-done', id, stats: parakeet?.planStats() ?? null });
         break;
       }
       case 'parakeet-run': {
@@ -1366,6 +1372,8 @@ self.onmessage = async (e) => {
         resetDiarizer();
         const controller = new AbortController();
         diarizerLoad = controller;
+        // Plans apply to models finalized after the switch.
+        abi.exports.inference_set_plans?.(e.data.plans !== false ? 1 : 0);
         const loaded = await loadDiarizer({
           signal: controller.signal,
           abi,
@@ -1381,6 +1389,11 @@ self.onmessage = async (e) => {
         diarizerLoad = null;
         diarizer = loaded;
         self.postMessage({ type: 'diarization-load-done', id, model: { format: diarizer.format, weightBytes: diarizer.weightBytes, tensorCount: diarizer.tensorCount } });
+        break;
+      }
+      case 'diarization-plan-stats': {
+        if (!diarizer) throw new Error('No diarization model is loaded');
+        self.postMessage({ type: 'diarization-plan-stats-done', id, stats: diarizerPlanStats(abi, diarizer) });
         break;
       }
       case 'diarization-run': {

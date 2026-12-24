@@ -15,7 +15,10 @@
 
 test "GLiDE CUDA focused test closure" {
     _ = @import("architectures/session_factory.zig");
+    _ = @import("models/load_plan.zig");
     _ = @import("finetune/glide_training.zig");
+    _ = @import("finetune/decider_training.zig");
+    _ = @import("pipelines/glide_images.zig");
     _ = @import("ops/cuda/cuda_compute.zig");
     _ = @import("ops/cuda/families/qwen35/glide/delta.zig");
 }
@@ -55,5 +58,244 @@ test "GLiDE CUDA decoder training row sums retain the small residual in the refe
         var means: [6]f32 = undefined;
         try cb.glinerBoundaryDownload(output, &means);
         for (means) |m| try std.testing.expectEqual(@as(f32, if (order == .descending) 1.0 / 2048.0 else 0), m);
+    }
+}
+
+test "GLiDE CUDA offloaded NF4 expansion and adapter widening match the host decoder" {
+    const std = @import("std");
+    const nf4 = @import("finetune/qlora_nf4.zig");
+    const Tensor = @import("backends/tensor.zig").Tensor;
+    const a = std.testing.allocator;
+    var device = try @import("graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    if (!@import("ops/cuda/offloaded_nf4.zig").supportsDevice(&device.backend.ctx.info)) return error.SkipZigTest;
+    const cb = device.backend.computeBackend();
+    // Cross a device tile, a quantization block and the final half2 store.
+    const n = 4 * 1024 * 1024 + 65;
+    const source = try a.alloc(f32, n);
+    defer a.free(source);
+    const bf16 = try a.alloc(u16, n);
+    defer a.free(bf16);
+    for (source, bf16, 0..) |*v, *bits, i| {
+        const scale: f32 = @floatFromInt(i / 64 % 7);
+        bits.* = @truncate(@as(u32, @bitCast(scale * nf4.NF4_CODE[i % 16])) >> 16);
+        v.* = @bitCast(@as(u32, bits.*) << 16);
+    }
+    const weight = Tensor{ .data = std.mem.sliceAsBytes(bf16), .dtype = .bf16, .shape = &.{ 1, n }, .name = "projection", .allocator = a, .owns_data = false, .owns_shape = false };
+    const bytes = try device.backend.insertOffloadedNf4("projection", &weight);
+    var reference = try nf4.quantize(a, source, .{ .double_quant = false });
+    defer reference.deinit();
+    const encoded = device.backend.offloaded_nf4.get("projection").?.compressed;
+    try std.testing.expectEqualSlices(u8, reference.codes, encoded.codes);
+    try std.testing.expectEqualSlices(f32, reference.scales, encoded.scales);
+    const uploaded = device.backend.stats.h2d_bytes;
+    const compact = try cb.getWeight("projection");
+    defer cb.free(compact);
+    try std.testing.expectEqual(bytes, device.backend.stats.h2d_bytes - uploaded);
+    const downloaded = device.backend.stats.d2h_bytes;
+    const widened = try @import("ops/cuda/resident_structured.zig").frozenWeightF32(device.backend, "projection", &.{ 1, n }, false);
+    defer cb.free(widened);
+    try std.testing.expectEqual(downloaded, device.backend.stats.d2h_bytes);
+    try std.testing.expectEqual(2 * bytes, device.backend.stats.h2d_bytes - uploaded);
+    const validation = try cb.residentTrainingValidate(&.{.{ .tensor = widened, .elem_count = n }}, .{});
+    try std.testing.expect(validation.finite and !validation.all_zero);
+    const result = try cb.toFloat32(widened, a);
+    defer a.free(result);
+    const expected = try a.alloc(f16, n);
+    defer a.free(expected);
+    nf4.dequantizeAs(f16, &reference, expected);
+    for (result, expected) |got, want| try std.testing.expectEqual(@as(f32, want), got);
+
+    for ([_]u16{ 0x7FC0, 0x7F80, 0x4780 }) |invalid| {
+        bf16[0] = invalid;
+        const bad = Tensor{ .data = std.mem.sliceAsBytes(bf16[0..1]), .dtype = .bf16, .shape = &.{ 1, 1 }, .name = "invalid", .allocator = a, .owns_data = false, .owns_shape = false };
+        try std.testing.expectError(error.NonFiniteWeight, device.backend.insertOffloadedNf4("invalid", &bad));
+        try std.testing.expect(!device.backend.offloaded_nf4.contains("invalid"));
+    }
+}
+
+test "GLiDE CUDA NF4 uses host conversion with a CUDA 12 driver" {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    var device = try @import("graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    const driver_version = device.backend.ctx.info.driver_version;
+    device.backend.ctx.info.driver_version = 12080;
+    defer device.backend.ctx.info.driver_version = driver_version;
+    const cb = device.backend.computeBackend();
+    var raw = [_]u16{ 0xbf80, 0x0000, 0x3f80 };
+    const tensor = @import("backends/tensor.zig").Tensor{
+        .dtype = .bf16,
+        .shape = &.{ 1, 3 },
+        .name = "projection",
+        .data = std.mem.sliceAsBytes(&raw),
+        .allocator = a,
+        .owns_data = false,
+        .owns_shape = false,
+    };
+    const before = device.backend.stats.h2d_bytes;
+    _ = try device.backend.insertOffloadedNf4("projection", &tensor);
+    try std.testing.expectEqual(before, device.backend.stats.h2d_bytes);
+    const expanded = try cb.getWeight("projection");
+    defer cb.free(expanded);
+    try std.testing.expectEqual(@sizeOf(@TypeOf(raw)), device.backend.stats.h2d_bytes - before);
+    const actual = try cb.toFloat32(expanded, a);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(f32, &.{ -1, 0, 1 }, actual);
+}
+
+test "GLiDE CUDA cuDNN vision attention preserves BSHD positions and noncausal weights" {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    var device = try @import("graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    if (device.backend.ctx.info.compute_major != 12 or device.backend.ctx.info.compute_minor != 1) return error.SkipZigTest;
+    device.backend.glide.gb10_vision_attention = true;
+    const cb = device.backend.computeBackend();
+    const rows = 288;
+    const heads = 16;
+    const dim = 72;
+    const count = rows * heads * dim;
+    const source = try a.alloc(f32, 3 * count);
+    defer a.free(source);
+    const q = source[0..count];
+    const k = source[count .. 2 * count];
+    const v = source[2 * count ..];
+    for (0..rows) |row| for (0..heads) |head| for (0..dim) |lane| {
+        const at = (row * heads + head) * dim + lane;
+        q[at] = @as(f32, @floatFromInt((row * 7 + head * 3 + lane * 11) % 19)) / 8 - 1;
+        k[at] = @as(f32, @floatFromInt((row * 13 + head + lane * 5) % 17)) / 8 - 1;
+        v[at] = @as(f32, @floatFromInt(((row + lane) * (head + 3) + row / 9) % 23)) / 8 - 1;
+    };
+    const tq = try cb.fromFloat32Shape(q, &.{ rows, heads * dim });
+    defer cb.free(tq);
+    const tk = try cb.fromFloat32Shape(k, &.{ rows, heads * dim });
+    defer cb.free(tk);
+    const tv = try cb.fromFloat32Shape(v, &.{ rows, heads * dim });
+    defer cb.free(tv);
+    const out = try cb.scaledDotProductAttentionQwen3VlVision(tq, tk, tv, 1, rows, heads, dim);
+    defer cb.free(out);
+    const vendor = device.backend.embedding_gemma2.cudnn orelse {
+        if (@import("antfly_platform").env.getenv("ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY") != null) return error.CudnnUnavailable;
+        return error.SkipZigTest;
+    };
+    try std.testing.expectEqual(1, vendor.stats().vision_executes);
+    const actual = try cb.toFloat32(out, a);
+    defer a.free(actual);
+    for ([_]usize{ 0, 135, rows - 1 }) |row| for ([_]usize{ 0, 7, heads - 1 }) |head| {
+        const first = (row * heads + head) * dim;
+        var result: [dim]f64 = @splat(0);
+        var total: f64 = 0;
+        for (0..rows) |other| {
+            const next = (other * heads + head) * dim;
+            var score: f64 = 0;
+            for (0..dim) |lane| score += @as(f64, q[first + lane]) * k[next + lane];
+            const weight = @exp(score / @sqrt(@as(f64, dim)));
+            total += weight;
+            for (0..dim) |lane| result[lane] += weight * v[next + lane];
+        }
+        for (result, actual[first..][0..dim]) |expected, value| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected / total)), value, 0.004);
+    };
+}
+
+test "Decider CUDA v1.2 joint token and probability parity" {
+    const std = @import("std");
+    const env = @import("antfly_platform").env;
+    const dir = env.getenv("ANTFLY_DECIDER_CHECKPOINT") orelse return error.MissingDeciderCheckpoint;
+    const fixture = env.getenv("ANTFLY_DECIDER_REFERENCE") orelse return error.MissingGlideFixture;
+    const pipeline = @import("pipelines/glide.zig");
+    const glide = @import("models/glide.zig");
+    const files = @import("util/c_file.zig");
+    const backends = @import("backends/backends.zig");
+    const gpa = std.heap.c_allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { request: std.json.Value, ids: []const i32, markers: []const usize, logits: []const []const f32 };
+    const cases = try std.json.parseFromSliceLeaky([]Case, a, try files.readFileMax(a, fixture, 1 << 24), .{});
+    try std.testing.expect(cases.len > 0);
+    var config = try glide.loadDecisionConfig(a, dir);
+    defer config.deinit(a);
+    try std.testing.expect(config.joint);
+    const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(gpa, try files.readFileFromDir(a, dir, "tokenizer.json"));
+    const tok = tokenizer.tokenizer();
+    defer tok.deinitTokenizer();
+    const questions = (try pipeline.prompt.parseSystemOne(a, cases[0].request)).questions;
+    const states = try a.alloc([]const u8, cases.len);
+    try pipeline.prompt.validateJointTokenizer(a, tok, &config);
+    for (cases, states) |case, *state| {
+        state.* = (try pipeline.prompt.parseSystemOne(a, case.request)).state;
+        var text: std.ArrayList(u8) = .empty;
+        try pipeline.prompt.renderJoint(a, &text, config.codes, state.*, questions);
+        const ids = try tok.encode(a, text.items);
+        try std.testing.expectEqualSlices(i32, case.ids, ids);
+        try std.testing.expectEqual(questions.len, case.markers.len);
+        for (case.markers) |marker| try std.testing.expectEqual(glide.marker_id, ids[marker]);
+    }
+    var manager = backends.SessionManager.initWithIo(gpa, std.testing.io);
+    manager.preferred_backends = &.{.cuda};
+    manager.required_backend = .cuda;
+    const session = try manager.loadModel(dir);
+    defer session.close();
+    // Bisect three questions into [1,2] and keep both groups in request order.
+    const split = try pipeline.execute(a, gpa, session, tok, &config, states[0..1], questions, null, .{ .max_input_tokens = cases[0].ids.len - 1 });
+    try std.testing.expectEqual(2, split.execution_chunks);
+    try std.testing.expectError(error.InferenceInputTokensExceeded, pipeline.prepare(a, gpa, session, tok, &config, states[0..1], questions, null, .{
+        .max_input_tokens = cases[0].ids.len - 1,
+        .split_joint = false,
+    }));
+    for (split.probabilities, questions) |probs, q| try std.testing.expectEqual(q.options.len, probs.len);
+    try std.testing.expectError(error.InferenceInputTokensExceeded, pipeline.prepare(a, gpa, session, tok, &config, states, questions, null, .{ .max_input_tokens = 1 }));
+    for ([_]usize{ 1, pipeline.default_token_budget }) |budget| {
+        const result = try pipeline.execute(a, gpa, session, tok, &config, states, questions, null, .{ .token_budget = budget });
+        var max_error: f64 = 0;
+        var flips: usize = 0;
+        for (cases, 0..) |case, i| {
+            try std.testing.expectEqual(case.ids.len, result.item_tokens[i]);
+            for (case.logits, questions, 0..) |values, question, j| {
+                const expected = try a.alloc(f64, values.len);
+                try glide.optionProbabilities(values, values.len, config.temperature, expected);
+                if (question.kind == .noul) std.mem.reverse(f64, expected);
+                const got = result.probabilities[i * questions.len + j];
+                for (expected, got) |want, actual| max_error = @max(max_error, @abs(want - actual));
+                if (std.mem.indexOfMax(f64, expected) != std.mem.indexOfMax(f64, got)) {
+                    flips += 1;
+                    std.debug.print("Decider item={d} q={d} expected={any} got={any}\n", .{ i, j, expected, got });
+                }
+            }
+        }
+        std.debug.print("Decider tokens={d} chunks={d} max_dprob={d:.6} flips={d}\n", .{ result.prompt_tokens, result.execution_chunks, max_error, flips });
+        try std.testing.expectEqual(0, flips);
+        try std.testing.expect(max_error < 0.05);
+    }
+    // Optional wall time from rendered request inputs to host probabilities.
+    // Keep compilation, model load, token parity checks and warmup out of samples.
+    if (env.getenv("ANTFLY_DECIDER_BENCH_RUNS")) |raw| {
+        const runs = try std.fmt.parseInt(usize, raw, 10);
+        if (runs == 0 or runs > 1000) return error.InvalidBenchmarkRuns;
+        const samples = try a.alloc(u64, runs);
+        const batches = if (states.len == 1) states.len else states.len + 1;
+        for (0..batches) |i| {
+            const batch = if (i == states.len) states else states[i..][0..1];
+            var tokens: usize = 0;
+            for (0..runs + 3) |iteration| {
+                var output = std.heap.ArenaAllocator.init(gpa);
+                defer output.deinit();
+                const start = std.Io.Timestamp.now(std.testing.io, .awake);
+                const result = try pipeline.execute(output.allocator(), gpa, session, tok, &config, batch, questions, null, .{});
+                const elapsed = start.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;
+                tokens = result.prompt_tokens;
+                try std.testing.expectEqual(1, result.execution_chunks);
+                if (iteration >= 3) samples[iteration - 3] = @intCast(elapsed);
+            }
+            const json = try std.json.Stringify.valueAlloc(a, .{
+                .engine = "antfly",
+                .batch = batch.len,
+                .tokens = tokens,
+                .decisions = batch.len * questions.len,
+                .ns = samples,
+            }, .{});
+            std.debug.print("DECIDER_BENCH {s}\n", .{json});
+        }
     }
 }

@@ -46,9 +46,16 @@ pub const images = struct {
     pub const @"routed_block_scaled_matvec_sm120.ptx" = @embedFile("../routed_block_scaled_matvec_sm120.ptx") ++ "\x00";
     pub const @"dense_bf16_matvec.ptx" = @embedFile("../dense_bf16_matvec.ptx") ++ "\x00";
     pub const @"block_decoder_bf16.ptx" = @embedFile("../block_decoder_bf16.ptx") ++ "\x00";
+    pub const @"merged_lora_q8.ptx" = @embedFile("../merged_lora_q8.ptx") ++ "\x00";
     pub const @"adamw_f32.ptx" = @embedFile("../adamw_f32.ptx") ++ "\x00";
     pub const @"softcapped_cross_entropy_f32.ptx" = @embedFile("../softcapped_cross_entropy_f32.ptx") ++ "\x00";
     pub const @"block_scaled_weight_decode_bf16.ptx" = @embedFile("../block_scaled_weight_decode_bf16.ptx") ++ "\x00";
     pub const @"causal_relative_gqa_training.ptx" = @embedFile("../causal_relative_gqa_training.ptx") ++ "\x00";
+    pub const @"bidirectional_delta_training.ptx" = @embedFile("../bidirectional_delta_training.ptx") ++ "\x00";
     pub const @"relative_score_softmax_f32.ptx" = @embedFile("../relative_score_softmax_f32.ptx") ++ "\x00";
+    pub const @"quant_plane_f16.ptx" = @embedFile("../quant_plane_f16.ptx") ++ "\x00";
+    pub const @"paged_causal_prefill_f16_m128n64.ptx" = @embedFile("../paged_causal_prefill_f16_m128n64.ptx") ++ "\x00";
+    pub const @"dense_bf16_projection_k16.ptx" = @embedFile("../dense_bf16_projection_k16.ptx") ++ "\x00";
+    pub const @"dense_q4_0_i8_projection.ptx" = @embedFile("../dense_q4_0_i8_projection.ptx") ++ "\x00";
+    pub const @"memorilla_tiled_prefill.ptx" = @embedFile("../memorilla_tiled_prefill.ptx") ++ "\x00";
 };

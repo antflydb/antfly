@@ -25,9 +25,12 @@ struct GlideDeltaParams {
 };
 // WY representation of 32 rank-one recurrent updates. Chunks and heads are
 // independent here; the lower-triangular solve retains F32 arithmetic.
-extern "C" __global__ void glide_delta_prepare(GlideDeltaParams p) {
+template<unsigned ValueHeadsPerKey>
+__device__ __forceinline__ void prepare_delta_chunk(GlideDeltaParams p) {
     unsigned chunk=blockIdx.x, head=blockIdx.y, tid=threadIdx.x, warp=tid/32;
     unsigned first=chunk*32, length=min(32u,p.tokens-first), width=p.heads*128;
+    unsigned key_width=width/ValueHeadsPerKey, channels=2*key_width+width;
+    unsigned key_offset=(head/ValueHeadsPerKey)*128+tid;
     unsigned base=(chunk*p.heads+head)*32;
     // The fully unrolled triangular solve retains previous rows in
     // registers; shared memory holds only the two tensor-core dot products.
@@ -36,8 +39,8 @@ extern "C" __global__ void glide_delta_prepare(GlideDeltaParams p) {
     __shared__ __align__(32) float kk[32*32];
     __shared__ float g[32], beta[32], cumulative[32];
     for(unsigned t=0;t<32;++t) {
-        unsigned index=(first+t)*3*width+head*128+tid;
-        k[t*128+tid]=__float2half_rn(t<length ? p.conv[index+width] : 0.f);
+        unsigned index=(first+t)*channels+key_offset;
+        k[t*128+tid]=__float2half_rn(t<length ? p.conv[index+key_width] : 0.f);
         q[t*128+tid]=__float2half_rn(t<length ? p.conv[index] : 0.f);
     }
     if(tid<32) {
@@ -77,9 +80,9 @@ extern "C" __global__ void glide_delta_prepare(GlideDeltaParams p) {
     float previous_w[32], previous_u[32];
     #pragma unroll
     for(unsigned t=0;t<32;++t) {
-        unsigned index=(first+t)*3*width+head*128+tid;
-        float w=t<length ? beta[t]*cumulative[t]*p.conv[index+width] : 0.f;
-        float u=t<length ? beta[t]*p.conv[index+2*width] : 0.f;
+        unsigned index=(first+t)*channels+key_offset;
+        float w=t<length ? beta[t]*cumulative[t]*p.conv[index+key_width] : 0.f;
+        float u=t<length ? beta[t]*p.conv[(first+t)*channels+2*key_width+head*128+tid] : 0.f;
         #pragma unroll
         for(unsigned i=0;i<t;++i) {
             w-=kk[t*32+i]*previous_w[i];
@@ -91,15 +94,17 @@ extern "C" __global__ void glide_delta_prepare(GlideDeltaParams p) {
         p.u[(base+t)*128+tid]=u;
         float decay=1;
         for(unsigned j=t+1;j<length;++j) decay*=g[j];
-        p.scaled_k[(base+t)*128+tid]=__float2half_rn(t<length ? p.conv[index+width]*decay : 0.f);
+        p.scaled_k[(base+t)*128+tid]=__float2half_rn(t<length ? p.conv[index+key_width]*decay : 0.f);
     }
 }
 
 // Each block owns 32 value columns of one head. Tensor cores apply an entire
 // chunk, preserving the recurrent state in F32 between chunks.
-extern "C" __global__ void glide_delta_scan(GlideDeltaParams p) {
+template<unsigned ValueHeadsPerKey>
+__device__ __forceinline__ void scan_delta_chunks(GlideDeltaParams p) {
     unsigned head=blockIdx.y, column=blockIdx.x*32, tid=threadIdx.x,warp=tid/32;
-    unsigned width=p.heads*128;
+    unsigned width=p.heads*128, channels=(2*(p.heads/ValueHeadsPerKey)+p.heads)*128;
+    unsigned key_offset=(head/ValueHeadsPerKey)*128;
     __shared__ __align__(32) float state[128*32],delta[32*32],output[32*32];
     __shared__ __align__(32) half staged[128*32],dh[32*32],q[32*128];
     wmma::fragment<wmma::accumulator,16,16,16,float> history[2];
@@ -116,7 +121,7 @@ extern "C" __global__ void glide_delta_scan(GlideDeltaParams p) {
         for(unsigned i=tid;i<128*32;i+=256) {
             staged[i]=__float2half_rn(state[i]);
             unsigned t=i/128,d=i%128;
-            q[i]=__float2half_rn(t<length ? p.conv[(first+t)*3*width+head*128+d] : 0.f);
+            q[i]=__float2half_rn(t<length ? p.conv[(first+t)*channels+key_offset+d] : 0.f);
         }
         __syncthreads();
         unsigned r=((warp%4)/2)*16,c=(warp%2)*16;
@@ -182,3 +187,202 @@ extern "C" __global__ void glide_delta_scan(GlideDeltaParams p) {
     __syncthreads();
     for(unsigned i=tid;i<128*32;i+=256) p.state[(head*128+i/32)*128+column+i%32]=state[i];
 }
+
+
+// Existing callers use equal-width Q/K/V planes. The grouped layout stores
+// two or three independent V/state heads for each shared Q/K head in token-major order.
+extern "C" __global__ void glide_delta_prepare(GlideDeltaParams p) {
+    prepare_delta_chunk<1>(p);
+}
+extern "C" __global__ void glide_delta_scan(GlideDeltaParams p) {
+    scan_delta_chunks<1>(p);
+}
+// Grouped entry points are emitted by tools/cuda/generate_glide_ptx.py.
+
+// One warp owns a 16x16 tile. Register positions follow the documented
+// mma.m16n8k16 accumulator layout (two adjacent columns in each of two rows).
+namespace grouped_delta {
+struct Accumulator16x16 {
+    float x[2][4];
+    __device__ __forceinline__ void apply(uint4 a, uint4 b) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                         "{%0,%1,%2,%3};"
+                         : "+f"(x[j][0]), "+f"(x[j][1]), "+f"(x[j][2]), "+f"(x[j][3])
+                         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(j ? b.z : b.x), "r"(j ? b.w : b.y));
+        }
+    }
+};
+__device__ __forceinline__ uint4 transposed_tile(const half *ptr) {
+    uint4 v;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "r"((unsigned)__cvta_generic_to_shared(ptr)));
+    return v;
+}
+__device__ __forceinline__ uint4 normal_tile(const half *p) {
+    uint4 v;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "r"((unsigned)__cvta_generic_to_shared(p)));
+    return v;
+}
+
+// One 512-thread block owns the full 128x128 F32 state of one value head.
+// A 16-token solve fits in shared memory together with the staged F16
+// history. No inter-block traffic or temporary WY planes are required.
+// Padding by eight half values staggers successive 16-byte rows
+// across shared memory banks. The two sets of eight warps own K and Q respectively.
+template <unsigned ValueHeadsPerKey> __device__ __forceinline__ void grouped_delta_chunk16(GlideDeltaParams p) {
+    const unsigned tid = threadIdx.x, warp = tid / 32, lane = tid % 32, head = blockIdx.y;
+    const unsigned row = lane / 4, col = (lane % 4) * 2;
+    const unsigned width = p.heads * 128, kw = width / ValueHeadsPerKey, channels = width + 2 * kw;
+    const unsigned c = (warp % 8) * 16;
+    __shared__ __align__(32) half s[128 * 136], q[16 * 136], k[16 * 136];
+    __shared__ __align__(32) float kk[256], qk[256];
+    __shared__ float g[16], beta[16], prefix[16], suffix[16];
+    Accumulator16x16 hist[4] = {};
+    for (unsigned t0 = 0; t0 < p.tokens; t0 += 16) {
+        const unsigned len = min(16u, p.tokens - t0);
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                const unsigned sr = 32 * j + (warp / 8) * 16 + row + (i % 2) * 8, sc = c + col + (i / 2) * 8;
+                *(half2 *)&s[sr * 136 + sc] =
+                    __floats2half2_rn(hist[j].x[i / 2][(i % 2) * 2], hist[j].x[i / 2][(i % 2) * 2 + 1]);
+            }
+        }
+        unsigned t = tid / 32, d = (tid % 32) * 4;
+        const float *src = p.conv + (t0 + t) * channels + (head / ValueHeadsPerKey) * 128 + d;
+        float4 qr = t < len ? *(const float4 *)src : make_float4(0, 0, 0, 0);
+        float4 kr = t < len ? *(const float4 *)(src + kw) : make_float4(0, 0, 0, 0);
+        *(half2 *)(q + t * 136 + d) = __floats2half2_rn(qr.x, qr.y);
+        *(half2 *)(q + t * 136 + d + 2) = __floats2half2_rn(qr.z, qr.w);
+        *(half2 *)(k + t * 136 + d) = __floats2half2_rn(kr.x, kr.y);
+        *(half2 *)(k + t * 136 + d + 2) = __floats2half2_rn(kr.z, kr.w);
+        if (tid < 16) {
+            const float *gates = p.gates + (t0 + tid) * width + head * 128;
+            g[tid] = tid < len ? gates[0] : 1.f;
+            beta[tid] = tid < len ? gates[1] : 0.f;
+        }
+        __syncthreads();
+        // Previous history contributes K*S to the solve and Q*S to
+        // the output. Warp zero of each set also computes K*K^T or Q*K^T.
+        Accumulator16x16 prod = {}, scores = {};
+#pragma unroll
+        for (unsigned off = 0; off < 128; off += 16) {
+            uint4 a = normal_tile((warp < 8 ? k : q) + (lane % 16) * 136 + off + lane / 16 * 8);
+            prod.apply(a, transposed_tile(s + (off + lane % 16) * 136 + c + lane / 16 * 8));
+            if (c == 0)
+                scores.apply(a, normal_tile(k + (lane % 8 + (lane / 16) * 8) * 136 + off + ((lane / 8) % 2) * 8));
+        }
+        if (c == 0) {
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned r = row + (i % 2) * 8, b = col + (i / 2) * 8;
+                *(float2 *)((warp < 8 ? kk : qk) + r * 16 + b) =
+                    make_float2(scores.x[i / 2][(i % 2) * 2], scores.x[i / 2][(i % 2) * 2 + 1]);
+            }
+        }
+        if (tid < 16) {
+            float a = 1, b = 1;
+#pragma unroll
+            for (unsigned i = 0; i < 16; ++i) {
+                if (i <= tid)
+                    a *= g[i];
+                else
+                    b *= g[i];
+            }
+            prefix[tid] = a;
+            suffix[tid] = b;
+        }
+        __syncthreads();
+        // No warp still reads the staged state or Q after this barrier.
+        // Reuse their storage for K*S, the solved deltas and the causal
+        // 16x16 attention matrix. The F32 and F16 regions do not overlap.
+        float *prior = (float *)s;
+        if (warp < 8) {
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned r = row + (i % 2) * 8, b = c + col + (i / 2) * 8;
+                *(float2 *)(prior + r * 136 + b) =
+                    make_float2(prod.x[i / 2][(i % 2) * 2], prod.x[i / 2][(i % 2) * 2 + 1]);
+            }
+        }
+        if (tid < 256) {
+            unsigned r = tid / 16, b = tid % 16;
+            // Multiply the intervening gates directly. An exact zero
+            // resets history without ever dividing by a prefix product.
+            float decay = 1.f;
+#pragma unroll
+            for (unsigned j = 1; j < 16; ++j)
+                if (j > b && j <= r)
+                    decay *= g[j];
+            kk[tid] = b < r ? kk[tid] * beta[r] * decay : 0;
+            q[tid] = __float2half_rn(b <= r ? qk[tid] * decay : 0);
+        }
+        __syncthreads();
+        half *delta = s + 32 * 136;
+        // Each lane solves one value column in F32. Round only when
+        // publishing the solved deltas to the tensor-core updates.
+        if (tid < 128) {
+            float u[16];
+#pragma unroll
+            for (unsigned i = 0; i < 16; ++i) {
+                float v = i < len ? p.conv[(t0 + i) * channels + 2 * kw + head * 128 + tid] : 0;
+                float x = (v - prior[i * 136 + tid] * prefix[i]) * beta[i];
+#pragma unroll
+                for (unsigned j = 0; j < i; ++j) x -= kk[i * 16 + j] * u[j];
+                u[i] = x;
+                delta[i * 136 + tid] = __float2half_rn(x);
+            }
+        }
+        *(half2 *)(k + t * 136 + d) = __floats2half2_rn(kr.x * suffix[t], kr.y * suffix[t]);
+        *(half2 *)(k + t * 136 + d + 2) = __floats2half2_rn(kr.z * suffix[t], kr.w * suffix[t]);
+        const float scale = prefix[15];
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) hist[j].x[i / 4][i % 4] *= scale;
+        }
+        __syncthreads();
+        // Advance history by the scaled key outer products, then
+        // combine within-chunk attention with the decayed Q*S term.
+        uint4 v = transposed_tile(delta + (lane % 16) * 136 + c + lane / 16 * 8);
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned sr = 32 * j + warp / 8 * 16;
+            hist[j].apply(transposed_tile(k + (lane % 8 + (lane / 16) * 8) * 136 + sr + ((lane / 8) % 2) * 8), v);
+        }
+        if (warp >= 8) {
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                float scale = prefix[row + (i % 2) * 8];
+                prod.x[i / 2][(i % 2) * 2] *= scale;
+                prod.x[i / 2][(i % 2) * 2 + 1] *= scale;
+            }
+            prod.apply(normal_tile(q + lane % 16 * 16 + lane / 16 * 8), v);
+#pragma unroll
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned r = row + (i % 2) * 8, b = c + col + (i / 2) * 8;
+                if (r < len)
+                    *(float2 *)(p.out + (t0 + r) * width + head * 128 + b) =
+                        make_float2(prod.x[i / 2][(i % 2) * 2], prod.x[i / 2][(i % 2) * 2 + 1]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned sr = 32 * j + (warp / 8) * 16 + row + (i % 2) * 8, sc = c + col + (i / 2) * 8;
+            *(float2 *)(p.state + (head * 128 + sr) * 128 + sc) =
+                make_float2(hist[j].x[i / 2][(i % 2) * 2], hist[j].x[i / 2][(i % 2) * 2 + 1]);
+        }
+    }
+}
+
+} // namespace grouped_delta

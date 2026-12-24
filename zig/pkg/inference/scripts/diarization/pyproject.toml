@@ -18,6 +18,7 @@ transformers = [
 ]
 multilingual = [
     "textgrid>=1.6",
+    "soundfile>=0.12",
 ]
 
 [tool.pytest.ini_options]

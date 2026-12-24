@@ -912,9 +912,16 @@ test "encoder replay invalidates when attention or BLAS workspace moves" {
     try std.testing.expect(!arena.attentionWorkspacesMatch(11, 22, 7, 34));
 }
 
+/// Optional, single-request BF16 token rows widened into caller-owned F32 buffers.
+pub const TokenStates = union(enum) {
+    projected: []f32,
+    dual: struct { layer: usize, intermediate: []f32, final: []f32 },
+};
+
 /// Statically bound model composition; tuned kernels and prepared buffer
 /// ownership remain in the CUDA provider. This adds no runtime dispatch.
 pub const EncoderInvocation = struct {
+    states: ?TokenStates = null,
     policy: EncoderPolicy,
     config: EncoderConfig,
     batch: usize,
@@ -1018,9 +1025,14 @@ pub const EncoderInvocation = struct {
                 try module.launchResidual(&self.ctx, hidden_buf, hidden_buf, bbuf, null, @intCast(rows * hidden), 1, 0);
                 try module.launchScaleDevice(&self.ctx, hidden_buf, hidden_buf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "layer_scalar")), @intCast(rows * hidden));
             }
+            if (job.states) |out| if (out == .dual and out.dual.layer == layer_index + 1) try Operations.readTokenRows(self, hidden_buf, out.dual.intermediate);
         }
         try module.launchRmsNormScheduled(&self.ctx, a, hidden_buf, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.final_norm), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
         try Operations.matmul(self, module, bbuf, a, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.output_projection), rows, hidden, config.outputDim(), .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+        if (job.states) |out| switch (out) {
+            .dual => |v| try Operations.readTokenRows(self, a, v.final),
+            .projected => |v| try Operations.readTokenRows(self, bbuf, v),
+        };
         try module.launchMeanL2(&self.ctx, full, bbuf, mask, @intCast(batch), @intCast(encoder_sequence), config.outputDim());
     }
 };

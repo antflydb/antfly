@@ -43,19 +43,29 @@ pub fn isAudioMediaType(mime: []const u8) bool {
 }
 /// All audio transports normalize to an ordinary document source. A supplied
 /// MIME declaration is validated independently of model/backend selection.
+/// A request's audio as a document input. `inline_data` carries the single
+/// validation of an inline payload to the download step.
+pub const AudioInput = struct {
+    input: Input,
+    inline_data: ?@import("antfly_scraping").data_uri.Validated = null,
+};
+
 pub fn audioInput(a: A, value: []const u8) !Input {
-    const uri = @import("antfly_scraping").data_uri;
-    const url = try @import("antfly_readers").audioSourceUrl(a, value);
+    return (try audioInputValidated(a, value)).input;
+}
+
+pub fn audioInputValidated(a: A, value: []const u8) !AudioInput {
+    // Malformed inline payloads are reported before an unsupported type.
+    const source = try @import("antfly_readers").audioSource(a, value);
     var mime: []const u8 = "";
-    if (try uri.parse(url)) |parsed| {
-        const declared = parsed.effectiveMediaTypeEssence();
+    if (source.inline_data) |validated| {
+        const declared = validated.parsed.effectiveMediaTypeEssence();
         if (!std.ascii.eqlIgnoreCase(declared, "application/octet-stream")) {
             if (!isAudioMediaType(declared)) return error.UnsupportedInferenceMimeType;
-            mime = parsed.media_type;
+            mime = validated.parsed.media_type;
         }
-        _ = try parsed.decodedSize();
     }
-    return .{ .id = "audio-0", .url = url, .media_type = mime };
+    return .{ .input = .{ .id = "audio-0", .url = source.url, .media_type = mime }, .inline_data = source.inline_data };
 }
 
 /// MIME may describe a container or a codec. Ogg is a container for both
@@ -990,4 +1000,34 @@ test "document HTML native blocks retain text without script contents" {
     try std.testing.expectEqualStrings("A & B\nSome text 1 < 2.", page.native_text);
     try std.testing.expectEqualStrings("heading", page.regions[0].label.?);
     try std.testing.expectError(error.DocumentRegionLimitExceeded, src.analyzeWithRegionLimit(a, 1, 1, .{}));
+}
+
+test "audio input carries the validation of an inline recording" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uri = "data:audio/wav;codecs=1;base64,AQIDBA==";
+    const declared = try audioInputValidated(a, uri);
+    try std.testing.expectEqualStrings("audio/wav;codecs=1", declared.input.media_type);
+    try std.testing.expectEqual(uri.ptr, declared.input.url.ptr);
+    try std.testing.expectEqual(uri.ptr, declared.inline_data.?.uri.ptr);
+    try std.testing.expectEqual(@as(usize, 4), declared.inline_data.?.decoded_size);
+
+    const bare = try audioInputValidated(a, "AQIDBA==");
+    try std.testing.expectEqualStrings("", bare.input.media_type);
+    try std.testing.expectEqualStrings("data:application/octet-stream;base64,AQIDBA==", bare.input.url);
+    try std.testing.expectEqual(bare.input.url.ptr, bare.inline_data.?.uri.ptr);
+    try std.testing.expectEqual(@as(usize, 4), bare.inline_data.?.decoded_size);
+
+    const remote = try audioInputValidated(a, "https://example.com/a.wav");
+    try std.testing.expect(remote.inline_data == null);
+    try std.testing.expectEqualStrings("", remote.input.media_type);
+
+    try std.testing.expectError(error.InvalidBase64, audioInputValidated(a, "data:audio/wav;base64,AQID*A=="));
+    try std.testing.expectError(error.InvalidBase64, audioInputValidated(a, "data:audio/wav;base64,AQIDBB=="));
+    try std.testing.expectError(error.InvalidBase64, audioInputValidated(a, "AQIDBB=="));
+    try std.testing.expectError(error.UnsupportedInferenceMimeType, audioInputValidated(a, "data:image/png;base64,AQIDBA=="));
+    // A malformed payload is reported before its unsupported type.
+    try std.testing.expectError(error.InvalidBase64, audioInputValidated(a, "data:image/png;base64,AQIDBB=="));
+    try std.testing.expectError(error.InvalidDocumentSource, audioInputValidated(a, ""));
 }

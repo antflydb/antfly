@@ -726,11 +726,11 @@ envelope fails model load instead of selecting host MoE execution.
 The default CUDA A4B load policy is full residency loaded through a bounded
 pinned-host pipeline; an explicit A4B budget flag is unnecessary for the
 qualified model, although the global backend/combined budgets must still
-admit the allocation. `--a4b-load-strategy legacy` is the rollback to the
+admit the allocation. `ANTFLY_A4B_LOAD_STRATEGY=legacy` is the rollback to the
 prior loader. `pipeline` fails closed on pinned-staging/worker/host-allocation
 problems, while `auto` falls back to `legacy` only in those same cases.
 
-`--a4b-prepared-pack` controls whether an offline-built balanced expert pack
+`ANTFLY_A4B_PREPARED_PACK` (auto, off, required) controls whether an offline-built balanced expert pack
 (`antfly-inference-dev a4b-pack`) is used instead of the canonical GGUF. The
 default `auto` policy uses `$MODEL/a4b-cuda-pack-v2` when present; an absent
 pack uses the canonical GGUF normally, and a stale, malformed, or
@@ -742,7 +742,7 @@ per-shard SHA-256 digests for offline verification.
 
 For rolling workers, clean checkpoint pages remain in the reclaimable kernel
 page cache after a successful full-residency upload. Use
-`--a4b-drop-host-cache-after-load` when host-memory pressure matters more
+`ANTFLY_A4B_DROP_HOST_CACHE_AFTER_LOAD=1` when host-memory pressure matters more
 than replacement-worker admission. Server `startup_strategy: "prefetch"` can
 warm the canonical GGUF or an installed prepared pack without creating a CUDA
 session; this is an operator-controlled cache-warming mechanism, not a
@@ -1531,7 +1531,8 @@ Use `--targets all` to train the four attention projections in each of the
 and traverses all 48 visits in CUDA. A shared adapter receives every tied
 visit's gradient before one AdamW update. The native path uses cuBLASLt
 and resident CUDA kernels for tensor arithmetic, loss, and the optimizer.
-Python is used for offline comparisons and checkpoint materialization.
+The same Zig executable merges the trained adapter into a serving checkpoint.
+Training and merging require no Python packages.
 
 The default `--targets head` mode caches the final BF16 decoder features for
 the supervised tokens and trains only `model.llm.unembed`.
@@ -1542,6 +1543,8 @@ zig build -Dcuda=true -Doptimize=ReleaseFast inference-inkling2-train-cuda
 zig-out/bin/antfly-inference-inkling2-train-cuda \
   "$INKLING2_MODEL_DIR" "$TRAIN_JSONL" "$OUTPUT_DIR" \
   --targets all --eval-dataset "$EVAL_JSONL" --rank 8 --steps 32
+zig-out/bin/antfly-inference-inkling2-train-cuda merge-adapter \
+  "$INKLING2_MODEL_DIR" "$OUTPUT_DIR" "$MERGED_MODEL_DIR"
 zig build -Dcuda=true -Doptimize=ReleaseFast inference-test-cuda-frozen-head-training
 ```
 
@@ -1550,8 +1553,11 @@ supervise. Each update consumes one conversation. The command writes
 PEFT-compatible A and B tensors, the adapter config, and a results
 file to a fresh output directory. It reloads the tensors and verifies
 the loss after export. Both target modes export the unpadded Transformers
-`lm_head`. The native checkpoint materializer in
-`scripts/inkling2/merge_attention_adapter.py` accepts either export.
+`lm_head`. The CUDA merge command accepts either export and verifies the frozen byte ranges before publishing the checkpoint.
+Keep `result.json` with the adapter. Both CUDA training modes record a BLAKE3
+fingerprint of the parsed model configuration and the complete decoder shard.
+CUDA merge requires a matching fingerprint. Older adapters without this field
+must be re-exported from training with the updated trainer.
 Full training accepts up to 2,304 input tokens, excluding the final label.
 
 ### Native Inkling decoder backward qualification

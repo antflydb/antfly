@@ -2665,6 +2665,13 @@ static int retained_sum_rms_check(antfly_metal_decode_runtime *r, size_t rows, s
 
 static int prefill_columns_check(antfly_metal_decode_runtime *r, size_t seq, size_t vh) {
     @autoreleasepool {
+        // Past 2,048 rows this check qualifies the strict schedule: bit-equal to
+        // the one-column recurrence. Serving takes the shorter prompts' schedule
+        // there unless this switch is set.
+        if (seq > 2048)
+            setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_RECURRENCE", "1", 1);
+        else
+            unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_RECURRENCE");
         size_t channels = (32 + vh) * 128;
         size_t counts[15] = {
             seq * channels, channels * 4, seq * vh,       seq * vh,       vh,           vh,

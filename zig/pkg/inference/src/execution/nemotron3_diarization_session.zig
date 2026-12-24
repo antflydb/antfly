@@ -106,7 +106,11 @@ pub const Runner = struct {
     control: Control,
 
     fn runOne(self: *Runner, allocator: Allocator, name: []const u8, values: []const f32, rows: usize, width: usize) ![]f32 {
-        const inputs = [_]Tensor{Tensor.borrowFloat32(allocator, name, &.{ @intCast(rows), @intCast(width) }, values)};
+        // One sequence of `rows`: the session layer reads the leading
+        // dimension as a batch and sizes its workspace by batch times
+        // sequence, so a `[rows, width]` input was admitted as `rows`
+        // sequences of `rows` and a 30 s chunk asked for gigabytes.
+        const inputs = [_]Tensor{Tensor.borrowFloat32(allocator, name, &.{ 1, @intCast(rows), @intCast(width) }, values)};
         const outputs = try self.session.runWithControl(&inputs, allocator, self.control);
         defer {
             for (outputs) |*tensor| tensor.deinit();
@@ -133,7 +137,19 @@ pub const Runner = struct {
             .embed = embed,
             .step = .{ .context = self, .run = step },
             .silence = silence(self.session) orelse return error.UnsupportedSpeakerModel,
+            .wake = wake,
         };
+    }
+
+    /// The model's device starts waking while the caller computes features.
+    /// Skipped while another request runs the model: the device is awake.
+    fn wake(context: *anyopaque) void {
+        const self: *Runner = @ptrCast(@alignCast(context));
+        if (self.session.vtable != &vtable) return;
+        const model_owner = owner(self.session.ptr);
+        if (!model_owner.gate.tryLock()) return;
+        defer model_owner.gate.unlock();
+        model_owner.model.wakeDevice();
     }
 };
 
@@ -169,7 +185,7 @@ fn close(ptr: *anyopaque) void {
 }
 
 fn inputInfo(_: *anyopaque) []const TensorInfo {
-    return &.{.{ .name = "embeds", .dtype = .f32, .shape = &.{ -1, -1 } }};
+    return &.{.{ .name = "embeds", .dtype = .f32, .shape = &.{ 1, -1, -1 } }};
 }
 
 fn outputInfo(_: *anyopaque) []const TensorInfo {
@@ -179,9 +195,9 @@ fn outputInfo(_: *anyopaque) []const TensorInfo {
 const Operation = enum { embed, step };
 
 fn operation(c: model_config.Config, input: TensorInfo) !struct { op: Operation, rows: usize } {
-    if (input.dtype != .f32 or input.shape.len != 2) return error.InvalidInputShape;
-    const rows = std.math.cast(usize, input.shape[0]) orelse return error.InvalidInputShape;
-    const width = std.math.cast(usize, input.shape[1]) orelse return error.InvalidInputShape;
+    if (input.dtype != .f32 or input.shape.len != 3 or input.shape[0] != 1) return error.InvalidInputShape;
+    const rows = std.math.cast(usize, input.shape[1]) orelse return error.InvalidInputShape;
+    const width = std.math.cast(usize, input.shape[2]) orelse return error.InvalidInputShape;
     if (rows == 0) return error.InvalidInputShape;
     if (std.mem.eql(u8, input.name, "features")) {
         if (width != c.num_mel_bins) return error.InvalidInputShape;
@@ -194,8 +210,7 @@ fn operation(c: model_config.Config, input: TensorInfo) !struct { op: Operation,
     return error.InvalidInputShape;
 }
 
-/// Run admission sizes a call from its single input; the leading dimension
-/// (`batch` to the session layer) is the row count, not a batch.
+/// Run admission sizes a call from its single `[1, rows, width]` input.
 fn runGeometry(ptr: *anyopaque, inputs: SessionShape.ShapeInputs, _: usize) !?SessionShape.RunGeometry {
     if (inputs.len() != 1) return error.InvalidInputShape;
     const self = owner(ptr);
@@ -255,8 +270,11 @@ fn runWithControl(ptr: *anyopaque, inputs: []const Tensor, a: Allocator, control
     try control.check();
     const c = self.model.config;
     const result, const name, const width: usize = switch (selected.op) {
-        .embed => .{ try arch.embed(&self.model.compute, a, c, values, selected.rows), "embeds", c.hidden_size },
-        .step => .{ try arch.stepLogits(&self.model.compute, a, c, values, selected.rows), "logits", c.num_speakers },
+        // Through the model's plan (`ANTFLY_INFERENCE_PLAN=0` runs eagerly):
+        // a forward is then a few command frames instead of one submission
+        // per operation, each waited for.
+        .embed => .{ try self.model.embed(a, values, selected.rows), "embeds", c.hidden_size },
+        .step => .{ try self.model.stepLogits(a, values, selected.rows), "logits", c.num_speakers },
     };
     errdefer a.free(result);
     try control.check();
@@ -278,14 +296,50 @@ test "nemotron3 diarization admission grows with the step length" {
     try std.testing.expectEqual(@as(usize, 16 * 512 * 4), embed.output_bytes);
 }
 
+test "nemotron3 diarization step is admitted as one sequence" {
+    const memory = @import("../runtime/tier/memory.zig");
+    const c = model_config.Config{};
+    // The offline profile's longest step: speaker cache, FIFO, chunk and
+    // right context.
+    const rows: usize = 684;
+    const shape = [_]i64{ 1, rows, c.hidden_size };
+    const selected = try operation(c, .{ .name = "embeds", .dtype = .f32, .shape = &shape });
+    try std.testing.expectEqual(rows, selected.rows);
+    const geometry = try estimateRun(c, selected.op, selected.rows);
+    var controller = memory.AdmissionController{};
+    const admission = SessionShape.RunAdmission{
+        .controller = &controller,
+        .backend_class = .gpu,
+        .limits = .{},
+        .static_workspace_bytes = 1,
+        .check_live_memory = false,
+        .model_profile = .{
+            .hidden_size = c.hidden_size,
+            .intermediate_size = c.intermediate_size,
+            .attention_heads = c.num_attention_heads,
+            .quadratic_attention = true,
+        },
+    };
+    const amounts = try admission.estimateRequest(.{
+        .batch = @intCast(shape[0]),
+        .sequence = geometry.sequence,
+        .input_bytes = rows * c.hidden_size * @sizeOf(f32),
+        .output_bytes = geometry.output_bytes,
+        .workspace_bytes = geometry.workspace_bytes,
+    }, &.{});
+    // Admitted as `rows` sequences of `rows`, the same step asked for 13 GiB.
+    try std.testing.expect(amounts.backend_scratch_bytes < 256 * 1024 * 1024);
+    try std.testing.expectError(error.InvalidInputShape, operation(c, .{ .name = "embeds", .dtype = .f32, .shape = &.{ @intCast(rows), c.hidden_size } }));
+}
+
 test "diarization session admits a partial Sortformer tail and budgets its convolution" {
     const c = model_config.Config{ .encoder = .sortformer };
     for ([_]usize{ 1, 7, 8, 9, 17 }) |rows| {
-        const selected = try operation(c, .{ .name = "features", .dtype = .f32, .shape = &.{ @intCast(rows), c.num_mel_bins } });
+        const selected = try operation(c, .{ .name = "features", .dtype = .f32, .shape = &.{ 1, @intCast(rows), c.num_mel_bins } });
         const geometry = try estimateRun(c, selected.op, selected.rows);
         try std.testing.expectEqual(arch.embedFrames(c, rows) * c.hidden_size * 4, geometry.output_bytes);
         const conv = ((rows + 1) / 2) * ((c.num_mel_bins + 1) / 2) * c.sortformer.subsampling_conv_channels;
         try std.testing.expect(geometry.workspace_bytes >= 2 * conv * 4);
     }
-    try std.testing.expectError(error.InvalidInputShape, operation(c, .{ .name = "features", .dtype = .f32, .shape = &.{ 7, 1 } }));
+    try std.testing.expectError(error.InvalidInputShape, operation(c, .{ .name = "features", .dtype = .f32, .shape = &.{ 1, 7, 1 } }));
 }

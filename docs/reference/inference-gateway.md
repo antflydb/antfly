@@ -555,15 +555,15 @@ and their ordering are retained. Native trained and embedding deciders accept te
 batches. Generated deciders preserve message and image evidence through constrained
 generation, batching, and selective repair when the selected model supports both
 images and the requested output mode. Native generated requests accept the same
-evidence through `decision_method: "generated"`. Native trained runtime batches
-remain text-only. Jev batches require inline PNG/JPEG images;
+evidence through `decision_method: "generated"`. The direct CUDA inference node also accepts GLiDE-27B
+batches with text and inline still images. See the [model guide](../guides/models/glide.mdx#run-glide-27b-on-cuda). Jev batches require inline PNG/JPEG images;
 HTTP(S) image URLs in the example above require an OpenAI decider.
 
 Existing string inputs continue to work. Message order and content order are
 preserved. Inputs allow only user messages, `input_text`, and `input_image`;
 audio, files, tools, and other roles fail validation. Limits are 128 messages,
-128 images, and 1 MiB of serialized evidence per call. Native trained and
-embedding-similarity deciders reject message inputs explicitly.
+128 images, and 1 MiB of serialized evidence per call. Named gateway adapters for native trained and embedding-similarity
+deciders accept text inputs.
 `gateway_capabilities.images` reports support on named hosted deciders and
 qualified hosted generators with a configured image-token bound. Native generated
 deciders report unknown unless explicitly declared; execution checks the selected

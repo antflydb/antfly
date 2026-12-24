@@ -26,6 +26,7 @@ pub const embedding_gemma2_cuda = @import("embedding_gemma2_cuda.zig");
 pub const embedding_gemma2_export = @import("embedding_gemma2_export.zig");
 pub const embedding_gemma2_checkpoint = @import("embedding_gemma2_checkpoint.zig");
 pub const embedding_gemma2_adapter_state = @import("embedding_gemma2_adapter_state.zig");
+pub const glide_merge = @import("glide_merge.zig");
 pub const glide_training = @import("glide_training.zig");
 pub const laya_job = @import("laya/job.zig");
 pub const laya_evaluate = @import("laya/evaluate.zig");
@@ -50,6 +51,8 @@ pub const gliner_boundary_distillation = @import("gliner/boundary_distillation.z
 pub const gliner_boundary_distillation_fit = @import("gliner/boundary_distillation_fit.zig");
 pub const gliner2_data = @import("gliner2_data.zig");
 pub const gliner2_run_validation = @import("gliner2_run_validation.zig");
+pub const gliner2_qat = @import("gliner2_qat.zig");
+pub const moe_qat = @import("moe_qat.zig");
 pub const gliner2_boundary = @import("gliner2_boundary.zig");
 pub const entity_cleanup_data = @import("entity_cleanup_data.zig");
 pub const entity_cleanup_gliner_cache = @import("entity_cleanup_gliner_cache.zig");
@@ -102,6 +105,7 @@ pub const runners = @import("runners.zig");
 
 test {
     _ = lora;
+    _ = @import("training_controls.zig");
     // The isolated model-training root imports inference_internal as a separate
     // module, whose tests Zig does not discover. Keep these model-backed tests
     // reachable from the main inference test root as well.
@@ -139,6 +143,8 @@ test {
     _ = @import("gliner/boundary_modernbert_test.zig");
     _ = gliner2_data;
     _ = gliner2_run_validation;
+    _ = gliner2_qat;
+    _ = moe_qat;
     _ = gliner2_boundary;
     _ = entity_cleanup_data;
     _ = entity_cleanup_gliner_cache;

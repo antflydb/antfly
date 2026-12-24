@@ -40,6 +40,17 @@ pub fn mimeEssenceForEncoded(bytes: []const u8) ?[]const u8 {
     return antfly_image.inferenceMimeEssenceForFormat(antfly_image.detectFormat(bytes));
 }
 
+/// Compare a declared MIME essence with the format identified by the codec.
+pub fn validateEncodedMimeEssence(declared: []const u8, bytes: []const u8) !void {
+    try validateMimeEssence(declared, mimeEssenceForEncoded(bytes) orelse return error.InvalidInferenceMedia);
+}
+
+pub fn validateMimeEssence(declared: []const u8, physical: []const u8) !void {
+    if (!std.mem.eql(u8, declared, physical) and
+        !(std.mem.eql(u8, declared, "image/jpg") and std.mem.eql(u8, physical, "image/jpeg")))
+        return error.InvalidInferenceMedia;
+}
+
 /// Decoded image in HWC u8 format.
 pub const Image = struct {
     data: []u8,
@@ -1335,6 +1346,10 @@ pub fn resizePillowRgb8(allocator: std.mem.Allocator, img: Image, width: usize, 
 
 pub fn resizePillowRgb8Rows(allocator: std.mem.Allocator, img: Image, width: usize, height: usize, sink: anytype) !void {
     return shared.resizePillowRgb8Rows(allocator, toSharedImage(img), width, height, sink);
+}
+
+pub fn resizePillowRgb8RowsBanded(allocator: std.mem.Allocator, img: Image, width: usize, height: usize, sink: anytype, max_bands: usize) !void {
+    return shared.resizePillowRgb8RowsBanded(allocator, toSharedImage(img), width, height, sink, max_bands);
 }
 
 pub const normalizationTable = shared.normalizationTable;

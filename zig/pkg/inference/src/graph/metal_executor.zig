@@ -16,7 +16,7 @@
 const build_options = @import("build_options");
 const std = @import("std");
 const platform = @import("antfly_platform");
-const a4b_feature_flags = @import("../util/a4b_feature_flags.zig");
+const resident_experts = @import("../util/resident_experts.zig");
 const backends = @import("../backends/backends.zig");
 const decoder_bitnet_runtime = @import("../backends/decoder_bitnet_runtime.zig");
 const decoder_gated_runtime = @import("../backends/decoder_gated_runtime.zig");
@@ -2014,7 +2014,8 @@ const RuntimeContext = struct {
             if (token < 0) return error.InvalidModelOutput;
             if (try cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.continuation)) {
                 // Same metadata-only speculative append as the existing
-                // cancel path; B never executes or claims written KV rows.
+                // cancel path. Only B's head may have executed; the step
+                // that consumes this append writes the row again.
                 self.pipelined_kv_advanced_for = request.position + 1;
             } else if ((try decoder_gated_runtime.decoderRuntimePipelinedControl(&self.cb, .submit_pending)) != null) {
                 self.pipelined_decode_armed = true;
@@ -2232,13 +2233,13 @@ fn envFlag(name: [:0]const u8) bool {
 fn pipelinedDecodeFrameEnabledForFlags(
     enable_requested: bool,
     disable_requested: bool,
-    a4b_high_memory_requested: bool,
+    resident_experts_requested: bool,
     qualified_a4b: bool,
     prepared_a4b: bool,
 ) bool {
     if (disable_requested) return false;
     if (!qualified_a4b) return enable_requested;
-    return prepared_a4b and (enable_requested or a4b_high_memory_requested);
+    return prepared_a4b and (enable_requested or resident_experts_requested);
 }
 
 fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
@@ -2247,7 +2248,7 @@ fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
     return pipelinedDecodeFrameEnabledForFlags(
         platform.env.getenvBool("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
         platform.env.getenvBool("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
-        a4b_feature_flags.highMemoryFastPathEnabled(),
+        resident_experts.fastPathFor(gpt_config.resident_experts),
         qualified_a4b,
         qualified_a4b and gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
     );
@@ -2273,6 +2274,31 @@ pub fn supportsSession(session: backends.Session) bool {
     const gpt_config = session_factory.getGptConfig(session) orelse return false;
     if (!session.backend().usesGpuHostedSession()) return false;
     return metal_runtime.supportsDecoderRuntimeConfig(gpt_config);
+}
+
+/// The live executor's Metal decode is tuned for these families. Others
+/// (Llama, Mistral, Phi, Qwen3 text and the rest) take its generic layer
+/// path, which the generation pipeline's planned decode beats: Qwen3-0.6B
+/// decodes at 8 tok/s through the executor and 187 (BF16) to 336 (Q4_K_M)
+/// through the pipeline, with the same tokens. Gemma 4 E2B is the other way
+/// round, 139 tok/s here against 130 through the pipeline's decoder.
+/// Qwen 3.5 (LightOnOCR-3-0.8B) decodes at 124 tok/s here and 144 through
+/// the pipeline (153 on its planned step), with the same 256 tokens.
+/// `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1` keeps the executor for all,
+/// `=0` for none.
+pub fn servesFamily(family: gpt_mod.ModelFamily) bool {
+    if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return platform.env.getenvBool("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
+    return switch (family) {
+        .gemma, .qwen3_vl, .deepseek_v4 => true,
+        else => false,
+    };
+}
+
+/// Whether a session decodes through the live executor: one it supports, of
+/// a family it is tuned for. The CLI and the server choose the same way.
+pub fn liveExecutorServes(session: backends.Session) bool {
+    const gpt_config = session_factory.getGptConfig(session) orelse return false;
+    return supportsSession(session) and servesFamily(gpt_config.family);
 }
 
 fn prewarmEmbeddingWeight(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Config) !void {
@@ -2611,7 +2637,7 @@ fn runtimePrefill(
     const reserve_prompt_backing = request.kv_backing_capacity_hint > request.seq_len and
         request.seq_len == request.query_seq_len and !request.allow_swa_ring and
         request.attention_mode == .paged_prefill and request.prepared_rows == null and
-        request.kv_only and !request.force_host_logits and a4b_feature_flags.resident_decode_request and
+        request.kv_only and !request.force_host_logits and resident_experts.resident_decode_request and
         gemma4_runtime.isQualifiedA4bArchitecture(decoder_config);
     const metal_kv_storage = @import("../backends/metal_kv_storage.zig").MetalKvStorage;
     if (reserve_prompt_backing)

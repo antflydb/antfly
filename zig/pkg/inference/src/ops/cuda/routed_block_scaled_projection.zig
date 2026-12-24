@@ -79,6 +79,10 @@ pub const QuantizeRequest = struct {
     repeat: u32,
     width: u32,
     expert_count: u32 = 0,
+    /// A fixed per-expert scale (ModelOpt NVFP4 exports ship this as the
+    /// projection's `input_scale`) in place of the row's own peak
+    /// magnitude. NVFP4 only; routes to the non-matvec kernel family.
+    calibrated_scale: DeviceBuffer = .{},
 };
 
 pub const PackedWeights = struct {
@@ -127,6 +131,14 @@ pub const FfnRequest = struct {
     gate_cap: f32,
     up_cap: f32,
     activation_precision: ActivationPrecision = .block_scaled,
+    /// Routes chosen by another selector (`ids` u32, `weights` f32, one per
+    /// row and route). When set, `logits` and `router_bias` are unused.
+    selected: ?SelectedRoutes = null,
+};
+
+pub const SelectedRoutes = struct {
+    ids: DeviceBuffer,
+    weights: DeviceBuffer,
 };
 
 const threads = 128;
@@ -287,6 +299,95 @@ pub fn ffnScratchBytes(r: FfnRequest) !usize {
     return (try FfnLayout.plan(r)).bytes;
 }
 
+/// Gate, up and down as three fully independent NVFP4 matrices, each with
+/// its own per-expert block scales and outer scale (checkpoints that
+/// calibrate and export them that way, instead of fusing gate and up into
+/// one matrix the way Inkling 2 does). Correctness first: no grouping or
+/// fused tensor-core schedule, just the scalar projection kernel three
+/// times plus a plain (uncapped) SwiGLU.
+pub const SeparateFfnRequest = struct {
+    format: Format,
+    input: DeviceBuffer,
+    logits: DeviceBuffer,
+    router_bias: DeviceBuffer,
+    gate: PackedWeights,
+    up: PackedWeights,
+    down: PackedWeights,
+    output: DeviceBuffer,
+    scratch: DeviceBuffer,
+    rows: u32,
+    hidden: u32,
+    intermediate: u32,
+    experts: u32,
+    topk: u32,
+    route_scale: f32,
+    /// A fixed per-expert scale (the checkpoint's `input_scale`) for each
+    /// projection's activation quantization, in place of the row's own
+    /// peak magnitude. NVFP4 only.
+    calibrated_gate_scale: DeviceBuffer = .{},
+    calibrated_up_scale: DeviceBuffer = .{},
+    calibrated_down_scale: DeviceBuffer = .{},
+    selected: ?SelectedRoutes = null,
+};
+
+const SeparateFfnLayout = struct {
+    routed_rows: u32,
+    ids: Span,
+    route_weights: Span,
+    gate_encoded: Span,
+    gate_scale: Span,
+    gate_outer: Span,
+    gate_out: Span,
+    up_encoded: Span,
+    up_scale: Span,
+    up_outer: Span,
+    up_out: Span,
+    activated: Span,
+    down_encoded: Span,
+    down_scale: Span,
+    down_outer: Span,
+    down_out: Span,
+    bytes: usize,
+
+    fn plan(r: SeparateFfnRequest) !SeparateFfnLayout {
+        if (r.format != .nvfp4) return error.UnsupportedWeightFormat;
+        if (r.rows == 0 or r.hidden == 0 or r.intermediate == 0 or
+            r.hidden > 65536 or r.intermediate > 65536 or r.hidden % 16 != 0 or r.intermediate % 16 != 0 or
+            r.experts == 0 or r.experts > 256 or r.topk == 0 or r.topk > @min(8, r.experts))
+            return error.InvalidShape;
+        const routed_rows = try std.math.mul(u32, r.rows, r.topk);
+        if (routed_rows > 65535) return error.InvalidShape;
+        const hidden_values = try std.math.mul(usize, routed_rows, r.hidden);
+        const intermediate_values = try std.math.mul(usize, routed_rows, r.intermediate);
+        var cursor: usize = 0;
+        var result: SeparateFfnLayout = .{
+            .routed_rows = routed_rows,
+            .ids = try Span.append(&cursor, @as(usize, routed_rows) * 4, 16),
+            .route_weights = try Span.append(&cursor, @as(usize, routed_rows) * 4, 16),
+            .gate_encoded = try Span.append(&cursor, hidden_values / 2, 16),
+            .gate_scale = try Span.append(&cursor, hidden_values / 16, 16),
+            .gate_outer = try Span.append(&cursor, @as(usize, routed_rows) * 4, 16),
+            .gate_out = try Span.append(&cursor, intermediate_values * 2, 16),
+            .up_encoded = try Span.append(&cursor, hidden_values / 2, 16),
+            .up_scale = try Span.append(&cursor, hidden_values / 16, 16),
+            .up_outer = try Span.append(&cursor, @as(usize, routed_rows) * 4, 16),
+            .up_out = try Span.append(&cursor, intermediate_values * 2, 16),
+            .activated = try Span.append(&cursor, intermediate_values * 2, 16),
+            .down_encoded = try Span.append(&cursor, intermediate_values / 2, 16),
+            .down_scale = try Span.append(&cursor, intermediate_values / 16, 16),
+            .down_outer = try Span.append(&cursor, @as(usize, routed_rows) * 4, 16),
+            .down_out = try Span.append(&cursor, hidden_values * 2, 16),
+            .bytes = undefined,
+        };
+        result.bytes = cursor;
+        return result;
+    }
+};
+
+pub fn separateFfnScratchBytes(r: SeparateFfnRequest) !usize {
+    return (try SeparateFfnLayout.plan(r)).bytes;
+}
+
 const GroupedRoutes = struct {
     table: DeviceBuffer = .{},
     count: DeviceBuffer = .{},
@@ -354,15 +455,31 @@ pub const Module = struct {
             if (fp4) @as(usize, output_rows) * 4 else 0,
         };
         try buffer.validateRegions(7, .{ r.input, r.expert_ids, r.weight_amax, r.weight_denominator, r.activation, r.activation_block_scale, r.row_outer_scale }, lengths, .{ 2, 4, 4, 4, 1, 1, 4 }, 4);
+        if (r.calibrated_scale.ptr != 0) {
+            if (!fp4) return error.InvalidShape;
+            try buffer.validateRegions(1, .{r.calibrated_scale}, .{try std.math.mul(usize, r.expert_count, 4)}, .{4}, 1);
+        }
         if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
-        var addresses = [7]u64{
+        var addresses = [8]u64{
             r.activation.ptr,         r.activation_block_scale.ptr, r.row_outer_scale.ptr,
             r.input.ptr,              r.expert_ids.ptr,             r.weight_amax.ptr,
-            r.weight_denominator.ptr,
+            r.weight_denominator.ptr, r.calibrated_scale.ptr,
         };
         var width = r.width;
         var repeat = r.repeat;
         var experts = r.expert_count;
+        if (r.calibrated_scale.ptr != 0) {
+            // The calibrated quantize kernel lives only in the non-matvec
+            // ("projection") family; it never takes the SM120 fast path.
+            try self.program.init(ctx);
+            var calibrated_args = [_]?*anyopaque{
+                &addresses[0], &addresses[1], &addresses[2], &addresses[3], &addresses[4],
+                &addresses[5], &addresses[6], &width,        &repeat,       &experts,
+                &addresses[7],
+            };
+            try self.program.launch(ctx, .quantize_nvfp4_calibrated, output_rows, 1, 256, &calibrated_args);
+            return;
+        }
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &addresses[4], &addresses[5], &addresses[6], &width, &repeat, &experts };
         if (fp4 and sm120(ctx)) {
             try self.matvec.init(ctx);
@@ -634,14 +751,15 @@ pub const Module = struct {
         const scale_group: usize = if (fp4) 16 else 32;
         const amax_bytes: usize = if (fp4) @as(usize, r.experts) * 4 else 0;
         const denominator_bytes: usize = if (fp4) 4 else 0;
+        const selected = r.selected != null;
         try buffer.validateRegions(13, .{
             r.input,       r.logits,      r.router_bias, r.gate_up.values,   r.gate_up.scales, r.gate_up.amax, r.gate_up.denominator,
             r.down.values, r.down.scales, r.down.amax,   r.down.denominator, r.output,         r.scratch,
         }, .{
-            row_bytes,                         @as(usize, r.rows) * r.experts * 4, @as(usize, r.experts) * 4,
-            if (fp4) columns else 2 * columns, 2 * columns / scale_group,          amax_bytes,
-            denominator_bytes,                 if (fp4) columns / 2 else columns,  columns / scale_group,
-            amax_bytes,                        denominator_bytes,                  row_bytes,
+            row_bytes,                         if (selected) 0 else @as(usize, r.rows) * r.experts * 4, if (selected) 0 else @as(usize, r.experts) * 4,
+            if (fp4) columns else 2 * columns, 2 * columns / scale_group,                               amax_bytes,
+            denominator_bytes,                 if (fp4) columns / 2 else columns,                       columns / scale_group,
+            amax_bytes,                        denominator_bytes,                                       row_bytes,
             layout.bytes,
         }, .{ 2, 4, 4, 1, 1, 4, 4, 1, 1, 4, 4, 2, 16 }, 11);
 
@@ -652,7 +770,12 @@ pub const Module = struct {
         const outer_scale = try layout.outer_scale.view(r.scratch);
         const projected = try layout.projected.view(r.scratch);
         const activated = try layout.activated.view(r.scratch);
-        try self.selectRoutes(ctx, .{
+        if (r.selected) |routes| {
+            const bytes = @as(usize, layout.routed_rows) * 4;
+            if (routes.ids.len < bytes or routes.weights.len < bytes) return error.InvalidShape;
+            try ids.copyFromCurrentDevice(ctx, routes.ids, bytes);
+            try route_weights.copyFromCurrentDevice(ctx, routes.weights, bytes);
+        } else try self.selectRoutes(ctx, .{
             .logits = r.logits,
             .bias = r.router_bias,
             .ids = ids,
@@ -761,5 +884,163 @@ pub const Module = struct {
         var rows = r.rows;
         var combine_args = [_]?*anyopaque{ &output, &routed_output, &hidden, &rows, &topk };
         try self.program.launch(ctx, .combine, (r.hidden - 1) / threads + 1, r.rows, threads, &combine_args);
+    }
+
+    /// Gate, up and down as three independent NVFP4 projections (see
+    /// `SeparateFfnRequest`): quantize and project each on its own, combine
+    /// gate/up with a plain (uncapped) SwiGLU, quantize and project down,
+    /// then reduce the `topk` routed rows per input row exactly as `runFfn`
+    /// does.
+    pub fn runSeparateFfn(self: *Module, ctx: *Context, r: SeparateFfnRequest) !void {
+        const layout = try SeparateFfnLayout.plan(r);
+        if (!std.math.isFinite(r.route_scale) or r.route_scale <= 0) return error.InvalidShape;
+        const row_bytes = @as(usize, r.rows) * r.hidden * 2;
+        const selected = r.selected != null;
+        try buffer.validateRegions(3, .{ r.input, r.logits, r.router_bias }, .{
+            row_bytes, if (selected) 0 else @as(usize, r.rows) * r.experts * 4, if (selected) 0 else @as(usize, r.experts) * 4,
+        }, .{ 2, 4, 4 }, 1);
+        if (r.scratch.len < layout.bytes) return error.InvalidShape;
+
+        const ids = try layout.ids.view(r.scratch);
+        const route_weights = try layout.route_weights.view(r.scratch);
+        if (r.selected) |routes| {
+            const bytes = @as(usize, layout.routed_rows) * 4;
+            if (routes.ids.len < bytes or routes.weights.len < bytes) return error.InvalidShape;
+            try ids.copyFromCurrentDevice(ctx, routes.ids, bytes);
+            try route_weights.copyFromCurrentDevice(ctx, routes.weights, bytes);
+        } else try self.selectRoutes(ctx, .{
+            .logits = r.logits,
+            .bias = r.router_bias,
+            .ids = ids,
+            .weights = route_weights,
+            .rows = r.rows,
+            .experts = r.experts,
+            .topk = r.topk,
+            .scale = r.route_scale,
+        });
+
+        const gate_encoded = try layout.gate_encoded.view(r.scratch);
+        const gate_scale = try layout.gate_scale.view(r.scratch);
+        const gate_outer = try layout.gate_outer.view(r.scratch);
+        const gate_out = try layout.gate_out.view(r.scratch);
+        try self.quantize(ctx, .{
+            .format = r.format,
+            .input = r.input,
+            .expert_ids = ids,
+            .weight_amax = r.gate.amax,
+            .weight_denominator = r.gate.denominator,
+            .activation = gate_encoded,
+            .activation_block_scale = gate_scale,
+            .row_outer_scale = gate_outer,
+            .input_rows = r.rows,
+            .repeat = r.topk,
+            .width = r.hidden,
+            .expert_count = r.experts,
+            .calibrated_scale = r.calibrated_gate_scale,
+        });
+        try self.run(ctx, .{
+            .format = r.format,
+            .activation = gate_encoded,
+            .activation_block_scale = gate_scale,
+            .weight = r.gate.values,
+            .weight_block_scale = r.gate.scales,
+            .expert_ids = ids,
+            .row_outer_scale = gate_outer,
+            .output = gate_out,
+            .rows = layout.routed_rows,
+            .in_dim = r.hidden,
+            .out_dim = r.intermediate,
+            .expert_count = r.experts,
+        });
+
+        const up_encoded = try layout.up_encoded.view(r.scratch);
+        const up_scale = try layout.up_scale.view(r.scratch);
+        const up_outer = try layout.up_outer.view(r.scratch);
+        const up_out = try layout.up_out.view(r.scratch);
+        try self.quantize(ctx, .{
+            .format = r.format,
+            .input = r.input,
+            .expert_ids = ids,
+            .weight_amax = r.up.amax,
+            .weight_denominator = r.up.denominator,
+            .activation = up_encoded,
+            .activation_block_scale = up_scale,
+            .row_outer_scale = up_outer,
+            .input_rows = r.rows,
+            .repeat = r.topk,
+            .width = r.hidden,
+            .expert_count = r.experts,
+            .calibrated_scale = r.calibrated_up_scale,
+        });
+        try self.run(ctx, .{
+            .format = r.format,
+            .activation = up_encoded,
+            .activation_block_scale = up_scale,
+            .weight = r.up.values,
+            .weight_block_scale = r.up.scales,
+            .expert_ids = ids,
+            .row_outer_scale = up_outer,
+            .output = up_out,
+            .rows = layout.routed_rows,
+            .in_dim = r.hidden,
+            .out_dim = r.intermediate,
+            .expert_count = r.experts,
+        });
+
+        // Unweighted: the calibrated NVFP4 down quantizer below assumes the
+        // checkpoint's unweighted SwiGLU magnitude. `route_weights` is
+        // applied after the down projection instead, in the combine step.
+        const activated = try layout.activated.view(r.scratch);
+        try self.program.init(ctx);
+        var gate_ptr = gate_out.ptr;
+        var up_ptr = up_out.ptr;
+        var activated_ptr = activated.ptr;
+        var intermediate = r.intermediate;
+        var routed_rows = layout.routed_rows;
+        var activate_args = [_]?*anyopaque{ &activated_ptr, &gate_ptr, &up_ptr, &intermediate, &routed_rows };
+        try self.program.launch(ctx, .activate_separate, (r.intermediate - 1) / threads + 1, layout.routed_rows, threads, &activate_args);
+
+        const down_encoded = try layout.down_encoded.view(r.scratch);
+        const down_scale = try layout.down_scale.view(r.scratch);
+        const down_outer = try layout.down_outer.view(r.scratch);
+        const down_out = try layout.down_out.view(r.scratch);
+        try self.quantize(ctx, .{
+            .format = r.format,
+            .input = activated,
+            .expert_ids = ids,
+            .weight_amax = r.down.amax,
+            .weight_denominator = r.down.denominator,
+            .activation = down_encoded,
+            .activation_block_scale = down_scale,
+            .row_outer_scale = down_outer,
+            .input_rows = layout.routed_rows,
+            .repeat = 1,
+            .width = r.intermediate,
+            .expert_count = r.experts,
+            .calibrated_scale = r.calibrated_down_scale,
+        });
+        try self.run(ctx, .{
+            .format = r.format,
+            .activation = down_encoded,
+            .activation_block_scale = down_scale,
+            .weight = r.down.values,
+            .weight_block_scale = r.down.scales,
+            .expert_ids = ids,
+            .row_outer_scale = down_outer,
+            .output = down_out,
+            .rows = layout.routed_rows,
+            .in_dim = r.intermediate,
+            .out_dim = r.hidden,
+            .expert_count = r.experts,
+        });
+
+        var output = r.output.ptr;
+        var routed_output = down_out.ptr;
+        var route_weights_ptr = route_weights.ptr;
+        var hidden = r.hidden;
+        var rows = r.rows;
+        var topk = r.topk;
+        var combine_args = [_]?*anyopaque{ &output, &routed_output, &route_weights_ptr, &hidden, &rows, &topk };
+        try self.program.launch(ctx, .combine_weighted, (r.hidden - 1) / threads + 1, r.rows, threads, &combine_args);
     }
 };

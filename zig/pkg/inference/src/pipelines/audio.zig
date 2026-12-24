@@ -186,7 +186,37 @@ pub const blas = if (blas_available) struct {
 /// float rounding, and several times faster than the per-frame Bluestein
 /// transform on a 30 s window. Output layout and normalization match
 /// `logMelSpectrogramWithConfig` with the Whisper configuration.
+var whisper_dft_basis: std.atomic.Value(?[*]f32) = .init(null);
+
+/// DFT basis [n_fft, 2 * n_freq]: cos and -sin per bin. It depends on
+/// nothing but the transform size, so the process computes it once.
+fn whisperDftBasis() ![]const f32 {
+    const n_fft: usize = WHISPER_CONFIG.n_fft;
+    const n_freq = n_fft / 2 + 1;
+    const basis_cols = 2 * n_freq;
+    if (whisper_dft_basis.load(.acquire)) |ready| return ready[0 .. n_fft * basis_cols];
+    const basis = try std.heap.page_allocator.alloc(f32, n_fft * basis_cols);
+    for (0..n_fft) |i| {
+        for (0..n_freq) |k| {
+            const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt(i * k)) / @as(f64, @floatFromInt(n_fft));
+            basis[i * basis_cols + 2 * k] = @floatCast(@cos(angle));
+            basis[i * basis_cols + 2 * k + 1] = @floatCast(-@sin(angle));
+        }
+    }
+    if (whisper_dft_basis.cmpxchgStrong(null, basis.ptr, .release, .acquire)) |winner| {
+        std.heap.page_allocator.free(basis);
+        return winner.?[0 .. n_fft * basis_cols];
+    }
+    return basis;
+}
+
+/// `ANTFLY_WHISPER_DISABLE_MEL_LIVE_FRAMES=1` transforms the silent frames
+/// past the audio as well.
 pub fn whisperLogMelBlas(allocator: std.mem.Allocator, samples: []const f32, seconds: u32, mel_bins: u32) ![]f32 {
+    return whisperLogMelBlasFrames(allocator, samples, seconds, mel_bins, platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_MEL_LIVE_FRAMES"));
+}
+
+fn whisperLogMelBlasFrames(allocator: std.mem.Allocator, samples: []const f32, seconds: u32, mel_bins: u32, all_frames: bool) ![]f32 {
     const n_fft: usize = WHISPER_CONFIG.n_fft;
     const hop: usize = WHISPER_CONFIG.hop_length;
     const n_mels: usize = mel_bins;
@@ -197,39 +227,39 @@ pub fn whisperLogMelBlas(allocator: std.mem.Allocator, samples: []const f32, sec
     const frames = @min(padded_len / hop, max_frames);
     if (frames == 0 or frames > std.math.maxInt(c_int) / 2) return error.UnsupportedAudioFormat;
 
-    // Windowed frames [frames, n_fft].
-    const frame_matrix = try allocator.alloc(f32, frames * n_fft);
+    // Frames past the audio are silence: every sample they read is zero, so
+    // their spectrum and mel energies are zero and only the leading frames
+    // need the transform.
+    const live = if (all_frames or padded_len - samples.len < n_fft) frames else @min(frames, (samples.len + n_fft / 2) / hop + 1);
+
+    // Windowed frames [live, n_fft].
+    var window: [WHISPER_CONFIG.n_fft]f32 = undefined;
+    for (&window, 0..) |*value, i| {
+        const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n_fft));
+        value.* = 1.0 - @cos(2.0 * std.math.pi * t);
+    }
+    const frame_matrix = try allocator.alloc(f32, live * n_fft);
     defer allocator.free(frame_matrix);
-    for (0..frames) |f| {
+    for (0..live) |f| {
         const start = f * hop;
         const row = frame_matrix[f * n_fft ..][0..n_fft];
         for (0..n_fft) |i| {
             const idx = generic.reflectSampleIndex(@as(isize, @intCast(start + i)) - @as(isize, n_fft / 2), padded_len);
             const sample: f32 = if (idx < samples.len) samples[idx] else 0;
-            const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n_fft));
-            row[i] = sample * 0.5 * (1.0 - @cos(2.0 * std.math.pi * t));
+            row[i] = sample * 0.5 * window[i];
         }
     }
 
-    // DFT basis [n_fft, 2 * n_freq]: cos and -sin per bin.
     const basis_cols = 2 * n_freq;
-    const basis = try allocator.alloc(f32, n_fft * basis_cols);
-    defer allocator.free(basis);
-    for (0..n_fft) |i| {
-        for (0..n_freq) |k| {
-            const angle = 2.0 * std.math.pi * @as(f64, @floatFromInt(i * k)) / @as(f64, @floatFromInt(n_fft));
-            basis[i * basis_cols + 2 * k] = @floatCast(@cos(angle));
-            basis[i * basis_cols + 2 * k + 1] = @floatCast(-@sin(angle));
-        }
-    }
+    const basis = try whisperDftBasis();
 
-    const spectrum = try allocator.alloc(f32, frames * basis_cols);
+    const spectrum = try allocator.alloc(f32, live * basis_cols);
     defer allocator.free(spectrum);
     blas.cblas_sgemm(
         blas.row_major,
         blas.no_trans,
         blas.no_trans,
-        @intCast(frames),
+        @intCast(live),
         @intCast(basis_cols),
         @intCast(n_fft),
         1.0,
@@ -243,9 +273,9 @@ pub fn whisperLogMelBlas(allocator: std.mem.Allocator, samples: []const f32, sec
     );
 
     // Power spectrum [frames, n_freq].
-    const power = try allocator.alloc(f32, frames * n_freq);
+    const power = try allocator.alloc(f32, live * n_freq);
     defer allocator.free(power);
-    for (0..frames) |f| {
+    for (0..live) |f| {
         const src = spectrum[f * basis_cols ..][0..basis_cols];
         const dst = power[f * n_freq ..][0..n_freq];
         for (0..n_freq) |k| {
@@ -260,11 +290,12 @@ pub fn whisperLogMelBlas(allocator: std.mem.Allocator, samples: []const f32, sec
     defer allocator.free(filters);
     const mel = try allocator.alloc(f32, frames * n_mels);
     defer allocator.free(mel);
+    @memset(mel[live * n_mels ..], 0);
     blas.cblas_sgemm(
         blas.row_major,
         blas.no_trans,
         blas.trans,
-        @intCast(frames),
+        @intCast(live),
         @intCast(n_mels),
         @intCast(n_freq),
         1.0,
@@ -329,6 +360,25 @@ test "blas log-mel matches the fft path" {
     var max_diff: f32 = 0;
     for (reference, fast) |a, b| max_diff = @max(max_diff, @abs(a - b));
     try std.testing.expect(max_diff < 2e-3);
+}
+
+test "blas log-mel skips silent frames without changing a value" {
+    if (!blas_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x51e);
+    const random = prng.random();
+    // Lengths on and off a hop, shorter than a transform, and close enough
+    // to the window's end that its reflection reads the audio.
+    for ([_]usize{ 1, 150, 400, 16_000, 16_037, 79_700, 79_999, 80_000 }) |length| {
+        const samples = try allocator.alloc(f32, length);
+        defer allocator.free(samples);
+        for (samples) |*sample| sample.* = random.float(f32) - 0.5;
+        const all = try whisperLogMelBlasFrames(allocator, samples, 5, WHISPER_N_MELS, true);
+        defer allocator.free(all);
+        const live = try whisperLogMelBlasFrames(allocator, samples, 5, WHISPER_N_MELS, false);
+        defer allocator.free(live);
+        try std.testing.expectEqualSlices(u32, @ptrCast(all), @ptrCast(live));
+    }
 }
 
 /// Mel frames produced for a `seconds` context (100 per second at 16 kHz).

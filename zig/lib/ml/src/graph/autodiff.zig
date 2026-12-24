@@ -1408,6 +1408,9 @@ fn applyVjp(
             try accumulate(b, adjoints, ins[0], grad_logits);
         },
 
+        // Neither opaque calls nor post-autodiff regions supply a derivative.
+        .fused_backend_call, .fused_training => return error.NoVjpRule,
+
         // ── Fused ops should not appear after lowering ───────────────
         else => {
             if (strict) return error.NoVjpRule;

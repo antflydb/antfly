@@ -73,6 +73,7 @@ pub const Context = struct {
             const pool = result.pool();
             if (pool.batch != b) return error.InvalidBoundaryScorerRouting;
             const allocator_ = self.storage.alloc();
+            result.context().stageDownloads(&.{ result.pair_logits, result.null_logits, result.count_log_rates });
             const pairs = try self.download(allocator_, result.context(), result.pair_logits, try mul(try mul(b, q), pool.capacity));
             const nulls = if (result.null_logits) |tensor| try self.download(allocator_, result.context(), tensor, try mul(b, q)) else null;
             const counts = if (result.count_log_rates) |tensor| try self.download(allocator_, result.context(), tensor, try mul(b, q)) else null;

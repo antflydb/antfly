@@ -23,6 +23,13 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     const file = args.next() orelse return usage();
     if (std.mem.eql(u8, file, "--help") or std.mem.eql(u8, file, "-h")) return help();
+    if (std.mem.eql(u8, file, "--teacher")) {
+        const model = args.next() orelse return usage();
+        const input = args.next() orelse return usage();
+        const output = args.next() orelse return usage();
+        if (args.next() != null) return usage();
+        return job.exportTeacher(init.gpa, init.io, model, input, output);
+    }
     if (args.next() != null) return usage();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, file, init.gpa, .limited(1024 * 1024));
     defer init.gpa.free(bytes);
@@ -37,5 +44,17 @@ fn usage() error{InvalidArguments} {
 }
 
 fn help() void {
-    std.debug.print("usage: antfly inference finetune train glide <job.json>\nTrain the decision readout (default) or final feed-forward adapters on CUDA. Set method to lora or qlora, with optional rank and alpha. Requires model_dir, train_file, eval_file and a fresh output_dir.\n", .{});
+    std.debug.print(
+        \\usage: antfly inference finetune train glide <job.json>
+        \\       antfly inference finetune train glide --teacher <decider-dir> <input.jsonl> <output-dir>
+        \\Perplexity Decider uses text and a questions array with target and/or teacher_probs.
+        \\Train the readout (default) or final feed-forward adapters (lora, qlora) on CUDA.
+        \\GLiDE-27B examples can include image_paths alongside text.
+        \\Set target=vision and method=lora to train vision encoder adapters on native CUDA.
+        \\vision_layers selects the last block (default) or all blocks. vision_modules lists
+        \\the adapted projections: attn.qkv, attn.proj, mlp.linear_fc1, mlp.linear_fc2 (default),
+        \\merger.linear_fc1 and merger.linear_fc2.
+        \\Requires model_dir, train_file, eval_file and a fresh output_dir.
+        \\
+    , .{});
 }

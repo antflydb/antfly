@@ -380,7 +380,7 @@ fn maskedMaxWithCleanup(allocator: std.mem.Allocator, backend: *const ops.Comput
 }
 
 fn tryFusedMeanNormalize(allocator: std.mem.Allocator, backend: *const ops.ComputeBackend, output: ops.CT, mask: ?[]const i32, batch: usize, sequence: usize, hidden: usize) !?Value {
-    if (backend.vtable.regions.sequence_encoder.poolNormalize == null) return null;
+    if (backend.vtable.maskedMeanNormalize == null) return null;
     const rows = try std.math.mul(usize, batch, sequence);
     if (mask) |values| if (values.len != rows) return error.ShapeMismatch;
     const metadata = try allocator.alloc(i64, rows);
@@ -507,13 +507,13 @@ fn checkPoolingBackend(kind: @import("../backends/backends.zig").BackendType) !v
     defer backend.free(finite_input);
     const finite_mask = [_]i32{ 1, 1, 0, 1, 1, 1 };
     var primitive_table = backend.vtable.*;
-    primitive_table.regions.sequence_encoder.poolNormalize = null;
+    primitive_table.maskedMeanNormalize = null;
     const primitive_backend = ops.ComputeBackend{ .ptr = backend.ptr, .vtable = &primitive_table };
     for ([_]*const ops.ComputeBackend{ &backend, &primitive_backend }) |selected| {
         for ([_]Kind{ .mean, .cls, .max, .last }) |mode| {
             const fused_before = selected.debugTimingSnapshot().provider.metal_runtime_nomic_bert_pool_normalize_successes;
             const final = try finishHostRows(a, selected, finite_input, &finite_mask, 2, 3, mode, true);
-            if (kind == .metal and selected.vtable.regions.sequence_encoder.poolNormalize != null)
+            if (kind == .metal and selected.vtable.maskedMeanNormalize != null)
                 try std.testing.expect(selected.debugTimingSnapshot().provider.metal_runtime_nomic_bert_pool_normalize_successes > fused_before);
             defer {
                 for (final) |row| a.free(row);

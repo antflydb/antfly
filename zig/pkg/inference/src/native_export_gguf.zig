@@ -82,7 +82,7 @@ const Options = struct {
     dry_run: bool = false,
 };
 
-const QuantizationFilter = struct {
+pub const QuantizationFilter = struct {
     include_prefixes_csv: ?[]const u8 = null,
     exclude_prefixes_csv: ?[]const u8 = null,
 };
@@ -315,7 +315,7 @@ pub fn exportModelDirToGguf(
     return exportModelDirToGgufFiltered(allocator, model_dir, output_path, quantization, .{});
 }
 
-fn exportModelDirToGgufFiltered(
+pub fn exportModelDirToGgufFiltered(
     allocator: std.mem.Allocator,
     model_dir: []const u8,
     output_path: []const u8,
@@ -3857,6 +3857,12 @@ fn mapDenseTensorNameToClapGguf(allocator: std.mem.Allocator, source_name: []con
     return error.UnsupportedTensorNameForGgufExport;
 }
 
+/// Resolve the same decoder names for preflight and post-export inspection.
+pub fn denseDecoderTensorName(allocator: std.mem.Allocator, config: gpt_mod.Config, name: []const u8) ![]const u8 {
+    const mapped = try mapDenseTensorNameToGguf(allocator, config, name);
+    return if (mapped.owned) mapped.name else allocator.dupe(u8, mapped.name);
+}
+
 fn mapDenseTensorNameToGguf(allocator: std.mem.Allocator, config: gpt_mod.Config, source_name: []const u8) !OutputName {
     var name = source_name;
     var canonical_name: ?[]u8 = null;
@@ -4184,7 +4190,7 @@ fn mapMoeExpertTensorName(allocator: std.mem.Allocator, layer: usize, suffix: []
     };
 }
 
-fn denseTensorType(dtype: @import("backends/tensor.zig").DType) !gguf_mod.tensor_types.TensorType {
+pub fn denseTensorType(dtype: @import("backends/tensor.zig").DType) !gguf_mod.tensor_types.TensorType {
     return switch (dtype) {
         .f32 => .{ .known = .F32 },
         .f16 => .{ .known = .F16 },
@@ -9918,4 +9924,38 @@ fn expectMixedKFamilyExport(
     try std.testing.expectEqual(expected_wide_tensor_type, wide_tensor.tensor_type);
     const narrow_tensor = catalog.find("blk.0.attn_norm.weight").?;
     try std.testing.expectEqual(gguf_mod.tensor_types.TensorType{ .known = .F32 }, narrow_tensor.tensor_type);
+}
+
+test "QAT simulator agrees with the GGUF writer on signed ties, zeros and an outlier" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Independent effective weights. The update raises the last block peak
+    // from 1 to 16. The other three blocks have no adapter contribution.
+    var effective: [128]f32 = @splat(0);
+    effective[32..][0..6].* = .{ 127, -127, 0.5, -0.5, 1.49, -1.5 };
+    effective[64] = -10000;
+    effective[127] = 16;
+    const raw = std.mem.sliceAsBytes(&effective);
+    const f = try tmp.dir.createFile(io, "weights", .{});
+    {
+        defer f.close(io);
+        try writeDenseRecordQuantized(a, io, &f, .{ .descriptor = .{ .name = "w", .shape = &.{ 2, 64 }, .encoding = .{ .dense = .f32 }, .quantized = false, .byte_len = raw.len }, .raw_bytes = raw }, .q8_0, .none);
+    }
+    const encoded = try tmp.dir.readFileAlloc(io, "weights", a, .limited(1024));
+    defer a.free(encoded);
+    const p = @import("finetune/qat.zig").Projection{ .name = "w", .rows = 2, .cols = 64, .rank = 1, .alpha = 1 };
+    var av: [64]f32 = @splat(0);
+    av[63] = 5;
+    var simulated = effective;
+    simulated[127] = 1;
+    var bytes: [136]u8 = undefined;
+    try p.simulate(&simulated, &av, &.{ 0, 3 }, &bytes, false);
+    try std.testing.expectEqualSlices(u8, encoded, &bytes);
+    for (0..4) |i| {
+        const block = encoded[i * 34 ..][0..34];
+        const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
+        for (block[2..], 0..) |q, j| try std.testing.expectEqual(simulated[32 * i + j], scale * @as(f32, @floatFromInt(@as(i8, @bitCast(q)))));
+    }
 }

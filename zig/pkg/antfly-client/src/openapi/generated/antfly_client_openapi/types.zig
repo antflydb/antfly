@@ -11622,7 +11622,7 @@ pub const DecisionChoiceProbability = struct {
     probability: f64,
 };
 
-/// Text or ordered user messages containing text and images. Named OpenAI and Jev deciders and constrained generators accept messages. Generated image decisions require a model that supports both images and constrained output; native, Gemini, and Vertex generators require inline images and automatic detail. Native trained and embedding deciders require text. At most 128 images and 1 MiB of serialized evidence per call. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public HTTP(S) image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported.
+/// Text or ordered user messages containing text and images. Named OpenAI and Jev deciders and constrained generators accept messages. Generated image decisions require a model that supports both images and constrained output; native, Gemini, and Vertex generators require inline images and automatic detail. Direct GLiDE-27B CUDA inference accepts text strings and ordered user messages with text or up to eight inline still images per item. Other native trained and embedding deciders require text strings. Evidence is limited to 1 MiB per item and 16 MiB across a batch. Hosted deciders accept at most 128 images per item. Jev requires inline PNG/JPEG data URLs and detail auto; OpenAI also accepts public HTTP(S) image URLs and WebP/GIF. Audio, files, tools, and non-user roles are unsupported.
 pub const DecisionEvidence = std.json.Value;
 
 pub const DecisionEvidenceImage = struct {
@@ -11736,7 +11736,7 @@ pub const DecisionEvidenceText = struct {
 pub const DecisionInput = struct {
     id: ?[]const u8 = null,
     input: DecisionEvidence,
-    /// Index into request contexts. Requires context_version 1. Text expands to context, newline, then input. Message evidence gets a leading user message containing the context. The 1 MiB per-item and 16 MiB aggregate evidence limits apply after expansion. Native trained and embedding deciders require text. Generated deciders accept image evidence when the selected generator supports images and constrained output.
+    /// Index into request contexts. Requires context_version 1. Text expands to context, newline, then input. Message evidence gets a leading user message containing the context. The 1 MiB per-item and 16 MiB aggregate evidence limits apply after expansion. Direct GLiDE-27B CUDA inference accepts text strings and ordered user messages with text or up to eight inline still images per item. Other native trained and embedding deciders require text strings. Generated deciders accept image evidence when the selected generator supports images and constrained output.
     context_index: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -40289,6 +40289,8 @@ pub const MediaChunkPolicy = struct {
     tile_overlap: ?i64 = null,
     /// Close chunks at detected speaker transitions, within the boundary model's minimum and maximum window lengths. Applies to audio and to video windows (diarizing the soundtrack); silence between turns is not a transition. Requires a diarization-enabled boundary target, zero overlap_ns and zero audio_pause_ns. The boundary diarization recipe participates in plan identity. Analysis runs even with execute=false because these boundaries depend on audio inference.
     audio_speaker_turns: ?bool = null,
+    /// Close video windows at detected shot boundaries (hard cuts and the end of gradual transitions), never before one picture step (step_ns) into a window and never later than window_ns. Combines with audio_speaker_turns; a window closes at whichever boundary comes first. Requires a video source and zero overlap_ns. The server's shot-boundary model (TransNet V2) participates in plan identity. Analysis runs even with execute=false because these boundaries depend on video inference.
+    video_shot_cuts: ?bool = null,
     /// Optional minimum silence duration for choosing an earlier boundary; no samples are discarded.
     audio_pause_ns: ?i64 = null,
     audio_pause_search_ns: ?i64 = null,
@@ -40309,6 +40311,7 @@ pub const MediaChunkPolicy = struct {
         .{ "tile_height", "tile_height", true },
         .{ "tile_overlap", "tile_overlap", true },
         .{ "audio_speaker_turns", "audio_speaker_turns", true },
+        .{ "video_shot_cuts", "video_shot_cuts", true },
         .{ "audio_pause_ns", "audio_pause_ns", true },
         .{ "audio_pause_search_ns", "audio_pause_search_ns", true },
         .{ "audio_silence_milli", "audio_silence_milli", true },
@@ -40370,6 +40373,10 @@ pub const MediaChunkPolicy = struct {
         }
         if (self.audio_speaker_turns) |value| {
             try jw.objectField("audio_speaker_turns");
+            try jw.write(value);
+        }
+        if (self.video_shot_cuts) |value| {
+            try jw.objectField("video_shot_cuts");
             try jw.write(value);
         }
         if (self.audio_pause_ns) |value| {

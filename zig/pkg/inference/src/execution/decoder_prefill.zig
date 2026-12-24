@@ -48,7 +48,7 @@ pub fn idleChunkCeiling(
     const ceiling = @max(configured_ceiling, 1);
     if (backend == .cuda) {
         if (@import("gemma4_native_plan.zig").Plan.resolve(config)) |plan|
-            return @min(ceiling, plan.geometry.prefillQueryLimit());
+            return @min(ceiling, plan.geometry.idlePrefillRows());
     }
     if (backend == .metal and
         config.family == .gemma and
@@ -60,19 +60,37 @@ pub fn idleChunkCeiling(
         config.sliding_window == 512 and
         !config.gemma4_mtp_assistant)
     {
-        // The single-request budget still admits the largest affordable chunk.
+        // E4B. Activations are bounded by the chunk, not the prompt: the
+        // process peaks at 2,354 MB after a 3,482-token prompt and an image
+        // as 2,048-row chunks, 2,137 as 1,536-row chunks and 1,938 as
+        // 1,024-row chunks, and the long request takes 2,370, 2,397 and
+        // 2,420 ms against 2,416 for llama.cpp's 512-row batches. 1,536
+        // rows is the bound that keeps the request ahead. The
+        // single-request budget still admits the largest affordable chunk
+        // below this.
         if (config.hidden_size == 2560 and config.num_hidden_layers == 42 and
             config.intermediate_size == 10240 and config.num_kv_shared_layers == 18 and !config.usesMoe())
-            return @min(ceiling, 2048);
+            return @min(ceiling, metalQualifiedIdleRows(1536));
         return @min(ceiling, 512);
     }
+    // E2B on Metal takes the bound the CUDA plan uses: 1,776 MB becomes
+    // 1,509 for 14 ms of a 920 ms request, 45 ms ahead of llama.cpp.
+    if (backend == .metal and gemma4E2bGeometry(config))
+        return @min(ceiling, metalQualifiedIdleRows(@import("gemma4_native_plan.zig").Geometry.idle_prefill_rows));
     // Gemma4 E2B CUDA evidence currently selects the fixed 512-row schedule.
     // A forced 2051-row pass triggered a >2 GiB deferred-free drain, while
     // balanced 411-row and 513-row candidates were both slower. Keep the
     // fingerprint-specific winner until a new plan is promoted by paired E2E
     // evidence.
-    if (backend == .cuda and
-        config.family == .gemma and
+    if (backend == .cuda and gemma4E2bGeometry(config)) return @min(ceiling, 512);
+    // Resident A4B on Metal: chunks within the grouped device routes (896
+    // rows); a 2048-row chunk selects its routes on the host instead.
+    if (backend == .metal and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(config)) return @min(ceiling, 896);
+    return ceiling;
+}
+
+fn gemma4E2bGeometry(config: gpt_arch.Config) bool {
+    return config.family == .gemma and
         config.hidden_size == 1536 and
         config.num_hidden_layers == 35 and
         config.num_attention_heads == 8 and
@@ -84,11 +102,15 @@ pub fn idleChunkCeiling(
         config.num_kv_shared_layers == 20 and
         config.sliding_window == 512 and
         config.hasPle() and
-        !config.gemma4_mtp_assistant)
-    {
-        return @min(ceiling, 512);
-    }
-    return ceiling;
+        !config.gemma4_mtp_assistant;
+}
+
+/// Rows an idle scheduler gives one prefill chunk of a qualified Gemma 4
+/// geometry on Metal. `ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS=2048`
+/// restores the larger chunk; an explicit request chunk is not bounded by
+/// either.
+fn metalQualifiedIdleRows(measured: usize) usize {
+    return @max(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_IDLE_PREFILL_ROWS") orelse measured, 1);
 }
 
 /// Resolve the native physical row bound for text and prepared embeddings.
@@ -928,6 +950,12 @@ pub fn firstTokenCoalesceLimit() usize {
     return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN_COALESCE_TOKENS") orelse 2048;
 }
 
+/// Whether a prefill chunk runs as one command frame (see
+/// `decoder_step_executor.Executor.forward`).
+fn prefillFrameEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PREFILL_FRAME", true);
+}
+
 const PreparedEmbeddingOutput = decoder_routes.PrefillOutputIntent;
 
 pub const Runtime = struct {
@@ -1039,7 +1067,26 @@ pub const Runtime = struct {
         defer if (execution_scope) |*scope| scope.deinit();
         const phase_timer = @import("antfly_readers").pipeline_metrics.start(.prefill);
         defer phase_timer.finish();
-        return @import("invocation_observation.zig").callContextOperationClassified(&self.forward.context, .prefill, classifyChunkOutcome, @This().runChunkUnobserved, .{ self, request });
+        // The direct path's frame; the scheduled path owns its own. A frame
+        // already active is left to its owner, and a host readback inside
+        // the chunk flushes the frame first.
+        const cb = self.forward.context.cb;
+        const frame_eligible = prefillFrameEnabled() and cb.traits().command_frames;
+        const framed = if (frame_eligible) cb.decoderRuntimeBeginFrame() catch false else false;
+        if (framed) cb.decoderRuntimeSetActiveFrameRegime(.prefill) catch {};
+        errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+        const outcome = try @import("invocation_observation.zig").callContextOperationClassified(&self.forward.context, .prefill, classifyChunkOutcome, @This().runChunkUnobserved, .{ self, request });
+        if (framed) {
+            switch (outcome) {
+                // A memory-budget retry abandons this attempt's chunk size
+                // entirely; the caller re-issues a smaller chunk from
+                // scratch. Anything encoded into this frame belongs to the
+                // too-large attempt, so drop it rather than submit it.
+                .retry_chunk_size => cb.decoderRuntimeCancelFrame() catch {},
+                .complete => try cb.decoderRuntimeSubmitAndWaitFrame(),
+            }
+        }
+        return outcome;
     }
 
     fn runChunkUnobserved(self: *Runtime, request: ChunkRequest) !ChunkOutcome {
@@ -1419,8 +1466,8 @@ pub const Runtime = struct {
     pub fn resetRecurrentPrompt(self: *Runtime) !void {
         const config = self.forward.context.gpt_config.*;
         if (config.isQwen35() and self.state.isPaged()) {
-            try self.state.ensureQwen35LinearCache(config);
-            self.state.resetQwen35LinearCache();
+            try self.state.ensureRecurrentStateCache(config);
+            self.state.resetRecurrentStateCache();
         }
     }
 
@@ -2180,11 +2227,25 @@ pub const Forward = struct {
             self.forward.context.gpt_config.*.num_hidden_layers,
         ) catch return null;
         if (!prepared.prepared) return null;
-        var rows = (try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(
+        const config = self.forward.context.gpt_config.*;
+        const shared_last = intent != .kv_only and
+            decoder_gated_runtime.metalSharedKvEmbeddingLastRowEligible(self.forward.context.cb, config, seq_len, decode_context);
+        const shared_rows = if (shared_last) try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(
             self.forward.context.cb,
             self.forward.context.allocator,
-            self.forward.context.gpt_config.*,
-            self.forward.context.gpt_config.*.num_hidden_layers,
+            config,
+            config.num_hidden_layers,
+            input_embeddings,
+            ple_token_ids,
+            seq_len,
+            decode_context,
+            .shared_last,
+        ) else null;
+        var rows = shared_rows orelse (try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(
+            self.forward.context.cb,
+            self.forward.context.allocator,
+            config,
+            config.num_hidden_layers,
             input_embeddings,
             ple_token_ids,
             seq_len,
@@ -2341,7 +2402,7 @@ fn checkMetalCompiledChunk(cb: ComputeBackend, native_reference: ComputeBackend)
         fn acquire(raw: *anyopaque, _: backend_session.Session, allocator: std.mem.Allocator, options: backend_session.ComputeBackendOptions) !ComputeBackend {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (!options.borrow_shared_provider or options.run_budget != null) return error.InvalidCompiledPrefillTestProvider;
-            return @import("../backends/compute_factory.zig").borrowMetalProvider(allocator, self.compute.data, self.compute.io, .{}, false);
+            return @import("../backends/compute_factory.zig").borrowMetalProvider(allocator, self.compute.data, self.compute.io, .{}, .{});
         }
     };
     var source = Source{ .compute = @ptrCast(@alignCast(cb.ptr)) };
@@ -3165,7 +3226,7 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
     e4b.num_hidden_layers = 42;
     e4b.intermediate_size = 10240;
     e4b.num_kv_shared_layers = 18;
-    try std.testing.expectEqual(@as(usize, 2048), idleChunkCeiling(.metal, e4b, 4096));
+    try std.testing.expectEqual(@as(usize, 1536), idleChunkCeiling(.metal, e4b, 4096));
     try std.testing.expectEqual(@as(usize, 128), idleChunkCeiling(.metal, e4b, 128));
     try std.testing.expectEqual(
         @as(usize, 512),
@@ -3201,6 +3262,9 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
         @as(usize, 256),
         idleChunkCeiling(.cuda, gemma4_e2b_cuda, 256),
     );
+    // The same geometry on Metal takes the bound E4B does.
+    try std.testing.expectEqual(@as(usize, 1024), idleChunkCeiling(.metal, gemma4_e2b_cuda, 2048));
+    try std.testing.expectEqual(@as(usize, 256), idleChunkCeiling(.metal, gemma4_e2b_cuda, 256));
     try std.testing.expectEqual(
         @as(usize, 2048),
         idleChunkCeiling(.metal, .{ .family = .gemma }, 2048),

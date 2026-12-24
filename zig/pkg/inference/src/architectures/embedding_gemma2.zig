@@ -934,9 +934,23 @@ pub fn textEmbeddings(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
 }
 
 pub fn forwardCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, batch: usize, seq: usize) !CT {
+    return forwardText(cb, allocator, cfg, ids, mask, batch, seq, null);
+}
+
+const Tap = struct { layer: usize, rows: []f32 };
+
+/// Native span readers use the pre-projection, final-normalized states and
+/// one intermediate residual stream (one-based layer number).
+pub fn tokenStatesCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, layer: usize, intermediate: []f32) !CT {
+    if (cb.kind() != .native or layer == 0 or layer > cfg.num_hidden_layers or
+        intermediate.len != try std.math.mul(usize, ids.len, cfg.hidden_size)) return error.InvalidInputShape;
+    return forwardText(cb, allocator, cfg, ids, mask, 1, ids.len, .{ .layer = layer, .rows = intermediate });
+}
+
+fn forwardText(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, batch: usize, seq: usize, tap: ?Tap) !CT {
     const embeddings = try textEmbeddings(cb, allocator, cfg, ids, mask, batch, seq);
     defer cb.free(embeddings);
-    return forwardEmbeddingsCT(cb, allocator, cfg, embeddings, mask, batch, seq);
+    return forwardWithTap(cb, allocator, cfg, embeddings, mask, batch, seq, null, null, tap);
 }
 
 pub fn forwardPooledCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, batch: usize, seq: usize, dimensions: usize) !CT {
@@ -946,7 +960,18 @@ pub fn forwardPooledCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
 }
 
 /// Already scaled hard-token embeddings with unscaled projected media tokens.
+/// Layers a whole-encoder frame encodes between hand-offs to the device, so
+/// the device runs the first layers while the host encodes the rest.
+/// `ANTFLY_EMBEDDINGGEMMA2_METAL_STREAM_LAYERS` overrides it; 0 keeps the
+/// frame whole until it is submitted.
+fn metalStreamLayers() usize {
+    return @import("antfly_platform").env.getenvUsize("ANTFLY_EMBEDDINGGEMMA2_METAL_STREAM_LAYERS") orelse 2;
+}
+/// Rows times layers one streamed frame may hold: 4,096 rows through all 24
+/// layers, measured at about 0.8 GB of retained activations.
+const streamed_group_row_layers: usize = 4096 * 24;
 fn metalFrameRows() usize {
+    if (@import("antfly_platform").env.getenvUsize("ANTFLY_EMBEDDINGGEMMA2_METAL_FRAME_ROWS")) |rows| return rows;
     return if (@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_MEDIUM_METAL_FRAME")) 128 else 512;
 }
 /// Independent rows use segmented frames and packed PLE while their admitted
@@ -1242,6 +1267,10 @@ pub fn compactVisibility(a: std.mem.Allocator, original: Visibility) !Visibility
 const CompactRun = struct { visibility: Visibility, output: CompactOutput };
 
 fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: ?usize, compact: ?CompactRun) !CT {
+    return forwardWithTap(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions, compact, null);
+}
+
+fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: ?usize, compact: ?CompactRun, tap: ?Tap) !CT {
     if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .wasm and cb.kind() != .graph) return error.UnsupportedEmbeddingGemma2Backend;
     if (cb.kind() == .metal and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
     if (batch == 0 or seq == 0 or seq > max_tokens) return error.InvalidEmbeddingInputLength;
@@ -1302,11 +1331,17 @@ fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator
     const submission = @import("../execution/submission.zig");
     var frame: submission.Scope = .{ .backend = cb };
     var pending: submission.Pending = .{ .backend = cb };
-    const group_layers = metalLayerGroup(cfg, rows);
+    // Past the whole-frame row count a frame per layer left the device idle
+    // while Metal prepared each one. A frame of several layers, streamed
+    // layer by layer, keeps the device fed; its layers stay within
+    // `streamed_group_row_layers` so retained activations stay bounded.
+    const streamed_groups = cb.kind() == .metal and rows > metalFrameRows() and
+        !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_STREAMED_GROUPS");
+    const group_layers = if (streamed_groups) @max(@as(usize, 1), @min(cfg.num_hidden_layers, streamed_group_row_layers / rows)) else metalLayerGroup(cfg, rows);
     // Rolling two-slot schedule: retire only the completed predecessor.
     // Encoded MPS views belong to their frame, keeping two groups within
     // the admitted 128 KiB/row layer envelope without draining the successor.
-    const pipeline = cb.kind() == .metal and rows > metalFrameRows() and
+    const pipeline = cb.kind() == .metal and rows > metalFrameRows() and !streamed_groups and
         !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_ENCODER") and
         cb.decoderRuntimeSetPipelinedFrames(true);
     var pending_batch: LayerFrameBatch = .{};
@@ -1339,8 +1374,10 @@ fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator
         try packedPerLayerInputs(cb, cfg, embeddings, pw, rows, frame.owns)
     else
         null;
+    const stream_layers: usize = if (!frame.owns or pipeline) 0 else if (streamed_groups) @min(metalStreamLayers(), 1) else metalStreamLayers();
     for (0..cfg.num_hidden_layers) |layer| {
         try cb.checkExecutionControl();
+        if (stream_layers != 0 and layer != 0 and layer % stream_layers == 0) cb.decoderRuntimeStreamFrame();
         if (cb.kind() == .native and cpu_ple_group > 1 and packed_ple == null) {
             var group_cfg = cfg;
             group_cfg.num_hidden_layers = @min(cpu_ple_group, cfg.num_hidden_layers - layer);
@@ -1364,6 +1401,14 @@ fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator
         if (owns_hidden) cb.free(hidden);
         hidden = next;
         owns_hidden = true;
+        if (tap) |capture| {
+            if (layer + 1 == capture.layer) {
+                const states = try cb.toFloat32(hidden, allocator);
+                defer allocator.free(states);
+                if (states.len != capture.rows.len) return error.InvalidInputShape;
+                @memcpy(capture.rows, states);
+            }
+        }
         if (cb.kind() == .native and packed_ple != null and (layer + 1 == cfg.num_hidden_layers or (layer + 1) % cpu_ple_group == 0)) {
             cb.free(packed_ple.?);
             packed_ple = null;
@@ -1405,6 +1450,7 @@ fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator
     const nw = try globalWeight(cb, .final_norm);
     defer cb.free(nw);
     const normalized = try cb.rmsNorm(hidden, nw, cfg.hidden_size, cfg.rms_norm_eps);
+    if (tap != null) return normalized;
     defer cb.free(normalized);
     const projection = try cb.getWeight("language_model.embedding_projection.weight");
     defer cb.free(projection);
@@ -1417,6 +1463,8 @@ fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator
         pending_batch.deinit(cb);
         pending_batch.count = 0;
     }
+    // A pooled result is read to the host next: the frame carries that copy.
+    if (frame.owns and dimensions != null and !@import("antfly_platform").env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_STAGED_READBACK")) cb.decoderRuntimeStageReadback(result);
     try frame.finish();
     try cb.releaseFrameActivationViews();
     try cb.checkExecutionControl();
@@ -1888,7 +1936,7 @@ test "embeddinggemma2 rejects incompatible checkpoint semantics" {
 
 fn checkPooledProjection(cb: ComputeBackend, _: ComputeBackend) !void {
     if (comptime @import("build_options").enable_metal) {
-        if (cb.kind() == .metal) {
+        if (cb.isDirect(.metal)) {
             const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
             compute.require_f32_linears = true;
         }

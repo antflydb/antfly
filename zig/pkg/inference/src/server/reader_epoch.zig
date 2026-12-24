@@ -473,7 +473,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             const ctx: *const LightOnStreamContext = @ptrCast(@alignCast(existing));
             const factory: *const Factory = @ptrCast(@alignCast(requested));
             if (factory.exclude_epoch) |excluded| if (ctx.execution_id == excluded) return false;
-            if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return false;
+            if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.recurrent_device_only_state != factory.cfg.recurrent_device_only_state) return false;
             if (ctx.bank_coverage) |available| return coversPage(available, factory);
             return factory.kv_descriptor == null;
         }
@@ -696,7 +696,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             const cleanup_epoch = cleanup.epoch();
             defer cleanup.finishAfterUnlock();
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
-                std.debug.print("LIGHTONOCR3 device_recurrent_state={d} recurrent_cache_pages={d} host_recurrent_bytes_total={d}\n", .{ @intFromBool(ctx.cfg.qwen35_device_only_state), ctx.recurrent_cache_pages, ctx.host_recurrent_bytes_total });
+                std.debug.print("LIGHTONOCR3 device_recurrent_state={d} recurrent_cache_pages={d} host_recurrent_bytes_total={d}\n", .{ @intFromBool(ctx.cfg.recurrent_device_only_state), ctx.recurrent_cache_pages, ctx.host_recurrent_bytes_total });
                 std.debug.print("LIGHTONOCR3 retirement_capacity_retries={d}\n", .{ctx.retirement_capacity_retries.load(.monotonic)});
                 std.debug.print("LIGHTONOCR3 prefill_await_groups={d} prefill_await_events={d} prefill_decode_streak={d}\n", .{ ctx.prefill_await_groups, @intFromBool(ctx.prefill_await_events), ctx.features.prefill_decode_streak });
                 std.debug.print("LIGHTONOCR3 cpu_preprocess={d} cpu_preprocess_items={d} cpu_preprocess_ns={d} vision_batch_limit={d}\n", .{ @intFromBool(ctx.features.cpu_preprocess), ctx.cpu_preprocess_items, ctx.cpu_preprocess_ns, ctx.features.vision_batch_items });
@@ -1327,7 +1327,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 if (self.state != .active) return error.PageStateInactive;
                 const current = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = if (ctx.cb) |*cb| cb.operationToken() else null };
                 if (self.funding.publication) |*publication| publication.finish(current);
-                if (state.qwen35_linear_cache) |cache| {
+                if (state.recurrent_state_cache) |cache| {
                     ctx.recurrent_cache_pages += 1;
                     for (cache.layers) |layer| ctx.host_recurrent_bytes_total +|= (layer.conv.len + layer.recurrent.len) * @sizeOf(f32);
                 }
@@ -1462,7 +1462,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             var parked: ?AdmissionPark = if (!unpublished) try ctx.parkPolicy(factory.control, .required_page) else null;
             defer if (parked) |*owner| owner.restore() catch platform.inference_process_supervisor.restartWorker();
             // Resource-bearing choices are immutable for a shared backend.
-            if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
+            if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.recurrent_device_only_state != factory.cfg.recurrent_device_only_state) return error.InvalidBatchDecodeState;
             return ctx.admitOutside(factory, index, peak, host_peak, amounts, unpublished) catch |err| {
                 // Still outside the step, after every uncommitted peak delta
                 // and borrowed workspace has been rolled back.
@@ -2015,7 +2015,16 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             }
             // The device hook owns CUDA KV bytes. Both epoch pools retain
             // logical pages without allocating a second pair of host mirrors.
-            const config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (ctx.model.session.backend() == .cuda) .cuda else .metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }));
+            var config = decoder_storage.requestMetadataPool(decoder_storage.poolPlan(if (ctx.model.session.backend() == .cuda) .cuda else .metal, kv_dtype, &ctx.cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }));
+            // The device owns a Metal page's KV. Its host mirrors are read
+            // only by fallbacks, so they are mapped and left untouched rather
+            // than allocated and cleared for every page of every request.
+            // ANTFLY_READER_DISABLE_DEMAND_PAGED_KV_MIRRORS=1 restores the
+            // cleared allocations.
+            if (ctx.model.session.backend() == .metal and !platform.env.getenvBool("ANTFLY_READER_DISABLE_DEMAND_PAGED_KV_MIRRORS")) {
+                config.demand_paged_host_blocks = true;
+                config.demand_paged_min_key_bytes = 64 * 1024;
+            }
             ctx.pool = try ctx.manager.addPool(config);
             ctx.storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(ctx.allocator, config);
             errdefer ctx.storage.deinitWithBoundary(ctx.cleanup_owner.epoch());

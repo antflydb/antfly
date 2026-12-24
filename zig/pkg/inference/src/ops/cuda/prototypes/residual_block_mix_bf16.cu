@@ -17,18 +17,20 @@
 #include <stdint.h>
 #include <math.h>
 #include "../kernels/row_program.cuh"
+__device__ __forceinline__ float antfly_block_sum4(float value, unsigned tid, float *partial) {
+    const unsigned lane = tid % 32u;
+    value = antfly_row_warp_sum(value);
+    if (lane == 0u) partial[tid / 32u] = value;
+    __syncthreads();
+    value = lane < 4u ? partial[lane] : 0.0f;
+    value = __shfl_sync(0xffffffffu, antfly_row_warp_sum(value), 0);
+    __syncthreads();
+    return value;
+}
 
 namespace antfly_residual_block_mix_bf16 {
 __device__ float block_sum(float x, float* shared) {
-    const unsigned lane = threadIdx.x % 32u;
-    const unsigned warp = threadIdx.x / 32u;
-    x = antfly_row_warp_sum(x);
-    if (lane == 0u) shared[warp] = x;
-    __syncthreads();
-    x = lane < 4u ? shared[lane] : 0.0f;
-    x = __shfl_sync(0xffffffffu, antfly_row_warp_sum(x), 0);
-    __syncthreads();
-    return x;
+    return antfly_block_sum4(x, threadIdx.x, shared);
 }
 
 __device__ float tanh_approx(float x) {

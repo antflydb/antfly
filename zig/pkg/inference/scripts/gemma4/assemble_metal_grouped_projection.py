@@ -40,6 +40,16 @@ def between(source, start, stop):
     return source[begin : source.index(stop, begin)]
 
 
+def metal_literal(path, name="metal_source"):
+    """The Metal text of a lib/tile description's multiline string constant."""
+    lines = path.read_text().splitlines()
+    begin = lines.index("pub const " + name + " =") + 1
+    end = begin
+    while lines[end].lstrip().startswith("\\\\"):
+        end += 1
+    return "\n".join(line.lstrip()[2:] for line in lines[begin:end])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -49,7 +59,7 @@ def main():
         "probe_source", type=Path, help="metal_single_expert_projection.metal"
     )
     parser.add_argument(
-        "grouped_source", type=Path, help="native grouped_q4_0_projection.metal"
+        "grouped_source", type=Path, help="lib/tile grouped_q4_0_projection.zig"
     )
     parser.add_argument("output", type=Path)
     parser.add_argument(
@@ -105,12 +115,15 @@ def main():
     )
     if program.count("void antfly_q4_0_matrix_aligned_impl") != 1:
         raise ValueError("expected one production matrix implementation")
-    grouped = args.grouped_source.read_text()
+    grouped = metal_literal(args.grouped_source)
     short_program = ""
     if args.route_source:
         short_program = (
             "\nstruct antfly_metal_linear_id_params { uint rows, in_dim, out_dim, row_blocks, source_out_dim, row_offset, expert_count, reserved; };\n"
-            + args.grouped_source.with_name("indexed_q4_0_projection.metal").read_text()
+            + (
+                Path(__file__).resolve().parents[2]
+                / "src/tile/families/native/metal/indexed_q4_0_projection.metal"
+            ).read_text()
         )
         # The isolated down projection uses a route-indexed GEGLU fixture.
         # The serving down projection instead consumes the grouped gate output.

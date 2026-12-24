@@ -28,6 +28,16 @@ pub const Pipeline = struct {
     control: Control,
     tokens_remaining: ?usize,
     max_decode_working_bytes: usize,
+    /// The window `transcribePcmConditioned` is given after the coming one,
+    /// at the same sample rate (`expectNext`).
+    next: ?[]const f32 = null,
+    ahead_owner: u64 = 0,
+
+    /// Names the window after the one transcribed next, so its encoder
+    /// forward overlaps that one's decode. Null for none.
+    pub fn expectNext(self: *Pipeline, samples: ?[]const f32) void {
+        self.next = samples;
+    }
 
     pub fn encodePromptText(_: *Pipeline, allocator: std.mem.Allocator, prompt: []const u8) ![]i32 {
         if (std.mem.trim(u8, prompt, " \t\r\n").len > 0) return error.UnsupportedTranscriptPrompt;
@@ -57,13 +67,34 @@ pub const Pipeline = struct {
         } else null;
         defer if (resampled) |pcm| scratch.free(pcm);
         const pcm = resampled orelse samples;
+        // The next window is resampled here for its encoder forward and
+        // again by its own call: the copy does not outlive this one.
+        const expected = self.next;
+        self.next = null;
+        var next_preprocess: ?@import("../backends/session.zig").RunPermit = null;
+        defer if (next_preprocess) |*permit| permit.deinit();
+        const next_resampled = if (expected) |next| if (rate != sample_rate and next.len <= @as(u64, sample_rate) * parakeet_session.window_seconds) ahead: {
+            const output_samples = std.math.divCeil(u64, @as(u64, next.len) * rate, sample_rate) catch break :ahead null;
+            const bytes = std.math.cast(usize, output_samples * @sizeOf(f32)) orelse break :ahead null;
+            if (bytes > self.max_decode_working_bytes) break :ahead null;
+            next_preprocess = self.session.withAdmissionControl(self.control).admitHostPreprocess(bytes) catch break :ahead null;
+            break :ahead audio.copyOrResample(scratch, next, sample_rate, rate) catch null;
+        } else null else null;
+        defer if (next_resampled) |next| scratch.free(next);
+        const next_pcm: ?[]const f32 = if (rate != sample_rate) next_resampled else if (expected) |next| (if (next.len <= @as(u64, rate) * parakeet_session.window_seconds) next else null) else null;
+        if (next_pcm != null and self.ahead_owner == 0) self.ahead_owner = parakeet_session.aheadOwner();
         const limit: i64 = if (self.tokens_remaining) |value| @intCast(@min(value, std.math.maxInt(i64))) else -1;
         const Tensor = backends.Tensor;
+        // Once named, the owner goes with every window: the last one still
+        // claims its forward.
+        const next_values: []const f32 = next_pcm orelse pcm[0..0];
         const inputs = [_]Tensor{
             Tensor.borrowFloat32(scratch, "pcm", &.{ 1, @intCast(pcm.len) }, pcm),
             Tensor.borrowInt64(scratch, "output_token_limit", &.{1}, &.{limit}),
+            Tensor.borrowFloat32(scratch, "next_pcm", &.{ 1, @intCast(next_values.len) }, next_values),
+            Tensor.borrowInt64(scratch, "ahead_owner", &.{1}, &.{@as(i64, @bitCast(self.ahead_owner))}),
         };
-        const outputs = self.session.runWithControl(&inputs, scratch, self.control) catch |err| {
+        const outputs = self.session.runWithControl(inputs[0..if (self.ahead_owner == 0) 2 else 4], scratch, self.control) catch |err| {
             if (err == error.InferenceOutputTokensExceeded) self.tokens_remaining = 0;
             return err;
         };

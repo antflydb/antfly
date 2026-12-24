@@ -1,0 +1,247 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Per-backend rewrite rules (`compute.Rewrite`): where a backend's fused
+//! path goes instead of a backend check in architecture code. The model
+//! writes plain operators; the rules a backend registers here replace a
+//! matching chain with its fused entry when the plan flushes a segment.
+
+const std = @import("std");
+const ops = @import("../ops/ops.zig");
+const compute = @import("compute.zig");
+
+const Rewrite = compute.Rewrite;
+const Match = compute.Match;
+
+/// The rewrites a plan over `backend` applies.
+pub fn forBackend(backend: *const ops.ComputeBackend) []const Rewrite {
+    if (backend.vtable.rmsNormHeadsRope != null) return &head_norm_rope_rules;
+    return &.{};
+}
+
+/// The rules for an architecture converted to plans, which sees none of the
+/// backend's regions: `forBackend`'s, plus multi-row linears through the
+/// backend's resident weight slots (on Metal an F16 MPS mirror per weight),
+/// the fast path its eager encoder takes through the slot region.
+pub fn forConverted(backend: *const ops.ComputeBackend) []const Rewrite {
+    const decoder = backend.vtable.regions.decoder;
+    const slots = decoder.ensureLinearSlot != null and decoder.applyLinear != null;
+    const heads = backend.vtable.rmsNormHeadsRope != null;
+    // Linear chains closed by a residual layer norm run as the backend's
+    // fused slot entries, as the eager encoders call them.
+    const norms = slots and decoder.ensureLayerNormSlot != null and decoder.applyLinearLayerNorm != null and decoder.applyFfnLayerNorm != null;
+    // A fused Q/K/V projection (BERT's `linearTriple`) through the same
+    // resident slots, as the eager encoder's `applyLinearQkv` call does.
+    // `applyResidentLinearTriple` declines gracefully (falling back to the
+    // node's ordinary, unmirrored call) wherever the backend lacks
+    // `applyLinearQkv`, so it is always offered alongside the single-linear
+    // rules rather than adding its own runtime-conditional rule set.
+    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
+    if (norms) return &(layer_norm_rules ++ resident_layer_norm_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
+    if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
+    if (slots) return &(resident_linear_rules ++ resident_linear_triple_rules);
+    return forBackend(backend);
+}
+
+/// Longest chains first: an FFN chain's tail is also a linear-add-norm.
+const layer_norm_rules = [_]Rewrite{
+    ffnLayerNormRule(.geluExact, .gelu_exact),
+    ffnLayerNormRule(.geluNew, .gelu_new),
+    ffnLayerNormRule(.relu, .relu),
+    ffnLayerNormRule(.silu, .silu),
+    .{
+        .name = "linear-add-layer-norm",
+        .pattern = &.{
+            .{ .op = .linear },
+            .{ .op = .add, .inputs = &.{.{ .from = 0 }} },
+            .{ .op = .layerNorm, .inputs = &.{.{ .from = 1 }} },
+        },
+        .apply = applyLinearLayerNorm,
+    },
+};
+
+/// `layerNorm(linear(activation(linear(x))) + r)`: the FFN block's
+/// `applyFfnLayerNorm`.
+fn ffnLayerNormRule(comptime activation_op: compute.Op, comptime kind: ops.DecoderRuntimeActivationKind) Rewrite {
+    return .{
+        .name = "ffn-layer-norm-" ++ @tagName(activation_op),
+        .pattern = &.{
+            .{ .op = .linear },
+            .{ .op = activation_op, .inputs = &.{.{ .from = 0 }} },
+            .{ .op = .linear, .inputs = &.{.{ .from = 1 }} },
+            .{ .op = .add, .inputs = &.{.{ .from = 2 }} },
+            .{ .op = .layerNorm, .inputs = &.{.{ .from = 3 }} },
+        },
+        .apply = struct {
+            fn apply(match: *const Match) anyerror!?ops.CT {
+                const first = try match.args(.linear, 0);
+                const second = try match.args(.linear, 2);
+                const add = try match.args(.add, 3);
+                const norm = try match.args(.layerNorm, 4);
+                const hidden: usize, const intermediate: usize = .{ first[5], first[6] };
+                if (second[5] != intermediate or second[6] != hidden or norm[4] != hidden) return null;
+                const backend = match.backend();
+                const first_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = first[2], .bias = first[3], .in_dim = hidden, .out_dim = intermediate, .prefer_dense_mirror = true })) orelse return null;
+                const second_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = second[2], .bias = second[3], .in_dim = intermediate, .out_dim = hidden, .prefer_dense_mirror = true })) orelse return null;
+                const norm_slot = (try backend.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm[2], .bias = norm[3], .hidden_size = hidden })) orelse return null;
+                return backend.decoderRuntimeApplyFfnLayerNorm(&.{
+                    .first_linear_slot = first_slot,
+                    .second_linear_slot = second_slot,
+                    .layer_norm_slot = norm_slot,
+                    .input = first[1],
+                    .residual = add[2],
+                    .hidden_size = hidden,
+                    .intermediate_size = intermediate,
+                    .eps = norm[5],
+                    .activation = kind,
+                });
+            }
+        }.apply,
+    };
+}
+
+/// `layerNorm(linear(x) + r)`: an attention output block's
+/// `applyLinearLayerNorm`.
+fn applyLinearLayerNorm(match: *const Match) anyerror!?ops.CT {
+    const linear = try match.args(.linear, 0);
+    const add = try match.args(.add, 1);
+    const norm = try match.args(.layerNorm, 2);
+    const in_dim: usize, const hidden: usize = .{ linear[5], linear[6] };
+    if (norm[4] != hidden) return null;
+    const backend = match.backend();
+    const linear_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = linear[2], .bias = linear[3], .in_dim = in_dim, .out_dim = hidden, .prefer_dense_mirror = true })) orelse return null;
+    const norm_slot = (try backend.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = norm[2], .bias = norm[3], .hidden_size = hidden })) orelse return null;
+    return backend.decoderRuntimeApplyLinearLayerNorm(&.{
+        .linear_slot = linear_slot,
+        .layer_norm_slot = norm_slot,
+        .input = linear[1],
+        .residual = add[2],
+        .in_dim = in_dim,
+        .hidden_size = hidden,
+        .eps = norm[5],
+    });
+}
+
+/// A layer norm with no preceding linear in its own chain (BERT's embedding
+/// `layerNorm(word + position + token_type)`): the backend's resident norm
+/// slot directly, as `applyLinearLayerNorm`'s own norm half uses. Declared
+/// after `layer_norm_rules` so a longer chain still claims a `layerNorm`
+/// root first; this is only reached when none of those match.
+const resident_layer_norm_rules = [_]Rewrite{.{
+    .name = "resident-layer-norm",
+    .pattern = &.{.{ .op = .layerNorm }},
+    .apply = applyResidentLayerNorm,
+}};
+
+fn applyResidentLayerNorm(match: *const Match) anyerror!?ops.CT {
+    const args = try match.args(.layerNorm, 0);
+    const hidden: usize = args[4];
+    const backend = match.backend();
+    const norm_slot = (try backend.decoderRuntimeEnsureLayerNormSlot(&.{ .weight = args[2], .bias = args[3], .hidden_size = hidden })) orelse return null;
+    return backend.decoderRuntimeApplyLayerNorm(&.{
+        .slot = norm_slot,
+        .input = args[1],
+        .hidden_size = hidden,
+        .eps = args[5],
+    });
+}
+
+/// Rows below this stay on the backend's own linear (a matrix-vector shape
+/// gains nothing from a mirror).
+const resident_linear_min_rows = 16;
+
+const resident_linear_rules = [_]Rewrite{.{
+    .name = "resident-linear",
+    .pattern = &.{.{ .op = .linear }},
+    .apply = applyResidentLinear,
+}};
+
+fn applyResidentLinear(match: *const Match) anyerror!?ops.CT {
+    const args = try match.args(.linear, 0);
+    const rows: usize, const in_dim: usize, const out_dim: usize = .{ args[4], args[5], args[6] };
+    if (rows < resident_linear_min_rows) return null;
+    const backend = match.backend();
+    const slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    return backend.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim });
+}
+
+/// `linearTriple` (BERT's fused Q/K/V projection): the one multi-output op
+/// a rewrite here replaces. Its pattern's single node is the whole match, so
+/// `Node.extra` (the K and V results) is this rule's to fill in alongside
+/// the Q result it returns; `matchPattern` allows `extra` on an output node
+/// only. Without this rule the three weights go through the backend's
+/// per-request, unmirrored dynamic linear slot (`ensureDynamicLinearSlot`,
+/// `prefer_dense_mirror` always false there) instead of the resident,
+/// provider-cached mirror the eager encoder's own `applyLinearQkv` call
+/// gets, rebuilding all three every request.
+const resident_linear_triple_rules = [_]Rewrite{.{
+    .name = "resident-linear-triple",
+    .pattern = &.{.{ .op = .linearTriple }},
+    .apply = applyResidentLinearTriple,
+}};
+
+fn applyResidentLinearTriple(match: *const Match) anyerror!?ops.CT {
+    const args = try match.args(.linearTriple, 0);
+    const rows: usize, const in_dim: usize, const out_dim: usize = .{ args[8], args[9], args[10] };
+    if (rows < resident_linear_min_rows) return null;
+    const backend = match.backend();
+    const q_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const k_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[4], .bias = args[5], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const v_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[6], .bias = args[7], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const projected = (try backend.decoderRuntimeApplyLinearQkv(&.{
+        .q_slot = q_slot,
+        .k_slot = k_slot,
+        .v_slot = v_slot,
+        .input = args[1],
+        .in_dim = in_dim,
+        .q_out_dim = out_dim,
+        .kv_out_dim = out_dim,
+    })) orelse return null;
+    const root = match.nodes[match.nodes.len - 1];
+    root.extra[0].inner = projected.second;
+    root.extra[1].inner = projected.third;
+    return projected.first;
+}
+
+/// A head-wise RMS norm followed by RoPE, as the query and key norms of
+/// Qwen3 and Gemma write it: split one token row into heads, normalize each,
+/// join them, rotate. A backend with `rmsNormHeadsRope` runs the four as one
+/// kernel; it declines whenever its own policy keeps the ordered kernels.
+const head_norm_rope_rules = [_]Rewrite{.{
+    .name = "head-norm-rope",
+    .pattern = &.{
+        .{ .op = .reshape2d },
+        .{ .op = .rmsNorm, .inputs = &.{.{ .from = 0 }} },
+        .{ .op = .cloneTensorShape, .inputs = &.{.{ .from = 1 }} },
+        .{ .op = .rope, .inputs = &.{.{ .from = 2 }} },
+    },
+    .apply = applyHeadNormRope,
+}};
+
+fn applyHeadNormRope(match: *const Match) anyerror!?ops.CT {
+    const split = try match.args(.reshape2d, 0);
+    const norm = try match.args(.rmsNorm, 1);
+    const join = try match.args(.cloneTensorShape, 2);
+    const rope = try match.args(.rope, 3);
+    const heads: usize, const head_dim: usize = .{ split[2], split[3] };
+    const shape: []const i32 = join[2];
+    // One token row only: a longer sequence keeps its ordered norm.
+    if (shape.len != 2 or shape[0] != 1 or shape[1] <= 0) return null;
+    const total_dim: usize = @intCast(shape[1]);
+    const seq_len: usize = rope[2];
+    if (head_dim == 0 or heads * head_dim != total_dim or norm[3] != head_dim or rope[3] != head_dim or seq_len != 1) return null;
+    const backend = match.backend();
+    return backend.rmsNormHeadsRope(split[1], norm[2], 1, total_dim, head_dim, rope[4], norm[4], rope[5], rope[6], rope[7], seq_len, rope[8], 1.0);
+}

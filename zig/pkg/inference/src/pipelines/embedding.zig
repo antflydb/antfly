@@ -349,11 +349,19 @@ test "indexed embedding calls clear prior errors and token usage" {
     try std.testing.expectError(error.InvalidInputShape, resetIndexedCallState(&tokens, errors[0..1], 2));
 }
 
+/// Optional synchronous observer of the actual text tokenization admitted to
+/// an encoder run. Receivers must copy borrowed slices they retain.
+pub const TextTokenizationObserver = struct {
+    ptr: *anyopaque,
+    observe: *const fn (*anyopaque, []const u8, []const i32, []const i32) anyerror!void,
+};
+
 pub const EmbeddingPipeline = struct {
     batch_observation: ?*@import("batch_execution.zig").Observation = null,
     allocator: std.mem.Allocator,
     session: backends.Session,
     tok: Tokenizer,
+    tokenization_observer: ?TextTokenizationObserver = null,
     config: EmbeddingConfig,
     /// Optional vision encoder session for CLIP/SigLIP multimodal embedding.
     vision_session: ?backends.Session = null,
@@ -633,10 +641,10 @@ pub const EmbeddingPipeline = struct {
             for (order[0..cursor]) |i| a.free(rows[i]);
         };
         while (cursor < order.len) {
-            var sorted_lengths: [4]usize = undefined;
-            const candidates = @min(@as(usize, 4), order.len - cursor);
-            for (order[cursor..][0..candidates], sorted_lengths[0..candidates]) |i, *length| length.* = lengths[i];
+            var sorted_lengths: [gemma_text_admission.max_compact_cohort]usize = undefined;
             const compact_policy = @import("../architectures/embedding_gemma2.zig").compactRowsEnabled(self.session.backend() == .metal);
+            const candidates = @min(gemma_text_admission.textCohortLimit(compact_policy), order.len - cursor);
+            for (order[cursor..][0..candidates], sorted_lengths[0..candidates]) |i, *length| length.* = lengths[i];
             var count = gemma_text_admission.cohortCount(sorted_lengths[0..candidates], candidates, compact_policy);
             if (count == 0) return error.EmbeddingInputTooLong;
             while (true) {
@@ -976,7 +984,9 @@ pub const EmbeddingPipeline = struct {
             value.finishOutsideExecution();
         };
         var task_output: GemmaTaskHostOutput = .{ .producer = &producer, .rows = texts.len, .width = self.config.embedding_gemma2_dimensions };
-        const windowed = self.execution_lane != null and texts.len > 4;
+        // A window is one encoder cohort: four padded rows, or the compact limit.
+        const window = gemma_text_admission.textCohortLimit(@import("../architectures/embedding_gemma2.zig").compactRowsEnabled(self.session.backend() == .metal));
+        const windowed = self.execution_lane != null and texts.len > window;
         // SAME public raw whole-call retained-row floor, independent of the
         // ADDITIONAL named final bank on the first actual original Source.
         const row_bytes = try std.math.add(usize, @sizeOf([]f32), try std.math.mul(usize, self.config.embedding_gemma2_dimensions, @sizeOf(f32)));
@@ -992,7 +1002,7 @@ pub const EmbeddingPipeline = struct {
         var tokens: usize = 0;
         while (cursor < texts.len) {
             if (self.execution_control) |control| try control.check();
-            const count = if (windowed) @min(@as(usize, 4), texts.len - cursor) else texts.len;
+            const count = if (windowed) @min(window, texts.len - cursor) else texts.len;
             task_output.row_base = cursor;
             // SAME original public window boundary, allocator and length-bucket
             // body. Do not sort or compact across another raw window's rows.
@@ -1118,6 +1128,8 @@ pub const EmbeddingPipeline = struct {
                 };
                 defer encoded.deinit();
                 if (self.config.ensure_trailing_eos_id) |eos| ensureTrailingEos(&encoded, eos);
+                if (self.tokenization_observer) |observer|
+                    try observer.observe(observer.ptr, text, encoded.ids, encoded.attention_mask);
                 const length = activeTokenLength(encoded.attention_mask);
                 const ids = try alloc.dupe(i32, encoded.ids[0..length]);
                 errdefer alloc.free(ids);
@@ -1321,6 +1333,8 @@ pub const EmbeddingPipeline = struct {
             if (self.config.ensure_trailing_eos_id) |eos_id| {
                 ensureTrailingEos(&encoded[i], eos_id);
             }
+            if (self.tokenization_observer) |observer|
+                try observer.observe(observer.ptr, text, encoded[i].ids, encoded[i].attention_mask);
             if (self.trace != null and i < trace_lengths.len) trace_lengths[i] = activeTokenLength(encoded[i].attention_mask);
             if (self.config.trim_padding_to_batch_max and !fixed_len) {
                 effective_len = @max(effective_len, activeTokenLength(encoded[i].attention_mask));
@@ -4830,9 +4844,13 @@ fn selectProjectedOutput(outputs: []Tensor, expected_dim: usize, expected_batch:
 
 test "embedding execution gate owns the supplied mutex" {
     var gate: std.atomic.Mutex = .unlocked;
+    // lockExecution reads the session to pick its lane protocol, so the
+    // session must be a real value: an undefined one is undefined behavior
+    // that optimized builds compile to a fall-through.
+    var fake = FakeProjectionSession{};
     var pipeline = EmbeddingPipeline{
         .allocator = undefined,
-        .session = undefined,
+        .session = fake.session(),
         .tok = undefined,
         .config = .{},
         .execution_lock = &gate,

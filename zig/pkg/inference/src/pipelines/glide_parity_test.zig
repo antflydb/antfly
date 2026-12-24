@@ -39,7 +39,7 @@ const Capture = struct {
 
 /// `trunc04_tokens.json` holds over-long encoder prompts (head/tail
 /// truncation) with whitespace runs that hit ModernBERT's added space tokens.
-pub const fixture_names = [_][]const u8{ "fix04_cpu_fp32.json", "fix08_cpu_fp32.json", "fix2b_cpu_fp32.json", "fix04_cuda_fp32.json", "fix08_cuda_fp32.json", "fix2b_cuda_fp32.json", "trunc04_tokens.json" };
+pub const fixture_names = [_][]const u8{ "fix04_cpu_fp32.json", "fix08_cpu_fp32.json", "fix2b_cpu_fp32.json", "fix04_cuda_fp32.json", "fix08_cuda_fp32.json", "fix2b_cuda_fp32.json", "fix27b_cuda_bf16.json", "fix27b_cuda_fp32.json", "fix27b_cpu_fp32.json", "trunc04_tokens.json" };
 
 pub fn referenceDir() ![]const u8 {
     return platform.env.getenv("ANTFLY_GLIDE_REFERENCE") orelse {

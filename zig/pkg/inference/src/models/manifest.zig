@@ -29,6 +29,7 @@ const embedding_gemma2 = @import("embedding_gemma2.zig");
 const gliner_boundary = @import("gliner_boundary.zig");
 const gliner_qualification = @import("gliner_boundary_qualification.zig");
 const specialty_qualification = @import("gliner_specialty_qualification.zig");
+const memorilla_qualification = @import("memorilla_qualification.zig");
 const boundary_bundle = @import("gliner_boundary_receipt.zig");
 const compat = @import("../io/compat.zig");
 const c_file = @import("../util/c_file.zig");
@@ -38,6 +39,7 @@ const managed_receipt = @import("../registry/managed_receipt.zig");
 const build_options = @import("build_options");
 const jinja = @import("jinja");
 const glide = @import("glide.zig");
+const safetensors = @import("safetensors.zig");
 
 pub const qwen3_vl_gguf_bundle_family = "qwen3_vl_gguf_bundle/v1";
 pub const qwen3_vl_safetensors_bundle_family = "qwen3_vl_safetensors_bundle/v1";
@@ -225,6 +227,8 @@ pub const ModelManifestDeclarations = struct {
     embedding_query_prefix: bool = false,
     embedding_document_prefix: bool = false,
     embedding_style: bool = false,
+    embedding_trailing_eos_id: bool = false,
+    memorilla_profile: bool = false,
 };
 
 fn cloneManifestStrings(allocator: std.mem.Allocator, strings: []const []const u8) ![][]const u8 {
@@ -306,6 +310,7 @@ pub const listing_compatibility_sidecars = [_][]const u8{
     // GLiDE detection: the readout's presence, the decision config, and the
     // NVFP4 marker that makes a checkpoint unsupported.
     glide.decision_config_file,
+    glide.joint_config_file,
     glide.readout_file,
     "quant_config.json",
 };
@@ -392,6 +397,13 @@ pub const ModelManifest = struct {
     /// Whether prompt/task-prefix tokens participate in mean pooling.
     include_prompt: bool = true,
     embedding_profile: EmbeddingProfile = .{},
+    /// Explicit EOS identity for a last-token embedding recipe. Null retains
+    /// the historical tokenizer SEP fallback. Some upstream tokenizers append
+    /// a different token in TemplateProcessing than tokenizer_config's EOS.
+    embedding_trailing_eos_id: ?i32 = null,
+    /// An explicit, content-pinned execution contract. Null preserves ordinary
+    /// model precision and does not grant the Memorilla production capability.
+    memorilla_profile: ?memorilla_qualification.Profile = null,
     embedding_style: EmbeddingStyle = .none,
     model_manifest_declarations: ModelManifestDeclarations = .{},
     sparse_3d_output_layout: ?Sparse3DOutputLayout = null,
@@ -436,10 +448,13 @@ pub const ModelManifest = struct {
     gliner_span_special_tokens_digest: ?boundary_bundle.Digest = null,
     /// The config declares a valid ModernBERT Laya decision head.
     laya_declared: bool = false,
-    /// A Fastino GLiDE decision checkpoint: `decision_config.json` (format 1)
-    /// plus `readout.safetensors` next to a ModernBERT or Qwen3.5 backbone.
+    /// Decision checkpoint with a separate 255-way readout. Format 1 is
+    /// GLiDE. Format 2 additionally requires Decider's joint_config.json.
     glide_declared: bool = false,
     glide_backbone: glide.Backbone = .decoder,
+    glide_vision: bool = false,
+    glide_midloop: bool = false,
+    decider_joint: bool = false,
     /// GLiDE sidecars are present but the variant is not servable (looped,
     /// NVFP4, unknown prompt format/pooling/attention mode, or a backbone that
     /// does not match the declaration). Such checkpoints stay decide-only and
@@ -491,6 +506,7 @@ pub const ModelManifest = struct {
     }
 
     pub fn maxTextSequenceLength(self: *const ModelManifest) usize {
+        if (self.memorilla_profile) |profile| if (memorilla_qualification.role(profile) == .encoder) return memorilla_qualification.max_text_tokens;
         if (self.embedding_style == .embedding_gemma2)
             return @min(@as(usize, self.max_position_embeddings), embedding_gemma2.official_max_input_tokens);
         if (self.gliner_boundary_config) |config| return config.max_len;
@@ -647,6 +663,11 @@ pub const ModelManifest = struct {
         // existed: Jina v5's last pooling + document prefix pairing.
         return self.pooling == .last and
             std.mem.eql(u8, self.embedding_profile.document.prefix, "Document: ");
+    }
+
+    pub fn embeddingTrailingEosId(self: *const ModelManifest, tokenizer_sep_id: i32) ?i32 {
+        if (!self.isLastTokenDecoderEmbedder()) return null;
+        return self.embedding_trailing_eos_id orelse if (tokenizer_sep_id >= 0) tokenizer_sep_id else null;
     }
 
     /// Query-side prefix for retrieval-query task types. Qwen3-Embedding
@@ -2243,7 +2264,9 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
     // Both decision sidecars exist: this is a GLiDE checkpoint whether or not
     // this runtime can serve the variant.
     manifest.glide_declared = true;
-    var config = glide.parseDecisionConfig(allocator, bytes) catch |err| switch (err) {
+    const joint = try catalog.readOptional(glide.joint_config_file);
+    defer if (joint) |data| allocator.free(data);
+    var config = glide.parseDecisionSidecars(allocator, bytes, joint) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             manifest.glide_unsupported = true;
@@ -2252,6 +2275,8 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
     };
     defer config.deinit(allocator);
     manifest.glide_backbone = config.backbone;
+    manifest.glide_midloop = config.midloop;
+    manifest.decider_joint = config.joint;
     const arch = manifest.config_model_arch;
     const backbone_ok = switch (config.backbone) {
         .encoder => std.mem.eql(u8, arch, "modernbert"),
@@ -2271,6 +2296,83 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
         };
     };
     if (!backbone_ok or quantized) manifest.glide_unsupported = true;
+    if (!manifest.glide_unsupported and config.midloop)
+        manifest.glide_vision = try glideCatalogHasVision(allocator, catalog);
+}
+
+fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog) !bool {
+    const patch_weight = "model.visual.patch_embed.proj.weight";
+    // Match nativeWeightArtifactKind: a consolidated file takes precedence
+    // over any index left in the same directory.
+    if (try findFileInSubdirs(allocator, catalog, &safetensors_candidates, &.{""})) |path| {
+        defer allocator.free(path);
+        var budget = safetensors.MetadataBudget{ .bytes = glide.metadata_budget_bytes, .tensors = glide.metadata_budget_tensors };
+        var reader = budget.openReader(allocator, path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
+            else => return false,
+        };
+        defer reader.deinit();
+        const bytes = reader.rawTensorBytes(patch_weight) catch return false;
+        return bytes.len != 0;
+    }
+    for (safetensors_index_candidates) |name| {
+        const path = (try catalog.resolve(name)) orelse continue;
+        defer allocator.free(path);
+        const bytes = c_file.readFileMax(allocator, path, glide.metadata_budget_bytes) catch |err| switch (err) {
+            error.FileTooLarge => return error.ResourceLimitExceeded,
+            else => return err,
+        };
+        defer allocator.free(bytes);
+        if (catalog.find(name)) |artifact| try managed_receipt.verifyArtifactBytes(artifact, bytes);
+        var index = safetensors.ShardedIndex.loadLimited(allocator, bytes, glide.metadata_budget_tensors) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
+            else => return false,
+        };
+        defer index.deinit();
+        const shard = index.weight_map.get(patch_weight) orelse return false;
+        return catalog.exists(shard);
+    }
+    return false;
+}
+
+test "GLiDE CUDA discovers image weights in the selected consolidated or indexed checkpoint" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var catalog = try ArtifactCatalog.initPublished(a, root);
+    defer catalog.deinit();
+    const name = "model.safetensors";
+    const index_name = "model.safetensors.index.json";
+    const index = "{\"weight_map\":{\"model.visual.patch_embed.proj.weight\":\"shard.safetensors\"}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard.safetensors", .data = "" });
+    try std.testing.expect(try glideCatalogHasVision(a, &catalog));
+    const header = "{\"model.visual.patch_embed.proj.weight\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
+    const prefix = std.mem.toBytes(std.mem.nativeToLittle(u64, header.len));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header ++ "\x01\x02" });
+    try tmp.dir.deleteFile(io, index_name);
+    try std.testing.expect(try glideCatalogHasVision(a, &catalog));
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header });
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "\x02\x00\x00\x00\x00\x00\x00\x00{}" });
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    const overlong = std.mem.toBytes(std.mem.nativeToLittle(u64, glide.metadata_budget_bytes));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &overlong });
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
+    try tmp.dir.deleteFile(io, name);
+    const oversized = try a.alloc(u8, glide.metadata_budget_bytes + 1);
+    defer a.free(oversized);
+    @memset(oversized, ' ');
+    @memcpy(oversized[0..index.len], index);
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = oversized });
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
 }
 
 fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const u8) !void {
@@ -2281,7 +2383,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         try removeManifestStrings(manifest.allocator, &manifest.capabilities, &.{ "classification", "extraction", "embedding_similarity", "vision" });
         try appendManifestStrings(manifest.allocator, &manifest.tasks, &.{"decide"});
         try appendManifestStrings(manifest.allocator, &manifest.capabilities, &.{"typed_decisions"});
-        try setManifestInputs(manifest.allocator, manifest, &.{"text"});
+        try setManifestInputs(manifest.allocator, manifest, if (manifest.glide_vision) &.{ "text", "image" } else &.{"text"});
         manifest.model_type = .classifier;
         manifest.model_type_origin = .config;
         return;
@@ -3887,6 +3989,19 @@ fn applyModelManifestDeclarationFields(manifest: *ModelManifest, allocator: std.
         manifest.embedding_style = try parseEmbeddingStyleJson(v);
         manifest.model_manifest_declarations.embedding_style = true;
     }
+    if (obj.get("embedding_trailing_eos_id")) |v| {
+        if (v != .integer) return error.InvalidEmbeddingTaskProfile;
+        const token_id = std.math.cast(i32, v.integer) orelse return error.InvalidEmbeddingTaskProfile;
+        if (token_id < 0) return error.InvalidEmbeddingTaskProfile;
+        manifest.embedding_trailing_eos_id = token_id;
+        manifest.model_manifest_declarations.embedding_trailing_eos_id = true;
+    }
+    if (obj.get("memorilla_profile")) |v| {
+        if (v != .string) return error.UnsupportedMemorillaArtifact;
+        manifest.memorilla_profile = std.meta.stringToEnum(memorilla_qualification.Profile, v.string) orelse
+            return error.UnsupportedMemorillaArtifact;
+        manifest.model_manifest_declarations.memorilla_profile = true;
+    }
 }
 
 fn parseSparse3DOutputLayout(value: []const u8) ?Sparse3DOutputLayout {
@@ -4757,6 +4872,7 @@ fn markEmbeddingTaskProfileRequired(manifest: *ModelManifest) void {
 fn hasEmbeddingExecutionContract(manifest: *const ModelManifest) bool {
     const declarations = manifest.model_manifest_declarations;
     return declarations.embedding_profile or
+        declarations.embedding_trailing_eos_id or
         declarations.embedding_task_contract or
         declarations.embedding_query_prefix or
         declarations.embedding_document_prefix or
@@ -4769,6 +4885,8 @@ fn hasEmbeddingExecutionContract(manifest: *const ModelManifest) bool {
 }
 
 fn finalizeEmbeddingProfile(manifest: *ModelManifest) !void {
+    if (manifest.embedding_trailing_eos_id != null and !manifest.isLastTokenDecoderEmbedder())
+        return error.InvalidEmbeddingTaskProfile;
     if (manifest.embedding_style == .embedding_gemma2) {
         if ((manifest.embedding_profile.query.declared and !std.mem.eql(u8, manifest.embedding_profile.query.prefix, "task: search result | query: ")) or
             (manifest.embedding_profile.document.declared and !std.mem.eql(u8, manifest.embedding_profile.document.prefix, "title: none | text: ")) or
@@ -4835,6 +4953,7 @@ fn finalizeEmbeddingProfile(manifest: *ModelManifest) !void {
     const template = manifest.embedding_profile.instruction_template;
     if (template.len > 0 and std.mem.count(u8, template, "{instruction}") != 1)
         return error.InvalidEmbeddingTaskProfile;
+    if (manifest.memorilla_profile) |profile| try memorilla_qualification.requireRoleRecipe(profile, manifest.*);
 }
 
 fn parseAddedTokens(manifest: *ModelManifest, json_bytes: []const u8) !void {
@@ -5511,6 +5630,66 @@ fn jsonBool(val: ?std.json.Value) bool {
 }
 
 // -- Tests --
+
+test "Memorilla production manifest profiles are explicit and role fenced" {
+    const a = std.testing.allocator;
+    var encoder = ModelManifest{ .allocator = a };
+    defer encoder.deinit();
+    try std.testing.expect(encoder.memorilla_profile == null);
+    try parseModelManifestJson(&encoder, a, @import("../registry/memorilla_catalog.zig").encoder_manifest);
+    try finalizeEmbeddingProfile(&encoder);
+    try std.testing.expectEqual(memorilla_qualification.Profile.qwen3_encoder_f32_v1, encoder.memorilla_profile.?);
+    var copied = try encoder.clone(a);
+    defer copied.deinit();
+    try std.testing.expectEqual(encoder.memorilla_profile, copied.memorilla_profile);
+    encoder.embedding_profile.instruction_template = try a.dupe(u8, "Instruct: {instruction}");
+    try std.testing.expectError(error.UnsupportedMemorillaArtifact, finalizeEmbeddingProfile(&encoder));
+    var decoder = ModelManifest{ .allocator = a };
+    defer decoder.deinit();
+    try parseModelManifestJson(&decoder, a, @import("../registry/memorilla_catalog.zig").decoder_manifest);
+    try finalizeEmbeddingProfile(&decoder);
+    decoder.model_type = .embedder;
+    try std.testing.expectError(error.UnsupportedMemorillaArtifact, finalizeEmbeddingProfile(&decoder));
+    var unknown = ModelManifest{ .allocator = a };
+    defer unknown.deinit();
+    try std.testing.expectError(error.UnsupportedMemorillaArtifact, parseModelManifestJson(&unknown, a, "{\"memorilla_profile\":\"automatic\"}"));
+}
+
+test "embedding trailing EOS identity is explicit and retains legacy fallback" {
+    const a = std.testing.allocator;
+    var manifest = ModelManifest{ .allocator = a, .model_type = .embedder, .embedding_style = .qwen3_embedding };
+    defer manifest.deinit();
+    try std.testing.expectEqual(@as(?i32, 151645), manifest.embeddingTrailingEosId(151645));
+    try std.testing.expect(manifest.embeddingTrailingEosId(-1) == null);
+    try parseModelManifestJson(&manifest, a,
+        \\{"type":"embedder","embedding_style":"qwen3_embedding","embedding_trailing_eos_id":151643}
+    );
+    try finalizeEmbeddingProfile(&manifest);
+    try std.testing.expectEqual(@as(?i32, 151643), manifest.embeddingTrailingEosId(151645));
+    try std.testing.expectEqual(@as(?i32, 151643), manifest.embeddingTrailingEosId(-1));
+    var copied = try manifest.clone(a);
+    defer copied.deinit();
+    try std.testing.expectEqual(@as(?i32, 151643), copied.embeddingTrailingEosId(151645));
+
+    var encoder = ModelManifest{ .allocator = a, .model_type = .embedder };
+    defer encoder.deinit();
+    try std.testing.expect(encoder.embeddingTrailingEosId(151645) == null);
+}
+
+test "embedding trailing EOS declarations reject invalid token identities and model roles" {
+    const a = std.testing.allocator;
+    inline for (.{ "null", "true", "\"151643\"", "-1", "2147483648", "1.5" }) |invalid| {
+        var manifest = ModelManifest{ .allocator = a };
+        defer manifest.deinit();
+        try std.testing.expectError(error.InvalidEmbeddingTaskProfile, parseModelManifestJson(&manifest, a, "{\"type\":\"embedder\",\"embedding_style\":\"qwen3_embedding\",\"embedding_trailing_eos_id\":" ++ invalid ++ "}"));
+    }
+    var generator = ModelManifest{ .allocator = a };
+    defer generator.deinit();
+    try parseModelManifestJson(&generator, a,
+        \\{"type":"generator","embedding_trailing_eos_id":151643}
+    );
+    try std.testing.expectError(error.InvalidEmbeddingTaskProfile, finalizeEmbeddingProfile(&generator));
+}
 
 test "manifest from config.json" {
     const allocator = std.testing.allocator;
