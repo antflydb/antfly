@@ -183,6 +183,11 @@ def derived_matrix(backend):
         )
     }
     if backend == "encrypted-quepaxa":
+        for name in (
+            "artifact_vector_search_requires_source_access",
+            "generated_graph_and_ranked_index_recheck_source_grants",
+        ):
+            replicated[name] += (f"3-populated-{backend}",)
         return {
             "test_context_sources_auth": {
                 **{f"test_{name}": values for name, values in replicated.items()},

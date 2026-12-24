@@ -12912,7 +12912,7 @@ clear its key dependencies.
 
 #### Derived access on encrypted volumes, Raft and QuePaxa
 
-Run the 24 mounted-volume, 35 encrypted Raft and 16 encrypted QuePaxa
+Run the 24 mounted-volume, 35 encrypted Raft and 18 encrypted QuePaxa
 cases with the packaged CLI.
 
 ```sh
@@ -17601,7 +17601,10 @@ on a fresh cluster after an earlier run returned a retryable
 `metadata_mutation_not_applied` during sparse index creation.
 Both experiments requested partial embedding coverage and waited for
 each index to become queryable before installing the next one. They
-were separate from the standard derived-grant suite.
+were separate from the standard derived-grant suite. The suite now
+includes both populated scenarios under `3-populated-encrypted-quepaxa`.
+A cold public control query may wait for distributed read availability.
+The protected queries must return 403 on the first attempt.
 
 CLI `babc762090d2` passed the remaining single-shard replicated portable
 restore. A previous attempt timed out and a retry exposed an enrichment
@@ -17628,7 +17631,12 @@ policy.
 The [proof domain fixture](../scripts/ci/proof_domains.json) pins the
 65 ML-DSA-87 contexts and both domain strings for each of the 18 store-root
 families. CI checks these independently of signing and verification round
-trips. Released archive tests still need the original signed bytes.
+trips. The [v0.3.12 vectors](pkg/antfly/src/metadata/testdata/v0.3.12/README.md)
+capture initial-child and initial-FK signatures and store-root enrollments
+from the release's deterministic signing tests. Historical archive
+qualification still needs the original signed entries and enrollment
+state. Compacted receipt digests and acknowledgment flags alone cannot
+supply the signed bytes.
 
 The [store-root family registry](pkg/antfly/src/metadata/store_root_attestation.zig)
 pairs each Ed25519 signing domain with its acceptance domain. These strings
@@ -18827,7 +18835,10 @@ matching receipts. Recreating the ConfigMap after pinning fails closed.
 separate worker after ConfigMap creation, PVC annotation, inventory pod
 deletion, interruption after the first rewrap and replacement pod creation.
 Each fresh worker receives the plan and reads recovery state from
-Kubernetes. The injected interruption pod exits with code 78 before the
+Kubernetes. The supervisor independently pins the first checkpoint,
+compares its binding after every worker exit, and checks the interrupted
+pod's manifest and predecessor receipts before recovery proceeds.
+The injected interruption pod exits with code 78 before the
 voter can start. Deletion uses a Kubernetes UID precondition. Workers
 check the PVC, Secrets, mounts, image and commands against the plan
 before accepting an existing pod. For every envelope, including the

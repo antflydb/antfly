@@ -34,8 +34,14 @@ from urllib.parse import quote
 
 import pytest
 import requests
-from conftest import DEFAULT_ANTFLY_BIN, internal_service_headers, resolve_binary_path
+from conftest import (
+    DEFAULT_ANTFLY_BIN,
+    internal_service_headers,
+    ready_index_status,
+    resolve_binary_path,
+)
 from encrypted_volumes import encrypted_image, record_volume_evidence
+from helpers import create_index_with_retry
 from index_alias_qualification import swap
 from test_auth import (  # noqa: F401 - pytest fixtures
     AUTH_BOOTSTRAP_PASSWORD,
@@ -121,18 +127,68 @@ class _QuePaxaArtifactApi(_EncryptedArtifactApi):
         assert _wait_until(cluster.all_data_nodes_registered, timeout=45)
 
 
+_artifact_backends = (
+    "directory",
+    "encrypted-raft",
+    "encrypted-volume",
+    "encrypted-quepaxa",
+)
 _replicated_artifact_backends = pytest.mark.parametrize(
     "derived_artifact_auth_api",
-    ["directory", "encrypted-raft", "encrypted-volume", "encrypted-quepaxa"],
+    _artifact_backends,
     indirect=True,
+)
+_projection_backends = pytest.mark.parametrize(
+    ("num_shards", "derived_artifact_auth_api", "populated"),
+    [
+        pytest.param(shards, backend, False, id=f"{shards}-{backend}")
+        for shards in (1, NUM_SHARDS)
+        for backend in _artifact_backends
+    ]
+    + [
+        pytest.param(
+            NUM_SHARDS, "encrypted-quepaxa", True, id="3-populated-encrypted-quepaxa"
+        )
+    ],
+    indirect=["derived_artifact_auth_api"],
 )
 
 
-def _create_empty_output(api, name, shards):
-    definition = {"num_shards": shards}
-    if isinstance(api, _QuePaxaArtifactApi):
-        return api.create_table(name, definition, empty=True)
-    return api.create_table(name, definition)
+class _ProjectionTable:
+    def __init__(self, api, name, shards, populated):
+        self.api = api
+        self.name = name
+        self.populated = populated
+        definition = {"num_shards": shards}
+        if isinstance(api, _QuePaxaArtifactApi):
+            api.create_table(name, definition, empty=not populated)
+        else:
+            assert not populated
+            api.create_table(name, definition)
+
+    def create_index(self, index, payload):
+        # The live probe rows have no eligible embedding field. Require
+        # explicit partial coverage only for this backfill scenario.
+        if self.populated and payload["type"] == "embeddings":
+            payload = dict(payload, coverage_policy="partial")
+        create_index_with_retry(self.api, self.name, index, payload)
+        if not self.populated:
+            return
+
+        def ready():
+            response = self.api.request_raw(
+                "GET", f"/tables/{self.name}/indexes/{index}", timeout=10
+            )
+            if response.status_code == 503:
+                return False
+            response.raise_for_status()
+            return ready_index_status(response.json(), until="queryable") is not None
+
+        # Require each projection to serve before another catalog update
+        # or foreground write can wake a stalled worker.
+        if not _wait_until(ready, timeout=60, interval=0.5):
+            progress = _projection_status(self.api, self.name, index)
+            pytest.fail(f"projection {index} did not become queryable: {progress}")
 
 
 def _restart_artifact_cluster(api):
@@ -148,7 +204,7 @@ def _projection_status(api, table, index):
     if response.status_code != 200:
         return {"http_status": response.status_code}
     status = response.json().get("status") or {}
-    return {
+    progress = {
         field: status.get(field)
         for field in (
             "reported_groups",
@@ -162,6 +218,23 @@ def _projection_status(api, table, index):
             "edge_count",
         )
     }
+    for section, keys in (
+        ("coverage", ("produced", "skipped", "terminal_failed", "pending")),
+        (
+            "enrichment_runtime",
+            (
+                "applied_sequence",
+                "target_sequence",
+                "retryable_error_count",
+                "retrying",
+            ),
+        ),
+    ):
+        summary = status.get(section) or {}
+        progress[section] = {
+            k: summary[k] for k in keys if type(summary.get(k)) in (int, bool)
+        }
+    return progress
 
 
 def _artifact_metadata(api):
@@ -2163,8 +2236,7 @@ def _check_rerank_key_revocation(api, server, path, query, reader, markers):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@_replicated_artifact_backends
-@pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
+@_projection_backends
 def test_artifact_vector_search_requires_source_access(
     derived_artifact_auth_api: AuthApi,
     echo_generator,  # noqa: F811 - imported pytest fixture
@@ -2172,11 +2244,12 @@ def test_artifact_vector_search_requires_source_access(
     inference_embedder,
     inference_reranker_server,
     num_shards,
+    populated,
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("vector_inputs", {"num_shards": num_shards})
-    _create_empty_output(api, "vector_outputs", num_shards)
+    output = _ProjectionTable(api, "vector_outputs", num_shards, populated)
     api.batch_write(
         "vector_inputs",
         {"inserts": {"source": {"org": "private", "title": "Protected vector input"}}},
@@ -2219,8 +2292,8 @@ def test_artifact_vector_search_requires_source_access(
                 },
             },
         )
-    api.post(
-        "/tables/vector_outputs/indexes/public_chunks_text",
+    output.create_index(
+        "public_chunks_text",
         {
             "type": "full_text",
             "sources": [{"artifact": "public_chunks", "field": "text"}],
@@ -2240,8 +2313,8 @@ def test_artifact_vector_search_requires_source_access(
         ("public_dense", "public_vectors", {"field": "body"}),
     ):
         api.put(f"{artifacts}/{name}/enrichment", {**embedding_config, **source})
-        api.post(
-            f"/tables/vector_outputs/indexes/{index}",
+        output.create_index(
+            index,
             {"type": "embeddings", "sources": [{"artifact": name}]},
         )
     api.put(
@@ -2257,8 +2330,8 @@ def test_artifact_vector_search_requires_source_access(
             },
         },
     )
-    api.post(
-        "/tables/vector_outputs/indexes/lexical",
+    output.create_index(
+        "lexical",
         {"type": "embeddings", "sparse": True, "sources": [{"artifact": "terms"}]},
     )
     for reader in ("vector_reader", "vector_filtered"):
@@ -3242,8 +3315,7 @@ def _check_manual_match(api, path, *, allowed, marker, target_table=None):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@_replicated_artifact_backends
-@pytest.mark.parametrize("num_shards", [1, NUM_SHARDS])
+@_projection_backends
 def test_generated_graph_and_ranked_index_recheck_source_grants(
     derived_artifact_auth_api,
     echo_generator,  # noqa: F811 - imported pytest fixture
@@ -3251,11 +3323,12 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     openai_embedder,
     inference_embedder,
     num_shards,
+    populated,
 ):
     api = derived_artifact_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("edge_inputs", {"num_shards": num_shards})
-    _create_empty_output(api, "edge_outputs", num_shards)
+    output = _ProjectionTable(api, "edge_outputs", num_shards, populated)
     api.batch_write(
         "edge_inputs",
         {
@@ -3277,8 +3350,8 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             },
         ),
     )
-    api.post(
-        "/tables/edge_outputs/indexes/relations",
+    output.create_index(
+        "relations",
         {
             "type": "graph",
             "edge_types": [{"name": "cites"}],
@@ -3290,12 +3363,12 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             },
         },
     )
-    api.post(
-        "/tables/edge_outputs/indexes/brief_search",
+    output.create_index(
+        "brief_search",
         {"type": "full_text", "sources": [{"artifact": "brief", "field": "statement"}]},
     )
-    api.post(
-        "/tables/edge_outputs/indexes/manual",
+    output.create_index(
+        "manual",
         {"type": "graph", "edge_types": [{"name": "cites"}]},
     )
     # Both vector producers read public text. Their ranked IDs may seed
@@ -3328,8 +3401,8 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
                 **({} if sparse else {"expected_dims": 3}),
             },
         )
-        api.post(
-            f"/tables/edge_outputs/indexes/{index}",
+        output.create_index(
+            index,
             {"type": "embeddings", "sparse": sparse, "sources": [{"artifact": index}]},
         )
     reader = "generated_reader"
@@ -3713,15 +3786,37 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
             api.post(query_path, count)["responses"][0]["hits"]["total"]["value"] == 1
         )
 
-    def denied(key=None):
+    def denied(key=None, *, cold=False):
         if key is None:
             _as(api, reader, reader)
         else:
             api.s.headers["Authorization"] = f"Bearer {key['encoded']}"
-        public = api.post(query_path, manual_public)["responses"][0]["graph_results"][
-            "walk"
-        ]
-        assert {node["key"] for node in public["nodes"]} == {"fact"}, public
+
+        def public_walk():
+            response = api.request_raw(
+                "POST", query_path, json=manual_public, timeout=10
+            )
+            if cold and response.status_code == 503:
+                error = response.json()
+                if (
+                    error.get("code") == "distributed_query_unavailable"
+                    and error.get("retryable") is True
+                    and set(error) == {"code", "message", "retryable"}
+                    and error["message"] == "distributed query unavailable"
+                ):
+                    return None
+            response.raise_for_status()
+            public = response.json()["responses"][0]["graph_results"]["walk"]
+            assert {node["key"] for node in public["nodes"]} == {"fact"}, public
+            return True
+
+        # Node registration precedes distributed read readiness on restart.
+        # Only the public control read can wait. Every protected query below
+        # must deny on its first response, including immediately after revoke.
+        if cold:
+            assert _wait_until(public_walk, timeout=30)
+        else:
+            public_walk()
         _check_manual_match(api, query_path, allowed=False, marker="classified comet")
         for query in (
             manual_generated,
@@ -3841,7 +3936,7 @@ def test_generated_graph_and_ranked_index_recheck_source_grants(
     assert "brief" not in api.get(path).get("_artifacts", {})
     denied(inherited)
     _restart_artifact_cluster(api)
-    denied()
+    denied(cold=isinstance(api, _QuePaxaArtifactApi))
     denied(inherited)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.post(
