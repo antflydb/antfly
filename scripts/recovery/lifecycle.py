@@ -483,7 +483,13 @@ class LockedCheckpoint:
         return progress
 
 
-def _active(table, expected, secret):
+def confirm_active_dependencies(table, secret, expected):
+    """A file rewrap can replace both envelope descriptors without changing file_id."""
+    current = table.key_dependencies(operator_secret=secret, include_descriptors=True)
+    _require(current == expected, "active dependencies changed during inventory")
+
+
+def _active(table, expected, secret, *, include_history=False):
     keys = table.key_dependencies(operator_secret=secret, include_descriptors=True)
     _require(keys["file_id"] == expected, "active file changed")
     files = table.file_inventory(operator_secret=secret)["file_generations"]
@@ -499,7 +505,9 @@ def _active(table, expected, secret):
         ),
         "unresolved generation",
     )
-    return keys, files
+    history = table.policy().get("retired_generations") if include_history else None
+    confirm_active_dependencies(table, secret, keys)
+    return keys, files, history or {}
 
 
 def _migrate(db, plan, state, secret, check):
@@ -589,8 +597,9 @@ def _rotate(table, plan, state, secret, cancel):
 
 def _cancelled_version(table, plan, secret):
     """Verify the signed cancellation and physical removal without repeating cleanup."""
-    _, files = _active(table, plan["expected_file_id"], secret)
-    history = table.policy().get("retired_generations") or {}
+    _, files, history = _active(
+        table, plan["expected_file_id"], secret, include_history=True
+    )
     found = None
     for item in history.get("files", []):
         record = item.get("cancelled_rekey")
@@ -625,7 +634,7 @@ def _raw(value):
 
 def _verify_successor(table, plan, file_id, secret):
     _require(file_id != plan["expected_file_id"], "rotation did not publish")
-    keys, _ = _active(table, file_id, secret)
+    keys, _, _ = _active(table, file_id, secret)
     for scope in ("file", "field"):
         _require(
             keys[scope + "_wrapping_key_id"] == plan[scope + "_key_id"],
@@ -633,19 +642,20 @@ def _verify_successor(table, plan, file_id, secret):
         )
 
 
-def _predecessor_presence(table, plan, secret):
+def _predecessor_observation(table, plan, secret):
     version = plan["version"]
-    _, files = _active(table, plan["expected_file_id"], secret)
+    active, files, history = _active(
+        table, plan["expected_file_id"], secret, include_history=True
+    )
     matches = [item for item in files if item["version"] == version]
     _require(
         len(matches) == 1 and matches[0]["role"] == "retired", "unknown predecessor"
     )
     digest = bytes.fromhex(plan["envelope_sha256"])
-    history = table.policy()["retired_generations"]["files"]
 
     entries = [
         item
-        for item in history
+        for item in history.get("files", [])
         if (None if item["version"] is None else _raw(item["version"]).hex()) == version
     ]
     _require(
@@ -653,12 +663,13 @@ def _predecessor_presence(table, plan, secret):
         and _raw(entries[0]["keys"]["file_envelope_sha256"]) == digest,
         "predecessor digest changed",
     )
-    return matches[0]["presence"]
+    return matches[0]["presence"], active
 
 
 def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
     version = plan["version"]
-    presence = _predecessor_presence(table, plan, secret)
+    observation = _predecessor_observation(table, plan, secret)
+    presence, active = observation
     if plan["operation"] == "retire" and state["phase"] == "complete":
         _require(presence == "missing", "retired file reappeared")
         return state
@@ -667,7 +678,7 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
         # A large predecessor may take much longer to authenticate than the
         # inventory read. Never certify a different generation on return.
         _require(
-            _predecessor_presence(table, plan, secret) == presence,
+            _predecessor_observation(table, plan, secret) == observation,
             "predecessor changed during verification",
         )
     else:
@@ -676,7 +687,7 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
         if state["phase"] == "verified":
             save(dict(state, phase="reclaiming"))
         if before_reclaim is not None:
-            before_reclaim(presence)
+            before_reclaim(observation)
         # The SDK checks the exact envelope digest, even for retry.
         removed = table.reclaim_retired_file(
             version,
@@ -684,7 +695,7 @@ def _historical(table, plan, state, secret, reclaim, save, before_reclaim=None):
             operator_secret=secret,
         )
         _require(
-            _predecessor_presence(table, plan, secret) == "missing",
+            _predecessor_observation(table, plan, secret) == ("missing", active),
             "reclaim not confirmed",
         )
         # Only an interrupted unlink may resume with no file. A native
@@ -954,14 +965,14 @@ def advance(
             # generation and live operator authority on both sides of it.
             check()
 
-        def confirm_intent(presence):
+        def confirm_intent(observation):
             check()
             if before_reclaim is not None:
                 before_reclaim()
                 check()
             # Fleet approval can involve reopening every other member.
             _require(
-                _predecessor_presence(table, plan, operator_secret) == presence,
+                _predecessor_observation(table, plan, operator_secret) == observation,
                 "predecessor changed before reclaim",
             )
             confirm_checkpoint(

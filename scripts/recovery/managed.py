@@ -222,6 +222,9 @@ def _collect(name, table, secret, reclaimed):
         )
     if previous or len(current) != 1:
         raise ValueError("incomplete managed inventory")
+    # Authenticating the retained files can outlast a concurrent rewrap.
+    # Do not combine descriptors from different cuts in a fleet receipt.
+    lifecycle.confirm_active_dependencies(table, secret, active)
     return dict(
         table_id=inventory["table_id"],
         version=current[0],

@@ -2134,7 +2134,7 @@ def test_retirement_rechecks_authority_after_reading_unlink_intent(
     )
     secret = secrets.token_bytes(32)
     path = tmp_path / "receipt"
-    monkeypatch.setattr(lifecycle, "_predecessor_presence", lambda *_: "file")
+    monkeypatch.setattr(lifecycle, "_predecessor_observation", lambda *_: ("file", {}))
     assert advance(db, plan, path, operator_secret=secret)["phase"] == "verified"
     load = lifecycle._load
     revoked = False
@@ -2702,3 +2702,81 @@ def test_fleet_publication_preserves_last_valid_cursor(
         assert os.path.samestat(path.stat(), original)
     finally:
         os.close(directory)
+
+
+@pytest.mark.parametrize("boundary", ["inventory", "verification", "approval"])
+def test_recovery_rechecks_active_envelopes_before_reclaim(tmp_path, boundary):
+    secret = secrets.token_bytes(32)
+    db = Mock()
+    table = db.protected_table.return_value
+    path = tmp_path / "checkpoint"
+    plan = dict(
+        operation="retire",
+        table="docs",
+        expected_file_id="ab" * 16,
+        version=None,
+        envelope_sha256="ee" * 32,
+    )
+    active = dict(
+        file_id=plan["expected_file_id"],
+        key_dependencies={"file": {"envelope_sha256": "ad" * 32}},
+    )
+    table.key_dependencies.return_value = active
+    table.file_inventory.return_value = dict(
+        file_generations=[
+            dict(role="active", version="ac" * 16, presence="file"),
+            dict(role="retired", version=None, presence="file"),
+        ]
+    )
+    table.policy.return_value = dict(
+        retired_generations=dict(
+            files=[dict(version=None, keys=dict(file_envelope_sha256=[238] * 32))]
+        )
+    )
+    assert advance(db, plan, path, operator_secret=secret)["phase"] == "verified"
+    checkpoint = path.read_bytes()
+    rewrapped = dict(active, key_dependencies={"file": {"envelope_sha256": "ae" * 32}})
+
+    def replace_active(*args, **kwargs):
+        table.key_dependencies.return_value = rewrapped
+        return table.file_inventory.return_value
+
+    if boundary == "inventory":
+        table.file_inventory.side_effect = replace_active
+    elif boundary == "verification":
+        table.verify_retired_file.side_effect = replace_active
+    with pytest.raises(
+        ValueError, match="active dependencies changed|predecessor changed"
+    ):
+        advance(
+            db,
+            plan,
+            path,
+            operator_secret=secret,
+            reclaim=True,
+            before_reclaim=replace_active if boundary == "approval" else None,
+        )
+    table.reclaim_retired_file.assert_not_called()
+    if boundary == "approval":
+        assert json.loads(path.read_bytes())["phase"] == "reclaiming"
+    else:
+        assert path.read_bytes() == checkpoint
+
+
+def test_fleet_inventory_rechecks_active_envelopes():
+    from recovery import managed
+
+    secret = secrets.token_bytes(32)
+    table = Mock()
+    table.policy.return_value = dict(policy=dict(table_id=1))
+    table.file_inventory.return_value = dict(
+        table_id=1,
+        file_generations=[dict(role="active", version=None, presence="file")],
+    )
+    active = dict(file_id="ab" * 16, field_wrapping_key_id="old")
+    table.key_dependencies.side_effect = [
+        active,
+        dict(active, field_wrapping_key_id="new"),
+    ]
+    with pytest.raises(ValueError, match="active dependencies changed"):
+        managed._collect("docs", table, secret, {})
