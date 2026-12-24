@@ -2910,8 +2910,156 @@ reference and not ahead of it. Getting ahead needs device time:
   request with `ResidentImageOperationUnavailable`, on the build before
   these changes as well, so it could not be measured.
 
+## Process memory against the reference runtimes on Metal, 2026-12-23
+
+One M4 Max (36 GB, shared with other tenants), ReleaseFast, each runtime
+as a warm server in its own process. Memory is `footprint <pid>`
+(`phys_footprint`, which counts private Metal buffers and leaves out
+clean pages of a mapped file) of the process that holds the model, read
+after each phase; "peak" is the process's `phys_footprint_peak`. MB.
+"Before" is the branch at 0923d2843f. The scripts are in
+`zig/pkg/inference/scripts/metal_memory`.
+
+One request per phase, in the order short prompt, 3,482-token prompt,
+image:
+
+| Model | Before, after long / peak | Now, after long / peak | Reference, after long / peak |
+|-------|---------------------------|------------------------|------------------------------|
+| Gemma 4 E2B Q4_0 | 1,690 / 2,242 | 1,167 / 1,735 | llama.cpp 1,478 / 1,582 |
+| Gemma 4 E4B Q4_0 | 6,079 / 6,524 | 1,790 / 2,451 | llama.cpp 1,587 / 1,894 |
+| Gemma 4 26B A4B Q4_0 | 2,925 / 4,223 | 2,924 / 4,287 | llama.cpp 3,065 / 3,661 |
+| Whisper small | 1,076 / 1,422 | 920 / 1,231 | whisper.cpp 703 to 844 / 844 |
+| EmbeddingGemma 2 | 1,057 to 1,199 / 2,273 | 1,049 to 1,052 / 2,272 | PyTorch MPS 6,851 (text), 4,559 (image) |
+| GLiNER2.5 | 1,046 to 1,051 / 1,283 | 1,046 to 1,196 / 1,294 | PyTorch MPS 1,964 / 2,633 |
+| Parakeet | 2,627 / 3,034 | 2,629 to 2,741 / 3,019 | PyTorch MPS 6,585 |
+| Speaker diarizer | 512 / 729 | 504 to 520 / 681 | PyTorch 1,201 |
+| LightOnOCR-3-0.8B | 2,090 / 2,868 | 2,090 / 2,868 | PyTorch MPS 3,258 |
+| LightOnOCR-3-4B | 9,210 to 9,411 / ~10,000 | 9,211 to 9,415 / ~10,000 | PyTorch MPS ~11,000 |
+
+For the models without a long prompt the column is the footprint after
+their largest request (512 tokens x 32, 180 s of audio, a full page);
+the same figure moves by up to 150 MB between runs of one binary.
+EmbeddingGemma 2 holds 1,822 after an image. A4B's peak is after the image phase (4,003 to 4,242 against 3,446 to
+3,661 for llama.cpp). The A4B rows need
+`--process-memory-budget-mb 30000`; see the admission item under Not
+done.
+
+llama-server keeps a host prompt cache (8 GiB by default), so its
+footprint grows with the number of different prompts it has served and
+ours does not. After 13 different long prompts and then 13 images it
+holds 1,781 to 1,915 (E2B), 2,905 to 3,040 (E4B) and about 10,000 (A4B)
+against 1,145 to 1,415, 1,758 to 2,038 and 3,152 to 4,242 for this
+build.
+
+Time for the same requests, median of 10 after 3 warm-ups, in the order
+before, now, reference, reference, now, before; both passes are shown.
+Milliseconds. The long prompt asks for 62 to 64 tokens.
+
+| Request | Before | Now | Reference |
+|---------|--------|-----|-----------|
+| E2B short | 458.5, 459.0 | 459.0, 456.5 | 474.0, 474.0 |
+| E2B long | 954.0, 954.0 | 968.0, 968.5 | 977.0, 976.0 |
+| E2B image | 458.0, 459.0 | 456.5, 457.0 | 424.0, 425.0 |
+| E4B short | 837.0, 841.0 | 838.5, 844.0 | 777.0, 778.0 |
+| E4B long | 2332.5, 2340.0 | 2446.5, 2444.0 | 2454.5, 2455.5 |
+| E4B image | 726.0, 728.5 | 725.0, 728.0 | 684.0, 684.5 |
+| A4B short | 713.0, 714.0 | 712.5, 713.0 | 695.0, 695.5 |
+| A4B long | 3684.0, 3684.5 | 3641.5, 3643.0 | 3455.0, 3401.5 |
+| A4B image | 1013.0, 1012.5 | 999.0, 999.0 | 1065.0, 1065.0 |
+| Whisper small, 5 s | 104.0, 104.0 | 104.0, 104.0 | 112.0, 112.0 |
+| Whisper small, 30 s | 279.0, 279.0 | 278.0, 278.5 | 315.0, 315.0 |
+| EmbeddingGemma 2, 16 tokens x 1 | 8.0, 8.0 | 8.0, 8.0 | |
+| 512 tokens x 32 | 893.0, 891.5 | 893.0, 894.0 | |
+| image | 172.5, 173.0 | 173.0, 173.0 | |
+| GLiNER2.5 short, long | 6.0, 42.0 | 6.0, 42.0 | |
+| Diarizer 10 s, 180 s | 10.0, 183.5 | 10.0, 183.0 | |
+| Parakeet 10 s, 180 s | 61.0, 555.0 | 61.0, 555.0 | |
+| LightOnOCR-3-0.8B invoice, page | 258.0, 4231.0 | 258.0, 4240.0 | |
+| LightOnOCR-3-4B invoice, page | 1044.0, 16905.0 | 1042.0, 16873.5 | |
+
+The references are llama.cpp for Gemma 4 and whisper.cpp for Whisper;
+the PyTorch references are not servers and were not re-timed (see the
+2026-12-22 section). "Now" includes the merge of main and the A4B tail
+tiles, which "before" does not, so the A4B rows are not this section's
+doing. Every response is byte-identical between before and now on every
+row, and the CLI's token ids are identical at 400, 1,000 and 3,000
+prompt tokens on E2B and E4B. The rows that were behind llama.cpp before
+(E4B short, E2B and E4B image, A4B short and long) are unchanged.
+
+What changed:
+
+- **The tiled Q4_0 projection reads the mapped weights.** A long Gemma 4
+  prefill sent its dense Q4_0 projections to a Metal 4 `matmul2d` kernel
+  that read a retained float16 copy of each weight (up to 4 GiB; about
+  4.3 GB on E4B). The kernel now unpacks each 32x32 tile of Q4_0
+  blocks straight into the right operand's cooperative tensor
+  (`antfly_q4_0_tiled_projection_m32_n32_k32`), so the mapped checkpoint
+  is the only weight copy. It is as fast as the row kernels that serve
+  the projection when the route is off
+  (`ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION=1`: E4B 2,442 and 2,460
+  ms, E2B 970 and 969), and the retained copy was 4.7% faster on the E4B
+  long prompt and 1.5% on E2B's for 4.5 GB and 0.6 GB. No switch brings
+  the copy back.
+- **Cooperative input tensors need a macOS 26.2 deployment target.**
+  Below it the MetalPerformancePrimitives header gives a `matmul2d`
+  input operand the destination's layout and every other weight row
+  reads as zero, silently. The shipped library was compiled for 26.0.
+  The tiled library is now compiled for 26.2 offline and at run time,
+  its source refuses a lower target, and the route is off before 26.2.
+  `test-metal-packed-projection-cache` checks sums that differ by row,
+  block and column.
+- **Graph plan slots keep at most 8 MiB above the request.** A slot's
+  first allocation was twice the request: about 1 GiB of unused scratch
+  for a 2,048-row E4B prefill.
+- **F32 tables in the checkpoint mapping are aliased.** An F32 embedding
+  table that lies inside the model's file mapping is bound as a no-copy
+  buffer (Whisper's 152 MiB token table). No other tier 1 model's
+  footprint moved.
+- `ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=<n>` logs every owned buffer
+  of at least n MiB with its purpose and the running total.
+
+Tried and not kept: repacking the weight to float16 per call into
+scratch, copying the cooperative index lookups into local arrays (2.7
+times slower), and other tile shapes.
+
+The prefill chunk is the remaining Gemma 4 peak. The CLI on the
+3,000-token prompt, three runs each, prefill ms and peak footprint:
+
+| Chunk rows | E4B | E2B |
+|------------|-----|-----|
+| 2,048 (default) | 1,667 ms, 2,063 MB | 506 ms, 1,445 MB |
+| 1,024 | 1,696 ms, 1,601 MB | 515 ms, 1,144 MB |
+| 512 | 1,755 ms, 1,398 MB | 541 ms, 1,021 MB |
+
+The default is unchanged: 1,024 rows would put both peaks under
+llama.cpp's (1,894 and 1,582) for 30 ms on E4B and 9 ms on E2B, which is
+the 10 ms and 8 ms by which the long rows lead llama.cpp and more.
+
 ## Not done
 
+- **Memory on Metal against the references** (see Process memory
+  against the reference runtimes on Metal):
+  - Gemma 4's prefill peak is 29% (E4B) and 10% (E2B) above llama.cpp's
+    with one prompt served; a 1,024-row chunk closes it for 30 ms and 9
+    ms of prefill, which would put both long rows behind llama.cpp.
+  - Whisper small holds 920 MB against 703 to 844 for whisper.cpp. What
+    is left is private copies of the linear weights (135 MiB as float32
+    and 310 MiB as float16) and a 76 MiB float16 logits table.
+  - Gemma 4 A4B holds 4,003 to 4,242 MB after an image against 3,446 to
+    3,661 for llama.cpp with one prompt served. Not attributed.
+  - A second long A4B request is refused (`pressure=live_host`, HTTP
+    503) under the automatic memory policy. Live-host admission charges
+    the run's whole KV and scratch against what the system reports
+    available, and the Metal runtime still holds the previous run's KV
+    and plan buffers (2.3 GB), so those bytes are charged twice. The run
+    should keep a retained lease for them (`AdmissionLease.retain`, as
+    EmbeddingGemma 2 does) or be credited the runtime's
+    `attention_span_bytes` and `graph_plan_bytes`.
+    `--process-memory-budget-mb` avoids the dynamic policy.
+  - The tiled Q4_0 projection is now no faster than the row kernels it
+    replaces, so the route and its library can go. The A4B trial switch
+    `ANTFLY_INFERENCE_METAL_PREFILL_PACKED_DENSE_Q4` runs through it and
+    has not been re-timed without the retained copy.
 - **Decoders beyond the plain step.** A planned decode step serves the
   models `gpt.plainKvServes` accepts, one sequence at a time, on native and
   Metal. Everything else keeps its own decode loop and the regions behind
