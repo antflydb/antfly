@@ -704,6 +704,9 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		src := object(doc["_source"])
 		first, _ := object(src["metadata"])["page_start"].(float64)
 		children := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery", "provenance.ocr_output_quality"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100}
+		if p.units == correctedUnits {
+			children["fields"] = append(children["fields"].([]string), "provenance.method", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.native_text_diagnostics")
+		}
 		units, e := query(children)
 		if publicationFailed(e) {
 			counts["publication_failed"]++
@@ -745,6 +748,21 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			state, _ := quality["status"].(string)
 			if state == "" || quality["version"] != float64(1) {
 				state = "unknown"
+			}
+			// Apply the same pre-upgrade scan check as qualification. Keep
+			// diagnostics out of the response and the ordinary public query.
+			if p.units == correctedUnits && state == "accepted" && prov["method"] == "pdf_text" &&
+				prov["ocr_attempted"] == false && prov["ocr_used"] == false && prov["extraction_status"] == nil &&
+				object(prov["tasks"])["ocr"] == "not_applicable" && prov["native_text_diagnostics"] != nil {
+				raw, err := json.Marshal(prov["native_text_diagnostics"])
+				var layer nativeLayer
+				if err != nil || json.Unmarshal(raw, &layer) != nil {
+					return nil, errors.New("invalid native layer diagnostics")
+				}
+				if layer.unverified() {
+					state = "needs_review"
+					quality["reasons"] = []string{"unverified_text_layer"}
+				}
 			}
 			counts[state]++
 			partial := prov["extraction_status"] == "failed_ocr" || object(prov["tasks"])["ocr"] == "partial"

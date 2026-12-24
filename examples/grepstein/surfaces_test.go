@@ -595,6 +595,33 @@ func TestCompareRetainedManifestAndFailedPublication(t *testing.T) {
 	}
 }
 
+func TestDiscoveryIncludesPreviouslyAcceptedInvisibleText(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "match_all") {
+			fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
+			return
+		}
+		if !strings.Contains(string(body), "provenance.native_text_diagnostics") {
+			t.Error("missing diagnostic projection")
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_source":{"provenance":{
+            "page_number":1,"method":"pdf_text","ocr_attempted":false,"ocr_used":false,
+            "tasks":{"native_text":"completed","ocr":"not_applicable"},"quality":{"status":"accepted","version":1},
+            "native_text_diagnostics":{"policy":"page","semantic_coverage":"partial","has_nontext_visual":true,
+                "invisible_runs":232,"source_run_count":233,"glyph_mappings":{"fallback":601}}
+        }}}]}}]}`)
+	}))
+	defer srv.Close()
+	o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL + "/tables/docs"}}
+	p, _ := selectPipeline("v3_preserved")
+	result, err := o.discover(t.Context(), p, "")
+	b, _ := json.Marshal(result)
+	if err != nil || !strings.Contains(string(b), `"needs_review":1`) || !strings.Contains(string(b), "unverified_text_layer") || strings.Contains(string(b), "glyph_mappings") {
+		t.Fatal(err, string(b))
+	}
+}
+
 func TestPrivateReviewCrop(t *testing.T) {
 	receipt := map[string]any{"route": "photo", "outcome": "review"}
 	prov := map[string]any{"ocr_recovery": receipt, "ocr_output_quality": `{"pdf_evidence":{"reader_output":"DIPLOMA","review_crop":true}}`}

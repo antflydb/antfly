@@ -1891,6 +1891,12 @@ new generation. If it differs from either reading, explicitly confirm the
 differences. Human verification can resolve an incorrect historical
 reading. It never edits the frozen producer.
 
+An `unverified_text_layer` flag means the visible scan may disagree with
+its invisible text. Check dates, identifiers and addresses even if both
+frozen readings agree. Qualification checks older publications using their
+saved native diagnostics. A correction preserves the OCR attempt count,
+including zero. Publish or discard edits before verifying the indexed text.
+
 The private API accepts `action: "correct"` and a complete `transcript`
 with the same preview, row version and previous-event guards. A single
 transaction records the authenticated reviewer and submits a page repair

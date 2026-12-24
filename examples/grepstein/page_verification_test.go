@@ -48,6 +48,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	current := generation
 	text, baseline := "A B", "A B"
 	task, reason := "partial", "partial_review"
+	var hidden bool
 	ledger := map[string]reviewEvent{}
 	var headKey, eventKey string
 	var commits int
@@ -79,6 +80,9 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			}
 			name := strings.Split(path, "/artifacts/")[1]
 			m := map[string]any{"source_url": source, "source_fingerprint": "source-revision", "generation": current, "unit_count": 1, "route_type": "pdf", "_parent_doc_key": "pdf", "_artifact_name": name, "pdf_sha256": hash, "ocr_attempted_count": 1, "ocr_failed_count": 0, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
+			if hidden && name == correctedUnits {
+				m["ocr_attempted_count"] = 0
+			}
 			raw, _ := json.Marshal(m)
 			m["document_id"], m["artifact_name"], m["manifest_json"], m["merge_status"] = "pdf", name, string(raw), "converged"
 			out = m
@@ -107,6 +111,13 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if producer == correctedUnits && pending != nil && current > generation {
 				raw, _ := json.Marshal(map[string]any{"correction": correctionReceipt{pending.Event, generation, pending.Prior}})
 				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"reviewed_transcript","page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"completed","tasks":{"ocr":"partial"},"quality":{"status":"needs_review","reasons":["reviewed_transcript"]},"ocr_output_quality":%q}}}]}}]}`, producer, text, source, hash, string(raw)))
+			}
+			if hidden && producer == correctedUnits {
+				const native = `"ocr_attempted":false,"native_text_diagnostics":{"policy":"page","semantic_coverage":"partial","has_nontext_visual":true,"invisible_runs":105,"source_run_count":106,"glyph_mappings":{"fallback":655}}`
+				data := bytes.Replace(out.(json.RawMessage), []byte(`"ocr_attempted":true`), []byte(native), 1)
+				data = bytes.Replace(data, []byte(`"tasks":{"ocr":"partial"}`), []byte(`"tasks":{"native_text":"completed","ocr":"not_applicable"}`), 1)
+				data = bytes.Replace(data, []byte(`"extraction_status":"completed_embedded_preferred"`), []byte(`"extraction_status":null`), 1)
+				out = json.RawMessage(bytes.Replace(data, []byte(`"status":"needs_review","reasons":["partial_review"]`), []byte(`"status":"accepted","reasons":[]`), 1))
 			}
 		case path == "/transactions/commit":
 			if auth != "Bearer writer" {
@@ -201,50 +212,57 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			t.Fatalf("wanted %s got %v", want, err)
 		}
 	}
-	t.Run("dual baseline correction publication", func(t *testing.T) {
-		artifact, route = correctedUnits, route+"_preserved"
-		defer func() {
-			pending = nil
-			ledger = map[string]reviewEvent{}
-			commits, current, text = 0, generation, baseline
-			artifact, route = "document_units_v3", strings.TrimSuffix(route, "_preserved")
-		}()
-		p := request(route, nil, 200)
-		if p.Binding == nil || p.Binding.Change != "secondary_literal_regression" || p.Binding.PDF != hash || !reviewDigest.MatchString(p.Binding.Comparison) {
-			t.Fatalf("bad dual binding: %+v", p.Binding)
-		}
-		cmd := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding}
-		request(route, &cmd, 400)
-		cmd.Action = "correct"
-		cmd.Transcript = "A B recovered"
-		secondary = "A B C C"
-		request(route, &cmd, 409)
-		secondary = "A B C"
-		request(route, &cmd, 200)
-		if pending == nil || pending.Event != ledger[headKey].Event || pending.Prior != reviewHash([]byte(text)) || pending.PDF != hash || pending.Text != cmd.Transcript {
-			t.Fatal("lost publication or transaction binding")
-		}
-		check("awaiting publication")
-		request(route, &cmd, 409)
-		current++
-		text = pending.Text
-		check("stale")
-		p = request(route, nil, 200)
-		if p.Verified || p.Binding.Correction != pending.Event {
-			t.Fatal("auto accepted or missing correction")
-		}
-		request(route, &reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding, Previous: pending.Event, Acknowledge: true}, 200)
-		check("")
-		secondary = "A B C D"
-		check("stale")
-		secondary = "A B C"
-		for k := range ledger {
-			if strings.HasSuffix(k, ":event:"+pending.Event) {
-				delete(ledger, k)
+	for _, label := range []string{"dual baseline correction publication", "invisible text without OCR"} {
+		t.Run(label, func(t *testing.T) {
+			hidden = label == "invisible text without OCR"
+			defer func() { hidden = false }()
+			artifact, route = correctedUnits, route+"_preserved"
+			defer func() {
+				pending = nil
+				ledger = map[string]reviewEvent{}
+				commits, current, text = 0, generation, baseline
+				artifact, route = "document_units_v3", strings.TrimSuffix(route, "_preserved")
+			}()
+			p := request(route, nil, 200)
+			if hidden && (p.Binding == nil || p.Binding.Reason != "unverified_text_layer") {
+				t.Fatalf("accepted hidden OCR: %+v", p.Binding)
 			}
-		}
-		check("authenticated decision")
-	})
+			if p.Binding == nil || p.Binding.Change != "secondary_literal_regression" || p.Binding.PDF != hash || !reviewDigest.MatchString(p.Binding.Comparison) {
+				t.Fatalf("bad dual binding: %+v", p.Binding)
+			}
+			cmd := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding}
+			request(route, &cmd, 400)
+			cmd.Action = "correct"
+			cmd.Transcript = "A B recovered"
+			secondary = "A B C C"
+			request(route, &cmd, 409)
+			secondary = "A B C"
+			request(route, &cmd, 200)
+			if pending == nil || pending.Event != ledger[headKey].Event || pending.Prior != reviewHash([]byte(text)) || pending.PDF != hash || pending.Text != cmd.Transcript {
+				t.Fatal("lost publication or transaction binding")
+			}
+			check("awaiting publication")
+			request(route, &cmd, 409)
+			current++
+			text = pending.Text
+			check("stale")
+			p = request(route, nil, 200)
+			if p.Verified || p.Binding.Correction != pending.Event {
+				t.Fatal("auto accepted or missing correction")
+			}
+			request(route, &reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding, Previous: pending.Event, Acknowledge: true}, 200)
+			check("")
+			secondary = "A B C D"
+			check("stale")
+			secondary = "A B C"
+			for k := range ledger {
+				if strings.HasSuffix(k, ":event:"+pending.Event) {
+					delete(ledger, k)
+				}
+			}
+			check("authenticated decision")
+		})
+	}
 	check("incomplete literal")
 	// Qualification must still fail fast. The diagnostic traversal instead
 	// reports both blockers with the original PDF page, not the window ordinal.

@@ -32404,7 +32404,7 @@ fn repairablePage(a: Allocator, saved: document_extraction_mod.Unit, native: doc
         !document_extraction_mod.sameRotation(saved.page_rotation, native.page_rotation)) return false;
     if (saved.source_sha256) |prior| if (!std.mem.eql(u8, prior, &digest.?)) return false;
     if (@hasField(document_extraction_mod.Unit, "page_review")) if (saved.page_review != null) return false;
-    if (saved.ocr_attempted) return resumableOcrPage(a, saved);
+    if (saved.ocr_attempted or std.mem.eql(u8, saved.method, "reviewed_transcript")) return resumableOcrPage(a, saved);
     if (saved.ocr_used or saved.ocr_failure_stage != null or saved.ocr_failure_retryable != null or !std.mem.eql(u8, saved.method, "pdf_text")) return false;
     const status = saved.extraction_status orelse return true;
     return std.mem.eql(u8, status, "skipped_blank") or std.mem.eql(u8, status, "skipped_covered");
@@ -32608,9 +32608,10 @@ test "content aware OCR in-place evidence guard refuses missing text, cells and 
 }
 
 fn resumableOcrPage(a: Allocator, page: document_extraction_mod.Unit) !bool {
-    if (!page.ocr_attempted or page.ocr_failure_stage != null or page.ocr_failure_retryable != null) return false;
+    if (page.ocr_failure_stage != null or page.ocr_failure_retryable != null) return false;
     const status = page.extraction_status orelse return false;
     if (std.mem.eql(u8, page.method, "reviewed_transcript")) return !page.ocr_used and std.mem.eql(u8, status, "completed") and page.ocr_output_quality != null;
+    if (!page.ocr_attempted) return false;
     if (!page.ocr_used) {
         const blank = std.mem.trim(u8, page.text, &std.ascii.whitespace).len == 0;
         return std.mem.eql(u8, status, if (blank) "completed_no_text" else "completed_embedded_preferred");
@@ -33051,7 +33052,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
             return true;
         }
         if (!saved.unit.ocr_attempted) {
-            if (!self.review_only and !self.retry_literal) return false;
+            if (std.mem.eql(u8, saved.unit.method, "reviewed_transcript")) {
+                if (!try resumableOcrPage(a, saved.unit)) return self.unverifiedPage();
+            } else if (!self.review_only and !self.retry_literal) return false;
             try self.acceptUnit(&saved.unit, null);
             return true;
         }

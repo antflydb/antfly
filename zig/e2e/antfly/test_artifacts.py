@@ -553,7 +553,13 @@ def _assert_manifest_and_reprocess_job(stateful_api, cluster=None):
 
 
 def _region_window_pdf(
-    pages, inline_image=False, *, labeled_plate=False, footer="FOOTER", page_labels=None
+    pages,
+    inline_image=False,
+    *,
+    hidden_layer=False,
+    labeled_plate=False,
+    footer="FOOTER",
+    page_labels=None,
 ):
     kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
     objects = [
@@ -602,6 +608,16 @@ def _region_window_pdf(
                     + b"\nendstream"
                 )
                 grid = f"q {width} 0 0 {height} 0 0 cm /Grid Do Q "
+        if hidden_layer:
+            # The PDF carries an invisible searchable layer over a scan.
+            # Native extraction succeeds without verifying its transcription.
+            grid = (
+                "q 201 0 0 180 0 0 cm BI /W 2 /H 2 /CS /G /BPC 8 /F /AHx ID ffcceeff> EI Q "
+                "BT /F1 7 Tf 3 Tr 10 164 Td "
+                "(Message about the annual business meeting) Tj 0 -12 Td "
+                "(Please confirm the conference room reservation) Tj 0 -12 Td "
+                "(before sending invitations to the team.) Tj 0 Tr ET "
+            )
         stream = f"{grid}BT /F1 18 Tf 20 50 Td ({text}) Tj ET".encode()
         objects.extend(
             [
@@ -728,8 +744,9 @@ def test_generator_repairs_only_corroborated_completed_crops(
         assert unit["provenance"]["method"] == "ocr_text_regions"
 
 
+@pytest.mark.parametrize("hidden_layer", [False, True])
 def test_pdf_transcript_edit_republishes_without_reader(
-    stateful_api, pdf_ocr_e2e_server
+    stateful_api, pdf_ocr_e2e_server, hidden_layer
 ):
     from hashlib import sha256
 
@@ -763,7 +780,7 @@ def test_pdf_transcript_edit_republishes_without_reader(
             "other_text": index,
         },
     )
-    pdf = _region_window_pdf(1, footer="AB12345678")
+    pdf = _region_window_pdf(1, footer="AB12345678", hidden_layer=hidden_layer)
     data = base64.b64encode(pdf).decode()
     stateful_api.batch_write(
         table,
@@ -807,8 +824,14 @@ def test_pdf_transcript_edit_republishes_without_reader(
     old = page()
     generation = published()["generation"]
     reads = server.stats()["png_requests"]
-    assert reads and old["provenance"]["ocr_attempted"]
-    assert old["provenance"]["extraction_status"] != "failed_ocr", old
+    if hidden_layer:
+        assert reads == 0, old
+        assert old["provenance"]["quality"]["reasons"] == ["unverified_text_layer"], old
+        assert old["provenance"]["tasks"]["ocr"] == "not_applicable"
+        assert not old["provenance"]["ocr_attempted"]
+    else:
+        assert reads and old["provenance"]["ocr_attempted"]
+        assert old["provenance"]["extraction_status"] != "failed_ocr", old
     source_path = f"/tables/{table}/documents/pdf"
     source = stateful_api._request("GET", source_path)
     version = source.headers["X-Antfly-Version"]
@@ -877,7 +900,9 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert wait_until(lambda: page()["text"] == edit["text"], timeout_s=30)
     proof = page()["provenance"]
     assert proof["method"] == "reviewed_transcript"
-    assert proof["tasks"]["ocr"] == "partial"
+    assert proof["tasks"]["ocr"] == ("not_applicable" if hidden_layer else "partial")
+    assert proof["ocr_attempted"] is (not hidden_layer)
+    assert published()["ocr_attempted_count"] == int(not hidden_layer)
     assert proof["quality"]["human_verified"] is False
     assert json.loads(proof["ocr_output_quality"])["correction"] == {
         "generation": generation,

@@ -1790,6 +1790,17 @@ pub const PageTasks = struct {
     captioning: ?Status = null,
 };
 
+// A scan can contain a complete, searchable OCR layer whose characters
+// never appear on the page. Fallback glyph mapping is useful evidence for
+// review, but it cannot independently corroborate the underlying raster.
+fn unverifiedTextLayer(unit: Unit) bool {
+    if (unit.ocr_attempted or unit.ocr_used or unit.extraction_status != null or !std.mem.eql(u8, unit.method, "pdf_text")) return false;
+    const diag = unit.native_text_diagnostics orelse return false;
+    const glyphs = diag.glyph_mappings orelse return false;
+    return diag.policy == .page and diag.has_nontext_visual and diag.semantic_coverage == .partial and
+        diag.invisible_runs > diag.source_run_count / 2 and glyphs.direct == 0 and glyphs.fallback > 0;
+}
+
 pub fn pageTasks(unit: Unit) ?PageTasks {
     if (unit.page_number == null or !std.mem.eql(u8, unit.unit_type, "page")) return null;
     const status = unit.extraction_status orelse "";
@@ -1804,7 +1815,7 @@ pub fn pageTasks(unit: Unit) ?PageTasks {
     const captions: ?PageTasks.Status = if (hasRejectedVisual(unit))
         (if (described) .partial else .failed)
     else if (described) .completed else null;
-    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
+    return .{ .captioning = captions, .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (unverifiedTextLayer(unit) or (!unit.ocr_attempted and std.mem.eql(u8, unit.method, "reviewed_transcript"))) .not_applicable else if (incompleteTranscript(unit)) .partial else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (std.mem.startsWith(u8, status, "skipped_") or (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted)) .not_applicable else .unknown };
 }
 
 test "PDF evidence tasks preserve independent literal and generated coverage" {
@@ -1913,6 +1924,7 @@ pub fn pageQuality(u: Unit) PageQuality {
 
 fn literalQuality(u: Unit, status: []const u8) PageQuality {
     if (!u.ocr_attempted and !u.ocr_used) {
+        if (unverifiedTextLayer(u)) return .{ .status = .needs_review, .reasons = &.{"unverified_text_layer"} };
         if (std.mem.eql(u8, status, "skipped_blank")) return .{ .status = .unknown, .reasons = &.{"no_text"} };
         if (std.mem.eql(u8, status, "skipped_covered")) return .{ .status = .accepted };
         if (status.len == 0 and u.native_text_quality != null and (u.tables_json != null or !u.native_text_quality.?.needsFallback())) return .{ .status = .accepted };
