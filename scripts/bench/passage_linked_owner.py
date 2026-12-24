@@ -98,6 +98,18 @@ def ordered_ids(reply, rows):
     return ids
 
 
+def scoped_reply(reply, group, rows):
+    ids = ordered_ids(reply, rows)
+    if any(int(i) % 2 != group for i in ids):
+        raise ValueError("out-of-filter ID")
+    profile = reply.get("responses", [reply])[0]["profile"]["dense_search"]
+    lookups = profile.get("ordinal_lookups", 0)
+    hits = profile.get("ordinal_cache_hits", 0)
+    if type(lookups) is not int or type(hits) is not int or not 0 <= hits <= lookups:
+        raise ValueError("invalid mapping counters")
+    return ids, lookups, hits
+
+
 def run(args, dense):
     def docker(*parts, **kwargs):
         return subprocess.check_output(
@@ -107,6 +119,22 @@ def run(args, dense):
     secret = secrets.token_urlsafe(32)
     auth = "Basic " + base64.b64encode(("admin:" + secret).encode()).decode()
     image = docker("image", "inspect", "-f", "{{.Id}}", "busybox:1.36")
+    check_scope = dense and args.verify_ordinal_scope
+    # Run both paths over the same durable tree. The marker only affects
+    # the second process, which performs authoritative uncached lookups.
+    launcher = []
+    if check_scope:
+        launcher = [
+            "sh",
+            "-ec",
+            (
+                "if test -e /tmp/control; then export ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_RANGES=0; "
+                "else export ANTFLY_EXPERIMENT_SNAPSHOT_ORDINAL_WINDOWS=1 "
+                "ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1 ANTFLY_EXPERIMENT_ORDINAL_SCOPE=1; fi; "
+                'exec "$@"'
+            ),
+            "runner",
+        ]
     container = docker(
         "create",
         "--memory",
@@ -125,6 +153,7 @@ def run(args, dense):
         "-p",
         "127.0.0.1::4200",
         image,
+        *launcher,
         "/antfly",
         "standalone",
         "--host",
@@ -208,6 +237,11 @@ def run(args, dense):
                 "body": {"type": "string", "x-antfly-field": {"type": "text"}}
             },
         }
+        if check_scope:
+            schema["properties"]["group_id"] = {
+                "type": "string",
+                "x-antfly-field": {"type": "keyword"},
+            }
         info = request(
             table,
             {
@@ -246,6 +280,8 @@ def run(args, dense):
             docs = {}
             for k in range(start, start + 128):
                 doc = {"body": ("sample passage " + str(k) + " ") * 44}
+                if check_scope:
+                    doc["group_id"] = str(k % 2)
                 if dense:
                     doc["_embeddings"] = {
                         "vec": [round(rng.uniform(-1, 1), 4) for _ in range(768)]
@@ -275,12 +311,34 @@ def run(args, dense):
         timeline["idle"] = measure()
         if args.verify_restart:
 
-            def search():
-                return [
-                    ordered_ids(request(table + "/query", q), args.rows) for q in probes
-                ]
+            def search(cached):
+                results = []
+                total, hits = 0, 0
+                for q in probes:
+                    results.append(ordered_ids(request(table + "/query", q), args.rows))
+                    if check_scope:
+                        for group in (0, 1):
+                            query = dict(
+                                q,
+                                fields=["group_id"],
+                                profile=True,
+                                filter_query={"term": {"group_id": str(group)}},
+                            )
+                            ids, count, reused = scoped_reply(
+                                request(table + "/query", query), group, args.rows
+                            )
+                            results.append(ids)
+                            total += count
+                            hits += reused
+                if check_scope and (not total or bool(hits) != cached):
+                    raise ValueError(
+                        f"unexpected mapping path: {total} lookups, {hits} hits, cached={cached}"
+                    )
+                return results
 
-            before = search()
+            before = search(True)
+            if check_scope:
+                docker("exec", container, "touch", "/tmp/control")
             docker("stop", "--timeout", "60", container)
             if docker("inspect", "--format", "{{.State.ExitCode}}", container) != "0":
                 raise RuntimeError("unclean shutdown")
@@ -288,7 +346,7 @@ def run(args, dense):
             refresh_ports()
             wait_for(up)
             wait_for(ready)
-            if before != search():
+            if before != search(False):
                 raise ValueError("ordered results changed after restart")
             # Wait for a fresh sample from the restarted metrics worker.
             time.sleep(12)
@@ -307,8 +365,15 @@ def main():
     p.add_argument("--timeout", type=int, default=180)
     p.add_argument("--owner-slabs", action="store_true")
     p.add_argument("--verify-restart", action="store_true")
+    p.add_argument(
+        "--verify-ordinal-scope",
+        action="store_true",
+        help="compare filtered snapshot windows to uncached results after restart",
+    )
     p.add_argument("--require-attribution", action="store_true")
     args = p.parse_args()
+    if args.verify_ordinal_scope and not args.verify_restart:
+        p.error("--verify-ordinal-scope requires --verify-restart")
     if not (
         4096 <= args.rows <= 65536
         and args.rows % 128 == 0
@@ -329,6 +394,7 @@ def main():
                     "sha256": digest,
                     "rows": args.rows,
                     "owner_slabs": args.owner_slabs,
+                    "ordinal_scope_checked": dense and args.verify_ordinal_scope,
                     "restart_checked": args.verify_restart,
                     "polls": args.polls,
                     "bytes_and_counts": series,

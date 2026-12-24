@@ -15,7 +15,7 @@
 
 import unittest
 
-from passage_linked_owner import SCOPES, ordered_ids, sample
+from passage_linked_owner import SCOPES, ordered_ids, sample, scoped_reply
 
 
 def metrics():
@@ -55,6 +55,20 @@ class LinkedOwnerTest(unittest.TestCase):
         for ids in (order[:9], [0] * 10, range(1, 11), range(-1, 9)):
             with self.assertRaises(ValueError):
                 ordered_ids(hits(ids), 10)
+
+    def test_filtered_ids_and_mapping_proof(self):
+        ids = [str(i * 2) for i in range(10)]
+        profile = {"ordinal_lookups": 10, "ordinal_cache_hits": 7}
+        reply = {
+            "hits": {"hits": [{"_id": i} for i in ids]},
+            "profile": {"dense_search": profile},
+        }
+        self.assertEqual(scoped_reply(reply, 0, 20), (ids, 10, 7))
+        with self.assertRaises(ValueError):
+            scoped_reply(reply, 1, 20)
+        profile["ordinal_cache_hits"] = 11
+        with self.assertRaises(ValueError):
+            scoped_reply(reply, 0, 20)
 
     def test_scope_and_unknowns(self):
         r = sample(metrics())
