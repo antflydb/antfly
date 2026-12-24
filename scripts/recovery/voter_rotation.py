@@ -35,6 +35,7 @@ from .replica_directories import (
     table_owners,
 )
 from .replica_roster import planned_node
+from .quepaxa import catalog_targets
 
 DIGEST = re.compile("[0-9a-f]{64}")
 
@@ -225,13 +226,34 @@ class RotatedVoter:
     refs: frozenset[str]
     history_keys: frozenset[str] = frozenset()
 
+    @property
+    def predecessors(self):
+        return (self.predecessor,)
+
+
+@dataclass(frozen=True)
+class RotatedMetadata:
+    predecessors: frozenset[str]
+    successors: dict[str, str]
+    plan_sha256: str
+
+
+def member_identity(member):
+    if member.get("data_root_id") is not None:
+        return member["data_root_id"]
+    return ("metadata", planned_node(member))
+
 
 def require_live_roster(rotations, members, *, rolling=None):
     """One complete, live recovery observation must cover each rotated root."""
     remaining = dict(rotations)
     for member in members:
         node = planned_node(member)
-        voter = remaining.pop(member.get("data_root_id"), None)
+        voter = remaining.pop(member_identity(member), None)
+        if isinstance(voter, RotatedMetadata):
+            if member["stores"] != voter.successors:
+                raise ValueError("metadata recovery differs from approved rotation")
+            continue
         if (
             node is None
             or not 0 < node < 2**64
@@ -280,6 +302,85 @@ def conflicting_scopes(scopes):
     return conflicts
 
 
+def _metadata_rotation(pin, plan, final, members, receipts, keys, stores, fingerprints):
+    """Bind each role to its own approved key change and independent audit."""
+    root = Path(pin["root"])
+    roles = {"wal", "metadata"}
+    if (
+        plan.keys()
+        != {
+            "version",
+            "root",
+            "device",
+            "inode",
+            "incarnation",
+            "node",
+            "agent_group",
+            "rings",
+            "payload_generation_sha256",
+            "stores",
+        }
+        or type(plan["version"]) is not int
+        or plan["version"] != 1
+        or plan["root"] != str(root)
+        or any(type(plan[k]) is not int or plan[k] < 0 for k in ("device", "inode"))
+        or not re.fullmatch("[0-9a-f]{32}", plan["incarnation"])
+        or not DIGEST.fullmatch(plan["payload_generation_sha256"])
+        or final.get("pending") != []
+        or final.get("plan_sha256") != pin["plan_sha256"]
+        or any(
+            not isinstance(rows, dict) or rows.keys() != roles
+            for rows in (plan["rings"], plan["stores"], final["stores"])
+        )
+    ):
+        raise ValueError("invalid metadata rotation plan or completion")
+    expected = dict(
+        plan, stores=final["stores"], pending=[], plan_sha256=pin["plan_sha256"]
+    )
+    if json.dumps(final, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("metadata completion differs from plan")
+    targets = catalog_targets(
+        plan["node"],
+        plan["incarnation"].encode().hex(),
+        agent_group=plan["agent_group"],
+    )
+    predecessors = set()
+    successors = {}
+    for target in targets:
+        rings = plan["rings"][target.role]
+        if not isinstance(rings, list) or len(rings) != 2:
+            raise ValueError("invalid metadata keyring pair")
+        for ring in rings:
+            _keyring_ids(ring, fingerprints)
+        old, new = (ring["id"] for ring in rings)
+        store = root / target.path
+        path = store / "directory.key"
+        key = members[path]
+        row = receipts[key["ref"]]
+        after = final["stores"][target.role]
+        before = plan["stores"][target.role]
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            raise ValueError("invalid metadata receipt")
+        EnvelopeDependency.directory_rotation(
+            before,
+            after,
+            owner=target.owner,
+            path=store,
+            predecessor=old,
+            successor=new,
+        )
+        _audit_envelope(key, row, target.owner, after, new)
+        if row["object_id"] in stores or path in keys:
+            raise ValueError("duplicate metadata store")
+        keys.add(path)
+        stores.add(row["object_id"])
+        predecessors.add(old)
+        successors[key["ref"]] = new
+    if len(predecessors.union(successors.values())) != 4:
+        raise ValueError("repeated metadata rotation key")
+    return RotatedMetadata(frozenset(predecessors), successors, pin["plan_sha256"])
+
+
 def reconcile(entry, copies, report, read, *, bindings=None):
     """Require an exact set of active roots and independently audited stores."""
     members = {Path(item["path"]): item for item in copies}
@@ -294,9 +395,35 @@ def reconcile(entry, copies, report, read, *, bindings=None):
     rotations = {}
     fingerprints = {}
     summaries = []
+    metadata_group = None
     for pin in entry["voter_rotations"]:
         plan = _document(pin, "plan", read)
         final = _document(pin, "completion", read)
+        if "rings" in plan:
+            rotation = _metadata_rotation(
+                pin, plan, final, members, receipts, keys, stores, fingerprints
+            )
+            identity = ("metadata", plan["node"])
+            group = (plan["incarnation"], plan["agent_group"])
+            if identity in rotations or (rotations and metadata_group != group):
+                raise ValueError("mixed or duplicate metadata rotation roster")
+            metadata_group = group
+            rotations[identity] = rotation
+            roots.add(str(pin["root"]))
+            summaries.append(
+                dict(
+                    backend="quepaxa",
+                    node=plan["node"],
+                    incarnation=group[0],
+                    agent_group=group[1],
+                    stores=2,
+                    plan_sha256=pin["plan_sha256"],
+                    completion_sha256=pin["completion_sha256"],
+                )
+            )
+            continue
+        if metadata_group is not None:
+            raise ValueError("mixed voter rotation roster")
         owners = _owners(plan)
         retained_keys = _rotation_keys(plan, fingerprints)
         if (
@@ -383,7 +510,14 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             )
         )
     if (
-        roots != set(entry["scope"]["directory_envelope_roots"])
+        (
+            metadata_group is not None
+            and (
+                len(members) != len(keys)
+                or (metadata_group[1] is not None and len(rotations) != 3)
+            )
+        )
+        or roots != set(entry["scope"]["directory_envelope_roots"])
         or keys
         != {p for p, item in members.items() if item["format"] == "directory_key"}
         or any(not any(str(p) in roots for p in path.parents) for path in members)
@@ -391,6 +525,9 @@ def reconcile(entry, copies, report, read, *, bindings=None):
         raise ValueError("rotated voter coverage differs from approved roster")
     if bindings is not None:
         bindings.keyrings.update(fingerprints)
-        bindings.roots.update(rotations)
+        if metadata_group is None:
+            bindings.roots.update(rotations)
+        else:
+            bindings.roots.update((*metadata_group, node) for _, node in rotations)
         bindings.stores.update(stores)
     return summaries, rotations

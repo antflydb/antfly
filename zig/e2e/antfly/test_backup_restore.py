@@ -9098,14 +9098,17 @@ def _check_voter_fleet(
     transfer_scope=None,
     lost_scope=None,
     rotated=False,
+    metadata_pins=(),
 ):
     # Verify that the independently pinned inventory and receipt set yield
     # the same retirement decision when consumed by the fleet verifier.
     audit_file = inventory.parent / f"{inventory.stem}-audit.json"
     audit_file.write_text(json.dumps(report))
     plan = inventory.parent / f"{inventory.stem}-plan.json"
-    rotations = []
-    if rotated:
+    rotations = list(metadata_pins)
+    if metadata_pins:
+        rotated = True
+    elif rotated:
         for root in roots:
             if root.name != "api-transaction-sessions":
                 continue
@@ -9420,51 +9423,30 @@ def _rotate_stopped_metadata(
         profiles[role] = {"keyring": str(rings[role])}
         profiles[successor] = {"keyring": str(next_rings[role])}
 
-    def inventory(root, target, *, rotate):
-        role = target.role.upper()
-        path = root / target.path
-        before = _verify_directory_key(binary, path, target.owner, rings[role], role)
-        if rotate:
-            subprocess.run(
-                [
-                    binary,
-                    "storage",
-                    "rewrap-directory-primary",
-                    path,
-                    target.owner,
-                    rings[role],
-                    next_rings[role],
-                ],
-                capture_output=True,
-                timeout=15,
-                check=True,
-            )
-            current = _verify_directory_key(
-                binary, path, target.owner, next_rings[role], f"{role}-next"
-            )
-            EnvelopeDependency.directory_rotation(
-                before,
-                current,
-                owner=target.owner,
-                path=path,
-                predecessor=role,
-                successor=f"{role}-next",
-            )
-            _verify_directory_key(
-                binary, path, target.owner, rings[role], None, require_unavailable=True
-            )
-        else:
-            current = before
-            _verify_directory_key(
-                binary,
-                path,
-                target.owner,
-                next_rings[role],
-                None,
-                require_unavailable=True,
-            )
-        receipts[path / "directory.key"] = current
-        return target.role
+    def plan_rotation(node, root, plan):
+        command = [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/rewrap_stopped_metadata.py",
+            "--antfly",
+            binary,
+            "--root",
+            root,
+            "--node",
+            str(node),
+            "--incarnation",
+            incarnation,
+        ]
+        if agent_group is not None:
+            command.extend(["--agent-group", str(agent_group)])
+        for role in ("WAL", "METADATA"):
+            command.extend(["--" + role.lower(), rings[role], next_rings[role]])
+        raw = subprocess.check_output(command, timeout=30)
+        plan.write_bytes(raw)
+        command.extend(
+            ["--plan", plan, "--expect-plan-sha256", hashlib.sha256(raw).hexdigest()]
+        )
+        return command, json.loads(raw)["stores"]
 
     def payload_hashes():
         hashes = {}
@@ -9479,20 +9461,62 @@ def _rotate_stopped_metadata(
 
     original = payload_hashes()
     live_ids = set()
+    pins = []
     for node, root in roots.items():
         _assert_markers_absent(root, markers)
+        plan = work / f"rotation-{node}.json"
+        completed = work / f"rotation-{node}-completed.json"
+        command, planned = plan_rotation(node, root, plan)
+        for expected in (["metadata"], []):
+            raw = subprocess.check_output([*command, "--advance"], timeout=30)
+            result = json.loads(raw)
+            assert result["pending"] == expected
+        completed.write_bytes(raw)
+        pins.append(
+            dict(
+                root=str(root),
+                plan=plan.name,
+                plan_sha256=file_sha256(plan).hex(),
+                completion=completed.name,
+                completion_sha256=file_sha256(completed).hex(),
+            )
+        )
         for target in catalog_targets(node, scope, agent_group=agent_group):
-            inventory(root, target, rotate=True)
-            live_ids.add(receipts[root / target.path / "directory.key"]["store_id"])
+            path = root / target.path
+            role = target.role.upper()
+            row = _verify_directory_key(
+                binary, path, target.owner, next_rings[role], role + "-next"
+            )
+            assert result["stores"][target.role] == row
+            EnvelopeDependency.directory_rotation(
+                planned[target.role],
+                row,
+                owner=target.owner,
+                path=path,
+                predecessor=role,
+                successor=role + "-next",
+            )
+            receipts[path / "directory.key"] = row
+            live_ids.add(row["store_id"])
     assert len(live_ids) == 2 * len(roots)
     _assert_markers_absent(retained, markers)
     targets = catalog_targets(issuer, scope, agent_group=agent_group)
-    pending = {inventory(retained, target, rotate=False) for target in targets}
+    pending = set()
+    for target in targets:
+        role = target.role.upper()
+        path = retained / target.path
+        receipts[path / "directory.key"] = _verify_directory_key(
+            binary, path, target.owner, rings[role], role
+        )
+        _verify_directory_key(
+            binary, path, target.owner, next_rings[role], None, require_unavailable=True
+        )
+        pending.add(target.role)
     manifest = work / "catalog-inventory.json"
     profile_file = work / "catalog-rings.json"
     profile_file.write_text(json.dumps(profiles))
 
-    def audit(code, *, omit=None):
+    def audit(code, *, omit=None, live_only=False):
         command = [
             sys.executable,
             "-B",
@@ -9506,12 +9530,21 @@ def _rotate_stopped_metadata(
             command.extend(["--agent-group", str(agent_group)])
         for node, root in roots.items():
             command.extend(["--voter", str(node), root, "WAL-next", "METADATA-next"])
-        command.extend(["--retained", str(issuer), retained])
-        for role in ("wal", "metadata"):
-            command.append(role.upper() if role in pending else f"{role.upper()}-next")
+        audited = list(roots.values())
+        if not live_only:
+            audited.append(retained)
+            command.extend(["--retained", str(issuer), retained])
+            for role in ("wal", "metadata"):
+                command.append(
+                    role.upper() if role in pending else f"{role.upper()}-next"
+                )
         candidate = json.loads(subprocess.check_output(command, timeout=15))
         rows = candidate["copies"]
-        assert {Path(row["path"]) for row in rows} == receipts.keys()
+        assert {Path(row["path"]) for row in rows} == {
+            path
+            for path in receipts
+            if any(path.is_relative_to(root) for root in audited)
+        }
         for row in rows:
             receipt = receipts[Path(row["path"])]
             assert row["sha256"] == receipt["sha256"]
@@ -9536,7 +9569,7 @@ def _rotate_stopped_metadata(
                 "METADATA",
                 *(
                     arg
-                    for root in [*roots.values(), retained]
+                    for root in audited
                     for arg in ("--directory-envelope-root", root)
                 ),
             ],
@@ -9577,36 +9610,22 @@ def _rotate_stopped_metadata(
             for row in full["directory_envelope_coverage"]
         ] == [("verified", 2)] * 4
 
+    # Even a clean live inventory needs an independent cold recovery receipt.
+    _check_voter_fleet(
+        manifest,
+        list(roots.values()),
+        audit(0, live_only=True),
+        ["WAL", "METADATA"],
+        2,
+        metadata_pins=pins,
+    )
     for target in targets:
         partial = audit(2, omit=retained_ref + target.role)
         missing = partial["directory_envelope_coverage"][-1]
         assert missing["unlisted_envelopes"] == [f"{target.path}/directory.key"]
     check_dependencies()
 
-    command = [
-        sys.executable,
-        "-B",
-        REPO_ROOT.parent / "scripts/rewrap_stopped_metadata.py",
-        "--antfly",
-        binary,
-        "--root",
-        retained,
-        "--node",
-        str(issuer),
-        "--incarnation",
-        incarnation,
-    ]
-    if agent_group is not None:
-        command.extend(["--agent-group", str(agent_group)])
-    for role in ("WAL", "METADATA"):
-        command.extend(["--" + role.lower(), rings[role], next_rings[role]])
-    plan = work / "retained-plan.json"
-    raw = subprocess.check_output(command, timeout=30)
-    plan.write_bytes(raw)
-    command.extend(
-        ["--plan", plan, "--expect-plan-sha256", hashlib.sha256(raw).hexdigest()]
-    )
-    planned = json.loads(raw)["stores"]
+    command, planned = plan_rotation(issuer, retained, work / "retained-plan.json")
     for target in targets:
         assert (
             planned[target.role] == receipts[retained / target.path / "directory.key"]

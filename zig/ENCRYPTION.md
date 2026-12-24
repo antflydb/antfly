@@ -12491,7 +12491,7 @@ committed length from file size. Pin the inventory and audit report
 separately in the fleet plan. Set `require_audit_pins` to `true` and
 provide `report_sha256` for every scope. Repeat collection after new writes.
 
-For a stopped-voter rotation, retain the exact JSON from the final
+For a stopped data-voter rotation, retain the exact JSON from the final
 `rewrapped` inspection alongside the approved version 2 plan. Use a
 dedicated local scope in the fleet plan with `key_dependency_version: 1`
 and `require_audit_pins: true` at the fleet level. Include every rotated
@@ -12523,7 +12523,7 @@ against each pinned rotation's previous key, including unresolved KMS
 aliases. A version 3 dependency report can identify the successor. It
 cannot clear a targeted predecessor without live recovery evidence.
 
-For each rotated root, set the roster member's `data_root_id` to the
+For each rotated data root, set the roster member's `data_root_id` to the
 rotation plan's `root_id`. Use the numeric voter ID or a named voter
 with an explicit `node_id`. List every rotated envelope reference
 under `stores` with its successor key. A session, table or journal from
@@ -13198,6 +13198,20 @@ The payload generation digest detects filesystem changes across calls.
 It does not authenticate payload contents. Keep the voter stopped until
 both roles have advanced. Reconcile retained dependencies separately and
 verify a cold read with the successor rings before considering retirement.
+
+Use a separate pinned local `voter_rotations` scope per live metadata
+group. For each voter save the original plan and the final inspection
+with `pending: []` as the completion. Pin both files as for data voters.
+List the physical voter roots in `directory_envelope_roots`. Keep retained
+disks in separate audited scopes. A bound agent group needs all three
+live voters. In the cold recovery roster identify each voter by numeric
+ID or explicit `node_id`, omit `data_root_id` and map both store references
+to their respective successor IDs. The verifier derives both owners from
+the group, incarnation and node and compares each receipt with the
+independent envelope audit. Targeting either predecessor requires a
+version 4 or later plan with `voter_recovery`. The local catalog and
+agent drills verified that omitting those observations blocks retirement.
+They did not exercise a hosted fleet approval.
 
 #### Collect stopped QuePaxa catalog dependencies
 

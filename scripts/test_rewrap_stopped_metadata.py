@@ -131,3 +131,118 @@ def test_advance_requires_approved_plan(voter):
     with pytest.raises(rotate.InvalidRotation, match="pinned plan"):
         rotate.run([*command, "--advance"])
     assert rotate.run(approved)["pending"] == ["wal", "metadata"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "pending",
+        "pin",
+        "owner",
+        "role",
+        "key",
+        "audit",
+        "payload",
+        "group",
+        "missing",
+        "swapped",
+        "node",
+    ],
+)
+def test_fleet_matches_both_successors_to_cold_member(voter, fault):
+    from recovery import voter_rotation as fleet
+
+    root, _, _ = voter
+    plan = json.loads((root.parent / "plan").read_bytes())
+    targets = rotate.catalog_targets(2, plan["incarnation"].encode().hex())
+    copies = []
+    rows = []
+    final = dict(plan, pending=[], stores={})
+    member = dict(voter="2", stores={})
+    for index, target in enumerate(targets):
+        role = target.role
+        owner = target.owner
+        for i, document in enumerate((plan, final)):
+            key = plan["rings"][role][i]["id"]
+            row = document["stores"][role] = dict(
+                format="directory_key",
+                store_id=f"{index + 1:02x}" * 16,
+                index_format="primary",
+                envelope_cipher="aes256-gcm",
+                required_wal_cipher="aes256-gcm",
+                wrapping_key_id=key,
+                sha256=f"{2 * index + i:02x}" * 32,
+                key_dependency=dict(
+                    version=1,
+                    role="directory",
+                    scope="antfly/directory-primary-key/v1",
+                    member=owner,
+                    revision=1,
+                    key_reference=key,
+                    key_version=None,
+                    cipher="aes256-gcm",
+                    recovery="cold_reopen_and_read",
+                ),
+            )
+        copies.append(
+            dict(
+                path=str(root / target.path / "directory.key"),
+                ref=role,
+                format="directory_key",
+                owner=owner,
+                sha256=row["sha256"],
+            )
+        )
+        rows.append(
+            dict(
+                ref=role,
+                object_id=row["store_id"],
+                wrapping_key_id=key,
+                key_dependency=row["key_dependency"],
+            )
+        )
+        member["stores"][role] = key
+    pin = dict(root=str(root), plan="plan", completion="completion")
+    docs = {"plan": json.dumps(plan).encode()}
+    final["plan_sha256"] = pin["plan_sha256"] = hashlib.sha256(docs["plan"]).hexdigest()
+    if fault == "pending":
+        final["pending"] = ["metadata"]
+    elif fault == "pin":
+        final["plan_sha256"] = "0" * 64
+    elif fault == "owner":
+        copies[0]["owner"] = copies[1]["owner"]
+    elif fault == "role":
+        final["stores"]["wal"] = final["stores"]["metadata"]
+    elif fault == "key":
+        member["stores"]["metadata"] = "metadata-0"
+    elif fault == "audit":
+        rows[1]["object_id"] = "f" * 32
+    elif fault == "payload":
+        final["payload_generation_sha256"] = "0" * 64
+    elif fault == "group":
+        final["agent_group"] = 901
+    elif fault == "missing":
+        del member["stores"]["wal"]
+    elif fault == "swapped":
+        member["stores"] = {"metadata": "wal-1", "wal": "metadata-1"}
+    elif fault == "node":
+        member["voter"] = "3"
+    docs["completion"] = json.dumps(final).encode()
+    pin["completion_sha256"] = hashlib.sha256(docs["completion"]).hexdigest()
+    entry = dict(
+        voter_rotations=[pin], scope=dict(directory_envelope_roots=[str(root)])
+    )
+
+    def check():
+        _, rotations = fleet.reconcile(
+            entry, copies, dict(copies=rows), docs.__getitem__
+        )
+        assert rotations["metadata", 2].predecessors == {"wal-0", "metadata-0"}
+        fleet.require_live_roster(rotations, [member])
+
+    if fault:
+        with pytest.raises(ValueError):
+            check()
+    else:
+        check()

@@ -2155,7 +2155,7 @@ def match_voter_recovery(
             if index is not None:
                 final = document["final"][identity[0]] if rolling else None
                 rotation = scan.rotated_voters.get(
-                    planned[identity].get("data_root_id")
+                    voter_rotation.member_identity(planned[identity])
                 )
                 transition = receipt["restart"].get("transition") if rolling else None
                 transition_sha256 = (
@@ -3299,9 +3299,10 @@ def reconcile(
     # retirement of any predecessor also needs post-audit cold recovery.
     if "voter_recovery" not in recoveries and has_fleet:
         used, unknown = retiring.application(
-            rotation.predecessor
+            predecessor
             for _, _, scan in reports.values()
             for rotation in scan.rotated_voters.values()
+            for predecessor in rotation.predecessors
         )
         if used or unknown:
             fleet_result["voter_recovery"] = {
