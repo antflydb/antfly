@@ -153,6 +153,10 @@ pub const Coordinator = struct {
 
     pub fn failedAdmitted(ptr: *anyopaque, scope: sql.Scope, guard: transactions.Mutation) !void {
         const self: *Coordinator = @ptrCast(@alignCast(ptr));
+        var stage: enum { inspect, command, snapshot, cancel, publish, drain } = .inspect;
+        errdefer if (comptime @import("builtin").mode == .debug) {
+            std.debug.print("SQL failure cleanup stage={s}\n", .{@tagName(stage)});
+        };
         const id = guard.id;
         const old = self.context;
         defer self.context = old;
@@ -169,6 +173,7 @@ pub const Coordinator = struct {
         const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = scope.principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").actor(self.server, self.identity.*) };
         var native: producer.NativePort = .{ .server = self.server, .context = self.context };
         while (true) {
+            stage = .command;
             try self.context.ensureActive();
             const now = platform_time.realtimeNs() / std.time.ns_per_ms;
             try frame.requireExecuting(self.server.alloc, now);
@@ -177,6 +182,7 @@ pub const Coordinator = struct {
             var nonce: [16]u8 = undefined;
             try io.randomSecure(&nonce);
             if (owned.value.control_effect != null) {
+                stage = .drain;
                 try self.drainControl(scope.principal, connection, instance, owned.value.ticket.?);
                 continue;
             }
@@ -187,19 +193,30 @@ pub const Coordinator = struct {
                 };
                 continue;
             }
-            var cut = try native.port().snapshot(self.server.alloc, owned.value);
-            defer cut.deinit();
-            if (cut.value.owner) |owner| if (owner.waiting) |waiting| {
-                const registration = owned.value.registration;
-                _ = try native.port().submit(self.server.alloc, .{ .admission = .{ .head = cut.value.head, .nonce = nonce }, .incarnation = registration.lease.backend.incarnation, .standalone = registration.standalone, .database = registration.lease.database, .actor = owned.value.actor, .backend = registration.lease.backend, .operation = .{ .cancel = .{ .command = owned.value.ticket.?.command, .effect = waiting } } });
-                continue;
+            stage = .snapshot;
+            const control = producer.observeFailureControl(self.server.alloc, owned.value, instance, id, now, nonce, native.port()) catch |err| switch (err) {
+                // A renewal can move the lease between loading the command
+                // and reading its metadata. Revalidate both under the same
+                // cleanup deadline before issuing any effect.
+                error.SqlConnectionChanged => continue,
+                else => return err,
             };
-            var plan = try producer.observeControlPlan(self.server.alloc, owned.value, instance, id, now, nonce, native.port());
-            plan.failure = true;
+            try self.context.ensureActive();
+            var plan = switch (control) {
+                .cancel => |request| {
+                    stage = .cancel;
+                    _ = try native.port().submit(self.server.alloc, request);
+                    continue;
+                },
+                .plan => |value| value,
+            };
+            plan.now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
+            stage = .publish;
             self.server.txn_sessions.failSqlWithControl(self.server.alloc, guard, plan) catch |err| switch (err) {
                 error.SqlConnectionChanged => continue,
                 else => return err,
             };
+            stage = .drain;
             try self.drainControl(scope.principal, connection, instance, owned.value.ticket.?);
             return;
         }

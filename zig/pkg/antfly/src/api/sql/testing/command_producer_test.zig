@@ -35,6 +35,7 @@ fn id(value: u64) [16]u8 {
 }
 const Native = struct {
     metadata: *storage.RaftApplyStore,
+    lock_reads: usize = 0,
     replicated: bool = false,
     standalone: bool = false,
     index: u64 = 100,
@@ -72,6 +73,7 @@ const Native = struct {
     }
     fn call(raw: *anyopaque, alloc: A, input: Call) anyerror![]u8 {
         const self: *@This() = @ptrCast(@alignCast(raw));
+        if (input == .sql_lock_read) self.lock_reads += 1;
         return switch (input) {
             .read => |request| self.metadata.systemCatalogRead(alloc, group, request),
             .sql_prepared_read => |request| self.metadata.sqlPreparedRead(alloc, group, request, .{ .setting_admin = true }),
@@ -333,6 +335,9 @@ test "SQL command producer native shared facades preserve execution ownership le
         try producer.renew(&source, "alice", executing.value, instance, 3000, try native.head(), native.nonce(), 999);
         native.after = true;
         try std.testing.expectError(error.MetadataMutationOutcomeUnknown, native.step(&source, instance, 999));
+        // Metadata accepted the renewal but the source still holds the
+        // old command. Never stage failure cleanup on that mixed cut.
+        try std.testing.expectError(error.SqlConnectionChanged, producer.observeFailureControl(a, executing.value, instance, id(72), 999, native.nonce(), native.port()));
         try native.step(&source, instance, 1001); // renew was durable before old expiry
         var renewed = (try producer.load(&source, a, connection)).?;
         defer renewed.deinit();
@@ -1123,6 +1128,16 @@ test "SQL command producer native completion cancels abandoned waiter across col
             var cut = try nativeCut(&native, fence.backend, queued.effect);
             defer cut.deinit();
             try std.testing.expect(cut.value.owner.?.waiting != null);
+            var active = (try producer.load(&source, a, connection)).?;
+            defer active.deinit();
+            try std.testing.expectError(error.SqlConnectionBusy, producer.observeControlPlan(a, active.value, instance, null, 2, native.nonce(), native.port()));
+            const before = native.lock_reads;
+            const control = try producer.observeFailureControl(a, active.value, instance, id(72), 2, native.nonce(), native.port());
+            try std.testing.expectEqual(before + 1, native.lock_reads);
+            try std.testing.expect(control == .cancel);
+            try std.testing.expectEqual(cut.value.head, control.cancel.admission.head);
+            try std.testing.expectEqualDeep(cut.value.owner.?.waiting.?, control.cancel.operation.cancel.effect);
+            try std.testing.expectEqualDeep(ticket.command, control.cancel.operation.cancel.command);
         }
         try finishBody(&native, &source, ticket);
         // Lose one completion-control reply after native publication. Reopen
@@ -3227,13 +3242,16 @@ test "SQL command producer native atomically publish failure rollback and resume
             try std.testing.expectEqual(@as(u32, 2), cut.value.owner.?.resources);
         }
         {
-            var plan = try savepointPlan(&native, &source, txn);
-            defer plan.deinit();
-            plan.value.failure = true;
+            var record = (try producer.load(&source, a, connection)).?;
+            defer record.deinit();
+            const before = native.lock_reads;
+            const control = try producer.observeFailureControl(a, record.value, instance, txn, 2, native.nonce(), native.port());
+            try std.testing.expectEqual(before + 1, native.lock_reads);
+            try std.testing.expect(control == .plan and control.plan.failure);
             var stale = admitted;
             stale.tenure = 123;
-            try std.testing.expectError(error.SessionLeaseLost, registry.failSqlWithControl(a, stale, plan.value));
-            try registry.failSqlWithControl(a, admitted, plan.value);
+            try std.testing.expectError(error.SessionLeaseLost, registry.failSqlWithControl(a, stale, control.plan));
+            try registry.failSqlWithControl(a, admitted, control.plan);
         }
         // Drop a native control reply and cold-open after every quantum.
         // Only the persisted rollback intent is resumed, never the SQL body.

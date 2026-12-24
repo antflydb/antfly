@@ -225,22 +225,47 @@ pub const ControlPlan = struct {
     failure: bool = false,
 };
 pub fn observeControlPlan(a: A, prior: Record, instance: Id, transaction: ?Id, now_ms: u64, nonce: Id, port: Port) !ControlPlan {
+    return (try observeControl(a, prior, instance, transaction, now_ms, nonce, port, false)).plan;
+}
+
+pub const FailureControl = union(enum) { cancel: authority.Request, plan: ControlPlan };
+
+/// One read determines whether to cancel a waiter or stage rollback. After
+/// cancellation the caller must reload the command and observe a fresh head.
+pub fn observeFailureControl(a: A, prior: Record, instance: Id, transaction: Id, now_ms: u64, nonce: Id, port: Port) !FailureControl {
+    return observeControl(a, prior, instance, transaction, now_ms, nonce, port, true);
+}
+
+fn observeControl(a: A, prior: Record, instance: Id, transaction: ?Id, now_ms: u64, nonce: Id, port: Port, comptime failure: bool) !FailureControl {
     try prior.validate(a);
     if (prior.phase != .executing or prior.pending != null or prior.recovery or prior.control_effect != null or
         prior.registration.lease.expires_at_ms <= now_ms or !std.mem.eql(u8, &prior.instance, &instance)) return error.SqlConnectionBusy;
-    var observed = try port.snapshot(a, prior);
+    var observed = try port.snapshotMode(a, prior, if (failure) .admission else .strict);
     defer observed.deinit();
     const scope = observed.value.scope orelse return error.SqlConnectionNotFound;
     const owner = observed.value.owner orelse return error.InvalidSqlBackendResponse;
     if (scope.state != .active or scope.releasing or scope.registration.lease.expires_at_ms <= now_ms or
-        !std.meta.eql(scope.command, @as(?authority.scopes.Command, prior.ticket.?.command)) or owner.state != .active or owner.waiting != null or owner.job != null) return error.SqlConnectionBusy;
+        !std.meta.eql(scope.command, @as(?authority.scopes.Command, prior.ticket.?.command)) or owner.state != .active or owner.job != null) return error.SqlConnectionBusy;
     if (scope.transaction) |bound| if (bound.decision != null or transaction == null or !std.mem.eql(u8, &bound.id, &transaction.?)) return error.InvalidLockScope;
     // The metadata ledger owns advisory references; a transaction with
     // only native data locks legitimately has no advisory transaction there.
     if (owner.transaction) |bound| {
         if (scope.transaction == null or !std.mem.eql(u8, &bound, &scope.transaction.?.id)) return error.InvalidLockScope;
     } else if (owner.transaction_resources != 0) return error.InvalidLockScope;
-    return .{ .prior = prior, .head = observed.value.head, .next_effect = owner.next_effect, .nonce = nonce, .now_ms = now_ms, .transaction = if (scope.transaction) |bound| bound.id else null };
+    if (owner.waiting) |waiting| {
+        if (!failure) return error.SqlConnectionBusy;
+        const registration = prior.registration;
+        return .{ .cancel = .{
+            .admission = .{ .head = observed.value.head, .nonce = nonce },
+            .incarnation = registration.lease.backend.incarnation,
+            .standalone = registration.standalone,
+            .database = registration.lease.database,
+            .actor = prior.actor,
+            .backend = registration.lease.backend,
+            .operation = .{ .cancel = .{ .command = prior.ticket.?.command, .effect = waiting } },
+        } };
+    }
+    return .{ .plan = .{ .failure = failure, .prior = prior, .head = observed.value.head, .next_effect = owner.next_effect, .nonce = nonce, .now_ms = now_ms, .transaction = if (scope.transaction) |bound| bound.id else null } };
 }
 
 pub fn stageSavepointTxn(a: A, txn: anytype, plan: ControlPlan, connection: [32]u8, transaction: Id, control: ?authority.scopes.ledger.Control) !void {

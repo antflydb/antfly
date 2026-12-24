@@ -1313,7 +1313,15 @@ pub const Adapter = struct {
 
     fn transactionStatementFailure(session: *@import("antfly_local_sources").sql_session.Session, err: anyerror) anyerror {
         if (err == error.SqlWriteCapacityUnavailable) return err;
-        session.statementFailed() catch return error.SqlTransactionOutcomeUnknown;
+        session.statementFailed() catch |cleanup_err| {
+            if (comptime @import("builtin").mode == .debug)
+                std.debug.print("SQL transaction failure unconfirmed statement={s} cleanup={s}\n", .{ @errorName(err), @errorName(cleanup_err) });
+            return error.SqlTransactionOutcomeUnknown;
+        };
+        if (comptime @import("builtin").mode == .debug) {
+            if (statementNeedsReconciliation(err))
+                std.debug.print("SQL transaction statement requires reconciliation err={s}\n", .{@errorName(err)});
+        }
         return err;
     }
 
