@@ -627,8 +627,11 @@ clearance. Resolve them through voter recovery before repeating the audit.
 
 Before stopping the first voter, check each successor keyring against the
 selected snapshot as well as the live WAL. The rolling checkpoint lists
-each nested key under `voter_key_index` with its `transfer_role` and
-`package_sha256`. The next voter's `required_keys` includes these keys.
+each nested key under `voter_key_index` with its `transfer_role`,
+`package_sha256`, `backend`, `group`, `transfer_scope` and `snapshot_index`.
+For QuePaxa, compare `generation_id` and `selector_sha256` with the selected
+journal. Both fields are null for an inherited snapshot without a selector.
+The next voter's `required_keys` includes these keys.
 Rewrapping the WAL leaves the snapshot package and its dependencies intact.
 A changed package requires a new audit and restart plan.
 
@@ -1515,15 +1518,24 @@ An outer-only audit cannot authorize a rolling restart.
 Rolling recovery binds each ordinary snapshot under the live WAL's sibling
 `snapshots/` tree to that voter, including names below `retained/`. The
 `voter_key_index` records the WAL reference plus the snapshot's
-`snapshot_ref`, `package_sha256` and `transfer_role`. The envelope role
-identifies the outer key. Each inner role remains visible even when several
-roles share a key. Before stopping any voter, the verifier checks every
-voter's approved keyring against its own inventory. Detached copies still
-count toward retirement but add no local restart requirement. The final
-rolling dependency manifest includes the same `voter_key_index` as the
+`snapshot_ref`, `package_sha256` and `transfer_role`. Match the `backend`,
+`group`, `transfer_scope`, `snapshot_index` and `snapshot_term` against
+the approved snapshot inventory. The envelope role identifies the outer key.
+Each inner role remains visible even when several roles share a key.
+Before stopping any voter, the verifier checks every voter's approved keyring
+against its own inventory. Detached copies still count toward retirement
+but add no local restart requirement. The final rolling dependency
+manifest includes the same `voter_key_index` as the
 completed checkpoint. Use the scope ID and reference to look up each
 resource. A snapshot entry records a key requirement. Installation of
 a specific snapshot requires separate evidence.
+
+When resuming a rotation, use the original checkpoint without editing its
+key index. The verifier rebuilds the index from the current audits before
+it checks progress. A checkpoint from an earlier PR build that omitted
+snapshot coordinates cannot authorize continuation for those snapshots.
+Collect fresh evidence and verify the completed restart history before
+continuing.
 
 For a retained managed Raft snapshot file, run
 `antfly storage verify-raft-cohort-snapshot SNAPSHOT OWNER WAL_KEYRING TRANSFER_KEYRING GROUP TERM INDEX DONOR COHORT SCOPE`.

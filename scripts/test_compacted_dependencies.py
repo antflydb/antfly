@@ -94,8 +94,14 @@ def load(item):
 
 
 @pytest.mark.parametrize("retained", [False, True])
-def test_restart_index_includes_selected_snapshot(compacted, retained):
+@pytest.mark.parametrize("inherited", [False, True])
+def test_restart_index_includes_selected_snapshot(compacted, retained, inherited):
     item, audit, _, _ = compacted
+    if inherited:
+        for row in (item, audit):
+            row["quepaxa_generation"].update(
+                id=None, selector_sha256=None, cut_index=None, cut_hash=None
+            )
     index = voter_key_index(
         {"cluster": {"order": ["1"]}},
         {
@@ -110,11 +116,22 @@ def test_restart_index_includes_selected_snapshot(compacted, retained):
         else None,
     )
     assert set(index) == {"wal", "primary", "frozen", "witness", "payload"}
+    pin = item["quepaxa_generation"]
     (wal,) = index.pop("wal")
     assert wal.get("retained", False) is retained
     for role, uses in index.items():
         assert uses == [
-            dict(wal, transfer_role=role, package_sha256=item["quepaxa_package_sha256"])
+            dict(
+                wal,
+                backend="quepaxa",
+                group=pin["group"],
+                transfer_scope=pin["transfer_scope"],
+                snapshot_index=pin["snapshot_index"],
+                generation_id=pin["id"],
+                selector_sha256=pin["selector_sha256"],
+                transfer_role=role,
+                package_sha256=item["quepaxa_package_sha256"],
+            )
         ]
 
 

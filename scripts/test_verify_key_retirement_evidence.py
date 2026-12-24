@@ -2900,6 +2900,38 @@ def test_rolling_restart_binds_frozen_keys_without_rotation_plan(
     )
 
 
+def _add_transfer(items, local, node, name, owner, digest):
+    identity = dict(
+        ref="cut",
+        format="raft_snapshot",
+        owner=owner,
+        index=27,
+        term=2,
+        transfer_scope="ba" * 16,
+    )
+    items["copies"].append(
+        dict(**identity, path=f"{node}/snapshots/{name}", sha256=digest)
+    )
+    local["directory_envelope_coverage"][0]["raft_snapshot_refs"] = ["cut"]
+    local["copies"].append(
+        dict(
+            **identity,
+            expected_sha256=digest,
+            status="verified_other_key",
+            wrapping_key_id="snapshot",
+            digest="f1" * 32,
+            ciphertext_digest="ec" * 32,
+            cipher="aes256-gcm",
+            size_bytes=777,
+            payload_key_id="payload",
+            primary_key_id="native",
+            frozen_key_id="native",
+            witness_key_id="witness",
+        )
+    )
+    return identity
+
+
 @pytest.mark.parametrize(
     "directory",
     ["active", "retained", "nested", "detached", "split_scope", "outer_only"],
@@ -2925,36 +2957,9 @@ def test_rolling_restart_requires_raft_snapshot_keys(
         name = "retained/" + "ee" * 32 + ".snap"
     if directory == "detached":
         node = "replica/archive/group-17/node-1"
-    identity = dict(
-        ref="cut",
-        format="raft_snapshot",
-        owner=owner,
-        index=27,
-        term=2,
-        transfer_scope="ba" * 16,
-    )
-    items["copies"].append(
-        dict(**identity, path=f"{node}/snapshots/{name}", sha256="bb" * 32)
-    )
-    inventory.write_text(json.dumps(items))
     local = reports["local"]
-    local["directory_envelope_coverage"][0]["raft_snapshot_refs"] = ["cut"]
-    local["copies"].append(
-        dict(
-            **identity,
-            expected_sha256="bb" * 32,
-            status="verified_other_key",
-            wrapping_key_id="snapshot",
-            digest="f1" * 32,
-            ciphertext_digest="ec" * 32,
-            cipher="aes256-gcm",
-            size_bytes=777,
-            payload_key_id="payload",
-            primary_key_id="native",
-            frozen_key_id="native",
-            witness_key_id="witness",
-        )
-    )
+    identity = _add_transfer(items, local, node, name, owner, "bb" * 32)
+    inventory.write_text(json.dumps(items))
     if directory == "nested":
         scope["scope"]["directory_envelope_roots"].append(str(tmp_path / node))
         local["directory_envelope_coverage"].append(
@@ -3046,6 +3051,11 @@ def test_rolling_restart_requires_raft_snapshot_keys(
         }
         for key in keys[1:]:
             for use in index[key]:
+                assert use["backend"] == "raft"
+                assert use["group"] == 17
+                assert use["transfer_scope"] == identity["transfer_scope"]
+                assert use["snapshot_index"] == 27
+                assert use["snapshot_term"] == 2
                 assert use["snapshot_ref"] == "cut"
                 assert use["ref"] == "live-1"
                 assert use["package_sha256"] == "bb" * 32
@@ -11655,11 +11665,12 @@ def test_standby_rotation_resume_rechecks_recovery_pair(
     assert copy["restored_from"][role]["local_scope_id"] == pair[role]
 
 
-def test_standby_version_nine_reconciles_encrypted_artifacts(
+@pytest.fixture
+def mounted_artifact_standby(
     mounted_standby, artifact_plan, snapshot_plan, packaged_artifact, tmp_path
 ):
     binary, _ = mounted_standby
-    plan, drill, publish, now = artifact_plan
+    plan, drill, _, _ = artifact_plan
     _, reports, _, _, _ = snapshot_plan
     _, _, item, proof, target = packaged_artifact
     plan["version"] = 9
@@ -11690,6 +11701,14 @@ def test_standby_version_nine_reconciles_encrypted_artifacts(
             verification=dict(format=item["format"], sha256=item["sha256"], **fields),
         )
     ]
+    return binary, target
+
+
+def test_standby_version_nine_reconciles_encrypted_artifacts(
+    mounted_artifact_standby, artifact_plan
+):
+    binary, target = mounted_artifact_standby
+    _, _, publish, now = artifact_plan
     path = publish()
     result = evidence.reconcile(
         path, lambda: now, antfly=binary, dependency_manifest=True
@@ -11702,6 +11721,188 @@ def test_standby_version_nine_reconciles_encrypted_artifacts(
     )
     assert rejected["status"] == evidence.UNVERIFIED
     assert "dependency_manifest" not in rejected
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+def test_retirement_across_mounted_raft_handoff(
+    mounted_artifact_standby,
+    artifact_plan,
+    backup_plan,
+    voter_plan,
+    standby_files,
+    tmp_path,
+):
+    from pathlib import Path
+    from recovery.evidence import table_owners
+
+    binary, target = mounted_artifact_standby
+    plan, _, publish, _ = artifact_plan
+    plan["scopes"] = [s for s in plan["scopes"] if s["id"] not in {"s3", "gcs"}]
+    local_rolling_summary(backup_plan[3], 2)
+    rolling = make_rolling_plan(voter_plan)
+    _, reports, document, reconcile = rolling
+    pin, first = _configure_handoff(voter_plan, rolling, "raft", True, False)
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    items = json.loads(inventory.read_bytes())
+    # The last voter carries a snapshot with separately wrapped transfer layers.
+    node = "replica/4/group-17/node-4"
+    wal = next(item for item in items["copies"] if item["ref"] == "live-4")
+    old = tmp_path / wal["path"]
+    wal["path"] = f"{node}/raft-log/state-wal/directory.key"
+    destination = tmp_path / wal["path"]
+    destination.parent.mkdir(parents=True)
+    old.rename(destination)
+    snapshot = tmp_path / node / "snapshots/state-27-2.snap"
+    snapshot.parent.mkdir()
+    snapshot.write_bytes(b"x" * 777)
+    transfer = _add_transfer(
+        items,
+        reports["local"],
+        node,
+        snapshot.name,
+        wal["owner"],
+        hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+    )
+    scope["raft_snapshot_transfer_scopes"] = [transfer["transfer_scope"]]
+    # An older frozen table image remains on the same disk after WAL rotation.
+    frozen = (
+        tmp_path
+        / "replica/4/group-17/table-db"
+        / ("frozen-archive-" + "ab" * 32)
+        / "directory.key"
+    )
+    frozen.parent.mkdir(parents=True)
+    frozen.write_bytes(b"retained-frozen")
+    digest = hashlib.sha256(frozen.read_bytes()).hexdigest()
+    root = f"{4:032x}"
+    recovery = plan["voter_recovery"]
+    recovery["roster"][-1]["data_root_id"] = root
+    recovery["retained_directories"]["local"].append("frozen")
+    items["copies"].append(
+        dict(
+            ref="frozen",
+            format="directory_key",
+            path=str(frozen.relative_to(tmp_path)),
+            owner=table_owners("raft", root, 17, frozen=True)[0],
+            sha256=digest,
+        )
+    )
+    local = reports["local"]
+    local["copies"].append(
+        dict(
+            ref="frozen",
+            format="directory_key",
+            expected_sha256=digest,
+            object_id="ef" * 16,
+            wrapping_key_id="historical",
+            status="verified_other_key",
+        )
+    )
+    coverage = local["directory_envelope_coverage"][0]
+    coverage["envelope_count"] += 1
+    coverage["secondary_index_sha256"] = evidence.secondary_commitment(
+        tmp_path / "replica",
+        tmp_path,
+        items["copies"],
+        {r["ref"]: r for r in local["copies"]},
+    )
+    inventory.write_text(json.dumps(items))
+    _bind_live_owners(voter_plan, {})
+    for row in backup_plan[3]["copies"]:
+        row["inventory_sha256"] = scope["inventory_sha256"]
+    publish()
+    plan["require_audit_pins"] = True
+    for entry in plan["scopes"]:
+        entry["report_sha256"] = hashlib.sha256(
+            (tmp_path / entry["report"]).read_bytes()
+        ).hexdigest()
+    voters, final = document["voters"], document["final"]
+    document.update(voters=[], final={})
+    options = dict(antfly=binary, rotation_progress=True)
+    keys = ["new", "snapshot", "payload", "native", "witness", "historical"]
+    pin["keyrings"]["4"] = keys
+    voters[-1]["restart"]["available_keys"] = keys
+    for proof in [first, voters[2]["restart"]["transition"], final["cluster-1"]]:
+        proof["live_inputs"]["4"]["available_keys"] = keys
+
+    def blocked():
+        rejected = reconcile(**options)
+        assert rejected["status"] == evidence.UNVERIFIED, rejected
+        assert "clusters" not in rejected and "dependency_manifest" not in rejected
+        return {row["check"] for row in rejected["failures"]}
+
+    for missing in keys[1:]:
+        pin["keyrings"]["4"] = [k for k in keys if k != missing]
+        assert "voter_recovery" in blocked()
+    pin["keyrings"]["4"] = keys
+    scope["raft_snapshot_transfer_scopes"] = ["cd" * 16]
+    assert "local" in blocked()
+    scope["raft_snapshot_transfer_scopes"] = [transfer["transfer_scope"]]
+    checkpoint = tmp_path / "progress-0.json"
+    initial = reconcile(**options, checkpoint_out=checkpoint)
+    assert initial["status"] == evidence.PROGRESS, initial
+    assert initial["clusters"]["cluster-1"]["voter"] == "1"
+    assert {row["transfer_role"] for row in initial["voter_key_index"]["native"]} == {
+        "primary",
+        "frozen",
+    }
+    (retained,) = initial["voter_key_index"]["historical"]
+    assert retained["retained"] and retained["voter"] == "4"
+    options["resume_from"] = checkpoint
+    # Each boundary must be published before the following voter goes offline.
+    for count, voter in enumerate(voters, 1):
+        if "transition" in voter["restart"]:
+            document["pending_transitions"] = {
+                "cluster-1": voter["restart"]["transition"]
+            }
+            approved = tmp_path / f"handoff-{count}.json"
+            step = reconcile(**options, checkpoint_out=approved)
+            assert step["status"] == evidence.PROGRESS, step
+            assert step["clusters"]["cluster-1"]["voter"] == voter["voter"]
+            options["resume_from"] = approved
+            del document["pending_transitions"]
+        document["voters"] = voters[:count]
+        if count == len(voters):
+            document["final"] = final
+        checkpoint = tmp_path / f"progress-{count}.json"
+        progress = reconcile(**options, checkpoint_out=checkpoint)
+        assert progress["status"] == evidence.PROGRESS, progress
+        assert progress["voter_key_index"] == initial["voter_key_index"]
+        options["resume_from"] = checkpoint
+    assert progress["clusters"]["cluster-1"]["next_check"] == "verify_retirement"
+    options.update(rotation_progress=False, dependency_manifest=True)
+    # A checkpoint with the same key names but a different cut is insufficient.
+    altered = deepcopy(progress)
+    altered["voter_key_index"]["native"][0]["transfer_scope"] = "cd" * 16
+    changed = tmp_path / "altered.json"
+    changed.write_text(json.dumps(altered))
+    with pytest.raises(ValueError, match="matching completed checkpoint"):
+        reconcile(**dict(options, resume_from=changed))
+    # Recheck mounted bytes even with a complete, independently saved checkpoint.
+    pair = standby_files[0]["copies"][0]
+    for path in (
+        destination,
+        snapshot,
+        frozen,
+        tmp_path / "daily.afe",
+        tmp_path / "offline.afe",
+        target,
+        Path(pair["checkpoint"]),
+        Path(pair["archive"]),
+        tmp_path / "restored-compute-4/directory.key",
+        tmp_path / "restored-ebs/directory.key",
+    ):
+        away = path.rename(tmp_path / "withheld")
+        try:
+            assert blocked()
+        finally:
+            away.rename(path)
+    result = reconcile(**options)
+    assert result["status"] == evidence.CLEAR, result
+    manifest = result["dependency_manifest"]
+    assert manifest["voter_key_index"] == initial["voter_key_index"]
+    assert manifest["standby_copies"][0]["ref"] == "seed-a"
 
 
 def test_standby_snapshot_scopes_mandatory_in_version_nine(standby_plan, standby_cli):
@@ -13573,22 +13774,8 @@ def test_managed_live_and_retained_fleet(inventories, tmp_path, mixed, monkeypat
         publish(*proof)
 
 
-@pytest.mark.parametrize("voter_plan", [4], indirect=True)
-@pytest.mark.parametrize(
-    "backend,placements",
-    [
-        (None, False),
-        ("raft", False),
-        ("quepaxa", False),
-        ("raft", True),
-        ("quepaxa", True),
-    ],
-)
-@pytest.mark.parametrize("between_restarts", [False, True])
-def test_membership_handoff_keeps_departing_replica_in_manifest(
-    voter_plan, rolling_plan, tmp_path, backend, placements, between_restarts
-):
-    plan, _, document, reconcile = rolling_plan
+def _configure_handoff(voter_plan, rolling_plan, backend, placements, between_restarts):
+    plan, _, document, _ = rolling_plan
     pin = bind_rolling_processes(plan, document)
     order = pin["order"]
     pin["keyrings"] = {v: ["new"] for v in order}
@@ -13711,6 +13898,32 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(
             evidence.timestamp(voters[-1]["recovered_at"]) + timedelta(seconds=1)
         ).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
+    return pin, first
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+@pytest.mark.parametrize(
+    "backend,placements",
+    [
+        (None, False),
+        ("raft", False),
+        ("quepaxa", False),
+        ("raft", True),
+        ("quepaxa", True),
+    ],
+)
+@pytest.mark.parametrize("between_restarts", [False, True])
+def test_membership_handoff_keeps_departing_replica_in_manifest(
+    voter_plan, rolling_plan, tmp_path, backend, placements, between_restarts
+):
+    plan, _, document, reconcile = rolling_plan
+    pin, first = _configure_handoff(
+        voter_plan, rolling_plan, backend, placements, between_restarts
+    )
+    voters, final = document["voters"], document["final"]
+    stages = pin["membership_transitions"]
+    order = pin["order"]
+    previous = stages[-1]["membership_sha256"]
     document.update(voters=voters[:1], final={})
     checkpoint = tmp_path / "progress.json"
     if placements:

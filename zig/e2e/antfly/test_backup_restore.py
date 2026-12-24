@@ -15533,6 +15533,37 @@ def _roll_audited_voters(
         verified["dependency_manifest"]["voter_key_index"]
         == json.loads(checkpoint.read_bytes())["voter_key_index"]
     )
+    if expected_snapshot_key:
+        # Compare the recovered cut to the independently collected inventory.
+        snapshots = {
+            item["ref"]: item
+            for item in copies
+            if item["format"] == "raft_snapshot" or "quepaxa_generation" in item
+        }
+        seen = set()
+        for uses in verified["dependency_manifest"]["voter_key_index"].values():
+            for use in uses:
+                if "transfer_role" not in use:
+                    continue
+                ref = use.get("snapshot_ref", use["ref"])
+                source = snapshots[ref]
+                seen.add(ref)
+                assert use["backend"] == cluster.backend
+                assert use["voter"] == source["owner"].rsplit("/", 1)[-1]
+                assert use["group"] == next(iter(topology[1]))
+                if cluster.backend == "raft":
+                    assert use["transfer_scope"] == source["transfer_scope"]
+                    assert use["snapshot_index"] == source["index"]
+                    assert use["snapshot_term"] == source["term"]
+                    assert use["package_sha256"] == source["sha256"]
+                else:
+                    pin = source["quepaxa_generation"]
+                    assert use["transfer_scope"] == pin["transfer_scope"]
+                    assert use["snapshot_index"] == pin["snapshot_index"]
+                    assert use["generation_id"] == pin["id"]
+                    assert use["selector_sha256"] == pin["selector_sha256"]
+                    assert use["package_sha256"] == source["quepaxa_package_sha256"]
+        assert seen == snapshots.keys()
     (manifest,) = verified["dependency_manifest"]["scopes"]
     assert sum("voter_recovery" in item for item in manifest["resources"]) == 18
 

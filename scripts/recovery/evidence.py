@@ -32,6 +32,7 @@ from .key_dependency import (
     TENANT_SNAPSHOT,
     quepaxa_transfer,
     raft_transfer_roles,
+    validate_wal_owner,
 )
 from .replica_directories import table_owners as table_owners
 
@@ -445,21 +446,58 @@ def voter_snapshot_keys(copy):
     return {role: descriptor.key_reference for role, descriptor in descriptors.items()}
 
 
+def _snapshot_uses(
+    roles, *, backend, group, transfer_scope, snapshot_index, package_sha256, **identity
+):
+    """Preserve the approved recovery cut for every use, including shared keys."""
+    for role, key in roles:
+        yield (
+            key,
+            dict(
+                backend=backend,
+                group=group,
+                transfer_scope=transfer_scope,
+                snapshot_index=snapshot_index,
+                package_sha256=package_sha256,
+                transfer_role=role,
+                **identity,
+            ),
+        )
+
+
 def raft_snapshot_uses(snapshots):
-    """Include the package envelope and each inner transfer role, even for shared keys."""
+    """Attribute the outer envelope and each nested key to the same WAL snapshot."""
     for row in snapshots:
-        for role, key in (
-            ("envelope", row["wrapping_key_id"]),
-            *raft_transfer_roles(row),
-        ):
-            yield (
-                key,
-                dict(
-                    snapshot_ref=row["ref"],
-                    package_sha256=row["expected_sha256"],
-                    transfer_role=role,
-                ),
-            )
+        owner = validate_wal_owner(row["owner"])
+        if owner is None:
+            raise ValueError("rolling Raft snapshot requires a structured WAL owner")
+        yield from _snapshot_uses(
+            (("envelope", row["wrapping_key_id"]), *raft_transfer_roles(row)),
+            backend="raft",
+            group=int(owner[2]),
+            transfer_scope=row["transfer_scope"],
+            snapshot_index=row["index"],
+            snapshot_term=row["term"],
+            snapshot_ref=row["ref"],
+            package_sha256=row["expected_sha256"],
+        )
+
+
+def _quepaxa_snapshot_uses(copy):
+    roles = voter_snapshot_keys(copy)
+    if not roles:
+        return
+    pin = copy["quepaxa_generation"]
+    yield from _snapshot_uses(
+        sorted(roles.items()),
+        backend="quepaxa",
+        group=pin["group"],
+        transfer_scope=pin["transfer_scope"],
+        snapshot_index=pin["snapshot_index"],
+        generation_id=pin["id"],
+        selector_sha256=pin["selector_sha256"],
+        package_sha256=copy["quepaxa_package_sha256"],
+    )
 
 
 def voter_key_index(pins, planned, audited, *, history=None, raft_packages=None):
@@ -492,14 +530,8 @@ def voter_key_index(pins, planned, audited, *, history=None, raft_packages=None)
                     uses.setdefault(key, []).append(dict(use, **detail))
                 # The selected snapshot survives WAL rewrap and is opened by
                 # this voter on restart. It has no independent directory row.
-                for role, key in sorted(voter_snapshot_keys(copy).items()):
-                    uses.setdefault(key, []).append(
-                        dict(
-                            use,
-                            transfer_role=role,
-                            package_sha256=copy["quepaxa_package_sha256"],
-                        )
-                    )
+                for key, detail in _quepaxa_snapshot_uses(copy):
+                    uses.setdefault(key, []).append(dict(use, **detail))
 
             scope = member["scope_id"]
             for ref in sorted(member["stores"]):
