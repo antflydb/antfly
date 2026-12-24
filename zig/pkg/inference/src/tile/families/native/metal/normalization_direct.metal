@@ -73,6 +73,45 @@ kernel void antfly_rms_residual_rms_f32_256(
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     antfly_rms_norm_tree<false, false>(sum, pre_weight, nullptr, normalized, scratch, 0u, p.hidden_size, p.eps, 1.0f, tid, 256u);
 }
+// The same two norms with SIMD-group reductions: each thread keeps the
+// residual sum it wrote in registers, so the second reduction needs no device
+// barrier and neither reduction walks a halving tree.
+kernel void antfly_rms_residual_rms_simd4_f32(
+    device const float *input [[buffer(0)]], device const float *post_weight [[buffer(1)]],
+    device const float *residual [[buffer(2)]], device const float *pre_weight [[buffer(3)]],
+    device float *sum [[buffer(4)]], device float *normalized [[buffer(5)]],
+    constant antfly_metal_apply_layer_norm_params &p [[buffer(6)]],
+    threadgroup float *scratch [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+#pragma clang fp contract(off)
+    if (p.hidden_size == 0u || (p.hidden_size & 3u) != 0u) return;
+    uint vectors = p.hidden_size >> 2u;
+    float inv_rms = antfly_rms_norm_simd4_inverse(input, 0u, p.hidden_size, p.eps, scratch, tid, tpg, sg, lane);
+    float square = 0.0f;
+    for (uint v = tid; v < vectors; v += tpg) {
+        uint i = v << 2u;
+        float4 x = float4(input[i], input[i + 1u], input[i + 2u], input[i + 3u]);
+        float4 w = float4(post_weight[i], post_weight[i + 1u], post_weight[i + 2u], post_weight[i + 3u]);
+        float4 r = float4(residual[i], residual[i + 1u], residual[i + 2u], residual[i + 3u]);
+        float4 y = x * (inv_rms * w) + r;
+        sum[i] = y.x; sum[i + 1u] = y.y; sum[i + 2u] = y.z; sum[i + 3u] = y.w;
+        square += dot(y, y);
+    }
+    square = simd_sum(square);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) scratch[sg] = square;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    square = simd_sum(scratch[lane]);
+    inv_rms = rsqrt(square / float(p.hidden_size) + p.eps);
+    for (uint v = tid; v < vectors; v += tpg) {
+        uint i = v << 2u;
+        float4 y = float4(sum[i], sum[i + 1u], sum[i + 2u], sum[i + 3u]);
+        float4 w = float4(pre_weight[i], pre_weight[i + 1u], pre_weight[i + 2u], pre_weight[i + 3u]);
+        float4 z = y * (inv_rms * w);
+        normalized[i] = z.x; normalized[i + 1u] = z.y; normalized[i + 2u] = z.z; normalized[i + 3u] = z.w;
+    }
+}
 // native-program:entry antfly_apply_head_rms_rope_hd128_sg
 // native-program:indent 11
 kernel void antfly_apply_head_rms_rope_hd128_sg(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_head_rms_rope_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {

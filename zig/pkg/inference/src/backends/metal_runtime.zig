@@ -14706,6 +14706,85 @@ test "concurrent planned dispatch policy is fail closed and hazards share produc
     try std.testing.expectEqual(@as(c_int, 0), antfly_metal_planned_range_hazard_probe(0, 16, 1, 8, 24, 1, 0));
 }
 
+test "Metal one-row decode norms match F64 under the tree and the SIMD-group reduction" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    defer antfly_metal_decode_runtime_set_parallel_row_norms(runtime, 0);
+
+    const eps: f32 = 1e-6;
+    const scale: f32 = 0.5;
+    // 2560 is one vector a thread short of a full pass at 256 threads; 1536
+    // leaves the last SIMD groups' second pass empty.
+    inline for (.{ 2560, 1536 }, 0..) |hidden_size, case| {
+        var input_data: [hidden_size]f32 = undefined;
+        var residual_data: [hidden_size]f32 = undefined;
+        var post_data: [hidden_size]f32 = undefined;
+        var pre_data: [hidden_size]f32 = undefined;
+        var state: u32 = 0x9e3779b9 + @as(u32, case);
+        for (0..hidden_size) |i| {
+            inline for (.{ &input_data, &residual_data, &post_data, &pre_data }, .{ 37.0, 3.0, 0.5, 0.5 }, .{ 0.0, 0.0, 1.0, 1.0 }) |values, spread, offset| {
+                state = state *% 1664525 +% 1013904223;
+                const unit = @as(f32, @floatFromInt(state >> 8)) / 16777216.0 - 0.5;
+                values[i] = offset + unit * spread;
+            }
+        }
+        var post_weight = try MetalTensor.ownedCloneFrom(&post_data, &[_]i32{hidden_size});
+        defer post_weight.deinit();
+        var pre_weight = try MetalTensor.ownedCloneFrom(&pre_data, &[_]i32{hidden_size});
+        defer pre_weight.deinit();
+        const post_slot = 2 * case;
+        const pre_slot = 2 * case + 1;
+        try std.testing.expect(try decoderRuntimePrepareRmsNorm(&provider, .{ .slot = post_slot, .weight = post_weight, .hidden_size = hidden_size }));
+        try std.testing.expect(try decoderRuntimePrepareRmsNorm(&provider, .{ .slot = pre_slot, .weight = pre_weight, .hidden_size = hidden_size }));
+        var input = try testDeviceTensorFromSlice(runtime, &input_data, &[_]i32{ 1, hidden_size });
+        defer input.deinit();
+        var residual = try testDeviceTensorFromSlice(runtime, &residual_data, &[_]i32{ 1, hidden_size });
+        defer residual.deinit();
+
+        var expected_sum: [hidden_size]f64 = undefined;
+        var expected_normalized: [hidden_size]f64 = undefined;
+        var square: f64 = 0;
+        for (input_data) |value| square += @as(f64, value) * value;
+        const inverse = 1.0 / @sqrt(square / hidden_size + eps);
+        square = 0;
+        for (&expected_sum, input_data, post_data, residual_data) |*sum, value, weight, add| {
+            sum.* = @as(f64, value) * inverse * weight + add;
+            square += sum.* * sum.*;
+        }
+        const next_inverse = 1.0 / @sqrt(square / hidden_size + eps);
+        for (&expected_normalized, expected_sum, pre_data) |*normalized, sum, weight| normalized.* = sum * next_inverse * weight;
+
+        const zeros: [hidden_size]f32 = @splat(0);
+        inline for (.{ 0, 1 }) |simd| {
+            antfly_metal_decode_runtime_set_parallel_row_norms(runtime, simd);
+            inline for (.{ 0, 1, 2 }) |kind| {
+                var sum = try testDeviceTensorFromSlice(runtime, &zeros, &[_]i32{ 1, hidden_size });
+                defer sum.deinit();
+                var normalized = try testDeviceTensorFromSlice(runtime, &zeros, &[_]i32{ 1, hidden_size });
+                defer normalized.deinit();
+                const status = antfly_metal_decode_runtime_one_row_norm_probe(runtime, kind, input.deviceHandle(), post_slot, residual.deviceHandle(), pre_slot, hidden_size, eps, scale, sum.deviceHandle(), normalized.deviceHandle());
+                if (status == -2) return error.SkipZigTest;
+                // The model's policy, not the row, picks the reduction.
+                try std.testing.expectEqual(@as(c_int, simd), status);
+                var sum_host: [hidden_size]f32 = undefined;
+                var normalized_host: [hidden_size]f32 = undefined;
+                try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, sum.deviceHandle(), sum.deviceByteOffset(), @ptrCast(&sum_host), hidden_size * @sizeOf(f32)));
+                try std.testing.expectEqual(@as(c_int, 0), antfly_metal_buffer_download(runtime, normalized.deviceHandle(), normalized.deviceByteOffset(), @ptrCast(&normalized_host), hidden_size * @sizeOf(f32)));
+                const output_scale: f64 = if (kind == 2) scale else 1.0;
+                for (expected_sum, sum_host) |want, got| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want * output_scale)), got, 2e-5);
+                if (kind == 0) {
+                    for (expected_normalized, normalized_host) |want, got| try std.testing.expectApproxEqAbs(@as(f32, @floatCast(want)), got, 2e-5);
+                }
+            }
+        }
+    }
+}
+
 test "decode GQA split policy keeps AUTO stable and bounds compact schedules" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
@@ -20216,6 +20295,7 @@ pub extern fn antfly_metal_decode_runtime_clear_lightonocr3_vision_workspace(run
 pub extern fn antfly_metal_decode_runtime_require_lighton_vision_mpp(runtime: ?*RawMetalDecodeRuntime, required: c_int) c_int;
 pub extern fn antfly_metal_decode_runtime_set_lightonocr3_projections(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
 pub extern fn antfly_metal_decode_runtime_set_parallel_row_norms(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
+pub extern fn antfly_metal_decode_runtime_one_row_norm_probe(runtime: ?*RawMetalDecodeRuntime, kind: u32, input: ?*anyopaque, post_norm_slot: usize, residual: ?*anyopaque, pre_norm_slot: usize, hidden_size: usize, eps: f32, scale: f32, sum: ?*anyopaque, normalized: ?*anyopaque) c_int;
 pub extern fn antfly_metal_decode_runtime_lighton_frame_policy_snapshots(runtime: ?*RawMetalDecodeRuntime) u64;
 pub extern fn antfly_metal_decode_runtime_set_embeddinggemma2_rms_norm(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) void;
 pub extern fn antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime: ?*RawMetalDecodeRuntime, rows: usize, hidden_size: usize) u32;

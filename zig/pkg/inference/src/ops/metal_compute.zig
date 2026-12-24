@@ -44223,6 +44223,10 @@ const WideDecodeCase = struct {
     /// Another sequence takes the second page, so the query's pages are not
     /// one physical run.
     split_pages: bool = false,
+    sliding_window: usize = 0,
+    /// A geometry the split schedule admits: its stage and merge take the
+    /// step whatever the row-kernel policy says.
+    split: bool = false,
 };
 
 fn expectWideDecodeAttentionMatchesNative(case: WideDecodeCase) !void {
@@ -44364,12 +44368,14 @@ fn expectWideDecodeAttentionMatchesNative(case: WideDecodeCase) !void {
         },
         .kv_storage = &metal_storage,
         .layer_index = 0,
+        .sliding_window = case.sliding_window,
     };
     const native_attention: ops.AttentionContext = .{
         .mode = .paged_decode,
         .total_sequence_len = case.total_tokens,
         .query_sequence_len = 1,
         .kv_sequence_len = case.total_tokens,
+        .sliding_window = case.sliding_window,
         .kv_cache = .{
             .sequence_id = native_seq,
             .pool_id = native_pool,
@@ -44392,13 +44398,14 @@ fn expectWideDecodeAttentionMatchesNative(case: WideDecodeCase) !void {
     for ([_]bool{ false, true }) |wide| {
         metal_cb.decoderRuntimeSetParallelRowKernels(wide);
         defer metal_cb.decoderRuntimeSetParallelRowKernels(false);
-        const before = metal_runtime_mod.runtimeMemorySnapshot(runtime).attention_decode_wide_calls;
+        const before = metal_runtime_mod.runtimeMemorySnapshot(runtime);
         const metal_out = try metal_cb.gqaPagedAttention(metal_q, metal_k, metal_v, null, metal_attention, 1, case.num_heads, case.num_kv_heads, case.head_dim);
         defer metal_cb.free(metal_out);
         const metal_data = try metal_cb.toFloat32(metal_out, allocator);
         defer allocator.free(metal_data);
-        const after = metal_runtime_mod.runtimeMemorySnapshot(runtime).attention_decode_wide_calls;
-        try std.testing.expectEqual(@as(u64, @intFromBool(wide)), after - before);
+        const after = metal_runtime_mod.runtimeMemorySnapshot(runtime);
+        try std.testing.expectEqual(@as(u64, @intFromBool(wide and !case.split)), after.attention_decode_wide_calls - before.attention_decode_wide_calls);
+        try std.testing.expectEqual(@as(u64, @intFromBool(case.split)), after.decode_gqa_split_calls - before.decode_gqa_split_calls);
         try std.testing.expectEqual(native_data.len, metal_data.len);
         for (native_data, metal_data) |expected, actual| {
             try std.testing.expectApproxEqAbs(expected, actual, 2e-5);
@@ -44425,6 +44432,24 @@ test "metal_compute: wide decode attention matches native over F16 paged KV" {
         // a second chunk of one key, and three chunks.
         .{ .num_heads = 9, .num_kv_heads = 3, .head_dim = 64, .total_tokens = 3073, .split_pages = true },
         .{ .num_heads = 4, .num_kv_heads = 1, .head_dim = 32, .total_tokens = 6200 },
+    };
+    for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
+}
+
+test "metal_compute: split decode attention with a SIMD group a head matches native over F16 paged KV" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+
+    // Eight query heads over one and two key heads, at both head widths the
+    // stage is built for: a part block of keys, several splits, more blocks
+    // than splits so a split walks two, and a window that drops the oldest
+    // keys.
+    const cases = [_]WideDecodeCase{
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 1050, .split = true },
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .total_tokens = 1300, .split = true, .split_pages = true },
+        .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 512, .total_tokens = 200, .split = true },
+        .{ .num_heads = 8, .num_kv_heads = 2, .head_dim = 256, .total_tokens = 1050, .sliding_window = 512, .split = true },
+        .{ .num_heads = 8, .num_kv_heads = 1, .head_dim = 256, .total_tokens = 300, .sliding_window = 512, .split = true, .split_pages = true },
     };
     for (cases) |case| try expectWideDecodeAttentionMatchesNative(case);
 }

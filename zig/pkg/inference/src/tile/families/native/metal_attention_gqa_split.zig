@@ -28,6 +28,23 @@ pub const source_0 =
             \\}
             \\
         ),
+        program.metal(@import("std").mem.cutPrefix(u8, @embedFile("metal/paged_gqa_f16_head_split.metal"), @import("../../source_boundary.zig").apache_header).?),
+        \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_head_split_hd256_sg1)
+        \\
+        ,
+        program.metal(
+            \\    paged_gqa_f16_head_split_stage<256u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, tg.x, tg.y, tg.z);
+            \\}
+            \\
+        ),
+        \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_head_split_hd512_sg1)
+        \\
+        ,
+        program.metal(
+            \\    paged_gqa_f16_head_split_stage<512u>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, lane, tg.x, tg.y, tg.z);
+            \\}
+            \\
+        ),
         // The host admits one query, 16:2 GQA, HD512 and exactly 32 splits.
         \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_hd512_split32)
         \\
