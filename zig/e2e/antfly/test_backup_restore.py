@@ -186,6 +186,7 @@ def _check_frozen_roster(
     *,
     epochs=None,
     historical_groups=(),
+    rotate_voter=False,
 ):
     """Derive the candidate inventory from disk and compare with verified owners."""
     node = int(replica.name.split("-")[1])
@@ -314,108 +315,130 @@ def _check_frozen_roster(
     ) == dict.fromkeys(live, node)
 
     # Exercise actual envelope replacement on an isolated copy on the same
-    # encrypted volume. The source voter still needs its original ring.
+    # encrypted volume. The source voter retains its original frozen keys.
     held = {
         str(path.relative_to(replica)): file_sha256(path / "directory.key").hex()
         for path in retained
         if path.name != "table-db"
         and not (path.name == "change_journal" and path.parent.name == "table-db")
     }
-    if held:
-        with tempfile.TemporaryDirectory(dir=replica.parent) as work:
-            copy = shutil.copytree(replica, Path(work) / replica.name)
-            successor = Path(work) / "next.json"
-            successor.touch(mode=0o600)
-            successor.write_text(
-                json.dumps(
-                    {
-                        "active": "next",
-                        "keys": [{"id": "next", "key": secrets.token_hex(32)}],
-                    }
-                )
+    assert held
+    groups = sorted(set(epochs or [group]) | set(historical_groups))
+    ring = Path(cluster.process_env[f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING"])
+    _audit_frozen_rotation_copy(cluster, replica, groups, ring, retained, held.copy())
+    if not rotate_voter:
+        return {}
+    return _rotate_frozen_voter(cluster, replica, groups, ring, held, node)
+
+
+def _audit_frozen_rotation_copy(cluster, replica, groups, ring, retained, held):
+    from test_encrypted_volume_recovery import keyring
+
+    with tempfile.TemporaryDirectory(dir=replica.parent) as work:
+        copy = shutil.copytree(replica, Path(work) / replica.name)
+        successor = keyring(Path(work) / "next.json", "next")
+        history_ring = ring
+        retiring = ["PRIMARY"]
+        # Give one independent journal on this disposable fixture an
+        # earlier wrapping key. Never change the source or sealed images.
+        journal = next(
+            (name for name in held if name.endswith("/change_journal")), None
+        )
+        if journal:
+            earlier = {"id": "prior-journal", "key": secrets.token_hex(32)}
+            old_ring = Path(work) / "prior.json"
+            old_ring.touch(mode=0o600)
+            old_ring.write_text(json.dumps(dict(active=earlier["id"], keys=[earlier])))
+            subprocess.run(
+                [
+                    cluster.cli_binary,
+                    "storage",
+                    "rewrap-directory-primary",
+                    copy / journal,
+                    retained[replica / journal],
+                    ring,
+                    old_ring,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=60,
             )
-            ring = Path(
-                cluster.process_env[f"ANTFLY_{backend.upper()}_PRIMARY_KEYRING"]
-            )
-            history_ring = ring
-            retiring = ["PRIMARY"]
-            # Give one independent journal on this disposable fixture an
-            # earlier wrapping key. Never change the source or sealed images.
-            journal = next(
-                (name for name in held if name.endswith("/change_journal")), None
-            )
-            if journal:
-                earlier = {"id": "prior-journal", "key": secrets.token_hex(32)}
-                old_ring = Path(work) / "prior.json"
-                old_ring.touch(mode=0o600)
-                old_ring.write_text(
-                    json.dumps(dict(active=earlier["id"], keys=[earlier]))
-                )
-                subprocess.run(
-                    [
-                        cluster.cli_binary,
-                        "storage",
-                        "rewrap-directory-primary",
-                        copy / journal,
-                        retained[replica / journal],
-                        ring,
-                        old_ring,
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=60,
-                )
-                held[journal] = file_sha256(copy / journal / "directory.key").hex()
-                history_ring = Path(work) / "history.json"
-                history_ring.touch(mode=0o600)
-                contents = json.loads(ring.read_bytes())
-                contents["keys"].append(earlier)
-                history_ring.write_text(json.dumps(contents))
-                retiring.append(earlier["id"])
-            _, invoke = _rewrap_stopped_groups(
-                cluster,
-                copy,
-                sorted(set(epochs or [group]) | set(historical_groups)),
-                ring,
-                successor,
-                held=held,
-                history_ring=history_ring,
-            )
-            rows = json.loads(
-                invoke(
-                    "--inventory-profile", "rotated", "--retained-profile", "history"
-                )
-            )["copies"]
-            assert {
-                str(Path(row["path"]).parent.relative_to(copy)): row["sha256"]
-                for row in rows
-                if row["format"] == "directory_key"
-                and row["recovery_profile"] == "history"
-            } == held
-            roots = [
-                Path(row["path"]).parent
-                for row in rows
-                if row["format"] == "directory_key"
-                and Path(row["path"]).parent.name != "change_journal"
-                and not Path(row["path"]).parent.name.startswith("frozen-archive-")
-            ]
-            rotated, audit = _audit_rotated_copies(
-                cluster,
-                rows,
-                roots,
-                successor,
-                "PRIMARY",
-                history=history_ring,
-                additional_keys=retiring[1:],
-            )
-            # A stopped copy proves the remaining dependency but cannot
-            # supply live cold recovery evidence for predecessor retirement.
-            assert {
-                row["wrapping_key_id"]
-                for row in audit["copies"]
-                if row["status"] == "requires_key"
-            } == set(retiring)
-            _check_voter_fleet(rotated, roots, audit, retiring, 2, rotated=True)
+            held[journal] = file_sha256(copy / journal / "directory.key").hex()
+            history_ring = Path(work) / "history.json"
+            history_ring.touch(mode=0o600)
+            contents = json.loads(ring.read_bytes())
+            contents["keys"].append(earlier)
+            history_ring.write_text(json.dumps(contents))
+            retiring.append(earlier["id"])
+        _, invoke = _rewrap_stopped_groups(
+            cluster,
+            copy,
+            groups,
+            ring,
+            successor,
+            held=held,
+            history_ring=history_ring,
+        )
+        rows = json.loads(
+            invoke("--inventory-profile", "rotated", "--retained-profile", "history")
+        )["copies"]
+        assert {
+            str(Path(row["path"]).parent.relative_to(copy)): row["sha256"]
+            for row in rows
+            if row["format"] == "directory_key" and row["recovery_profile"] == "history"
+        } == held
+        roots = [
+            Path(row["path"]).parent
+            for row in rows
+            if row["format"] == "directory_key"
+            and Path(row["path"]).parent.name != "change_journal"
+            and not Path(row["path"]).parent.name.startswith("frozen-archive-")
+        ]
+        rotated, audit = _audit_rotated_copies(
+            cluster,
+            rows,
+            roots,
+            successor,
+            "PRIMARY",
+            history=history_ring,
+            additional_keys=retiring[1:],
+        )
+        # A stopped copy proves the remaining dependency but cannot
+        # supply live cold recovery evidence for predecessor retirement.
+        assert {
+            row["wrapping_key_id"]
+            for row in audit["copies"]
+            if row["status"] == "requires_key"
+        } == set(retiring)
+        _check_voter_fleet(rotated, roots, audit, retiring, 2, rotated=True)
+
+
+def _rotate_frozen_voter(cluster, replica, groups, ring, held, node):
+    from test_encrypted_volume_recovery import keyring
+
+    # The real stopped voter retains all frozen envelopes. Its new
+    # active key must open the live stores without any historical key.
+    assert held and all(proc.poll() is not None for proc in cluster.data_procs)
+    successor = keyring(replica.parent / f"next-{node}.json", f"next-{node}")
+    completed, _ = _rewrap_stopped_groups(
+        cluster,
+        replica,
+        groups,
+        ring,
+        successor,
+        held=held,
+        history_ring=ring,
+    )
+    restart = replica.parent / f"restart-{node}.json"
+    restart.touch(mode=0o600, exist_ok=False)
+    contents = json.loads(successor.read_bytes())
+    contents["keys"].extend(json.loads(ring.read_bytes())["keys"])
+    restart.write_text(json.dumps(contents))
+    cluster.voter_primary_keyrings[node] = restart
+    return {
+        replica / name / "directory.key": row["sha256"]
+        for name, row in completed.items()
+    }
 
 
 def _session_directory(replica, identity):
@@ -9629,30 +9652,8 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
             cluster._enroll_store_roots()
             historical, live = secrets.token_hex(32), secrets.token_hex(32)
             query = "SELECT amount, note FROM frozen_transfer ORDER BY id"
-            with cluster.connect() as db, cluster.connect() as older:
-                _create_quepaxa_relation(
-                    cluster,
-                    db,
-                    "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)",
-                )
 
-                # CREATE can return while the data voters are still installing
-                # the catalog. Establish the empty baseline before either
-                # transaction pins a snapshot or requests a frozen import.
-                assert wait_until(partial(_frozen_read, db, query, []), timeout_s=30), (
-                    cluster.debug_logs()
-                )
-                older.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
-                assert older.execute("SELECT 1::BIGINT").fetchall() == [(1,)]
-                db.execute("BEGIN")
-                db.execute("TRUNCATE frozen_transfer")
-                with db.cursor().copy(
-                    "COPY frozen_transfer FROM STDIN WITH (FORMAT CSV, FREEZE)"
-                ) as stream:
-                    stream.write(f"1,52,{historical}\n")
-                db.execute(
-                    f"UPDATE frozen_transfer SET amount = 53, note = '{live}' WHERE id = 1"
-                )
+            def commit_once(db):
                 try:
                     db.execute("COMMIT")
                 except psycopg.errors.StatementCompletionUnknown as exc:
@@ -9683,6 +9684,32 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                         return True
 
                     assert wait_until(committed, timeout_s=30), cluster.debug_logs()
+
+            with cluster.connect() as db, cluster.connect() as older:
+                _create_quepaxa_relation(
+                    cluster,
+                    db,
+                    "CREATE TABLE frozen_transfer (id BIGINT PRIMARY KEY, amount BIGINT, note TEXT)",
+                )
+
+                # CREATE can return while the data voters are still installing
+                # the catalog. Establish the empty baseline before either
+                # transaction pins a snapshot or requests a frozen import.
+                assert wait_until(partial(_frozen_read, db, query, []), timeout_s=30), (
+                    cluster.debug_logs()
+                )
+                older.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
+                assert older.execute("SELECT 1::BIGINT").fetchall() == [(1,)]
+                db.execute("BEGIN")
+                db.execute("TRUNCATE frozen_transfer")
+                with db.cursor().copy(
+                    "COPY frozen_transfer FROM STDIN WITH (FORMAT CSV, FREEZE)"
+                ) as stream:
+                    stream.write(f"1,52,{historical}\n")
+                db.execute(
+                    f"UPDATE frozen_transfer SET amount = 53, note = '{live}' WHERE id = 1"
+                )
+                commit_once(db)
                 assert older.execute(query).fetchall() == [(52, historical)]
                 older.execute("COMMIT")
                 assert db.execute(query).fetchall() == [(53, live)]
@@ -9823,6 +9850,8 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
 
             assert wait_until(admitted, timeout_s=90), cluster.debug_logs()
 
+            live_pins = {}
+
             def inspect():
                 for node in cluster.data_node_ids:
                     _assert_markers_absent(
@@ -9866,15 +9895,18 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                     retained[archive / "change_journal"] = journal
                 for old in historical_groups:
                     retained.update(_table_directory_stores(replica, old, identity))
-                _check_frozen_roster(
-                    cluster,
-                    replica,
-                    group,
-                    identity,
-                    "quepaxa",
-                    retained,
-                    epochs=epochs,
-                    historical_groups=historical_groups,
+                live_pins.update(
+                    _check_frozen_roster(
+                        cluster,
+                        replica,
+                        group,
+                        identity,
+                        "quepaxa",
+                        retained,
+                        epochs=epochs,
+                        historical_groups=historical_groups,
+                        rotate_voter=True,
+                    )
                 )
 
             before = placement_state()
@@ -9892,6 +9924,27 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
                 assert wait_until(recovered, timeout_s=45), (
                     f"{group=} {incoming=} {original=} {retries=} {before=} "
                     f"after={placement_state()}\n{cluster.debug_logs()}"
+                )
+                # A read on the recovered quorum proves the incoming voter
+                # is serving. Rejoin the third successor before starting a
+                # new transaction, which can involve other catalog groups.
+                (third,) = successors - {incoming, min(original)}
+                cluster.restart_crashed_node(
+                    metadata=False, index=cluster.data_node_ids.index(third)
+                )
+                assert wait_until(admitted, timeout_s=45), cluster.debug_logs()
+                db.execute("BEGIN")
+                assert (
+                    db.execute(
+                        "UPDATE frozen_transfer SET amount = 54 WHERE id = 1"
+                    ).rowcount
+                    == 1
+                )
+                commit_once(db)
+                assert db.execute(query).fetchall() == [(54, live)]
+                assert live_pins and all(
+                    file_sha256(path).hex() == digest
+                    for path, digest in live_pins.items()
                 )
         finally:
             cluster.stop()
@@ -9967,6 +10020,8 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                         == 1
                     )
 
+            live_pins = {}
+
             def inspect():
                 transfers = 0
                 sealed = 0
@@ -10039,20 +10094,23 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                         "PRIMARY",
                     )
 
-                    _check_frozen_roster(
-                        cluster,
-                        replica,
-                        group,
-                        identity,
-                        "raft",
-                        {
-                            frozen: history,
-                            frozen / "change_journal": journal,
-                            **{manifest.parent: history for manifest in images},
-                        },
-                        historical_groups=_remaining_table_groups(
-                            replica, approved_groups, group
-                        ),
+                    live_pins.update(
+                        _check_frozen_roster(
+                            cluster,
+                            replica,
+                            group,
+                            identity,
+                            "raft",
+                            {
+                                frozen: history,
+                                frozen / "change_journal": journal,
+                                **{manifest.parent: history for manifest in images},
+                            },
+                            historical_groups=_remaining_table_groups(
+                                replica, approved_groups, group
+                            ),
+                            rotate_voter=True,
+                        )
                     )
                     node = int(replica.name.split("-")[1])
                     ((wal, wal_owner),) = _raft_wal_directories(
@@ -10086,6 +10144,20 @@ def test_raft_encrypted_frozen_generation(monkeypatch, request):
                     [(84,), (55,)],
                 )
                 assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
+                assert (
+                    db.execute(
+                        "UPDATE frozen_seed SET amount = 85 WHERE id = 1"
+                    ).rowcount
+                    == 1
+                )
+                assert db.execute(
+                    "SELECT amount FROM frozen_seed ORDER BY id"
+                ).fetchall() == [(85,), (55,)]
+                assert set(cluster.voter_primary_keyrings) == set(cluster.data_node_ids)
+                assert live_pins and all(
+                    file_sha256(path).hex() == digest
+                    for path, digest in live_pins.items()
+                )
         finally:
             cluster.stop()
     record_volume_evidence(request)

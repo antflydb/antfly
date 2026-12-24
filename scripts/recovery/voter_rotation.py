@@ -24,6 +24,7 @@ from pathlib import Path
 from .evidence import (
     frozen_checkpoint,
     mutable_table_primary,
+    string_set,
     table_owners,
     unique_fields,
 )
@@ -218,9 +219,10 @@ class RotatedVoter:
     successor: str
     plan_sha256: str
     refs: frozenset[str]
+    history_keys: frozenset[str] = frozenset()
 
 
-def require_live_roster(rotations, members):
+def require_live_roster(rotations, members, *, rolling=None):
     """One complete, live recovery observation must cover each rotated root."""
     remaining = dict(rotations)
     for member in members:
@@ -234,6 +236,12 @@ def require_live_roster(rotations, members):
             or any(key != voter.successor for key in member["stores"].values())
         ):
             raise ValueError("recovery member differs from approved voter rotation")
+        if rolling is not None and voter.history_keys:
+            # On-disk frozen generations reopen under the replica provider.
+            # Detached backups elsewhere do not impose a local mount requirement.
+            available = rolling[member["cluster"]]["keyrings"][member["voter"]]
+            if not voter.history_keys <= string_set(available):
+                raise ValueError("restart keyring omits a frozen voter dependency")
     if remaining:
         raise ValueError("rotated voter missing from live recovery")
 
@@ -334,6 +342,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             _controls(store, mode, key, members, receipts)
         # Sealed copies can share a store ID with their source. Verify
         # their exact bytes and owner separately, never as live recovery.
+        history_keys = set()
         for name, owner in _retained_owners(plan):
             store = root / name
             path = store / "directory.key"
@@ -347,6 +356,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             _audit_envelope(
                 key, receipts[key["ref"]], owner, receipt, dependency.key_reference
             )
+            history_keys.add(dependency.key_reference)
             keys.add(path)
             # Installed archives already fall under the live primary walk.
             if store.name != "change_journal" and store.parent.name != "table-db":
@@ -356,6 +366,7 @@ def reconcile(entry, copies, report, read, *, bindings=None):
             plan["successor"]["id"],
             pin["plan_sha256"],
             frozenset(refs),
+            frozenset(history_keys),
         )
         summaries.append(
             dict(

@@ -189,7 +189,23 @@ def test_fleet_distinguishes_frozen_cuts_from_live_stores(voter, fault):
             for ring in (plan["current"], plan["successor"], plan["retained_keyring"])
         }
         assert summary["retained_stores"] == 4
-        assert rotated[plan["root_id"]].refs == live
+        voter_receipt = rotated[plan["root_id"]]
+        assert voter_receipt.refs == live
+        required = {row["wrapping_key_id"] for row in retained.values()}
+        assert voter_receipt.history_keys == required
+        member = dict(
+            cluster="cluster",
+            voter="4",
+            data_root_id=plan["root_id"],
+            stores=dict.fromkeys(live, "new"),
+        )
+        mounted = {"4": ["new", *sorted(required)]}
+        rolling = {"cluster": {"keyrings": mounted}}
+        voter_rotation.require_live_roster(rotated, [member], rolling=rolling)
+        for missing in required:
+            mounted["4"] = ["new", *sorted(required - {missing})]
+            with pytest.raises(ValueError, match="frozen voter dependency"):
+                voter_rotation.require_live_roster(rotated, [member], rolling=rolling)
 
 
 @pytest.mark.parametrize(

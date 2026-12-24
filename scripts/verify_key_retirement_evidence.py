@@ -1947,7 +1947,9 @@ def match_voter_recovery(
             continue
         if scan.rotated_voters:
             voter_rotation.require_live_roster(
-                scan.rotated_voters, planned_by_scope.get(scope, ())
+                scan.rotated_voters,
+                planned_by_scope.get(scope, ()),
+                rolling=recovery.get("rolling"),
             )
         owners.index_scope(
             scope,

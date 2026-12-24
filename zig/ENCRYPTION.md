@@ -12422,6 +12422,13 @@ The fleet verifier rejects conflicting claims about a keyring fingerprint
 and duplicate live voter or store identities across rotation scopes. A
 retained predecessor dependency still blocks retirement.
 
+For a rolling plan, include each key needed by frozen copies on the voter
+in its approved `keyrings` entry. The verifier checks the audited envelope
+IDs before it authorizes a restart, including voters still waiting for
+their turn. An unrelated backup held off the voter adds no mount requirement.
+If a key targeted for retirement still has to be mounted, the retirement
+drill cannot proceed. Resolve those dependencies first.
+
 Map `rotated` to the successor keyring in the verifier's profile file.
 Use a separate output file for each voter.
 
@@ -12910,9 +12917,20 @@ envelope digests against the originals. When an independent frozen journal
 exists, the fixture first wraps that journal under a separate historical
 key on the disposable copy. A second inventory resolves the two profiles
 separately. The fleet verifier must report every remaining predecessor
-dependency and withhold retirement without cold recovery
-evidence. The original voter restarts with its original keyring. These
-are local single-disk checks. A fleet retirement decision also requires
+dependency and withhold retirement without cold recovery evidence.
+
+The Raft generation case also rotates each of the three original stopped
+voters to a distinct successor. Both QuePaxa replacement cases rotate the
+incoming voter before restarting it as part of a two-voter quorum. The
+drill verifies live envelopes with the successor alone, then restarts
+with the successor active and the historical key available for frozen
+reads. It checks the recovered SQL rows, rejoins the third QuePaxa voter
+where applicable, commits a new update and checks the live envelope
+digests again. If a QuePaxa commit returns an unknown outcome, the test
+requires a durable committed receipt for that transaction ID before it
+continues. It never resubmits the transaction. The Raft offline and
+replacement install cases keep the source keyrings unchanged. These local drills leave
+historical dependencies in place. Fleet retirement still requires
 independent coverage of every voter and retained copy.
 
 QuePaxa metadata sessions use the [replicated session adapter](pkg/antfly/src/metadata/quepaxa_sessions.zig).
