@@ -369,6 +369,13 @@ pub const Cache = struct {
         }
     }
 
+    /// Synthetic cold-read checks use the normal nonblocking reclaimer.
+    /// Referenced handles remain pinned and retain their accounting.
+    pub fn reclaimUnpinnedForTest(self: *Cache) u64 {
+        if (!builtin.is_test) @compileError("test-only cache control");
+        return reclaimForResourceManager(self, std.math.maxInt(u64));
+    }
+
     fn reclaimForResourceManager(context: *anyopaque, target_bytes: u64) u64 {
         const self: *Cache = @ptrCast(@alignCast(context));
         if (target_bytes == 0) return 0;

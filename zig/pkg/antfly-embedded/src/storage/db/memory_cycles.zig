@@ -241,8 +241,8 @@ fn vector(id: usize, cycle: usize) [dims]f32 {
 
 // Independent exhaustive reference for the fixed synthetic query. The
 // query norm is a positive constant. Equal scores retain ascending row ID.
-fn exactTopTen(rows: usize, cycle: usize) [10]usize {
-    const query = vector(0, cycle);
+fn exactTopTen(rows: usize, cycle: usize, query_id: usize) [10]usize {
+    const query = vector(query_id, cycle);
     var scores: [10]f64 = @splat(-std.math.inf(f64));
     var ids: [10]usize = undefined;
     for (0..rows) |id| {
@@ -401,6 +401,7 @@ const Sample = struct {
 
 const Search = struct {
     us: u64,
+    scores: [10]?f32 = @splat(null),
     rank: usize = 0,
     rows: [10]?usize = @splat(null),
 };
@@ -577,18 +578,60 @@ const Fixture = struct {
         try std.testing.expectEqualDeep(ref.rows, (try self.verify(db, cycle)).?.rows);
     }
 
+    // Independent asynchronous builds can differ even at identical settings.
+    // Alternate cache policy on the same immutable view after each load.
+    fn compareAdmission(self: Fixture, db: anytype, cycle: usize) !void {
+        const ledger = &self.manager.lifetimes;
+        const Event = @import("../resource_manager.zig").Lifetime.Event;
+        const level = ledger.admission_level.load(.monotonic);
+        defer ledger.admission_level.store(level, .monotonic);
+        const before = ledger.snapshot();
+        var matches: usize = 0;
+        var reclaimed: u64 = 0;
+        for (0..8) |index| {
+            const id = index * self.rows / 8;
+            const top = exactTopTen(self.rows, cycle, id);
+            var first: ?Search = null;
+            for (0..2) |pass| {
+                const adaptive = (pass + index + cycle) % 2 != 0;
+                ledger.admission_level.store(if (adaptive) 4 else 0, .monotonic);
+                reclaimed += self.cache.reclaimUnpinnedForTest();
+                const result = (try self.checkQuery(db, cycle, id)).?;
+                if (first) |prior| {
+                    try std.testing.expectEqualDeep(prior.rows, result.rows);
+                    try std.testing.expectEqualDeep(prior.scores, result.scores);
+                } else {
+                    first = result;
+                    for (result.rows) |maybe_id| {
+                        const hit = maybe_id orelse return error.ShortDenseResult;
+                        if (std.mem.indexOfScalar(usize, &top, hit) != null) matches += 1;
+                    }
+                }
+            }
+        }
+        const key = @backingInt(Event.transient_first);
+        const bypassed = ledger.snapshot().events[key] - before.events[key];
+        std.debug.print("memory_paired {f}\n", .{std.json.fmt(.{ .cycle = cycle, .queries = 8, .matches = matches, .reclaimed = reclaimed, .bypassed = bypassed }, .{})});
+    }
+
     fn verify(self: Fixture, db: anytype, cycle: usize) !?Search {
+        return self.checkQuery(db, cycle, 0);
+    }
+
+    fn checkQuery(self: Fixture, db: anytype, cycle: usize, query_id: usize) !?Search {
         const a = self.counter.allocator();
         try std.testing.expectEqual(self.rows, try db.primaryDocCount(a));
         const Expected = struct { revision: usize, page: []const u8 };
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        var doc = (try db.getDocument(a, "row-0", .{})) orelse return error.MissingUpdatedDocument;
+        var key_buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "row-{d}", .{query_id});
+        var doc = (try db.getDocument(a, key, .{})) orelse return error.MissingUpdatedDocument;
         defer doc.deinit(a);
         const stored = try std.json.parseFromSlice(Expected, a, doc.json, opts);
         defer stored.deinit();
         try std.testing.expectEqual(cycle, stored.value.revision);
         if (!self.dense) return null;
-        const query = vector(0, cycle);
+        const query = vector(query_id, cycle);
         // Same request arena and predicate in the control and each treatment.
         // The synthetic allocation counter remains the owner of database state.
         const filtered = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED");
@@ -602,7 +645,7 @@ const Fixture = struct {
         const previous_selected = execution.passage_selected;
         defer execution.passage_route = previous_route;
         defer execution.passage_selected = previous_selected;
-        const geometry = filtered and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH");
+        const geometry = filtered and (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH") or platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED"));
         if (geometry) {
             execution.passage_route = "hbc";
             execution.passage_selected = null;
@@ -624,7 +667,7 @@ const Fixture = struct {
         try std.testing.expect(result.hits.len <= 10);
         var search: Search = .{ .us = us };
         for (result.hits, 1..) |hit, rank| {
-            if (std.mem.eql(u8, hit.id, "row-0")) search.rank = rank;
+            if (std.mem.eql(u8, hit.id, key)) search.rank = rank;
             const projected = try std.json.parseFromSlice(Expected, a, hit.stored_data orelse return error.MissingUpdatedProjection, opts);
             defer projected.deinit();
             try std.testing.expectEqual(cycle, projected.value.revision);
@@ -634,6 +677,7 @@ const Fixture = struct {
             try std.testing.expect(id < self.rows);
             for (search.rows[0 .. rank - 1]) |previous| try std.testing.expect(previous.? != id);
             search.rows[rank - 1] = id;
+            search.scores[rank - 1] = hit.score orelse return error.MissingVectorScore;
         }
         // Record an ANN miss without confusing it with a stale vector.
         // Independently require the current vector at cosine one with an
@@ -642,14 +686,14 @@ const Fixture = struct {
             var exact = try db.search(a, .{
                 .index_name = "vec",
                 .primary_text_index_name = if (self.text) "text" else null,
-                .filter_doc_ids = &.{"row-0"},
+                .filter_doc_ids = &.{key},
                 .limit = 1,
                 .dense = .{ .vector = &query, .k = 1 },
                 .search_effort = 1,
             });
             defer exact.deinit();
             try std.testing.expectEqual(1, exact.hits.len);
-            try std.testing.expectEqualStrings("row-0", exact.hits[0].id);
+            try std.testing.expectEqualStrings(key, exact.hits[0].id);
             try std.testing.expectApproxEqAbs(@as(f32, 1), exact.hits[0].score orelse return error.MissingVectorScore, 0.00001);
         } else {
             try std.testing.expectApproxEqAbs(@as(f32, 1), result.hits[0].score orelse return error.MissingVectorScore, 0.00001);
@@ -744,6 +788,14 @@ pub fn run(comptime DB: type, path: []const u8) !void {
             manager.lifetimes.pressured.store(true, .monotonic);
             manager.lifetimes.admission_level.store(4, .monotonic);
         }
+        const paired = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_PAIRED");
+        if (paired) {
+            if (!dense or !text or !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_FILTERED")) return error.InvalidFixture;
+            // This field is immutable once workers start. Only change the
+            // atomic admission level between the two reads of each query.
+            manager.lifetimes.adaptive_blocks = true;
+            manager.lifetimes.admission_level.store(0, .monotonic);
+        }
         manager.serving_wal.pool_enabled = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_WAL_POOL");
         defer manager.deinit(a);
         var cache = Cache.init(a, 16 * 1024 * 1024);
@@ -799,6 +851,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
                 try f.sample(&db, cycle, "purged", null);
             }
             try f.sample(&db, cycle, "resumed", try f.verify(&db, cycle));
+            if (paired) try f.compareAdmission(&db, cycle);
         }
         if (repeats != 0) {
             if (!dense or !text) return error.InvalidFixture;
@@ -845,7 +898,7 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     // Keep exhaustive reference computation out of every measured phase.
     if (dense and platform.env.getenvBool("ANTFLY_BENCH_MEMORY_TRUTH")) {
         for (0..cycles) |cycle| {
-            std.debug.print("memory_truth {f}\n", .{std.json.fmt(exactTopTen(rows, cycle), .{})});
+            std.debug.print("memory_truth {f}\n", .{std.json.fmt(exactTopTen(rows, cycle, 0), .{})});
         }
     }
 }
