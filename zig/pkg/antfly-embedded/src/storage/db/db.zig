@@ -113447,13 +113447,35 @@ test "db leased enrichment worker generates dense embeddings" {
 test "db leased enrichment worker renews text replay tenure across provider waits" {
     const alloc = std.testing.allocator;
     const Slow = struct {
+        const ttl_ms = 400;
+        clock: platform_clock.ManualClock = .{},
+        runtime: *enrichment_runtime_mod.EnrichmentRuntime = undefined,
         calls: usize = 0,
+
+        fn waitForRenewal(self: *@This()) !void {
+            // Only advance lease time after the real background task has
+            // extended this epoch. Wall time bounds a missing heartbeat but
+            // cannot expire a valid lease on a busy test host.
+            self.clock.advanceMs(ttl_ms / 2);
+            const target = self.clock.clock().nowRealtimeMs() + ttl_ms;
+            const deadline = platform_time.monotonicNs() + 10 * std.time.ns_per_s;
+            const io = self.runtime.io_impl.?.borrowed;
+            while (true) {
+                self.runtime.mutex.lockUncancelable(io);
+                const expires = self.runtime.ownership.lease_expires_at_ms;
+                self.runtime.mutex.unlock(io);
+                if (expires >= target) return;
+                if (platform_time.monotonicNs() >= deadline) return error.TestMissingReplayHeartbeat;
+                sleepNs(5 * std.time.ns_per_ms);
+            }
+        }
+
         fn embed(ptr: *anyopaque, a: Allocator, name: []const u8, text: []const u8, dims: u32) ![]f32 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
             // Plain text uses no document-transform heartbeat guard. The
             // replay tenure must survive several renewal intervals itself.
-            sleepNs(2500 * std.time.ns_per_ms);
+            for (0..5) |_| try self.waitForRenewal();
             var deterministic = embedder_mod.DeterministicDenseEmbedder{};
             return deterministic.interface().embedDense(a, name, text, dims);
         }
@@ -113461,11 +113483,13 @@ test "db leased enrichment worker renews text replay tenure across provider wait
     var path_tmp = try TestDirectory.init("db");
     defer path_tmp.cleanup();
     var slow = Slow{};
+    slow.clock.setRealtimeNs(platform_time.realtimeNs());
     var db = try DB.open(alloc, path_tmp.path(), .{
         .start_optional_runtime_workers = false,
         .enrichment = .{
             .owner_id = "text-replay-owner",
-            .lease_ttl_ms = 1000,
+            .lease_ttl_ms = Slow.ttl_ms,
+            .clock = slow.clock.clock(),
             .dense_embedder = .{ .ptr = &slow, .dense_embed_fn = Slow.embed },
         },
     });
@@ -113475,6 +113499,7 @@ test "db leased enrichment worker renews text replay tenure across provider wait
         .kind = .dense_vector,
         .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense\"}}",
     });
+    slow.runtime = db.enrichment_runtime.?;
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"slow text provider\"}" }}, .sync_level = .write });
     try db.runUntilIdle();
     const stats = db.enrichment_runtime.?.stats();
@@ -113482,7 +113507,7 @@ test "db leased enrichment worker renews text replay tenure across provider wait
     try std.testing.expectEqual(@as(u64, 0), stats.lost_leases);
     try std.testing.expectEqual(db.core.nextEnrichmentSequence(), stats.applied_sequence);
     try std.testing.expect(stats.has_lease);
-    try std.testing.expect(db.enrichment_runtime.?.ownership.renewal_count > 0);
+    try std.testing.expect(db.enrichment_runtime.?.ownership.renewal_count >= 5);
 }
 
 test "db leased enrichment worker backs off while a stale owner holds the lease" {
