@@ -5538,10 +5538,13 @@ typedef struct antfly_metal_debug_dispatch_profile_entry {
     char label[ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_LABEL_BYTES];
 } antfly_metal_debug_dispatch_profile_entry;
 
-static _Thread_local antfly_metal_debug_dispatch_profile_entry
-    antfly_metal_debug_dispatch_profile_active[ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_CAPACITY];
-static _Thread_local antfly_metal_debug_dispatch_profile_entry
-    antfly_metal_debug_dispatch_profile_submitted[ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_CAPACITY];
+// Both tables are allocated by the first frame a thread records. As
+// thread-local arrays they were 1.6 MB of every thread's thread-local block,
+// which the loader instantiates whole for any thread that reads one
+// thread-local of the image, profiling or not. A recording thread keeps its
+// tables until the process exits.
+static _Thread_local antfly_metal_debug_dispatch_profile_entry *antfly_metal_debug_dispatch_profile_active = NULL;
+static _Thread_local antfly_metal_debug_dispatch_profile_entry *antfly_metal_debug_dispatch_profile_submitted = NULL;
 static _Thread_local size_t antfly_metal_debug_dispatch_profile_active_count = 0;
 static _Thread_local size_t antfly_metal_debug_dispatch_profile_submitted_count = 0;
 static _Thread_local __unsafe_unretained id<MTLComputePipelineState>
@@ -5671,7 +5674,18 @@ static uint64_t antfly_metal_debug_dispatch_profile_grid_items(MTLSize grid) {
 static void antfly_metal_debug_dispatch_profile_begin(void) {
     antfly_metal_debug_dispatch_profile_active_count = 0;
     antfly_metal_debug_dispatch_profile_current_pipeline = nil;
-    antfly_metal_debug_dispatch_profile_recording = antfly_metal_debug_dispatch_profile_enabled();
+    bool recording = antfly_metal_debug_dispatch_profile_enabled();
+    if (recording && antfly_metal_debug_dispatch_profile_active == NULL) {
+        antfly_metal_debug_dispatch_profile_entry *tables =
+            calloc(2u * ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_CAPACITY, sizeof(*tables));
+        if (tables == NULL) {
+            recording = false;
+        } else {
+            antfly_metal_debug_dispatch_profile_active = tables;
+            antfly_metal_debug_dispatch_profile_submitted = tables + ANTFLY_METAL_DEBUG_DISPATCH_PROFILE_CAPACITY;
+        }
+    }
+    antfly_metal_debug_dispatch_profile_recording = recording;
 }
 
 static void antfly_metal_debug_dispatch_profile_cancel(void) {
@@ -5893,6 +5907,45 @@ static void antfly_metal_encoder_timing_add(const char *label, uint64_t nanos) {
     entry->nanos = nanos;
 }
 
+// The first start and last end of a frame's sampled intervals, in ticks.
+// An encoder that never reached the GPU leaves its slots holding an earlier
+// frame's samples, and an encoder closed without a dispatch never reaches
+// it. So the frame begins at the earliest interval that noted a dispatch,
+// and an interval that starts before that is stale: counting it would
+// stretch the span, shrink every other interval of the frame and show the
+// time since the earlier frame as a gap at the frame's start. With no
+// dispatch noted anywhere the first valid interval begins the frame.
+static bool antfly_metal_encoder_timing_span(
+    const uint64_t *samples,
+    const bool *dispatched,
+    uint32_t intervals,
+    uint64_t *first_out,
+    uint64_t *last_out
+) {
+    uint64_t first = UINT64_MAX;
+    uint64_t fallback = UINT64_MAX;
+    for (uint32_t index = 0; index < intervals; ++index) {
+        const uint64_t start = samples[2u * index];
+        const uint64_t end = samples[2u * index + 1u];
+        if (start == MTLCounterErrorValue || end == MTLCounterErrorValue || end < start) continue;
+        if (fallback == UINT64_MAX) fallback = start;
+        if (dispatched[index] && start < first) first = start;
+    }
+    if (first == UINT64_MAX) first = fallback;
+    if (first == UINT64_MAX) return false;
+    uint64_t last = 0;
+    for (uint32_t index = 0; index < intervals; ++index) {
+        const uint64_t start = samples[2u * index];
+        const uint64_t end = samples[2u * index + 1u];
+        if (start == MTLCounterErrorValue || end == MTLCounterErrorValue || end < start || start < first) continue;
+        if (end > last) last = end;
+    }
+    if (last <= first) return false;
+    *first_out = first;
+    *last_out = last;
+    return true;
+}
+
 // Resolve the sampled intervals of `cb` once it has completed. Timestamps
 // are converted to nanoseconds by scaling the sampled span to the command
 // buffer's own GPU time, so the untimed remainder covers only the gaps.
@@ -5913,22 +5966,12 @@ static void antfly_metal_encoder_timing_resolve(id<MTLCommandBuffer> cb) {
         if (data == nil || data.length < 2u * used * sizeof(MTLCounterResultTimestamp)) return;
         memcpy(&samples[2u * base], data.bytes, 2u * used * sizeof(MTLCounterResultTimestamp));
     }
-    // An encoder that never reached the GPU leaves its slots holding an
-    // earlier frame's samples. The frame begins at its first sampled encoder,
-    // and an interval that starts before that is stale: counting it would
-    // stretch the span and shrink every other interval of the frame.
+    static bool dispatched[ANTFLY_METAL_ENCODER_TIMING_CAPACITY];
+    for (uint32_t index = 0; index < intervals; ++index) dispatched[index] = antfly_metal_encoder_timing_labels[index][0] != 0;
     uint64_t first = UINT64_MAX;
     uint64_t last = 0;
-    for (uint32_t index = 0; index < intervals; ++index) {
-        const uint64_t start = samples[2u * index].timestamp;
-        const uint64_t end = samples[2u * index + 1u].timestamp;
-        if (start == MTLCounterErrorValue || end == MTLCounterErrorValue || end < start) continue;
-        if (first == UINT64_MAX) first = start;
-        if (start < first) continue;
-        if (end > last) last = end;
-    }
     const double frame_nanos = (cb.GPUEndTime - cb.GPUStartTime) * 1e9;
-    if (first == UINT64_MAX || last <= first || frame_nanos <= 0) return;
+    if (!antfly_metal_encoder_timing_span((const uint64_t *)samples, dispatched, intervals, &first, &last) || frame_nanos <= 0) return;
     const double nanos_per_tick = frame_nanos / (double)(last - first);
     static int gaps = -1;
     if (gaps < 0) gaps = antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_TRACE_ENCODER_TIMING_GAPS")) ? 1 : 0;
@@ -49487,6 +49530,13 @@ int antfly_metal_decode_runtime_prepare_layer_norm_owned_shared(
 
 #ifdef ANTFLY_METAL_TEST_FORCE_HOST_OUTPUT_COPY
 static _Thread_local bool antfly_metal_test_reject_host_output_no_copy = false;
+
+int antfly_metal_test_encoder_timing_span(const uint64_t *samples, const uint8_t *dispatched, uint32_t intervals, uint64_t *span) {
+    bool noted[16];
+    if (intervals > 16u) return -1;
+    for (uint32_t index = 0; index < intervals; ++index) noted[index] = dispatched[index] != 0;
+    return antfly_metal_encoder_timing_span(samples, noted, intervals, &span[0], &span[1]) ? 1 : 0;
+}
 
 void antfly_metal_test_force_host_output_copy(int enabled) {
     antfly_metal_test_reject_host_output_no_copy = enabled != 0;

@@ -35695,6 +35695,26 @@ test "metal native decoderRuntimeApplyLinear iq2_xs matches trivial reference" {
 
 // Linked only by the Metal unit-test build; production has no failure switch.
 extern fn antfly_metal_test_force_host_output_copy(enabled: c_int) void;
+extern fn antfly_metal_test_encoder_timing_span(samples: [*]const u64, dispatched: [*]const u8, intervals: u32, span: *[2]u64) c_int;
+
+test "metal encoder timing begins a frame at its first encoder that dispatched" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    var span: [2]u64 = undefined;
+    // The first encoder closed without a dispatch: its slots still hold an
+    // earlier frame's samples, 9,000 ticks before this frame's first work.
+    const stale_head = [_]u64{ 1_000, 1_300, 10_300, 10_330, 10_900, 12_000 };
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_test_encoder_timing_span(&stale_head, &[_]u8{ 0, 1, 1 }, 3, &span));
+    try std.testing.expectEqual([2]u64{ 10_300, 12_000 }, span);
+    // An undispatched encoder inside the frame still extends it.
+    const inside = [_]u64{ 10_300, 10_330, 10_900, 12_000, 12_000, 12_500 };
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_test_encoder_timing_span(&inside, &[_]u8{ 1, 1, 0 }, 3, &span));
+    try std.testing.expectEqual([2]u64{ 10_300, 12_500 }, span);
+    // No dispatch noted anywhere: the first valid interval begins the frame.
+    try std.testing.expectEqual(@as(c_int, 1), antfly_metal_test_encoder_timing_span(&stale_head, &[_]u8{ 0, 0, 0 }, 3, &span));
+    try std.testing.expectEqual([2]u64{ 1_000, 12_000 }, span);
+    const inverted = [_]u64{ 500, 400 };
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_test_encoder_timing_span(&inverted, &[_]u8{1}, 1, &span));
+}
 
 test "metal native attention residual tl1 host ABI copies fallback output buffer" {
     try testAttentionResidualHostCopyback(false);

@@ -148,7 +148,7 @@ static uint64_t antfly_buffer_trace_min_bytes(void);
     pthread_mutex_unlock(&antfly_buffer_root_mutex);
     const uint64_t trace_min = antfly_buffer_trace_min_bytes();
     if (trace_min != 0 && !alias && bytes >= trace_min) {
-        fprintf(stderr, "metal_buffer_free: mb=%.1f purpose=%s owned_live_mb=%.1f\n", (double)bytes / 1048576.0,
+        fprintf(stderr, "metal_buffer_free: mb=%.2f purpose=%s owned_live_mb=%.1f\n", (double)bytes / 1048576.0,
             antfly_buffer_purpose_names[purpose],
             (double)atomic_load_explicit(&antfly_buffer_memory[ANTFLY_BUFFER_OWNED_LIVE], memory_order_relaxed) / 1048576.0);
     }
@@ -164,7 +164,7 @@ static id<MTLBuffer> antfly_observe_metal_buffer(id<MTLBuffer> __attribute__((ns
     return antfly_observe_metal_buffer_purpose(buffer, kind, ANTFLY_PURPOSE_UNCLASSIFIED);
 }
 // ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB=<n> prints every owned buffer of at
-// least n MiB as it is created (its allocated size, storage mode, purpose and
+// least n MiB (a fraction is accepted: 0.0625 is 64 KiB) as it is created (its allocated size, storage mode, purpose and
 // the owned total after it) and again as it is destroyed, so the buffers a
 // process still holds are the lines without a match. A graph plan slot also
 // prints its index when it is allocated or grown. No-copy aliases of mapped
@@ -174,8 +174,8 @@ static uint64_t antfly_buffer_trace_min_bytes(void) {
     uint64_t value = atomic_load_explicit(&cached, memory_order_relaxed);
     if (value == UINT64_MAX) {
         const char *raw = getenv("ANTFLY_METAL_TRACE_BUFFER_ALLOC_MIN_MB");
-        const long parsed = raw != NULL && raw[0] != '\0' ? strtol(raw, NULL, 10) : 0;
-        value = parsed > 0 ? (uint64_t)parsed * 1024u * 1024u : 0;
+        const double parsed = raw != NULL && raw[0] != '\0' ? strtod(raw, NULL) : 0;
+        value = parsed > 0 ? (uint64_t)(parsed * 1048576.0) : 0;
         atomic_store_explicit(&cached, value, memory_order_relaxed);
     }
     return value;
@@ -212,7 +212,7 @@ static id<MTLBuffer> antfly_observe_metal_buffer_purpose(id<MTLBuffer> __attribu
     pthread_mutex_unlock(&antfly_buffer_root_mutex);
     const uint64_t trace_min = antfly_buffer_trace_min_bytes();
     if (trace_min != 0 && !owner->alias && owner->bytes >= trace_min) {
-        fprintf(stderr, "metal_buffer_alloc: mb=%.1f storage=%s purpose=%s initialized=%d owned_live_mb=%.1f\n",
+        fprintf(stderr, "metal_buffer_alloc: mb=%.2f storage=%s purpose=%s initialized=%d owned_live_mb=%.1f\n",
             (double)owner->bytes / 1048576.0,
             buffer.storageMode == MTLStorageModePrivate ? "private" : "shared",
             antfly_buffer_purpose_names[owner->purpose], kind == ANTFLY_BUFFER_INITIALIZED ? 1 : 0,
