@@ -38,6 +38,11 @@ import pytest
 import requests
 from conftest import DEFAULT_ANTFLY_BIN, StandaloneAntflyServer, resolve_binary_path
 from helpers import start_http_server, wait_until
+from replication_coverage import assert_distributed_rejection
+from test_backup_restore import _replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
 
 MODEL = "shared/embedder"
 DIMENSIONS = 4
@@ -606,3 +611,102 @@ def test_default_inference_api_key_reaches_remote_tasks_only_at_default_endpoint
             srv.shutdown()
             srv.server_close()
             thread.join(timeout=5)
+
+
+@pytest.fixture
+def distributed_inference_config(tmp_path, shared_inference):
+    return json.loads(_write_config(tmp_path, shared_inference.api_url).read_text())
+
+
+@_replication_backends(inference_config_fixture="distributed_inference_config")
+def test_distributed_inference_connection(
+    three_by_three_backup_cluster, shared_inference
+):
+    cluster = three_by_three_backup_cluster
+    connection = "cloudaf-antfly-inference"
+    for index in (0, 1):
+        if index:
+            cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[index] + "/connections"
+        listing = requests.get(base, timeout=15)
+        listing.raise_for_status()
+        assert API_KEY not in listing.text
+        assert connection in {row["id"] for row in listing.json()["connections"]}
+        result = requests.post(
+            f"{base}/{connection}/inference/embed",
+            json={"model": MODEL, "input": ["first", "second"]},
+            timeout=15,
+        )
+        assert result.status_code == 200, result.text
+        assert [row["embedding"] for row in result.json()["data"]] == [
+            [0.5, 0.25, 0.125, 0.0625]
+        ] * 2
+        for method, suffix in (
+            ("GET", "chatgpt/accounts"),
+            ("GET", "chatgpt/attempts/absent"),
+            ("GET", "absent/chatgpt/models"),
+            ("POST", "chatgpt/authorize"),
+            ("POST", "absent/chatgpt/disconnect"),
+        ):
+            denied = requests.request(method, f"{base}/{suffix}", timeout=15)
+            assert_distributed_rejection(denied, 403, {"error_code": "ChatGPTDisabled"})
+    assert shared_inference.embed_authorizations() == [f"Bearer {API_KEY}"] * 2
+
+
+@_replication_backends(
+    inference_config_fixture="distributed_inference_config",
+    native_secret_key=SECRET_KEY,
+    metadata_auth_enabled=False,
+)
+def test_distributed_inference_secret_recovery(
+    three_by_three_backup_cluster, shared_inference
+):
+    cluster = three_by_three_backup_cluster
+    admin = cluster.metadata_admin_urls[0] + "/db/v1/secrets/" + SECRET_KEY
+    updated = requests.put(admin, json={"value": ROTATED_API_KEY}, timeout=15)
+    assert updated.status_code == 200, updated.text
+    assert ROTATED_API_KEY not in updated.text
+    revision = updated.json()["revision"]
+    cluster.restart_cold_majority(metadata=True)
+
+    def read_secrets():
+        # The cold listeners can be ready before the catalog quorum is.
+        response = requests.get(cluster.data_api_urls[1] + "/secrets", timeout=5)
+        if response.status_code == 503:
+            return None
+        response.raise_for_status()
+        return response
+
+    listing = wait_until(read_secrets, timeout_s=30)
+    assert listing is not None, cluster.debug_logs()
+    assert ROTATED_API_KEY not in listing.text
+    entry = next(row for row in listing.json()["secrets"] if row["key"] == SECRET_KEY)
+    assert entry["revision"] == revision and entry["source"] == "native"
+    assert "value" not in entry
+    for index, value in enumerate((ROTATED_API_KEY, API_KEY)):
+        if index:
+            removed = requests.delete(
+                cluster.metadata_admin_urls[1] + "/db/v1/secrets/" + SECRET_KEY,
+                timeout=15,
+            )
+            assert removed.status_code == 204, removed.text
+            cluster.restart_cold_majority(metadata=True)
+            # Check the deletion through the recovered quorum before issuing
+            # the single provider request, as for the initial rotation.
+            recovered = wait_until(read_secrets, timeout_s=30)
+            assert recovered is not None, cluster.debug_logs()
+            assert ROTATED_API_KEY not in recovered.text
+            assert API_KEY not in recovered.text
+            assert not any(
+                row["key"] == SECRET_KEY and row.get("source") == "native"
+                for row in recovered.json()["secrets"]
+            )
+        shared_inference.rotate(value)
+        result = requests.post(
+            cluster.data_api_urls[index]
+            + "/connections/cloudaf-antfly-inference/inference/embed",
+            json={"model": MODEL, "input": ["after recovery"]},
+            timeout=15,
+        )
+        assert result.status_code == 200, result.text
+        assert shared_inference.embed_authorizations() == [f"Bearer {value}"]

@@ -21,14 +21,21 @@ from uuid import uuid4
 
 import pytest
 import requests
+from helpers import read_committed_document, wait_until
+from test_backup_restore import both_replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
 
 # Server ownership is dynamic/direct, outside static fixture inference.
 pytestmark = pytest.mark.e2e_resource("antfly_process")
 
 
-def _entity_progress(api, table, key):
+def _entity_progress(api, table, key, *, prefix=""):
     """Observe each consumer through the bounded, revision-fenced public API."""
-    initial_path = f"/tables/{table}/entities/{quote(key, safe='')}/progress?limit=1"
+    initial_path = (
+        f"{prefix}/tables/{table}/entities/{quote(key, safe='')}/progress?limit=1"
+    )
     path = initial_path
     deadline = time.monotonic() + 10.0
     results = []
@@ -111,12 +118,23 @@ def test_entity_progress_discards_partial_snapshot_on_catalog_change(monkeypatch
 
 
 def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
-    api = stateful_api
-    suffix = uuid4().hex[:8]
-    destination = f"curation_entities_{suffix}"
-    sources = [f"curation_notes_{suffix}", f"curation_memory_{suffix}"]
-    api.create_table(destination)
-    graph = {
+    _assert_entity_curation(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_entity_curation_survives_cold_majorities(
+    three_by_three_backup_cluster, replicated_api
+):
+    try:
+        _assert_entity_curation(replicated_api, cluster=three_by_three_backup_cluster)
+    except (AssertionError, requests.RequestException) as exc:
+        raise AssertionError(
+            f"{exc}\n{three_by_three_backup_cluster.debug_logs()}"
+        ) from exc
+
+
+def _concept_graph(destination):
+    return {
         "type": "graph",
         "source": {
             "artifact": "kg",
@@ -141,14 +159,90 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
             }
         ],
     }
+
+
+@both_replication_backends
+def test_distributed_resolver_local_policy_survives_cold_majorities(
+    three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    api = replicated_api
+    suffix = uuid4().hex[:8]
+    destination = f"local_entities_{suffix}"
+    api.create_table(destination)
+    prefixes = ("", "/databases/default/namespaces/public")
+    sources = [f"local_notes_{i}_{suffix}" for i in range(2)]
+    wait = {"timeout_ms": 5000}
+    alpha = {"text": "Alpha", "label": "concept"}
+    noise = {"text": "Noise", "label": "concept"}
+    for source, prefix in zip(sources, prefixes, strict=True):
+        api.create_table(source, indexes={"knowledge": _concept_graph(destination)})
+        path = f"{prefix}/tables/{source}/resolvers/concepts"
+        redirect = api.post(
+            path + "/redirects",
+            {
+                "from": "concept/alpha",
+                "to": "concept/beta",
+                "expected_revision": 0,
+                "wait": wait,
+            },
+        )
+        assert redirect["changed"] and redirect["revision"] == 1, redirect
+        suppress = {"keys": ["concept/noise"], "expected_revision": 1, "wait": wait}
+        result = api.post(path + "/suppressions", suppress)
+        assert result["changed"] and result["revision"] == 2, result
+
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+    api = type(api)(api.s, cluster.data_api_urls[1], None)
+    for source, prefix in zip(sources, reversed(prefixes), strict=True):
+        path = f"{prefix}/tables/{source}/resolvers/concepts"
+        assert api.post(path + ":render", alpha)["key"] == "concept/beta"
+        assert api.post(path + ":render", noise)["suppressed"]
+        preview = api.post(
+            path + ":resolve",
+            {"extraction": {"entities": [{"id": "a", **alpha}]}},
+        )
+        assert preview["resolution"]["entities"][0]["doc_ref"]["key"] == "concept/beta"
+        for revision, (kind, key) in enumerate(
+            (("redirects", "concept/alpha"), ("suppressions", "concept/noise")), start=2
+        ):
+            url = f"{path}/{kind}/{quote(key, safe='')}"
+            stale = api._request("DELETE", url, {"expected_revision": revision - 1})
+            assert stale.status_code == 409, stale.text
+            deleted = api._request(
+                "DELETE", url, {"expected_revision": revision, "wait": wait}
+            )
+            deleted.raise_for_status()
+            assert deleted.json()["revision"] == revision + 1, deleted.text
+        assert api.post(path + ":render", alpha)["key"] == "concept/alpha"
+        assert not api.post(path + ":render", noise)["suppressed"]
+        api._request(
+            "DELETE", f"{prefix}/tables/{source}/indexes/knowledge"
+        ).raise_for_status()
+        removed = api._request("DELETE", path)
+        removed.raise_for_status()
+        assert removed.json()["changed"], removed.text
+
+
+def _assert_entity_curation(api, *, cluster=None):
+    suffix = uuid4().hex[:8]
+    destination = f"curation_entities_{suffix}"
+    sources = [f"curation_notes_{suffix}", f"curation_memory_{suffix}"]
+    api.create_table(destination)
+    graph = _concept_graph(destination)
     for source in sources:
         api.create_table(source, indexes={"knowledge": graph})
     # Generated query adapters must reach the shared pagination/filter parser
     # through both table aliases, without changing resolver policy revisions.
     proposals = f"/tables/{destination}/curation/proposals"
+    scope = "/databases/default/namespaces/public"
     proposed = {
-        api.post(proposals, {"action": "suppress", "key": key})["id"]
-        for key in ("concept/proposed-one", "concept/proposed-two")
+        api.post(prefix + proposals, {"action": "suppress", "key": key})["id"]
+        for prefix, key in (
+            ("", "concept/proposed-one"),
+            (scope, "concept/proposed-two"),
+        )
     }
     for path in (proposals, f"/databases/default/namespaces/public{proposals}"):
         query = "?state=open&action=suppress&limit=1"
@@ -164,12 +258,40 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
     # Main also checks a single open proposal later in this flow. Close these
     # pagination fixtures so both checks own their expected proposal set.
     for proposal_id in proposed:
-        api.post(f"{proposals}/{proposal_id}:reject", {})
+        rejected = api.post(f"{scope}{proposals}/{proposal_id}:reject", {})
+        assert rejected["changed"] and rejected["proposal"]["state"] == "rejected"
+        replay = api.post(f"{proposals}/{proposal_id}:reject", {})
+        assert not replay["changed"] and replay["proposal"] == rejected["proposal"]
     key = quote("concept/alpha", safe="")
     entity = f"/tables/{destination}/entities/{key}"
-    wait = {"timeout_ms": 5000}
-    merged = api.post(entity + ":merge", {"into": "concept/beta", "wait": wait})
-    assert merged["complete"] and merged["applied"], merged
+
+    def correct(action, revision, *, subject="concept/alpha", prefix="", **options):
+        target = f"{prefix}/tables/{destination}/entities/{quote(subject, safe='')}"
+        response = api._request(
+            "POST", f"{target}:{action}", {"wait": {"timeout_ms": 5000}, **options}
+        )
+        response.raise_for_status()
+        result = response.json()
+        assert result["complete"], result
+        assert [ns["revision"] for ns in result["namespaces"]] == [revision], result
+        if cluster is None or result["applied"]:
+            assert result["applied"] and response.status_code == 200, result
+            return result
+
+        # A 202 acknowledges the correction. Observe all consumers of this
+        # revision through the paginated progress API without resubmitting it.
+        assert response.status_code == 202 and result["progress_url"], result
+        deadline = time.monotonic() + 30
+        while True:
+            progress = _entity_progress(api, destination, subject)
+            assert len(progress) == len(sources), progress
+            assert all(row["revision"] == revision for row in progress), progress
+            if all(row["applied"] for row in progress):
+                return result
+            assert time.monotonic() < deadline, f"{action} stalled: {progress!r}"
+            time.sleep(0.25)
+
+    merged = correct("merge", 1, into="concept/beta")
     # Destination-owned policy is metadata, never an index or public config.
     assert "_resolver_namespaces" not in str(api.get_table(destination))
     assert "_resolver_namespaces" not in str(api.get(f"/tables/{destination}/indexes"))
@@ -184,10 +306,8 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
     for source in sources:
         rendered = api.post(f"/tables/{source}/resolvers/concepts:render", mention)
         assert rendered["key"] == "concept/beta"
-    undone = api.post(entity + ":unmerge", {"pin_distinct": True, "wait": wait})
-    assert undone["complete"] and undone["applied"], undone
-    suppressed = api.post(entity + ":suppress", {"wait": wait})
-    assert suppressed["complete"] and suppressed["applied"], suppressed
+    correct("unmerge", 2, pin_distinct=True)
+    suppressed = correct("suppress", 3)
     for source in sources:
         assert api.post(f"/tables/{source}/resolvers/concepts:render", mention)[
             "suppressed"
@@ -202,8 +322,7 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
     redirects = api.get(entity + "/redirects")
     assert redirects["atomicity"] == "namespace"
     assert len(redirects["results"]) == 1
-    restored = api.post(entity + ":unsuppress", {"wait": wait})
-    assert restored["complete"] and restored["applied"], restored
+    correct("unsuppress", 4)
     for source in sources:
         resolver = f"/tables/{source}/resolvers/concepts"
         state = api.get(resolver)
@@ -226,36 +345,123 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
         "POST", resolver + "/redirects", {"from": "concept/zeta", "to": "concept/eta"}
     )
     assert rejected.status_code == 409, rejected.text
-    zeta = f"/tables/{destination}/entities/" + quote("concept/zeta", safe="")
-    api.post(zeta + ":merge", {"into": "concept/eta", "wait": wait})
-    decision = api.post(zeta + ":unmerge", {"pin_distinct": True, "wait": wait})
+    correct("merge", 5, subject="concept/zeta", into="concept/eta")
+    decision = correct("unmerge", 6, subject="concept/zeta", pin_distinct=True)
     assert decision["changed"], decision
     assert api.get(resolver + "/redirects")["redirects"] == []
 
     proposals = f"/tables/{destination}/curation/proposals"
+    authorization = f"/tables/{sources[0]}/destination-authorization"
+    authorized = api._request("POST", authorization)
+    authorized.raise_for_status()
+    assert authorized.json() == {"table": sources[0], "status": "authorized"}
     proposed = api.post(proposals, {"action": "suppress", "key": "concept/alpha"})
+    if cluster is not None:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        api = type(api)(api.s, cluster.data_api_urls[1], None)
+
+    repeated = api._request("POST", authorization)
+    repeated.raise_for_status()
+    assert repeated.json() == authorized.json()
+
+    def recovered_reviews(path):
+        # Catalog reads can recover before the data group assigns its worker.
+        response = api._request("GET", path + "/reviews?limit=1")
+        if response.status_code == 503:
+            assert response.json()["retryable"] is True, response.text
+            return None
+        response.raise_for_status()
+        return response.json()
+
     for prefix in ("", "/databases/default/namespaces/public"):
         route = prefix + proposals
         page = api.get(route + "?state=open&action=suppress&limit=1")
         assert [item["id"] for item in page["proposals"]] == [proposed["id"]]
+        assert api.get(f"{route}/{proposed['id']}") == proposed
+        assert "_resolver_namespaces" not in str(
+            api.get(f"{prefix}/tables/{destination}/indexes")
+        )
+        progress = _entity_progress(api, destination, "concept/alpha", prefix=prefix)
+        assert len(progress) == len(sources)
+        assert all(row["revision"] == 6 for row in progress), progress
+        recovered = api.get(prefix + entity + "/redirects")["results"]
+        assert len(recovered) == 1 and recovered[0]["revision"] == 6, recovered
+        assert recovered[0]["canonical_key"] == "concept/alpha"
+        listing = api.get(f"{prefix}/tables/{sources[0]}/resolvers")["resolvers"]
+        assert len(listing) == 1 and listing[0]["revision"] == 6, listing
+        assert api.get(prefix + resolver + "/suppressions")["revision"] == 6
+        reviews = wait_until(
+            lambda path=prefix + resolver: recovered_reviews(path),
+            timeout_s=30,
+            interval_s=0.25,
+        )
+        assert reviews is not None and reviews["reviews"] == [], reviews
+        assert api.get(prefix + resolver + "/redirects")["redirects"] == []
         assert api.get(route + "?state=accepted&limit=1")["proposals"] == []
         invalid = api._request("GET", route + "?limit=0")
         assert invalid.status_code == 400, invalid.text
+
+    # Repeat the same decision through the other table address.
+    # The decision and its namespace revision must advance together exactly once.
+    decision_path = f"{proposals}/{proposed['id']}"
+    scoped = "/databases/default/namespaces/public"
+    accepted = api.post(scoped + decision_path + ":accept", {})
+    assert accepted["changed"] and accepted["proposal"]["state"] == "accepted"
+    replayed = api.post(decision_path + ":accept", {})
+    assert not replayed["changed"] and replayed["proposal"] == accepted["proposal"]
+    rejected = api._request("POST", scoped + decision_path + ":reject", {})
+    assert rejected.status_code == 409, rejected.text
+    assert api.get(decision_path) == accepted["proposal"]
+    for source in sources:
+        path = f"{scoped}/tables/{source}/resolvers/concepts"
+        assert api.get(path)["revision"] == 7
+        assert api.post(path + ":render", mention)["suppressed"]
+
+    # Exercise the recovered namespace through its qualified address and
+    # verify the same revision and effective policy via the short address.
+    correct("unsuppress", 8, prefix=scope)
+    correct("merge", 9, subject="concept/gamma", into="concept/delta", prefix=scope)
+    correct("unmerge", 10, subject="concept/gamma", prefix=scope)
+    correct("distinct", 11, subject="concept/gamma", into="concept/delta", prefix=scope)
+    correct("distinct", 12, subject="concept/epsilon", into="concept/theta")
+    correct("suppress", 13, prefix=scope)
+    for source in sources:
+        path = f"/tables/{source}/resolvers/concepts"
+        assert api.get(path)["revision"] == 13
+        assert api.post(path + ":render", mention)["suppressed"]
 
 
 @pytest.mark.parametrize("raft", [False, True], ids=["standalone", "raft"])
 @pytest.mark.parametrize("promote", [False, True], ids=["resolution", "promotion"])
 def test_curator_review_decisions_survive_restart(request, monkeypatch, raft, promote):
+    if raft:
+        monkeypatch.setenv("ANTFLY_E2E_STATEFUL_RAFT", "1")
+    _assert_review_decisions(request.getfixturevalue("stateful_api"), promote)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("promote", [False, True], ids=["resolution", "promotion"])
+def test_distributed_curator_review_decisions_survive_restart(
+    three_by_three_backup_cluster, replicated_api, promote
+):
+    _assert_review_decisions(
+        replicated_api, promote, cluster=three_by_three_backup_cluster
+    )
+
+
+def _assert_review_decisions(api, promote, *, cluster=None):
     import json
 
     from helpers import wait_until
 
-    if raft:
-        monkeypatch.setenv("ANTFLY_E2E_STATEFUL_RAFT", "1")
-    api = request.getfixturevalue("stateful_api")
+    logs = cluster.debug_logs if cluster is not None else api.debug_logs
     suffix = uuid4().hex[:8]
     destination, source = f"review_entities_{suffix}", f"review_sources_{suffix}"
     api.create_table(destination)
+    read_committed_document(
+        api, f"/tables/{destination}/documents/concept%2Falpha", 404
+    )
     api.batch_write(
         destination,
         inserts={
@@ -304,14 +510,16 @@ def test_curator_review_decisions_survive_restart(request, monkeypatch, raft, pr
         },
     )
     resolver = f"/tables/{source}/resolvers/concepts"
-    assert wait_until(
-        lambda: all(
+    read_committed_document(api, f"/tables/{source}/documents/doc-0", 404)
+
+    def resolver_ready():
+        shards = api.get(resolver)["progress"]["shards"]
+        return bool(shards) and all(
             row["available"] and row["fresh"] and row["config_generation"] >= 1
-            for row in api.get(resolver)["progress"]["shards"]
-        ),
-        timeout_s=30,
-        interval_s=0.1,
-    ), api.get(resolver)
+            for row in shards
+        )
+
+    assert wait_until(resolver_ready, timeout_s=30, interval_s=0.1), api.get(resolver)
 
     def all_reviews():
         items = []
@@ -351,12 +559,13 @@ def test_curator_review_decisions_survive_restart(request, monkeypatch, raft, pr
             reviews[:] = all_reviews()
             return bool(reviews)
 
-        assert wait_until(pending_review, timeout_s=30, interval_s=0.1), (
-            api.debug_logs()[-16000:]
-        )
+        assert wait_until(pending_review, timeout_s=30, interval_s=0.1), logs()[-16000:]
         review_id = quote(reviews[0]["id"], safe="")
         accepted = api.post(
-            resolver + "/reviews/" + review_id,
+            ("/databases/default/namespaces/public" if index == 1 else "")
+            + resolver
+            + "/reviews/"
+            + review_id,
             {"decision": "suppressed", "wait": {"timeout_ms": 5000}},
         )
         assert accepted["replay_sequence_kind"] == "source_journal", accepted
@@ -382,12 +591,30 @@ def test_curator_review_decisions_survive_restart(request, monkeypatch, raft, pr
 
         assert accepted["applied"] or wait_until(
             decision_applied, timeout_s=30, interval_s=0.1
-        ), (
-            json.dumps({"accepted": accepted, "resolver": api.get(resolver)})
-            + api.debug_logs()[-16000:]
-        )
+        ), json.dumps({"accepted": accepted, "resolver": api.get(resolver)}) + logs()
         assert all_reviews() == []
-    api.restart_server()
+    if cluster is None:
+        api.restart_server()
+    else:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        api = type(api)(api.s, cluster.data_api_urls[1], None)
+
+        # A cold quorum may have no elected leader or assigned worker yet.
+        # Retry only the observation, never the decision or an incorrect value.
+        def recovered_reviews():
+            try:
+                return all_reviews()
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code != 503:
+                    raise
+                return None
+
+        recovered = wait_until(
+            recovered_reviews, timeout_s=40, ready_when=lambda value: value is not None
+        )
+        assert recovered == [], (recovered, logs()[-16000:])
+        return
     assert all_reviews() == []
 
 
@@ -808,7 +1035,20 @@ def test_runtime_entity_curation_preserves_future_promotion(
 
 
 def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
-    api = stateful_api
+    _assert_retired_resolver(stateful_api)
+
+
+@both_replication_backends
+@pytest.mark.parametrize("scoped", [False, True])
+def test_distributed_retired_resolver_requires_explicit_namespace_migration(
+    three_by_three_backup_cluster, replicated_api, scoped
+):
+    _assert_retired_resolver(
+        replicated_api, cluster=three_by_three_backup_cluster, scoped=scoped
+    )
+
+
+def _assert_retired_resolver(api, *, cluster=None, scoped=False):
     suffix = uuid4().hex[:8]
     destination = f"namespace_entities_{suffix}"
     source = f"namespace_docs_{suffix}"
@@ -853,30 +1093,95 @@ def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
             }
         ],
     }
+    if cluster is not None:
+        read_committed_document(api, f"/tables/{source}/documents/note", 404)
     api.post(f"/tables/{source}/batch", {"inserts": {"note": {"kg": extraction}}})
 
+    gateways = (
+        [api]
+        if cluster is None
+        else [type(api)(api.s, url, None) for url in cluster.data_api_urls]
+    )
+
     def wait_for_graph(prefix):
+        traversal = {
+            "index": "knowledge",
+            "traverse": {
+                "start": {"keys": ["note"]},
+                "direction": "out",
+                "max_depth": 1,
+            },
+        }
+        expected = {
+            prefix + "/juniper",
+            ("entity" if prefix == "entity" else "product") + "/ledger",
+        }
+        observations = {}
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            status = api.get(path)["status"]
-            if status["total_edges"] == 3 and not status["rebuilding"]:
-                traversal = {
-                    "index": "knowledge",
-                    "traverse": {
-                        "start": {"keys": ["note"]},
-                        "direction": "out",
-                        "max_depth": 1,
-                    },
+            for index, gateway in enumerate(gateways):
+                # An observing gateway can still have the catalog cut between
+                # DELETE and POST. Only poll reads during propagation.
+                try:
+                    detail = gateway._request("GET", path)
+                except (requests.ConnectionError, requests.Timeout) as exc:
+                    if cluster is None:
+                        raise
+                    cluster.assert_processes_alive()
+                    observations[index] = {"detail": str(exc)}
+                    continue
+                if cluster is not None and detail.status_code in (404, 503):
+                    observations[index] = {"detail": detail.status_code}
+                    continue
+                detail.raise_for_status()
+                status = detail.json()["status"]
+                observations[index] = {
+                    key: status.get(key)
+                    for key in (
+                        "total_edges",
+                        "rebuilding",
+                        "readiness_state",
+                        "pending_reasons",
+                        "replay_applied_sequence",
+                        "replay_target_sequence",
+                    )
                 }
-                result = api.post(
-                    f"/tables/{source}/query",
-                    {"limit": 0, "graph_queries": {"n": traversal}},
-                )
-                nodes = result["responses"][0]["graph_results"]["n"]["nodes"]
-                if prefix + "/juniper" in {node["key"] for node in nodes}:
-                    return
+                if (
+                    status["total_edges"] != 3
+                    or status["rebuilding"]
+                    or status["readiness_state"] != "ready"
+                ):
+                    continue
+                try:
+                    reply = gateway._request(
+                        "POST",
+                        f"/tables/{source}/query",
+                        {"limit": 0, "graph_queries": {"n": traversal}},
+                    )
+                except (requests.ConnectionError, requests.Timeout) as exc:
+                    if cluster is None:
+                        raise
+                    cluster.assert_processes_alive()
+                    observations[index]["query"] = str(exc)
+                    continue
+                if cluster is not None and reply.status_code == 503:
+                    observations[index]["query"] = reply.text[:200]
+                    continue
+                if not reply.ok:
+                    logs = cluster.debug_logs() if cluster is not None else ""
+                    pytest.fail(
+                        f"Graph query failed on gateway {index} for {prefix} "
+                        f"({reply.status_code}): {reply.text[:512]}\n{observations}\n{logs}"
+                    )
+                nodes = reply.json()["responses"][0]["graph_results"]["n"]["nodes"]
+                observations[index]["keys"] = {node["key"] for node in nodes}
+            if observations and all(
+                row.get("keys") == expected for row in observations.values()
+            ):
+                return
             time.sleep(0.25)
-        pytest.fail(f"Graph did not converge for {prefix}: {status}")
+        logs = cluster.debug_logs() if cluster is not None else ""
+        pytest.fail(f"Graph did not converge for {prefix}: {observations}\n{logs}")
 
     wait_for_graph("entity")
     api._request("DELETE", path).raise_for_status()
@@ -886,8 +1191,9 @@ def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
     assert conflict.json()["error"] == "resolver_namespace_conflict"
     assert {"name": "entities"} in conflict.json()["resolvers"]
     assert ":namespace" in conflict.json()["message"]
+    scope = "/databases/default/namespaces/public" if scoped else ""
     migration = api.post(
-        f"/tables/{source}/resolvers/entities:namespace",
+        f"{scope}/tables/{source}/resolvers/entities:namespace",
         {
             "table": destination,
             "key_template": resolver["key_template"],
@@ -899,15 +1205,101 @@ def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
     wait_for_graph("company")
 
     artifact = f"/tables/{source}/documents/note/artifacts/resolved"
-    records = api.get(artifact)["resolution"]["entities"]
+
+    def read_resolution(url):
+        def observe():
+            response = api._request("GET", url)
+            if cluster is not None and response.status_code == 503:
+                problem = response.json()
+                if (
+                    problem.get("code") == "storage_read_temporarily_unavailable"
+                    and problem.get("retryable") is True
+                ):
+                    return None
+            assert response.status_code == 200, response.text
+            return response
+
+        response = wait_until(
+            observe, timeout_s=30, ready_when=lambda result: result is not None
+        )
+        assert response is not None, f"Resolution artifact unavailable at {url}"
+        return response.json()["resolution"]["entities"]
+
+    records = read_resolution(artifact)
     assert {item["doc_ref"]["key"] for item in records} == {
         "company/juniper",
         "product/ledger",
     }
     assert all("decision" in item and "confidence" in item for item in records)
-    raw = api.get(artifact + "?detail=raw")
-    assert raw["resolution"]["entities"] == records
-    response = api._request(
-        "POST", f"/tables/{source}/artifacts/resolved/reprocess", {"limit": 10}
+    assert read_resolution(artifact + "?detail=raw") == records
+    # Acceptance alone can hide a per-document failure in the range result.
+    for gateway in gateways:
+        single = gateway._request("POST", f"{artifact}/reprocess", {})
+        assert single.status_code == 202, single.text
+        assert single.json()["reprocess"] == "triggered"
+        if cluster is not None:
+            assert single.json()["accepted_sequence"] > 0, single.text
+        response = gateway._request(
+            "POST", f"/tables/{source}/artifacts/resolved/reprocess", {"limit": 10}
+        )
+        assert response.status_code == 202, (
+            response.text,
+            cluster.debug_logs() if cluster is not None else "",
+        )
+        result = response.json()
+        assert result["scanned"] == result["reprocessed"] == 1, result
+        assert result["failed"] == 0 and not result["failures"], result
+    wait_for_graph("company")
+
+    # Keep the job handle on its coordinating API. That coordinator must
+    # route the actual shard work even when it has no projection worker.
+    coordinator = gateways[-1]
+    jobs = f"/tables/{source}/artifacts/resolved/reprocess-jobs"
+    queued = coordinator.post(jobs, {"limit": 1, "advance": False})
+    assert queued["phase"] == "queued"
+    job = f"{jobs}/{queued['job_id']}"
+    assert coordinator.get(job)["scanned"] == 0
+    completed = coordinator.post(job + "/advance", {})
+    assert completed["phase"] == "succeeded", completed
+    assert completed["reprocessed"] == completed["scanned"] == 1, completed
+    assert completed["failed"] == 0, completed
+    assert coordinator.post(job + "/advance", {}) == completed
+
+    cancelled = coordinator.post(jobs, {"limit": 1, "advance": False})
+    assert cancelled["job_id"] != queued["job_id"]
+    job = f"{jobs}/{cancelled['job_id']}"
+    stopped = coordinator.post(job + "/cancel", {})
+    assert stopped["phase"] == "cancelled" and stopped["scanned"] == 0
+    assert coordinator.post(job + "/advance", {}) == stopped
+    assert coordinator.get(job) == stopped
+
+    api.post(
+        f"/tables/{source}/batch",
+        {
+            "inserts": {f"replay/{key}": {"kg": extraction} for key in "abc"},
+            "sync_level": "full_index",
+        },
     )
-    assert response.status_code == 202, response.text
+    queued = coordinator.post(
+        jobs,
+        {"from_key": "replay/0", "to_key": "replay/z", "limit": 1, "advance": False},
+    )
+    job = f"{jobs}/{queued['job_id']}"
+    for scanned, key in enumerate("abc", 1):
+        deadline = time.monotonic() + 15
+        while True:
+            response = coordinator._request("POST", job + "/advance", {})
+            assert response.status_code == 202, (response.text, coordinator.get(job))
+            page = response.json()
+            if page["scanned"] != scanned - 1:
+                break
+            assert page["phase"] == "queued" and page["pending_shards"] == 1, page
+            assert time.monotonic() < deadline, page
+            time.sleep(0.1)
+        assert page["scanned"] == page["reprocessed"] == scanned, page
+        assert page["failed"] == 0, page
+        if scanned < 3:
+            assert page["phase"] == "queued" and page["pending_shards"] == 1, page
+            assert page["next_key"] == f"replay/{key}", page
+    assert page["phase"] == "succeeded" and page["pending_shards"] == 0, page
+    assert coordinator.post(job + "/advance", {}) == page

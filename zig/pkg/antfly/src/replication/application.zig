@@ -15,7 +15,7 @@
 
 //! Shared application and snapshot contracts for replicated shards.
 const std = @import("std");
-const raft_engine = @import("raft_engine");
+const checkpoint_storage = @import("replication_checkpoint");
 
 pub const ApplyBatch = struct {
     group_id: u64,
@@ -23,11 +23,19 @@ pub const ApplyBatch = struct {
     entries_bytes: []const u8 = &.{},
 };
 
+/// Persisted application frame tags. Keep these independent of protocol
+/// enum ordering, including for configuration records retained for replay.
+pub const EntryKind = enum(u8) {
+    normal = 0,
+    conf_change = 1,
+    conf_change_v2 = 2,
+};
+
 pub const DecodedCommittedEntry = struct {
     term: u64,
     index: u64,
-    entry_type: @import("raft_engine").core.types.EntryType,
-    data: []const u8,
+    entry_type: EntryKind = .normal,
+    data: []const u8 = &.{},
 };
 
 pub const SnapshotBuilder = struct {
@@ -40,7 +48,7 @@ pub const SnapshotBuilder = struct {
             ptr: *anyopaque,
             group_id: u64,
             applied_index: u64,
-        ) anyerror!?raft_engine.runtime.storage_iface.SnapshotSource = null,
+        ) anyerror!?checkpoint_storage.Pin = null,
         install_snapshot: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -67,7 +75,7 @@ pub const SnapshotBuilder = struct {
         self: SnapshotBuilder,
         group_id: u64,
         applied_index: u64,
-    ) !?raft_engine.runtime.storage_iface.SnapshotSource {
+    ) !?checkpoint_storage.Pin {
         const prepare = self.vtable.prepare_snapshot orelse return null;
         return try prepare(self.ptr, group_id, applied_index);
     }
@@ -99,19 +107,62 @@ pub const SnapshotBuilder = struct {
     }
 };
 
-pub fn encodeCommittedEntries(alloc: std.mem.Allocator, entries: []const @import("raft_engine").core.Entry) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
+pub fn encodeCommittedEntries(alloc: std.mem.Allocator, entries: []const DecodedCommittedEntry) ![]u8 {
+    return encodeBatch(DecodedCommittedEntry, alloc, entries, asEntry);
+}
 
-    try appendInt(alloc, &out, u32, @intCast(entries.len));
-    for (entries) |entry| {
-        try appendInt(alloc, &out, u64, entry.term);
-        try appendInt(alloc, &out, u64, entry.index);
-        try out.append(alloc, @backingInt(entry.entry_type));
-        try appendInt(alloc, &out, u32, @intCast(entry.data.len));
-        try out.appendSlice(alloc, entry.data);
+fn asEntry(entry: DecodedCommittedEntry) DecodedCommittedEntry {
+    return entry;
+}
+
+/// Adapters project borrowed entries without allocating an intermediate
+/// array. The projection must be pure, as sizing precedes encoding.
+pub fn encodeBatch(
+    comptime T: type,
+    alloc: std.mem.Allocator,
+    entries: []const T,
+    comptime project: fn (T) DecodedCommittedEntry,
+) ![]u8 {
+    const count = std.math.cast(u32, entries.len) orelse return error.InvalidCommittedEntriesEncoding;
+    var size: usize = 4;
+    for (entries) |source| {
+        const len = project(source).data.len;
+        if (len > std.math.maxInt(u32)) return error.InvalidCommittedEntriesEncoding;
+        size = try std.math.add(usize, size, entry_header_len);
+        size = try std.math.add(usize, size, len);
     }
-    return try out.toOwnedSlice(alloc);
+    const out = try alloc.alloc(u8, size);
+    std.mem.writeInt(u32, out[0..4], count, .little);
+    var pos: usize = 4;
+    for (entries) |source| {
+        const entry = project(source);
+        writeEntryHeader(out[pos..][0..entry_header_len], entry.term, entry.index, @backingInt(entry.entry_type), @intCast(entry.data.len));
+        pos += entry_header_len;
+        @memcpy(out[pos..][0..entry.data.len], entry.data);
+        pos += entry.data.len;
+    }
+    return out;
+}
+
+const entry_header_len = 21;
+
+/// Build the existing application batch envelope for one command. Callers
+/// supply an ordered position; the apply store only sees the frame bytes.
+pub fn encodeSingleCommand(alloc: std.mem.Allocator, epoch: u64, index: u64, data: []const u8) ![]u8 {
+    const len = std.math.cast(u32, data.len) orelse return error.InvalidCommittedEntriesEncoding;
+    const payload_offset = 4 + entry_header_len;
+    const out = try alloc.alloc(u8, try std.math.add(usize, payload_offset, data.len));
+    std.mem.writeInt(u32, out[0..4], 1, .little);
+    writeEntryHeader(out[4..payload_offset], epoch, index, @backingInt(EntryKind.normal), len);
+    @memcpy(out[payload_offset..], data);
+    return out;
+}
+
+fn writeEntryHeader(header: *[entry_header_len]u8, epoch: u64, index: u64, kind: u8, len: u32) void {
+    std.mem.writeInt(u64, header[0..8], epoch, .little);
+    std.mem.writeInt(u64, header[8..16], index, .little);
+    header[16] = kind;
+    std.mem.writeInt(u32, header[17..21], len, .little);
 }
 
 pub fn decodeCommittedEntries(alloc: std.mem.Allocator, encoded: []const u8) ![]DecodedCommittedEntry {
@@ -120,8 +171,7 @@ pub fn decodeCommittedEntries(alloc: std.mem.Allocator, encoded: []const u8) ![]
     var pos: usize = 0;
     const entry_count = try readInt(encoded, &pos, u32);
     const remaining = encoded.len - pos;
-    const min_entry_bytes = (@sizeOf(u64) * 2) + 1 + @sizeOf(u32);
-    if (entry_count > 0 and remaining / min_entry_bytes < entry_count) {
+    if (entry_count > 0 and remaining / entry_header_len < entry_count) {
         return error.InvalidCommittedEntriesEncoding;
     }
     const decoded = try alloc.alloc(DecodedCommittedEntry, entry_count);
@@ -131,10 +181,10 @@ pub fn decodeCommittedEntries(alloc: std.mem.Allocator, encoded: []const u8) ![]
         const term = try readInt(encoded, &pos, u64);
         const index = try readInt(encoded, &pos, u64);
         if (pos >= encoded.len) return error.InvalidCommittedEntriesEncoding;
-        const entry_type: @import("raft_engine").core.types.EntryType = @fromBackingInt(@intCast(encoded[pos]));
+        const entry_type = std.enums.fromInt(EntryKind, encoded[pos]) orelse return error.InvalidCommittedEntriesEncoding;
         pos += 1;
         const data_len = try readInt(encoded, &pos, u32);
-        if (pos + data_len > encoded.len) return error.InvalidCommittedEntriesEncoding;
+        if (data_len > encoded.len - pos) return error.InvalidCommittedEntriesEncoding;
         entry.* = .{
             .term = term,
             .index = index,
@@ -148,16 +198,50 @@ pub fn decodeCommittedEntries(alloc: std.mem.Allocator, encoded: []const u8) ![]
     return decoded;
 }
 
-fn appendInt(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), comptime T: type, value: T) !void {
-    var bytes: [@sizeOf(T)]u8 = undefined;
-    std.mem.writeInt(T, &bytes, value, .little);
-    try out.appendSlice(alloc, &bytes);
-}
-
 fn readInt(encoded: []const u8, pos: *usize, comptime T: type) !T {
-    if (pos.* + @sizeOf(T) > encoded.len) return error.InvalidCommittedEntriesEncoding;
+    if (@sizeOf(T) > encoded.len - pos.*) return error.InvalidCommittedEntriesEncoding;
     const bytes: *const [@sizeOf(T)]u8 = @ptrCast(encoded[pos.* .. pos.* + @sizeOf(T)]);
     const value = std.mem.readInt(T, bytes, .little);
     pos.* += @sizeOf(T);
     return value;
+}
+
+test "single committed commands preserve the Ready batch frame" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "alpha\x00\xff", "" }) |data| {
+        const expected = try encodeCommittedEntries(alloc, &.{.{ .term = 2, .index = 7, .data = data }});
+        defer alloc.free(expected);
+        const single = try encodeSingleCommand(alloc, 2, 7, data);
+        defer alloc.free(single);
+        try std.testing.expectEqualSlices(u8, expected, single);
+        const decoded = try decodeCommittedEntries(alloc, single);
+        defer alloc.free(decoded);
+        try std.testing.expectEqual(@as(usize, 1), decoded.len);
+        try std.testing.expectEqual(@as(u64, 2), decoded[0].term);
+        try std.testing.expectEqual(@as(u64, 7), decoded[0].index);
+        try std.testing.expectEqual(.normal, decoded[0].entry_type);
+        try std.testing.expectEqualSlices(u8, data, decoded[0].data);
+    }
+}
+
+test "committed frames reject unknown entry kinds and truncated payloads" {
+    const alloc = std.testing.allocator;
+    const frame = try encodeSingleCommand(alloc, 1, 2, "row");
+    defer alloc.free(frame);
+    for (0..frame.len) |length| {
+        try std.testing.expectError(error.InvalidCommittedEntriesEncoding, decodeCommittedEntries(alloc, frame[0..length]));
+    }
+    for ([_]u8{ 0, 1, 2 }) |valid| {
+        frame[20] = valid;
+        const entries = try decodeCommittedEntries(alloc, frame);
+        defer alloc.free(entries);
+        try std.testing.expectEqual(valid, @as(u8, @backingInt(entries[0].entry_type)));
+    }
+    for ([_]u8{ 3, 255 }) |invalid| {
+        frame[20] = invalid;
+        try std.testing.expectError(error.InvalidCommittedEntriesEncoding, decodeCommittedEntries(alloc, frame));
+    }
+    frame[20] = 0;
+    std.mem.writeInt(u32, frame[21..25], std.math.maxInt(u32), .little);
+    try std.testing.expectError(error.InvalidCommittedEntriesEncoding, decodeCommittedEntries(alloc, frame));
 }

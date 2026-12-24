@@ -46,6 +46,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_entity_alias_curation;
     _ = @import("antfly_local_sources").storage_db_group_prior_context;
     _ = @import("antfly_local_sources").storage_db_group_prior_scan;
+    _ = @import("antfly_local_sources").storage_db_group_source_apply;
     _ = @import("antfly_local_sources").storage_db_group_source_baseline;
     _ = @import("antfly_local_sources").storage_db_group_source_bytes;
     _ = @import("antfly_local_sources").storage_db_group_source_debt;
@@ -305,8 +306,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_chunker_stub;
     _ = @import("antfly_local_sources").storage_db_enrichment_config_validation;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_checkpoints;
-    _ = @import("antfly_local_sources").storage_db_enrichment_grounded_page;
-    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_evidence;
+    _ = @import("antfly_local_sources").storage_db_mutation_materialization;
     _ = @import("antfly_local_sources").storage_db_enrichment_vector_label_cache;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_extraction;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_extraction_client;
@@ -694,6 +694,8 @@ test {
     _ = @import("sql_population_cohort_test.zig");
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_region_recovery;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_routing;
+    _ = @import("antfly_local_sources").storage_db_enrichment_grounded_page;
+    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_evidence;
     _ = @import("antfly_local_sources").storage_db_enrichment_pdf_page_review;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_ruled_layout;
     _ = @import("antfly_local_sources").storage_db_enrichment_execution_policy;

@@ -120,17 +120,37 @@ pub fn stageFullText(
         break :blk source;
     } else null;
     const next: Certificate = .{ .authority = guard.snapshot.authority, .root = guard.seal.root, .lifecycle = guard.snapshot.epoch, .requirement = node.id, .applied_sequence = guard.checkpoint.applied_sequence, .baseline = baseline };
+    return stageCertificate(txn, &selected, next);
+}
+
+/// A serving checkpoint covers journaled rows through its verified watermark.
+/// An unjournaled source still needs an independent baseline proof.
+pub fn stageDense(txn: anytype, guard: *const @import("catalog/index_manager.zig").IndexManager.DenseProjectionGuard, node: *const @import("artifact_completion_plan.zig").Node) !bool {
+    try node.requireValidIdentity();
+    if (node.kind != .index_projection or node.index_kind != .dense_vector or
+        node.generation != guard.generation or !std.mem.eql(u8, node.name, guard.index_name)) return error.ArtifactCatalogDrift;
+    try guard.requireCurrent(txn);
+    return stageCertificate(txn, &key(node.name), .{
+        .authority = guard.snapshot.authority,
+        .root = guard.root,
+        .lifecycle = guard.snapshot.epoch,
+        .requirement = node.id,
+        .applied_sequence = guard.checkpoint.applied_sequence,
+    });
+}
+
+fn stageCertificate(txn: anytype, slot: *const Key, next: Certificate) !bool {
     // This is reconstructible evidence, not source authority. A fully checked
     // physical guard may replace a corrupt old cache record; readers still
     // fail closed until that replacement commits.
-    const previous = load(txn, &selected) catch |err| switch (err) {
+    const previous = load(txn, slot) catch |err| switch (err) {
         error.ArtifactCatalogCorrupt => null,
         else => return err,
     };
     if (previous) |old| {
         if (old.sameIdentity(next) and old.applied_sequence >= next.applied_sequence) return false;
     }
-    try txn.put(&selected, &try next.encode(&selected));
+    try txn.put(slot, &try next.encode(slot));
     return true;
 }
 
@@ -173,7 +193,7 @@ pub const Closure = struct {
 };
 
 pub fn prepareClosure(alloc: std.mem.Allocator, txn: anytype, root: u128, document: []const u8, node: *const @import("artifact_completion_plan.zig").Node) !Closure {
-    if (node.kind != .index_projection or node.index_kind != .full_text) return error.ArtifactPublicationPending;
+    if (node.kind != .index_projection or (node.index_kind != .full_text and node.index_kind != .dense_vector)) return error.ArtifactPublicationPending;
     try node.requireValidIdentity();
     const observation = try @import("artifact_stream_observation.zig").Observation.capture(txn, document);
     const selected = key(node.name);

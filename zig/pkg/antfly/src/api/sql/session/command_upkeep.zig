@@ -81,7 +81,11 @@ pub const Service = struct {
         if (self.next == self.batch_len) {
             if (self.in_flight != 0 or time.monotonicNs() < self.due_ns) return null;
             const store = self.server.txn_sessions.durable orelse return null;
-            const page = try source.scanWork(store, self.server.alloc, self.after, capacity);
+            const page = source.scanUpkeep(store, self.server.alloc, self.after, capacity) catch |err| {
+                // Share the worker poll delay across all lanes on a failed scan.
+                self.due_ns = time.monotonicNs() +| 100 * std.time.ns_per_ms;
+                return err;
+            };
             defer self.server.alloc.free(page.ids);
             self.after = page.next_after;
             self.batch_len = page.ids.len;

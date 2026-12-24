@@ -21,6 +21,7 @@ const coverage_identity = @import("../storage/coverage_identity.zig");
 /// by the metadata mutation path, stripped from every public response, and
 /// shared by all shards so same-name replacements cannot reuse stale runtime
 /// observations.
+pub const metric_controls_field = "_graph_metric_controls";
 pub const incarnation_field = "_index_incarnation";
 /// v0.2 persisted this embeddings-only spelling before incarnation fencing was
 /// generalized to full-text and graph indexes. It remains readable so stored
@@ -225,6 +226,7 @@ pub fn validateStoredIndexConfig(value: std.json.Value) !void {
 
 fn validateIndexConfigWithPrivateFields(value: std.json.Value, allow_incarnation: bool) !void {
     if (value != .object) return error.InvalidIndexConfig;
+    if (!allow_incarnation and value.object.contains(metric_controls_field)) return error.InvalidIndexConfig;
     const stored_incarnation = value.object.get(incarnation_field);
     const legacy_incarnation = value.object.get(legacy_coverage_incarnation_field);
     if ((stored_incarnation != null or legacy_incarnation != null) and !allow_incarnation) return error.InvalidIndexConfig;

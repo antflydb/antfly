@@ -20,8 +20,8 @@ const publication = @import("../metadata/fk_generation_publication.zig");
 const owner = @import("relational_fk_generation_publication.zig");
 
 pub const Target = union(enum) {
-    child: struct { table_name: []const u8, group_id: u64, action: owner.SourceAction },
-    parent: struct { table_name: []const u8, table_id: u64, group_id: u64, action: owner.Action },
+    child: struct { owner: @import("table_retirement_preparation.zig").Selection, action: owner.SourceAction },
+    parent: struct { owner: @import("table_retirement_preparation.zig").Selection, action: owner.Action },
     publish_child,
 };
 
@@ -35,11 +35,12 @@ fn contains(receipts: []const publication.Receipt, group_id: u64) bool {
     return left < receipts.len and receipts[left].group_id == group_id;
 }
 
-fn childWithoutReceipt(value: publication.Publication, receipts: []const publication.Receipt, action: owner.SourceAction) ?Target {
-    for (value.plan.child_ranges) |range| {
+fn childWithoutReceipt(value: publication.Publication, receipts: []const publication.Receipt, action: owner.SourceAction, offset: usize) ?Target {
+    const ranges = value.plan.child_ranges;
+    for (0..ranges.len) |index| {
+        const range = ranges[(offset % ranges.len + index) % ranges.len];
         if (!contains(receipts, range.group_id)) return .{ .child = .{
-            .table_name = value.plan.child_before.name,
-            .group_id = range.group_id,
+            .owner = .{ .table = value.plan.child_before, .range = range },
             .action = action,
         } };
     }
@@ -51,9 +52,7 @@ fn parentWithoutReceipt(value: publication.Publication, receipts: []const public
         if (value.phase == .acknowledging_reference_coverage and !value.plan.needsParentCoverage(parent)) continue;
         for (parent.ranges) |range| {
             if (!contains(receipts, range.group_id)) return .{ .parent = .{
-                .table_name = parent.table.name,
-                .table_id = parent.table.table_id,
-                .group_id = range.group_id,
+                .owner = .{ .table = parent.table, .range = range },
                 .action = action,
             } };
         }
@@ -62,16 +61,20 @@ fn parentWithoutReceipt(value: publication.Publication, receipts: []const public
 }
 
 pub fn next(value: publication.Publication) !?Target {
+    return nextWithInstallOffset(value, 0);
+}
+
+pub fn nextWithInstallOffset(value: publication.Publication, offset: usize) !?Target {
     return switch (value.phase) {
-        .fencing_child => childWithoutReceipt(value, value.child_fenced, .fence) orelse error.GenerationPublicationChanged,
+        .fencing_child => childWithoutReceipt(value, value.child_fenced, .fence, 0) orelse error.GenerationPublicationChanged,
         .staging_parents => parentWithoutReceipt(value, value.parent_staged, .stage) orelse error.GenerationPublicationChanged,
         .activating_parents => parentWithoutReceipt(value, value.parent_activated, .activate) orelse error.GenerationPublicationChanged,
         .acknowledging_parents => parentWithoutReceipt(value, value.parent_acknowledged, .acknowledge) orelse error.GenerationPublicationChanged,
         .acknowledging_reference_coverage => parentWithoutReceipt(value, value.parent_coverage_acknowledged, .acknowledge) orelse error.GenerationPublicationChanged,
         .publishing_child => .publish_child,
-        .installing_child => childWithoutReceipt(value, value.child_installed, .install) orelse error.GenerationPublicationChanged,
+        .installing_child => childWithoutReceipt(value, value.child_installed, .install, offset) orelse error.GenerationPublicationChanged,
         .canceling => parentWithoutReceipt(value, value.parent_canceled, .cancel) orelse
-            childWithoutReceipt(value, value.child_canceled, .cancel) orelse
+            childWithoutReceipt(value, value.child_canceled, .cancel, 0) orelse
             error.GenerationPublicationChanged,
         .published, .canceled => null,
     };
@@ -107,6 +110,14 @@ test "FK generation publication coordinator resumes from durable owner receipts"
     try std.testing.expect((try next(value)).? == .publish_child);
     value.phase = .installing_child;
     try std.testing.expectEqual(owner.SourceAction.install, (try next(value)).?.child.action);
+    var second_range = child_range;
+    second_range.group_id = 12;
+    value.plan.child_ranges = &.{ child_range, second_range };
+    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 0)).?.child.owner.range.group_id);
+    try std.testing.expectEqual(@as(u64, 12), (try nextWithInstallOffset(value, 1)).?.child.owner.range.group_id);
+    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 2)).?.child.owner.range.group_id);
+    value.child_installed = &.{.{ .group_id = 12, .digest = @splat(4) }};
+    try std.testing.expectEqual(@as(u64, 11), (try nextWithInstallOffset(value, 1)).?.child.owner.range.group_id);
     value.phase = .canceling;
     try std.testing.expectEqual(owner.Action.cancel, (try next(value)).?.parent.action);
     value.parent_canceled = &.{.{ .group_id = 13, .digest = @splat(3) }};

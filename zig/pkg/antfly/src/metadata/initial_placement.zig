@@ -149,6 +149,12 @@ pub const Genesis = struct {
         store_id: u64,
         root_incarnation: u128,
         root_public_key: [32]u8,
+
+        pub fn matchesStore(self: Member, store: manager.StoreRecord) bool {
+            return store.node_id == self.node_id and store.store_id == self.store_id and
+                store.replica_root_incarnation == self.root_incarnation and
+                std.meta.eql(store.replica_root_public_key, self.root_public_key);
+        }
     };
 
     pub fn validate(self: Genesis) !void {
@@ -158,11 +164,11 @@ pub const Genesis = struct {
         try validateReservation(self.table_id, self.fk_reservation);
         if (self.restore_reservation) |proof| {
             try proof.validate();
-            if (self.fk_reservation != null or self.members.len != 3) return error.InvalidInitialPlacement;
+            if (self.fk_reservation != null or !supportsHostedVoterCount(self.members.len)) return error.InvalidInitialPlacement;
         }
         if (self.split_reservation) |proof| {
             try proof.validate(self.group_id);
-            if (self.fk_reservation != null or self.restore_reservation != null or self.members.len != 3)
+            if (self.fk_reservation != null or self.restore_reservation != null or !supportsHostedVoterCount(self.members.len))
                 return error.InvalidInitialPlacement;
         }
         for (self.members, 0..) |member, i| {
@@ -185,18 +191,20 @@ pub const Genesis = struct {
     }
 
     pub fn matchesPlacement(self: Genesis, placement: PlacementIntent) bool {
-        return placement.record.metadata_version == 1 and self.matchesPlacementRoster(placement);
+        return placement.record.metadata_version == 1 and
+            placement.record.initial_fk_root_generation == @as(u64, @intFromBool(self.fk_reservation != null)) and
+            self.matchesPlacementRoster(placement);
     }
 
     pub fn matchesSuccessorPlacement(self: Genesis, placement: PlacementIntent) bool {
-        return placement.record.metadata_version > 1 and self.matchesPlacementRoster(placement);
+        return placement.record.metadata_version > 1 and placement.record.initial_fk_root_generation == 0 and
+            self.matchesPlacementRoster(placement);
     }
 
     fn matchesPlacementRoster(self: Genesis, placement: PlacementIntent) bool {
         const record = placement.record;
         if (record.group_id != self.group_id or record.bootstrap_mode != .quepaxa_genesis or
             record.replica_id == 0 or record.replica_id > self.members.len or
-            record.initial_fk_root_generation != @as(u64, @intFromBool(self.fk_reservation != null)) or
             record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
             placement.peer_node_ids.len != self.members.len or placement.learner_node_ids.len != 0 or
             placement.serving_state != .serving or placement.relocation_generation != 0)
@@ -230,16 +238,15 @@ pub const Command = struct {
         const mode = self.placements[0].record.bootstrap_mode;
         if (mode != .empty and mode != .quepaxa_genesis) return error.InvalidInitialPlacement;
         try validateReservation(self.table_id, self.fk_reservation);
-        if (self.fk_reservation != null and mode != .quepaxa_genesis) return error.InvalidInitialPlacement;
         if (self.canceling_restore and self.restore_reservation == null) return error.InvalidInitialPlacement;
         if (self.restore_reservation) |proof| {
             try proof.validate();
-            if (self.fk_reservation != null or mode != .quepaxa_genesis or self.placements.len != 3)
+            if (self.fk_reservation != null or (mode == .quepaxa_genesis and !supportsHostedVoterCount(self.placements.len)))
                 return error.InvalidInitialPlacement;
         }
         if (self.split_reservation) |proof| {
             try proof.validate(self.group_id);
-            if (self.fk_reservation != null or self.restore_reservation != null or mode != .quepaxa_genesis or self.placements.len != 3)
+            if (self.fk_reservation != null or self.restore_reservation != null or mode != .quepaxa_genesis or !supportsHostedVoterCount(self.placements.len))
                 return error.InvalidInitialPlacement;
         }
         if (mode == .quepaxa_genesis and self.placements.len > 255) return error.InvalidInitialPlacement;
@@ -291,8 +298,11 @@ pub fn writePlacementJson(value: anytype, writer: anytype, comptime optional: []
 }
 
 pub fn splitEligible(table: manager.TableRecord, source: manager.RangeRecord) bool {
-    return eligible(table, source) and table.desired_replica_count == 3 and
-        table.storage.engine == .local and table.storage_migration == null and table.sql_materialized_view_id == null;
+    // The source is already public; a completed restore remains part of
+    // its identity. Ordered split apply separately verifies that identity.
+    return eligibleRestore(table, .quepaxa) and source.restore_backup_id.len == 0 and
+        source.restore_artifact_backup_id.len == 0 and table.storage.engine == .local and
+        table.storage_migration == null and table.sql_materialized_view_id == null;
 }
 
 pub fn splitDestination(record: transition_state.SplitTransitionRecord) ?manager.RangeRecord {
@@ -307,8 +317,17 @@ pub fn splitDestination(record: transition_state.SplitTransitionRecord) ?manager
     };
 }
 
-pub fn eligibleRestore(table: manager.TableRecord) bool {
-    return table.sql_persistence == null and table.desired_replica_count == 3;
+pub const max_hosted_voters = 5;
+
+pub fn supportsHostedVoterCount(count: usize) bool {
+    return count == 3 or count == max_hosted_voters;
+}
+
+pub fn eligibleRestore(table: manager.TableRecord, backend: Backend) bool {
+    return table.sql_persistence == null and switch (backend) {
+        .raft => table.desired_replica_count != 0,
+        .quepaxa => supportsHostedVoterCount(table.desired_replica_count),
+    };
 }
 
 pub fn eligible(table: manager.TableRecord, range: manager.RangeRecord) bool {

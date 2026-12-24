@@ -779,25 +779,24 @@ pub const UserManager = struct {
         initial_policies: []const Permission,
         metadata_json: []const u8,
     ) !User {
+        return self.createUserWithInstance(username, password, initial_policies, metadata_json, null);
+    }
+
+    fn createUserWithInstance(
+        self: *UserManager,
+        username: []const u8,
+        password: []const u8,
+        initial_policies: []const Permission,
+        metadata_json: []const u8,
+        bootstrap_instance: ?[16]u8,
+    ) !User {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
         const present = self.users.contains(username);
         const count = self.enforcer.policies.items.len;
         defer self.finishSubjectWrite(io, if (present != self.users.contains(username) or count != self.enforcer.policies.items.len) username else null);
-        return try self.createUserWithMetadataUnlocked(username, password, initial_policies, metadata_json);
-    }
-
-    fn createUserWithMetadataUnlocked(
-        self: *UserManager,
-        username: []const u8,
-        password: []const u8,
-        initial_policies: []const Permission,
-        metadata_json: []const u8,
-    ) !User {
-        var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
-        const io = receiver.io();
-        if (self.users.contains(username)) return error.UserExists;
+        if (present) return error.UserExists;
 
         var stored = blk: {
             const password_hash = try hashPassword(self.alloc, io, password);
@@ -807,7 +806,7 @@ pub const UserManager = struct {
             const owned_username = try self.alloc.dupe(u8, username);
             errdefer self.alloc.free(owned_username);
             break :blk User{
-                .instance_id = try newUserInstance(io),
+                .instance_id = bootstrap_instance orelse try newUserInstance(io),
                 .username = owned_username,
                 .password_hash = password_hash,
                 .metadata_json = normalized_metadata,
@@ -2278,19 +2277,28 @@ pub const UserManager = struct {
 /// Bootstrap only from an operator-supplied credential. Existing credentials
 /// are preserved, except the legacy public admin:admin credential is retired.
 pub fn ensureDefaultAdminUser(manager: *UserManager, bootstrap_password: ?[]const u8) !void {
+    return ensureDefaultAdminUserWithInstance(manager, bootstrap_password, null);
+}
+
+/// A provisioned instance is only for a fresh distributed auth store.
+/// The storage adapter must enforce one-time enrollment durably.
+pub fn ensureDefaultAdminUserWithInstance(manager: *UserManager, bootstrap_password: ?[]const u8, instance: ?[16]u8) !void {
+    if (instance) |id| if (std.mem.allEqual(u8, &id, 0)) return error.InvalidUserIdentity;
     var existing = manager.getUser("admin") catch |err| switch (err) {
         error.UserNotFound => {
             var admin_permission = [_]Permission{
                 try Permission.initOwned(manager.alloc, .@"*", "*", .admin),
             };
             defer admin_permission[0].deinit(manager.alloc);
-            var user = try manager.createUser("admin", try validatedBootstrapPassword(bootstrap_password), &admin_permission);
+            const password = try validatedBootstrapPassword(bootstrap_password);
+            var user = try manager.createUserWithInstance("admin", password, &admin_permission, "{}", instance);
             user.deinit(manager.alloc);
             return;
         },
         else => return err,
     };
     defer existing.deinit(manager.alloc);
+    if (instance) |id| if (!std.mem.eql(u8, &id, &existing.instance_id)) return error.BootstrapAdminInstanceMismatch;
     verifyPassword(existing.password_hash, "admin") catch return;
     try manager.updatePassword("admin", try validatedBootstrapPassword(bootstrap_password));
 }

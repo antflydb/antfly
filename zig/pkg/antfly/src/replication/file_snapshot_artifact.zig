@@ -14,8 +14,9 @@
 // limitations under the License.
 
 const std = @import("std");
-const raft_engine = @import("raft_engine");
+const checkpoint = @import("replication_checkpoint");
 
+/// Owns deletion of the immutable spool file after successful construction.
 pub const FileSnapshotArtifact = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -28,12 +29,12 @@ pub const FileSnapshotArtifact = struct {
         io: std.Io,
         path: []const u8,
         size: u64,
-    ) !raft_engine.runtime.storage_iface.SnapshotArtifact {
+    ) !checkpoint.Artifact {
         return createWithApplicationManifest(alloc, io, path, size, "");
     }
 
-    pub fn createWithApplicationManifest(alloc: std.mem.Allocator, io: std.Io, path: []const u8, size: u64, manifest: []const u8) !raft_engine.runtime.storage_iface.SnapshotArtifact {
-        if (manifest.len > raft_engine.runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes) return error.SnapshotPayloadTooLarge;
+    pub fn createWithApplicationManifest(alloc: std.mem.Allocator, io: std.Io, path: []const u8, size: u64, manifest: []const u8) !checkpoint.Artifact {
+        if (manifest.len > checkpoint.Artifact.max_application_manifest_bytes) return error.SnapshotPayloadTooLarge;
         const self = try alloc.create(FileSnapshotArtifact);
         errdefer alloc.destroy(self);
         const owned_path = try alloc.dupe(u8, path);
@@ -95,7 +96,7 @@ pub const FileSnapshotArtifact = struct {
         const self: *FileSnapshotArtifact = @ptrCast(@alignCast(ptr));
         std.Io.Dir.cwd().deleteFile(self.io, self.path) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => std.log.warn("raft snapshot spool cleanup failed path={s} error={s}", .{ self.path, @errorName(err) }),
+            else => std.log.warn("snapshot spool cleanup failed path={s} error={s}", .{ self.path, @errorName(err) }),
         };
         self.alloc.free(self.path);
         self.alloc.free(self.application_manifest);

@@ -40,6 +40,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
@@ -572,6 +573,100 @@ func TestMultiBatchPreservesAcceptedRecoveryStatus(t *testing.T) {
 	}
 	if result.Status != "committed_recovery_pending" {
 		t.Fatalf("Status = %q, want committed_recovery_pending", result.Status)
+	}
+}
+
+func TestStatelessTransactionPreflightProof(t *testing.T) {
+	writes := map[string]BatchRequest{
+		"files": {Inserts: map[string]any{"doc-1": map[string]any{"title": "hello"}}},
+	}
+	operations := []struct {
+		name string
+		call func(*AntflyClient) error
+	}{
+		{"commit", func(c *AntflyClient) error {
+			_, err := c.NewTransaction().Commit(context.Background(), writes)
+			return err
+		}},
+		{"multi-batch", func(c *AntflyClient) error {
+			_, err := c.MultiBatch(context.Background(), MultiBatchRequest{Tables: writes})
+			return err
+		}},
+	}
+	cases := []struct {
+		name  string
+		code  int
+		proof []string
+		safe  bool
+	}{
+		{"unavailable", 503, []string{"not-proposed-v1"}, true},
+		{"deadline", 504, []string{"not-proposed-v1"}, true},
+		{"missing-proof", 503, nil, false},
+		{"unknown-outcome", 503, []string{"unknown-v1"}, false},
+		{"conflicting-proofs", 503, []string{"not-proposed-v1", "unknown-v1"}, false},
+		{"unexpected-status", 500, []string{"not-proposed-v1"}, false},
+	}
+	for _, operation := range operations {
+		for _, tc := range cases {
+			t.Run(operation.name+"/"+tc.name, func(t *testing.T) {
+				var requests atomic.Int32
+				bodies := make(chan string, 2)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Error(err)
+					}
+					select {
+					case bodies <- string(body):
+					default:
+						t.Error("unexpected extra request")
+					}
+					if requests.Add(1) == 2 && tc.safe {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"status":"committed"}`)
+						return
+					}
+					for _, proof := range tc.proof {
+						w.Header().Add("X-Antfly-Txn-Pre-Decision-Outcome", proof)
+					}
+					w.Header().Set("Retry-After", "2")
+					http.Error(w, "transaction preflight unavailable", tc.code)
+				}))
+				defer server.Close()
+
+				client, err := NewAntflyClientWithOptions(server.URL, oapi.WithHTTPClient(server.Client()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = operation.call(client)
+				var rejection *TransactionNotProposedError
+				if err == nil || errors.As(err, &rejection) != tc.safe {
+					t.Fatalf("error = %v, want nonadmission proof = %t", err, tc.safe)
+				}
+				if len(bodies) != 1 {
+					t.Fatalf("requests = %d, want one request per call", len(bodies))
+				}
+				if !tc.safe {
+					return
+				}
+				if rejection.StatusCode != tc.code || rejection.RetryAfterSeconds != 2 {
+					t.Fatalf("unexpected preflight rejection: %#v", rejection)
+				}
+				if !strings.Contains(err.Error(), "transaction preflight unavailable") {
+					t.Fatalf("error = %v, want original server diagnostic", err)
+				}
+				first := <-bodies
+				if err := operation.call(client); err != nil {
+					t.Fatalf("explicit retry: %v", err)
+				}
+				if len(bodies) != 1 {
+					t.Fatalf("retry requests = %d, want one", len(bodies))
+				}
+				if second := <-bodies; first != second {
+					t.Fatalf("retry changed request body")
+				}
+			})
+		}
 	}
 }
 

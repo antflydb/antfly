@@ -48,6 +48,13 @@ pytestmark = pytest.mark.e2e_resource("antfly_process")
 
 ADMIN_TOKEN = "secret-e2e-admin-token-with-at-least-32-bytes"
 KEY = "provider.api_key"
+QUEPAXA = pytest.param(
+    "quepaxa",
+    marks=pytest.mark.skipif(
+        os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+        reason="opt-in QuePaxa qualification",
+    ),
+)
 
 
 def eventually(predicate, timeout=45):
@@ -435,6 +442,13 @@ class SecretDeployment:
         self.stop(node)
         # The original reservation has been handed off; reacquire before restart.
         self.ports.ensure_reserved(*node["ports"])
+        if "--quepaxa-catalog" in node["command"]:
+            profile = Path(
+                node["command"][node["command"].index("--quepaxa-catalog") + 1]
+            )
+            replace_json(
+                profile, {**json.loads(profile.read_text()), "mode": "recover"}
+            )
         self.start(node)
         self.ready(node)
 
@@ -469,6 +483,7 @@ class SecretDeployment:
         )
 
     def launch(self):
+        quepaxa = self.mode == "quepaxa"
         host = "127.0.0.1"
         if self.mode == "standalone":
             port = self.ports.reserve()
@@ -516,6 +531,9 @@ class SecretDeployment:
                     str(i + 1): f"http://{host}:{p[1]}" for i, p in enumerate(ports)
                 },
             }
+            if quepaxa:
+                self.env["ANTFLY_QUEPAXA_PEER_KEY"] = os.urandom(32).hex()
+                incarnation = uuid.uuid4().hex
             for i, p in enumerate(ports):
                 root = self.root / f"metadata-{i}"
                 root.mkdir()
@@ -536,34 +554,55 @@ class SecretDeployment:
                 command = _metadata_command(
                     self.binary, host=host, raft_port=p[0], admin_port=p[1], root=root
                 )
+                if quepaxa:
+                    cfg["replication_factor"] = 3
+                    profile = root / "catalog.json"
+                    replace_json(
+                        profile,
+                        {
+                            "group": (1 << 63) | 1,
+                            "incarnation": incarnation,
+                            "mode": "provision",
+                            "initial_placement": True,
+                            "initial_placement_backend": "quepaxa",
+                        },
+                    )
+                    command += ["--quepaxa-catalog", str(profile)]
                 self.add(f"metadata-{i}", command + ["--id", str(i + 1)], p, cfg)
             for node in self.nodes:
                 self.ready(node)
-            api_port, raft_port = self.ports.reserve_many(2)
-            cfg = self.config(
-                {
-                    "backend": "distributed",
-                    "reader": {
-                        "name": "data",
-                        "credential_path": str(self.data_key),
-                        "urls": [n["url"] for n in self.nodes],
-                    },
-                }
-            )
-            cfg["metadata"] = metadata
-            command = _data_command(
-                self.binary,
-                host=host,
-                port=api_port,
-                raft_port=raft_port,
-                metadata_admin_base_uri=self.nodes[0]["url"],
-                root=self.root / "data",
-            )
-            for node in self.nodes[1:]:
-                command += ["--metadata-api", node["url"]]
-            command[command.index("--node-id") + 1] = "4"
-            command[command.index("--store-id") + 1] = "4"
-            self.consumer = self.add("data", command, [raft_port, api_port], cfg)
+            for node_id in range(4, 7 if quepaxa else 5):
+                data_name = "data" if node_id == 4 else f"data-{node_id}"
+                api_port, raft_port = self.ports.reserve_many(2)
+                cfg = self.config(
+                    {
+                        "backend": "distributed",
+                        "reader": {
+                            "name": "data",
+                            "credential_path": str(self.data_key),
+                            "urls": [n["url"] for n in self.nodes[:3]],
+                        },
+                    }
+                )
+                cfg["metadata"] = metadata
+                command = _data_command(
+                    self.binary,
+                    host=host,
+                    port=api_port,
+                    raft_port=raft_port,
+                    metadata_admin_base_uri=self.nodes[0]["url"],
+                    root=self.root / data_name,
+                )
+                for node in self.nodes[1:3]:
+                    command += ["--metadata-api", node["url"]]
+                command[command.index("--node-id") + 1] = str(node_id)
+                command[command.index("--store-id") + 1] = str(node_id)
+                if quepaxa:
+                    cfg["replication_factor"] = 3
+                    command.append("--quepaxa-data")
+                node = self.add(data_name, command, [raft_port, api_port], cfg)
+                if node_id == 4:
+                    self.consumer = node
             self.admin = self.nodes[1]
         for node in self.nodes:
             self.ready(node)
@@ -701,7 +740,7 @@ def use_secret(deployment, provider, expected):
     eventually(observed)
 
 
-@pytest.mark.parametrize("mode", ["standalone", "distributed", "serverless"])
+@pytest.mark.parametrize("mode", ["standalone", "distributed", "serverless", QUEPAXA])
 def test_secret_runtime_rotation_restart_and_fallback(tmp_path, mode, provider):
     deployment = SecretDeployment(tmp_path / mode, mode)
     try:
@@ -789,8 +828,38 @@ def test_serverless_secret_admin_auth_and_concurrent_writers(tmp_path):
         deployment.close()
 
 
-def test_distributed_secret_follower_failover_revocation_and_outage(tmp_path, provider):
-    deployment = SecretDeployment(tmp_path / "distributed", "distributed")
+@pytest.mark.parametrize("backend", ["raft", QUEPAXA])
+def test_distributed_secret_concurrent_publications(tmp_path, backend):
+    mode = "distributed" if backend == "raft" else backend
+    deployment = SecretDeployment(tmp_path / mode, mode)
+    try:
+        deployment.launch()
+        voters = deployment.nodes[:3]
+        start = threading.Barrier(2)
+
+        def publish(i):
+            start.wait(timeout=10)
+            return deployment.put(f"value-{i}", key=f"key-{i}", node=voters[i])
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            entries = list(pool.map(publish, range(2)))
+        revisions = {f"key-{i}": entry["revision"] for i, entry in enumerate(entries)}
+        assert len(set(revisions.values())) == 2
+        deployment.restart(voters[2])
+        for node in voters:
+            metadata = deployment.metadata(node)
+            assert {key: metadata[key]["revision"] for key in revisions} == revisions
+        assert revisions.keys().isdisjoint(deployment.metadata())
+    finally:
+        deployment.close()
+
+
+@pytest.mark.parametrize("backend", ["raft", QUEPAXA])
+def test_distributed_secret_follower_failover_revocation_and_outage(
+    tmp_path, provider, backend
+):
+    mode = "distributed" if backend == "raft" else backend
+    deployment = SecretDeployment(tmp_path / mode, mode)
     try:
         deployment.launch()
         metadata = deployment.nodes[:3]
@@ -809,7 +878,8 @@ def test_distributed_secret_follower_failover_revocation_and_outage(tmp_path, pr
                     return node
             return None
 
-        original = eventually(leader)
+        # Raft needs a live leader. Any QuePaxa voter can accept the CAS.
+        original = eventually(leader) if backend == "raft" else metadata[0]
         deployment.admin = next(node for node in metadata if node is not original)
         # Even an authenticated data node cannot submit a publication using
         # only the internal service identity and a fabricated keyring grant.
@@ -819,7 +889,11 @@ def test_distributed_secret_follower_failover_revocation_and_outage(tmp_path, pr
             headers=internal_service_headers(),
             timeout=5,
         )
-        assert forged.status_code == 403, forged.text
+        if backend == "raft":
+            assert forged.status_code == 403, forged.text
+        else:
+            # QuePaxa never mounts Raft's forwarding handler.
+            assert forged.status_code in (403, 404), forged.text
         before = deployment.metadata(original)[KEY]
         assert not before["managed"]
         expected_revision = (before.get("revision") or 0) + 1
@@ -849,7 +923,7 @@ def test_distributed_secret_follower_failover_revocation_and_outage(tmp_path, pr
         use_secret(deployment, provider, "follower-committed-secret")
         original["proc"].kill()
         original["proc"].wait(timeout=10)
-        replacement = eventually(leader)
+        replacement = eventually(leader) if backend == "raft" else metadata[2]
         assert replacement is not original
         deployment.admin = replacement
         assert deployment.metadata()[KEY]["revision"] == committed["revision"]

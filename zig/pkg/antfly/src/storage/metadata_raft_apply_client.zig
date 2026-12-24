@@ -26,10 +26,11 @@ const metadata_incarnation = @import("antfly_local_sources").metadata_incarnatio
 const metadata_table_manager = @import("../metadata/table_manager.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
 const metadata_reconciler = @import("../metadata/reconciler.zig");
-const raft_state_machine = @import("../raft/state_machine/mod.zig");
+const application = @import("../replication/application.zig");
+const checkpoint_storage = @import("replication_checkpoint");
 const extension_domain = @import("../extensions/mod.zig");
 const restore_staging = @import("../metadata/restore_staging.zig");
-const physical_metadata = @import("../metadata/storage/raft_apply_store.zig");
+const physical_metadata = @import("../metadata/storage/apply_store.zig");
 const feed = @import("../metadata/changefeed_control.zig");
 const source = @import("../metadata/source_control.zig");
 const source_scope = @import("../metadata/source_scope_capture.zig");
@@ -126,7 +127,7 @@ pub const RaftApplyStore = struct {
         self.* = undefined;
     }
 
-    pub fn snapshotBuilder(self: *RaftApplyStore) raft_state_machine.SnapshotBuilder {
+    pub fn snapshotBuilder(self: *RaftApplyStore) application.SnapshotBuilder {
         return .{ .ptr = self, .vtable = &.{
             .build_snapshot = buildSnapshot,
             .prepare_snapshot = prepareSnapshot,
@@ -136,7 +137,7 @@ pub const RaftApplyStore = struct {
         } };
     }
 
-    fn applyBatch(ptr: *anyopaque, batch: raft_state_machine.ApplyBatch) !void {
+    fn applyBatch(ptr: *anyopaque, batch: application.ApplyBatch) !void {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
         try statusToError(abi.antfly_metadata_apply_store_apply_batch(self.handle, &.{
             .group_id = batch.group_id,
@@ -197,7 +198,7 @@ pub const RaftApplyStore = struct {
     const PreparedSnapshot = struct {
         handle: ?*anyopaque,
 
-        fn source(self: *PreparedSnapshot) @import("raft_engine").runtime.storage_iface.SnapshotSource {
+        fn source(self: *PreparedSnapshot) checkpoint_storage.Pin {
             return .{ .ptr = self, .vtable = &.{
                 .materialize = materialize,
                 .cancel = cancel,
@@ -205,7 +206,7 @@ pub const RaftApplyStore = struct {
             } };
         }
 
-        fn materialize(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("raft_engine").runtime.storage_iface.SnapshotMaterialization {
+        fn materialize(ptr: *anyopaque, alloc: std.mem.Allocator) !checkpoint_storage.Materialization {
             const self: *PreparedSnapshot = @ptrCast(@alignCast(ptr));
             var response: abi.OwnedBytes = .{};
             try statusToError(abi.antfly_metadata_apply_prepared_snapshot_materialize(self.handle, &response));
@@ -225,7 +226,7 @@ pub const RaftApplyStore = struct {
         }
     };
 
-    fn prepareSnapshot(ptr: *anyopaque, group_id: u64, applied_index: u64) !?@import("raft_engine").runtime.storage_iface.SnapshotSource {
+    fn prepareSnapshot(ptr: *anyopaque, group_id: u64, applied_index: u64) !?checkpoint_storage.Pin {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
         var handle: ?*anyopaque = null;
         try statusToError(abi.antfly_metadata_apply_store_prepare_snapshot(self.handle, &.{
@@ -233,6 +234,7 @@ pub const RaftApplyStore = struct {
             .applied_index = applied_index,
         }, &handle));
         const value = handle orelse return null;
+        errdefer abi.antfly_metadata_apply_prepared_snapshot_destroy(value);
         const prepared = try std.heap.page_allocator.create(PreparedSnapshot);
         prepared.* = .{ .handle = value };
         return prepared.source();
@@ -1114,6 +1116,10 @@ pub const RaftApplyStore = struct {
         try request.validate();
         return self.catalogProjection([]u8, alloc, group_id, .{ .relational_index_status = request });
     }
+    pub fn relationalIndexPlacementDecoder(self: *RaftApplyStore, group_id: u64, table_id: u64) !u16 {
+        return self.catalogProjection(u16, self.alloc, group_id, .{ .relational_index_placement_decoder = table_id });
+    }
+
     pub fn relationalIndexPrepareCutJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/relational_index/publication.zig").PrepareRequest) ![]u8 {
         try request.validate();
         return self.catalogProjection([]u8, alloc, group_id, .{ .relational_index_prepare = request });
@@ -1312,6 +1318,9 @@ pub const RaftApplyStore = struct {
     pub fn storeReportBasis(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, store_id: u64) !?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis {
         return self.catalogProjection(?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis, a, group, .{ .store_report_basis = store_id });
     }
+    pub fn nativeSchemaMigrationReady(self: *RaftApplyStore, group: u64, table_id: u64) !bool {
+        return self.catalogProjection(bool, self.alloc, group, .{ .native_schema_migration_ready = table_id });
+    }
     pub fn nativeReturnCutoverDigest(self: *RaftApplyStore, metadata_group: u64, group: u64) !?[32]u8 {
         return self.catalogProjection(?[32]u8, self.alloc, metadata_group, .{ .native_return_cutover_digest = group });
     }
@@ -1334,6 +1343,13 @@ pub const RaftApplyStore = struct {
         const successor = @import("../metadata/quepaxa_successor_plan.zig");
         return self.rawCatalogProjection(a, metadata_group, .{ .quepaxa_pending_successor = after }, successor.max_bytes + successor.PlanPage.max_cursor_bytes + 128);
     }
+    pub fn quepaxaPlacementReserved(self: *RaftApplyStore, metadata_group: u64, group: u64) !bool {
+        return self.catalogProjection(bool, self.alloc, metadata_group, .{ .quepaxa_placement_reserved = group });
+    }
+    pub fn tableHasPendingQuePaxaSuccessor(self: *RaftApplyStore, metadata_group: u64, table_id: u64) !bool {
+        return self.catalogProjection(bool, self.alloc, metadata_group, .{ .quepaxa_table_has_pending_successor = table_id });
+    }
+
     pub fn hasPendingQuePaxaSuccessor(self: *RaftApplyStore, metadata_group: u64, group: u64) !bool {
         return self.catalogProjection(bool, self.alloc, metadata_group, .{ .quepaxa_has_pending_successor = group });
     }

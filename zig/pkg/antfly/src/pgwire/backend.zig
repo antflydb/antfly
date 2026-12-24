@@ -32,6 +32,7 @@ const callback_abi = @import("antfly_local_sources").runtime_callback_abi;
 pub const TransactionOptions = struct {
     isolation: ?sql_session.Isolation = null,
     mode: ?sql_session.ReadMode = null,
+    deferrable: ?bool = null,
 };
 
 pub const Type = enum { string, uuid, integer, number, boolean, datetime, json, array, unknown, numrange, daterange, tsrange, tstzrange, enumeration, bytea, void };

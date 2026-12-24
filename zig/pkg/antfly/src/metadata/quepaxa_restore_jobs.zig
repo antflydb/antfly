@@ -23,10 +23,77 @@ const service = @import("service.zig");
 const storage = @import("storage/mod.zig");
 const staging = @import("restore_staging.zig");
 
+/// One supervisor writes these generations. Worker and HTTP threads read
+/// them independently. Losing quorum can suspend a dispatcher even when
+/// the catalog subsequently confirms the same assignment.
+pub const Dispatch = struct {
+    active: std.atomic.Value(u64) = .init(0),
+    ready: std.atomic.Value(u64) = .init(0),
+
+    pub fn suspendWork(self: *Dispatch) void {
+        self.ready.store(0, .release);
+        self.active.store(0, .release);
+    }
+
+    pub fn current(self: *const Dispatch, generation: u64) bool {
+        return generation != 0 and self.active.load(.acquire) == generation;
+    }
+
+    pub fn available(self: *const Dispatch) bool {
+        return self.current(self.ready.load(.acquire));
+    }
+
+    pub fn prepare(self: *Dispatch, api: anytype, generation: u64) !void {
+        if (generation == 0) return error.NotLeader;
+        if (self.ready.load(.acquire) == generation) return;
+        self.ready.store(0, .release);
+        self.active.store(generation, .release);
+        errdefer self.active.store(0, .release);
+        // A fenced attempt can exit after dequeue. Rebuild the durable FIFO
+        // before reopening admission, even if the generation did not change.
+        try api.prepareRestoreLeadership(generation);
+        self.ready.store(generation, .release);
+    }
+};
+
+/// Only committed projection signals advance this local scheduling hint.
+/// The apply callback runs under the store lock and cannot call the scheduler.
+pub const Progress = struct {
+    generation: std.atomic.Value(u64) = .init(1),
+    registration: storage.apply_store.LifecycleListenerRegistration = undefined,
+
+    pub fn attach(self: *Progress, store: *storage.ApplyStore) !void {
+        self.registration = try store.addLifecycleListeners(
+            .{ .ptr = self, .vtable = &.{ .on_projection_signal = observe } },
+            .{ .ptr = self, .vtable = &.{ .matches_key = noKeys, .on_committed_key = unusedKey } },
+        );
+    }
+
+    pub fn detach(self: *Progress, store: *storage.ApplyStore) void {
+        // Synchronous removal drains any callbacks before the runtime is freed.
+        if (!store.removeLifecycleListeners(self.registration)) unreachable;
+    }
+
+    fn observe(ptr: *anyopaque, signal: storage.apply_store.ProjectionSignal) void {
+        const self: *Progress = @ptrCast(@alignCast(ptr));
+        if (signal.wakesRestoreWorker()) _ = self.generation.fetchAdd(1, .release);
+    }
+
+    fn noKeys(_: *anyopaque, _: storage.apply_store.CommittedKeySignal) bool {
+        return false;
+    }
+
+    fn unusedKey(_: *anyopaque, _: storage.apply_store.CommittedKeySignal) void {
+        unreachable;
+    }
+};
+
 pub fn Store(comptime Group: type) type {
     return struct {
         pub fn persistence(group: *Group) jobs.ReplicatedPersistence {
             return jobs.ReplicatedPersistence.fromLocal(group, .{
+                .work_authority = .{ .acquire = acquireJobWork, .publish = publishJobState },
+                .job_state = .{ .get = getJobState, .scan = scanJobState, .cas = compareJobState },
                 .load = load,
                 .get = get,
                 .put = put,
@@ -56,6 +123,77 @@ pub fn Store(comptime Group: type) type {
             return @ptrCast(@alignCast(ptr));
         }
 
+        fn acquireJobWork(ptr: *anyopaque) !metadata_jobs.WorkToken {
+            return groupFrom(ptr).acquireWork();
+        }
+
+        fn getJobState(ptr: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
+            const group = groupFrom(ptr);
+            const token = try group.acquireWork();
+            return group.store.getJobState(a, token.group, key);
+        }
+
+        fn scanJobState(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u8) ![]u8 {
+            const group = groupFrom(ptr);
+            const token = try group.acquireWork();
+            return group.store.scanJobState(a, token.group, after);
+        }
+
+        fn compareJobState(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64) !bool {
+            if (metadata_jobs.isAgentStateKey(key) or std.mem.startsWith(u8, key, "privacy/")) return error.NotLeader;
+            return publishJobState(ptr, try capture(ptr, generation), key, expected, value);
+        }
+
+        fn publishJobState(ptr: *anyopaque, token: metadata_jobs.WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+            const group = groupFrom(ptr);
+            const a = group.peer.alloc;
+            const deletion = metadata_jobs.isDeletion(key, value);
+            if (deletion and expected == null) return false;
+            const command: storage.TransitionCommand = if (deletion)
+                .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
+            else
+                .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } };
+            const needs_job_decoder = deletion or metadata_jobs.isAgentStateKey(key);
+            if (!needs_job_decoder) try requireDecoder(group, token, command);
+            const entropy: std.Random.IoSource = .{ .io = group.peer.io };
+            const request_id = entropy.interface().int(u128) | 1;
+            for (0..4) |_| {
+                var cut = try group.readWorkCut(token);
+                if (needs_job_decoder) {
+                    // Enrollment competes with other catalog writes too.
+                    // Retry only a proven lost slot, never an uncertain CAS.
+                    const enrolled = group.ensureJobStateReadyAt(cut) catch |err| switch (err) {
+                        error.PrefixChanged => continue,
+                        else => return err,
+                    };
+                    if (enrolled) cut = try group.readWorkCut(token);
+                }
+                const previous = try group.store.getJobState(a, cut.group, key);
+                defer if (previous) |bytes| a.free(bytes);
+                if (previous) |bytes| {
+                    const hash = metadata_jobs.digest(bytes);
+                    if (expected == null or !std.mem.eql(u8, &hash, expected.?)) return false;
+                } else if (expected != null) return false;
+                if (previous == null and std.mem.startsWith(u8, key, "documents/")) {
+                    var scratch = std.heap.ArenaAllocator.init(a);
+                    defer scratch.deinit();
+                    const state = try metadata_jobs.ownerState(scratch.allocator(), value);
+                    if (metadata_jobs.active(state) and try group.store.getJobOwnerCount(a, cut.group, state.owner) >= metadata_jobs.max_active_per_owner)
+                        return error.TooManyActiveJobs;
+                }
+                const receipt = group.publishWorkAfter(token, cut, request_id, command) catch |err| switch (err) {
+                    error.PrefixChanged => continue,
+                    else => return err,
+                };
+                _ = try group.waitForApplied(receipt);
+                const current = (try group.store.getJobState(a, cut.group, key)) orelse
+                    return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, metadata_jobs.delete_sentinel);
+                defer a.free(current);
+                return !deletion and std.mem.eql(u8, current, value);
+            }
+            return error.MetadataMutationNotApplied;
+        }
+
         fn load(ptr: *anyopaque, a: std.mem.Allocator) ![]jobs.ReplicatedPersistence.OwnedRow {
             const group = groupFrom(ptr);
             const cut = try group.readCut();
@@ -73,17 +211,23 @@ pub fn Store(comptime Group: type) type {
             return group.store.getRestoreJobRecord(a, token.group, key);
         }
 
-        fn commit(group: *Group, generation: u64, command: storage.TransitionCommand) !metadata_jobs.WorkToken {
-            const token = try capture(group, generation);
+        fn requireDecoder(group: *Group, token: metadata_jobs.WorkToken, command: storage.TransitionCommand) !void {
             const a = group.peer.alloc;
             try storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
             const required = try service.transitionRequiredCoordinatedDecoderVersion(a, command);
             if (required > catalog.table_topology_version) {
                 const active = (try group.store.topologyActivation(token.group)) orelse
                     return error.TableTopologyProtocolUpgradeRequired;
-                if (required > catalog.restore_topology_version or !active.satisfies(group.topologyActivation(required)))
+                if (required > catalog.restore_topology_version or !active.satisfies(group.topologyActivation(required))) {
+                    std.log.debug("QuePaxa restore command={s} requires decoder={} active={} limit={}", .{ @tagName(command), required, active.version, catalog.restore_topology_version });
                     return error.TableTopologyProtocolUpgradeRequired;
+                }
             }
+        }
+
+        fn commit(group: *Group, generation: u64, command: storage.TransitionCommand) !metadata_jobs.WorkToken {
+            const token = try capture(group, generation);
+            try requireDecoder(group, token, command);
             const entropy: std.Random.IoSource = .{ .io = group.peer.io };
             const request_id = entropy.interface().int(u128) | 1;
             for (0..4) |_| {

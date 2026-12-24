@@ -19,6 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("antfly_local_sources").storage_db_types;
 const snapshots = @import("../raft/storage/native_snapshot.zig");
+const range_state = @import("antfly_local_sources").storage_db_range_state;
 
 fn physicalOwner(owner: anytype) if (@typeInfo(@TypeOf(owner.*)) == .pointer) @TypeOf(owner.*) else @TypeOf(owner) {
     return if (@typeInfo(@TypeOf(owner.*)) == .pointer) owner.* else owner;
@@ -30,6 +31,9 @@ const requiresDurableLifecycleReplication = @import("antfly_local_sources").stor
 pub fn normalizeOrderedApplyError(err: anyerror) anyerror {
     return switch (err) {
         error.WriterLocked, error.GraphMaintenanceInProgress, error.StorageOwnerAdmissionPending => error.RaftApplyWriterUnavailable,
+        // A legacy writer without a capture grant cannot make progress by
+        // retrying the committed entry. The owner rejected it before writing.
+        error.LogicalPublicationTransactionRequired => error.InvalidBatchRequest,
         else => err,
     };
 }
@@ -226,6 +230,7 @@ pub fn captureSnapshot(owner: anytype, group_id: u64, through_index: u64) !snaps
     if (group_id == 0) return error.InvalidSnapshot;
     var pin = try db.pinTransferablePrimarySnapshot();
     errdefer pin.primary.deinit();
+    errdefer range_state.freeRange(pin.alloc, pin.byte_range);
     if (pin.receipt != null and pin.receipt.?.index > through_index) return error.InvalidSnapshot;
     const archive: ?snapshots.Capture.Frozen = if (pin.frozen_base) |binding| blk: {
         const Archive = struct {
@@ -243,9 +248,10 @@ pub fn captureSnapshot(owner: anytype, group_id: u64, through_index: u64) !snaps
         retained.* = .{ .db = try db.openPublishedFrozenImage(binding, .none), .alloc = pin.alloc };
         errdefer retained.db.close();
         const frozen_pin = try retained.db.pinTransferablePrimarySnapshot();
+        defer range_state.freeRange(frozen_pin.alloc, frozen_pin.byte_range);
         break :blk .{ .primary = frozen_pin.primary, .owner = retained, .release = Archive.release };
     } else null;
-    return .{ .alloc = pin.alloc, .io = pin.io, .primary = pin.primary, .archive = archive, .identity = .{
+    return .{ .alloc = pin.alloc, .io = pin.io, .primary = pin.primary, .byte_range = pin.byte_range, .archive = archive, .identity = .{
         .group_id = group_id,
         .namespace = pin.namespace,
         .through_index = through_index,

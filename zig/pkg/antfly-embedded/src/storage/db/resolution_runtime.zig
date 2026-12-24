@@ -2625,6 +2625,7 @@ fn catchUpWindowWithOrdered(
         ordered: ?OrderedWriter,
         seen_sequences: *std.AutoHashMapUnmanaged(u64, void),
         max_seen: u64,
+        pending_sequence: ?u64 = null,
 
         fn consume(ptr: *anyopaque, sequence: u64, payload: []const u8) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -2633,7 +2634,10 @@ fn catchUpWindowWithOrdered(
             var decoded = try change_journal_mod.decodeRecord(self.gpa, payload);
             defer decoded.deinit();
             if (self.ordered) |writer| {
-                if (try writer.process(writer.ptr, self.gpa, self.resolvers, self.store, self.provider, decoded.record.changed_artifact_keys, self.candidate_source, self.embedder)) {
+                if (writer.process(writer.ptr, self.gpa, self.resolvers, self.store, self.provider, decoded.record.changed_artifact_keys, self.candidate_source, self.embedder) catch |err| {
+                    if (err == error.ArtifactPublicationPending) self.pending_sequence = sequence;
+                    return err;
+                }) {
                     self.max_seen = @max(self.max_seen, sequence);
                     return;
                 }
@@ -2670,7 +2674,14 @@ fn catchUpWindowWithOrdered(
     var seen_sequences = std.AutoHashMapUnmanaged(u64, void).empty;
     defer seen_sequences.deinit(gpa);
     ctx.seen_sequences = &seen_sequences;
-    const stats = try replay_source.forEachMatchingRecord(gpa, from_sequence, .resolution, max_records, &ctx, Ctx.consume);
+    const stats = replay_source.forEachMatchingRecord(gpa, from_sequence, .resolution, max_records, &ctx, Ctx.consume) catch |err| {
+        // A later publication may wait for several consensus rounds. Expose
+        // the complete prefix to the caller for durable checkpointing. Never
+        // include the pending record, even if some of its keys were accepted.
+        if (err == error.ArtifactPublicationPending and ctx.max_seen > from_sequence and
+            ctx.max_seen < (ctx.pending_sequence orelse 0)) return ctx.max_seen;
+        return err;
+    };
     // A batch bounded by scanned work can end on records without this hint;
     // they need nothing, so progress covers them too.
     return @max(ctx.max_seen, stats.last_sequence);
@@ -6064,6 +6075,39 @@ test "SourceCandidateProvider refreshes retained candidates on lexical revision 
         source.epoch += 1;
         configs[0].config_generation += 1;
     }
+}
+
+test "resolution window checkpoints accepted records before a pending ordered publication" {
+    const a = testing.allocator;
+    const Worker = struct {
+        accepted_calls: usize = 0,
+        pending: bool = true,
+
+        fn process(ptr: *anyopaque, _: Allocator, _: []const ResolverConfig, _: resolver_lib.ArtifactStore, _: ?resolver_lib.CandidateProvider, keys: []const []const u8, _: ?CandidateSource, _: ?embedder_mod.DenseEmbedder) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.eql(u8, keys[0], "accepted")) self.accepted_calls += 1 else if (self.pending) return error.ArtifactPublicationPending;
+            return true;
+        }
+    };
+    var fake = FakeStore{ .alloc = a };
+    defer fake.deinit();
+    var das = DbArtifactStore(FakeStore){ .store = &fake };
+    const store = das.artifactStore();
+    var local = CaptureWriter{ .alloc = a, .store = store };
+    defer local.deinit();
+    const accepted = try change_journal_mod.encodeRecord(a, .{ .sequence = 16, .changed_artifact_keys = &.{"accepted"}, .target_hints = &.{.resolution} });
+    defer a.free(accepted);
+    const pending = try change_journal_mod.encodeRecord(a, .{ .sequence = 17, .changed_artifact_keys = &.{"pending"}, .target_hints = &.{.resolution} });
+    defer a.free(pending);
+    var source = FakeSource{ .records = &.{ .{ .sequence = 16, .payload = accepted }, .{ .sequence = 17, .payload = pending } } };
+    var worker = Worker{};
+    const ordered = OrderedWriter{ .ptr = &worker, .process = Worker.process };
+    const cut = try catchUpWindowWithOrdered(a, source.source(), &.{}, store, null, 14, 0, &local, CaptureWriter.writeFn, null, null, ordered);
+    try testing.expectEqual(16, cut);
+    try testing.expectError(error.ArtifactPublicationPending, catchUpWindowWithOrdered(a, source.source(), &.{}, store, null, cut, 0, &local, CaptureWriter.writeFn, null, null, ordered));
+    worker.pending = false;
+    try testing.expectEqual(17, try catchUpWindowWithOrdered(a, source.source(), &.{}, store, null, cut, 0, &local, CaptureWriter.writeFn, null, null, ordered));
+    try testing.expectEqual(1, worker.accepted_calls);
 }
 
 test "incremental resolution binds shared candidate ranges before top-k for exact prefix and ANN" {
