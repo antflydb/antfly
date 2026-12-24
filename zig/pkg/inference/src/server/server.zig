@@ -26510,7 +26510,32 @@ pub const Node = struct {
         } else if (try ctx.body()) |raw| {
             // Preserve numeric lexemes for the typed integer parser. The
             // routing predicates inspect only keys, strings and booleans.
-            const envelope = std.json.parseFromSlice(std.json.Value, ctx.allocator, raw, .{ .parse_numbers = false }) catch null;
+            // An inline recording is megabytes of base64 in one string: it
+            // is lifted out before the JSON scanner sees it and put back as
+            // a slice of the body (`LiftedJsonString`), so the body is
+            // neither scanned a byte at a time nor copied.
+            // `ANTFLY_DISABLE_REQUEST_STRING_LIFT=1` parses the whole body.
+            const parse_started = if (serverGenerateTimingEnabled()) platform.time.monotonicNs() else 0;
+            var lifted_audio: ?LiftedJsonString = null;
+            defer if (lifted_audio) |*lifted| lifted.deinit(ctx.allocator);
+            var audio_lifted = false;
+            const envelope = lifted: {
+                if (!platform.env.getenvBool("ANTFLY_DISABLE_REQUEST_STRING_LIFT")) whole: {
+                    var nonce: [8]u8 = undefined;
+                    ctx.io.random(&nonce);
+                    lifted_audio = (LiftedJsonString.init(ctx.allocator, raw, std.mem.readInt(u64, &nonce, .little)) catch break :whole) orelse break :whole;
+                    var reduced = std.json.parseFromSlice(std.json.Value, ctx.allocator, lifted_audio.?.reduced, .{ .parse_numbers = false }) catch break :whole;
+                    if (reduced.value == .object) if (reduced.value.object.getPtr("audio")) |audio| {
+                        if (lifted_audio.?.restoreString(audio)) {
+                            audio_lifted = true;
+                            break :lifted reduced;
+                        }
+                    };
+                    reduced.deinit();
+                }
+                break :lifted std.json.parseFromSlice(std.json.Value, ctx.allocator, raw, .{ .parse_numbers = false }) catch null;
+            };
+            if (serverGenerateTimingEnabled()) std.log.info("read request parse bytes={d} lifted={} parse_us={d}", .{ raw.len, audio_lifted, (platform.time.monotonicNs() -| parse_started) / std.time.ns_per_us });
             if (envelope) |parsed_document| {
                 defer if (parsed_image == null) parsed_document.deinit();
                 if (parsed_document.value == .object) if (parsed_document.value.object.get("model")) |model| {
@@ -44344,10 +44369,30 @@ const LiftedJsonString = struct {
                 if (escapes % 2 == 0) break;
                 close += 1;
             }
-            if (close - (open + 1) >= minimum_len and plain(raw[open + 1 .. close])) return .{ .start = open + 1, .end = close };
+            if (close - (open + 1) >= minimum_len) {
+                const literal = raw[open + 1 .. close];
+                if (plain(literal[dataUrlHeader(literal)..])) return .{ .start = open + 1, .end = close };
+            }
             pos = close + 1;
         }
         return null;
+    }
+
+    /// Length of a leading `data:<media type>;base64,` whose bytes equal
+    /// their JSON value (printable ASCII with no quote or backslash), or 0.
+    /// The payload after it is then held to the base64 alphabet like a bare
+    /// literal.
+    fn dataUrlHeader(literal: []const u8) usize {
+        const scheme = "data:";
+        const marker = ";base64,";
+        if (!std.mem.startsWith(u8, literal, scheme)) return 0;
+        const comma = std.mem.indexOfScalar(u8, literal[0..@min(literal.len, 256)], ',') orelse return 0;
+        if (comma + 1 < scheme.len + marker.len or !std.mem.eql(u8, literal[comma + 1 - marker.len .. comma + 1], marker)) return 0;
+        for (literal[0..comma]) |byte| switch (byte) {
+            0x20...0x21, 0x23...0x5b, 0x5d...0x7e => {},
+            else => return 0,
+        };
+        return comma + 1;
     }
 
     /// Every byte is in the standard base64 alphabet or its padding.
@@ -44387,6 +44432,14 @@ const LiftedJsonString = struct {
         return .{ .value = raw[range.start..range.end], .reduced = reduced, .token = token };
     }
 
+    /// Put the lifted value back into a string of the parsed request that
+    /// is exactly the token. False when `slot` is anything else.
+    fn restoreString(self: *const LiftedJsonString, slot: *std.json.Value) bool {
+        if (slot.* != .string or !std.mem.eql(u8, slot.string, &self.token)) return false;
+        slot.* = .{ .string = self.value };
+        return true;
+    }
+
     /// Put the lifted value back where the parsed request holds the token:
     /// the `data` of a media input. False when the token landed anywhere
     /// else, in which case the caller parses the original body.
@@ -44400,6 +44453,42 @@ const LiftedJsonString = struct {
         return true;
     }
 };
+
+test "an inline base64 data URL is lifted with its header and restored as a string" {
+    const a = std.testing.allocator;
+    const payload = try a.alloc(u8, LiftedJsonString.minimum_len + 5);
+    defer a.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i % 64];
+    @memcpy(payload[payload.len - 2 ..], "==");
+    const header = "data:audio/wav;base64,";
+    const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"audio\":\"{s}{s}\",\"audio_options\":{{\"language\":\"en\"}}}}", .{ header, payload });
+    defer a.free(body);
+    var lifted = (try LiftedJsonString.init(a, body, 7)).?;
+    defer lifted.deinit(a);
+    try std.testing.expectEqual(header.len + payload.len, lifted.value.len);
+    try std.testing.expect(std.mem.startsWith(u8, lifted.value, header) and std.mem.endsWith(u8, lifted.value, payload));
+    // The value is the body's own bytes, not a copy.
+    try std.testing.expectEqual(@intFromPtr(body.ptr) + std.mem.indexOf(u8, body, header).?, @intFromPtr(lifted.value.ptr));
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, lifted.reduced, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    try std.testing.expect(!lifted.restoreString(parsed.value.object.getPtr("model").?));
+    try std.testing.expect(lifted.restoreString(parsed.value.object.getPtr("audio").?));
+    try std.testing.expectEqualStrings(lifted.value, parsed.value.object.get("audio").?.string);
+    var whole = try std.json.parseFromSlice(std.json.Value, a, body, .{ .parse_numbers = false });
+    defer whole.deinit();
+    try std.testing.expectEqualStrings(whole.value.object.get("audio").?.string, parsed.value.object.get("audio").?.string);
+
+    // A header the JSON scanner would change, one that is not base64, and
+    // a payload outside the alphabet leave the literal to the scanner.
+    try std.testing.expectEqual(@as(usize, 0), LiftedJsonString.dataUrlHeader("data:audio/w\\u0061v;base64,AAAA"));
+    try std.testing.expectEqual(@as(usize, 0), LiftedJsonString.dataUrlHeader("data:text/plain,AAAA"));
+    try std.testing.expectEqual(@as(usize, 0), LiftedJsonString.dataUrlHeader("AAAA"));
+    try std.testing.expectEqual(header.len, LiftedJsonString.dataUrlHeader(header ++ "AAAA"));
+    payload[100] = '%';
+    const escaped = try std.fmt.allocPrint(a, "{{\"audio\":\"{s}{s}\"}}", .{ header, payload });
+    defer a.free(escaped);
+    try std.testing.expect(try LiftedJsonString.init(a, escaped, 7) == null);
+}
 
 test "a long plain JSON string is lifted and restored as media data" {
     const a = std.testing.allocator;

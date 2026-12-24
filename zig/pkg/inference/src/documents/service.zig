@@ -563,9 +563,12 @@ pub fn Service(comptime Node: type) type {
                 // bound even when the reader has a smaller processing budget.
                 source_limits.max_pages = if (request.metadata_only) sources.max_source_pages else run.limits.max_pages -| run.usage.visited_pages;
                 source_limits.max_source_bytes = run.limits.max_source_bytes -| run.source_bytes;
+                const stage_timing = request.audio != null and @import("antfly_platform").env.getenvBool("ANTFLY_SERVER_GENERATE_TIMING");
+                const source_started = if (stage_timing) @import("antfly_platform").time.monotonicNs() else 0;
                 const source_bytes = if (pinned_sources) |refs|
                     try run.durable.?.store.read(source_alloc, refs[source_index], source_limits.max_source_bytes)
                 else if (attached) |attachments| attachments.bytes(source_index) else try downloadSource(node, source_alloc, audio_input, input.url, source_limits.max_source_bytes, control);
+                const source_ready = if (stage_timing) @import("antfly_platform").time.monotonicNs() else 0;
                 if (source_bytes.len > source_limits.max_source_bytes) return error.DocumentSourceLimitExceeded;
                 run.source_bytes += source_bytes.len;
                 if (attached) |payload| if (payload == .audio) {
@@ -579,6 +582,7 @@ pub fn Service(comptime Node: type) type {
                     return err;
                 };
                 defer source.deinit();
+                if (stage_timing) std.log.info("read audio source bytes={d} source_us={d} fingerprint_us={d}", .{ source_bytes.len, (source_ready -| source_started) / std.time.ns_per_us, (@import("antfly_platform").time.monotonicNs() -| source_ready) / std.time.ns_per_us });
                 inputs.items[source_index].media_type = source.input.media_type;
                 const count = try source.pageCount();
                 try fingerprints.append(a, .{ .id = input.id, .page_count = count, .sha256 = try a.dupe(u8, &source.fingerprint), .page_number = if (attached) |attachments| attachments.pageNumber(source_index) else null });
