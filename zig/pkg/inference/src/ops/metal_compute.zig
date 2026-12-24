@@ -8046,6 +8046,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // A live alias of a model slot holds this key's value and belongs to
         // the model cache: reuse it, never rebind or clear it from a request.
         if (prior) |entry| if (entry.borrowed_model_slot or reusable or (preparation_scope != 0 and entry.preparation_scope == preparation_scope)) return entry.slot;
+        // A weight the model published is projected from its model slot on
+        // every path; a request slot would be a second copy of it, made
+        // again by each request that reaches the weight outside a schedule.
+        if (prior == null) if (try self.ensureModelDenseLinearSlot(weight, bias, in_dim, out_dim, false, false)) |slot| return slot;
         const weight_buf = toBuf(weight);
         const bias_buf = toBuf(bias);
         const retain_dense_fallback = prefer_dense_mirror or weight_buf.quantized_storage != null or weight_buf.runtime_quantized_storage != null;
