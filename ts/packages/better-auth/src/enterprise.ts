@@ -26,10 +26,13 @@ import type { BetterAuthPlugin, DBAdapter, DBTransactionAdapter } from "better-a
 import { createAuthMiddleware } from "better-auth/api";
 
 import {
-  clearSessionReferences,
-  installSessionLogout,
-  otherSessionLogout,
-} from "./enterprise-sessions.js";
+  addEviction,
+  cleanupModel,
+  finishEvictions,
+  retryEvictions,
+  stageEvictions,
+} from "./enterprise-evictions.js";
+import { installSessionLogout, otherSessionLogout } from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
 type Roles = Readonly<Record<string, readonly string[]>>;
@@ -504,6 +507,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     return rows.length;
   }
 
+  let retryCleanup: (() => Promise<void>) | undefined;
   async function maintain() {
     const source = o.scim ?? o.sso;
     if (!source) throw denied();
@@ -513,8 +517,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
         if (!more) return;
       }
     };
-    // Both queues progress even when a projection needs operator attention.
-    const results = await Promise.allSettled([flush(), cleanup()]);
+    // All queues progress even when a projection needs operator attention.
+    const results = await Promise.allSettled([flush(), cleanup(), retryCleanup?.()]);
     const failures = results.filter((r) => r.status === "rejected").map((r) => r.reason);
     if (failures.length) throw new AggregateError(failures, "Antfly identity maintenance pending");
   }
@@ -579,10 +583,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
 
     function evict(attempt: Attempt, user: string, token: string) {
       attempt.evictions ??= new Map();
-      const evictions = attempt.evictions;
-      const tokens = evictions.get(user) ?? new Set<string>();
-      tokens.add(token);
-      evictions.set(user, tokens);
+      addEviction(attempt.evictions, user, token);
     }
 
     // Better Auth drains its callbacks *after* adapter.transaction returns.
@@ -591,20 +592,16 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     async function transaction<T>(
       work: (tx: DBTransactionAdapter, attempt: Attempt) => Promise<T>
     ) {
-      const { result, attempt } = await adapter.transaction(async (tx) => {
+      const { result, attempt, jobs } = await adapter.transaction(async (tx) => {
         const attempt: Attempt = { users: new Set() };
-        return { result: await work(tx, attempt), attempt };
+        const result = await work(tx, attempt);
+        const jobs = attempt.evictions
+          ? await stageEvictions(ctx, tx, o.directory, attempt.evictions)
+          : [];
+        return { result, attempt, jobs };
       });
       const { users, hooks, evictions } = attempt;
-      if (cache && evictions) {
-        for (const [user, tokens] of evictions) {
-          try {
-            await clearSessionReferences(cache, user, tokens);
-          } catch {
-            ctx.logger.error("Failed to evict committed Better Auth sessions");
-          }
-        }
-      }
+      if (evictions) await finishEvictions(ctx, evictions, jobs);
       if (users.size) {
         const owners = deliveries(tryGetCurrentAuthEndpointContext()?.context);
         if (owners) {
@@ -629,6 +626,21 @@ export function antflyEnterprise(options: EnterpriseOptions) {
 
       function mutateMany(input: Bulk, expiresAt?: Date) {
         return run(async (tx, attempt) => {
+          // Removing already-expired physical rows is housekeeping only.
+          if (
+            !expiresAt &&
+            input.model === "session" &&
+            input.where.every((f) => f.connector !== "OR") &&
+            input.where.some(
+              (f) =>
+                f.field === "expiresAt" &&
+                f.operator === "lte" &&
+                f.value instanceof Date &&
+                f.value.getTime() <= Date.now()
+            )
+          ) {
+            return tx.deleteMany(input);
+          }
           const { users } = attempt;
           // Bare adapter calls have neither an endpoint after hook nor a
           // transaction callback queue. Capture the exact deleted rows so
@@ -759,6 +771,14 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   const plugin = {
     id: "antfly-enterprise",
     schema: {
+      [cleanupModel]: {
+        fields: {
+          directory: { type: "string", required: true, index: true },
+          payload: { type: "string", required: true },
+          attempts: { type: "number", required: true, defaultValue: 0 },
+          nextAttempt: { type: "string", required: true, index: true },
+        },
+      },
       [model]: {
         fields: {
           key: { type: "string", required: true, unique: true },
@@ -792,7 +812,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           Object.hasOwn(ctx.tables, model)
         ),
       ];
-      installSessionLogout(ctx);
+      retryCleanup = () => retryEvictions(ctx, o.directory);
+      installSessionLogout(ctx, o.directory);
       return {
         context: {
           adapter: withSessionLifecycle(ctx),

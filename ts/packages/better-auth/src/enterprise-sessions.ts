@@ -19,144 +19,35 @@ import {
   getCurrentDBAdapterAsyncLocalStorage,
   queueAfterTransactionHook,
   runWithTransaction,
-  tryGetCurrentAuthEndpointContext,
 } from "@better-auth/core/context";
 import type { DBTransactionAdapter } from "better-auth";
+import {
+  addEviction,
+  cacheConcurrency,
+  finishEvictions,
+  references,
+  stageEvictions,
+} from "./enterprise-evictions.js";
+import {
+  deferProviderPlanning,
+  installProviderPlanning,
+  revokeGrants,
+} from "./enterprise-oauth.js";
 
 type Selection = { id: string; token: string; userId: string; expiresAt: Date };
-type Cache = NonNullable<AuthContext["secondaryStorage"]>;
-type Reference = { token: string; expiresAt: number };
 const sessionBatch = 100;
-const cacheConcurrency = 64;
-
-async function references(cache: Cache, userId: string): Promise<Reference[]> {
-  const raw = await cache.get(`active-sessions-${userId}`);
-  if (!raw) return [];
-  const refs = typeof raw === "string" ? JSON.parse(raw) : raw;
-  if (!Array.isArray(refs)) throw new Error("Invalid Better Auth session index");
-  return refs;
-}
-
-// Better Auth 1.7 stores a JSON list of token references alongside the session
-// keys. Read the current list *after* the deletes so newer logins are retained.
-export async function clearSessionReferences(cache: Cache, userId: string, removed: Set<string>) {
-  if (!removed.size) return;
-  const keys = [...removed];
-  const failed = new Set<string>();
-  for (let i = 0; i < keys.length; i += cacheConcurrency) {
-    await Promise.all(
-      keys.slice(i, i + cacheConcurrency).map(async (token) => {
-        try {
-          await cache.delete(token);
-        } catch {
-          // Continue evicting independent sessions and keep the failed keys
-          // discoverable for the next logout.
-          failed.add(token);
-        }
-      })
-    );
-  }
-  await compactReferences(cache, userId, removed, failed);
-  if (failed.size) throw new Error("Failed to evict committed Better Auth sessions");
-}
-
-async function compactReferences(
-  cache: Cache,
-  userId: string,
-  removed: Set<string>,
-  failed: Set<string>
-) {
-  const index = `active-sessions-${userId}`;
-  const refs = await references(cache, userId);
-  const now = Date.now();
-  let latest = 0;
-  const kept = refs.filter((ref) => {
-    if ((removed.has(ref.token) && !failed.has(ref.token)) || ref.expiresAt <= now) return false;
-    latest = Math.max(latest, ref.expiresAt);
-    return true;
-  });
-  if (kept.length === refs.length) return;
-  if (!kept.length) await cache.delete(index);
-  else await cache.set(index, JSON.stringify(kept), Math.ceil((latest - now) / 1000));
-}
 
 type Internal = AuthContext["internalAdapter"];
-type Find = Parameters<DBTransactionAdapter["findMany"]>[0];
-type OAuthRow = { id: string; sessionId: string; clientId: string };
-
-// The OAuth provider prepares one back-channel logout plan per session. Feed
-// its exact unprojected lookups from this page's snapshot. Keep the provider
-// responsible for eligibility, offline grants and post-commit notifications.
-async function logoutLookups(tx: DBTransactionAdapter, sessions: Selection[]) {
-  const clients = new Set<string>();
-  async function index(model: string, field: "sessionId" | "clientId", keys: string[]) {
-    const result = new Map<string, OAuthRow[]>();
-    for (let i = 0; i < keys.length; i += sessionBatch) {
-      const batch = keys.slice(i, i + sessionBatch);
-      let cursor: string | undefined;
-      for (;;) {
-        const page: OAuthRow[] = await tx.findMany<OAuthRow>({
-          model,
-          where: [
-            { field, operator: "in", value: batch },
-            ...(cursor ? [{ field: "id", operator: "gt" as const, value: cursor }] : []),
-          ],
-          sortBy: { field: "id", direction: "asc" },
-          limit: 256,
-        });
-        for (const row of page) {
-          const entries = result.get(row[field]) ?? [];
-          entries.push(row);
-          result.set(row[field], entries);
-          if (field === "sessionId") clients.add(row.clientId);
-        }
-        if (page.length < 256) break;
-        cursor = page[page.length - 1]?.id;
-      }
-    }
-    return result;
-  }
-  const ids = sessions.map((row) => row.id);
-  const access = await index("oauthAccessToken", "sessionId", ids);
-  const refresh = await index("oauthRefreshToken", "sessionId", ids);
-  const client = await index("oauthClient", "clientId", [...clients]);
-
-  return (query: Find, sessionId: string) => {
-    const filter = query.where?.[0];
-    if (
-      !filter ||
-      query.where?.length !== 1 ||
-      Object.keys(query).some((k) => k !== "model" && k !== "where") ||
-      filter.mode ||
-      filter.connector
-    )
-      return;
-    if (filter.field === "sessionId" && !filter.operator && filter.value === sessionId) {
-      if (query.model === "oauthAccessToken") return access.get(sessionId) ?? [];
-      if (query.model === "oauthRefreshToken") return refresh.get(sessionId) ?? [];
-    }
-    const values = filter.value;
-    if (
-      query.model === "oauthClient" &&
-      filter.field === "clientId" &&
-      filter.operator === "in" &&
-      Array.isArray(values) &&
-      values.every((id) => typeof id === "string" && clients.has(id))
-    ) {
-      return (values as string[]).flatMap((id) => client.get(id) ?? []);
-    }
-  };
-}
 
 // Better Auth 1.7 keeps plugin and application hook chains private. Its bulk
 // operation vetoes the entire selection on the first false. Give each chain
 // one prefetched row in a transaction-local adapter and record its decision.
 // An empty physical token list prevents pre-commit secondary storage deletes.
-// All hook queries outside the selection and provider lookups use tx.
+// All hook queries outside the selection use tx.
 async function sessionDecision(
   original: Internal,
   row: Selection,
-  lookups?: Awaited<ReturnType<typeof logoutLookups>>
+  pendingHooks: Array<() => Promise<void>>
 ) {
   const storage = await getCurrentDBAdapterAsyncLocalStorage();
   const scope = storage.getStore();
@@ -177,15 +68,16 @@ async function sessionDecision(
   const hooks: DBTransactionAdapter = {
     ...tx,
     async findMany<T>(query: Parameters<DBTransactionAdapter["findMany"]>[0]) {
-      if (!ours(query))
-        return (lookups?.(query, row.id) as T[] | undefined) ?? tx.findMany<T>(query);
+      if (!ours(query)) return tx.findMany<T>(query);
       inspected = true;
       return [row as T];
     },
     deleteMany: (input) => (ours(input) ? approve() : tx.deleteMany(input)),
     updateMany: (input) => (ours(input) ? approve() : tx.updateMany(input)),
   };
-  await storage.run({ ...scope, adapter: hooks }, () => original.deleteSessions(selection));
+  await storage.run({ ...scope, adapter: hooks, pendingHooks }, () =>
+    original.deleteSessions(selection)
+  );
   if (!inspected) throw new Error("Unsupported Better Auth session hook protocol");
   return approved;
 }
@@ -194,70 +86,73 @@ type Logout =
   | { userId: string; tokens?: undefined; deletingUser?: boolean }
   | { userId?: string; tokens: string[]; deletingUser?: false };
 
-// Register eviction before the per-session after hooks. Each retry of the
-// enclosing transaction gets its own selection and after-commit callback.
 async function logoutEvictions(ctx: AuthContext, target: Logout) {
   const cache = ctx.secondaryStorage;
-  // Better Auth's deleteUser already queues its own account cleanup.
-  if (!cache || target.deletingUser) return;
+  if (!cache) return;
   const { userId, tokens } = target;
   const removed = new Map<string, Set<string>>();
   const missing = userId === undefined ? new Set(tokens) : undefined;
+  let accountIndex: string[] | undefined;
   if (userId !== undefined) {
     // Snapshot before selecting live rows. An earlier failed eviction can
     // leave an index entry after its row has already been removed.
     const candidates = tokens ?? (await references(cache, userId)).map((ref) => ref.token);
+    if (target.deletingUser) accountIndex = candidates;
     removed.set(userId, new Set(candidates));
   }
-  function add(owner: string, token: string) {
-    const keys = removed.get(owner) ?? new Set<string>();
-    keys.add(token);
-    removed.set(owner, keys);
-  }
   const failed = () => ctx.logger.error("Failed to evict committed Better Auth sessions");
-  await queueAfterTransactionHook(async () => {
-    // A token-only retry has no owner in the database. Read just the
-    // missing keys after commit to recover their active-session indexes.
-    const orphaned = missing ? [...missing] : [];
-    for (let i = 0; i < orphaned.length; i += cacheConcurrency) {
-      await Promise.all(
-        orphaned.slice(i, i + cacheConcurrency).map(async (token) => {
-          try {
-            const value = await cache.get(token);
-            const entry = typeof value === "string" ? JSON.parse(value) : value;
-            if (entry?.session?.token === token && typeof entry.session.userId === "string")
-              add(entry.session.userId, token);
-          } catch {
-            failed();
-          }
-        })
-      );
-    }
-    for (const [owner, keys] of removed) {
-      try {
-        await clearSessionReferences(cache, owner, keys);
-      } catch {
-        failed();
-      }
-    }
-  });
-  return (row: Selection, approved: boolean) => {
-    missing?.delete(row.token);
-    if (approved) add(row.userId, row.token);
-    else removed.get(row.userId)?.delete(row.token);
+  const stage = async (tx: DBTransactionAdapter, directory: string) => {
+    const jobs = await stageEvictions(ctx, tx, directory, removed);
+    await queueAfterTransactionHook(
+      async () => {
+        // Better Auth deletes the account's indexed keys before compacting
+        // the index. Only repeat work for keys it missed or failed to clear.
+        if (accountIndex && userId !== undefined) {
+          const remaining = new Set((await references(cache, userId)).map((ref) => ref.token));
+          const keys = removed.get(userId);
+          for (const token of accountIndex) if (!remaining.has(token)) keys?.delete(token);
+        }
+        // A token-only retry has no owner in the database. Read just the
+        // missing keys after commit to recover their active-session indexes.
+        const orphaned = missing ? [...missing] : [];
+        for (let i = 0; i < orphaned.length; i += cacheConcurrency) {
+          await Promise.all(
+            orphaned.slice(i, i + cacheConcurrency).map(async (token) => {
+              try {
+                const value = await cache.get(token);
+                const entry = typeof value === "string" ? JSON.parse(value) : value;
+                if (entry?.session?.token === token && typeof entry.session.userId === "string")
+                  addEviction(removed, entry.session.userId, token);
+              } catch {
+                failed();
+              }
+            })
+          );
+        }
+        await finishEvictions(ctx, removed, jobs);
+      },
+      { onError: failed }
+    );
   };
+  function record(row: Selection, approved: boolean) {
+    missing?.delete(row.token);
+    if (approved) addEviction(removed, row.userId, row.token);
+    else removed.get(row.userId)?.delete(row.token);
+  }
+  return { record, stage };
 }
 
-async function logout(ctx: AuthContext, original: Internal, target: Logout) {
+async function logout(ctx: AuthContext, original: Internal, directory: string, target: Logout) {
   const { adapter, secondaryStorage: cache, options } = ctx;
   const { userId, tokens, deletingUser } = target;
   if (!tokens && !userId) throw new Error("Missing session owner");
   const preserve = !deletingUser && cache && options.session?.preserveSessionInDatabase;
-  const oauth = ctx.hasPlugin("oauth-provider") && tryGetCurrentAuthEndpointContext();
+  const oauth = ctx.hasPlugin("oauth-provider");
   await runWithTransaction(adapter, async () => {
     const tx = await getCurrentAdapter(adapter);
     const now = new Date();
-    const record = await logoutEvictions(ctx, target);
+    const evictions = await logoutEvictions(ctx, target);
+    const pendingHooks: Array<() => Promise<void>> = [];
     const live = { field: "expiresAt", operator: "gt" as const, value: now };
     let cursor: string | undefined;
     for (let offset = 0; !tokens || offset < tokens.length; offset += sessionBatch) {
@@ -265,7 +160,7 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
       const rows: Selection[] = await tx.findMany<Selection>({
         model: "session",
         where: [
-          live,
+          ...(preserve || deletingUser ? [live] : []),
           ...(userId !== undefined ? [{ field: "userId", value: userId }] : []),
           ...(batch ? [{ field: "token", operator: "in" as const, value: batch }] : []),
           ...(cursor ? [{ field: "id", operator: "gt" as const, value: cursor }] : []),
@@ -273,11 +168,17 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
         ...(!batch ? { sortBy: { field: "id", direction: "asc" as const } } : {}),
         limit: sessionBatch,
       });
-      const lookups = oauth && rows.length ? await logoutLookups(tx, rows) : undefined;
+      const expired: string[] = [];
       const approved = new Map<string, Selection[]>();
       for (const row of rows) {
-        const allowed = await sessionDecision(original, row, lookups);
-        record?.(row, allowed);
+        if (row.expiresAt <= now) {
+          expired.push(row.id);
+          evictions?.record(row, true);
+          continue;
+        }
+        if (oauth) deferProviderPlanning(row);
+        const allowed = await sessionDecision(original, row, pendingHooks);
+        evictions?.record(row, allowed);
         if (!allowed) {
           if (deletingUser) throw new Error("Account deletion blocked by session policy");
           continue;
@@ -286,6 +187,16 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
         selected.push(row);
         approved.set(row.userId, selected);
       }
+      if (expired.length) {
+        await tx.deleteMany({
+          model: "session",
+          where: [
+            { field: "id", operator: "in", value: expired },
+            { field: "expiresAt", operator: "lte", value: now },
+          ],
+        });
+      }
+      if (oauth && approved.size) await revokeGrants(tx, [...approved.values()].flat(), now);
       for (const [owner, selected] of approved) {
         const where = [
           live,
@@ -313,15 +224,34 @@ async function logout(ctx: AuthContext, original: Internal, target: Logout) {
           { field: "expiresAt", operator: "lte", value: now },
         ],
       });
-      await original.deleteUser(userId);
+      const storage = await getCurrentDBAdapterAsyncLocalStorage();
+      const scope = storage.getStore();
+      if (!scope?.isTransactionActive) throw new Error("User deletion requires a transaction");
+      await storage.run({ ...scope, pendingHooks }, () => original.deleteUser(userId));
     }
+    // Isolate each callback even when logout joins an ambient transaction.
+    // A failing application callback must not skip another session's hooks,
+    // Better Auth's account cleanup, or committed native delivery.
+    const drain = async () => {
+      for (const callback of pendingHooks) {
+        try {
+          await callback();
+        } catch {
+          ctx.logger.error("Better Auth logout after-commit hook failed");
+        }
+      }
+    };
+    if (deletingUser) await queueAfterTransactionHook(drain);
+    await evictions?.stage(tx, directory);
+    if (!deletingUser) await queueAfterTransactionHook(drain);
   });
 }
 
 // Better Auth 1.7 replaces the provisional internal adapter after all plugin
 // initializers have supplied their hooks. Decorate that final instance once,
 // including direct admin calls that never run endpoint middleware.
-export function installSessionLogout(ctx: AuthContext) {
+export function installSessionLogout(ctx: AuthContext, directory: string) {
+  installProviderPlanning(ctx);
   const initial = ctx.internalAdapter;
   Object.defineProperty(ctx, "internalAdapter", {
     configurable: true,
@@ -330,11 +260,11 @@ export function installSessionLogout(ctx: AuthContext) {
     set(original: Internal) {
       const internal: Internal = {
         ...original,
-        deleteUser: (userId) => logout(ctx, original, { userId, deletingUser: true }),
-        deleteUserSessions: (userId) => logout(ctx, original, { userId }),
+        deleteUser: (userId) => logout(ctx, original, directory, { userId, deletingUser: true }),
+        deleteUserSessions: (userId) => logout(ctx, original, directory, { userId }),
         deleteSessions: (tokens, userId?: string) =>
-          logout(ctx, original, { userId, tokens: [...new Set(tokens)] }),
-        deleteSession: (token) => logout(ctx, original, { tokens: [token] }),
+          logout(ctx, original, directory, { userId, tokens: [...new Set(tokens)] }),
+        deleteSession: (token) => logout(ctx, original, directory, { tokens: [token] }),
       };
       Object.defineProperty(ctx, "internalAdapter", {
         configurable: true,

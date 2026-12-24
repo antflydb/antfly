@@ -105,6 +105,8 @@ Apply the generated Better Auth migration before starting the new workers. For a
 | `attempts` | 0 |
 | `nextAttempt` | UTC string `1970-01-01T00:00:00.000Z` |
 
+The plugin migration also creates `antflySessionCleanup`. With secondary storage, the bridge records encrypted cache keys in that table in the same transaction as the logout. All workers must share the Better Auth secret configuration. Keep previous secret versions available until their pending jobs have drained.
+
 At startup the bridge copies each provider’s group mappings and indexes its approved role IDs. Recreate the bridge after changing those mappings so validation and delivery use the same configuration.
 
 Login, token issuance and targeted retries use the unique projection key for each of the three sources. For background workers on PostgreSQL and SQLite, apply [the delivery indexes](migrations/enterprise-delivery-indexes.sql) after the plugin migration. Adjust identifiers for custom table or column names. On large live PostgreSQL installations build each index with `CREATE INDEX CONCURRENTLY` outside a transaction.
@@ -115,9 +117,13 @@ The plugin stages a native credential generation change in the transaction that 
 
 Better Auth’s account-wide logout, password changes that revoke sessions, “revoke other sessions” and direct session deletion all run the application and plugin hooks for each live session. “Revoke other sessions” keeps the current session. A veto preserves the affected session. Deleting an application user stages deactivation and clears credentials in the same transaction. A session veto blocks the entire account deletion. Rollbacks publish nothing.
 
-The bridge processes up to 100 sessions per batch in one transaction. With the OAuth provider installed, it loads grants and clients in batches for the provider’s logout hooks. The provider still decides which grants to revoke and sends back-channel notifications after commit. Applications using only provisioning and session management can omit the OAuth provider. The bridge clears the credential models present in the Better Auth schema.
+The bridge processes up to 100 sessions per batch in one transaction. It removes already-expired rows during physical deletion without rerunning logout hooks or advancing the native generation. Preserved sessions retain their audit rows.
 
-After a session logout commits, the bridge evicts the selected cache keys with bounded concurrency and rereads the active session index before compacting it. One failed eviction leaves the key listed for the next logout. Monitor secondary storage errors. Better Auth’s secondary storage interface has no atomic compare-and-set for concurrent index updates.
+Register `bridge.plugin` before `oauthProvider(...)` as shown above so the bridge can batch the provider’s notification lookups. Application hooks always read the live transaction. For each approved session the bridge revokes access grants and refresh grants in pages of 256 before deleting or expiring the session. It leaves previously revoked grants and refresh grants with `offline_access` alone. A grant write failure rolls back the transaction. The provider sends back-channel notifications after commit. Applications using only provisioning and session management can omit the OAuth provider.
+
+After commit the bridge evicts the selected keys with bounded concurrency and rereads the active session index before compacting it. A cache error or process interruption leaves durable work for `bridge.maintain()`, which retries up to 32 jobs per run with exponential backoff. A job covers at most 256 keys. Cached sessions may remain usable until eviction succeeds or they expire. Monitor the age and attempts of pending jobs. Better Auth’s secondary storage interface has no atomic compare-and-set for concurrent index updates.
+
+The bridge logs failed logout callbacks and continues running the remaining callbacks. It retries cache eviction and native delivery independently. Application callbacks and the provider’s back-channel notifications are best effort and are never replayed by the worker.
 
 Better Auth endpoints and `runWithTransaction` finish their session cleanup hooks before automatic native delivery. A bulk logout attempts delivery once per affected account. If Antfly is unavailable, the plugin logs the pending delivery for the worker to retry. Native credentials remain valid until delivery or token expiry. The plugin decorates Better Auth 1.7’s internal adapter at initialization and depends on its transaction context, deletion hooks, OAuth provider queries and session index format. Run the enterprise tests before upgrading Better Auth.
 
