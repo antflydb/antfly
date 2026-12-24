@@ -27,8 +27,15 @@ import sys
 from pathlib import Path
 
 from collect_vector_inventory import ReplicaIndexes
-from recovery.authority import pin_executable, read_bytes
-from recovery.drills import verify_denial_diagnostic
+from recovery.authority import pin_executable
+from recovery.envelope_rotation import (
+    InvalidRotation,
+    read_ring,
+    require,
+    verify,
+    verified_successor,
+    rewrap,
+)
 from recovery.evidence import (
     VerificationError,
     file_generation,
@@ -38,7 +45,6 @@ from recovery.evidence import (
 )
 from recovery.generations import current_generations, recovery_generation
 from recovery.index_controls import WAL_RECEIPTS
-from recovery.key_dependency import EnvelopeDependency, valid_name
 from recovery.native import verify_directory_control
 from recovery.retained_inventory import (
     directory_envelope_members,
@@ -46,52 +52,6 @@ from recovery.retained_inventory import (
     retained_table_envelopes,
 )
 from recovery.voter_rotation import store_owners
-
-
-class InvalidRotation(ValueError):
-    """Diagnostics safe for operator logs."""
-
-
-def require(test, message):
-    if not test:
-        raise InvalidRotation(message)
-
-
-def read_ring(path, pins, *, historical=False):
-    info = path.lstat()
-    require(
-        stat.S_ISREG(info.st_mode)
-        and not info.st_mode & 0o077
-        and info.st_size <= 65536,
-        "expected a private local keyring",
-    )
-    pins[path] = file_generation(info)
-    raw = read_bytes(((path, pins[path]),), limit=65536)
-    ring = json.loads(raw, object_pairs_hook=unique_fields)
-    entries = ring["keys"]
-    active = ring["active"]
-    require(
-        isinstance(entries, list) and entries and (historical or len(entries) == 1),
-        "expected one active local key for live rotation",
-    )
-    keys = {}
-    for entry in entries:
-        key_id = entry["id"]
-        require(
-            valid_name(key_id)
-            and key_id not in keys
-            and re.fullmatch("[0-9a-fA-F]{64}", entry["key"]),
-            "invalid or repeated local key",
-        )
-        keys[key_id] = bytes.fromhex(entry["key"])
-    require(
-        valid_name(active) and active in keys and len(set(keys.values())) == len(keys),
-        "invalid active key or repeated key material",
-    )
-    pin = dict(id=active, sha256=hashlib.sha256(raw).hexdigest())
-    if len(keys) > 1:
-        pin["ids"] = sorted(keys)
-    return pin, keys
 
 
 def generation_lock(member):
@@ -248,27 +208,6 @@ def targets(
             "unexpected directory envelope coverage",
         )
     return selected
-
-
-def verify(binary, path, owner, keyring, allowed_ids):
-    result = subprocess.run(
-        [
-            binary,
-            "storage",
-            "verify-directory-key",
-            path / "directory.key",
-            owner,
-            keyring,
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=30,
-        check=True,
-    )
-    row = json.loads(result.stdout, object_pairs_hook=unique_fields)
-    receipt = EnvelopeDependency.directory_receipt(row, owner=owner, path=path)
-    require(receipt.key_reference in allowed_ids, "unexpected wrapping key")
-    return row
 
 
 def storage_controls(path, pins):
@@ -513,36 +452,6 @@ def reconcile(args, root, fd):
             "voter or rotation inputs changed",
         )
 
-    def verified_successor(name):
-        path = paths[name]
-        owner = selected[path]
-        row = verify(args.antfly, path, owner, args.successor, (new["id"],))
-        EnvelopeDependency.directory_rotation(
-            before[name],
-            row,
-            owner=owner,
-            path=path,
-            predecessor=old["id"],
-            successor=new["id"],
-        )
-        denied = subprocess.run(
-            [
-                args.antfly,
-                "storage",
-                "verify-directory-key",
-                path / "directory.key",
-                owner,
-                args.current,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        require(denied.returncode == 1, "predecessor rejection unverified")
-        verify_denial_diagnostic(denied.stdout, denied.stderr, "storage", "Unavailable")
-        return row
-
     entries = {}
     pending = []
     identities = set()
@@ -573,7 +482,16 @@ def reconcile(args, root, fd):
             pending.append(name)
             ring = args.current
         else:
-            row = verified_successor(name)
+            row = verified_successor(
+                args.antfly,
+                path,
+                owner,
+                args.current,
+                args.successor,
+                old,
+                new,
+                before[name],
+            )
             ring = args.successor
         authenticate_controls(path, ring, physical_digest)
         require(row["sha256"] == physical_digest, "directory receipt differs from disk")
@@ -596,21 +514,7 @@ def reconcile(args, root, fd):
         path = paths[name]
         owner = selected[path]
         check()
-        subprocess.run(
-            [
-                args.antfly,
-                "storage",
-                "rewrap-directory-primary",
-                path,
-                owner,
-                args.current,
-                args.successor,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=60,
-            check=True,
-        )
+        rewrap(args.antfly, path, owner, args.current, args.successor)
         # The replacement changes the primary directory timestamp. Check
         # its archive membership before accepting that one expected change.
         if path.name == "table-db":
@@ -628,7 +532,16 @@ def reconcile(args, root, fd):
         envelope = path / "directory.key"
         require(current_generations(cli), "rotation executable changed")
         pins[envelope] = recovery_generation(envelope)[1]
-        row = verified_successor(name)
+        row = verified_successor(
+            args.antfly,
+            path,
+            owner,
+            args.current,
+            args.successor,
+            old,
+            new,
+            before[name],
+        )
         _, physical_digest = pin_inventory_file(envelope, pins[envelope], {})
         require(row["sha256"] == physical_digest, "directory receipt differs from disk")
         authenticate_controls(path, args.successor, physical_digest)

@@ -13160,6 +13160,45 @@ rows. This drill covers these stopped directories. It does not establish
 erasure of historical records, cloud retention coverage or resumption of
 an in-flight connection.
 
+#### Resume a stopped QuePaxa metadata rotation
+
+Use [rewrap_stopped_metadata.py](../scripts/rewrap_stopped_metadata.py)
+on one exclusively offline epoch-one catalog or agent root. Fence the
+service first. The advisory directory lock only coordinates cooperating
+rotation commands. Keep the plan, executable and four private single-key
+rings outside that root. Use distinct IDs and material for the current
+and successor WAL and projection keys. Add `--agent-group "$agent_group"`
+and use the agent incarnation when operating on an agent voter.
+
+```bash
+umask 077
+rotate=(python3.12 scripts/rewrap_stopped_metadata.py
+  --antfly "$ANTFLY_BINARY" --root "$replica" --node "$voter_id"
+  --incarnation "$incarnation" --wal "$wal_current" "$wal_next"
+  --metadata "$metadata_current" "$metadata_next")
+"${rotate[@]}" > "$plan"
+```
+
+Review the two authenticated stores, owners and key references. Pin the
+exact plan digest in the independent approval record. Supply that approved
+digest on every retry. Keep the same root mounted and preserve the plan.
+
+```bash
+resume=("${rotate[@]}" --plan "$plan" --expect-plan-sha256 "$approved_digest")
+"${resume[@]}"             # inspect without writing
+"${resume[@]}" --advance   # at most one pending envelope
+"${resume[@]}" --advance
+"${resume[@]}"             # require an empty pending list
+```
+
+After interruption, inspect again with the original plan. The command
+checks both envelopes before each write, authenticates already replaced
+envelopes with the successor and checks explicit rejection of the old key.
+The payload generation digest detects filesystem changes across calls.
+It does not authenticate payload contents. Keep the voter stopped until
+both roles have advanced. Reconcile retained dependencies separately and
+verify a cold read with the successor rings before considering retirement.
+
 #### Collect stopped QuePaxa catalog dependencies
 
 Use [collect_quepaxa_catalog_inventory.py](../scripts/collect_quepaxa_catalog_inventory.py)

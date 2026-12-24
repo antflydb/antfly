@@ -522,8 +522,13 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
         def wait_for_quorum(remaining):
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
-                if leader := quorum(remaining):
-                    return leader
+                try:
+                    if leader := quorum(remaining):
+                        return leader
+                except (requests.ConnectionError, requests.Timeout):
+                    # Retry only the read-only readiness probe within its deadline.
+                    if time.monotonic() >= deadline:
+                        raise
                 assert all(processes[i].poll() is None for i in remaining)
                 time.sleep(0.1)
             return None

@@ -9583,11 +9583,54 @@ def _rotate_stopped_metadata(
         assert missing["unlisted_envelopes"] == [f"{target.path}/directory.key"]
     check_dependencies()
 
+    command = [
+        sys.executable,
+        "-B",
+        REPO_ROOT.parent / "scripts/rewrap_stopped_metadata.py",
+        "--antfly",
+        binary,
+        "--root",
+        retained,
+        "--node",
+        str(issuer),
+        "--incarnation",
+        incarnation,
+    ]
+    if agent_group is not None:
+        command.extend(["--agent-group", str(agent_group)])
+    for role in ("WAL", "METADATA"):
+        command.extend(["--" + role.lower(), rings[role], next_rings[role]])
+    plan = work / "retained-plan.json"
+    raw = subprocess.check_output(command, timeout=30)
+    plan.write_bytes(raw)
+    command.extend(
+        ["--plan", plan, "--expect-plan-sha256", hashlib.sha256(raw).hexdigest()]
+    )
+    planned = json.loads(raw)["stores"]
+    for target in targets:
+        assert (
+            planned[target.role] == receipts[retained / target.path / "directory.key"]
+        )
     for target in targets:
         for root in [*roots.values(), retained]:
             assert any(path.is_relative_to(root / target.path) for path in original)
-        pending.remove(inventory(retained, target, rotate=True))
+        report = json.loads(
+            subprocess.check_output([*command, "--advance"], timeout=30)
+        )
+        pending.remove(target.role)
+        assert report["pending"] == sorted(pending)
+        for store in targets:
+            envelope = retained / store.path / "directory.key"
+            if store == target:
+                receipts[envelope] = report["stores"][store.role]
+            else:
+                assert report["stores"][store.role] == receipts[envelope]
+        assert json.loads(subprocess.check_output(command, timeout=30)) == report
         check_dependencies()
+    assert (
+        json.loads(subprocess.check_output([*command, "--advance"], timeout=30))
+        == report
+    )
     assert payload_hashes() == original
     for role, ring in next_rings.items():
         env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(ring)
