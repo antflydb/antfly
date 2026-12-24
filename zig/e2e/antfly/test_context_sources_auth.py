@@ -4288,15 +4288,15 @@ def test_retrieval_rechecks_grant_after_model_call(
     "derived_artifact_auth_api", ["encrypted-quepaxa"], indirect=True
 )
 @pytest.mark.parametrize("regrant", [False, True], ids=["revoked", "regranted"])
+@pytest.mark.parametrize("ranked", [False, True], ids=["direct", "ranked"])
 def test_quepaxa_retrieval_revocation(
     derived_artifact_auth_api,
     regrant,
+    ranked,
     echo_generator,  # noqa: F811 - imported pytest fixture
 ):
-    # QuePaxa does not yet negotiate inherited context audiences for
-    # foreign artifact inputs. Exercise the direct full-text source here.
     _exercise_retrieval_revocation(
-        derived_artifact_auth_api, regrant, False, echo_generator
+        derived_artifact_auth_api, regrant, ranked, echo_generator
     )
 
 
@@ -4361,6 +4361,7 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
             full_text_search={"field": "statement", "match": "nebula"},
             fields=["body"],
         )
+    ingress = _retrieval_ingress(api)
     api.batch_write(
         "answers",
         {
@@ -4369,20 +4370,54 @@ def _exercise_retrieval_revocation(api, regrant, ranked, generator):
         },
     )
     if ranked:
+        if isinstance(api, _QuePaxaArtifactApi):
+            # Observe the replicated statement at the second ingress before
+            # checking the independent local full-text projection.
+            assert _wait_until(
+                _statement_containing(ingress, "answers", "doc:a", "brief", marker)
+            )
+        readiness = {"rebuilding": 0, "empty": 0}
 
         def published():
-            result = api.post(
+            response = ingress.request_raw(
+                "POST",
                 "/tables/answers/query",
-                {k: v for k, v in query.items() if k != "table"},
+                json={k: v for k, v in query.items() if k != "table"},
+                timeout=15,
             )
-            return result["responses"][0]["hits"]["hits"]
+            if (
+                response.status_code == 503
+                and response.json().get("code") == "index_rebuilding"
+            ):
+                readiness["rebuilding"] += 1
+                return None
+            response.raise_for_status()
+            hits = response.json()["responses"][0]["hits"]["hits"]
+            if not hits:
+                readiness["empty"] += 1
+            return hits
 
         hits = _wait_until(published)
+        if not hits and isinstance(api, _QuePaxaArtifactApi):
+            import re
+
+            # Keep source rows, prompts and credentials out of test diagnostics.
+            failures = sorted(
+                set(
+                    re.findall(
+                        r"(?:err=|failed: |will retry: )([A-Z][A-Za-z0-9]+)",
+                        api._server.debug_logs(),
+                    )
+                )
+            )
+            pytest.fail(
+                f"ranked publication unavailable, {readiness}, generator calls={len(generator.inputs)}, worker errors={failures}"
+            )
         assert hits and len(hits) == 1, generator.inputs
         expected_prompt = "id=" + hits[0]["_id"]
     else:
         expected_prompt = marker
-    api = _retrieval_ingress(api)
+    api = ingress
     reader = "answer_reader"
     _create_user(api, reader, grants)
     permissions = f"/auth/v1/users/{reader}/permissions"

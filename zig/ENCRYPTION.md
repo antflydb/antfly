@@ -17489,10 +17489,32 @@ as administrator and checked that both the reader and an inherited API key
 still lacked access. Regrant exposed the new statement. Revoking just the
 key then denied that key while leaving the user's permissions intact.
 
-Ranked retrieval from a foreign statement reached the generator on
-QuePaxa. Repeated runs also found a replica whose document lookup returned
-the statement while its local full-text projection stayed in backfill.
-Cross-voter ranked retrieval remains under qualification.
+Stripped Debug CLI `4bec85296e4e` passed the four encrypted graph target
+cases across Raft and QuePaxa. Each backend covered one and three shards.
+
+A replica can have the committed statement before it has a queryable
+full-text index. For artifact-backed text, the
+[storage repair worker](pkg/antfly-embedded/src/storage/db/db.zig)
+checks the initial admission, root, group, configuration and publisher
+authority. It checks the selected producer dependencies against the
+replicated completion ledger on each pass. An authorized replica can
+then advance its local repair cursor under the ownership fence and
+revision check without replaying providers. Search still waits for the
+local index build and activation. Replica-local work cannot use this
+path to add or remove an artifact index.
+
+With diagnostic logging enabled on stripped Debug CLI `b267271e8ce7`,
+eight ranked retrieval cases passed across four runs on fresh QuePaxa
+clusters. Voter 4 received the writes. Voter 5 had to return both the
+statement and the hit before the grant changed during generation. The
+public document body did not match the search. Only the artifact from
+the foreign source could produce the hit. The tests require denial
+even if the same grant returns before the model responds.
+
+After removing the diagnostic logging, stripped Debug CLI `5de0d0198f87`
+passed all ten encrypted retrieval cases across Raft and QuePaxa.
+The focused storage tests also verified that a local owner without
+ordered publication authority leaves pending source replay intact.
 
 CLI `babc762090d2` passed the remaining single-shard replicated portable
 restore. A previous attempt timed out and a retry exposed an enrichment

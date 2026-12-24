@@ -22732,6 +22732,31 @@ pub const DB = struct {
         return status == .active;
     }
 
+    // A replica can build a text projection from ordered publications, but
+    // cannot discover source rows or dispatch providers. Recheck the producer
+    // closure on each slice, under the same catalog lease as the config.
+    fn replicaTextSourcesComplete(self: *DB, alloc: Allocator, intent: index_repair_state.IndexRepairIntent) !bool {
+        if (intent.kind != .full_text or intent.work_class != .initial_build or intent.trigger != .catalog_admission or
+            intent.automation == .paused or intent.root_generation != self.core.root_generation or
+            intent.group_id != self.localRepairGroupId()) return false;
+        if (intent.source_replay_state == .pending and (intent.phase != .detected or intent.candidate_relative_path != null)) return false;
+        const cfg = self.core.index_manager.get(intent.index_name) orelse return false;
+        if (cfg.kind != .full_text or types.indexConfigHash(cfg.*) != intent.config_hash) return false;
+        var plan = try self.core.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        const sources = try self.core.index_manager.artifactSourceNamesForIndexAlloc(alloc, intent.index_name);
+        defer {
+            for (sources) |source| alloc.free(source);
+            alloc.free(sources);
+        }
+        if (sources.len == 0) return false;
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        if (try @import("artifact_publication.zig").authority(&read) == null) return false;
+        if (!try @import("artifact_producer_readiness.zig").sourcesComplete(alloc, &read, plan.plan(), self.root_incarnation, sources, false, null)) return false;
+        return plan.generation() == self.core.index_manager.writePlanGeneration();
+    }
+
     /// Executes one repair quantum while `active_index_repairs[index_name]` is
     /// held by the caller. Keeping the lease outside every phase makes pause,
     /// cancel, deletion, rollback, and activation share one ownership domain.
@@ -22752,6 +22777,7 @@ pub const DB = struct {
             return result;
         }
 
+        var ordered_text = false;
         var verify_only = false;
         if (effective_options.replica_local_only) {
             // Followers can retire an initial-build marker once ordered
@@ -22767,9 +22793,11 @@ pub const DB = struct {
                 entry.intent.candidate_relative_path == null and
                 initialBuildCanRetireBeforeActivation(entry.intent);
             const local = blk: {
-                if (entry.intent.source_replay_state != .not_required) break :blk false;
                 var lease = self.tryAcquireIndexCatalogReadLease() orelse return .{ .repair_id = repair_id, .busy = true };
                 defer lease.release();
+                ordered_text = try self.replicaTextSourcesComplete(alloc, entry.intent);
+                if (ordered_text) break :blk true;
+                if (entry.intent.source_replay_state != .not_required) break :blk false;
                 const config = self.core.index_manager.get(entry.intent.index_name) orelse break :blk false;
                 break :blk try self.isReplicaLocalIndexRepair(alloc, config.*);
             };
@@ -22927,6 +22955,17 @@ pub const DB = struct {
         }
 
         if (source_page) {
+            if (ordered_text) {
+                // The ordered producer ledger supplied the complete source
+                // cut. Advance only local repair progress. The next quantum
+                // must still build and activate a generation under its fence.
+                try self.updateIndexRepairIntentWithBindingEffect(alloc, repair_id, .{
+                    .source_replay_state = .complete,
+                    .replace_source_replay_resume_key = true,
+                    .next_retry_at_ms = 0,
+                }, .retain, entry.intent.revision);
+                return .{ .repair_id = repair_id, .attempted = true, .checkpoint_advanced = true, .deferred = true };
+            }
             // Managed DDL installs the generator for future writes under the
             // synchronous structural fence, but existing-row discovery belongs
             // to this durable bounded owner. Append one primary-store page,
@@ -23169,7 +23208,9 @@ pub const DB = struct {
             return result;
         }
 
-        if (entry.intent.phase == .detected and entry.intent.source_replay_state == .complete) {
+        // An ordered text replica observes the replicated completion ledger
+        // above. Its local provider may be disabled or behind that cut.
+        if (!ordered_text and entry.intent.phase == .detected and entry.intent.source_replay_state == .complete) {
             // The bounded source-replay phase advances the intent target after
             // every durable page, so its final value is the producer-completion
             // fence. Starting a shadow from artifacts
@@ -138126,6 +138167,22 @@ test "db managed full text admission replays transitive artifact producers" {
     var admitted = try db.loadIndexRepairEntryById(alloc, repair_id);
     defer admitted.deinit(alloc);
     try std.testing.expectEqual(index_repair_state.SourceReplayState.pending, admitted.intent.source_replay_state);
+
+    // An ownership fence alone cannot replace the ordered producer ledger.
+    // This local database has no publication authority. Its original replay
+    // cursor must remain available to the source owner below.
+    var follower = repair_completion_test_options;
+    follower.replica_local_only = true;
+    follower.owner_epoch = 17;
+    var owns = true;
+    follower.activation_check = .{ .ptr = &owns, .is_current_owner = struct {
+        fn current(ptr: *anyopaque) anyerror!bool {
+            const active: *bool = @ptrCast(ptr);
+            return active.*;
+        }
+    }.current };
+    const blocked = try db.advanceIndexRepairIntent(alloc, repair_id, follower);
+    try std.testing.expect(blocked.deferred and !blocked.checkpoint_advanced and !blocked.attempted);
 
     const replay = try db.advanceIndexRepairIntent(alloc, repair_id, .{});
     try std.testing.expect(replay.attempted);
