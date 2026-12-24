@@ -136,6 +136,21 @@ pub const Region = struct {
     reservation: ?rm.Reservation = null,
     usage: ?*Usage = null,
 
+    pub fn forFilter(manager: ?*rm.ResourceManager, parent: Allocator, req: anytype) Region {
+        const ordinary: Region = .{ .fallback = parent };
+        const m = manager orelse return ordinary;
+        const ix = @backingInt(Domain.query);
+        if (!m.lifetimes.enabled[ix]) return ordinary;
+        if (req.resolved_doc_filter == null and req.filter_query_json.len == 0 and
+            req.exclusion_query_json.len == 0 and req.native_key_predicate == null and
+            req.filter_doc_ids.len == 0 and req.exclude_doc_ids.len == 0) return ordinary;
+        if (!canRedirect(parent)) {
+            _ = m.lifetimes.usage[ix].declined.fetchAdd(1, .monotonic);
+            return ordinary;
+        }
+        return init(m, .query, parent, 512 * KiB);
+    }
+
     pub fn init(manager: ?*rm.ResourceManager, domain: Domain, parent: Allocator, requested: usize) Region {
         const ordinary: Region = .{ .fallback = parent };
         const m = manager orelse return ordinary;
@@ -368,4 +383,33 @@ test "lifetime scratch unwraps measurement layers without bypassing a custom quo
     try std.testing.expect(canRedirect(arena.allocator()));
     count.backing = std.testing.failing_allocator;
     try std.testing.expect(!canRedirect(arena.allocator()));
+}
+
+test "lifetime scratch captures a previously lowered snapshot filter without bypassing caller admission" {
+    var manager = rm.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.lifetimes = .{ .enabled = @splat(true), .limit = 4 * MiB };
+    var request: struct {
+        resolved_doc_filter: ?bool = null,
+        filter_query_json: []const u8 = "",
+        exclusion_query_json: []const u8 = "",
+        native_key_predicate: ?bool = null,
+        filter_doc_ids: []const []const u8 = &.{},
+        exclude_doc_ids: []const []const u8 = &.{},
+    } = .{};
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var unfiltered = Region.forFilter(&manager, arena.allocator(), &request);
+    defer unfiltered.deinit();
+    try std.testing.expect(unfiltered.usage == null);
+    request.resolved_doc_filter = true;
+    var guarded = Region.forFilter(&manager, std.testing.failing_allocator, &request);
+    defer guarded.deinit();
+    try std.testing.expect(guarded.usage == null);
+    var resolved = Region.forFilter(&manager, arena.allocator(), &request);
+    defer resolved.deinit();
+    try std.testing.expect(resolved.usage != null);
+    const stats = manager.lifetimes.snapshot();
+    try std.testing.expectEqual(1, stats.acquired[2]);
+    try std.testing.expectEqual(1, stats.declined[2]);
 }

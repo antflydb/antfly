@@ -19032,8 +19032,9 @@ fn searchDenseInternalScoped(
     // The constraint and its ordinal hints die before the search result
     // leaves this function. Preserve caller-owned result/cache allocations.
     const lifetime = @import("../../resource_manager.zig").Lifetime;
-    const temporary = constraint_req.filter_query_json.len != 0 or constraint_req.exclusion_query_json.len != 0;
-    var filter_region = lifetime.Region.init(entry.index.resource_manager, .query, alloc, if (temporary and lifetime.canRedirect(alloc)) 512 * 1024 else 0);
+    // Detached reads have already lowered the predicate into a document
+    // set and cleared both JSON predicates. Ordinal translation still runs.
+    var filter_region = lifetime.Region.forFilter(entry.index.resource_manager, alloc, &constraint_req);
     defer filter_region.deinit();
     const filter_alloc = filter_region.allocator();
     var native_constraints = if (prepared != null and !prepared.?.preparing)
