@@ -13224,18 +13224,19 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
             const application = ApplyStore.successorApplicationTxn;
             const child = candidate.child;
             const range = candidate.child_ranges[0];
-            try std.testing.expect(try application(&txn, group_id, incarnation, genesis.value, child, range) == null);
+            try std.testing.expect(try application(alloc, &txn, group_id, incarnation, genesis.value, child, range) == null);
             var key: [192]u8 = undefined;
             try txn.delete(try fk_generation_publication.initialGroupKey(&key, group_id, shard));
-            const released = (try application(&txn, group_id, incarnation, genesis.value, child, range)) orelse return error.MissingSuccessorPlan;
-            try std.testing.expectEqual(try identity.initialFk(group_id, incarnation, child.table_id, child.name, hidden_proof), released);
-            try std.testing.expect(released != try identity.routed(group_id, incarnation, child.table_id, child.name));
+            const released = (try application(alloc, &txn, group_id, incarnation, genesis.value, child, range)) orelse return error.MissingSuccessorPlan;
+            try std.testing.expect(released.restore_origin == null);
+            try std.testing.expectEqual(try identity.initialForeignKey(group_id, incarnation, child.table_id, child.name, hidden_proof), released.id);
+            try std.testing.expect(released.id != try identity.routed(group_id, incarnation, child.table_id, child.name));
             var successor: successor_plan.Plan = .{
                 .metadata_group = group_id,
                 .metadata_incarnation = incarnation,
                 .table_id = child.table_id,
                 .group = shard,
-                .application = released,
+                .application = released.id,
                 .predecessor_epoch = 1,
                 .predecessor = genesis.value.members,
                 .successor = genesis.value.members,
@@ -13270,7 +13271,7 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
             try std.testing.expect(std.mem.indexOf(u8, ordinary, "fk_reservation") == null);
             var moved = range;
             moved.range_id +%= 1;
-            try std.testing.expect(try application(&txn, group_id, incarnation, genesis.value, child, moved) == null);
+            try std.testing.expect(try application(alloc, &txn, group_id, incarnation, genesis.value, child, moved) == null);
             try std.testing.expectError(error.InvalidRestoreStaging, store.retireQuePaxaPredecessorTxn(alloc, &txn, group_id, child.table_id + 1, shard));
             try store.retireQuePaxaPredecessorTxn(alloc, &txn, group_id, child.table_id, shard);
             for (genesis.value.members) |member| {

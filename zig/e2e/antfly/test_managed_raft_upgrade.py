@@ -86,8 +86,9 @@ def managed_raft_driver():
 
 
 @pytest.mark.parametrize("late", [False, True], ids=["live", "after-exit"])
+@pytest.mark.parametrize("rolling", [False, True], ids=["all-hosts", "rolling-keys"])
 def test_encrypted_raft_handoff_verifies_durable_placement_pair(
-    managed_raft_driver, tmp_path, monkeypatch, late
+    managed_raft_driver, tmp_path, monkeypatch, late, rolling
 ):
     monkeypatch.syspath_prepend(str(ZIG_ROOT.parent / "scripts"))
     from recovery.raft_placement import (
@@ -211,7 +212,9 @@ def test_encrypted_raft_handoff_verifies_durable_placement_pair(
             [
                 managed_raft_driver,
                 "--test-filter",
-                "three voter encrypted Raft quorum resumes committed joint voter swap",
+                "three voter encrypted Raft quorum rotates each disk"
+                if rolling
+                else "three voter encrypted Raft quorum resumes committed joint voter swap",
                 "--require-no-skips",
             ],
             cwd=ZIG_ROOT,

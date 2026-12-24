@@ -19386,6 +19386,24 @@ cannot supply that observation. Retain the independent live capture
 before such operations. Hosted transport and automatic collection on
 a deployed cluster still need qualification.
 
+The [rolling Raft test](pkg/antfly/src/raft/vopr_harness.zig) stops one
+host at a time. It changes the wrapping key on learner 4 before the swap,
+outgoing voter 3 and continuing voter 2 during joint consensus, and voter 1
+after the stable exit and leadership transfer to voter 2. Each disk has
+three directory envelopes for the WAL, root projection and group projection.
+The test retries all twelve rewraps, compares the receipts and checks that
+the old keyring can no longer open any of those envelopes.
+
+Each outage must allow a new write. The returning host must first read the
+old row without the missed write, then catch up. All four disks must retain
+all four writes after cold reopen. The [operator test](e2e/antfly/test_managed_raft_upgrade.py)
+collects the membership reports both live and after exit in separate runs.
+All four hosts reported joint entry 6 through applied position 10. The
+three stable voters reported exit entry 11 through applied position 12.
+The former leader loses its joint observation when it reopens after exit.
+These hosts share one test process. This drill does not authorize retirement
+of a key that may still protect a snapshot or another retained copy.
+
 Synthetic Raft and QuePaxa receipts cover a restart during joint consensus
 and a handoff completed between restarts. The stable snapshot adapter
 cannot supply a missing observation of the outgoing configuration.

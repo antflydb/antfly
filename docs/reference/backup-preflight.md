@@ -479,6 +479,12 @@ A current stable roster alone cannot establish the prior joint stage.
 If any host lacks the observation, use independently pinned evidence
 from a live capture or stop the handoff.
 
+When rotating wrapping keys during a voter swap, save and verify both
+captures before stopping the first host after exit. This includes a former
+leader after a leadership transfer. A successful directory rewrap proves
+neither that the prior membership can still be observed nor that all
+retained copies have been rewrapped.
+
 Collect a JSON array with one observation per group and voter, including
 outgoing-only voters. Each observation contains numeric `group_id`, `node_id`,
 `relocation_generation`, `membership_index`, `applied_index` and ordered
