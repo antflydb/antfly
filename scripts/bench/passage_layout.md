@@ -775,9 +775,9 @@ tenant isolation or production throughput.
 
 | Switch after `ANTFLY_EXPERIMENT_` | Temporary ownership |
 | --- | --- |
-| `CONSTRUCTION_SCRATCH` | A replay partition's order, matrix and input buffers, up to 16 MiB |
+| `CONSTRUCTION_SCRATCH` | A replay partition's order, matrix and input buffers, up to 40 MiB |
 | `CHECKPOINT_SCRATCH` | A 512 KiB window reset after each streamed quantized leaf |
-| `QUERY_SCRATCH` | A 512 KiB window for dense constraints and a bound on returned search workspaces |
+| `QUERY_SCRATCH` | A 512 KiB to 8 MiB window for dense constraints and a bound on returned search workspaces |
 | `PHASE_SCRATCH` | All three, with an individual value of 0 taking precedence |
 | `FILE_PRESSURE` | Independent maintenance experiment using cgroup v2 memory stalls, major faults and file refaults |
 
@@ -791,6 +791,16 @@ allocator. The extent limit bounds this optional pool alone. Returned
 HBC workspaces keep their existing charge and share a separate process
 ceiling of half the pool, at most 32 MiB, and 2 MiB per workspace. Active
 requests and pinned generations retain their leases until release.
+
+Sizing uses the number of already resolved include and exclude rows,
+allowing 4 bytes for an ordinal and 8 for its vector ID. Unresolved
+requests start with the minimum window. Last-in, first-out frees permit
+reuse between key batches. The local 128-batch reproduction previously
+fell back 235 times while holding the selection and now needs no fallback.
+The construction ceiling accommodates a full 32 MiB transformed matrix,
+permutation and descriptors. A window larger than the ceiling is counted
+as a denial and retains its original workspace accounting. These are
+bounds on optional scratch. They do not change replay batch boundaries.
 
 Read scratch arrays in construction, checkpoint, query order. Check the
 admission, denial and overflow counts for each arm. A zero admission count

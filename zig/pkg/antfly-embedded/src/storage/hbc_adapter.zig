@@ -12160,7 +12160,7 @@ pub const HBCIndex = struct {
         // The caller subtracts the full window from its observation only
         // when this exact capacity was admitted. Larger windows stay on
         // the original, explicitly sized workspace path.
-        return .init(self.resource_manager, .construction, self.alloc, if (bytes <= 16 * 1024 * 1024) bytes else 0);
+        return .init(self.resource_manager, .construction, self.alloc, bytes);
     }
 
     pub fn addApplyWorkspaceBytes(self: *HBCIndex, bytes: u64) void {

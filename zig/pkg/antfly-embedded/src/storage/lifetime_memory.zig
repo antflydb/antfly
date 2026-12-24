@@ -136,7 +136,7 @@ pub const Region = struct {
     reservation: ?rm.Reservation = null,
     usage: ?*Usage = null,
 
-    pub fn forFilter(manager: ?*rm.ResourceManager, parent: Allocator, req: anytype) Region {
+    pub fn forFilter(manager: ?*rm.ResourceManager, parent: Allocator, req: anytype, resolved: anytype) Region {
         const ordinary: Region = .{ .fallback = parent };
         const m = manager orelse return ordinary;
         const ix = @backingInt(Domain.query);
@@ -148,7 +148,16 @@ pub const Region = struct {
             _ = m.lifetimes.usage[ix].declined.fetchAdd(1, .monotonic);
             return ordinary;
         }
-        return init(m, .query, parent, 512 * KiB);
+        // An already lowered filter holds an ordinal column and a u64 ID
+        // column during translation. Keep the ordinary batch window for
+        // range keys. Estimate only from the statement's own selection.
+        var rows: usize = 0;
+        if (resolved) |filter| {
+            rows = (filter.include.estimatedCardinality() orelse 0) +|
+                (filter.exclude.estimatedCardinality() orelse 0);
+        }
+        const bytes = @min(8 * MiB, 512 * KiB +| rows *| (@sizeOf(u32) + @sizeOf(u64)));
+        return init(m, .query, parent, bytes);
     }
 
     pub fn init(manager: ?*rm.ResourceManager, domain: Domain, parent: Allocator, requested: usize) Region {
@@ -163,7 +172,14 @@ pub const Region = struct {
             _ = usage.declined.fetchAdd(1, .monotonic);
         };
         const page = std.heap.pageSize();
-        const max: usize = if (domain == .construction) 16 * MiB else 2 * MiB;
+        // appendReplaySubtree accounts for all four arrays if admission
+        // fails. Never grant a partial matrix and undercharge the rest.
+        const max: usize = switch (domain) {
+            .construction => 40 * MiB,
+            .query => 8 * MiB,
+            .checkpoint => 2 * MiB,
+        };
+        if (domain == .construction and requested > max) return ordinary;
         const size = std.mem.alignForward(usize, @min(requested, max), page);
         if (!ledger.claim(domain, size)) return ordinary;
         defer if (!accepted) {
@@ -210,21 +226,71 @@ pub const Region = struct {
 
     fn resize(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize) bool {
         const self: *Region = @ptrCast(@alignCast(ctx));
-        if (self.buffer.ownsPtr(buf.ptr)) return n <= buf.len;
+        if (self.buffer.ownsPtr(buf.ptr)) return self.buffer.threadSafeAllocator().rawResize(buf, alignment, n, ra);
         return self.fallback.rawResize(buf, alignment, n, ra);
     }
 
     fn remap(ctx: *anyopaque, buf: []u8, alignment: Alignment, n: usize, ra: usize) ?[*]u8 {
         const self: *Region = @ptrCast(@alignCast(ctx));
-        if (self.buffer.ownsPtr(buf.ptr)) return if (n <= buf.len) buf.ptr else null;
+        if (self.buffer.ownsPtr(buf.ptr)) return self.buffer.threadSafeAllocator().rawRemap(buf, alignment, n, ra);
         return self.fallback.rawRemap(buf, alignment, n, ra);
     }
 
     fn free(ctx: *anyopaque, buf: []u8, alignment: Alignment, ra: usize) void {
         const self: *Region = @ptrCast(@alignCast(ctx));
-        if (!self.buffer.ownsPtr(buf.ptr)) self.fallback.rawFree(buf, alignment, ra);
+        // The ordinal reader releases its keys in reverse order after
+        // every batch. Give the top of the buffer back to the next batch.
+        if (self.buffer.ownsPtr(buf.ptr)) return self.buffer.threadSafeAllocator().rawFree(buf, alignment, ra);
+        self.fallback.rawFree(buf, alignment, ra);
     }
 };
+
+test "lifetime scratch reuses ordinal batch buffers while preserving the selection" {
+    var manager = rm.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.lifetimes = .{ .enabled = @splat(true), .limit = 4 * MiB };
+    var region = Region.init(&manager, .query, std.testing.allocator, 512 * KiB);
+    defer region.deinit();
+    try std.testing.expect(region.usage != null);
+    const a = region.allocator();
+    const selection = try a.alloc(u64, 32 * 1024);
+    defer a.free(selection);
+    @memset(selection, 71);
+    // Model repeated readDenseOrdinalMappings calls nested in one filter.
+    for (0..128) |batch| {
+        const keys = try a.alloc([]const u8, 512);
+        defer a.free(keys);
+        var prefix = try a.alloc(u8, 16);
+        defer a.free(prefix);
+        prefix = try a.realloc(prefix, 32);
+        const encoded = try a.alloc(u8, 32 * keys.len);
+        defer a.free(encoded);
+        @memset(encoded, @intCast(batch));
+        for (keys, 0..) |*k, idx| k.* = encoded[idx * 32 ..][0..32];
+        try std.testing.expectEqual(@as(u8, @intCast(batch)), keys[3][8]);
+    }
+    for (selection) |value| try std.testing.expectEqual(71, value);
+    try std.testing.expectEqual(0, manager.lifetimes.snapshot().spills[2]);
+}
+
+test "lifetime scratch admits a full replay matrix and metadata under the shared budget" {
+    var manager = rm.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.lifetimes = .{ .enabled = @splat(true), .limit = 64 * MiB };
+    var region = Region.init(&manager, .construction, std.testing.allocator, 34 * MiB);
+    defer region.deinit();
+    const a = region.allocator();
+    const matrix = try a.alloc(f32, 8 * 1024 * 1024);
+    defer a.free(matrix);
+    const descriptors = try a.alloc(u64, 128 * 1024);
+    defer a.free(descriptors);
+    try std.testing.expectEqual(0, manager.lifetimes.snapshot().spills[0]);
+    try std.testing.expectEqual(34 * MiB, manager.lifetimes.current.load(.monotonic));
+    var oversized = Region.init(&manager, .construction, std.testing.allocator, 41 * MiB);
+    defer oversized.deinit();
+    try std.testing.expect(oversized.usage == null);
+    try std.testing.expectEqual(1, manager.lifetimes.snapshot().declined[0]);
+}
 
 test "lifetime scratch caps concurrent builders, preserves query headroom and returns pages" {
     var manager = rm.ResourceManager.init(.{});
@@ -399,17 +465,25 @@ test "lifetime scratch captures a previously lowered snapshot filter without byp
     } = .{};
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    var unfiltered = Region.forFilter(&manager, arena.allocator(), &request);
+    var filter = @import("db/doc_set.zig").ResolvedDocFilter{};
+    const scope: ?*const @TypeOf(filter) = &filter;
+    var unfiltered = Region.forFilter(&manager, arena.allocator(), &request, scope);
     defer unfiltered.deinit();
     try std.testing.expect(unfiltered.usage == null);
     request.resolved_doc_filter = true;
-    var guarded = Region.forFilter(&manager, std.testing.failing_allocator, &request);
+    var guarded = Region.forFilter(&manager, std.testing.failing_allocator, &request, scope);
     defer guarded.deinit();
     try std.testing.expect(guarded.usage == null);
-    var resolved = Region.forFilter(&manager, arena.allocator(), &request);
+    var resolved = Region.forFilter(&manager, arena.allocator(), &request, scope);
     defer resolved.deinit();
     try std.testing.expect(resolved.usage != null);
+    const ordinals = try std.testing.allocator.alloc(u32, 65536);
+    defer std.testing.allocator.free(ordinals);
+    filter.include = .{ .ordinals = ordinals };
+    var broad = Region.forFilter(&manager, arena.allocator(), &request, scope);
+    defer broad.deinit();
+    try std.testing.expectEqual(512 * KiB + ordinals.len * 12, broad.buffer.buffer.len);
     const stats = manager.lifetimes.snapshot();
-    try std.testing.expectEqual(1, stats.acquired[2]);
+    try std.testing.expectEqual(2, stats.acquired[2]);
     try std.testing.expectEqual(1, stats.declined[2]);
 }

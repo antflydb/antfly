@@ -19034,7 +19034,7 @@ fn searchDenseInternalScoped(
     const lifetime = @import("../../resource_manager.zig").Lifetime;
     // Detached reads have already lowered the predicate into a document
     // set and cleared both JSON predicates. Ordinal translation still runs.
-    var filter_region = lifetime.Region.forFilter(entry.index.resource_manager, alloc, &constraint_req);
+    var filter_region = lifetime.Region.forFilter(entry.index.resource_manager, alloc, &constraint_req, resolvedDocFilterFromRequest(constraint_req));
     defer filter_region.deinit();
     const filter_alloc = filter_region.allocator();
     var native_constraints = if (prepared != null and !prepared.?.preparing)
