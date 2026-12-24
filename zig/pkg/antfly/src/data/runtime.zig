@@ -435,6 +435,11 @@ const RaftLocalWork = struct {
     term: u64,
     replica_epoch: u64,
 
+    fn fromProof(proof: antfly.raft.ReadSafetyBarrier.FrozenProof) !@This() {
+        if (proof.quepaxa != null or proof.term == 0) return error.NotLeader;
+        return .{ .term = proof.term, .replica_epoch = proof.local_mount orelse return error.NotLeader };
+    }
+
     fn requireCurrent(self: @This(), current: ?@This()) !void {
         const active = current orelse return error.GroupLeaderUnavailable;
         if (!std.meta.eql(self, active)) return error.GroupLeaderUnavailable;
@@ -500,8 +505,6 @@ const DataRaftBatchRoute = struct {
     row_dispatch: ?*RowDispatch = null,
     local_write: ?*LocalWriteObservation = null,
     admission_deadline_ns: ?u64 = null,
-    /// Local structural commands must not be forwarded into a successor term.
-    required_local_term: ?u64 = null,
     // Private to local maintenance. Never serialize or forward timeout authority.
     forwarded_participant_only: bool = false,
     expired_coordinator: ?*const @import("kernel_owner_abi").StatementParticipantResult = null,
@@ -8777,7 +8780,7 @@ pub const DataServer = struct {
                     .transaction = .{ .resolve = .{ .txn_id = job.id, .status = .aborted, .commit_version = now } },
                 }, .{
                     .discovery = .cached,
-                    .required_local_term = proof.term,
+                    .required_local_work = try RaftLocalWork.fromProof(proof),
                     .allow_remote_forward = false,
                     .campaign_allowed = false,
                     .expired_coordinator = &job.decision,
@@ -9210,9 +9213,11 @@ pub const DataServer = struct {
             }
             if (route.expired_coordinator) |expected| {
                 const local_authority = if (sample.before.quepaxa != null)
-                    route.required_local_term == null and sample.before.term == 0
+                    route.required_local_work == null and sample.before.term == 0
+                else if (route.required_local_work) |work|
+                    work.term == sample.before.term and work.replica_epoch == sample.before.local_mount
                 else
-                    route.required_local_term != null and route.required_local_term == sample.before.term;
+                    false;
                 if (route.allow_remote_forward or !local_authority or
                     txn != .resolve or txn.resolve.status != .aborted or txn.resolve.statement_abort_group != 0)
                     return error.InvalidTimelineDecision;
@@ -66722,6 +66727,15 @@ fn consumerTests() type {
                 try std.testing.expectEqual(.unavailable, missing.failure);
                 try std.testing.expectEqualSlices(usize, &.{ 3, 3, 2 }, &fake.probes);
             }
+        }
+
+        test "statement protocol preflight rejects expiry authority after a same-term remount" {
+            const work = try RaftLocalWork.fromProof(.{ .term = 5, .local_mount = 8 });
+            try work.requireCurrent(.{ .term = 5, .replica_epoch = 8 });
+            try std.testing.expectError(error.GroupLeaderUnavailable, work.requireCurrent(.{ .term = 5, .replica_epoch = 9 }));
+            try std.testing.expectError(error.GroupLeaderUnavailable, work.requireCurrent(.{ .term = 6, .replica_epoch = 8 }));
+            try std.testing.expectError(error.GroupLeaderUnavailable, work.requireCurrent(null));
+            try std.testing.expectError(error.NotLeader, RaftLocalWork.fromProof(.{ .term = 5 }));
         }
 
         test "statement protocol preflight distinguishes busy frozen captures from bounded maintenance" {

@@ -2422,14 +2422,24 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (capture.prefix_only) return;
                 const assignment = (try projection.workAssignment(group)) orelse return;
                 if (assignment.generation == 0 or assignment.generation > index) return error.InvalidShardWorkClaim;
-                const entry = (try self.peer.log.next(self.peer.alloc, assignment.generation - 1)) orelse return error.InvalidShardWorkClaim;
-                defer entry.content.deinit(self.peer.alloc);
-                const assigned = try shard_work.Claim.entry(entry.content.bytes()) orelse return error.InvalidShardWorkClaim;
-                if (entry.disposition != .execute or entry.slot.configuration != assignment.configuration or
-                    !std.meta.eql(assigned.claim, assignment.claim))
-                    return error.InvalidShardWorkClaim;
+                // The compacted log retains execution identities but can
+                // discard payloads. A legacy claim reconstructs its bytes
+                // directly. An ordered claim also needs its original close.
+                const decision = try self.peer.log.executedCommand(assignment.generation, &assignment.claim.encode()) orelse wrapped: {
+                    const limit = @import("statement_entry.zig").max_bytes;
+                    var owned = if (comptime linked_storage)
+                        try projection.committedNormalEntry(group, assignment.configuration, assignment.generation, limit)
+                    else
+                        try projection.committedNormalEntry(self.peer.alloc, group, assignment.configuration, assignment.generation, limit);
+                    defer if (comptime linked_storage) owned.deinit() else self.peer.alloc.free(owned);
+                    const bytes = if (comptime linked_storage) owned.bytes() else owned;
+                    const assigned = try shard_work.Claim.entry(bytes) orelse return error.InvalidShardWorkClaim;
+                    if (assigned.close == null or !std.meta.eql(assigned.claim, assignment.claim)) return error.InvalidShardWorkClaim;
+                    break :wrapped try self.peer.log.executedCommand(assignment.generation, bytes) orelse return error.InvalidShardWorkClaim;
+                };
+                if (decision.epoch != assignment.configuration) return error.InvalidShardWorkClaim;
                 capture.assignment = assignment;
-                capture.decision = entry.value;
+                capture.decision = decision.value;
             }
         };
 

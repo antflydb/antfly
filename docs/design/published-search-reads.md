@@ -633,6 +633,17 @@ nomination disabled until the following cases pass together.
   A reservation succeeds without the derived range index. Runs 1538
   and 1539 caught an invalid fixture that bypassed committed transition
   collection. The test now uses the standalone apply entry point.
+- [ ] Requalify after merging upstream `d27f72234f` at `c11703de35`.
+  The merged catalog requires decoder 317 for activation and 318 for the
+  split parent cover. Data floors 104 and 105 follow upstream seed effects
+  at 103. Use fresh fixtures. Earlier experimental numbers overlap upstream
+  commands and cannot establish rolling upgrade compatibility.
+- [ ] Verify `8b07e08745` and recovery follow-ups. A published split child
+  must match its committed reservation, application and current identity.
+  Lose the successor's work-claim reply, then retry after compaction. Require
+  one slot-bound decision, one native position advance, unchanged closed
+  time and rejection of the previous owner's token. Expiry authority must
+  fail after either a Raft term change or a same-term remount.
 - [ ] Encode prepare, start and acknowledgment as ordered source control
   on an exact mounted prefix. Require the current split work claim and
   metadata grant, installed route, drained unsealed head and follower

@@ -5858,6 +5858,7 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(null, voters[1].apply.test_faults.work_reply_lost_once_at_index);
             const claimed = try successor.claimWork(group, suspended.generation, .none);
             try std.testing.expectEqual(retired.proof.applied_index + 1, claimed.generation);
+            try std.testing.expect(try voters[1].replica.log.matchesCommittedSlotBound(claimed.generation, claimed.decision));
             try std.testing.expectEqualDeep(claimed, try successor.claimWork(group, suspended.generation, .none));
             const observed = try successor.observeStatement(request);
             try std.testing.expectEqual(claimed.generation, observed.proof.applied_index);
