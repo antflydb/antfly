@@ -690,7 +690,7 @@ The runner selects the same combined executable for both roles and checks
 its SHA-256 before and after every trial. Two rounds reverse engine order
 to reduce bias from running one engine first. Each engine starts with a
 fresh cluster for independent writes, contended writes, concurrent catalog
-changes, metadata voter loss and data voter loss.
+changes, metadata voter loss with one or four catalog clients, and data voter loss.
 
 ```sh
 zig build antfly -Doptimize=ReleaseFast -Dstrip=true
@@ -722,6 +722,26 @@ one create must commit during data traffic. Cold recovery checks all 65 sequence
 identities in pages of up to 64. Both endpoints must return every timed
 receipt exactly and report the setup token as unknown after it leaves the
 [64-outcome window](../../pkg/antfly/src/system_catalog/sequence_outcomes.zig).
+
+The `catalog_concurrent_crash` profile uses the same four sequence
+clients. One stops the metadata leader or work owner after its eighth
+acknowledgement. At least one other catalog operation must span the fault.
+The harness looks up an ambiguous CREATE by its original token for up to
+25 seconds without reissuing the statement. An unresolved operation must
+span the fault, remain unknown on both gateways after restart, and have
+no corresponding object at the cold catalog read. Pending work, lookup
+timeouts alone, or mismatched observations fail the trial. Absence at
+this cut does not prove rejection. Only confirmed creates contribute to
+the latency distribution and throughput numerator. Time spent waiting for
+unresolved outcomes remains in the throughput denominator.
+
+On December 23 the stripped `c30cc73879` binary completed two rounds with
+`--profile catalog_concurrent_crash --pairs-per-client 75` on a shared
+macOS host. Three catalog operations spanned each fault. In round one
+each engine confirmed 62 creates, with two still unknown at the cold read.
+Both recovered all 63 receipts including setup. In round two both engines
+confirmed all 64 timed creates and expired only the setup receipt. All
+four trials recovered every one of the 1,200 acknowledged row updates.
 
 The contended profile adds `--mixed-contended` to the steady command. All
 16 clients increment the same document. Each transform increments the total
@@ -776,8 +796,8 @@ the end. Check voter counts before interpreting any drop during failover.
 
 The stripped ReleaseFast server from `c30cc73879` had SHA-256
 `74bed7b7bdbd5666e6a0956d2fc08e1728ce9260f7087fb67176d55f68c665c3`.
-The command above ran both engine orders with 16 clients and 25 pairs per
-client. All 20 trials passed cold verification. Other builds were active
+The five original profiles ran in both engine orders with 16 clients and
+25 pairs per client. All 20 trials passed cold verification. Other builds were active
 on this macOS host. Sampled host CPU utilization ranged from 83.3% to
 100%. Repeat on an isolated host before making a release decision.
 

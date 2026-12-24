@@ -860,7 +860,7 @@ def observe_sql_catalog_operation(endpoint, receipt, timeout=25):
     return recovered
 
 
-def recover_sql_catalog_create(endpoint, receipt, deadline):
+def recover_sql_catalog_create(endpoint, receipt, deadline, *, retain_unknown=False):
     observations = Counter()
     while (remaining := deadline - time.monotonic()) > 0:
         try:
@@ -876,13 +876,19 @@ def recover_sql_catalog_create(endpoint, receipt, deadline):
         assert state in ("unknown", "pending"), state
         observations[state] += 1
         time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    # Only the concurrent crash campaign has a cold oracle for non-acks.
+    # Neither a lookup timeout nor a pending operation proves absence.
+    if retain_unknown and observations["unknown"] and not observations["pending"]:
+        return receipt
     raise AssertionError(
         f"catalog CREATE outcome remained unknown for {receipt['name']} "
         f"after receipt lookups: {dict(observations)}"
     )
 
 
-def create_mixed_catalog_objects(api, observer, names, ready=None, crash=None, *, kind):
+def create_mixed_catalog_objects(
+    api, observer, names, ready=None, crash=None, *, kind, retain_unknown=False
+):
     samples = []
     receipts = []
     outcomes = Counter()
@@ -930,9 +936,13 @@ def create_mixed_catalog_objects(api, observer, names, ready=None, crash=None, *
         receipt = reply.get("catalog_receipt") or {}
         if status == 409 and receipt.get("state") == "unknown":
             receipt = recover_sql_catalog_create(
-                observer + "/db/v1/sql", receipt, time.monotonic() + 25
+                observer + "/db/v1/sql",
+                receipt,
+                time.monotonic() + 25,
+                retain_unknown=retain_unknown,
             )
-            outcomes["recovered_commit_receipts"] += 1
+            if receipt["state"] == "committed":
+                outcomes["recovered_commit_receipts"] += 1
         else:
             assert status == 200 and receipt.get("state") == "committed", (
                 name,
@@ -1441,8 +1451,13 @@ def measure_public_mixed_rows(
                 readers[0],
                 catalog_names[worker::catalog_workers],
                 ready,
-                catalog_crash,
+                # Only one client injects the fault. The other clients keep
+                # submitting DDL while it locates and stops the voter.
+                catalog_crash if worker == 0 else None,
                 kind=catalog_kind,
+                retain_unknown=catalog_crash is not None
+                and catalog_workers > 1
+                and catalog_kind == "sequence",
             )
             for worker in range(catalog_workers)
         ]
@@ -1470,13 +1485,22 @@ def measure_public_mixed_rows(
     catalog_outcomes = Counter()
     catalog_admission_reasons = Counter()
     catalog_fault = None
+    unresolved = []
     for samples, outcomes, admission_reasons, receipts, fault in catalog_results:
-        assert_exact_sql_catalog_receipt(readers[0], receipts[-1])
-        catalog_samples.extend(samples)
+        committed = []
+        for window, receipt in zip(samples, receipts, strict=True):
+            if receipt["state"] == "committed":
+                catalog_samples.append(window)
+                committed.append(receipt)
+            else:
+                assert receipt["state"] == "unknown"
+                unresolved.append(window)
+        assert_exact_sql_catalog_receipt(readers[0], committed[-1])
         catalog_outcomes.update(outcomes)
         catalog_admission_reasons.update(admission_reasons)
         catalog_receipts.extend(receipts)
         if fault is not None:
+            assert catalog_fault is None, "multiple metadata faults"
             catalog_fault = fault
     elapsed = data_finished - begin
     if contended:
@@ -1520,11 +1544,22 @@ def measure_public_mixed_rows(
         assert before and after, (
             "updates did not acknowledge on both sides of the crash"
         )
-        first_ddl = min(
-            finish for start, finish in catalog_samples if start >= crash_ns
+        assert all(start < crash_ns <= finish for start, finish in unresolved), (
+            "unconfirmed DDL outside the metadata fault",
+            unresolved,
         )
+        outstanding = sum(
+            start < crash_ns <= finish for start, finish in catalog_samples + unresolved
+        )
+        prior_ddl = sum(finish < crash_ns for _, finish in catalog_samples)
+        new_ddl = [finish for start, finish in catalog_samples if start >= crash_ns]
+        assert prior_ddl and new_ddl, "catalog commits must straddle the crash"
+        first_ddl = min(new_ddl)
         fault_metrics = {
             "crashed_metadata_voter": voter,
+            "pre_crash_catalog_commits": prior_ddl,
+            "outstanding_catalog_operations": outstanding,
+            "post_crash_new_catalog_commits": len(new_ddl),
             "pre_crash_acknowledged_updates": len(before),
             "post_crash_dispatched_and_acknowledged_updates": len(after),
             "ms_to_first_new_update_ack": round((min(after) - crash_ns) / 1e6, 3),
@@ -1545,13 +1580,14 @@ def measure_public_mixed_rows(
                 len(catalog_samples)
                 * 1e9
                 / (
-                    max(finish for _, finish in catalog_samples)
-                    - min(start for start, _ in catalog_samples)
+                    max(finish for _, finish in catalog_samples + unresolved)
+                    - min(start for start, _ in catalog_samples + unresolved)
                 ),
                 2,
             ),
             "started_during_data": overlap,
             "committed_during_data": completed,
+            "unconfirmed": len(unresolved),
             "admission_retries": catalog_outcomes["admission_retries"],
             "admission_retry_reasons": dict(sorted(catalog_admission_reasons.items())),
             "not_applied_retries": catalog_outcomes["not_applied_retries"],
@@ -11474,10 +11510,32 @@ def catalog_enum_identities(cluster, voter, names):
     return identities
 
 
+def check_unconfirmed_sequence(cluster, voter, receipt):
+    # Absence here is an observation at this cut, never permission to replay.
+    name = receipt["name"]
+    snapshot = catalog_call(
+        cluster,
+        voter,
+        {
+            "sql_sequence_snapshot": {
+                "targets": [{"table": name}],
+                "include_counters": False,
+            }
+        },
+    )
+    (entry,) = snapshot["entries"]
+    assert entry["target"]["table"] == name and entry["value"] == {"absent": {}}, entry
+
+
 def verify_cold_catalog_objects(
     cluster, api_urls, receipts, metadata_backend, placement_backend, *, crashed, kind
 ):
+    unresolved = [r for r in receipts if r["state"] == "unknown"]
+    receipts = [r for r in receipts if r["state"] == "committed"]
     names = [receipt["name"] for receipt in receipts]
+    assert len(set(names + [r["name"] for r in unresolved])) == len(names) + len(
+        unresolved
+    )
     live = (
         await_raft_metadata_leader(cluster)
         if metadata_backend == "raft"
@@ -11504,6 +11562,16 @@ def verify_cold_catalog_objects(
         else survivors[0]
     )
     assert read_identities(cluster, voter, names) == identities
+    for receipt in unresolved:
+        assert crashed and kind == "sequence"
+        # The internal Raft endpoint requires the leader. The public
+        # receipt lookup below is served through both data gateways.
+        check_unconfirmed_sequence(cluster, voter, receipt)
+        for api_url in api_urls:
+            observed = observe_sql_catalog_operation(api_url + "/db/v1/sql", receipt)
+            assert (
+                observed["state"] == "unknown" and observed["name"] == receipt["name"]
+            ), observed
     catalog_verified = time.monotonic_ns()
     # sequence_outcomes.retained is 64. Only the setup create precedes
     # every timed admission. Worker completion order cannot identify expiry.
@@ -11530,6 +11598,7 @@ def verify_cold_catalog_objects(
                 "catalog_kind": kind,
                 "verified_catalog_creates": len(identities),
                 "verified_catalog_receipts": len(retained),
+                "unconfirmed_absent_at_cold_read": len(unresolved),
                 "verified_expired_receipts": int(expired),
                 "verified_receipt_endpoints": len(api_urls),
                 "catalog_verified_ms": round(
@@ -12832,12 +12901,11 @@ if __name__ == "__main__":
             "It reads through both survivors and does not use catalog creates or row lifecycle options."
         )
     if args.mixed_metadata_crash and (
-        args.mixed_catalog_creates < 2
-        or args.mixed_catalog_concurrency != 1
+        args.mixed_catalog_creates < 2 * args.mixed_catalog_concurrency
         or (args.metadata_backend == "quepaxa") != args.quepaxa_data
     ):
         parser.error(
-            "--mixed-metadata-crash requires matching backends and at least two catalog creates from one catalog client"
+            "--mixed-metadata-crash requires matching backends and at least two catalog creates per catalog client"
         )
     if args.mixed_row_lifecycle and not args.mixed_rows:
         parser.error("--mixed-row-lifecycle requires --mixed-rows")

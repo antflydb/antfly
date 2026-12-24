@@ -18,8 +18,12 @@ PROFILES = (
     "contended",
     "catalog_concurrent",
     "metadata_crash",
+    "catalog_concurrent_crash",
     "public_voter_crash",
 )
+
+
+METADATA_FAULTS = ("metadata_crash", "catalog_concurrent_crash")
 
 
 def digest(binary):
@@ -29,7 +33,11 @@ def digest(binary):
 
 def catalog_workload(profile):
     # Distinct names keep the conflict on catalog publication, not object identity.
-    return (64, 4) if profile == "catalog_concurrent" else (16, 1)
+    return (
+        (64, 4)
+        if profile in ("catalog_concurrent", "catalog_concurrent_crash")
+        else (16, 1)
+    )
 
 
 def arguments(binary, engine, profile, pairs=25):
@@ -68,7 +76,7 @@ def arguments(binary, engine, profile, pairs=25):
     ]
     if profile == "contended":
         args.append("--mixed-contended")
-    if profile == "metadata_crash":
+    if profile in METADATA_FAULTS:
         args.append("--mixed-metadata-crash")
     return args
 
@@ -83,9 +91,12 @@ def verify(rows, engine, profile, pairs=25):
                 raise ValueError(f"{name} used the wrong {role}")
         return row
 
-    measured = phase(
-        "steady" if profile in ("contended", "catalog_concurrent") else profile
-    )
+    if profile in METADATA_FAULTS:
+        measured = phase("metadata_crash")
+    elif profile == "public_voter_crash":
+        measured = phase(profile)
+    else:
+        measured = phase("steady")
     if not (
         measured["data_backend"] == measured["metadata_backend"] == engine
         and measured["default_full_text"]
@@ -112,16 +123,32 @@ def verify(rows, engine, profile, pairs=25):
         ):
             raise ValueError("Incomplete recovery after data voter loss")
         return measured
-    if profile == "metadata_crash" and not (
+    if profile in METADATA_FAULTS and not (
         measured["pre_crash_acknowledged_updates"] > 0
         and measured["post_crash_dispatched_and_acknowledged_updates"] > 0
         and measured["ms_to_first_new_catalog_commit"] >= 0
     ):
         raise ValueError("Metadata fault did not interrupt an active workload")
+    creates, workers = catalog_workload(profile)
+    unconfirmed = measured["catalog_creates"].get("unconfirmed", 0)
+    if profile != "catalog_concurrent_crash" and unconfirmed:
+        raise ValueError("Unconfirmed catalog mutation outside concurrent fault")
+    if profile == "catalog_concurrent_crash":
+        before = measured["pre_crash_catalog_commits"]
+        after = measured["post_crash_new_catalog_commits"]
+        outstanding = measured["outstanding_catalog_operations"]
+        if not (
+            before > 0
+            and after > 0
+            and 0 <= unconfirmed <= outstanding
+            and 0 < outstanding < workers
+            and before + outstanding + after == creates
+        ):
+            raise ValueError("Metadata fault missed concurrent catalog work")
     data = phase("cold_majority")
     catalog = phase("cold_metadata_majority")
-    creates, workers = catalog_workload(profile)
     # Setup creates one additional sequence before the timed workload.
+    committed = creates - unconfirmed
     if not (
         measured["pairs_per_client"] == pairs
         and measured["write_admission_limit_override"] == 32
@@ -130,7 +157,7 @@ def verify(rows, engine, profile, pairs=25):
         and measured["updates"]["count"]
         == measured["strong_reads"]["count"]
         == expected_operations
-        and measured["catalog_creates"]["count"] == creates
+        and measured["catalog_creates"]["count"] == committed
         and measured["catalog_creates"]["concurrency"] == workers
         and measured["catalog_creates"]["kind"] == "sequence"
         and measured["catalog_creates"]["committed_during_data"] > 0
@@ -140,9 +167,10 @@ def verify(rows, engine, profile, pairs=25):
         and data["recovered_counters"] == (1 if profile == "contended" else 16)
         and data["verified_increments"] == expected_operations
         and data["verified_voters"] == 2
-        and catalog["verified_catalog_creates"] == creates + 1
-        and catalog["verified_catalog_receipts"] == min(64, creates + 1)
-        and catalog["verified_expired_receipts"] == int(creates == 64)
+        and catalog["verified_catalog_creates"] == committed + 1
+        and catalog.get("unconfirmed_absent_at_cold_read", 0) == unconfirmed
+        and catalog["verified_catalog_receipts"] == min(64, committed + 1)
+        and catalog["verified_expired_receipts"] == int(committed == 64)
         and catalog["verified_receipt_endpoints"] == 2
     ):
         raise ValueError("Incomplete cold data or catalog verification")
@@ -219,13 +247,17 @@ def trial_metrics(profile, measured, storage):
             catalog_creates_per_s=measured["catalog_creates"]["operations_per_s"],
             catalog_create_p99_ms=measured["catalog_creates"]["p99_ms"],
         )
-        if profile == "metadata_crash":
+        if profile in METADATA_FAULTS:
             metrics.update(
                 ms_to_first_new_update_ack=measured["ms_to_first_new_update_ack"],
                 ms_to_first_new_catalog_commit=measured[
                     "ms_to_first_new_catalog_commit"
                 ],
             )
+        if profile == "catalog_concurrent_crash":
+            metrics["unconfirmed_catalog_creates"] = measured["catalog_creates"][
+                "unconfirmed"
+            ]
     return metrics
 
 

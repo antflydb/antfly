@@ -17,6 +17,8 @@ from hosted_catalog_recovery import (
     UnconfirmedIncrement,
     catalog_sequence_identities,
     check_counter_history,
+    check_unconfirmed_sequence,
+    create_mixed_catalog_objects,
     measure_public_mixed_rows,
     measure_public_voter_crash,
     placement_intents_complete,
@@ -428,6 +430,85 @@ class ComparisonTests(unittest.TestCase):
         ):
             with patch.dict(record, {field: invalid}), self.assertRaises(ValueError):
                 verify([measured, data, catalog], "quepaxa", profile)
+
+        fault = "catalog_concurrent_crash"
+        self.assertIn("--mixed-metadata-crash", arguments("antfly", "raft", fault))
+        measured.update(
+            phase="metadata_crash",
+            pre_crash_acknowledged_updates=70,
+            post_crash_dispatched_and_acknowledged_updates=316,
+            ms_to_first_new_catalog_commit=30,
+            pre_crash_catalog_commits=30,
+            outstanding_catalog_operations=3,
+            post_crash_new_catalog_commits=31,
+        )
+        verify([measured, data, catalog], "quepaxa", fault)
+        for outstanding, after in ((0, 34), (4, 30), (3, 30)):
+            with (
+                patch.dict(
+                    measured,
+                    outstanding_catalog_operations=outstanding,
+                    post_crash_new_catalog_commits=after,
+                ),
+                self.assertRaisesRegex(ValueError, "concurrent catalog work"),
+            ):
+                verify([measured, data, catalog], "quepaxa", fault)
+
+        # An unconfirmed request consumes no place in the observed cold
+        # journal. The warmup receipt must still be retained in this case.
+        creates.update(count=63, unconfirmed=1)
+        catalog.update(
+            verified_catalog_creates=64,
+            verified_expired_receipts=0,
+            unconfirmed_absent_at_cold_read=1,
+        )
+        verify([measured, data, catalog], "quepaxa", fault)
+        for record, field, invalid in (
+            (creates, "count", 64),
+            (creates, "unconfirmed", 4),
+            (catalog, "verified_expired_receipts", 1),
+            (catalog, "verified_catalog_receipts", 63),
+            (catalog, "unconfirmed_absent_at_cold_read", 0),
+        ):
+            with patch.dict(record, {field: invalid}), self.assertRaises(ValueError):
+                verify([measured, data, catalog], "quepaxa", fault)
+
+    def test_crashed_create_retains_exact_unknown_without_reissuing(self):
+        receipt = {
+            "name": "s",
+            "state": "unknown",
+            "kind": "sequence",
+            "recovery_token": "token",
+        }
+        response = (409, json.dumps({"catalog_receipt": receipt}), {})
+        with (
+            patch(
+                "hosted_catalog_recovery.json_response", return_value=response
+            ) as submit,
+            patch(
+                "hosted_catalog_recovery.observe_sql_catalog_operation",
+                return_value=receipt,
+            ) as observe,
+            patch(
+                "hosted_catalog_recovery.time.monotonic",
+                side_effect=[0, 0, 0, 0, 26, 26],
+            ),
+        ):
+            _, outcomes, _, receipts, _ = create_mixed_catalog_objects(
+                "writer", "reader", ["s"], kind="sequence", retain_unknown=True
+            )
+        submit.assert_called_once()
+        observe.assert_called_once()
+        self.assertEqual(receipts, [receipt])
+        self.assertEqual(outcomes["recovered_commit_receipts"], 0)
+        entry = {"target": {"table": "s"}, "value": {"absent": {}}}
+        with patch(
+            "hosted_catalog_recovery.catalog_call", return_value={"entries": [entry]}
+        ):
+            check_unconfirmed_sequence(None, 2, receipt)
+            entry["value"] = {"sequence": {"id": 42}}
+            with self.assertRaises(AssertionError):
+                check_unconfirmed_sequence(None, 2, receipt)
 
     def test_contended_updates_require_per_writer_progress_and_atomic_labels(self):
         self.assertIn("--mixed-contended", arguments("antfly", "raft", "contended"))
