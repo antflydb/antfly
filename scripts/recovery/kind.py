@@ -137,7 +137,13 @@ def rotation_scripts(cli, targets, *, require_marker):
                 new,
             ]
         )
-    return "\n".join(prepare), "set -eu\n" + first, "\n".join(preflight + resume)
+    # The first write runs in a different pod from the original inventory.
+    # It must independently check the old roster on its own mounts.
+    return (
+        "\n".join(prepare),
+        "\n".join([*prepare, first]),
+        "\n".join(preflight + resume),
+    )
 
 
 def rotation_inventory(log, node, targets, generation):

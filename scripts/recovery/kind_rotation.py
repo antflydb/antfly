@@ -139,17 +139,20 @@ class Rotation:
             raise RuntimeError(f"rotation pod changed while reading {step} logs")
         return output
 
+    def clean_inventory(self, output):
+        rows = rotation_inventory(output, self.voter, self.targets, 1)
+        return [{field: row[field] for field in _FIELDS} for row in rows]
+
     def predecessor(self, pod):
         self.check_manifest(pod, self.preparation)
         uid = self.check_pod(pod, "prepare-rotation", 77)
         before = self.checked_logs("prepare-rotation", uid, 77)
         if not before.rstrip().endswith("\ninventory-ready"):
             raise RuntimeError("missing inventory marker")
-        rows = rotation_inventory(before, self.voter, self.targets, 1)
         return dict(
             plan=self.plan,
             prepared=uid,
-            inventory=[{field: row[field] for field in _FIELDS} for row in rows],
+            inventory=self.clean_inventory(before),
         )
 
     def checkpoint(self, record):
@@ -239,6 +242,8 @@ class Rotation:
             output = self.checked_logs("interrupt-rotation", uid, 78)
             if output.rstrip().splitlines()[-1:] != ["rotation-interrupted"]:
                 raise RuntimeError("missing interruption marker")
+            if self.clean_inventory(output) != self.clean_inventory(before):
+                raise RuntimeError("interrupted rotation changed predecessor inventory")
             self.check_binding(binding)
             delete_resource(self.run, self.kube, "pods", self.name, uid)
             pod = None

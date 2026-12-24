@@ -703,6 +703,8 @@ fi
         "delete_race",
         "missing_interruption",
         "false_interruption",
+        "changed_preflight",
+        "missing_preflight",
         "prepare_log_race",
         "prepare_checkpoint_race",
         "interrupt_log_race",
@@ -828,7 +830,14 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
                     objects["pod"]["metadata"]["uid"] = "substituted"
                 if fault == "false_interruption":
                     return "missing rotation-interrupted"
-                return "" if fault == "missing_interruption" else "rotation-interrupted"
+                if fault == "missing_preflight":
+                    return "rotation-interrupted"
+                row = report(1)
+                if fault == "changed_preflight":
+                    row["sha256"] = "a" * 64
+                return json.dumps(row) + (
+                    "" if fault == "missing_interruption" else "\nrotation-interrupted"
+                )
             if args[-1] == "prepare-rotation":
                 if fault == "prepare_log_race":
                     objects["pod"]["metadata"]["uid"] = "substituted"
@@ -921,6 +930,8 @@ def test_rotation_requires_fresh_pod_on_original_claim(monkeypatch, fault):
         if fault in {
             "interrupt_log_race",
             "false_interruption",
+            "missing_preflight",
+            "changed_preflight",
             "interrupt_checkpoint_race",
         }:
             assert events.count("delete") == 1
@@ -1400,7 +1411,8 @@ def test_catalog_owner_requires_primary_enrollment_on_detached_disk():
 
 
 @pytest.mark.parametrize("fault", ["unreadable", "unavailable", "missing-ring"])
-def test_resume_preflights_later_stores_before_any_mutation(tmp_path, fault):
+@pytest.mark.parametrize("step", ["interrupt", "resume"])
+def test_preflights_later_stores_before_any_mutation(tmp_path, fault, step):
     cli = tmp_path / "cli"
     cli.write_text("""#!/bin/sh
 set -eu
@@ -1430,8 +1442,12 @@ fi
             ):
                 continue
             (tmp_path / directory / role).write_text("fixture")
-    _, _, resume = rotation_scripts(str(cli), targets, require_marker=False)
-    script = resume.replace("/old/", "old/").replace("/current/", "current/")
+    _, first, resume = rotation_scripts(str(cli), targets, require_marker=False)
+    script = (
+        (first if step == "interrupt" else resume)
+        .replace("/old/", "old/")
+        .replace("/current/", "current/")
+    )
     result = subprocess.run(
         ["sh", "-c", script], cwd=tmp_path, env={"FAULT": fault}, capture_output=True
     )
