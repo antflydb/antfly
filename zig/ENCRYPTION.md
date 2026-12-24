@@ -128,7 +128,11 @@ and collects readiness and read evidence.
 The offline verifier also accepts planned joint membership changes
 between restarts within a fixed audited fleet. It checks both majorities,
 requires all-voter reads and process continuity at each change, and keeps
-departing shard voters in the key inventory. For native catalog exports,
+departing shard voters in the key inventory. Submit `pending_transitions`
+at each handoff before stopping the next voter. Resuming from the
+resulting checkpoint binds the restart to the verified handoff digest.
+The final dependency manifest carries the same digest on the restarted
+voter's live stores. For native catalog exports,
 the union of incoming and outgoing voters across all stages must match the
 physical groups from the audited Raft or QuePaxa directories.
 A four-voter fixture covers

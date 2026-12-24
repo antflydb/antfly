@@ -875,22 +875,38 @@ another. The verifier checks the full sequence before the first restart.
 At a `membership_transition` checkpoint, confirm the prior and target
 exports against the plan and wait for the target configuration to commit.
 Before restarting the next voter, collect fresh readiness and local reads
-on **every** voter, including any voter leaving the group. Include the
-following fields inside that next voter's `restart.transition` receipt.
-Add the required `live_inputs` map described below before submitting it.
+on **every** voter, including any voter leaving the group. Put the following
+transition object in the rolling report under `pending_transitions[cluster]`.
+Include the required `live_inputs` map described below. Keep the completed
+voter prefix unchanged, pin the new report digest and run
+`--rotation-progress --resume-from` with the last checkpoint. Save the
+result using `--checkpoint-out`.
 
 ```json
 {
-  "transition": {
-    "from_membership_sha256": "<previous export digest>",
-    "membership_sha256": "<target export digest>",
-    "verified_at": "2026-12-14T13:12:00Z",
-    "ready": ["4", "5", "6", "7"],
-    "local_reads": ["4", "5", "6", "7"],
-    "processes": {"4": "new-4", "5": "old-5", "6": "old-6", "7": "old-7"}
+  "pending_transitions": {
+    "cluster-1": {
+      "from_membership_sha256": "<previous export digest>",
+      "membership_sha256": "<target export digest>",
+      "verified_at": "2026-12-14T13:12:00Z",
+      "ready": ["4", "5", "6", "7"],
+      "local_reads": ["4", "5", "6", "7"],
+      "processes": {"4": "new-4", "5": "old-5", "6": "old-6", "7": "old-7"},
+      "live_inputs": {"<voter>": "<stores and available keys for each voter>"}
+    }
   }
 }
 ```
+
+Proceed only when the new checkpoint returns `before_restart` for the
+expected voter. Check the live roster again just before stopping it.
+Move the exact approved object into that voter's `restart.transition`
+receipt. Remove the cluster from `pending_transitions` and omit the map
+when empty. Resume from the approved checkpoint. Resuming across a
+handoff without its preflight or replacing the approved object fails.
+Each cluster's `transition_sha256` map links the voter ID to the canonical
+digest of its handoff. The same digest appears on that voter's live stores
+in the final dependency manifest. Repeat for the return to stable membership.
 
 The handoff time must fall strictly between the preceding recovery and
 the next restart. The processes must match all verified successors and
@@ -1107,7 +1123,7 @@ Each cluster advances independently in its pinned order.
 | `next_check` | Operator action |
 |---|---|
 | `before_restart` | Reconcile any interrupted work on the indicated voter. Confirm current membership, readiness, successor keys and per-group quorum before starting or resuming the restart. |
-| `membership_transition` | Verify the pinned handoff and collect all voter reads before proceeding with the indicated restart. |
+| `membership_transition` | Submit the pending handoff and all voter reads. Wait for a verified `before_restart` checkpoint. |
 | `final_local_reads` | Verify readiness, direct reads and any required live inputs on all voters, then pin the final record. |
 | `verify_retirement` | When every cluster reaches this stage, run full verification with the completed checkpoint. |
 

@@ -1886,6 +1886,18 @@ def match_voter_recovery(
     rolling = "rolling" in recovery
     fields = {"version", "voters", "final"} if rolling else {"version", "voters"}
     if (
+        rolling
+        and progress
+        and isinstance(document, dict)
+        and "pending_transitions" in document
+    ):
+        if (
+            not isinstance(document["pending_transitions"], dict)
+            or not document["pending_transitions"]
+        ):
+            raise ValueError("invalid pending membership transitions")
+        fields.add("pending_transitions")
+    if (
         not isinstance(document, dict)
         or document.keys() != fields
         or type(document["version"]) is not int
@@ -2020,6 +2032,7 @@ def match_voter_recovery(
             targets,
             now,
             audited_stores=audited_stores,
+            pending_transitions=document.get("pending_transitions"),
             progress=progress,
             record_steps=record_steps,
         )
@@ -2046,6 +2059,10 @@ def match_voter_recovery(
                 rotation = scan.rotated_voters.get(
                     planned[identity].get("data_root_id")
                 )
+                transition = receipt["restart"].get("transition") if rolling else None
+                transition_sha256 = (
+                    checkpoint_digest(transition) if transition is not None else None
+                )
                 for ref in receipt["stores"]:
                     index.voter(
                         ref,
@@ -2054,6 +2071,7 @@ def match_voter_recovery(
                         final,
                         node_id=consensus_nodes.get((receipt["scope_id"], ref)),
                         rotation_plan_sha256=rotation.plan_sha256 if rotation else None,
+                        transition_sha256=transition_sha256,
                     )
     return result
 

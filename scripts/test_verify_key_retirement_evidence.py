@@ -13002,6 +13002,23 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tm
         == (voters[1]["restart"]["transition"]["processes"])
     )
     checkpoint.write_text(json.dumps(cut))
+    for i in (1, 2):
+        proof = voters[i]["restart"]["transition"]
+        document["pending_transitions"] = {"cluster-1": deepcopy(proof)}
+        approved = reconcile(rotation_progress=True, resume_from=checkpoint)
+        step = approved["clusters"]["cluster-1"]
+        assert step["next_check"] == "before_restart"
+        assert step["voter"] == order[i]
+        checkpoint.write_text(json.dumps(approved))
+        del document["pending_transitions"]
+        document.update(voters=voters[: i + 1])
+        # An otherwise valid handoff cannot replace the one checked before stopping.
+        proof["ready"] = list(reversed(order))
+        with pytest.raises(ValueError, match="history"):
+            reconcile(rotation_progress=True, resume_from=checkpoint)
+        proof["ready"] = order
+        cut = reconcile(rotation_progress=True, resume_from=checkpoint)
+        checkpoint.write_text(json.dumps(cut))
     document.update(voters=voters, final=final)
     completed = reconcile(rotation_progress=True, resume_from=checkpoint)
     assert completed["clusters"]["cluster-1"]["next_check"] == "verify_retirement"
@@ -13020,6 +13037,11 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tm
     assert set(proofs) == set(order)
     assert proofs["1"]["restart_membership_sha256"] == pin["membership_sha256"]
     assert proofs["2"]["restart_membership_sha256"] == stages[0]["membership_sha256"]
+    assert {
+        voter: row["transition_sha256"]
+        for voter, row in proofs.items()
+        if "transition_sha256" in row
+    } == completed["clusters"]["cluster-1"]["transition_sha256"]
     assert all(p["membership_sha256"] == previous for p in proofs.values())
     pending = voters[1]["restart"]["transition"]["live_inputs"]["4"]["stores"]["live-4"]
     original = pending["envelope_sha256"]

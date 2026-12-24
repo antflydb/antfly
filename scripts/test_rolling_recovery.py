@@ -344,7 +344,7 @@ def handoff():
     )
     recovery = dict(rolling={"primary": pin}, roster=list(planned.values()))
 
-    def check(count=4):
+    def check(count=4, pending=None):
         return check_rolling_recovery(
             recovery["rolling"],
             {"primary": final} if count == 4 else {},
@@ -355,6 +355,7 @@ def handoff():
             timestamp(at(50)),
             audited_stores=audited,
             progress=count != 4,
+            pending_transitions=pending,
             record_steps=True,
         )["steps"]["primary"]
 
@@ -461,12 +462,56 @@ def test_unknown_membership_format_cannot_revert_to_opaque_pins(handoff, unsuppo
         check(0)
 
 
+@pytest.mark.parametrize("count,voter", [(1, "b"), (2, "c")])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "future",
+        "stale",
+        "wrong_cut",
+        "wrong_cluster",
+        "missing_read",
+        "process",
+        "keyring",
+        "store",
+        "prior",
+        "target",
+    ],
+)
+def test_handoff_preflight_rejects_bad_observations(handoff, count, voter, fault):
+    _, observed, _, check, _ = handoff
+    proof = deepcopy(observed["primary", voter]["restart"]["transition"])
+    pending = {"primary": proof}
+    if fault == "future":
+        proof["verified_at"] = "2026-01-01T00:00:51Z"
+    elif fault == "stale":
+        proof["verified_at"] = "2026-01-01T00:00:05Z"
+    elif fault == "wrong_cut":
+        count = 0
+    elif fault == "wrong_cluster":
+        pending = {"other": proof}
+    elif fault == "missing_read":
+        proof["local_reads"].remove("a")
+    elif fault == "process":
+        proof["processes"]["d"] = "unexpected"
+    elif fault == "keyring":
+        proof["live_inputs"]["d"]["available_keys"].append("old")
+    elif fault == "store":
+        proof["live_inputs"]["a"]["stores"]["a"]["envelope_sha256"] = digest("other")
+    elif fault == "prior":
+        proof["from_membership_sha256"] = digest("other")
+    elif fault == "target":
+        proof["membership_sha256"] = digest("other")
+    with pytest.raises(ValueError):
+        check(count, pending)
+
+
 def test_resume_across_both_membership_changes(handoff):
     recovery, observed, _, check, _ = handoff
 
-    def cut(count):
+    def cut(count, pending=None):
         result = checkpoint(count)
-        result["clusters"]["primary"] = check(count)
+        result["clusters"]["primary"] = check(count, pending)
         result["rotation_sha256"] = digest(recovery)
         result["plan_sha256"] = result["report_sha256"] = digest(result["clusters"])
         return result
@@ -481,6 +526,23 @@ def test_resume_across_both_membership_changes(handoff):
     assert "joint_groups" not in check(2)
     assert check(3)["next_check"] == "before_restart"
     assert check()["next_check"] == "verify_retirement"
+    with pytest.raises(ValueError, match="skipped membership"):
+        require_continuation(prior, cut(4), recovery)
+    for count, voter in [(1, "b"), (2, "c")]:
+        proof = observed["primary", voter]["restart"]["transition"]
+        approved = cut(count, {"primary": proof})
+        step = approved["clusters"]["primary"]
+        assert step["next_check"] == "before_restart"
+        assert step["transition_sha256"][voter] == digest(proof)
+        require_continuation(prior, approved, recovery)
+        require_continuation(approved, approved, recovery)
+        with pytest.raises(ValueError, match="history"):
+            require_continuation(approved, prior, recovery)
+        if count == 1:
+            with pytest.raises(ValueError, match="skipped membership"):
+                require_continuation(approved, cut(4), recovery)
+        prior = cut(count + 1)
+        require_continuation(approved, prior, recovery)
     require_continuation(prior, cut(4), recovery)
     joint = cut(2)
     observed["primary", "b"]["restart"]["transition"]["verified_at"] = (

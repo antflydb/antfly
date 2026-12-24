@@ -215,7 +215,7 @@ def check_live_inputs(observed, expected, rings):
             raise ValueError("live voter stores or keyring changed")
 
 
-def check_transition(proof, prior, target, processes, previous, started):
+def check_transition(proof, prior, target, processes, previous, now, *, started=None):
     if (
         not isinstance(proof, dict)
         or proof.keys()
@@ -233,12 +233,15 @@ def check_transition(proof, prior, target, processes, previous, started):
         or proof["processes"] != processes
         or string_set(proof["ready"]) != processes.keys()
         or string_set(proof["local_reads"]) != processes.keys()
-        or not previous < timestamp(proof["verified_at"]) < started
+        or not previous < timestamp(proof["verified_at"]) <= now
+        or (started is not None and timestamp(proof["verified_at"]) >= started)
     ):
         raise ValueError("incomplete or stale membership handoff")
 
 
-def rotation_step(cluster, pin, planned, receipts, final_sha256, *, processes):
+def rotation_step(
+    cluster, pin, planned, receipts, final_sha256, *, processes, transitions=None
+):
     """Project one verified receipt prefix onto the pinned restart plan."""
     order = pin["order"]
     count = len(receipts)
@@ -257,6 +260,8 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256, *, processes):
         "final_sha256": final_sha256,
         "voter_count": len(order),
     }
+    if transitions:
+        step["transition_sha256"] = transitions.copy()
     if count < len(order):
         if final_sha256 is not None:
             raise ValueError("premature final verification")
@@ -272,7 +277,11 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256, *, processes):
                 name: group["quorum"] for name, group in stage["groups"].items()
             },
         )
-        if previous and stage["after_restarts"] == count:
+        if (
+            previous
+            and stage["after_restarts"] == count
+            and voter not in (transitions or {})
+        ):
             step.update(
                 next_check="membership_transition",
                 from_membership_sha256=previous["membership_sha256"],
@@ -360,6 +369,12 @@ def require_continuation(previous, current, recovery):
         processes = pin["initial_processes"].copy()
         for voter in pin["order"][:count]:
             processes[voter] = step["expected_processes"][voter]
+        # Retain a preflight digest at the prior boundary even after its
+        # proof has moved into a completed restart receipt.
+        verified = step.get("transition_sha256", {})
+        prefix = pin["order"][:count]
+        if row.get("next_check") == "before_restart":
+            prefix = pin["order"][: count + 1]
         expected = rotation_step(
             cluster,
             pin,
@@ -367,9 +382,13 @@ def require_continuation(previous, current, recovery):
             step["receipt_sha256"][:count],
             step["final_sha256"] if row.get("final_sha256") is not None else None,
             processes=processes,
+            transitions={v: verified[v] for v in prefix if v in verified},
         )
         if digest(row) != digest(expected):
             raise ValueError("rolling checkpoint history changed")
+        for voter in step["completed"][count:]:
+            if voter in verified and voter not in row.get("transition_sha256", {}):
+                raise ValueError("rolling checkpoint skipped membership preflight")
 
     # The trusted plan pins the exact voter report, which in turn fixes all
     # receipts and final reads. Reusing either digest cannot advance a cut,
@@ -446,10 +465,17 @@ def check_rolling_recovery(
     now,
     *,
     audited_stores,
+    pending_transitions=None,
     progress=False,
     record_steps=False,
 ):
     """Verify serial restarts against every pinned consensus group in each cluster."""
+    if pending_transitions is None:
+        pending_transitions = {}
+    if not isinstance(pending_transitions, dict) or (
+        pending_transitions and not progress
+    ):
+        raise ValueError("handoff preflight requires rotation progress")
     clusters = {}
     for cluster, voter in planned:
         clusters.setdefault(cluster, set()).add(voter)
@@ -458,6 +484,7 @@ def check_rolling_recovery(
         or pins.keys() != clusters.keys()
         or not isinstance(final, dict)
         or not final.keys() <= clusters.keys()
+        or not pending_transitions.keys() <= clusters.keys() - final.keys()
         or (not progress and final.keys() != clusters.keys())
         or not observed.keys() <= planned.keys()
     ):
@@ -531,6 +558,7 @@ def check_rolling_recovery(
         group_count += len(pin["groups"])
 
         previous = None
+        transitions = {}
         completed_count = 0
         for voter in pin["order"]:
             if (cluster, voter) not in observed:
@@ -571,9 +599,11 @@ def check_rolling_recovery(
                     stage["membership_sha256"],
                     processes,
                     previous,
-                    started,
+                    now,
+                    started=started,
                 )
                 check_live_inputs(restart["transition"]["live_inputs"], live, rings)
+                transitions[voter] = digest(restart["transition"])
             successor = restart["after_process"]
             if (
                 restart["before_process"] != initial[voter]
@@ -628,6 +658,21 @@ def check_rolling_recovery(
             order = pin["order"]
             if any((cluster, v) in observed for v in order[completed_count:]):
                 raise ValueError("recovery observations skip a planned voter")
+            if cluster in pending_transitions:
+                if not completed_count or completed_count not in stages:
+                    raise ValueError("unexpected membership preflight")
+                target, _ = stages[completed_count]
+                proof = pending_transitions[cluster]
+                check_transition(
+                    proof,
+                    stage["membership_sha256"],
+                    target["membership_sha256"],
+                    processes,
+                    previous,
+                    now,
+                )
+                check_live_inputs(proof["live_inputs"], live, rings)
+                transitions[order[completed_count]] = digest(proof)
             steps[cluster] = rotation_step(
                 cluster,
                 pin,
@@ -635,6 +680,7 @@ def check_rolling_recovery(
                 [digest(observed[cluster, v]) for v in order[:completed_count]],
                 digest(final[cluster]) if cluster in final else None,
                 processes=processes,
+                transitions=transitions,
             )
             if cluster not in final:
                 continue
