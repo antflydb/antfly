@@ -16,6 +16,8 @@
 """Public document mutations and recovery assertions shared by the replication fixtures."""
 
 import json
+from collections.abc import Callable
+from typing import TypeVar
 
 import pytest
 import requests
@@ -90,6 +92,27 @@ def withhold_recovery_batch_reply(
             "deletes": list(DELETED_KEYS),
         },
     )
+
+
+_Proof = TypeVar("_Proof")
+
+
+def establish_recovery_prefix(
+    session: requests.Session,
+    api_url: str,
+    table: str,
+    table_id: int,
+    confirm: Callable[[requests.Response], _Proof],
+) -> _Proof:
+    """Lose one reply, confirm the backend's durability boundary, then check
+    the same prefix that must survive the fixture's failure and recovery.
+    Never retry the mutation, including when standby acknowledgement lags.
+    """
+    proof = confirm(withhold_recovery_batch_reply(session, api_url, table))
+    assert_workload_state(
+        session, api_url, table, table_id, rows=UPDATED_ROWS, deleted_keys=DELETED_KEYS
+    )
+    return proof
 
 
 def read_recovery_sql(

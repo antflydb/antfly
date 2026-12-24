@@ -54,7 +54,7 @@ from replication_recovery_workload import (
     assert_workload_state,
     create_recovery_index,
     read_recovery_sql,
-    withhold_recovery_batch_reply,
+    establish_recovery_prefix,
 )
 
 HA_ADMIN_ROOT = "/admin/v1/standby"
@@ -1908,10 +1908,13 @@ def test_standby_promotion_retains_applied_prefix_with_unacknowledged_tail(
         assert sql.status_code == 503, sql.text
         assert sql.json()["code"] == "ha_mutation_not_replicated", sql.text
         assert "rows" not in sql.json(), sql.text
-        response = withhold_recovery_batch_reply(
-            session, f"{ha_cluster.primary.url}{DB_API_ROOT}", table_name
+        applied_lsn, _ = establish_recovery_prefix(
+            session,
+            f"{ha_cluster.primary.url}{DB_API_ROOT}",
+            table_name,
+            table_id,
+            lambda response: _wait_for_batch_durability(ha_cluster, response),
         )
-    applied_lsn, _ = _wait_for_batch_durability(ha_cluster, response)
 
     ha_cluster.standby.stop()
     # Keep the standby offline until the old primary has stopped so the

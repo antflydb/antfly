@@ -37,6 +37,7 @@ from replication_recovery_workload import (
     create_recovery_index,
     read_recovery_sql,
     withhold_batch_reply,
+    establish_recovery_prefix,
     withhold_recovery_batch_reply,
 )
 from test_system_catalog import _committed_sql_catalog_receipt
@@ -413,11 +414,13 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         )
         assert initial.json()["rows"] == [[before["doc:first"]["title"]]], initial.text
 
-        response = withhold_recovery_batch_reply(
-            session, cluster.data_api_urls[0], table
+        def confirm_commit(response):
+            assert response.status_code == 201, (response.text, cluster.debug_logs())
+            assert response.json()["status"] == "committed", response.text
+
+        establish_recovery_prefix(
+            session, cluster.data_api_urls[0], table, table_id, confirm_commit
         )
-        assert response.status_code == 201, (response.text, cluster.debug_logs())
-        assert response.json()["status"] == "committed", response.text
 
         # Keep the metadata quorum running while removing the data quorum.
         # A reachable data voter must reject strong reads on the retained rows.
