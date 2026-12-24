@@ -4848,12 +4848,34 @@ pub const DB = struct {
             generation_read_lease = null;
             policy_authority_owned = false;
             errdefer db.deinitWrapperState(executor_ready, null);
+            // Error cleanup detaches the visibility observer and stops
+            // projection work. Initialize their context before any fallible
+            // policy reads, including on a read-only snapshot open.
+            db.core.index_manager.setIo(db.backend_runtime.io());
+            db.core.apply_mutex.io = db.backend_runtime.io();
+            if (types.write_stall_trace.enabled()) db.core.apply_mutex.trace_id = types.write_stall_trace.nextId();
+            db.core.snapshot_admission.lock.io = db.backend_runtime.io();
+            db.core.snapshot_replay_admission.lock.io = db.backend_runtime.io();
+            db.core.index_manager.setPrimaryLsmBackend(db.core.primary_store_owner.lsmBackend());
+            db.core.setIndexOpenParallelism(opts.index_open_parallelism);
+            const init_async_started_ns = monotonicTimeNs();
+            try db.initAsyncInfrastructure(effective_executor, opts.resource_manager);
+            profile.init_async_infrastructure_ns = elapsedSince(init_async_started_ns);
+            executor_ready = true;
             if (db.core.table_catalog.row_policy_phase == .active) {
-                const schema = db.core.schema orelse return error.RowPolicyCatalogChanged;
+                const schema = db.core.schema orelse {
+                    std.log.debug("active policy lacks schema table={d}", .{db.core.identity_namespace.table_id});
+                    return error.RowPolicyCatalogChanged;
+                };
                 db.local_execution.row_policy_bundle = (try row_policy_bundle_mod.load(alloc, db.core.store, db.core.identity_namespace.table_id, schema)) orelse
                     return error.RowPolicyAuthenticationRequired;
-                if (!db.local_execution.row_policy_bundle.?.matchesCatalog(db.core.table_catalog)) return error.RowPolicyCatalogChanged;
+                if (!db.local_execution.row_policy_bundle.?.matchesCatalog(db.core.table_catalog)) {
+                    const installed = db.local_execution.row_policy_bundle.?.parsed.value;
+                    std.log.debug("policy catalog mismatch table={d} generation={d}/{d} epoch={d}/{d} schema={d}/{d} phase={s}", .{ installed.table_id, installed.policy_generation, db.core.table_catalog.row_policy_generation, installed.catalog_epoch, db.core.table_catalog.row_policy_catalog_epoch, installed.schema_version, db.core.table_catalog.active_schema_version, @tagName(installed.phase) });
+                    return error.RowPolicyCatalogChanged;
+                }
                 if (try db.pendingRowPolicyReceipt()) |pending| {
+                    errdefer std.log.debug("pending policy receipt validation failed table={d}", .{db.core.identity_namespace.table_id});
                     const raw = try db.core.store.get(alloc, row_policy_bundle_mod.candidate_key);
                     defer alloc.free(raw);
                     var candidate = try std.json.parseFromSlice(@import("../../system_catalog/policies.zig").InstallSnapshot, alloc, raw, .{ .ignore_unknown_fields = false });
@@ -4873,17 +4895,6 @@ pub const DB = struct {
                     try db.local_execution.row_policy_gate.beginPreparing(.active);
                 }
             }
-            db.core.index_manager.setIo(db.backend_runtime.io());
-            db.core.apply_mutex.io = db.backend_runtime.io();
-            if (types.write_stall_trace.enabled()) db.core.apply_mutex.trace_id = types.write_stall_trace.nextId();
-            db.core.snapshot_admission.lock.io = db.backend_runtime.io();
-            db.core.snapshot_replay_admission.lock.io = db.backend_runtime.io();
-            db.core.index_manager.setPrimaryLsmBackend(db.core.primary_store_owner.lsmBackend());
-            db.core.setIndexOpenParallelism(opts.index_open_parallelism);
-            const init_async_started_ns = monotonicTimeNs();
-            try db.initAsyncInfrastructure(effective_executor, opts.resource_manager);
-            profile.init_async_infrastructure_ns = elapsedSince(init_async_started_ns);
-            executor_ready = true;
             if (opts.online_source_authority) |authority| {
                 const source_authority = @import("../source_authority.zig");
                 const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
@@ -10236,6 +10247,17 @@ pub const DB = struct {
     }
 
     fn commitRowPolicyTransaction(self: *DB, txn: *docstore_mod.DocStore.Txn, outbox: ?docstore_mod.KVPair, schedule_recovery: *bool) !void {
+        // A policy can be the first ordered mutation on an empty shard.
+        // A cold snapshot reader has no live routing descriptor to supply
+        // the namespace used to validate that policy. Persist both together.
+        const namespace = self.core.identity_namespace;
+        if (namespace.table_id != 0) {
+            if (try doc_identity.loadNamespaceTxn(txn)) |stored| {
+                if (!stored.eql(namespace)) return error.IdentityNamespaceMismatch;
+            } else {
+                _ = (try doc_identity.initializePristineVisibilitySummaryTxn(txn, namespace)) orelse return error.IdentityNamespaceMismatch;
+            }
+        }
         const entry = outbox orelse return txn.commit();
         try txn.put(entry.key, entry.value);
         // Admission checks these hints outside the apply lock. Arm them
@@ -89502,6 +89524,56 @@ test "relational columnar bounded compaction splits empty ranges and resumes can
     try std.testing.expect(try db.rebuildRelationalColumns());
 }
 
+test "db snapshot open retains the policy namespace before the first document" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("policy-empty");
+    defer tmp.cleanup();
+    const ns: doc_identity.Namespace = .{ .table_id = 42, .shard_id = 61, .range_id = 71 };
+    {
+        var db = try DB.open(a, tmp.path(), .{ .identity_namespace = ns, .start_index_workers = false });
+        defer db.close();
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        var schedule_recovery = false;
+        try db.commitRowPolicyTransaction(&txn, null, &schedule_recovery);
+    }
+    var reopened = try DB.open(a, tmp.path(), .{ .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false });
+    defer reopened.close();
+    try std.testing.expect(reopened.core.identity_namespace.eql(ns));
+    try std.testing.expect((try doc_identity.loadNamespaceFromStore(reopened.core.store)).?.eql(ns));
+}
+
+test "db snapshot open releases observer on missing active row policy bundle" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    {
+        var db = try DB.open(a, std.mem.span(path), .{ .start_index_workers = false });
+        defer db.close();
+        try db.setSchemaJson(a,
+            \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}}}}}}
+        );
+        var catalog = (try table_catalog_mod.load(a, db.core.store)).?;
+        catalog.row_policy_phase = .active;
+        catalog.row_policy_generation = 1;
+        catalog.row_policy_catalog_epoch = 1;
+        const encoded = try catalog.encodeDurable();
+        var txn = try db.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(table_catalog_mod.key, encoded.slice());
+        try txn.commit();
+    }
+    // Both attempts must fail closed and release the open resources.
+    for (0..2) |_| try std.testing.expectError(error.RowPolicyAuthenticationRequired, DB.open(a, std.mem.span(path), .{
+        .open_mode = .query_readonly,
+        .primary_only_readonly = true,
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    }));
+}
+
 test "row-policy backup checkpoint revokes a pre-policy export before its next block" {
     var gate = row_policy_gate_mod.Gate.init(.{
         .mode_initialized = true,
@@ -106787,7 +106859,7 @@ test "ordered synchronous extraction queues replay without publishing a local ma
         var extracted = [_]mapper.ExtractedWrite{try mapper.extractWrite(alloc, "doc", value)};
         defer extracted[0].deinit(alloc);
         const req = types.BatchRequest{ .writes = &.{.{ .key = "doc", .value = value }}, .sync_level = level };
-        var prepared = try prepareGeneratedEnrichments(&db, alloc, req, &extracted, local_mutation.generatedPrecomputeMode(req), &.{}, .all, null, null);
+        var prepared = try prepareGeneratedEnrichments(&db, alloc, req, &extracted, local_mutation.generatedPrecomputeMode(req), &.{}, null, null);
         defer prepared.deinit(alloc);
         try std.testing.expectEqual(0, prepared.artifact_writes.len);
         try std.testing.expectEqual(0, prepared.artifact_delete_keys.len);

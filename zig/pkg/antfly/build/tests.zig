@@ -9873,6 +9873,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.logical_replication_request.",
             "storage.db.logical_replication_terminal_frame.",
             "storage.db.mutation_coalescing.",
+            "storage.db.mutation_materialization.",
             "storage.db.native_empty_generation.",
             "storage.db.native_empty_image_attempt.",
             "storage.db.native_empty_origin.",

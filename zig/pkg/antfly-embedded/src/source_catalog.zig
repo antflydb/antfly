@@ -655,6 +655,7 @@ pub const storage_db_text_analysis_config = @import("storage/db/text_analysis_co
 pub const storage_db_text_memory_stats = @import("storage/db/text_memory_stats.zig");
 pub const storage_db_transaction_recovery_contract = @import("storage/db/transaction_recovery_contract.zig");
 pub const storage_db_transform = @import("storage/db/transform.zig");
+pub const storage_db_mutation_materialization = @import("storage/db/mutation_materialization.zig");
 pub const storage_db_mutation_coalescing = @import("storage/db/mutation_coalescing.zig");
 pub const storage_db_prepared_graph_effects = @import("storage/db/prepared_graph_effects.zig");
 pub const storage_db_typed_doc_values_coverage = @import("storage/db/typed_doc_values_coverage.zig");
