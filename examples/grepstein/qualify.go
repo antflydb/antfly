@@ -157,7 +157,16 @@ func (q *pageQualitySummary) counts(pages int) (pageQualitySummary, error) {
 	return result, nil
 }
 
+// A private work list is advisory. It is never a qualification receipt.
+type literalIssue struct {
+	ID         string `json:"id"`
+	Page       int    `json:"original_page,omitempty"`
+	Generation uint64 `json:"generation,omitempty"`
+	Reason     string `json:"reason"`
+}
+
 type extractionQualification struct {
+	ReviewIssues       int                `json:"review_issues,omitempty"`
 	Baseline           string             `json:"baseline_units,omitempty"`
 	Compared           int                `json:"compared_pages,omitempty"`
 	VerifiedPages      int                `json:"verified_literal_pages,omitempty"`
@@ -199,6 +208,8 @@ func qualifyCmd(args []string) error {
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API")
 	table := f.String("table", "", "Required with --pipeline. Corpus table")
 	suffix := f.String("pipeline", "", "Candidate suffix, e.g. v2 (empty selects the original pipeline)")
+	compare := f.String("compare-to", "", "Compare candidate PDF text and cells against a frozen pipeline suffix, e.g. v1")
+	queue := f.String("review-queue", "", "Write private diagnostic JSONL and continue over blocked pages. Requires --compare-to")
 	output := f.String("output", "", "Save the extraction qualification receipt, including failures")
 	concurrency := f.Int("concurrency", 4, "Maximum concurrent document verification requests (1-32)")
 	if err := f.Parse(args); err != nil {
@@ -218,7 +229,42 @@ func qualifyCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	q, err := qualifyPipeline(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency, pipeline, true)
+	var baseline corpusPipeline
+	if *compare != "" {
+		baseline, err = selectPipeline(*compare)
+		if err != nil || pipeline == originalPipeline || baseline == pipeline || pipeline.visual() || baseline.visual() {
+			return fmt.Errorf("--compare-to requires two distinct literal PDF pipelines")
+		}
+	}
+	var issues *json.Encoder
+	var queueFile *os.File
+	if *queue != "" {
+		if *compare == "" || *output != "" {
+			return fmt.Errorf("--review-queue requires --compare-to and cannot issue an --output receipt")
+		}
+		file, e := os.OpenFile(*queue, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if e != nil {
+			return e
+		}
+		queueFile = file
+		issues = json.NewEncoder(file)
+	}
+	q, err := scanPublication(ctx, &http.Client{Timeout: time.Minute}, strings.TrimRight(*endpoint, "/")+"/tables/"+url.PathEscape(*table), *state, *concurrency, pipeline, issues == nil, false, false, baseline.units, issues)
+	if issues != nil {
+		if err == nil {
+			err = issues.Encode(map[string]any{"end": true, "publication_sha256": q.PublicationSHA256, "issues": q.ReviewIssues, "candidate": pipeline.units, "baseline": baseline.units})
+		}
+		if closeErr := queueFile.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+		if q.ReviewIssues != 0 {
+			return fmt.Errorf("%d unresolved issues, see %s", q.ReviewIssues, *queue)
+		}
+		return nil
+	}
 	if *output != "" {
 		if writeErr := atomicCorpusJSON(*output, q); writeErr != nil {
 			return writeErr
@@ -244,6 +290,10 @@ func inspectPipeline(ctx context.Context, client *http.Client, tableURL, state s
 	return inspectPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, audit, false, "")
 }
 func inspectPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes, audit bool, available bool, baseline string) (q extractionQualification, resultErr error) {
+	return scanPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, audit, available, baseline, nil)
+}
+
+func scanPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes, audit bool, available bool, baseline string, queue *json.Encoder) (q extractionQualification, resultErr error) {
 	started := time.Now()
 	q = extractionQualification{Baseline: baseline, UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
 	defer func() { q.Seconds = time.Since(started).Seconds() }()
@@ -326,8 +376,28 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 			if err := workerCtx.Err(); err != nil {
 				return err
 			}
-			result, err := inspectRecord(workerCtx, client, tableURL, record, profile, pipeline.units, nil, available, baseline)
+			var window []literalIssue
+			var issues *[]literalIssue
+			if queue != nil {
+				issues = &window
+			}
+			result, err := scanRecord(workerCtx, client, tableURL, record, profile, pipeline.units, nil, available, baseline, issues)
 			counts.Lock()
+			if queue != nil {
+				if err != nil {
+					// A changed window invalidates every observation made in it.
+					// Never include provider errors or unbound transcript text.
+					window = []literalIssue{{ID: record.ID, Reason: "unverified_record"}}
+					err = nil
+				}
+				for _, issue := range window {
+					if e := queue.Encode(issue); e != nil {
+						counts.Unlock()
+						return e
+					}
+					q.ReviewIssues++
+				}
+			}
 			q.Checked++
 			if audit && err != nil {
 				q.Unverified++
@@ -380,7 +450,7 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 	if q.Checked == 0 {
 		return q, fmt.Errorf("empty extraction inventory")
 	}
-	q.Complete = q.Unverified == 0 && q.IncompleteUnits == 0
+	q.Complete = queue == nil && q.Unverified == 0 && q.IncompleteUnits == 0
 	return q, nil
 }
 
@@ -392,6 +462,10 @@ func qualifyRecordExport(ctx context.Context, client *http.Client, tableURL stri
 	return inspectRecord(ctx, client, tableURL, record, profile, unitsArtifact, export, false, "")
 }
 func inspectRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, export *recordExport, available bool, baseline string) (q extractionQualification, resultErr error) {
+	return scanRecord(ctx, client, tableURL, record, profile, unitsArtifact, export, available, baseline, nil)
+}
+
+func scanRecord(ctx context.Context, client *http.Client, tableURL string, record corpusRecord, profile corpusProfile, unitsArtifact string, export *recordExport, available bool, baseline string, issues *[]literalIssue) (q extractionQualification, resultErr error) {
 	source, _ := record.Document["url"].(string)
 	version, _ := record.Document["version"].(string)
 	uri, parseErr := url.Parse(source)
@@ -570,14 +644,31 @@ func inspectRecord(ctx context.Context, client *http.Client, tableURL string, re
 			return q, err
 		}
 		visit = reference.compare
+		if issues != nil {
+			visit = func(n int, text string) error {
+				if err := reference.compare(n, text); err != nil {
+					*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, "literal_regression"})
+				}
+				return nil
+			}
+		}
 		q.BaselineFailures = reference.failures
 		q.RetainedFailures = len(failedPages)
 	}
 	var receipts verificationChecks
 	var review literalReview
-	if export == nil && profile.Evidence == pdfPageEvidence && (unitsArtifact == "document_units_v2" || unitsArtifact == "document_units_v3") {
+	if export == nil && profile.Evidence == pdfPageEvidence && reviewPipeline(strings.TrimPrefix(unitsArtifact, "document_units_")) && strings.HasPrefix(unitsArtifact, "document_units_") {
 		review = func(n int, text, reason string) error {
 			return receipts.check(ctx, client, tableURL, record.ID, version, raw, int(first), int(last), n, text, reason)
+		}
+	}
+	if issues != nil {
+		check := review
+		review = func(n int, text, reason string) error {
+			if check == nil || check(n, text, reason) != nil {
+				*issues = append(*issues, literalIssue{record.ID, int(first) + n - 1, artifact.Generation, reason})
+			}
+			return nil
 		}
 	}
 	segments, err := walkLiteralPages(ctx, client, tableURL, record.ID, source, *artifact.Units, profile, unitsArtifact, export, q.OCRAttempted, true, failedPages, nil, review, visit)

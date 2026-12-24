@@ -171,6 +171,17 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		}
 	}
 	check("incomplete literal")
+	// Qualification must still fail fast. The diagnostic traversal instead
+	// reports both blockers with the original PDF page, not the window ordinal.
+	text, reason = "A", "literal_disagreement"
+	check("regressed")
+	var issues []literalIssue
+	if _, err := scanRecord(context.Background(), client, table, row, profile, artifact, nil, false, corpusUnits, &issues); err != nil ||
+		len(issues) != 2 || issues[0] != (literalIssue{"pdf", 3, generation, "literal_regression"}) || issues[1].Reason != reason || commits != 0 {
+		t.Fatalf("unsafe diagnostic traversal: %v %+v", err, issues)
+	}
+	text, reason = baseline, "partial_review"
+
 	request(route+"1", nil, 400)
 	p := request(route, nil, 200)
 	if p.Verified || p.Text != text || p.Binding == nil || p.Binding.Generation != "9007199254740993" || p.Binding.First != 3 {

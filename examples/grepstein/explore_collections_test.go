@@ -657,3 +657,24 @@ func TestGeneratedGeometryBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestRetainedLiteralReadingIsScoped(t *testing.T) {
+	g := pageGeometry{Method: "ocr_retained", Quality: `{"retained_literal":{"artifact":"document_units_v1","generation":9007199254740993,"literal_disagreement":true,"candidate_text":"NEW","candidate_quality":"private"}}`}
+	r := g.retainedReading()
+	if r == nil || r.Candidate != "NEW" || !r.Disputed {
+		t.Fatal(r)
+	}
+	raw, err := json.Marshal(r)
+	if err != nil || strings.Contains(string(raw), "private") || !strings.Contains(string(raw), `"9007199254740993"`) {
+		t.Fatal(string(raw))
+	}
+	g.Method = "ocr_text"
+	if g.retainedReading() != nil {
+		t.Fatal("unrelated provenance accepted")
+	}
+	g.Method = "ocr_retained"
+	g.Quality = strings.Replace(g.Quality, "units_v1", "units_captions_v1", 1)
+	if g.retainedReading() != nil {
+		t.Fatal("generated producer accepted")
+	}
+}

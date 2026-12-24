@@ -260,7 +260,7 @@ func TestOperatorIsolation(t *testing.T) {
 }
 
 func TestPlatformFollowsServingAlias(t *testing.T) {
-	for _, suffix := range []string{"v1", "v2", "v3", "unapproved"} {
+	for _, suffix := range []string{"v1", "v2", "v3", "v3_preserved", "unapproved"} {
 		p, _ := selectPipeline(suffix)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/tables/corpus/index-aliases/document_search" {

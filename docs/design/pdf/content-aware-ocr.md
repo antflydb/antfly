@@ -269,3 +269,52 @@ even after restart or retry. Legacy `ARP1` intents keep their existing
 meaning. Ordered deployments require the content-aware protocol floor
 before accepting repair. Wait for publication of the new generation,
 then verify page text and citations against the saved baseline.
+
+### Frozen literal evidence during a PDF migration
+
+An isolated grounded producer can set `ocr.preserve_from` to the physical
+name of a frozen plain OCR producer. This is a migration input. Pin a
+reader, enable `content_aware` and request `grounding`. The name is part
+of the recipe identity. The catalog protocol fences older replicas.
+Default recipes and existing producer fingerprints stay unchanged.
+
+Freeze the baseline and source window for the migration. A fresh extraction
+requires the same parent, physical producer, source URL, PDF digest, published
+generation, ordered descriptors and navigation summary. The collector reads
+one prior page at a time for generated OCR, checks the authenticated envelope,
+page ID, digest and geometry, then rechecks the manifest after the window.
+A missing baseline or a stale binding stops publication. If a page lacks a
+digest, use only fresh extraction. A manifest without a digest permits fresh
+extraction alone when the source URL pins an immutable GCS generation and
+its PDF filename matches the SHA-256 of the bytes just read. In this case
+check the manifest, parent, URL, producer and page count without consulting
+any prior page bodies. Qualification still compares the two transcripts.
+Incomplete-only backfills apply the same checks to newly generated pages.
+Already completed pages and digest repairs use their existing generation. This is a snapshot
+copy with no background dependency or automatic refresh on baseline changes.
+Use it for sealed migrations, not an open-ended ingest stream.
+
+On evidence loss, only a completed plain OCR transcript with usable quality
+can be retained. Never combine table cells across readers. Generated figures,
+failed reads, conflicting identifiers, visual producers and human fragments
+are ineligible. Keep reading order, text regions and reader attribution from
+the selected transcript. Recompute byte offsets, fingerprints and chunks
+after selection. Preserve the candidate's separate grounded descriptions,
+candidate geometry and recovery receipt. The `ocr_retained` method records
+the baseline name, generation, fingerprint and displaced reading under
+`ocr_output_quality.retained_literal`. No review decision is synthesized.
+
+For completed plain OCR only, a standalone legacy attachment placeholder
+such as `![image](image_1.png)` is excluded from the baseline. Preserve all
+other bytes, including line breaks and adjacent identifiers. Never rewrite
+native text or candidate markup. Decline retention if offsets would be
+invalid or any other image markup remains. A projected reading always
+requires review.
+
+If the prior text cannot account for the full new reading, mark the page
+partial with `literal_disagreement`. Retain outstanding detector omissions.
+The private reviewer can inspect the two readings against the source.
+A migration must still check all pages, including accepted ones, against
+the serving version immediately before promotion. Replay the optional
+`ANTFLY_TEST_LITERAL_MIGRATION` fixture with paired units, original digest
+and expected selection to test private regressions offline.

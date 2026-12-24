@@ -382,6 +382,11 @@ def test_content_aware_ocr_round_trip():
         assert config.to_dict() == wire
         assert DocumentExtractionOcrConfig.from_dict(wire).to_dict() == wire
 
+    config = DocumentExtractionOcrConfig(prompt="grounding", content_aware=True, preserve_from="units_v1")
+    wire = {"mode": "auto", "prompt": "grounding", "content_aware": True, "preserve_from": "units_v1"}
+    assert config.to_dict() == wire
+    assert DocumentExtractionOcrConfig.from_dict(wire).to_dict() == wire
+
 
 def test_ocr_detector_is_separate_from_the_grounded_reader():
     from antfly.client_generated.models import DocumentExtractionOcrConfig

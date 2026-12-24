@@ -98,7 +98,43 @@ func (g pageGeometry) reviewCandidates() *reviewCandidates {
 	return &page.reviewCandidates
 }
 
+// Only show the competing literal reading. The raw quality receipt can
+// contain model output, diagnostic metadata and arbitrary extra fields.
+type retainedReading struct {
+	Artifact   string `json:"artifact"`
+	Generation uint64 `json:"generation,string"`
+	Candidate  string `json:"candidate_text"`
+	Disputed   bool   `json:"literal_disagreement"`
+}
+
+func (g pageGeometry) retainedReading() *retainedReading {
+	if g.Method != "ocr_retained" || len(g.Quality) > 2<<20 {
+		return nil
+	}
+	var q struct {
+		Value struct {
+			Artifact   string `json:"artifact"`
+			Generation uint64 `json:"generation"`
+			Candidate  string `json:"candidate_text"`
+			Disputed   bool   `json:"literal_disagreement"`
+		} `json:"retained_literal"`
+	}
+	if json.Unmarshal([]byte(g.Quality), &q) != nil {
+		return nil
+	}
+	v := q.Value
+	if v.Generation == 0 || !strings.HasPrefix(v.Artifact, "document_units_") || len(v.Candidate) > 65536 || !utf8.ValidString(v.Candidate) {
+		return nil
+	}
+	p, err := selectPipeline(strings.TrimPrefix(v.Artifact, "document_units_"))
+	if err != nil || p.visual() || p.units != v.Artifact {
+		return nil
+	}
+	return &retainedReading{v.Artifact, v.Generation, v.Candidate, v.Disputed}
+}
+
 type pageGeometry struct {
+	Quality   string `json:"ocr_output_quality"`
 	Width     int    `json:"ocr_rendered_width"`
 	Height    int    `json:"ocr_rendered_height"`
 	Grounding string `json:"grounded_page_json"`
@@ -191,7 +227,7 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			body["limit"] = n
 			body["fields"] = []string{"provenance.page_number", "provenance.page_bbox", "provenance.text_regions", "provenance.method"}
 			if admin {
-				body["fields"] = append(body["fields"].([]string), "text", "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.ocr_recovery", "provenance.grounded_page_json")
+				body["fields"] = append(body["fields"].([]string), "text", "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.ocr_recovery", "provenance.grounded_page_json", "provenance.ocr_output_quality")
 			}
 			if skip {
 				body["fields"] = []string{"unit_id"}
@@ -269,6 +305,9 @@ func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
 			}
 			if admin {
 				out["text"] = hit.Source.Text
+				if reading := geometry.retainedReading(); reading != nil {
+					out["retained_literal"] = reading
+				}
 				if suggestions := geometry.reviewCandidates(); suggestions != nil {
 					out["review_evidence"] = suggestions
 				}

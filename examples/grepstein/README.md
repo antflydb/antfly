@@ -1580,6 +1580,35 @@ detection each enable content-aware routing. They require the pinned
 reader and recovery configuration. Omit those flags to retain the
 existing recipe.
 
+When staging a **new** grounded candidate against a frozen v1, add
+`--grounding --preserve-from v1`. This binds the physical
+`document_units_v1` producer. Keep that producer present and the source
+window fixed throughout extraction and comparison. Existing stages retain
+their original recipe. A separate staging suffix lets you keep their
+artifacts for comparison. Use the reserved suffix `v3_preserved` if v3 already
+exists. The serving alias stays on v1.
+
+To find migration blockers before building the candidate indexes, run
+
+```sh
+grepstein qualify --url "$ANTFLY_URL" --table "$TABLE" --state "$STATE" \
+  --pipeline v3_preserved --compare-to v1 --review-queue ./v3-review.jsonl
+```
+
+Use the exact candidate suffix. The queue file must be new and private.
+Each line identifies a record and, when bound, the original PDF page and
+candidate generation. One page can have multiple reasons. Investigate
+`unverified_record` against the source and both manifests. Only an ending
+summary with the publication hash means traversal finished. Outstanding
+issues return a nonzero exit code. This mode cannot write a qualification
+receipt or promote an alias.
+
+Reconcile `literal_disagreement` and uncovered regions against the entire
+original page. A retained transcript preserves prior machine evidence and
+can still be wrong. Keep literal and generated results separate. Repeat
+strict validation against the expected serving index after resolving the
+queue. Keep v1 for rollback.
+
 For an early search comparison, run `migrate_pdf v2 build` once the
 source inventory is sealed and the alias points at the serving index.
 This creates missing physical page and chunk indexes and can be rerun.
@@ -1635,7 +1664,9 @@ resolving a difference. A generated description or a pending reviewer
 suggestion cannot replace literal evidence. The check bounds each page at
 2 MiB and the retained baseline per worker at 8 MiB per source window.
 Only legacy v1 comparison pages may lack a page hash, and only when the
-manifest digest matches the pinned source. Repair missing candidate hashes
+manifest digest matches the pinned source or the new PDF digest independently
+confirms the same generation-pinned, content-addressed GCS object. Missing
+digests permit comparison only. Never retain unbound legacy text. Repair missing candidate hashes
 before promotion. Keep the old physical indexes for rollback.
 
 The explorer's text alias and unit requests using `index_alias: document_search`
@@ -1811,7 +1842,7 @@ decision. Leave omissions unverified. Correct the candidate and review its
 new generation. A caption or a separately published fragment cannot supply
 missing indexed text.
 
-For the private API, append `&pipeline=v3` or `&pipeline=v2` to the review
+For the private API, append `&pipeline=v3_preserved`, `&pipeline=v3` or `&pipeline=v2` to the review
 URL. GET returns the literal `text` and a `verification` object. Echo the
 object unchanged with `action` set to `verify` or `revoke` and the usual
 source and previous-decision guards. Do not submit fragments. The server

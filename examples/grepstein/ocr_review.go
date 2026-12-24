@@ -266,7 +266,7 @@ func reviewHandler(tableURL string, client *http.Client) http.HandlerFunc {
 		artifact := ""
 		if q.Has("pipeline") {
 			pipeline := q.Get("pipeline")
-			if pipeline != "v2" && pipeline != "v3" {
+			if !reviewPipeline(pipeline) {
 				http.Error(w, "Invalid review pipeline", 400)
 				return
 			}

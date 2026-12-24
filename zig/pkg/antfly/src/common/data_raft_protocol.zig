@@ -92,7 +92,8 @@ pub const batch_content_aware_ocr_protocol_version: u16 = batch_caption_selectio
 /// Ordered seed effects can include a bound origin, a mapped vote that
 /// outlives its mapping, a unit chunk seed or direct seed metadata.
 pub const batch_seed_effects_protocol_version: u16 = batch_content_aware_ocr_protocol_version + 1;
-pub const batch_protocol_version: u16 = batch_seed_effects_protocol_version;
+pub const batch_retained_literal_protocol_version: u16 = batch_seed_effects_protocol_version + 1;
+pub const batch_protocol_version: u16 = batch_retained_literal_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

@@ -26249,6 +26249,9 @@ type DocumentExtractionOcrConfig struct {
 	// Mode `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page. `visual_descriptions` produces only generated visual descriptions in a separate PDF-only artifact. Requires explicit_only routing and an image-capable reader or generator. Omit prompt and OCR recovery options.
 	Mode DocumentExtractionOcrConfigMode `json:"mode,omitempty,omitzero"`
 
+	// PreserveFrom Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review.
+	PreserveFrom string `json:"preserve_from,omitempty,omitzero"`
+
 	// Prompt Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts.
 	Prompt string `json:"prompt,omitempty,omitzero"`
 

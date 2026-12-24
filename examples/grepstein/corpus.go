@@ -466,6 +466,7 @@ type corpusIndexOptions struct {
 	ContentAware      bool
 	Grounding         bool
 	DetectorModel     string
+	PreserveFrom      string
 	RecoveryModel     string
 	Embedder          map[string]any
 	InferenceSecret   string
@@ -561,6 +562,9 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 					return nil, fmt.Errorf("explicit reader prompt conflicts with --grounding")
 				}
 				ocr["prompt"] = "grounding"
+				if options.PreserveFrom != "" {
+					ocr["preserve_from"] = options.PreserveFrom
+				}
 			}
 			if options.DetectorModel != "" {
 				// Reader-specific endpoints and credentials stay private
