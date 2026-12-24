@@ -54,12 +54,22 @@ const InitialChildMutation = struct {
 };
 pub const WorkToken = shard_work.Token;
 
+// Internal continuation identity. Reopening at the same numeric slot is
+// insufficient if the installed route, primary or voter roster changed.
+const SplitReadIdentity = struct {
+    prefix: Activation.QuePaxaPrefix,
+    primary_root: u128,
+    target: [32]u8,
+};
+
 pub const SplitSourceCursor = struct {
+    statement: ?SplitReadIdentity = null,
     index: u64,
     after_key: []const u8,
 };
 
 pub const SplitSourcePage = struct {
+    statement: ?SplitReadIdentity = null,
     index: u64,
     handoff: projection_wire.SplitHandoffMetadata,
     rows: projection_wire.GroupStatePage,
@@ -570,7 +580,8 @@ pub const TableHost = struct {
         token: WorkToken,
         command: types.SplitTransitionMutation,
         sequence: ?u64,
-        server: *runtime.DataServer,
+        ptr: *anyopaque,
+        authorize: *const fn (*anyopaque, std.mem.Allocator, @import("../metadata/http_routes.zig").StatementPreparationRequest, operation.RequestContext) anyerror!@import("../metadata/http_routes.zig").StatementSourceGrant,
     };
 
     pub const StatementAction = union(enum) {
@@ -1996,7 +2007,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const random = entropy.interface();
             var work: WorkObservation = .{ .mount = self };
             _ = try quorum.run(.admission, observeWork, .{ self, &work, random });
-            if (!std.meta.eql(try self.requireLocalWork(work), step.token)) return error.NotLeader;
+            if (!step.token.equals(try self.requireLocalWork(work))) return error.ShardWorkChanged;
             if (!std.meta.eql(work.prefix, prefix)) return error.PrefixChanged;
 
             var arena = std.heap.ArenaAllocator.init(alloc);
@@ -2019,7 +2030,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .boundary = routes.StatementSourceStep.keyDigest(command.split_key),
                 .kind = if (step.sequence != null) .acknowledge else if (command.kind == .start) .start else .prepare,
             };
-            const grant = try step.server.sourceStepAuthority(a, .{
+            const grant = try step.authorize(step.ptr, a, .{
                 .table = fence.table_id,
                 .name = read.table,
                 .digest = installed.value.logical_digest,
@@ -4164,6 +4175,71 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return runtime.DataServer.encodeAdmittedTableBatch(a, self.binding.table, proposal, active, time, owner);
         }
 
+        const SplitRead = struct {
+            lease: KernelOwner.TransitionLease,
+            identity: SplitReadIdentity,
+
+            fn requirePrefix(pin: @This(), actual: Peer.AppliedPrefix) !void {
+                const expected = pin.identity.prefix;
+                if (actual.cut.index != expected.index or !std.meta.eql(actual.cut.hash, expected.hash) or
+                    !std.meta.eql(try Activation.QuePaxaConfig.init(actual.config.epoch, actual.config.application, &actual.config.members), expected.config))
+                    return error.PrefixChanged;
+            }
+        };
+
+        // Bind the existing work snapshot to both native and projection
+        // progress. The owner lease survives reconciliation and the copy
+        // of this page, never an RPC to the destination. The final quorum
+        // capture checks the exact prefix again under the work token.
+        fn pinSplitRead(self: *Self, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, quorum: ConsensusWait, record: transition_state.SplitTransitionRecord) !?SplitRead {
+            const group = fence.route.group_id;
+            const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+            if (fence.statement_timeline == null) {
+                if ((try projection.observeMergeMembership(a, group)).installed()) return error.TopologyChanged;
+                return null;
+            }
+            if (try runtime.DataServer.transitionHasCoordinatedConstraints(a, record.table_contract)) return error.UnsupportedTableCommand;
+            const owner = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            const table = self.binding.table;
+            const remaining = quorum.clock.deadline_ns.? -| quorum.clock.nowNs();
+            if (remaining == 0) return error.DeadlineExceeded;
+            const until = owner.catalog.deadlineFrom(quorum.clock) orelse return error.DeadlineExceeded;
+            var read = TableHost.StatementRead{
+                .owner = owner,
+                .table = table,
+                .fence = fence,
+                .descriptor = try owner.loadDescriptorWithDeadline(a, group, table, until),
+                .participant = null,
+                .cancellation = quorum.cancellation,
+                .deadline_ns = @import("antfly_platform").time.monotonicNs() +| remaining,
+            };
+            defer read.descriptor.deinit(a);
+            var lease = try owner.leaseStatementTransition(group, table, read.descriptor, read.deadline_ns, read.cancellation);
+            errdefer lease.deinit();
+            var prefix: Peer.AppliedPrefix = undefined;
+            const cut = try captureMountedStatement(self, &read, &prefix);
+            const proposal = try self.mountedProposal(a, &read, prefix, protocol.mounted_baseline_batch_floor);
+            const digest = try proposal.target.admissionDigest(a);
+            const projected = try projection.observeMergeMembership(a, group);
+            const head = projected.statement_head orelse return error.MissingTimelineBaseline;
+            const primary = cut.observed.progress;
+            if (projected.applied_index != prefix.cut.index or !std.meta.eql(head.position, primary.progress.position)) return error.PrefixChanged;
+            if (head.seal != null or primary.progress.seal != null or
+                !std.meta.eql(projected.statement_target orelse return error.InvalidTimelineOwner, digest)) return error.InvalidTimelineOwner;
+            return .{
+                .lease = lease,
+                .identity = .{
+                    .prefix = .{
+                        .config = try Activation.QuePaxaConfig.init(prefix.config.epoch, prefix.config.application, &prefix.config.members),
+                        .index = prefix.cut.index,
+                        .hash = prefix.cut.hash,
+                    },
+                    .primary_root = primary.binding.root,
+                    .target = digest,
+                },
+            };
+        }
+
         fn readSplitSourcePage(
             ptr: *anyopaque,
             a: std.mem.Allocator,
@@ -4180,7 +4256,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const table = self.binding.table;
             if (self.binding.native_first or !self.publicServing()) return error.UnsupportedTableCommand;
             if (record.source_group_id != group or !std.mem.eql(u8, record.table_contract.table_name, table) or
-                fence.route.group_id != group or fence.statement_timeline != null or fence.route.execution != .replicated or fence.table_id != self.binding.table_id or
+                fence.route.group_id != group or fence.route.execution != .replicated or fence.table_id != self.binding.table_id or
                 fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)))
                 return error.TopologyChanged;
@@ -4209,9 +4285,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer routing.deinit(a);
             _ = try self.checkRouting(table, fence, &routing, .{}, null, false);
             const source_range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .bootstrap = record.table_contract });
+            var pinned = try self.pinSplitRead(a, fence, quorum, record);
+            defer if (pinned) |*pin| pin.lease.deinit();
+            const identity = if (pinned) |pin| pin.identity else null;
             const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
             if (cursor) |after| {
-                if (after.index != prefix) return error.PrefixChanged;
+                if (after.index != prefix or !std.meta.eql(after.statement, identity)) return error.PrefixChanged;
                 if (after.after_key.len == 0 or !(types.ByteRange{
                     .start = command.split_key,
                     .end = source_range.end_key orelse "",
@@ -4230,7 +4309,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // QuePaxa peer mutex at this point.
             try checkActive(source, fence, context.cancellation, deadline);
             try source.finishManagedWriterAutoBulkForTransition(group, table);
-            var reconciled = try owner.reconcileDataRaftProjection(projection, a, group, table, watermark, true, 256, 2 * 1024 * 1024);
+            var reconciled = if (pinned) |*pin|
+                try pin.lease.reconcile(projection, a, watermark, true)
+            else
+                try owner.reconcileDataRaftProjection(projection, a, group, table, watermark, true, 256, 2 * 1024 * 1024);
             defer reconciled.deinit(a);
             const handoff = switch (reconciled) {
                 .handoff => |value| value,
@@ -4241,6 +4323,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 !std.mem.eql(u8, handoff.byte_range.end, source_range.end_key orelse "")) return error.TopologyChanged;
             const Capture = struct {
                 work: WorkObservation,
+                pinned: ?*const SplitRead,
                 token: WorkToken,
                 alloc: std.mem.Allocator,
                 watermark: @TypeOf(watermark),
@@ -4256,6 +4339,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const store = mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     const source_group = mount.peer.log.config.group;
                     try capture.work.open(index);
+                    if (capture.pinned) |pin| try pin.requirePrefix(capture.work.prefix);
                     if (!capture.token.equals(try mount.requireLocalWork(capture.work))) return error.ShardWorkChanged;
                     if (index != capture.watermark.last_entry_index) return error.PrefixChanged;
                     const latest = (try store.latestBatchForTransition(source_group)) orelse return error.SplitSourceProjectionNotReady;
@@ -4276,6 +4360,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var capture: Capture = .{
                 .work = .{ .mount = self },
+                .pinned = if (pinned) |*pin| pin else null,
                 .token = token,
                 .alloc = a,
                 .watermark = watermark,
@@ -4290,7 +4375,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             try checkActive(source, fence, context.cancellation, deadline);
             const rows = capture.rows orelse return error.SplitSourceProjectionNotReady;
             reconciled = .reconciled; // Transfer the owned handoff metadata.
-            return .{ .index = prefix, .handoff = handoff, .rows = rows };
+            return .{ .statement = identity, .index = prefix, .handoff = handoff, .rows = rows };
         }
 
         fn readSplitSourceDeltas(
@@ -4307,7 +4392,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = self.peer.log.config.group;
             const table = self.binding.table;
             if (self.binding.native_first or !self.publicServing()) return error.UnsupportedTableCommand;
-            if (record.source_group_id != group or fence.route.group_id != group or fence.statement_timeline != null or fence.route.execution != .replicated or
+            if (record.source_group_id != group or fence.route.group_id != group or fence.route.execution != .replicated or
                 fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, record.table_contract.table_name, table)) return error.TopologyChanged;
@@ -4330,8 +4415,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer routing.deinit(a);
             _ = try self.checkRouting(table, fence, &routing, .{}, null, false);
             const range = try self.checkSplitAuthority(a, fence, &routing, command, deadline, context.cancellation, .{ .replay = record.table_contract });
+            var pinned = try self.pinSplitRead(a, fence, quorum, record);
+            defer if (pinned) |*pin| pin.lease.deinit();
             const Capture = struct {
                 work: WorkObservation,
+                pinned: ?*const SplitRead,
                 token: WorkToken,
                 alloc: std.mem.Allocator,
                 command: types.SplitTransitionMutation,
@@ -4344,6 +4432,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     const store = mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     const source_group = mount.peer.log.config.group;
                     try capture.work.open(index);
+                    if (capture.pinned) |pin| try pin.requirePrefix(capture.work.prefix);
                     if (!capture.token.equals(try mount.requireLocalWork(capture.work))) return error.ShardWorkChanged;
                     var observed = try store.observeSplitControl(capture.alloc, source_group);
                     defer observed.deinit(capture.alloc);
@@ -4362,6 +4451,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             var capture: Capture = .{
                 .work = .{ .mount = self },
+                .pinned = if (pinned) |*pin| pin else null,
                 .token = token,
                 .alloc = a,
                 .command = command,
@@ -4479,6 +4569,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const table = catalog.findTableByName(snapshot.tables, self.binding.table) orelse return error.TopologyChanged;
             if (table.table_id != fence.table_id or table.storage.engine != .local or
                 table.storage_migration != null or table.sql_persistence != null) return error.TopologyChanged;
+            if (!std.meta.eql(table.statement_timeline, fence.statement_timeline)) return error.TopologyChanged;
             for (snapshot.split_transitions) |record| {
                 if (record.source_group_id != group or record.transition_id != command.transition_id or
                     record.attempt_epoch != command.attempt_epoch or record.destination_group_id != command.destination_group_id) continue;
@@ -4494,7 +4585,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     !std.mem.eql(u8, record.source_range_end orelse "", source_range.end_key orelse "")) return error.TopologyChanged;
                 _ = try runtime.DataServer.transitionHasCoordinatedConstraints(a, contract);
                 const rolling_back = record.rollback_reason != null or record.phase == .rolling_back;
-                const replaying = record.phase.allowsSplitReplay();
+                // A timeline source cannot acknowledge new deltas once
+                // metadata starts cutover. Stop before sending them.
+                const replaying = if (fence.statement_timeline != null)
+                    record.phase == .replay_deltas
+                else
+                    record.phase.allowsSplitReplay();
                 const allowed = switch (permission) {
                     .bootstrap => |expected| !rolling_back and record.phase == .bootstrap_peer and expected.eql(contract),
                     .replay => |expected| !rolling_back and replaying and expected.eql(contract),

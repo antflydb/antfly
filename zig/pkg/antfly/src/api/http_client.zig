@@ -5630,7 +5630,7 @@ pub const ApiHttpClient = struct {
             .content_type = "application/json",
             .body = body,
             .headers = headers,
-            .max_response_bytes = if (operation == .install) 1024 else null,
+            .max_response_bytes = if (operation == .install) txn_contract.max_split_install_reply_bytes else null,
             .timeout_ms = timeout_ms,
         });
         defer resp.deinit(self.alloc);

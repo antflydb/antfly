@@ -16479,6 +16479,74 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             };
             frozen[i] = try migration.Split.Frozen.sign(&plan, i, route.placement, point, .{ .position = point.position, .seal = point.seal }, 43, signer);
         }
+        {
+            // The logical cut is topology independent. Its physical plan
+            // must distinguish mixed rosters and the exact sealed history.
+            var mixed = owners;
+            const config = try migration.QuePaxaConfig.init(5, 77, &.{ 1, 2, 3 });
+            mixed[1].quepaxa = config;
+            var prior_mixed = activation_plan;
+            prior_mixed.ranges = &mixed;
+            var split_mixed = split;
+            split_mixed.destination.quepaxa = try migration.QuePaxaConfig.init(6, 78, &.{ 2, 3, 4 });
+            const prepared_mixed = try split_mixed.prepare(a, migration.Receipt.from(prior_mixed), prior_mixed);
+            defer a.free(prepared_mixed.next.ranges);
+            try std.testing.expectEqualDeep(activation_plan.logicalDigest(), prior_mixed.logicalDigest());
+            try std.testing.expect(!std.meta.eql(plan.plan, prepared_mixed.plan));
+            var proofs = frozen;
+            for (mixed, &proofs, 0..) |route, *proof, i| {
+                var point = proof.progress;
+                point.seal = try migration.Split.Frozen.expectedSeal(&prepared_mixed, route, 43);
+                const raw = .{ .position = point.position, .seal = point.seal };
+                const prefix: ?migration.QuePaxaPrefix = if (route.quepaxa) |cfg| .{ .config = cfg, .index = point.position.index, .hash = @splat(18) } else null;
+                if (prefix != null) try std.testing.expectError(error.InvalidTimelineOwner, migration.Split.Frozen.sign(&prepared_mixed, i, route.placement, point, raw, 43, signer));
+                proof.* = try migration.Split.Frozen.signAt(&prepared_mixed, i, route.placement, point, raw, 43, signer, prefix);
+            }
+            const mixed_decision = migration.Split.Decision{ .prior = prior_mixed, .split = split_mixed, .sequence = 43, .proofs = &proofs };
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const temp = scratch.allocator();
+            const encoded_freeze = try mixed_decision.freezeRequest().encode(temp);
+            const encoded_decision = try mixed_decision.encode(temp);
+            try std.testing.expectEqualStrings("SSF2", encoded_freeze[0..4]);
+            try std.testing.expectEqualStrings("SSD2", encoded_decision[0..4]);
+            try std.testing.expectEqualDeep(mixed_decision.freezeRequest(), try migration.Split.Freeze.read(temp, encoded_freeze));
+            const decoded_mixed = try migration.Split.Decision.read(temp, encoded_decision);
+            try std.testing.expectEqualDeep(mixed_decision, decoded_mixed);
+            try migration.Split.Frozen.verifyCover(&prepared_mixed, 43, decoded_mixed.proofs, &.{ signer.public_key, signer.public_key });
+            // Source and child use independent ordered logs. Each signature
+            // covers its own accepted position as well as the frozen parent.
+            for (prepared_mixed.next.ranges[1..], 1..) |receiver, ordinal| {
+                const cfg = receiver.quepaxa.?;
+                const predecessor: u64 = if (ordinal == 1) 0 else 3;
+                const installed_index: u64 = if (ordinal == 1) 72 else 4;
+                const prefix = migration.QuePaxaPrefix{ .config = cfg, .index = installed_index, .hash = @splat(19) };
+                const parent_proof = decoded_mixed.proofs[1];
+                try std.testing.expectError(error.InvalidTimelinePosition, migration.Split.successor(&prepared_mixed, receiver, parent_proof, signer.public_key, 43, predecessor, .{ .term = cfg.epoch + 1, .index = installed_index }));
+                const child_cut = try migration.Split.successor(&prepared_mixed, receiver, parent_proof, signer.public_key, 43, predecessor, .{ .term = cfg.epoch, .index = installed_index });
+                const floor = try visibility.successorFloor(child_cut.entry.owner, &.{child_cut.parent});
+                const baseline = visibility.InstalledBaseline{
+                    .binding = .{ .root = receiver.primary_root, .namespace = .{ .table_id = 9, .shard_id = receiver.shard, .range_id = receiver.range } },
+                    .progress = .{ .owner = child_cut.entry.owner, .position = .{ .term = cfg.epoch, .index = installed_index }, .last = floor, .closed = floor },
+                };
+                try std.testing.expectError(error.InvalidTimelineOwner, migration.Split.Installed.sign(&prepared_mixed, receiver, child_cut, baseline, signer));
+                var receipt_mixed = try migration.Split.Installed.signAt(&prepared_mixed, receiver, child_cut, baseline, signer, prefix);
+                try receipt_mixed.verify(&prepared_mixed, ordinal, parent_proof, signer.public_key, 43, signer.public_key);
+                const alternate_parent = try migration.Split.Frozen.signAt(&prepared_mixed, 1, mixed[1].placement, parent_proof.progress, .{ .position = parent_proof.progress.position, .seal = parent_proof.progress.seal }, 43, signer, .{ .config = config, .index = parent_proof.progress.position.index, .hash = @splat(20) });
+                try alternate_parent.verify(&prepared_mixed, 1, 43, signer.public_key);
+                try std.testing.expectError(error.InvalidTimelineBaseline, receipt_mixed.verify(&prepared_mixed, ordinal, alternate_parent, signer.public_key, 43, signer.public_key));
+                receipt_mixed.ack.quepaxa.?.hash[0] ^= 1;
+                try std.testing.expectError(error.InvalidTimelineBaseline, receipt_mixed.verify(&prepared_mixed, ordinal, parent_proof, signer.public_key, 43, signer.public_key));
+            }
+            var altered = decoded_mixed.proofs[1];
+            altered.prefix_hash.?[0] ^= 1;
+            try std.testing.expectError(error.InvalidTimelineOwner, altered.verify(&prepared_mixed, 1, 43, signer.public_key));
+            try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Decision.read(temp, encoded_decision[0 .. encoded_decision.len - 1]));
+            encoded_decision[3] = '1';
+            encoded_freeze[3] = '1';
+            try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Decision.read(temp, encoded_decision));
+            try std.testing.expectError(error.InvalidTableTransitionFence, migration.Split.Freeze.read(temp, encoded_freeze));
+        }
         const decision = migration.Split.Decision{ .prior = activation_plan, .split = split, .sequence = 43, .proofs = &frozen };
         const bytes_decision = try decision.encode(a);
         defer a.free(bytes_decision);
@@ -36613,6 +36681,10 @@ pub const ApplyStore = struct {
     };
 
     fn verifySplitCover(allocator: std.mem.Allocator, context: anytype, txn: anytype, group: u64, prior: statement_activation.Intent, split: statement_activation.Split, budget: StatementBudget, proposed: ?metadata.SplitTransitionRecord, allow_rollback: bool) !statement_activation.Split.Prepared {
+        // Decoding a mounted cover cannot authorize its publication.
+        // Keep metadata admission closed until the entire membership
+        // supports mounted freeze, transfer, rollback and recovery.
+        if (prior.usesQuePaxa() or split.destination.quepaxa != null) return error.InvalidTimelineOwner;
         try budget.checkpoint();
         if (prior.metadata_group != group) return error.InvalidTableTransitionFence;
         var key: [192]u8 = undefined;

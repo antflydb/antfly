@@ -502,6 +502,7 @@ const RowDispatch = enum {
 };
 
 const DataRaftBatchRoute = struct {
+    test_cold_merge_probe: if (@import("builtin").is_test) ?*bool else void = if (@import("builtin").is_test) null else {},
     row_dispatch: ?*RowDispatch = null,
     local_write: ?*LocalWriteObservation = null,
     admission_deadline_ns: ?u64 = null,
@@ -1488,6 +1489,7 @@ pub const RaftTableApplyStateMachine = struct {
 
     const TestFaults = if (@import("builtin").is_test) struct {
         writer_unavailable_once_at_index: ?u64 = null,
+        defer_first_document: bool = false,
         resource_budget_exceeded_once_at_index: ?u64 = null,
         semantic_rejection_once: ?struct { index: u64, reason: anyerror } = null,
         storage_admission_once: ?struct { index: u64, err: anyerror } = null,
@@ -2640,7 +2642,8 @@ pub const RaftTableApplyStateMachine = struct {
                     return rejection.reason;
                 }
             }
-            if (self.test_faults.writer_unavailable_once_at_index == entry_index) {
+            if (self.test_faults.defer_first_document or self.test_faults.writer_unavailable_once_at_index == entry_index) {
+                self.test_faults.defer_first_document = false;
                 self.test_faults.writer_unavailable_once_at_index = null;
                 return error.RaftApplyWriterUnavailable;
             }
@@ -18153,7 +18156,12 @@ pub const DataServer = struct {
         return last_error;
     }
 
-    pub fn sourceStepAuthority(self: *DataServer, a: std.mem.Allocator, input: antfly.metadata_http_routes.StatementPreparationRequest, request: antfly.public_api.operation.RequestContext) !antfly.metadata_http_routes.StatementSourceGrant {
+    fn authorizeMountedSource(ptr: *anyopaque, a: std.mem.Allocator, input: antfly.metadata_http_routes.StatementPreparationRequest, request: antfly.public_api.operation.RequestContext) anyerror!antfly.metadata_http_routes.StatementSourceGrant {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.sourceStepAuthority(a, input, request);
+    }
+
+    fn sourceStepAuthority(self: *DataServer, a: std.mem.Allocator, input: antfly.metadata_http_routes.StatementPreparationRequest, request: antfly.public_api.operation.RequestContext) !antfly.metadata_http_routes.StatementSourceGrant {
         if (self.metadata_http_service) |svc| {
             if (svc.statementLeaderTerm(request)) |term| {
                 return svc.statementSourceGrant(a, term, input, request);
@@ -27359,6 +27367,17 @@ pub const DataServer = struct {
         }
     }
 
+    fn mergeSourceFenced(store: *DataRaftApplyStore, alloc: std.mem.Allocator, group: u64, route: DataRaftBatchRoute) !bool {
+        if (@import("builtin").is_test) if (route.test_cold_merge_probe) |cold| {
+            if (cold.*) {
+                cold.* = false;
+                return error.RaftApplyWriterUnavailable;
+            }
+        };
+        const state = try store.currentMergeSourceState(alloc, group) orelse return false;
+        return state.phase == .finalized;
+    }
+
     fn proposeRaftBatchGroupAttempt(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -27461,16 +27480,16 @@ pub const DataServer = struct {
         // close can move the applied position between the storage probe and
         // the Raft lock. Releasing the entire attempt also drops owner leases,
         // protocol singleflight and the proposal lock before backoff.
-        var resample_statement = false;
-        var statement_backoff: u64 = std.time.ns_per_ms;
+        var resample_admission = false;
+        var admission_backoff: u64 = std.time.ns_per_ms;
         proposal_attempt: while (true) {
-            if (resample_statement) {
-                resample_statement = false;
+            if (resample_admission) {
+                resample_admission = false;
                 try ensureDataRaftBatchRouteActive(route);
                 const remaining = deadline_ns -| self.dataRaftMonotonicNs();
-                if (remaining <= statement_backoff) return error.ReadUnavailable;
-                try self.sleepDataRaftRetry(statement_backoff);
-                statement_backoff = @min(16 * std.time.ns_per_ms, statement_backoff * 2);
+                if (remaining <= admission_backoff) return error.ReadUnavailable;
+                try self.sleepDataRaftRetry(admission_backoff);
+                admission_backoff = @min(16 * std.time.ns_per_ms, admission_backoff * 2);
             }
             required_protocol_version = minimum_protocol_version;
             try ensureDataRaftBatchRouteActive(route);
@@ -27603,9 +27622,15 @@ pub const DataServer = struct {
                         std.log.warn("data raft pre-admission failed group_id={} phase=transition_store err=unavailable", .{group_id});
                         return error.LeaderUnavailable;
                     };
-                    if (try source_store.currentMergeSourceState(alloc, group_id)) |merge_source| {
-                        if (merge_source.phase == .finalized) return error.MergeSourceFenced;
-                    }
+                    // Another worker may be opening the cold projection.
+                    // Release this attempt's admission leases and sample
+                    // again under the original deadline, before proposing.
+                    const fenced = mergeSourceFenced(source_store, alloc, group_id, route) catch |err| {
+                        if (!retryStatementObservation(err)) return err;
+                        resample_admission = true;
+                        continue :proposal_attempt;
+                    };
+                    if (fenced) return error.MergeSourceFenced;
                 }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 protocol_activation_entry = activation_entry;
@@ -27904,7 +27929,7 @@ pub const DataServer = struct {
                 const desc = storage_owner_descriptor orelse return error.StorageKernelOwnerUnavailable;
                 const sample = self.sampleStatementAdmission(alloc, group_id, table_name, fence, desc, req, route, deadline_ns) catch |err| {
                     if (!retryStatementObservation(err)) return err;
-                    resample_statement = true;
+                    resample_admission = true;
                     continue :proposal_attempt;
                 } orelse return;
                 break :preflight sample;
@@ -28076,7 +28101,7 @@ pub const DataServer = struct {
                         const encoded = if (stamped) |input| stamp: {
                             const proof = self.statementBarrierLocked(group_id, input.before) catch |err| {
                                 if (!retryStatementObservation(err)) return err;
-                                resample_statement = true;
+                                resample_admission = true;
                                 continue :proposal_attempt;
                             };
                             const apply = self.data_raft_apply orelse return error.NotLeader;
@@ -28108,7 +28133,7 @@ pub const DataServer = struct {
                                     .history_commit_ns = if (@import("history_clock_entry.zig").eligible(proposal_req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
                                 }, proposal_req, input.participant, if (input.decision) |*plan| plan else null)) catch |err| {
                                 if (!retryStatementObservation(err)) return err;
-                                resample_statement = true;
+                                resample_admission = true;
                                 continue :proposal_attempt;
                             };
                             errdefer alloc.free(bytes);
@@ -30134,7 +30159,8 @@ pub const DataServer = struct {
         };
         const before = try mount.observeStatement(read);
         _ = try mount.submitStatement(read, before, .{ .source = .{
-            .server = self,
+            .ptr = self,
+            .authorize = authorizeMountedSource,
             .token = token,
             .sequence = sequence,
             .command = .{ .kind = kind, .transition_id = record.transition_id, .attempt_epoch = record.attempt_epoch, .destination_group_id = record.destination_group_id, .split_key = record.split_key orelse return error.TopologyChanged },
@@ -30893,6 +30919,7 @@ pub const DataServer = struct {
                 if (page.rows.entries.len == 0) return error.SplitSourceProjectionNotReady;
                 const next = try self.mount.splitSourcePage(a, self.fence, self.record, .{
                     .index = page.index,
+                    .statement = page.statement,
                     .after_key = page.rows.entries[page.rows.entries.len - 1].key,
                 }, 128, self.context, self.token);
                 page.deinit(a);
@@ -60587,6 +60614,8 @@ fn consumerTests() type {
         }
 
         fn runMountedBatchWriter() !void {
+            var phase: []const u8 = "setup";
+            errdefer std.log.err("mounted writer failed during {s}", .{phase});
             const a = std.testing.allocator;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -60629,26 +60658,44 @@ fn consumerTests() type {
             const apply = server.data_raft_apply orelse return error.MissingDataRaft;
             apply.write_source.catalog = catalog;
             _ = try server.ensureKernelOwnerSource();
+            phase = "snapshot";
             try server.syncDataRaftFromSnapshot(&snapshot, .linearizable);
             try std.testing.expect(server.localDataRaftLeaderReady(77));
             var driver = antfly.raft.ManagedProgressDriver.init(std.testing.io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
+            // A deferred apply must resume the same accepted slot. Install
+            // the fault before starting the concurrent progress driver.
+            apply.test_faults.defer_first_document = true;
+            phase = "driver";
             try driver.start();
             defer driver.deinit();
-            var mount = DataServer.BatchGroupWriter{ .server = &server, .group = 77, .table = "docs", .route = .{ .discovery = .cached } };
+            var cold = true;
+            var mount = DataServer.BatchGroupWriter{ .server = &server, .group = 77, .table = "docs", .route = .{ .discovery = .cached, .test_cold_merge_probe = &cold } };
             const writer = replicated_write.GroupWriter.bind(&mount);
             const bytes = try data_raft_batch.encode(a, "docs", .{ .writes = &.{.{ .key = "example", .value = "{}" }} });
             defer a.free(bytes);
+            phase = "accepted";
             const accepted = try writer.write(.accepted, .{ .request_id = 1, .bytes = bytes });
+            try std.testing.expect(!cold);
+            phase = "committed";
             const committed = try writer.write(.committed, .{ .request_id = 2, .bytes = bytes });
+            phase = "applied";
             const applied = try writer.write(.applied, .{ .request_id = 3, .bytes = bytes });
+            phase = "result";
             const result = try writer.write(.result, .{ .request_id = 4, .bytes = bytes });
+            try std.testing.expect(!apply.test_faults.defer_first_document);
+            // Acceptance can precede application, but the fourth result
+            // fences the prior three writes. No resubmission is allowed.
+            try std.testing.expectEqual(4, apply.test_faults.document_apply_successes);
+            try std.testing.expect(apply.test_faults.document_apply_attempts >= 5);
             try std.testing.expect(accepted.accepted_index < committed.committed_index and committed.committed_index < applied.applied_index and applied.applied_index < result.applied_index);
             try std.testing.expectEqual(result.applied_index, try result.requireSuccess());
             const missing = try data_raft_batch.encode(a, "docs", .{ .transaction = .{ .prepare = .{ .txn_id = @splat(7), .topology_epoch = 1 } } });
             defer a.free(missing);
+            phase = "rejected";
             const rejected = try writer.write(.result, .{ .request_id = 5, .bytes = missing });
             try std.testing.expectError(error.TxnNotFound, rejected.requireSuccess());
             try std.testing.expect(rejected.applied_index > result.applied_index);
+            phase = "processed";
             const processed = try writer.write(.applied, .{ .request_id = 6, .bytes = missing });
             try std.testing.expect(processed.applied_index > rejected.applied_index);
             const foreign = try data_raft_batch.encode(a, "other", .{});

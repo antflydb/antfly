@@ -184,13 +184,29 @@ pub const InstallationReply = union(enum) {
     owner: OwnerProof,
     successor: StatementSuccessorAck,
     frozen: FrozenWire,
+    mounted_frozen: struct { proof: FrozenWire, prefix_hash: [32]u8 },
     copy: CopyProof,
     advanced: CopyProof,
     moved: OwnerProof,
     retired: SplitRetired,
 
+    fn frozenReply(proof: SplitFrozen) !@This() {
+        const wire = try FrozenWire.encode(proof);
+        if (proof.prefix_hash) |hash| {
+            if (std.mem.allEqual(u8, &hash, 0)) return error.InvalidInstallRequest;
+            return .{ .mounted_frozen = .{ .proof = wire, .prefix_hash = hash } };
+        }
+        return .{ .frozen = wire };
+    }
+
     fn parentReply(self: @This(), retire: bool) !ParentReply {
         return switch (self) {
+            .mounted_frozen => |wire| blk: {
+                if (retire or std.mem.allEqual(u8, &wire.prefix_hash, 0)) return error.InvalidInstallRequest;
+                var proof = try wire.proof.decode();
+                proof.prefix_hash = wire.prefix_hash;
+                break :blk .{ .frozen = proof };
+            },
             .frozen => |wire| if (!retire) .{ .frozen = try wire.decode() } else error.InvalidInstallRequest,
             .advanced => |proof| if (!retire) .{ .advanced = proof } else error.InvalidInstallRequest,
             .moved => |proof| if (!retire) .{ .moved = proof } else error.InvalidInstallRequest,
@@ -262,7 +278,7 @@ pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator,
         const handle = installer.parent orelse return error.InvalidInstallRequest;
         const reply = try handle(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .restore_and_retire);
         return switch (reply) {
-            .frozen => |proof| if (action == .freeze) .{ .frozen = try FrozenWire.encode(proof) } else error.InvalidInstallRequest,
+            .frozen => |proof| if (action == .freeze) try InstallationReply.frozenReply(proof) else error.InvalidInstallRequest,
             .advanced => |proof| if (action == .freeze) .{ .advanced = proof } else error.InvalidInstallRequest,
             .moved => |proof| if (action == .freeze) .{ .moved = proof } else error.InvalidInstallRequest,
             .retired => |proof| if (action == .restore_and_retire) .{ .retired = proof } else error.InvalidInstallRequest,
@@ -355,7 +371,8 @@ fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []co
     if (body.len > 4096) return error.InvalidInstallRequest;
     var response = try client.fetchGroupStatementInstall(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns));
     defer response.deinit(client.alloc);
-    if (response.body.len > 1024) return error.InvalidInstallRequest;
+    const reply_limit: usize = if (mode == .freeze or mode == .successor) contract.max_split_install_reply_bytes else 1024;
+    if (response.body.len > reply_limit) return error.InvalidInstallRequest;
     const parsed = try std.json.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
     defer parsed.deinit();
     _ = try remainingDeadlineTimeoutMs(deadline_ns);
@@ -7643,6 +7660,24 @@ fn implementationTests() type {
             const parsed = try std.json.parseFromSlice(InstallationReply, a, encoded, .{});
             defer parsed.deinit();
             try std.testing.expectEqualDeep(reply, parsed.value);
+            {
+                var full = reply;
+                const max = std.math.maxInt(u64);
+                const route = &full.successor.mounted;
+                route.group = max;
+                route.shard = max;
+                route.range = max;
+                route.placement = .{ .node = max, .store = max, .replica = max, .version = max, .root = std.math.maxInt(u128) };
+                route.quepaxa = .{ .epoch = max, .application = max, .roster = @splat(255) };
+                full.successor.copy_predecessor = max - 1;
+                full.successor.ack = .{ .term = 0, .index = max, .signature = @splat(255), .quepaxa = .{ .config = route.quepaxa.?, .index = max, .hash = @splat(255) } };
+                const payload = try std.json.Stringify.valueAlloc(a, full, .{});
+                defer a.free(payload);
+                try std.testing.expect(payload.len > 1024 and payload.len <= contract.max_split_install_reply_bytes);
+                const received = try std.json.parseFromSlice(InstallationReply, a, payload, .{});
+                defer received.deinit();
+                try std.testing.expectEqualDeep(full, received.value);
+            }
             enabled.parent = Receiver.receiveParent;
             for ([_]bool{ false, true }) |retire| {
                 var parent = command;
@@ -7674,6 +7709,15 @@ fn implementationTests() type {
                 } else {
                     try std.testing.expectEqual(std.math.maxInt(u128) - 1, @backingInt(received.frozen.progress.last));
                     try std.testing.expectEqualDeep(result.frozen, try FrozenWire.encode(received.frozen));
+                    var mounted = received.frozen;
+                    mounted.prefix_hash = @as([32]u8, @splat(255));
+                    const payload = try std.json.Stringify.valueAlloc(a, try InstallationReply.frozenReply(mounted), .{});
+                    defer a.free(payload);
+                    try std.testing.expect(payload.len <= contract.max_split_install_reply_bytes);
+                    const parsed_mounted = try std.json.parseFromSlice(InstallationReply, a, payload, .{});
+                    defer parsed_mounted.deinit();
+                    try std.testing.expectEqualDeep(mounted, (try parsed_mounted.value.parentReply(false)).frozen);
+                    try std.testing.expectError(error.InvalidInstallRequest, parsed_mounted.value.parentReply(true));
                 }
                 try std.testing.expectError(error.InvalidInstallRequest, response.value.parentReply(!retire));
                 try std.testing.expectError(error.InvalidInstallRequest, ack.parentReply(retire));

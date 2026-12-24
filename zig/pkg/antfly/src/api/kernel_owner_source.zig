@@ -11296,6 +11296,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         return lease;
     }
 
+    /// A mounted split needs serving residency until its quorum read finishes.
+    /// A historical transition pin would block the cold owner's promotion.
+    pub fn leaseStatementTransition(self: *ProvisionedKernelOwnerSource, group: u64, table: []const u8, descriptor: LoadedDescriptor, deadline: u64, cancellation: db_types.CancellationToken) !TransitionLease {
+        return .{ .lease = try self.acquireStatementOwner(group, table, descriptor, .{ .execution_deadline_ns = deadline, .recovery = .join, .cancellation = cancellation }) };
+    }
+
     /// A cold quorum voter can replay into a historical apply owner.
     /// Join current residency outside the peer mutex. No observation made
     /// here can be used as a quorum proof.

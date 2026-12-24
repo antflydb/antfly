@@ -608,6 +608,10 @@ pub const Split = struct {
     };
 
     pub const Freeze = struct {
+        pub fn hasHeader(bytes: []const u8) bool {
+            return std.mem.startsWith(u8, bytes, "SSF1") or std.mem.startsWith(u8, bytes, "SSF2");
+        }
+
         prior: Intent,
         split: Split,
         sequence: u64,
@@ -616,6 +620,13 @@ pub const Split = struct {
             var out: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(bytes, &out, .{});
             return out;
+        }
+
+        // Keep legacy bytes stable for all-Raft covers. A mixed cover
+        // has one fixed-width configuration field per range and one
+        // prefix hash per frozen proof. Raft fields must be zero.
+        fn mounted(self: Freeze) bool {
+            return self.prior.usesQuePaxa() or self.split.destination.quepaxa != null;
         }
 
         fn writeHeader(self: Freeze, a: std.mem.Allocator, w: *std.Io.Writer, magic: *const [4]u8) !Prepared {
@@ -629,7 +640,7 @@ pub const Split = struct {
             for ([_]u64{ prior.metadata_group, prior.table, prior.generation, prior.baseline, prior.placement_epoch }) |n| try w.writeInt(u64, n, .big);
             if (prior.previous) |previous| try w.writeAll(&previous);
             for ([_]u64{ cut.fence_generation, cut.prior_epoch, cut.next_epoch, cut.transition, cut.attempt, cut.source, self.sequence }) |n| try w.writeInt(u64, n, .big);
-            try Decision.writeRange(w, cut.destination);
+            try Decision.writeRange(w, cut.destination, self.mounted());
             for ([_][]const u8{ cut.start, cut.boundary, cut.end }) |key| {
                 if (key.len > Decision.limit or w.end + key.len > Decision.limit) return error.InvalidTableTransitionFence;
                 try w.writeInt(u32, @intCast(key.len), .big);
@@ -637,20 +648,21 @@ pub const Split = struct {
             }
             try w.writeInt(u32, @intCast(prior.ranges.len), .big);
             // Reserve room for every signature, position and clock pair.
-            if (w.end + prior.ranges.len * (120 + 112) > Decision.limit) return error.InvalidTableTransitionFence;
+            if (w.end + prior.ranges.len * Decision.recordSize(self.mounted(), true) > Decision.limit) return error.InvalidTableTransitionFence;
             return plan;
         }
 
         pub fn encode(self: Freeze, a: std.mem.Allocator) ![]u8 {
             var buf: std.Io.Writer.Allocating = .init(a);
             defer buf.deinit();
-            const plan = try self.writeHeader(a, &buf.writer, "SSF1");
+            const tagged = self.mounted();
+            const plan = try self.writeHeader(a, &buf.writer, if (tagged) "SSF2" else "SSF1");
             defer a.free(plan.next.ranges);
-            for (self.prior.ranges) |route| try Decision.writeRange(&buf.writer, route);
+            for (self.prior.ranges) |route| try Decision.writeRange(&buf.writer, route, tagged);
             return buf.toOwnedSlice();
         }
 
-        fn parseHeader(a: std.mem.Allocator, r: *std.Io.Reader, comptime signed: bool) !struct { request: Freeze, ranges: []Range } {
+        fn parseHeader(a: std.mem.Allocator, r: *std.Io.Reader, comptime signed: bool, tagged: bool) !struct { request: Freeze, ranges: []Range } {
             var prior: Intent = undefined;
             prior.incarnation = (try r.take(32))[0..32].*;
             prior.definition = (try r.take(32))[0..32].*;
@@ -668,14 +680,14 @@ pub const Split = struct {
             cut.attempt = try r.takeInt(u64, .big);
             cut.source = try r.takeInt(u64, .big);
             const sequence = try r.takeInt(u64, .big);
-            cut.destination = try Decision.readRange(r);
+            cut.destination = try Decision.readRange(r, tagged);
             inline for (.{ "start", "boundary", "end" }) |field| {
                 const len = try r.takeInt(u32, .big);
                 if (len > r.bufferedLen()) return error.InvalidTableTransitionFence;
                 @field(cut, field) = try a.dupe(u8, try r.take(len));
             }
             const count = try r.takeInt(u32, .big);
-            if (count == 0 or count >= 4096 or r.bufferedLen() != @as(usize, count) * (if (signed) 232 else 120))
+            if (count == 0 or count >= 4096 or r.bufferedLen() != @as(usize, count) * Decision.recordSize(tagged, signed))
                 return error.InvalidTableTransitionFence;
             const ranges = try a.alloc(Range, count);
             prior.ranges = ranges;
@@ -684,15 +696,17 @@ pub const Split = struct {
 
         /// Arena owned. This checks framing, not metadata authority.
         pub fn read(a: std.mem.Allocator, bytes: []const u8) !Freeze {
-            if (bytes.len > Decision.limit or !std.mem.startsWith(u8, bytes, "SSF1")) return error.InvalidTableTransitionFence;
+            const tagged = std.mem.startsWith(u8, bytes, "SSF2");
+            if (bytes.len > Decision.limit or !hasHeader(bytes)) return error.InvalidTableTransitionFence;
             var r: std.Io.Reader = .fixed(bytes[4..]);
-            const header = parseHeader(a, &r, false) catch |err| switch (err) {
+            const header = parseHeader(a, &r, false, tagged) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidTableTransitionFence,
             };
             const freeze = header.request;
-            if (bytes.len + freeze.prior.ranges.len * 112 > Decision.limit) return error.InvalidTableTransitionFence;
-            for (header.ranges) |*route| route.* = try Decision.readRange(&r);
+            if (bytes.len + freeze.prior.ranges.len * @as(usize, if (tagged) 144 else 112) > Decision.limit) return error.InvalidTableTransitionFence;
+            for (header.ranges) |*route| route.* = try Decision.readRange(&r, tagged);
+            if (freeze.mounted() != tagged) return error.InvalidTableTransitionFence;
             const plan = try freeze.split.prepare(a, Receipt.from(freeze.prior), freeze.prior);
             defer a.free(plan.next.ranges);
             return freeze;
@@ -703,22 +717,38 @@ pub const Split = struct {
     /// canonical encoding. Keys are arbitrary bytes and clocks are u128.
     /// Neither a derived next cover nor a peer-selected signer is authority.
     pub const Decision = struct {
+        pub fn hasHeader(bytes: []const u8) bool {
+            return std.mem.startsWith(u8, bytes, "SSD1") or std.mem.startsWith(u8, bytes, "SSD2");
+        }
+
         prior: Intent,
         split: Split,
         sequence: u64,
         proofs: []const Frozen,
 
         const limit = 4 * 1024 * 1024;
-        fn writeRange(w: *std.Io.Writer, route: Range) !void {
-            if (route.quepaxa != null) return error.InvalidTimelineOwner;
+        fn recordSize(tagged: bool, comptime signed: bool) usize {
+            const range_bytes: usize = if (tagged) 168 else 120;
+            return if (signed) range_bytes + @as(usize, if (tagged) 144 else 112) else range_bytes;
+        }
+
+        fn writeRange(w: *std.Io.Writer, route: Range, tagged: bool) !void {
+            if (!tagged and route.quepaxa != null) return error.InvalidTimelineOwner;
             const p = route.placement;
             for ([_]u64{ route.group, route.shard, route.range, p.node, p.store, p.replica, p.version }) |n| try w.writeInt(u64, n, .big);
             try w.writeInt(u128, route.primary_root, .big);
             try w.writeInt(u128, p.root, .big);
             try w.writeAll(&route.bounds);
+            if (tagged) {
+                if (route.quepaxa) |config| {
+                    try w.writeInt(u64, config.epoch, .big);
+                    try w.writeInt(u64, config.application, .big);
+                    try w.writeAll(&config.roster);
+                } else try w.writeAll(&@as([48]u8, @splat(0)));
+            }
         }
 
-        fn readRange(r: *std.Io.Reader) !Range {
+        fn readRange(r: *std.Io.Reader, tagged: bool) !Range {
             const group = try r.takeInt(u64, .big);
             const shard = try r.takeInt(u64, .big);
             const range = try r.takeInt(u64, .big);
@@ -728,7 +758,18 @@ pub const Split = struct {
             const version = try r.takeInt(u64, .big);
             const primary_root = try r.takeInt(u128, .big);
             const root = try r.takeInt(u128, .big);
-            return .{ .group = group, .shard = shard, .range = range, .primary_root = primary_root, .bounds = (try r.take(32))[0..32].*, .placement = .{ .node = node, .store = store, .replica = replica, .version = version, .root = root } };
+            const bounds = (try r.take(32))[0..32].*;
+            var config: ?QuePaxaConfig = null;
+            if (tagged) {
+                const epoch = try r.takeInt(u64, .big);
+                const application = try r.takeInt(u64, .big);
+                const roster = (try r.take(32))[0..32].*;
+                if (epoch != 0 or application != 0 or !std.mem.allEqual(u8, &roster, 0)) {
+                    if (epoch == 0 or application == 0 or std.mem.allEqual(u8, &roster, 0)) return error.InvalidTableTransitionFence;
+                    config = .{ .epoch = epoch, .application = application, .roster = roster };
+                }
+            }
+            return .{ .group = group, .shard = shard, .range = range, .primary_root = primary_root, .bounds = bounds, .quepaxa = config, .placement = .{ .node = node, .store = store, .replica = replica, .version = version, .root = root } };
         }
 
         pub fn freezeRequest(self: Decision) Freeze {
@@ -741,12 +782,14 @@ pub const Split = struct {
             var buf: std.Io.Writer.Allocating = .init(a);
             defer buf.deinit();
             const w = &buf.writer;
-            const plan = try self.freezeRequest().writeHeader(a, w, "SSD1");
+            const tagged = self.freezeRequest().mounted();
+            const plan = try self.freezeRequest().writeHeader(a, w, if (tagged) "SSD2" else "SSD1");
             defer a.free(plan.next.ranges);
             for (prior.ranges, self.proofs, 0..) |route, proof, i| {
                 const point = proof.progress;
-                _ = try Frozen.message(&plan, i, point, self.sequence);
-                try writeRange(w, route);
+                _ = try Frozen.message(&plan, i, point, self.sequence, proof.prefix_hash);
+                try writeRange(w, route, tagged);
+                if (tagged) try w.writeAll(&(proof.prefix_hash orelse @as([32]u8, @splat(0))));
                 try w.writeInt(u64, point.position.term, .big);
                 try w.writeInt(u64, point.position.index, .big);
                 try w.writeInt(u128, @backingInt(point.last), .big);
@@ -761,16 +804,17 @@ pub const Split = struct {
         /// cut. Apply must still compare the live fence and verify every
         /// signature against the enrolled placement in its metadata txn.
         pub fn read(a: std.mem.Allocator, bytes: []const u8) !Decision {
-            if (bytes.len > limit or !std.mem.startsWith(u8, bytes, "SSD1")) return error.InvalidTableTransitionFence;
+            const tagged = std.mem.startsWith(u8, bytes, "SSD2");
+            if (bytes.len > limit or !hasHeader(bytes)) return error.InvalidTableTransitionFence;
             var r: std.Io.Reader = .fixed(bytes[4..]);
-            return parse(a, &r) catch |err| switch (err) {
+            return parse(a, &r, tagged) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidTableTransitionFence,
             };
         }
 
-        fn parse(a: std.mem.Allocator, r: *std.Io.Reader) !Decision {
-            const header = try Freeze.parseHeader(a, r, true);
+        fn parse(a: std.mem.Allocator, r: *std.Io.Reader, tagged: bool) !Decision {
+            const header = try Freeze.parseHeader(a, r, true, tagged);
             const freeze = header.request;
             const prior = freeze.prior;
             const sequence = freeze.sequence;
@@ -779,20 +823,25 @@ pub const Split = struct {
             const count = ranges.len;
             const proofs = try a.alloc(Frozen, count);
             for (ranges, proofs) |*route, *proof| {
-                route.* = try readRange(r);
+                route.* = try readRange(r, tagged);
+                proof.prefix_hash = null;
+                if (tagged) {
+                    const hash = (try r.take(32))[0..32].*;
+                    if (!std.mem.allEqual(u8, &hash, 0)) proof.prefix_hash = hash;
+                }
                 proof.progress.position.term = try r.takeInt(u64, .big);
                 proof.progress.position.index = try r.takeInt(u64, .big);
                 proof.progress.last = @fromBackingInt(try r.takeInt(u128, .big));
                 proof.progress.closed = @fromBackingInt(try r.takeInt(u128, .big));
                 proof.signature = (try r.take(64))[0..64].*;
             }
-            if (r.bufferedLen() != 0) return error.InvalidTableTransitionFence;
+            if (freeze.mounted() != tagged or r.bufferedLen() != 0) return error.InvalidTableTransitionFence;
             const plan = try cut.prepare(a, Receipt.from(prior), prior);
             defer a.free(plan.next.ranges);
             for (proofs, 0..) |*proof, i| {
                 proof.progress.owner = .{ .lineage = (try prior.timeline()).lineage, .incarnation = try ranges[i].domain(prior.table) };
                 proof.progress.seal = try Frozen.expectedSeal(&plan, ranges[i], sequence);
-                _ = try Frozen.message(&plan, i, proof.progress, sequence);
+                _ = try Frozen.message(&plan, i, proof.progress, sequence, proof.prefix_hash);
             }
             return .{ .prior = prior, .split = cut, .sequence = sequence, .proofs = proofs };
         }
@@ -801,6 +850,7 @@ pub const Split = struct {
     pub const Successor = struct {
         entry: visibility.Entry,
         parent: visibility.Progress,
+        parent_prefix_hash: ?[32]u8 = null,
         receiver: visibility.Receiver,
         bounds: [32]u8,
 
@@ -823,6 +873,9 @@ pub const Split = struct {
         position: local.storage_db_apply_receipts.OrderedApplyReceipt,
     ) !Successor {
         const next = try prepared.next.validateMountedRange(mounted);
+        if (mounted.quepaxa) |config| {
+            if (position.term != config.epoch) return error.InvalidTimelinePosition;
+        }
         const destination = mounted.group == prepared.destination;
         // A copied child has its own ordered bootstrap log. Never
         // substitute its parent's Raft index or the host applied cursor.
@@ -843,6 +896,7 @@ pub const Split = struct {
         return .{
             .entry = .{ .owner = owner, .term = position.term, .index = position.index, .predecessor = if (destination) copy_predecessor else parent.position.index },
             .parent = parent,
+            .parent_prefix_hash = proof.prefix_hash,
             .receiver = if (destination) .{ .split_destination = .{
                 .marker = .{ .transition_id = prepared.transition, .attempt_epoch = prepared.attempt, .source_group_id = parent_group, .destination_group_id = next.group, .bootstrap_complete = true },
                 .sequence = sequence,
@@ -888,7 +942,10 @@ pub const Split = struct {
                 !std.meta.eql(cut.entry.owner.lineage, (try plan.next.timeline()).lineage)) return error.InvalidTimelineOwner;
             const record = try visibility.successorRecord(cut.entry, cut.bounds, &.{cut.parent}, cut.receiver);
             var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update("antfly/statement-installed-split/v1");
+            if (cut.parent_prefix_hash) |prefix_hash| {
+                hash.update("antfly/statement-installed-split/v2");
+                hash.update(&prefix_hash);
+            } else hash.update("antfly/statement-installed-split/v1");
             hash.update(&plan.plan);
             hash.update(&record);
             hash.update(&cut.entry.owner.incarnation);
@@ -906,6 +963,10 @@ pub const Split = struct {
         /// read. Recovery must not repair a missing installation by signing
         /// a later sample that happens to have the same logical time.
         pub fn sign(plan: *const Prepared, range: Range, cut: Successor, installed: visibility.InstalledBaseline, signer: root_signing.State) !Installed {
+            return signAt(plan, range, cut, installed, signer, null);
+        }
+
+        pub fn signAt(plan: *const Prepared, range: Range, cut: Successor, installed: visibility.InstalledBaseline, signer: root_signing.State, prefix: ?QuePaxaPrefix) !Installed {
             const position = installed.progress.position;
             const floor = try visibility.successorFloor(cut.entry.owner, &.{cut.parent});
             if (signer.root_incarnation != range.placement.root or installed.binding.root != range.primary_root or
@@ -913,8 +974,11 @@ pub const Split = struct {
                 !std.meta.eql(installed.progress.owner, cut.entry.owner) or installed.progress.seal != null or
                 position.term != cut.entry.term or position.index != cut.entry.index or
                 installed.progress.last != floor or installed.progress.closed != floor) return error.InvalidTimelineBaseline;
-            const message = try Ack.message(try digest(plan, range, cut), range.group, position.term, position.index);
-            return .{ .mounted = range, .copy_predecessor = if (range.group == plan.destination) cut.entry.predecessor else 0, .ack = .{ .term = position.term, .index = position.index, .signature = try signer.sign(&message) } };
+            return .{
+                .mounted = range,
+                .copy_predecessor = if (range.group == plan.destination) cut.entry.predecessor else 0,
+                .ack = try Ack.signPosition(try digest(plan, range, cut), range, position.term, position.index, signer, prefix),
+            };
         }
 
         pub fn recover(a: std.mem.Allocator, plan: *const Prepared, range: Range, proof: Frozen, parent_key: [32]u8, sequence: u64, record: anytype, db: anytype, signer: root_signing.State) !Installed {
@@ -929,8 +993,10 @@ pub const Split = struct {
         /// child key from the current serving placement in the same transaction.
         pub fn verify(self: Installed, plan: *const Prepared, ordinal: usize, proof: Frozen, parent_key: [32]u8, sequence: u64, current_key: [32]u8) !void {
             if (ordinal >= plan.next.ranges.len or plan.next.ranges[ordinal].group != self.mounted.group) return error.InvalidTimelineOwner;
-            const cut = try successor(plan, self.mounted, proof, parent_key, sequence, self.copy_predecessor, .{ .term = self.ack.term, .index = self.ack.index });
-            try self.ack.verify(try digest(plan, self.mounted, cut), self.mounted, current_key);
+            try self.ack.validatePosition(self.mounted);
+            const term = if (self.ack.quepaxa) |prefix| prefix.config.epoch else self.ack.term;
+            const cut = try successor(plan, self.mounted, proof, parent_key, sequence, self.copy_predecessor, .{ .term = term, .index = self.ack.index });
+            try self.ack.verifyPlacement(try digest(plan, self.mounted, cut), self.mounted, current_key);
         }
     };
 
@@ -1014,6 +1080,7 @@ pub const Split = struct {
     pub const Frozen = struct {
         progress: visibility.Progress,
         signature: [64]u8,
+        prefix_hash: ?[32]u8 = null,
 
         pub fn expectedSeal(prepared: *const Prepared, range: Range, sequence: u64) !visibility.SourceSeal {
             const copy = if (range.group == prepared.source)
@@ -1026,7 +1093,7 @@ pub const Split = struct {
             return .{ .plan = prepared.plan, .bounds = range.bounds, .copy = copy };
         }
 
-        fn message(prepared: *const Prepared, ordinal: usize, point: visibility.Progress, sequence: u64) ![32]u8 {
+        fn message(prepared: *const Prepared, ordinal: usize, point: visibility.Progress, sequence: u64, prefix_hash: ?[32]u8) ![32]u8 {
             if (ordinal >= prepared.prior.ranges.len) return error.InvalidTableTransitionFence;
             const range = prepared.prior.ranges[ordinal];
             const expected = visibility.Owner{
@@ -1038,7 +1105,15 @@ pub const Split = struct {
             const seal = point.seal orelse return error.InvalidTimelineOwner;
             if (!std.meta.eql(seal, try expectedSeal(prepared, range, sequence))) return error.InvalidTableTransitionFence;
             var hash = std.crypto.hash.Blake3.init(.{});
-            hash.update("antfly/statement-frozen-range/v1");
+            if (range.quepaxa) |config| {
+                if (point.position.term != config.epoch) return error.InvalidTimelinePosition;
+                const prefix = QuePaxaPrefix{ .config = config, .index = point.position.index, .hash = prefix_hash orelse return error.InvalidTimelineOwner };
+                hash.update("antfly/statement-frozen-range/v2");
+                try prefix.bind(&hash);
+            } else {
+                if (prefix_hash != null) return error.InvalidTimelineOwner;
+                hash.update("antfly/statement-frozen-range/v1");
+            }
             hash.update(&prepared.plan);
             hash.update(&seal.bounds);
             hash.update(&seal.copy);
@@ -1057,12 +1132,21 @@ pub const Split = struct {
         /// Only the local owner supplies the independently mounted native
         /// progress and raw group head, under a completed apply barrier.
         pub fn sign(prepared: *const Prepared, ordinal: usize, placement: Placement, point: visibility.Progress, raw_head: anytype, sequence: u64, signer: root_signing.State) !Frozen {
+            return signAt(prepared, ordinal, placement, point, raw_head, sequence, signer, null);
+        }
+
+        pub fn signAt(prepared: *const Prepared, ordinal: usize, placement: Placement, point: visibility.Progress, raw_head: anytype, sequence: u64, signer: root_signing.State, prefix: ?QuePaxaPrefix) !Frozen {
             if (ordinal >= prepared.prior.ranges.len or
                 !std.meta.eql(prepared.prior.ranges[ordinal].placement, placement) or signer.root_incarnation != placement.root or
                 !std.meta.eql(point.position, raw_head.position) or !std.meta.eql(point.seal, raw_head.seal))
                 return error.InvalidTimelineOwner;
-            const payload = try message(prepared, ordinal, point, sequence);
-            return .{ .progress = point, .signature = try signer.sign(&payload) };
+            if (prefix) |cut| {
+                const config = prepared.prior.ranges[ordinal].quepaxa orelse return error.InvalidTimelineOwner;
+                if (!std.meta.eql(cut.config, config) or cut.index != point.position.index) return error.InvalidTimelinePosition;
+            }
+            const digest = if (prefix) |cut| cut.hash else null;
+            const payload = try message(prepared, ordinal, point, sequence, digest);
+            return .{ .progress = point, .prefix_hash = digest, .signature = try signer.sign(&payload) };
         }
 
         /// Keys come from the metadata apply owner's current enrollment
@@ -1073,13 +1157,12 @@ pub const Split = struct {
         }
 
         pub fn verify(self: Frozen, prepared: *const Prepared, ordinal: usize, sequence: u64, key: [32]u8) !void {
-            const payload = try message(prepared, ordinal, self.progress, sequence);
+            const payload = try message(prepared, ordinal, self.progress, sequence, self.prefix_hash);
             root_signing.verify(key, &payload, self.signature) catch return error.InvalidTimelineOwner;
         }
     };
 
     pub fn prepare(self: Split, a: std.mem.Allocator, active: Receipt, current: Intent) !Prepared {
-        if (current.usesQuePaxa() or self.destination.quepaxa != null) return error.InvalidTimelineOwner;
         const prior = try current.digest(a);
         if (!std.meta.eql(active, Receipt.from(current)) or current.ranges.len >= 4096 or
             self.fence_generation <= active.generation + 2 or self.fence_generation == std.math.maxInt(u64) or
@@ -1432,14 +1515,18 @@ pub const Ack = struct {
             !std.meta.eql(installed.binding.domain(), @as(?[16]u8, owner.incarnation)) or
             point.closed != Time.tick(intent.baseline) or point.last != point.closed)
             return error.InvalidTimelineBaseline;
-        const pos = point.position;
+        return signPosition(try intent.digest(a), route, point.position.term, point.position.index, signer, prefix);
+    }
+
+    fn signPosition(challenge: [32]u8, route: Range, term: u64, index: u64, signer: root_signing.State, prefix: ?QuePaxaPrefix) !Ack {
+        if ((route.quepaxa != null) != (prefix != null)) return error.InvalidTimelineOwner;
         if (prefix) |cut| {
-            if (pos.term != cut.config.epoch or pos.index != cut.index) return error.InvalidTimelinePosition;
-            const bytes = try prefixMessage(try intent.digest(a), route, cut);
-            return .{ .term = 0, .index = pos.index, .quepaxa = cut, .signature = try signer.sign(&bytes) };
+            if (term != cut.config.epoch or index != cut.index) return error.InvalidTimelinePosition;
+            const bytes = try prefixMessage(challenge, route, cut);
+            return .{ .term = 0, .index = index, .quepaxa = cut, .signature = try signer.sign(&bytes) };
         }
-        const payload = try message(try intent.digest(a), route.group, pos.term, pos.index);
-        return .{ .term = pos.term, .index = pos.index, .signature = try signer.sign(&payload) };
+        const payload = try message(challenge, route.group, term, index);
+        return .{ .term = term, .index = index, .signature = try signer.sign(&payload) };
     }
 
     /// The key is loaded from the current enrolled root in metadata

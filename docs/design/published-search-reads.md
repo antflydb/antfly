@@ -648,10 +648,13 @@ nomination disabled until the following cases pass together.
   against the compacted position and convert the peer deadline into the
   catalog clock domain before calling legacy routing callbacks.
 - [x] Run 1562 rejected expiry authority after a same-term Raft remount.
-- [ ] Diagnose Raft writer admission. Runs 1562 and 1563 returned
-  `RaftApplyWriterUnavailable` during the mounted receipt test. Both
-  Raft tests passed 30 consecutive direct runs and the unchanged build
-  passed in 1564. Isolate the stage and force contention before closing.
+- [x] Isolate pre-proposal contention from committed Raft apply.
+  Runs 1562–63 leaked `RaftApplyWriterUnavailable`. Run 1566 reproduced
+  the error before document apply. The cold merge-state probe now
+  resamples admission within the original deadline. Run 1568 forced
+  both cold probe rejection and deferred apply. Four writes produced
+  exactly four applications after at least five apply attempts.
+  The original failures lacked instrumentation to identify their stage.
 - [x] Runs 1563 and 1564 recovered a wrapped claim after lost reply,
   offline compaction and restart. The decision, assignment and logical
   position survived without consuming another slot. Voters may retain
@@ -668,12 +671,29 @@ nomination disabled until the following cases pass together.
 - [ ] Verify barrier discovery with real metadata and sustained recovery
   during voter replacement. Exercise remote catalog grants and leadership
   changes before permitting split reservations.
-- [ ] Encode prepare, start and acknowledgment as ordered source control
-  on an exact mounted prefix. Require the current split work claim and
-  metadata grant, installed route, drained unsealed head and follower
-  preflight. The shared preflight and mounted dispatch compile. Exercise
-  each action with real grants and reconcile a lost chosen reply before
-  considering a retry.
+- [x] Runs 1569 and 1570 verified SSF2 and SSD2 mixed covers alongside
+  SSF1 and SSD1. A mounted freeze signs the voter configuration, index
+  and prefix hash. Successors bind the same parent history and their own
+  installed position. Reject a different validly signed parent with the
+  same progress. Full-width mounted replies fit the shared 1,536-byte
+  split limit. The admission suite exercises JSON round trips locally.
+- [x] Verify prepare, start, bootstrap, acknowledgement and delta replay
+  on mounted voters with a fixture grant. Run 1568 failed at step two
+  because the fixture still advertised bootstrap for replay. Run 1570
+  rejects stale work, incorrect grants, changed cursors and post-replay
+  delta reads. Retrying an accepted step consumes no extra slot.
+  Acquire serving residency before quorum observation so the read
+  cannot hold a historical owner open during promotion.
+- [x] With upstream main at `f43b53c46b`, run 1570 passed 158/158
+  build steps and 77 tests without skips or reported leaks. Targets
+  were `antfly-statement-admission-test`, `antfly-statement-frontier-test`,
+  `antfly-statement-frontier-worker-test`, `raft-mounted-batch-writer-test`
+  and `quepaxa-mounted-table-test` with `-Dstatement-mounted-migration=true
+  -Dstatement-terminal-trace=true -Dstatement-timeline=migrate -Dstrip=true -j1`.
+- [ ] Force cold residency, verify remote grants against real metadata
+  and exercise lost chosen replies. Recover the original ordered install
+  prefix after compaction and remount. Keep mounted reservations and
+  replicated split admission closed until recovery and rollback pass.
 - [ ] Pin source pages and deltas through the freeze. Authenticate each
   owner's prefix in the same cover, then verify destination quorum,
   incarnation, import boundary, successor and metadata publication.

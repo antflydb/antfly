@@ -5511,7 +5511,7 @@ const QuePaxaWorkHandoff = struct {
         var opened: usize = 0;
         defer for (voters[0..opened]) |*voter| voter.deinit();
         for (&voters, 0..) |*voter, index| {
-            try voter.init(io, dir, root, &network, catalog, index);
+            try voter.initScoped(io, dir, root, &network, catalog, index, null, catalog_fixture.splitAuthority());
             opened += 1;
         }
         const original = voters[0].table_host;
@@ -5836,6 +5836,17 @@ const QuePaxaWorkHandoff = struct {
                 reject: bool = true,
                 active: [32]u8 = undefined,
 
+                fn authorizeSource(raw: *anyopaque, _: std.mem.Allocator, input: routes.StatementPreparationRequest, context: app.public_api.operation.RequestContext) anyerror!routes.StatementSourceGrant {
+                    const fixture: *@This() = @ptrCast(@alignCast(raw));
+                    try context.ensureActive();
+                    try input.validate();
+                    const step = input.source_step orelse return error.InvalidTableTransitionFence;
+                    if (input.split_receiver != group or input.table != binding.table_id or !std.meta.eql(input.digest, fixture.active) or
+                        step.transition != 98 or step.attempt != 1 or step.destination != 78 or
+                        !std.meta.eql(step.boundary, routes.StatementSourceStep.keyDigest("d"))) return error.InvalidTableTransitionFence;
+                    return .{ .metadata_group = binding.metadata_group, .incarnation = binding.metadata_incarnation, .record = @splat(3), .generation = 18, .source = group, .step = step, .activation = if (fixture.reject) @splat(0) else input.digest };
+                }
+
                 fn authorize(raw: *anyopaque, _: std.mem.Allocator, input: routes.StatementPreparationRequest, context: app.public_api.operation.RequestContext) anyerror!routes.StatementBarrierGrant {
                     const fixture: *@This() = @ptrCast(@alignCast(raw));
                     try context.ensureActive();
@@ -5907,7 +5918,7 @@ const QuePaxaWorkHandoff = struct {
             const holder = &voters[1];
             const claim_index = retired.proof.applied_index + 1;
             const decided = try holder.replica.log.committedPosition(claim_index);
-            var recovery_options = holder.replicaOptions(holder.layout.root_dir, group, 1, null, null, null);
+            var recovery_options = holder.replicaOptions(holder.layout.root_dir, group, 1, null, catalog_fixture.splitAuthority(), null);
             recovery_options.mode = .recover;
             holder.host.retire(group);
             try Replica.compactOffline(successor, recovery_options);
@@ -5924,6 +5935,22 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(claimed.generation, observed.proof.applied_index);
             try std.testing.expectEqual(claimed.generation, observed.observed.progress.progress.position.index);
             try std.testing.expectEqual(retired.observed.progress.progress.closed, observed.observed.progress.progress.closed);
+            var transitions = [_]app.metadata.SplitTransitionRecord{.{
+                .transition_id = 98,
+                .attempt_epoch = 1,
+                .source_group_id = group,
+                .destination_group_id = 78,
+                .split_key = "d",
+                .table_contract = .{
+                    .table_id = binding.table_id,
+                    .table_name = binding.table,
+                    .indexes_json = "{}",
+                    .source_identity = .{ .shard_id = group, .range_id = group },
+                    .target_identity = .{ .shard_id = group, .range_id = group },
+                },
+            }};
+            catalog_fixture.snapshot.split_transitions = &transitions;
+            defer catalog_fixture.snapshot.split_transitions = &.{};
             barrier.round = @splat(62);
             const drained_proof = try successor.orderBarrier(request, observed, barrier);
             try std.testing.expect(drained_proof.drained);
@@ -5933,6 +5960,64 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(barrier_cut.proof.applied_index, drained_proof.quepaxa.?.index);
             try std.testing.expectEqualDeep(barrier_cut.proof.quepaxa.?.prefix, drained_proof.quepaxa.?.hash);
             try std.testing.expectEqualDeep(observed.observed.progress.progress.closed, barrier_cut.observed.progress.progress.closed);
+            var step = mounted.TableHost.SourceStep{
+                .ptr = &barrier_fixture,
+                .authorize = BarrierFixture.authorizeSource,
+                .token = suspended,
+                .sequence = null,
+                .command = .{ .kind = .prepare, .transition_id = 98, .attempt_epoch = 1, .destination_group_id = 78, .split_key = "d" },
+            };
+            try std.testing.expectError(error.ShardWorkChanged, successor.submitStatement(request, barrier_cut, .{ .source = step }));
+            step.token = claimed;
+            var prior_step = barrier_cut;
+            for (0..3) |ordinal| {
+                errdefer std.log.err("mounted source failed at step {d}", .{ordinal});
+                if (ordinal == 1) step.command.kind = .start;
+                if (ordinal == 2) {
+                    transitions[0].phase = .bootstrap_peer;
+                    var first = try successor.splitSourcePage(a, request.fence, transitions[0], null, 1, .{}, claimed);
+                    defer first.deinit(a);
+                    try std.testing.expectEqual(prior_step.proof.applied_index, first.index);
+                    try std.testing.expectEqual(1, first.rows.entries.len);
+                    try std.testing.expectEqualStrings("doc", first.rows.entries[0].key);
+                    try std.testing.expectEqualStrings("{\"count\":6}", first.rows.entries[0].value);
+                    var cursor = mounted.SplitSourceCursor{ .index = first.index, .statement = first.statement, .after_key = "doc" };
+                    cursor.statement.?.prefix.hash[0] ^= 1;
+                    try std.testing.expectError(error.PrefixChanged, successor.splitSourcePage(a, request.fence, transitions[0], cursor, 1, .{}, claimed));
+                    cursor.statement = first.statement;
+                    var last = try successor.splitSourcePage(a, request.fence, transitions[0], cursor, 1, .{}, claimed);
+                    defer last.deinit(a);
+                    try std.testing.expectEqual(0, last.rows.entries.len);
+                    try std.testing.expectEqualDeep(first.statement, last.statement);
+                    step.sequence = first.handoff.base_delta_sequence;
+                }
+                const next_index = try successor.submitStatement(request, prior_step, .{ .source = step });
+                try std.testing.expectEqual(prior_step.proof.applied_index + 1, next_index);
+                prior_step = try successor.observeStatement(request);
+                try std.testing.expectEqual(next_index, prior_step.proof.applied_index);
+                try std.testing.expectEqualDeep(barrier_cut.observed.progress.progress.closed, prior_step.observed.progress.progress.closed);
+                // Even an idempotent retry must present current authority.
+                barrier_fixture.reject = true;
+                try std.testing.expectError(error.InvalidTableTransitionFence, successor.submitStatement(request, prior_step, .{ .source = step }));
+                barrier_fixture.reject = false;
+                try std.testing.expectEqual(next_index, try successor.submitStatement(request, prior_step, .{ .source = step }));
+                try std.testing.expectEqual(next_index, try holder.replica.appliedIndex());
+                var state = try successor.observeSplitSource(a, group);
+                defer state.deinit(a);
+                try std.testing.expectEqual(@as(@TypeOf(state.state.?.phase), if (ordinal == 0) .prepare else .splitting), state.state.?.phase);
+                if (ordinal == 2) {
+                    try std.testing.expectEqual(step.sequence.?, state.acknowledgement.?.delta_sequence);
+                    transitions[0].phase = .replay_deltas;
+                    var replay = try successor.splitSourceDeltas(a, request.fence, transitions[0], null, .{}, claimed);
+                    defer replay.deltas.deinit(a);
+                    try std.testing.expectEqual(step.sequence.?, replay.after);
+                    try std.testing.expectEqual(replay.after, replay.through);
+                    try std.testing.expectEqual(0, replay.deltas.items.len);
+                    transitions[0].phase = .cutover_pending;
+                    try std.testing.expectError(error.TopologyChanged, successor.splitSourceDeltas(a, request.fence, transitions[0], null, .{}, claimed));
+                    transitions[0].phase = .replay_deltas;
+                }
+            }
             network.isolated.store(0, .release);
             try std.testing.expectError(error.ShardWorkChanged, original.acquireWork(group, .none));
             try std.testing.expectEqualDeep(claimed, try successor.acquireWork(group, .none));
