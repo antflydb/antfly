@@ -49358,6 +49358,159 @@ test "metal packed QKV becomes the only device copy of model-lifetime member wei
     try std.testing.expectEqualSlices(f32, try tensorHostSlice(&model_qkv.third), try tensorHostSlice(&again.third));
 }
 
+test "metal Q/K/V packs that are their members' only copy take no room in the pack cache, and a full cache declines" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    if (getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED")) return error.SkipZigTest;
+    if (getenvBool("ANTFLY_METAL_DISABLE_PACK_MEMBER_VIEWS")) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const rows: usize = 4;
+    const hidden: usize = 128;
+    // Room for one pack that repeats its members, and not for two.
+    const pack_bytes = 3 * hidden * hidden * @sizeOf(u16) + 3 * hidden * @sizeOf(f32);
+    try configureDebertaCacheLimits(runtime, pack_bytes + pack_bytes / 2, 0);
+
+    const weight = try allocator.alloc(f16, hidden * hidden);
+    defer allocator.free(weight);
+    var bias = try MetalTensor.ownedCloneFrom(&(@as([hidden]f32, @splat(0.125))), &.{hidden});
+    defer bias.deinit();
+    var dummy = [_]f32{0};
+    var stats: ops.NativeQuantTimingStats = .{};
+    const triples = 5;
+    for (0..3 * triples) |slot| {
+        @memset(weight, 0);
+        for (0..hidden) |index| weight[index * hidden + index] = @floatFromInt(slot + 1);
+        try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
+            .slot = slot,
+            .weight = MetalTensor.borrowed(&dummy, 1, &.{0}),
+            .bias = bias,
+            .quantized_storage = null,
+            .in_dim = hidden,
+            .out_dim = hidden,
+            .retain_dense_fallback = false,
+            .dense_f16_bytes = std.mem.sliceAsBytes(weight),
+        }, &stats));
+    }
+    // The first three triples belong to a model for its whole life: their
+    // packs are 1.5 times the cache between them, and each replaces its
+    // members' buffers. The last two triples keep their own buffers.
+    const model_slots = 9;
+    for (0..model_slots) |slot| try std.testing.expectEqual(@as(c_int, 0), antfly_metal_linear_slot_mark_model_lifetime(runtime, slot));
+
+    const input_values = try allocator.alloc(f32, rows * hidden);
+    defer allocator.free(input_values);
+    for (input_values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(index % 23)) - 11)) * 0.0625;
+    var input = try testDeviceTensorFromSlice(runtime, input_values, &.{ @intCast(rows), @intCast(hidden) });
+    defer input.deinit();
+
+    const before = runtimeMemorySnapshot(runtime);
+    try beginFrame(runtime);
+    errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
+    var packed_triples: [triples - 1]RuntimeLinearTripleResult = undefined;
+    var packed_count: usize = 0;
+    defer for (packed_triples[0..packed_count]) |*triple| {
+        triple.first.deinit();
+        triple.second.deinit();
+        triple.third.deinit();
+    };
+    for (&packed_triples, 0..) |*result, triple| {
+        result.* = (try tryApplyDenseRuntimeLinearQkv(&provider, 3 * triple, 3 * triple + 1, 3 * triple + 2, input, rows, hidden, hidden, hidden)) orelse
+            return error.UnexpectedNull;
+        packed_count += 1;
+    }
+    // A second pack that repeats its members has no room. It is declined
+    // before anything is encoded, and the frame goes on.
+    const declined = 3 * (triples - 1);
+    try std.testing.expect((try tryApplyDenseRuntimeLinearQkv(&provider, declined, declined + 1, declined + 2, input, rows, hidden, hidden, hidden)) == null);
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+
+    const after = runtimeMemorySnapshot(runtime);
+    try std.testing.expectEqual(before.dense_qkv_packed_calls + triples - 1, after.dense_qkv_packed_calls);
+    try std.testing.expectEqual(before.dense_qkv_packed_fallbacks + 1, after.dense_qkv_packed_fallbacks);
+    for (0..model_slots) |slot| try std.testing.expectEqual(@as(c_int, 1), antfly_metal_linear_slot_weight_views_pack(runtime, slot));
+    for (model_slots..3 * triples) |slot| try std.testing.expectEqual(@as(c_int, 0), antfly_metal_linear_slot_weight_views_pack(runtime, slot));
+    for (packed_triples[0..packed_count], 0..) |*triple, index| {
+        const outputs = [_]*MetalTensor{ &triple.first, &triple.second, &triple.third };
+        for (outputs, 0..) |output, member| {
+            const scale: f32 = @floatFromInt(3 * index + member + 1);
+            for (input_values, try tensorHostSlice(output)) |value, got| try std.testing.expectApproxEqAbs(value * scale + 0.125, got, 1e-3);
+        }
+    }
+    // The declined triple still projects through its own slots.
+    for (declined..declined + 3) |slot| {
+        var single = (try tryApplyDenseRuntimeLinear(&provider, slot, input, rows, hidden, hidden)) orelse return error.UnexpectedNull;
+        defer single.deinit();
+        const scale: f32 = @floatFromInt(slot + 1);
+        for (input_values, try tensorHostSlice(&single)) |value, got| try std.testing.expectApproxEqAbs(value * scale + 0.125, got, 1e-3);
+    }
+}
+
+test "metal one-row Q/K/V projects through float16 slots as their single projections do" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    var dummy = [_]f32{0};
+    var stats: ops.NativeQuantTimingStats = .{};
+    // 64 outputs take the scalar kernel, 384 the reduced one, and 1280
+    // inputs the wide-row one.
+    for ([_]usize{ 64, 384, 1280 }) |hidden| {
+        const weight = try allocator.alloc(f16, hidden * hidden);
+        defer allocator.free(weight);
+        const bias_values = try allocator.alloc(f32, hidden);
+        defer allocator.free(bias_values);
+        for (bias_values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(index % 7)) * 0.25;
+        var bias = try MetalTensor.ownedCloneFrom(bias_values, &.{@intCast(hidden)});
+        defer bias.deinit();
+        for (0..3) |slot| {
+            for (weight, 0..) |*value, index| value.* = @as(f16, @floatFromInt(@as(i32, @intCast((index * (slot + 3) + index / hidden) % 17)) - 8)) * 0.03125;
+            try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
+                .slot = slot,
+                .weight = MetalTensor.borrowed(&dummy, 1, &.{0}),
+                .bias = bias,
+                .quantized_storage = null,
+                .in_dim = hidden,
+                .out_dim = hidden,
+                .retain_dense_fallback = false,
+                .dense_f16_bytes = std.mem.sliceAsBytes(weight),
+            }, &stats));
+            try std.testing.expectEqual(@as(c_int, @backingInt(DenseLinearSlotDtype.f16)), antfly_metal_decode_runtime_linear_slot_dtype(runtime, slot));
+        }
+        const input_values = try allocator.alloc(f32, hidden);
+        defer allocator.free(input_values);
+        for (input_values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(index % 29)) - 14)) * 0.0625;
+        var input = try testDeviceTensorFromSlice(runtime, input_values, &.{ 1, @intCast(hidden) });
+        defer input.deinit();
+
+        var fused = (try tryApplyDenseRuntimeLinearQkv(&provider, 0, 1, 2, input, 1, hidden, hidden, hidden)) orelse return error.UnexpectedNull;
+        defer fused.first.deinit();
+        defer fused.second.deinit();
+        defer fused.third.deinit();
+        const outputs = [_]*MetalTensor{ &fused.first, &fused.second, &fused.third };
+        for (outputs, 0..) |output, slot| {
+            var single = (try tryApplyDenseRuntimeLinear(&provider, slot, input, 1, hidden, hidden)) orelse return error.UnexpectedNull;
+            defer single.deinit();
+            const want = try tensorHostSlice(&single);
+            try std.testing.expect(want[0] != want[1] or want[1] != want[2]);
+            try std.testing.expectEqualSlices(f32, want, try tensorHostSlice(output));
+        }
+    }
+}
+
 test "metal F32 linear slot reads a file-mapped matrix at its element alignment" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;

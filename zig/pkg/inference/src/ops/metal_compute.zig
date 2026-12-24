@@ -7969,6 +7969,40 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return source.len != 0 and buf.data.ptr == source.ptr and buf.data.len == source.len;
     }
 
+    /// A float16 checkpoint matrix as the dense weight cache hands it out:
+    /// the checkpoint's own bytes, pinned by the cache for the model's life.
+    fn isCheckpointNativeF16(buf: *const Buf) bool {
+        if (buf.owned or buf.mutable_state or buf.metal_tensor != null or bufHasAnyQuantizedStorage(buf) or
+            buf.lazy_multiply != null or hasHostView(buf) or buf.data.len != 0 or
+            !buf.immutable_cached_source or buf.native_dense_bytes_owned or buf.native_dense_snapshot) return false;
+        const dtype = buf.native_dense_dtype orelse return false;
+        const bytes = buf.native_dense_bytes orelse return false;
+        const entry = buf.lazy_entry orelse return false;
+        const loaded = entry.host_loaded orelse return false;
+        return dtype == .f16 and loaded.tensor.dtype == .f16 and bytes.len != 0 and
+            bytes.ptr == loaded.tensor.data.ptr and bytes.len == loaded.tensor.data.len;
+    }
+
+    /// The dense weight cache's float32 conversion of a checkpoint tensor
+    /// stored in another type (a float16 checkpoint's bias vectors and
+    /// convolution kernels).
+    fn isCheckpointConvertedF32(buf: *const Buf) bool {
+        if (buf.owned or buf.mutable_state or buf.metal_tensor != null or bufHasAnyQuantizedStorage(buf) or
+            buf.lazy_multiply != null or hasHostView(buf) or buf.native_dense_bytes != null or
+            buf.native_dense_dtype != null or !buf.immutable_cached_source or buf.data.len == 0) return false;
+        const entry = buf.lazy_entry orelse return false;
+        const loaded = entry.host_loaded orelse return false;
+        return loaded.tensor.dtype != .f32 and loaded.tensor.elementCount() == buf.data.len;
+    }
+
+    /// What a model slot can be published from: a weight that is the
+    /// checkpoint's own float32 or float16 value or the cache's float32
+    /// conversion of it, with a bias that is zero or one of the float32 two.
+    fn modelLinearSlotSource(weight: *const Buf, bias: *const Buf) bool {
+        if (!isBorrowedImmutableF32(weight) and !isCheckpointNativeF16(weight) and !isCheckpointConvertedF32(weight)) return false;
+        return bias.canonical_zero_bias or isBorrowedImmutableF32(bias) or isCheckpointConvertedF32(bias);
+    }
+
     fn isImmutableGlinerF32Pair(self: *const MetalCompute, weight: CT, bias: CT) bool {
         return self.data.prefer_immutable_gliner_f32_mps and
             isBorrowedImmutableF32(toBuf(weight)) and isBorrowedImmutableF32(toBuf(bias));
@@ -8117,13 +8151,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return metal_runtime.antfly_metal_decode_runtime_prepare_dense_qkv_pack(raw, slots[0], slots[1], slots[2], in_dim, q_out_dim, kv_out_dim) == 0;
     }
 
+    /// Whether a prepared dense slot stores its weight as float32. Float32
+    /// triples are packed by funded projection packs; a triple stored in
+    /// another type is packed by `packModelQkvSlots`.
+    pub fn linearSlotStoresF32(cb: *const ops.ComputeBackend, slot: usize) bool {
+        if (comptime !build_options.enable_metal) return false;
+        if (!acceptsEmbeddingStage(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const raw = self.provider_impl.raw_decode_runtime orelse return false;
+        const dtype = metal_runtime.antfly_metal_decode_runtime_linear_slot_dtype(raw, slot);
+        return dtype == @backingInt(metal_runtime.DenseLinearSlotDtype.f32) or dtype == @backingInt(metal_runtime.DenseLinearSlotDtype.f32_mps);
+    }
+
     /// Request aliases keep no payload ownership. The provider's model cache
     /// owns the charge and declaration until eviction or close.
     fn ensureModelDenseLinearSlot(self: *MetalCompute, weight: CT, bias: CT, in_dim: usize, out_dim: usize, publish: bool, many_rows: bool) !?usize {
         const weight_buf = toBuf(weight);
         const bias_buf = toBuf(bias);
-        if (!isBorrowedImmutableF32(weight_buf) or
-            !(bias_buf.canonical_zero_bias or isBorrowedImmutableF32(bias_buf))) return null;
+        if (!modelLinearSlotSource(weight_buf, bias_buf)) return null;
         const cache = if (self.data.tier_cache) |*value| value else return null;
         const provider = self.provider_impl;
         const key = dynamicLinearSlotKey(weight, bias, in_dim, out_dim);
@@ -8182,7 +8227,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 reserved = bytes;
             }
             // Same F32 storage and charge; only the multi-row product changes.
-            if (many_rows and metal_runtime.antfly_metal_decode_runtime_prefer_linear_mps(raw, next) != 0) return null;
+            // A float16 slot already takes the matrix product for many rows.
+            if (many_rows and f32_bytes != 0 and metal_runtime.antfly_metal_decode_runtime_prefer_linear_mps(raw, next) != 0) return null;
             const owner = try provider.createLinearSlotOwner(next, reserved);
             defer if (!committed) owner.discardUnpublished();
             provider.publishLinearCacheAssumeCapacity(owned_name, .{ .slot = next, .in_dim = in_dim, .out_dim = out_dim, .bytes = reserved, .owner = owner, .immutable_sources = sources });
@@ -51021,6 +51067,73 @@ test "metal_compute: legacy immutable F32 MPS policy excludes mutable reduced an
         try std.testing.expect(!compute.isImmutableGlinerF32Pair(tensor, @ptrCast(&excluded)));
         try std.testing.expect(!compute.preferImmutableGlinerF32Mps(@ptrCast(&excluded), tensor, 64, 64));
         try std.testing.expect(!compute.preferImmutableGlinerF32Mps(tensor, @ptrCast(&excluded), 64, 64));
+    }
+}
+
+test "metal_compute: a model slot is published from a checkpoint's own float32 or float16 matrix" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var f32_values = @as([64 * 64]f32, @splat(0.5));
+    var f32_entry = gpu_hosted_store_mod.LazyWeightEntry{
+        .tensor_ref = .{ .name = "weight" },
+        .host_loaded = .{ .tensor = .{ .data = std.mem.sliceAsBytes(&f32_values), .shape = &.{ 64, 64 }, .dtype = .f32, .name = "weight", .allocator = a, .owns_data = false, .owns_shape = false } },
+    };
+    const f32_weight = MetalCompute.Buf{ .data = &f32_values, .allocator = a, .owned = false, .lazy_entry = &f32_entry, .owns_lazy_pin = true };
+
+    // A float16 checkpoint: the matrix is the file's bytes, held by the
+    // dense weight cache; its bias is the cache's float32 conversion.
+    var f16_values = @as([64 * 64]f16, @splat(0.5));
+    var f16_entry = gpu_hosted_store_mod.LazyWeightEntry{
+        .tensor_ref = .{ .name = "weight" },
+        .host_loaded = .{ .tensor = .{ .data = std.mem.sliceAsBytes(&f16_values), .shape = &.{ 64, 64 }, .dtype = .f16, .name = "weight", .allocator = a, .owns_data = false, .owns_shape = false } },
+    };
+    const f16_weight = MetalCompute.Buf{ .data = &.{}, .allocator = a, .owned = false, .lazy_entry = &f16_entry, .immutable_cached_source = true, .native_dense_bytes = std.mem.sliceAsBytes(&f16_values), .native_dense_dtype = .f16 };
+    var f16_bias_values = @as([64]f16, @splat(0.25));
+    var bias_entry = gpu_hosted_store_mod.LazyWeightEntry{
+        .tensor_ref = .{ .name = "bias" },
+        .host_loaded = .{ .tensor = .{ .data = std.mem.sliceAsBytes(&f16_bias_values), .shape = &.{64}, .dtype = .f16, .name = "bias", .allocator = a, .owns_data = false, .owns_shape = false } },
+    };
+    var converted = @as([64]f32, @splat(0.25));
+    const converted_bias = MetalCompute.Buf{ .data = &converted, .allocator = a, .owned = false, .lazy_entry = &bias_entry, .immutable_cached_source = true };
+    var zero = @as([64]f32, @splat(0));
+    const zero_bias = MetalCompute.Buf{ .data = &zero, .allocator = a, .owned = false, .canonical_zero_bias = true };
+
+    try std.testing.expect(MetalCompute.modelLinearSlotSource(&f32_weight, &zero_bias));
+    try std.testing.expect(MetalCompute.modelLinearSlotSource(&f16_weight, &zero_bias));
+    try std.testing.expect(MetalCompute.modelLinearSlotSource(&f16_weight, &converted_bias));
+    // A convolution kernel of a float16 checkpoint is a conversion too.
+    try std.testing.expect(MetalCompute.modelLinearSlotSource(&converted_bias, &zero_bias));
+    // A float16 matrix is never a bias.
+    try std.testing.expect(!MetalCompute.modelLinearSlotSource(&f32_weight, &f16_weight));
+
+    var other_bytes = @as([64 * 64]f16, @splat(0.5));
+    var bf16_entry = f16_entry;
+    bf16_entry.host_loaded.?.tensor.dtype = .bf16;
+    inline for (0..8) |variant| {
+        var excluded = f16_weight;
+        switch (variant) {
+            0 => excluded.owned = true,
+            1 => excluded.mutable_state = true,
+            2 => excluded.immutable_cached_source = false,
+            3 => excluded.native_dense_bytes_owned = true,
+            4 => excluded.native_dense_snapshot = true,
+            5 => excluded.native_dense_dtype = .bf16,
+            6 => excluded.native_dense_bytes = std.mem.sliceAsBytes(&other_bytes),
+            7 => excluded.lazy_entry = &bf16_entry,
+            else => unreachable,
+        }
+        try std.testing.expect(!MetalCompute.modelLinearSlotSource(&excluded, &zero_bias));
+    }
+    inline for (0..4) |variant| {
+        var excluded = converted_bias;
+        switch (variant) {
+            0 => excluded.owned = true,
+            1 => excluded.mutable_state = true,
+            2 => excluded.immutable_cached_source = false,
+            3 => excluded.lazy_entry = null,
+            else => unreachable,
+        }
+        try std.testing.expect(!MetalCompute.modelLinearSlotSource(&f16_weight, &excluded));
     }
 }
 

@@ -30074,6 +30074,35 @@ int antfly_metal_linear_slot_weight_views_pack(antfly_metal_decode_runtime *runt
     return objc_getAssociatedObject(runtime->linear_weight_buffers[slot], &antfly_metal_pack_view_parent_key) != nil ? 1 : 0;
 }
 
+// What the Q/K/V pack cached at `slot` holds beyond its members. A member
+// that is a view of the pack has no buffer of its own, so its part of the
+// pack is the slot's weight and not a second copy of it.
+static size_t antfly_metal_dense_qkv_pack_cache_bytes(const antfly_metal_decode_runtime *runtime, size_t slot) {
+    id<MTLBuffer> packed = runtime->dense_qkv_packed_weight_buffers[slot];
+    size_t bytes = packed.length + runtime->dense_qkv_packed_bias_buffers[slot].length;
+    if (packed == nil) return bytes;
+    const size_t members[] = { slot, runtime->dense_qkv_packed_k_slots[slot], runtime->dense_qkv_packed_v_slots[slot] };
+    for (size_t i = 0; i < 3; ++i) {
+        if (members[i] >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) continue;
+        id<MTLBuffer> weight = runtime->linear_weight_buffers[members[i]];
+        if (weight != nil && objc_getAssociatedObject(weight, &antfly_metal_pack_view_parent_key) == packed)
+            bytes -= weight.length < bytes ? weight.length : bytes;
+    }
+    return bytes;
+}
+
+// 1 when the cache has room for a pack of `weight_bytes` and `bias_bytes`
+// at `q_slot`. `member_views` says the members will be views of the pack.
+static bool antfly_metal_dense_qkv_pack_cache_has_room(const antfly_metal_decode_runtime *runtime, size_t q_slot, size_t weight_bytes, size_t bias_bytes, bool member_views) {
+    size_t bytes = member_views ? 0 : weight_bytes;
+    if (!antfly_metal_size_add(bytes, bias_bytes, &bytes)) return false;
+    for (size_t slot = 0; slot < ANTFLY_METAL_DENSE_QKV_PACK_CACHE_CAPACITY; ++slot) {
+        if (slot == q_slot) continue;
+        if (!antfly_metal_size_add(bytes, antfly_metal_dense_qkv_pack_cache_bytes(runtime, slot), &bytes)) return false;
+    }
+    return bytes <= antfly_metal_dense_qkv_pack_cache_max_bytes(runtime);
+}
+
 static bool antfly_metal_pack_member_views_possible(
     antfly_metal_decode_runtime *runtime, id<MTLCommandBuffer> command_buffer,
     size_t count, const size_t *slots, size_t width, const size_t *widths, size_t element_bytes
@@ -30335,31 +30364,19 @@ static int antfly_metal_decode_runtime_ensure_dense_qkv_packed_weight(
         if (use > 0) return 0;
     }
     if (antfly_metal_prepare_packed_root_use(runtime, runtime->dense_qkv_packed_weight_buffers[q_slot], 2) < 0) return -20;
-    size_t cached_bytes = 0;
-    for (size_t slot = 0; slot < ANTFLY_METAL_DENSE_QKV_PACK_CACHE_CAPACITY; ++slot) {
-        if (slot == q_slot) continue;
-        if (runtime->dense_qkv_packed_weight_buffers[slot] != nil &&
-            !antfly_metal_size_add(cached_bytes, runtime->dense_qkv_packed_weight_buffers[slot].length, &cached_bytes)) return -4;
-        if (runtime->dense_qkv_packed_bias_buffers[slot] != nil &&
-            !antfly_metal_size_add(cached_bytes, runtime->dense_qkv_packed_bias_buffers[slot].length, &cached_bytes)) return -4;
-    }
-    size_t requested_bytes = 0;
-    size_t projected_cache_bytes = 0;
-    if (!antfly_metal_size_add(packed_bytes, packed_bias_bytes, &requested_bytes) ||
-        !antfly_metal_size_add(cached_bytes, requested_bytes, &projected_cache_bytes) ||
-        projected_cache_bytes > antfly_metal_dense_qkv_pack_cache_max_bytes(runtime)) return -4;
     const size_t slots[] = { q_slot, k_slot, v_slot };
     const size_t widths[] = { q_out_dim, kv_out_dim, kv_out_dim };
     // Outside a frame the pack is copied by its own command buffer and is
     // complete before it is published, so the members give up their buffers
     // here and no request ever holds both copies.
     const bool own_command = command_buffer == nil;
+    if (own_command && (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil)) return -5;
+    const bool member_views = antfly_metal_pack_member_views_possible(runtime, command_buffer, 3, slots, in_dim, widths, weight_element_bytes);
+    if (!antfly_metal_dense_qkv_pack_cache_has_room(runtime, q_slot, packed_bytes, packed_bias_bytes, member_views)) return -4;
     if (own_command) {
-        if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) return -5;
         command_buffer = antfly_metal_new_command_buffer(runtime->queue, "dense_qkv_pack");
         if (command_buffer == nil) return -2;
     }
-    const bool member_views = antfly_metal_pack_member_views_possible(runtime, own_command ? nil : command_buffer, 3, slots, in_dim, widths, weight_element_bytes);
     id<MTLBuffer> packed = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bytes options:member_views ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
     id<MTLBuffer> packed_bias = antfly_observe_metal_buffer([runtime->device newBufferWithLength:packed_bias_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
     if (packed == nil || packed_bias == nil) return -2;
@@ -59684,9 +59701,10 @@ int antfly_metal_decode_runtime_apply_linear_qkv_slots_device(
     if (q_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || k_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY || v_slot >= ANTFLY_METAL_LINEAR_SLOT_CAPACITY) return -3;
     if (q_slot == k_slot || q_slot == v_slot || k_slot == v_slot) return -4;
     if (antfly_metal_linear_slot_prepared(runtime, q_slot) == 0 || antfly_metal_linear_slot_prepared(runtime, k_slot) == 0 || antfly_metal_linear_slot_prepared(runtime, v_slot) == 0) return -5;
-    if (runtime->linear_weight_dtypes[q_slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32 ||
-        runtime->linear_weight_dtypes[k_slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32 ||
-        runtime->linear_weight_dtypes[v_slot] != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32) return -18;
+    const uint8_t weight_dtype = runtime->linear_weight_dtypes[q_slot];
+    if ((weight_dtype != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F32 && weight_dtype != ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16) ||
+        runtime->linear_weight_dtypes[k_slot] != weight_dtype ||
+        runtime->linear_weight_dtypes[v_slot] != weight_dtype) return -18;
     if (runtime->linear_in_dims[q_slot] != in_dim || runtime->linear_in_dims[k_slot] != in_dim || runtime->linear_in_dims[v_slot] != in_dim) return -6;
     if (runtime->linear_out_dims[q_slot] != q_out_dim || runtime->linear_out_dims[k_slot] != kv_out_dim || runtime->linear_out_dims[v_slot] != kv_out_dim) return -7;
     if (rows != 1 || in_dim == 0 || q_out_dim == 0 || kv_out_dim == 0 || in_dim > UINT32_MAX || q_out_dim > UINT32_MAX || kv_out_dim > UINT32_MAX) return -8;
@@ -59702,6 +59720,29 @@ int antfly_metal_decode_runtime_apply_linear_qkv_slots_device(
         if (q_output_offset + q_output_bytes > q_output_buffer.length) return -10;
         if (k_output_offset + kv_output_bytes > k_output_buffer.length) return -11;
         if (v_output_offset + kv_output_bytes > v_output_buffer.length) return -12;
+
+        if (weight_dtype == ANTFLY_METAL_DENSE_LINEAR_DTYPE_F16) {
+            // Float16 slots take the one-row kernels a single projection
+            // through each of them takes, on one encoder.
+            const bool frame_owned = (runtime->active_frame_cb == nil);
+            id<MTLCommandBuffer> command_buffer = frame_owned
+                ? antfly_metal_new_command_buffer(runtime->queue, __func__)
+                : runtime->active_frame_cb;
+            if (command_buffer == nil) return -13;
+            id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+            const BOOL planned_encoder = (encoder != nil);
+            if (!planned_encoder) encoder = antfly_metal_tracked_compute_command_encoder_for(command_buffer, ANTFLY_METAL_COMPUTE_SOURCE_DENSE_LINEAR);
+            if (encoder == nil) return -14;
+            int encoded = antfly_metal_encode_dense_linear_on_encoder(runtime, encoder, q_slot, input_buffer, input_offset, in_dim, q_out_dim, q_output_buffer, q_output_offset, -14);
+            if (encoded == 0) encoded = antfly_metal_encode_dense_linear_on_encoder(runtime, encoder, k_slot, input_buffer, input_offset, in_dim, kv_out_dim, k_output_buffer, k_output_offset, -15);
+            if (encoded == 0) encoded = antfly_metal_encode_dense_linear_on_encoder(runtime, encoder, v_slot, input_buffer, input_offset, in_dim, kv_out_dim, v_output_buffer, v_output_offset, -16);
+            if (!planned_encoder) [encoder endEncoding];
+            if (encoded != 0) return encoded;
+            if (!frame_owned) return 0;
+            antfly_metal_commit(command_buffer);
+            antfly_metal_wait(command_buffer);
+            return command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -17;
+        }
 
         antfly_metal_apply_linear_params q_params = {
             .in_dim = (uint32_t)in_dim,
@@ -60003,7 +60044,7 @@ static int antfly_metal_encode_packed_qkv(
             runtime->dense_qkv_packed_calls += 1;
             return 0;
         }
-        if (antfly_metal_decode_runtime_ensure_dense_qkv_packed_weight(
+        const int packed = antfly_metal_decode_runtime_ensure_dense_qkv_packed_weight(
                 runtime,
                 command_buffer,
                 q_slot,
@@ -60011,7 +60052,11 @@ static int antfly_metal_encode_packed_qkv(
                 v_slot,
                 in_dim,
                 q_out_dim,
-                kv_out_dim) != 0) return -15;
+                kv_out_dim);
+        // A cache with no room refuses the pack before anything is encoded:
+        // the caller projects through the three slots instead.
+        if (packed == -4) return -10;
+        if (packed != 0) return -15;
 
 	        MPSMatrixMultiplication *mm = antfly_metal_decode_runtime_cached_dense_qkv_mps_mm(runtime, q_slot, rows, in_dim, total_out_dim);
 	        MPSMatrix *left = nil;
@@ -60335,7 +60380,7 @@ int antfly_metal_projection_pack_available(antfly_metal_decode_runtime *runtime,
         runtime->linear_multi_row_tiled_f32_pipeline == nil ||
         (count == 2 && (runtime->dense_pair_split_pipeline == nil || runtime->dense_pair_split_bias_pipeline == nil)) ||
         (count == 3 && (runtime->dense_qkv_split_pipeline == nil || runtime->dense_qkv_split_bias_pipeline == nil))) return 0;
-    size_t bytes = 0;
+    size_t bytes = 0, weights_bytes = 0;
     for (size_t i = 0; i < count; ++i) {
         size_t weight_bytes, bias_bytes;
         if (!widths[i] || widths[i] > UINT32_MAX || !antfly_metal_linear_slot_prepared(runtime, slots[i]) ||
@@ -60343,17 +60388,14 @@ int antfly_metal_projection_pack_available(antfly_metal_decode_runtime *runtime,
             runtime->linear_in_dims[slots[i]] != width || runtime->linear_out_dims[slots[i]] != widths[i] ||
             !antfly_metal_size_mul3(width, widths[i], sizeof(float), &weight_bytes) ||
             !antfly_metal_size_mul(widths[i], sizeof(float), &bias_bytes) ||
+            !antfly_metal_size_add(weights_bytes, weight_bytes, &weights_bytes) ||
             !antfly_metal_size_add(bytes, weight_bytes, &bytes) || !antfly_metal_size_add(bytes, bias_bytes, &bytes)) return 0;
         for (size_t j = 0; j < i; ++j) if (slots[i] == slots[j]) return 0;
     }
     if (count == 2) return widths[0] == widths[1];
     if (widths[1] != widths[2] || slots[0] >= ANTFLY_METAL_DENSE_QKV_PACK_CACHE_CAPACITY) return 0;
-    for (size_t slot = 0; slot < ANTFLY_METAL_DENSE_QKV_PACK_CACHE_CAPACITY; ++slot) {
-        if (slot == slots[0]) continue;
-        if (!antfly_metal_size_add(bytes, runtime->dense_qkv_packed_weight_buffers[slot].length, &bytes) ||
-            !antfly_metal_size_add(bytes, runtime->dense_qkv_packed_bias_buffers[slot].length, &bytes)) return 0;
-    }
-    return bytes <= antfly_metal_dense_qkv_pack_cache_max_bytes(runtime);
+    return antfly_metal_dense_qkv_pack_cache_has_room(runtime, slots[0], weights_bytes, bytes - weights_bytes,
+        antfly_metal_pack_member_views_possible(runtime, nil, count, slots, width, widths, sizeof(float))) ? 1 : 0;
 }
 
 // Exact immutable roots replace only the mutable packing lookup. Original
