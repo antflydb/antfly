@@ -81,7 +81,7 @@ inference-e2e-models: ## Prefetch the curated inference E2E model set with `antf
 # TLA+ Verification Commands
 # ====================================================================================
 
-.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-slow-recovery tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff tla-trace-raft tla-trace-txn
+.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-slow-recovery tla-check-quepaxa-slow-recovery-paired tla-check-quepaxa-slow-recovery-draws tla-check-quepaxa-retry-draw tla-check-quepaxa-retry-draw-concurrent tla-check-quepaxa-retry-draw-later tla-check-quepaxa-retry-draw-extended tla-check-quepaxa-retry-all-phases tla-check-quepaxa-retry-all-phases-later tla-check-quepaxa-retry-all-phases-extended tla-check-quepaxa-delayed-reply tla-check-quepaxa-read tla-check-quepaxa-read-batch tla-check-quepaxa-maintenance tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-receipt-window tla-check-quepaxa-membership tla-check-quepaxa-membership-five tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff tla-trace-raft tla-trace-txn
 
 generate: engine-errors-generate openapi-generate snowball-generate sql-grammar-generate cabi-header-generate source-catalog-generate ## Regenerate checked-in generated sources.
 
@@ -150,7 +150,7 @@ license-check: ## Check first-party source files have license headers.
 tla-tools:
 	@bash ../scripts/tla-tools.sh
 
-tla-check: tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff
+tla-check: tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-read-batch tla-check-quepaxa-maintenance tla-check-quepaxa-owner tla-check-quepaxa-placement tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-receipt-window tla-check-quepaxa-membership tla-check-quepaxa-split-placement tla-check-quepaxa-raft-handoff
 
 tla-check-txn: tla-tools
 	@echo "==> Model checking transaction spec..."
@@ -190,9 +190,79 @@ tla-check-quepaxa-round: tla-tools
 tla-check-quepaxa-slow-recovery: tla-tools
 	@mkdir -p .zig-cache/tlc
 	source ../scripts/tla-tools.sh && \
-	"$$TLA_JAVA" -Xmx320m -XX:+UseSerialGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	"$$TLA_JAVA" -Xmx2g -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
 	  -config specs/tla/QuePaxaSlowRecovery.cfg specs/tla/QuePaxaSlowRecovery.tla \
-	  -metadir .zig-cache/tlc/quepaxa-slow-recovery -workers 1 -deadlock
+	  -metadir .zig-cache/tlc/quepaxa-slow-recovery -workers 4 -deadlock
+
+tla-check-quepaxa-slow-recovery-paired: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaSlowRecoveryPaired.cfg specs/tla/QuePaxaSlowRecovery.tla \
+	  -metadir .zig-cache/tlc/quepaxa-slow-recovery-paired -workers 3 -deadlock
+
+tla-check-quepaxa-slow-recovery-draws: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaSlowRecoveryDraws.cfg specs/tla/QuePaxaSlowRecovery.tla \
+	  -metadir .zig-cache/tlc/quepaxa-slow-recovery-draws -workers 3 -deadlock
+
+tla-check-quepaxa-retry-draw: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRetryDraw.cfg specs/tla/QuePaxaRetryDraw.tla \
+	  -metadir .zig-cache/tlc/quepaxa-retry-draw -workers 3 -deadlock
+
+tla-check-quepaxa-retry-draw-concurrent: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRetryDrawConcurrent.cfg specs/tla/QuePaxaRetryDraw.tla \
+	  -metadir .zig-cache/tlc/quepaxa-retry-draw-concurrent -workers 2 -deadlock
+
+tla-check-quepaxa-retry-draw-later: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRetryDrawLater.cfg specs/tla/QuePaxaRetryDraw.tla \
+	  -metadir .zig-cache/tlc/quepaxa-retry-draw-later -workers 2 -deadlock
+
+tla-check-quepaxa-retry-draw-extended: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRetryDrawExtended.cfg specs/tla/QuePaxaRetryDraw.tla \
+	  -metadir .zig-cache/tlc/quepaxa-retry-draw-extended -workers 2 -deadlock
+
+tla-check-quepaxa-retry-all-phases: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRetryAllPhases.cfg specs/tla/QuePaxaRetryDraw.tla \
+	  -metadir .zig-cache/tlc/quepaxa-retry-all-phases -workers 2 -deadlock
+
+tla-check-quepaxa-retry-all-phases-later: tla-tools
+	@mkdir -p specs/tla/states
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRetryAllPhasesLater.cfg specs/tla/QuePaxaRetryDraw.tla \
+	  -metadir specs/tla/states/quepaxa-retry-all-phases-later -workers 2 -deadlock
+
+tla-check-quepaxa-retry-all-phases-extended: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRetryAllPhasesExtended.cfg specs/tla/QuePaxaRetryDraw.tla \
+	  -metadir .zig-cache/tlc/quepaxa-retry-all-phases-extended -workers 3 -deadlock
+
+tla-check-quepaxa-delayed-reply: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaDelayedReply.cfg specs/tla/QuePaxaDelayedReply.tla \
+	  -metadir .zig-cache/tlc/quepaxa-delayed-reply -workers 2 -deadlock
 
 tla-check-quepaxa-read: tla-tools
 	@mkdir -p .zig-cache/tlc
@@ -200,6 +270,20 @@ tla-check-quepaxa-read: tla-tools
 	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
 	  -config specs/tla/QuePaxaRead.cfg specs/tla/QuePaxaRead.tla \
 	  -metadir .zig-cache/tlc/quepaxa-read -workers 2 -deadlock
+
+tla-check-quepaxa-read-batch: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1536m -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaReadBatch.cfg specs/tla/QuePaxaReadBatch.tla \
+	  -metadir .zig-cache/tlc/quepaxa-read-batch -workers 2 -deadlock
+
+tla-check-quepaxa-maintenance: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx320m -XX:+UseSerialGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaMaintenance.cfg specs/tla/QuePaxaMaintenance.tla \
+	  -metadir .zig-cache/tlc/quepaxa-maintenance -workers 1 -deadlock
 
 tla-check-quepaxa-owner: tla-tools
 	@mkdir -p .zig-cache/tlc
@@ -229,12 +313,29 @@ tla-check-quepaxa-result: tla-tools
 	  -config specs/tla/QuePaxaResult.cfg specs/tla/QuePaxaResult.tla \
 	  -metadir .zig-cache/tlc/quepaxa-result -workers 2 -deadlock
 
+tla-check-quepaxa-receipt-window: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -Xmx1g -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaReceiptWindow.cfg specs/tla/QuePaxaReceiptWindow.tla \
+	  -metadir .zig-cache/tlc/quepaxa-receipt-window -workers 2 -deadlock && \
+	"$$TLA_JAVA" -Xmx1g -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaReceiptWindowConcurrent.cfg specs/tla/QuePaxaReceiptWindow.tla \
+	  -metadir .zig-cache/tlc/quepaxa-receipt-window-concurrent -workers 2 -deadlock
+
 tla-check-quepaxa-membership: tla-tools
 	@mkdir -p .zig-cache/tlc
 	source ../scripts/tla-tools.sh && \
 	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
 	  -config specs/tla/QuePaxaMembership.cfg specs/tla/QuePaxaMembership.tla \
 	  -metadir .zig-cache/tlc/quepaxa-membership -workers 2 -deadlock
+
+tla-check-quepaxa-membership-five: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -XX:+UseParallelGC -Xmx1536m -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaMembershipFive.cfg specs/tla/QuePaxaMembership.tla \
+	  -metadir .zig-cache/tlc/quepaxa-membership-five -workers 2 -deadlock
 
 tla-check-quepaxa-split-placement: tla-tools
 	@mkdir -p .zig-cache/tlc

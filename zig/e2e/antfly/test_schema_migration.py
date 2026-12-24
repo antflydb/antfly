@@ -22,7 +22,11 @@ import json
 import os
 import time
 
-from helpers import wait_until
+from helpers import read_committed_document, wait_until
+from test_backup_restore import both_replication_backends
+from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+
+three_by_three_backup_cluster = _cluster_fixture
 
 
 SCHEMA_MIGRATION_REBUILD_TIMEOUT_S = float(
@@ -39,6 +43,21 @@ def _index_names(index_list: list[dict]) -> set[str]:
 
 
 def test_schema_migration_full_text_rebuild(stateful_api):
+    _assert_schema_rebuild(stateful_api)
+
+
+@both_replication_backends
+def test_distributed_schema_rebuild_across_gateways(
+    three_by_three_backup_cluster, replicated_api
+):
+    try:
+        _assert_schema_rebuild(replicated_api, cluster=three_by_three_backup_cluster)
+    except Exception:
+        print(three_by_three_backup_cluster.debug_logs())
+        raise
+
+
+def _assert_schema_rebuild(stateful_api, *, cluster=None):
     table_name = f"schema_migration_{time.time_ns()}"
     num_docs = 1000
     timings = _PhaseTimings(table_name)
@@ -49,6 +68,9 @@ def test_schema_migration_full_text_rebuild(stateful_api):
     assert created["name"] == table_name
     assert "full_text_index_v0" in created["indexes"]
 
+    path = f"/tables/{table_name}"
+    if cluster is not None:
+        read_committed_document(stateful_api, path + "/documents/probe", 404)
     inserts = {
         f"doc-{i:04d}": {
             "title": f"Document {i}",
@@ -144,15 +166,68 @@ def test_schema_migration_full_text_rebuild(stateful_api):
         + _schema_migration_diagnostics(stateful_api, table_name, "full_text_index_v1")
     )
 
-    stable_indexes = _index_names(stateful_api.list_indexes(table_name))
-    assert "full_text_index_v0" not in stable_indexes
-    assert "full_text_index_v1" in stable_indexes
+    def retired():
+        names = _index_names(stateful_api.list_indexes(table_name))
+        assert "full_text_index_v1" in names
+        return "full_text_index_v0" not in names
+
+    # Catalog cutover precedes the old index's physical retirement.
+    assert wait_until(retired, timeout_s=40, interval_s=0.25)
 
     assert stable_table["schema"]["version"] == 1
 
     doc = stateful_api.lookup_key(table_name, "doc-0500")
     assert doc["title"] == "Document 500"
     assert "searchable text" in doc["content"]
+    patched = stateful_api._request(
+        "PATCH",
+        path + "/schema",
+        payload={"default_type": "default", "enforce_types": True},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["schema"]["version"] == 2
+    assert wait_until(
+        lambda: _stable_table(stateful_api, table_name, expected_version=2),
+        timeout_s=SCHEMA_MIGRATION_REBUILD_TIMEOUT_S,
+    )
+    if cluster is not None:
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        stateful_api = type(stateful_api)(
+            stateful_api.s, cluster.data_api_urls[1], None
+        )
+        assert (
+            read_committed_document(stateful_api, path + "/documents/doc-0500") == doc
+        )
+
+    recovered = stateful_api.get_table(table_name)
+    assert recovered["schema"]["version"] == 2
+    assert recovered["schema"]["default_type"] == "default"
+    assert recovered["schema"]["enforce_types"] is True
+    rejected = stateful_api._request(
+        "POST", path + "/batch", payload={"inserts": {"invalid": {"title": 42}}}
+    )
+    assert rejected.status_code == 400, rejected.text
+    read_committed_document(stateful_api, path + "/documents/invalid", 404)
+    assert recovered.get("migration") is None
+
+    def search():
+        response = stateful_api._request(
+            "POST",
+            path + "/query",
+            {
+                "full_text_search": {"match": "searchable", "field": "content"},
+                "limit": num_docs,
+            },
+        )
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        return response.json()["responses"][0]["hits"]
+
+    hits = wait_until(search, timeout_s=40)
+    assert hits and len(hits["hits"]) == num_docs, hits and hits["total"]
+    assert {row["_id"] for row in hits["hits"]} == set(inserts)
     timings.finish(stateful_api)
 
 

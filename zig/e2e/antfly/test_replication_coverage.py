@@ -1,0 +1,390 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Checks for the optional matched public API report."""
+
+import json
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import requests
+from replication_coverage import Coverage, Recorder, assert_distributed_rejection
+
+DOCUMENT = "/db/v1/tables/{name}/documents/{key}"
+MERGE = "/db/v1/tables/{name}/documents/{key}:merge"
+
+
+def test_public_route_match_preserves_encoded_keys_and_action_suffixes():
+    coverage = Coverage(
+        {
+            DOCUMENT: {"get": {}, "parameters": []},
+            MERGE: {"post": {}},
+            "/db/v1/tables/{name}/documents/count": {"post": {}},
+            "/internal/v1/owners": {"get": {}},
+        }
+    )
+    assert coverage.report()["operations"] == 3
+    assert coverage.match("GET", "/db/v1/tables/t/documents/a%2Fb") == f"GET {DOCUMENT}"
+    assert (
+        coverage.match("POST", "/db/v1/tables/t/documents/a:merge") == f"POST {MERGE}"
+    )
+    assert coverage.match("GET", "/db/v1/tables/t/documents/count") is None
+    assert coverage.match("GET", "/internal/v1/owners") is None
+
+
+@pytest.mark.parametrize("fixture", ["three_by_three_backup_cluster", "tenant_cluster"])
+@pytest.mark.parametrize("failure", [None, "call", "teardown"])
+def test_replication_report_pairs_only_successful_same_scenario_requests(
+    monkeypatch, tmp_path, fixture, failure
+):
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+
+    server = tmp_path / "private-server"
+    server.write_bytes(b"first build")
+    cli = tmp_path / "private-cli"
+    cli.write_bytes(b"cli")
+
+    def send(session, request, **kwargs):
+        return SimpleNamespace(
+            history=[], status_code=kwargs["status"], text="disabled"
+        )
+
+    monkeypatch.setattr(requests.Session, "send", send)
+
+    def exercise(
+        metadata, data, mode, *, fail=None, status=200, origin="gateway", rejected=False
+    ):
+        nodeid = f"test_replication.py::test_read[{mode}-{metadata}]"
+        cluster = SimpleNamespace(
+            metadata_command_prefix=(server, "metadata"),
+            data_command_prefix=(server, "data"),
+            cli_binary=cli,
+            backend=metadata,
+            data_backend=data,
+            data_urls=["http://gateway"],
+            metadata_admin_urls=["http://catalog"],
+            host="localhost",
+            additional_data_ports={7: (8001, 8002)},
+        )
+        item = SimpleNamespace(nodeid=nodeid, funcargs={fixture: cluster})
+        hook = recorder.pytest_runtest_call(item)
+        next(hook)
+        request = requests.Request(
+            "GET", f"http://{origin}/db/v1/tables/private/documents/secret?token=hidden"
+        ).prepare()
+        with requests.Session() as client:
+            response = client.send(request, status=status)
+            if rejected:
+                assert_distributed_rejection(response, status, "disabled")
+        if mode == "upgraded":
+            cluster.data_command_prefix = (cli, "data")
+        if mode == "replaced":
+            server.write_bytes(b"new server during restart")
+        with pytest.raises(StopIteration):
+            next(hook)
+        for phase in ("call", "teardown"):
+            recorder.pytest_runtest_logreport(
+                SimpleNamespace(nodeid=nodeid, when=phase, passed=phase != fail)
+            )
+
+    for backend in ("raft", "quepaxa"):
+        exercise(backend, backend, "uncounted", status=403)
+        exercise(
+            backend,
+            backend,
+            "different_codes",
+            status=403 if backend == "raft" else 400,
+            rejected=True,
+        )
+        exercise(backend, backend, "disabled", status=403, rejected=True, fail=failure)
+    rejected = recorder.coverage.report()
+    assert rejected["matched"] == 0
+    assert rejected["rejected_only"] == int(failure is None)
+    assert rejected["routes"][f"GET {DOCUMENT}"]["matched_rejections"] == (
+        [
+            {
+                "test": "test_replication.py::test_read[disabled-{engine}]",
+                "role": "data",
+                "status": 403,
+            }
+        ]
+        if failure is None
+        else []
+    )
+    exercise("raft", "raft", "different_origins", origin="catalog")
+    exercise("quepaxa", "quepaxa", "different_origins")
+    exercise("raft", "raft", "strong")
+    exercise("quepaxa", "raft", "strong")
+    exercise("quepaxa", "quepaxa", "weak")
+    exercise("quepaxa", "quepaxa", "strong", status=503)
+    exercise("quepaxa", "quepaxa", "strong", origin="external")
+    exercise("quepaxa", "quepaxa", "strong", origin="gateway:8000")
+    exercise("quepaxa", "quepaxa", "strong", origin="gateway:secret@external")
+    assert recorder.coverage.report()["matched"] == 0
+    exercise("quepaxa", "quepaxa", "strong", fail=failure, origin="localhost:8001")
+    assert recorder.coverage.report()["matched"] == int(failure is None)
+    exercise("raft", "raft", "job", origin="admin:secret@catalog")
+    exercise("quepaxa", "quepaxa", "job", origin="catalog")
+    exercise("raft", "raft", "separate")
+    server.write_bytes(b"second build")
+    exercise("quepaxa", "quepaxa", "separate")
+    exercise("quepaxa", "quepaxa", "upgraded")
+    exercise("quepaxa", "quepaxa", "replaced")
+    recorder.pytest_sessionfinish()
+    report = recorder.output.read_text()
+    assert all(word not in report for word in ("private", "secret", "hidden"))
+    parsed = json.loads(report)
+    assert len(parsed["builds"]) == 2
+    assert parsed["rejected_only"] == 0
+    assert parsed["excluded_binary_changes"] == [
+        "test_replication.py::test_read[replaced-quepaxa]",
+        "test_replication.py::test_read[upgraded-quepaxa]",
+    ]
+    row = parsed["routes"][f"GET {DOCUMENT}"]
+    jobs = ["test_replication.py::test_read[job-{engine}]"]
+    reads = (
+        ["test_replication.py::test_read[strong-{engine}]"] if failure is None else []
+    )
+    assert row["matched"] == jobs + reads
+    assert row["matched_by_role"] == {"metadata": jobs, "data": reads}
+
+
+def test_release_matrix_requires_one_candidate_and_all_matched_cases():
+    import replication_matrix as matrix
+
+    cases = matrix.scenarios()
+    nodes = list(matrix.node_ids(cases))
+    assert len(nodes) == 2 * len(cases)
+    assert len(nodes) == len(set(nodes))
+    build = {
+        "metadata_sha256": "candidate",
+        "data_sha256": "candidate",
+        "cli_sha256": "candidate",
+        "tests": list(nodes),
+    }
+    routes = {
+        operation: {
+            "observed": {},
+            "matched": [],
+            "matched_rejections": [
+                {"role": "data", "status": status, "test": cases[0]}
+            ],
+        }
+        for operation, status in matrix.REJECTIONS.items()
+    }
+    routes[DOCUMENT] = {"matched": list(cases)}
+    report = {"routes": routes, "builds": [build], "excluded_binary_changes": []}
+
+    def errors():
+        return list(matrix.failures(report, cases, "candidate"))
+
+    assert errors() == []
+    report["excluded_binary_changes"].append(nodes[0])
+    assert errors()
+    report["excluded_binary_changes"].clear()
+    report["builds"].append(dict(build))
+    assert errors()
+    report["builds"].pop()
+    for role in ("metadata_sha256", "data_sha256", "cli_sha256"):
+        build[role] = "other"
+        assert errors()
+        build[role] = "candidate"
+    build["tests"].pop()
+    assert errors()
+    build["tests"].append(nodes[-1])
+    routes[DOCUMENT]["matched"].pop()
+    assert errors()
+    routes[DOCUMENT]["matched"].append(cases[-1])
+    assert not errors()
+    routes["GET /db/v1/new"] = {"matched": [], "matched_rejections": [{"status": 403}]}
+    assert errors()
+    del routes["GET /db/v1/new"]
+    operation = next(iter(matrix.REJECTIONS))
+    entry = routes[operation]["matched_rejections"][0]
+    entry["role"] = "metadata"
+    assert errors()
+    entry["role"] = "data"
+    entry["status"] = 404
+    assert errors()
+    entry["status"] = matrix.REJECTIONS[operation]
+    routes[operation]["observed"]["raft/raft"] = [cases[0]]
+    assert errors()
+    del routes[operation]
+    assert errors()
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 4, -9])
+def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
+    monkeypatch, tmp_path, exit_code
+):
+    import hashlib
+    from pathlib import Path
+
+    import replication_matrix as matrix
+
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"candidate")
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    output = tmp_path / "report.json"
+    output.write_text('{"matrix": {"passed": true}}')
+    case = "test_read.py::test_get[{engine}]"
+    monkeypatch.setattr(matrix, "scenarios", lambda include_recovery: [case])
+    monkeypatch.setattr(matrix, "REJECTIONS", {})
+    monkeypatch.setattr(
+        matrix.sys,
+        "argv",
+        ["matrix", "--binary", str(binary), "--report", str(output)],
+    )
+    overrides = {
+        "ANTFLY_E2E_DATA_BIN",
+        "ANTFLY_E2E_METADATA_BIN",
+        "ANTFLY_CLI_BIN",
+        "ANTFLY_E2E_ROLLING_TARGET_BIN",
+    }
+    for name in overrides:
+        monkeypatch.setenv(name, "unrelated")
+
+    def run(command, *, env, cwd, check):
+        assert cwd == matrix.ROOT and not check
+        assert env["ANTFLY_BIN"] == str(binary)
+        assert env["ANTFLY_E2E_QUEPAXA"] == "1"
+        assert overrides.isdisjoint(env)
+        nodes = list(matrix.node_ids([case]))
+        assert command[-2:] == nodes
+        path = Path(command[-3].split("=", 1)[1])
+        assert path != output and not path.read_bytes()
+        assert command[-4] == f"--replication-progress={output}"
+        assert json.loads(output.read_text())["matrix"]["passed"] is False
+        if exit_code != 4:
+            coverage = Coverage({DOCUMENT: {"get": {}}})
+            for engine in ("raft", "quepaxa"):
+                coverage.record(
+                    case,
+                    f"{engine}/{engine}",
+                    {("data", f"GET {DOCUMENT}")},
+                    (digest,) * 3,
+                    set(),
+                )
+            report = coverage.report()
+            build = {f"{role}_sha256": digest for role in ("metadata", "data", "cli")}
+            report.update(builds=[dict(build, tests=nodes)], excluded_binary_changes=[])
+            if exit_code == -9:
+                matrix.publish_report(output, report, incomplete=True)
+            else:
+                path.write_text(json.dumps(report))
+        return SimpleNamespace(returncode=exit_code)
+
+    monkeypatch.setattr(matrix.subprocess, "run", run)
+    assert matrix.main() == exit_code
+    verdict = json.loads(output.read_text())["matrix"]
+    assert verdict["passed"] == (exit_code == 0)
+    assert verdict["binary_sha256"] == digest
+    assert bool(verdict["failures"]) == (exit_code in (4, -9))
+    if exit_code == -9:
+        assert json.loads(output.read_text())["matched"] == 1
+    assert set(tmp_path.iterdir()) == {binary, output}
+
+
+def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
+    import replication_matrix as matrix
+
+    base = list(matrix.node_ids(matrix.scenarios()))
+    extended = list(matrix.node_ids(matrix.scenarios(include_recovery=True)))
+    assert extended[: len(base)] == base
+    for engine in ("raft", "quepaxa"):
+        for fault in ("reply_loss", "follower_delivery"):
+            assert (
+                sum(
+                    node.endswith(f"[publication-{fault}-{engine}]")
+                    for node in extended[len(base) :]
+                )
+                == 1
+            )
+
+
+@pytest.mark.parametrize("replace_binary", [False, True])
+def test_recovery_report_requires_same_binary_on_both_clusters(
+    tmp_path, monkeypatch, replace_binary
+):
+    coverage = Coverage({DOCUMENT: {"get": {}}, MERGE: {"post": {}}})
+    recorder = Recorder(tmp_path / "report.json", coverage)
+    binary = tmp_path / "server"
+    monkeypatch.setattr(
+        requests.Session,
+        "send",
+        lambda *a, **kw: SimpleNamespace(history=[], status_code=200),
+    )
+    for engine in ("raft", "quepaxa"):
+        binary.write_bytes(b"original")
+        cluster = SimpleNamespace(
+            metadata_command_prefix=(binary,),
+            data_command_prefix=(binary,),
+            cli_binary=binary,
+            backend=engine,
+            data_backend=engine,
+            metadata_admin_urls=[],
+            additional_data_ports={},
+        )
+        item = SimpleNamespace(
+            nodeid=f"test_restore[{engine}]",
+            funcargs={"recovery_cluster": lambda: nullcontext(cluster)},
+        )
+        hook = recorder.pytest_runtest_call(item)
+        next(hook)
+        for role, method, suffix in (
+            ("source", "GET", ""),
+            ("target", "POST", ":merge"),
+        ):
+            if role == "target" and replace_binary:
+                binary.write_bytes(b"replacement")
+            cluster.data_urls = [f"http://{role}"]
+            with item.funcargs["recovery_cluster"](), requests.Session() as client:
+                client.request(
+                    method, f"http://{role}/db/v1/tables/t/documents/a{suffix}"
+                )
+        with pytest.raises(StopIteration):
+            next(hook)
+        recorder.pytest_runtest_logreport(
+            SimpleNamespace(nodeid=item.nodeid, when="teardown", passed=True)
+        )
+    assert len(recorder.changed) == (2 if replace_binary else 0)
+    assert coverage.report()["matched"] == (0 if replace_binary else 2)
+
+
+def test_partial_matrix_evidence_excludes_failed_teardown(tmp_path):
+    progress = tmp_path / "progress.json"
+    output = tmp_path / "final.json"
+    recorder = Recorder(output, Coverage({DOCUMENT: {"get": {}}}), progress)
+    case = "test_read.py::test_get[{engine}]"
+    for engine, passed in (("raft", True), ("quepaxa", False)):
+        node = case.format(engine=engine)
+        recorder.pending[node] = (
+            case,
+            f"{engine}/{engine}",
+            {("data", f"GET {DOCUMENT}")},
+            ("sha",) * 3,
+            set(),
+        )
+        recorder.pytest_runtest_logreport(
+            SimpleNamespace(nodeid=node, when="teardown", passed=passed)
+        )
+        partial = json.loads(progress.read_text())
+        assert not partial["matrix"]["passed"]
+        assert partial["builds"][0]["tests"] == [case.format(engine="raft")]
+        assert partial["matched"] == 0
+        assert not output.exists()
+    recorder.pytest_sessionfinish()
+    assert "matrix" not in json.loads(output.read_text())

@@ -35,7 +35,7 @@ test "privacy API and transport contracts" {
     _ = @import("antfly_local_sources").storage_db_relational_integrity_json;
     _ = @import("api/http_routes.zig");
     _ = @import("antfly_local_sources").privacy_catalog;
-    _ = @import("metadata/storage/raft_apply_store.zig");
+    _ = @import("metadata/storage/apply_store.zig");
     _ = @import("metadata/service.zig");
     _ = @import("api/privacy_transport_test.zig");
     _ = @import("api/privacy_checkpoint_gc_test.zig");

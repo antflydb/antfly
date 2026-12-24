@@ -78,7 +78,7 @@ fn selected(head: retirement.Head, manifest: manifests.Manifest, range: local.co
 fn optional(reader: anytype, selected_key: []const u8) !?[]const u8 {
     return reader.get(selected_key) catch |err| return if (err == error.NotFound) null else err;
 }
-/// Called from transferReservations, in the transaction publishing the exact
+/// Called by both table and scope retirement when publishing the exact
 /// table/scope postimage and terminal Head. Rollback withdraws every pointer.
 pub fn stage(txn: anytype, head: retirement.Head, manifest: manifests.Manifest) !void {
     if (manifest.root.sql_persistence == null) return;

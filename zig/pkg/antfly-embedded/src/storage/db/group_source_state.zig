@@ -95,6 +95,27 @@ pub const Pending = struct {
     required_since: u64 = 0,
 };
 const Receipt = struct { source_revision: u64, digest: Digest, scheduled_revision: u64 };
+const LogicalReceipt = struct { source_revision: u64, digest: Digest };
+
+fn invalidationIdentity(a: A, owner: Owner, event: index.Invalidation) !Digest {
+    return hash(.{ owner, event.document, event.partition }, a);
+}
+
+fn matchesLogicalInvalidation(a: A, txn: anytype, group: Group, receipt_id: Digest, event: index.Invalidation) !bool {
+    const logical = (try load(LogicalReceipt, a, txn, try key(a, group, 15, &receipt_id))) orelse return true;
+    // The exact digest in older receipts also covered replica-local replay
+    // positions. The authenticated source revision identifies those events.
+    return logical.source_revision != event.source_revision or std.mem.eql(u8, &logical.digest, &(try index.logicalEventDigest(a, event)));
+}
+
+pub fn matchesInvalidation(a: A, txn: anytype, owner: Owner, event: index.Invalidation, enrollment_digest: Digest) !bool {
+    const group = Group{ .definition = event.definition, .key = event.partition.group };
+    const receipt_id = try invalidationIdentity(a, owner, event);
+    const receipt = (try load(Receipt, a, txn, try key(a, group, 4, &receipt_id))) orelse return false;
+    if (receipt.source_revision != event.source_revision or !std.mem.eql(u8, &receipt.digest, &enrollment_digest)) return false;
+    return matchesLogicalInvalidation(a, txn, group, receipt_id, event);
+}
+
 fn partitionIdentity(a: A, partition: index.Partition) !Digest {
     return hash(partition, a);
 }
@@ -148,13 +169,14 @@ fn enqueue(a: A, txn: anytype, group: Group, head: *Head, partition: index.Parti
 pub fn invalidate(a: A, txn: anytype, owner: Owner, event: index.Invalidation) !u64 {
     if (owner.incarnation == 0 or std.mem.allEqual(u8, &owner.namespace, 0) or event.source_revision == 0) return error.InvalidGroupedSourceMutation;
     const group = Group{ .definition = event.definition, .key = event.partition.group };
-    const receipt_key = try key(a, group, 4, &(try hash(.{ owner, event.document, event.partition }, a)));
+    const receipt_id = try invalidationIdentity(a, owner, event);
+    const receipt_key = try key(a, group, 4, &receipt_id);
     const fingerprint = try index.eventDigest(a, event);
     var previous_enrollment: u64 = 0;
     if (try load(Receipt, a, txn, receipt_key)) |old| {
         if (old.source_revision > event.source_revision) return old.scheduled_revision;
         if (old.source_revision == event.source_revision) {
-            if (!std.mem.eql(u8, &old.digest, &fingerprint)) return error.GroupedSourceCorrupt;
+            if (!try matchesLogicalInvalidation(a, txn, group, receipt_id, event)) return error.EnrichmentSourceChanged;
             if (try readSnapshot(a, txn, group, event.partition) != null or try pendingFor(a, txn, group, event.partition) != null) return old.scheduled_revision;
             previous_enrollment = old.scheduled_revision;
         }
@@ -168,6 +190,7 @@ pub fn invalidate(a: A, txn: anytype, owner: Owner, event: index.Invalidation) !
     };
     const revision = try enqueue(a, txn, group, &head, event.partition, ordinal, true);
     try store(a, txn, receipt_key, Receipt{ .source_revision = event.source_revision, .digest = fingerprint, .scheduled_revision = revision });
+    try store(a, txn, try key(a, group, 15, &receipt_id), LogicalReceipt{ .source_revision = event.source_revision, .digest = try index.logicalEventDigest(a, event) });
     try store(a, txn, head_key, head);
     try @import("group_source_queue.zig").stageGroup(a, txn, try group.anchor(a), group);
     return revision;

@@ -76,13 +76,13 @@ def swap(session, base, table, target, identity, previous=None, admission=None):
     return result
 
 
-def query(session, base, table, availability=None):
+def query(session, base, table, availability=None, *, index="live"):
     deadline = time.monotonic() + 60
     while True:
         response = session.post(
             f"{base}/tables/{table}/query",
             json={
-                "embeddings": {"live": [1.0, 0.0]},
+                "embeddings": {index: [1.0, 0.0]},
                 "limit": 3,
                 "fields": ["label"],
                 "search_effort": 1,
@@ -152,7 +152,14 @@ def exercise_swaps(session, base, table, *, rounds=8, failover=None):
             with requests.Session() as reader:
                 reader.auth = session.auth
                 while not stop.is_set():
-                    target = query(reader, base, table, availability)
+                    try:
+                        target = query(reader, base, table, availability)
+                    except AssertionError as failure:
+                        failure.add_note(
+                            f"completed writes={writes}, observations={observations}, "
+                            f"availability={availability}"
+                        )
+                        raise
                     observations[target] += 1
                     observed[target].set()
         finally:

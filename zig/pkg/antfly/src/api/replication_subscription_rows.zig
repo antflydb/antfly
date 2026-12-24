@@ -106,7 +106,7 @@ fn containsField(fields: []const []const u8, name: []const u8) bool {
 pub const PagePlan = struct { event: registry.ReplicationEvent, groups: []const Group };
 
 pub fn planPage(a: A, routing: *const catalog.AuthoritativeTableRoutingSnapshot, table: []const u8, schema_version: u32, source_scope: [32]u8, source_point: u64, expected_page: chain.Digest, relation: Relation, page: codec.CapturePage, proof: chain.Page) !PagePlan {
-    if (source_point == 0 or std.mem.allEqual(u8, &source_scope, 0) or routing.execution != .raft or
+    if (source_point == 0 or std.mem.allEqual(u8, &source_scope, 0) or routing.execution != .replicated or
         relation.id != page.relation_id or page.relation_id != proof.relation or page.offset != proof.offset or page.rows.len != proof.count or
         !std.mem.eql(u8, &expected_page, &try proof.commitment())) return error.InvalidReplicationSnapshotCursor;
 
@@ -483,7 +483,7 @@ pub fn guardWalChange(a: A, change: WalRow, observed: ?WalObserved) ![]const Wal
 /// Group guarded effects by destination owner using one pinned table cut.
 /// A repeated key needs transaction-local row folding before routing.
 pub fn routeWalEffects(a: A, routing: *const catalog.AuthoritativeTableRoutingSnapshot, destination: registry.ReplicationDestination, effects: []const WalEffect) ![]const Group {
-    if (routing.execution != .raft or routing.table_id != destination.table_id) return error.CatalogGenerationChanged;
+    if (routing.execution != .replicated or routing.table_id != destination.table_id) return error.CatalogGenerationChanged;
     var owners: std.AutoHashMapUnmanaged(u64, usize) = .empty;
     defer owners.deinit(a);
     var keys: std.StringHashMapUnmanaged(void) = .empty;

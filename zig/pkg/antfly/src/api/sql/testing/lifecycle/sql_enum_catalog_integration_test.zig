@@ -155,13 +155,19 @@ fn lostAckWithSql(ctx: *fixture.Context, create_sql: []const u8, comment_sql: []
     const Probe = struct {
         source: http.StatusSource,
         hidden: bool = true,
+        reject_before_apply: bool = false,
         mutations: usize = 0,
+        observations: usize = 0,
         fn status(raw: *anyopaque) !@import("../../../../metadata/api.zig").MetadataStatus {
             return (@as(*@This(), @ptrCast(@alignCast(raw)))).source.status();
         }
         fn catalog(raw: *anyopaque, a: std.mem.Allocator, context: local.api_operation.RequestContext, call: calls.Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (call == .sql_type_outcome and self.hidden) return error.MetadataMutationOutcomeUnknown;
+            if (call == .sql_type_outcome) {
+                self.observations += 1;
+                if (self.hidden) return error.MetadataMutationOutcomeUnknown;
+            }
+            if (call == .sql_type_mutate and self.reject_before_apply) return error.MetadataMutationNotApplied;
             const bytes = try self.source.systemCatalog(a, context, call);
             if (call == .sql_type_mutate) {
                 self.mutations += 1;
@@ -181,7 +187,20 @@ fn lostAckWithSql(ctx: *fixture.Context, create_sql: []const u8, comment_sql: []
     defer adapter.releaseExecutionOwners();
     var parsed = try local.sql_compiler.compile(ctx.alloc, create_sql, .{});
     defer parsed.deinit();
-    const outcome = try @import("../../catalog/type_ddl.zig").execute(&adapter, .{ .result = ctx.alloc, .scratch = ctx.alloc }, parsed.statement.catalog_ddl);
+    const execute = @import("../../catalog/type_ddl.zig").execute;
+    const allocators: local.sql_catalog.DdlAllocators = .{ .result = ctx.alloc, .scratch = ctx.alloc };
+    probe.reject_before_apply = true;
+    if (execute(&adapter, allocators, parsed.statement.catalog_ddl)) |unapplied| {
+        if (unapplied.catalog_receipt) |receipt| receipt.deinit(ctx.alloc);
+        return error.ExpectedMetadataMutationNotApplied;
+    } else |err| {
+        try std.testing.expectEqual(error.MetadataMutationNotApplied, err);
+    }
+    try std.testing.expectEqual(@as(usize, 0), probe.observations);
+    try std.testing.expectEqual(@as(usize, 0), probe.mutations);
+    probe.reject_before_apply = false;
+    adapter.revision = null;
+    const outcome = try execute(&adapter, allocators, parsed.statement.catalog_ddl);
     const receipt = outcome.catalog_receipt orelse return error.MissingTypeReceipt;
     defer receipt.deinit(ctx.alloc);
     try std.testing.expectEqual(.type, receipt.kind);

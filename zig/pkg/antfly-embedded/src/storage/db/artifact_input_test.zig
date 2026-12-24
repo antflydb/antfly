@@ -121,14 +121,20 @@ test "resolver curation ordered publication wakes detached replay after its dura
     defer tmp.cleanup();
     var db = try DB.open(a, tmp.path(), .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .online_source_authority = .raft, .executor = .{ .backend = .manual }, .start_optional_runtimes = false, .start_index_workers = false, .start_resolver_workers = false, .start_independent_maintenance = false });
     defer db.close();
+    const runtime = @import("resolution_runtime.zig");
     try db.addResolver(.{ .name = "concepts", .table = "entities", .source_artifact = "kg", .resolution_artifact = "resolved", .key_template = "concept/{{uslug _entity.text}}", .promote = false, .config_generation = 1 });
-    try db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "doc", .value = "{}" }}, .sync_level = .write }, .{ .term = 1, .index = 1 }, false);
+    try db.applyOrderedCommittedMutation(.{ .writes = &.{
+        .{ .key = "doc", .value = "{}" },
+        .{ .key = "removed", .value = "{}" },
+    }, .sync_level = .write }, .{ .term = 1, .index = 1 }, false);
     const source_key = try keys.artifactNamedPrefixAlloc(scratch, "doc", "asset", "kg");
+    const removed_source = try keys.artifactNamedPrefixAlloc(scratch, "removed", "asset", "kg");
     try db.core.store.put(source_key, "{}");
     if (db.resolution_runtime == null) try db.initResolutionRuntime();
     if (db.promotion_runtime == null) try db.initPromotionRuntime();
     var catalog = try db.artifactInventoryCommand(scratch);
     catalog.binding.effect_protocol = 15;
+    const resolvers = try @import("catalog/resolver_catalog.zig").deserializeCatalog(scratch, catalog.catalogs.resolvers);
     {
         var write = try db.core.store.beginWriteTxn();
         errdefer write.abort();
@@ -136,6 +142,37 @@ test "resolver curation ordered publication wakes detached replay after its dura
         try publication.stageAuthority(&write, .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
         try write.commit();
     }
+    try db.applyOrderedCommittedMutation(.{ .deletes = &.{"removed"}, .sync_level = .write }, .{ .term = 1, .index = 2 }, false);
+    const Dispatch = struct {
+        const abi = @import("kernel_owner_abi");
+        acquired: bool = false,
+        enqueued: bool = false,
+
+        fn acquire(ptr: *anyopaque, token: *publication.WorkToken) callconv(.c) abi.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.acquired = true;
+            token.* = @splat(7);
+            return .ok;
+        }
+
+        fn enqueue(ptr: *anyopaque, _: *const publication.Namespace, _: [*]const u8, len: usize, token: *const publication.WorkToken, _: *publication.DispatchReceipt) callconv(.c) abi.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!self.acquired or !std.mem.allEqual(u8, token, 7) or len == 0) return .invalid_argument;
+            self.enqueued = true;
+            return .ok;
+        }
+    };
+    var dispatch: Dispatch = .{};
+    var fallback: runtime.DbArtifactStore(@TypeOf(db.core.store.runtime_store)) = .{ .store = &db.core.store.runtime_store };
+    const ordered = @import("artifact_publication_resolution.zig");
+    var admission: ordered.EncodingAdmission = .{};
+    try std.testing.expectError(error.ArtifactPublicationPending, ordered.process(a, db.core.store, .{
+        .ptr = &dispatch,
+        .acquire_work_status = Dispatch.acquire,
+        .enqueue_owned_status = Dispatch.enqueue,
+    }, null, &admission, resolvers, fallback.artifactStore(), null, &.{removed_source}, null, null));
+    try std.testing.expect(dispatch.enqueued);
+
     const source = blk: {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
@@ -147,7 +184,7 @@ test "resolver curation ordered publication wakes detached replay after its dura
     var command: publication.Command = .{ .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_kind = .resolver, .producer_name = "concepts", .producer_generation = 1, .producer_artifact_name = "resolved", .sources = (&source)[0..1], .artifact_sources = &.{.{ .key = source_key, .content_digest = digest, .input_position = null, .source_index = 0 }}, .mutations = &.{.{ .family = .resolution, .key = output_key, .value = "{\"config_generation\":1,\"entities\":[]}", .source_index = 0 }}, .publication_digest = @splat(0) };
     command.publication_digest = command.digest();
     const before = db.core.store.lastReplaySequence(0);
-    try db.applyOrderedCommittedMutation(.{ .artifact_publication = command }, .{ .term = 1, .index = 2 }, false);
+    try db.applyOrderedCommittedMutation(.{ .artifact_publication = command }, .{ .term = 1, .index = 3 }, false);
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
     const receipt = (try publication.readReceipt(&read, command, source)).?;

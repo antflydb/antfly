@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const data_store = @import("raft_apply_store.zig");
+const data_store = @import("apply_store.zig");
 const data_raft_batch = @import("../raft_batch.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;

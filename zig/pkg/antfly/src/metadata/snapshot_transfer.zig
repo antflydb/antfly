@@ -128,41 +128,6 @@ const api = @import("api.zig");
 /// Internal peer and planning pages use the AdminSnapshot wire format. Omit
 /// only zero counters that readers already default to zero. Preserve required
 /// fields, nonzero observations, and the full catalog and diagnostic formats.
-const CompactView = struct {
-    snapshot: *const api.AdminSnapshot,
-
-    pub fn jsonStringify(self: @This(), writer: anytype) !void {
-        try writer.beginObject();
-        inline for (@typeInfo(api.AdminSnapshot).@"struct".field_names) |name| {
-            try writer.objectField(name);
-            if (comptime std.mem.eql(u8, name, "status")) {
-                try self.writeStatus(writer);
-            } else {
-                try writer.write(@field(self.snapshot, name));
-            }
-        }
-        try writer.endObject();
-    }
-
-    fn writeStatus(self: @This(), writer: anytype) !void {
-        @setEvalBranchQuota(10_000);
-        const info = @typeInfo(api.MetadataStatus).@"struct";
-        try writer.beginObject();
-        inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
-            const value = @field(self.snapshot.status, name);
-            const omit = switch (@typeInfo(Field)) {
-                .int => if (comptime attrs.defaultValue(Field)) |default| default == 0 and value == 0 else false,
-                else => false,
-            };
-            if (!omit) {
-                try writer.objectField(name);
-                try writer.write(value);
-            }
-        }
-        try writer.endObject();
-    }
-};
-
 pub fn encodeAdminBounded(alloc: std.mem.Allocator, snapshot: *const api.AdminSnapshot, limit: usize) ![]u8 {
     if (snapshot.peer_view or snapshot.planning_view)
         return encodeBounded(alloc, CompactView{ .snapshot = snapshot }, limit);
@@ -173,7 +138,51 @@ pub fn encode(alloc: std.mem.Allocator, value: anytype) ![]u8 {
     return encodeBounded(alloc, value, max_snapshot_bytes);
 }
 
+// Only the internal peer and planning views use sparse reports. Keep
+// full snapshots, public JSON and persisted catalog records byte-stable.
+const CompactView = struct {
+    snapshot: *const @import("api.zig").AdminSnapshot,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writeRecord(writer, self.snapshot.*);
+    }
+
+    fn writeRecord(writer: anytype, record: anytype) !void {
+        const fields = @typeInfo(@TypeOf(record)).@"struct";
+        try writer.beginObject();
+        inline for (fields.field_names, fields.field_types, fields.field_attrs) |name, Field, attrs| {
+            const value = @field(record, name);
+            const omit = if (comptime attrs.defaultValue(Field)) |default| switch (@typeInfo(Field)) {
+                .int, .bool => value == default,
+                .optional => value == null and default == null,
+                .pointer => |ptr| if (ptr.size == .slice) value.len == 0 and default.len == 0 else false,
+                .@"struct", .array => std.meta.eql(value, default),
+                else => false,
+            } else false;
+            if (!omit) {
+                try writer.objectField(name);
+                if (comptime std.mem.eql(u8, name, "status") or std.mem.eql(u8, name, "metrics")) {
+                    try writeRecord(writer, value);
+                } else if (comptime std.mem.eql(u8, name, "stores") or std.mem.eql(u8, name, "group_statuses") or
+                    std.mem.eql(u8, name, "runtime_statuses") or std.mem.eql(u8, name, "merged_group_statuses"))
+                {
+                    try writer.beginArray();
+                    for (value) |item| try writeRecord(writer, item);
+                    try writer.endArray();
+                } else try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
+};
+
 pub fn encodeBounded(alloc: std.mem.Allocator, value: anytype, limit: usize) ![]u8 {
+    if (@TypeOf(value) == @import("api.zig").AdminSnapshot and (value.peer_view or value.planning_view))
+        return encodeValue(alloc, CompactView{ .snapshot = &value }, limit);
+    return encodeValue(alloc, value, limit);
+}
+
+fn encodeValue(alloc: std.mem.Allocator, value: anytype, limit: usize) ![]u8 {
     // Size before allocation, so even an oversized diagnostic response cannot
     // allocate an unbounded encoded buffer or monopolize the transfer cache.
     var buffer: [4096]u8 = undefined;

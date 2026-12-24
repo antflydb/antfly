@@ -1,0 +1,611 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Data API transaction sessions stored in the replicated metadata catalog.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const erased = local.storage_backend_erased;
+const Context = local.api_operation.RequestContext;
+const sessions = @import("../api/transactions.zig");
+const catalog = @import("../system_catalog/server_call.zig");
+const record = @import("transaction_session_record.zig");
+const adapter = @import("transaction_session_store.zig");
+const wire = @import("transaction_session_wire.zig");
+const A = std.mem.Allocator;
+
+pub const Runtime = struct {
+    pub const max_compare_bytes = wire.max_compare_bytes;
+    source: Source,
+    adapter_store: adapter.Store,
+    store: erased.Store,
+    durable: sessions.DurableSessionStore,
+
+    pub const Source = struct {
+        ptr: *anyopaque,
+        call: *const fn (*anyopaque, A, Context, catalog.Call) anyerror![]u8,
+    };
+
+    pub fn init(self: *Runtime, a: A, source: Source) void {
+        self.source = source;
+        self.adapter_store = .{
+            .host = .{ .ptr = self, .remote = .{ .open = open, .compare = compare, .contains = Read.contains } },
+            .max_compare_bytes = max_compare_bytes,
+        };
+        self.store = self.adapter_store.runtime(a);
+        self.durable = sessions.DurableSessionStore.initRuntime(a, &self.store);
+        self.durable.routing_access = .{
+            .ptr = &self.adapter_store,
+            .vtable = &.{ .read = adapter.Store.readControlled, .write = adapter.Store.writeControlled },
+        };
+    }
+
+    pub fn deinit(self: *Runtime) void {
+        self.durable.deinitVolatilePayloads();
+        self.store.deinit();
+        self.* = undefined;
+    }
+
+    fn call(self: *Runtime, a: A, original: Context, input: catalog.Call) ![]u8 {
+        var request = original;
+        request.setting_admin = true;
+        request.sql_command_fence = null;
+        request.sql_completion = null;
+        return self.source.call(self.source.ptr, a, request, input);
+    }
+
+    fn open(ptr: *anyopaque, a: A, context: Context) !adapter.Host.Snapshot {
+        const self: *Runtime = @ptrCast(@alignCast(ptr));
+        const response = try self.call(a, context, .{ .transaction_session_read = .{ .selection = .epoch } });
+        defer a.free(response);
+        const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{});
+        defer value.deinit();
+        const cut = value.value.cut;
+        if (cut.identity.group == 0 or std.mem.allEqual(u8, &cut.identity.incarnation, 0) or value.value.entry != null or value.value.count != null)
+            return error.InvalidTransactionSessionRecord;
+        const read = try a.create(Read);
+        read.* = .{ .runtime = self, .context = context, .cut = cut, .arena = .init(a) };
+        return .{ .txn = .{ .allocator = a, .ptr = read, .vtable = &Read.vtable }, .cut = cut };
+    }
+
+    fn compare(ptr: *anyopaque, bytes: []const u8, identity: wire.Identity, submitted: *bool, context: Context) !bool {
+        const self: *Runtime = @ptrCast(@alignCast(ptr));
+        const a = self.store.allocator;
+        const frame = try wire.encodeBytes(a, bytes);
+        defer a.free(frame);
+        // Keep the exact compare (including the original incarnation and
+        // expected values) across one fresh discovery pass. Only an explicit
+        // pre-proposal refusal permits replay. A lost reply is terminal.
+        var request = try context.platformDeadline();
+        const budget_ns = @as(u64, @import("../api/raft_mutation_forwarding.zig").max_remaining_ms) * std.time.ns_per_ms;
+        const limit = @import("antfly_platform").time.monotonicNs() +| budget_ns;
+        request.deadline_ns = @min(request.deadline_ns orelse limit, limit);
+        request.deadline_io = null;
+        request.sql_completion_submission = submitted;
+        const input: catalog.Call = .{ .transaction_session_compare = .{ .identity = identity, .frame = frame } };
+        var retried = false;
+        const response = while (true) {
+            try request.ensureActive();
+            break self.call(a, request, input) catch |err| {
+                if (err == error.MetadataMutationOutcomeUnknown) submitted.* = true;
+                if (err != error.NotLeader or submitted.* or retried) return err;
+                retried = true;
+                continue;
+            };
+        };
+        defer a.free(response);
+        if (std.mem.eql(u8, response, "true")) return true;
+        if (std.mem.eql(u8, response, "false")) return false;
+        submitted.* = true;
+        return error.InvalidTransactionSessionRecord;
+    }
+};
+
+const Read = struct {
+    runtime: *Runtime,
+    context: Context,
+    cut: wire.Cut,
+    arena: std.heap.ArenaAllocator,
+    refs: std.atomic.Value(usize) = .init(1),
+
+    const vtable: erased.ReadTxn.VTable = .{ .abort = abort, .get = get, .open_cursor = cursor, .count_prefix = count };
+
+    fn cast(ptr: *anyopaque) *Read {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn abort(a: A, ptr: *anyopaque) void {
+        const self = cast(ptr);
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        self.arena.deinit();
+        a.destroy(self);
+    }
+
+    fn query(self: *const Read, a: A, selection: @FieldType(wire.Read, "selection")) !std.json.Parsed(wire.ReadResult) {
+        // Endpoint affinity can change between opening the quorum cut and
+        // reading a key. A lagging projection cannot prove lease loss. Ask
+        // for one quorum read, accepting only the original exact cut.
+        const local_read = try self.fetch(a, .{ .cut = self.cut, .selection = selection });
+        if (local_read.value.cut.epoch == self.cut.epoch) return local_read;
+        defer local_read.deinit();
+        if (local_read.value.cut.epoch > self.cut.epoch) {
+            std.log.debug("transaction session read cut changed epoch={d} current={d} selection={s}", .{ self.cut.epoch, local_read.value.cut.epoch, @tagName(selection) });
+            return error.SessionLeaseLost;
+        }
+        const quorum = try self.fetch(a, .{ .selection = selection });
+        if (quorum.value.cut.epoch == self.cut.epoch) return quorum;
+        defer quorum.deinit();
+        if (quorum.value.cut.epoch < self.cut.epoch) return error.SessionLeaseLost;
+
+        // The quorum read can catch up past our cut. Its newer bytes are
+        // unusable, but a continuation can now prove an unchanged point
+        // against the original cut. The server rejects wider scans.
+        const proven = try self.fetch(a, .{ .cut = self.cut, .selection = selection });
+        errdefer proven.deinit();
+        if (proven.value.cut.epoch != self.cut.epoch) return error.SessionLeaseLost;
+        return proven;
+    }
+
+    fn fetch(self: *const Read, a: A, input: wire.Read) !std.json.Parsed(wire.ReadResult) {
+        const response = try self.runtime.call(a, self.context, .{ .transaction_session_read = input });
+        defer a.free(response);
+        const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{ .allocate = .alloc_always });
+        errdefer value.deinit();
+        if (!std.meta.eql(value.value.cut.identity, self.cut.identity)) return error.CatalogGenerationChanged;
+        return value;
+    }
+
+    fn logicalKey(self: *const Read, key: []const u8, buffer: []u8) ![]const u8 {
+        const prefix = try record.prefixForGroup(buffer, self.cut.identity.group);
+        if (!std.mem.startsWith(u8, key, prefix)) return error.InvalidTransactionSessionRecord;
+        return key[prefix.len..];
+    }
+
+    fn get(ptr: *anyopaque, key: []const u8) ![]const u8 {
+        const self = cast(ptr);
+        const a = self.arena.child_allocator;
+        var group: [96]u8 = undefined;
+        const encoded = try wire.encodeBytes(a, try self.logicalKey(key, &group));
+        defer a.free(encoded);
+        const value = try self.query(a, .{ .get = encoded });
+        defer value.deinit();
+        const entry = value.value.entry orelse return error.NotFound;
+        if (!std.mem.eql(u8, entry.key, encoded)) return error.InvalidTransactionSessionRecord;
+        return wire.decodeBytes(self.arena.allocator(), entry.value, record.max_bytes + record.max_receipt_growth);
+    }
+
+    fn contains(ptr: *anyopaque, key: []const u8) !bool {
+        const self = cast(ptr);
+        const a = self.arena.child_allocator;
+        if (key.len > 512) return error.InvalidTransactionSessionRecord;
+        const start = try wire.encodeBytes(a, key);
+        defer a.free(start);
+        // [key, key ++ 0) is exactly one byte-string key. A maximal key
+        // cannot carry the extra byte on the wire, so keep strict scan cuts.
+        var buffer: [512]u8 = undefined;
+        @memcpy(buffer[0..key.len], key);
+        const upper = if (key.len < buffer.len) blk: {
+            buffer[key.len] = 0;
+            break :blk try wire.encodeBytes(a, buffer[0 .. key.len + 1]);
+        } else null;
+        defer if (upper) |bytes| a.free(bytes);
+        const response = try self.query(a, .{ .scan = .{ .start = start, .upper = upper, .keys_only = true } });
+        defer response.deinit();
+        const entry = response.value.entry orelse return false;
+        return std.mem.eql(u8, entry.key, start);
+    }
+
+    fn count(ptr: *anyopaque, prefix: []const u8) !u64 {
+        const self = cast(ptr);
+        const a = self.arena.child_allocator;
+        var group: [96]u8 = undefined;
+        const encoded = try wire.encodeBytes(a, try self.logicalKey(prefix, &group));
+        defer a.free(encoded);
+        const value = try self.query(a, .{ .count = encoded });
+        defer value.deinit();
+        return value.value.count orelse error.InvalidTransactionSessionRecord;
+    }
+
+    fn cursor(a: A, ptr: *anyopaque) !erased.Cursor {
+        const result = try a.create(Cursor);
+        result.* = .{ .read = cast(ptr), .arena = .init(a) };
+        _ = result.read.refs.fetchAdd(1, .monotonic);
+        return .{ .allocator = a, .ptr = result, .vtable = &Cursor.vtable };
+    }
+};
+
+const Cursor = struct {
+    read: *Read,
+    arena: std.heap.ArenaAllocator,
+    current: ?[]const u8 = null,
+    keys_only: bool = false,
+
+    const vtable: erased.Cursor.VTable = .{
+        .close = close,
+        .first = first,
+        .last = last,
+        .next = next,
+        .prev = prev,
+        .seek_at_or_after = after,
+        .seek_at_or_before = before,
+        .set_keys_only = setKeysOnly,
+    };
+
+    fn cast(ptr: *anyopaque) *Cursor {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn close(a: A, ptr: *anyopaque) void {
+        const self = cast(ptr);
+        Read.abort(self.read.arena.child_allocator, self.read);
+        self.arena.deinit();
+        a.destroy(self);
+    }
+
+    fn seek(self: *Cursor, start: ?[]const u8, reverse: bool, exclusive: bool) !?erased.Entry {
+        const a = self.arena.child_allocator;
+        var group: [96]u8 = undefined;
+        const prefix = try record.prefixForGroup(&group, self.read.cut.identity.group);
+        const position = if (start) |key| position: {
+            if (std.mem.startsWith(u8, key, prefix)) break :position try wire.encodeBytes(a, key[prefix.len..]);
+            const before_group = std.mem.order(u8, key, prefix) == .lt;
+            if (reverse == before_group) {
+                self.current = null;
+                return null;
+            }
+            break :position null;
+        } else null;
+        defer if (position) |value| a.free(value);
+        const response = try self.read.query(a, .{ .scan = .{ .start = position, .reverse = reverse, .exclusive = exclusive, .keys_only = self.keys_only } });
+        defer response.deinit();
+        _ = self.arena.reset(.retain_capacity);
+        self.current = null;
+        const entry = response.value.entry orelse return null;
+        const scratch = self.arena.allocator();
+        const logical = try wire.decodeBytes(scratch, entry.key, 512);
+        const key = try record.keyAlloc(scratch, self.read.cut.identity.group, logical);
+        const value = try wire.decodeBytes(scratch, entry.value, record.max_bytes + record.max_receipt_growth);
+        self.current = key;
+        return .{ .key = key, .value = value };
+    }
+
+    fn first(ptr: *anyopaque) !?erased.Entry {
+        return cast(ptr).seek(null, false, false);
+    }
+    fn last(ptr: *anyopaque) !?erased.Entry {
+        return cast(ptr).seek(null, true, false);
+    }
+    fn next(ptr: *anyopaque) !?erased.Entry {
+        const self = cast(ptr);
+        return self.seek(self.current orelse return null, false, true);
+    }
+    fn prev(ptr: *anyopaque) !?erased.Entry {
+        const self = cast(ptr);
+        return self.seek(self.current orelse return null, true, true);
+    }
+    fn after(ptr: *anyopaque, key: []const u8) !?erased.Entry {
+        return cast(ptr).seek(key, false, false);
+    }
+    fn before(ptr: *anyopaque, key: []const u8) !?erased.Entry {
+        return cast(ptr).seek(key, true, false);
+    }
+    fn setKeysOnly(ptr: *anyopaque) void {
+        cast(ptr).keys_only = true;
+    }
+};
+
+test "remote transaction sessions share commits and reject stale read cuts" {
+    const Fixture = struct {
+        store: *erased.Store,
+        competitor: ?*erased.Store = null,
+        proposals: usize = 0,
+        lag_once: bool = false,
+        interrupt_scans: usize = 0,
+        interrupt_gets: usize = 0,
+        quorum_gets: usize = 0,
+        const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
+
+        fn call(ptr: *anyopaque, a: A, request: Context, input: catalog.Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(request.setting_admin);
+            switch (input) {
+                .transaction_session_read => |query| {
+                    if (query.selection == .scan and self.interrupt_scans != 0) {
+                        self.interrupt_scans -= 1;
+                        var advanced = query.cut.?;
+                        advanced.epoch += 1;
+                        return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = advanced }, .{});
+                    }
+                    if (query.selection == .get) {
+                        if (query.cut != null and self.interrupt_gets != 0) {
+                            self.interrupt_gets -= 1;
+                            var advanced = query.cut.?;
+                            advanced.epoch += 1;
+                            return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = advanced }, .{});
+                        }
+                        if (query.cut == null) self.quorum_gets += 1;
+                        if (self.lag_once) {
+                            self.lag_once = false;
+                            var lagging = query.cut.?;
+                            lagging.epoch -= 1;
+                            return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = lagging }, .{});
+                        }
+                    }
+                    if (self.competitor) |other| {
+                        if (query.selection == .get) {
+                            const key = try wire.decodeBytes(a, query.selection.get, 512);
+                            defer a.free(key);
+                            if (std.mem.startsWith(u8, key, "\x00\x00__api_txn_session_leases__:")) {
+                                self.competitor = null;
+                                var edit = try other.beginWrite();
+                                errdefer edit.abort();
+                                // Change the canonical bytes but retain the
+                                // same lease tenure, as a renewal would.
+                                const updated = try std.mem.concat(a, u8, &.{ try edit.get(key), " " });
+                                defer a.free(updated);
+                                try edit.put(key, updated);
+                                try edit.commit();
+                            }
+                        }
+                    }
+                    var txn = try self.store.beginRead();
+                    defer txn.abort();
+                    return wire.read(a, &txn, identity, query);
+                },
+                .transaction_session_compare => |compare_value| {
+                    self.proposals += 1;
+                    try std.testing.expectEqualDeep(identity, compare_value.identity);
+                    const bytes = try wire.decodeBytes(a, compare_value.frame, record.max_bytes);
+                    defer a.free(bytes);
+                    var txn = try self.store.beginWrite();
+                    errdefer txn.abort();
+                    const matched = try record.apply(&txn, a, identity.group, bytes);
+                    try txn.commit();
+                    return a.dupe(u8, if (matched) "true" else "false");
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var physical = try backend.runtimeStore(a, .{ .name = "metadata" });
+    defer physical.deinit();
+    var fixture: Fixture = .{ .store = &physical };
+    const source: Runtime.Source = .{ .ptr = &fixture, .call = Fixture.call };
+    var first: Runtime = undefined;
+    first.init(a, source);
+    defer first.deinit();
+    var second: Runtime = undefined;
+    second.init(a, source);
+    defer second.deinit();
+
+    var old_read = try second.store.beginRead();
+    defer old_read.abort();
+    var write = try first.store.beginWrite();
+    {
+        errdefer write.abort();
+        try write.put("receipt", "\x00\x80\xff");
+        try write.commit();
+    }
+    try std.testing.expectError(error.SessionLeaseLost, old_read.get("receipt"));
+    var current = try second.store.beginRead();
+    defer current.abort();
+    fixture.lag_once = true;
+    try std.testing.expectEqualStrings("\x00\x80\xff", try current.get("receipt"));
+    try std.testing.expectEqual(@as(usize, 1), fixture.quorum_gets);
+    var ordered = try current.openCursor();
+    defer ordered.close();
+    try std.testing.expectEqualStrings("receipt", (try ordered.last()).?.key);
+    try std.testing.expect((try ordered.prev()) == null);
+
+    // Point lookups and exact presence probes can consume the original
+    // cut after unrelated writes. General scans and changed keys cannot.
+    var presence = try second.store.beginProbe();
+    defer presence.abort();
+    {
+        var edit = try first.store.beginWrite();
+        errdefer edit.abort();
+        try edit.put("another-session", "first");
+        try edit.commit();
+    }
+    fixture.lag_once = true;
+    try std.testing.expectEqualStrings("\x00\x80\xff", try current.get("receipt"));
+    fixture.lag_once = true;
+    try std.testing.expectError(error.SessionLeaseLost, current.get("another-session"));
+    try std.testing.expectEqual(@as(usize, 3), fixture.quorum_gets);
+    try std.testing.expectEqualStrings("\x00\x80\xff", try current.get("receipt"));
+    try std.testing.expectError(error.NotFound, current.get("still-missing"));
+    try std.testing.expectError(error.SessionLeaseLost, current.get("another-session"));
+    try std.testing.expectError(error.SessionLeaseLost, ordered.first());
+    try std.testing.expect(try presence.contains("receipt"));
+    try std.testing.expect(!try presence.contains("another"));
+    try std.testing.expectError(error.SessionLeaseLost, presence.contains("another-session"));
+
+    // A second gateway touches the lease after the first has read
+    // the session and before it reads the lease. Only the rebuilt edit may
+    // reach the compare endpoint. The SQL statement itself runs once.
+    var registry = sessions.SessionRegistry.initWithOptions(&first.durable, sessions.SessionLeaseStore.initFromDurable(&first.durable), 30 * std.time.ns_per_s, null, 8, null);
+    defer registry.deinit(a);
+    const id = sessions.newSessionTxnId(7);
+    _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, null, id);
+    const guard = try registry.mutation(a, id, 7);
+    registry.durable_scope = .cluster_shared;
+    const before_renewal = fixture.proposals;
+    fixture.competitor = &second.store;
+    try std.testing.expectEqualDeep(guard, try registry.mutation(a, id, 7));
+    try std.testing.expect(fixture.competitor == null);
+    try std.testing.expectEqual(before_renewal + 1, fixture.proposals);
+    fixture.interrupt_gets = 5;
+    try std.testing.expectError(error.SessionLeaseLost, registry.mutation(a, id, 7));
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_gets);
+    fixture.interrupt_gets = 0;
+    try std.testing.expectError(error.SessionLeaseLost, registry.mutation(a, id, 8));
+    try std.testing.expectEqual(before_renewal + 1, fixture.proposals);
+    const before_admission = fixture.proposals;
+    fixture.interrupt_scans = 1;
+    var cached = try registry.admitSql(a, id, "alice", 7, null, guard);
+    defer cached.state.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_scans);
+    try std.testing.expectEqualDeep(guard, cached.guard);
+    try std.testing.expectEqual(before_admission, fixture.proposals);
+    fixture.interrupt_scans = 5;
+    try std.testing.expectError(error.SessionLeaseLost, registry.admitSql(a, id, "alice", 7, null, guard));
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_scans);
+    fixture.interrupt_scans = 0;
+    fixture.competitor = &second.store;
+    var admission = try registry.admitSql(a, id, "alice", 7, null, null);
+    defer admission.state.deinit(a);
+    try std.testing.expect(fixture.competitor == null);
+    try std.testing.expectEqualDeep(guard, admission.guard);
+    try std.testing.expectEqual(before_admission + 1, fixture.proposals);
+    var stale = guard;
+    stale.tenure = guard.tenure.? +% 1;
+    try std.testing.expectError(error.SessionLeaseLost, registry.admitSql(a, id, "alice", 7, null, stale));
+    try std.testing.expectEqual(before_admission + 1, fixture.proposals);
+    const before_reader = fixture.proposals;
+    fixture.interrupt_scans = 1;
+    try std.testing.expect((try first.durable.connectionLifecycle(id)) != null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_scans);
+    fixture.interrupt_scans = 1;
+    fixture.interrupt_gets = 1;
+    try std.testing.expectEqual(guard.tenure, try registry.sqlReaderTenure(a, id, "alice", 7));
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_scans);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_reader, fixture.proposals);
+
+    // SET TRANSACTION must first reload the authoritative session. A cut
+    // invalidated during that point read has not exposed any session bytes.
+    const before_settings = fixture.proposals;
+    fixture.interrupt_gets = 5;
+    try std.testing.expectError(error.SessionLeaseLost, registry.setSqlCharacteristics(a, guard, .{ .isolation = .repeatable_read }));
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_settings, fixture.proposals);
+    try registry.setSqlCharacteristics(a, guard, .{ .isolation = .repeatable_read });
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_settings + 1, fixture.proposals);
+    var updated = try registry.admitSql(a, id, "alice", 7, null, guard);
+    defer updated.state.deinit(a);
+    try std.testing.expectEqual(.repeatable_read, updated.state.metadata.isolation);
+
+    const proposals = fixture.proposals;
+    fixture.competitor = &second.store;
+    _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
+    try std.testing.expect(fixture.competitor == null);
+    try std.testing.expectEqual(proposals + 2, fixture.proposals);
+
+    // The unscoped rollback must also tolerate a concurrent lease refresh
+    // between its version read and its guarded deletion. Never adopt a new
+    // tenure or submit a second deletion after an ambiguous result.
+    var retiring = try registry.admitSql(a, id, "alice", 7, null, guard);
+    defer retiring.state.deinit(a);
+    const before_retire = fixture.proposals;
+    try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(a, stale, retiring.state.version, false));
+    try std.testing.expectEqual(before_retire, fixture.proposals);
+    fixture.competitor = &second.store;
+    try std.testing.expect(try registry.retireBeforeExecution(a, guard, retiring.state.version, false));
+    try std.testing.expect(fixture.competitor == null);
+    try std.testing.expectEqual(before_retire + 2, fixture.proposals);
+    try std.testing.expect((try second.durable.load(id)) == null);
+
+    var before_delete = try second.store.beginRead();
+    defer before_delete.abort();
+    for (0..17) |i| {
+        {
+            var edit = try first.store.beginWrite();
+            errdefer edit.abort();
+            if (i == 0) try edit.delete("another-session") else try edit.put("other", std.mem.asBytes(&i));
+            try edit.commit();
+        }
+        if (i == 0) try std.testing.expectError(error.SessionLeaseLost, before_delete.get("another-session"));
+        if (i == 15) try std.testing.expectEqualStrings("\x00\x80\xff", try before_delete.get("receipt"));
+    }
+    try std.testing.expectError(error.SessionLeaseLost, before_delete.get("receipt"));
+    // A lagging projection cannot use the newer quorum bytes when the
+    // proof history for the original cut has already expired.
+    fixture.lag_once = true;
+    try std.testing.expectError(error.SessionLeaseLost, current.get("receipt"));
+    try std.testing.expectEqual(@as(usize, 4), fixture.quorum_gets);
+
+    // Lose the cut during the guarded BEGIN read, before a compare is sent.
+    // The original revision remains mandatory and only one proposal escapes.
+    const connections = @import("../api/sql/session/connections.zig");
+    const connection: [32]u8 = @splat('c');
+    _ = try connections.mutate(&first.durable, .{ .create = .{ .id = connection, .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" } }, "alice", 7, 1);
+    const before_begin = fixture.proposals;
+    const begin: connections.Action = .{ .begin = .{ .id = connection, .expected_revision = 1, .txn_id = @splat(9) } };
+    fixture.interrupt_gets = 5;
+    try std.testing.expectError(error.SessionLeaseLost, connections.mutate(&first.durable, begin, "alice", 7, 2));
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_begin, fixture.proposals);
+    _ = try connections.mutate(&first.durable, begin, "alice", 7, 2);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_begin + 1, fixture.proposals);
+    var opened = try connections.load(&first.durable, a, connection, "alice", 7, 2);
+    defer opened.deinit();
+    try std.testing.expectEqual(.beginning, opened.value.state);
+    try std.testing.expectEqual(begin.begin.txn_id, opened.value.active_txn.?);
+}
+
+test "remote transaction compare retries only a proven refusal within the original budget" {
+    const Fixture = struct {
+        calls: usize = 0,
+        submitted: bool = false,
+        failure: anyerror = error.NotLeader,
+        refuse_again: bool = false,
+        deadline: ?u64 = null,
+        const identity: wire.Identity = .{ .group = 7, .incarnation = @splat(1) };
+
+        fn call(raw: *anyopaque, a: A, request: Context, input: catalog.Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const compare = input.transaction_session_compare;
+            try std.testing.expectEqualDeep(identity, compare.identity);
+            const decoded = try wire.decodeBytes(a, compare.frame, 128);
+            defer a.free(decoded);
+            try std.testing.expectEqualStrings("same compare", decoded);
+            self.calls += 1;
+            if (self.calls == 1) {
+                self.deadline = request.deadline_ns.?;
+                request.sql_completion_submission.?.* = self.submitted;
+                return self.failure;
+            }
+            try std.testing.expectEqual(self.deadline, request.deadline_ns);
+            if (self.refuse_again and self.calls == 2) return error.NotLeader;
+            return a.dupe(u8, "true");
+        }
+    };
+    var fixture: Fixture = .{};
+    var runtime: Runtime = undefined;
+    runtime.init(std.testing.allocator, .{ .ptr = &fixture, .call = Fixture.call });
+    defer runtime.deinit();
+    var submitted = false;
+    try std.testing.expect(try Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{}));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    fixture = .{ .refuse_again = true };
+    try std.testing.expectError(error.NotLeader, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{}));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    fixture = .{};
+    try std.testing.expectError(error.DeadlineExceeded, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    fixture = .{ .submitted = true };
+    try std.testing.expectError(error.NotLeader, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{}));
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    fixture = .{ .failure = error.MetadataMutationOutcomeUnknown };
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, Runtime.compare(&runtime, "same compare", Fixture.identity, &submitted, .{}));
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}

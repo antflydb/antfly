@@ -2829,7 +2829,7 @@ local artifacts. Keep draft PR scope/status honest as implementation grows.
   production owner backed by coherent cuts, typed retained rows and fenced slot
   spooling. HTTP/SQL polling alone cannot satisfy #1639.
 - Durable metadata commands/snapshot storage live in
-  `metadata/storage/raft_apply_store.zig`; feed/slot records need this authority,
+  `metadata/storage/apply_store.zig`; feed/slot records need this authority,
   not process-local maps. Public specs remain under `specs/openapi/antfly` and
   require `make generate` before handler implementation.
 - Writable Iceberg admission/drain is `serverless/lake_ingestion.zig`. Its WAL

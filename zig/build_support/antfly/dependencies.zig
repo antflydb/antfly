@@ -225,6 +225,11 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, false);
     const standalone_runtime_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, true, false);
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
+    if (b.option(bool, "test-ttl-handoff", "Enable the Debug-only distributed TTL handoff fixture") orelse false) {
+        if (optimize != .debug) @panic("-Dtest-ttl-handoff requires -Doptimize=Debug");
+        production_build_options.addOption(bool, "test_ttl_handoff", true);
+        build_options.addOption(bool, "test_ttl_handoff", true);
+    }
     const shared_lake_execution = b.option(bool, "shared-lake-execution", "Execute whole lake index attempts in the serverless owner") orelse false;
     const lake_source_options = b.addOptions();
     lake_source_options.addOption(bool, "shared_lake_execution", false);
@@ -242,15 +247,19 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const shared_image_operations = (b.option(bool, "shared-image-operations", "Route complete encoded-image and retained VP8 operations through the media owner") orelse false) and (target.result.os.tag == .linux or target.result.os.tag == .macos) and (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64);
     const shared_pdf_sessions_requested = b.option(bool, "shared-pdf-sessions", "Route retained PDF readers, forks and batches through the media owner") orelse false;
     const shared_pdf_sessions = (shared_pdf_sessions_requested or shared_image_operations) and (target.result.os.tag == .linux or target.result.os.tag == .macos) and (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64);
+    const replication = b.dependency("replication", .{ .target = target, .optimize = optimize });
+    const checkpoint_mod = replication.module("replication_checkpoint");
     const raft_engine_mod = b.createModule(.{
         .root_source_file = b.path("lib/raft/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "replication_checkpoint", .module = checkpoint_mod }},
     });
     const quepaxa_mod = b.addModule("quepaxa", .{
         .root_source_file = b.path("lib/quepaxa/src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
     });
     const json_mod = b.addModule("antfly-json", .{
         .root_source_file = b.path("lib/json/src/mod.zig"),
@@ -1504,6 +1513,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
             .public_spec = b.path("../openapi.yaml"),
         }),
         .raft_engine = raft_engine_mod,
+        .replication_checkpoint = checkpoint_mod,
         .quepaxa = quepaxa_mod,
         .public_openapi = public_openapi_mod,
         .public_server_openapi = public_server_openapi_mod,

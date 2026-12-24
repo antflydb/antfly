@@ -21,6 +21,8 @@ const public_table_http = @import("api/public_table_http.zig");
 test {
     _ = cluster_api_http;
     _ = backups;
+    _ = @import("api/http_client.zig").consumer_tests;
+    _ = @import("api/table_writes.zig").consumer_tests;
     _ = http_server;
     _ = public_table_http;
 }

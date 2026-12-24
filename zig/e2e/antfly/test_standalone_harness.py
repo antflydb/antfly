@@ -17,6 +17,7 @@
 
 import pytest
 import requests
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -607,23 +608,50 @@ def _create_not_admitted():
     [
         _create_not_admitted()[1],
         b"metadata cluster upgrade in progress; retry later",
+        b"catalog index names are being published; retry later",
         b"metadata mutation deadline exceeded before admission; retry later",
     ],
 )
 def test_cluster_create_retries_only_proven_non_admission(
     monkeypatch, capsys, success_status, rejection_body
 ):
+    pending = success_status == 202
+    table = {"name": "docs", "table_id": 7, "shards": {"1": {}, "2": {}, "3": {}}}
+    encoded = json.dumps(table).encode()
+    body = b'{"status":"committed_visibility_pending"}' if pending else encoded
     cluster, session, calls = _seed_cluster(
         monkeypatch,
-        [(503, rejection_body, _create_not_admitted()[2]), (success_status, b"{}")],
+        [(503, rejection_body, _create_not_admitted()[2]), (success_status, body)],
     )
+    namespace = "/databases/db/namespaces/custom" if pending else ""
+    expected_url = cluster.data_api_urls[0] + namespace + "/tables/docs"
+    cluster.table_ids = {}
+    read, create = session.get, session.post
+    observations = []
+
+    def observe(url, **kwargs):
+        assert url == expected_url
+        observations.append(len(calls))
+        response = read(url, **kwargs)
+        if calls:
+            response.status_code = 200
+            response._content = encoded
+        return response
+
+    def submit(url, **kwargs):
+        assert url == expected_url
+        return create(url, **kwargs)
+
+    session.get, session.post = observe, submit
     definition = {"num_shards": 3, "description": "backup"}
     assert (
         backups._create_cluster_table_when_admitted(
-            cluster, session, "docs", definition
+            cluster, session, "docs", definition, namespace_path=namespace
         )
-        == {}
+        == table
     )
+    assert observations == ([0, 2] if pending else [0])
+    assert cluster.table_ids == ({} if pending else {"docs": 7})
     assert [call["json"] for call in calls] == [definition, definition]
     assert [call["timeout"] for call in calls] == [30.0, 29.0]
     assert "admitted after 2 attempts" in capsys.readouterr().out
@@ -802,6 +830,36 @@ def test_cluster_seed_stops_when_server_exits(monkeypatch):
             cluster, session, "docs", {"doc:a": {"title": "a"}}
         )
     assert len(calls) == 1
+
+
+def test_read_committed_document_retries_expired_read_index(monkeypatch):
+    replies = iter(
+        [
+            SimpleNamespace(status_code=504, text="request deadline exceeded"),
+            SimpleNamespace(status_code=404),
+        ]
+    )
+
+    def request(method, path):
+        assert (method, path) == ("GET", "/documents/key?consistency=read_index")
+        return next(replies)
+
+    monkeypatch.setattr(helpers.time, "sleep", lambda _: None)
+    api = SimpleNamespace(_request=request)
+    assert helpers.read_committed_document(api, "/documents/key", 404) is None
+    assert next(replies, None) is None
+
+
+@pytest.mark.parametrize("status", [200, 404, 504])
+def test_read_committed_document_preserves_unexpected_response(status):
+    def request(method, path):
+        return SimpleNamespace(status_code=status, text="unexpected")
+
+    api = SimpleNamespace(_request=request)
+    with pytest.raises(AssertionError, match=f"HTTP {status} unexpected"):
+        helpers.read_committed_document(
+            api, "/documents/key", 404 if status == 200 else 200
+        )
 
 
 def test_wait_until_retries_structured_retryable_service_unavailable():
@@ -1220,9 +1278,10 @@ def test_resolution_gateway_timeout_retry_requires_read_only_poll(status):
     assert _transient_poll_error(error, read_only=True) is (status == 504)
 
 
-@pytest.mark.parametrize("transport_failure", [False, True])
-def test_root_enrollment_reconciles_unknown_outcome_without_replaying(
-    monkeypatch, transport_failure
+@pytest.mark.parametrize("outcome", ["acknowledged", "unknown", "transport_failure"])
+@pytest.mark.parametrize("superseded", [False, True])
+def test_root_enrollment_observes_exact_identity_without_replaying(
+    monkeypatch, outcome, superseded
 ):
     import test_backup_restore as backup
 
@@ -1258,7 +1317,14 @@ def test_root_enrollment_reconciles_unknown_outcome_without_replaying(
         if url.endswith("/enrollment-status"):
             return get(url, **kwargs)
         writes.append((url, kwargs))
-        if transport_failure:
+        assert kwargs["json"] == proof
+        if superseded and len(writes) == 1:
+            result = response(503, "MetadataMutationNotApplied")
+            result.headers["X-Antfly-Raft-Mutation-Outcome"] = "not-applied-v1"
+            return result
+        if outcome == "acknowledged":
+            return response(200, identity)
+        if outcome == "transport_failure":
             raise requests.ReadTimeout("reply lost after commit")
         return response(503, {"error": "MetadataMutationOutcomeUnknown"})
 
@@ -1268,20 +1334,27 @@ def test_root_enrollment_reconciles_unknown_outcome_without_replaying(
         return response(404, {}) if len(reads) == 1 else response(200, identity)
 
     backup._enroll_store_root_once(
-        SimpleNamespace(post=post, get=get), "http://metadata/db/v1", proof, timeout_s=1
+        SimpleNamespace(post=post, get=get), "http://metadata/db/v1", proof, timeout_s=3
     )
-    assert len(writes) == 1
+    assert len(writes) == (2 if superseded else 1)
     assert len(reads) == 2
-    assert clock.now <= 1
+    assert clock.now <= 3
 
 
-@pytest.mark.parametrize("status", [401, 409])
-def test_root_enrollment_does_not_retry_permanent_rejection(status):
+@pytest.mark.parametrize(
+    "status, body",
+    [
+        (401, b"enrollment rejected"),
+        (409, b"enrollment rejected"),
+        (503, b"MetadataMutationNotApplied"),
+    ],
+)
+def test_root_enrollment_requires_a_retryable_outcome_marker(status, body):
     import test_backup_restore as backup
 
     response = requests.Response()
     response.status_code = status
-    response._content = b"enrollment rejected"
+    response._content = body
     response.url = "http://metadata/db/v1/store-roots/enroll"
     response.request = requests.Request("POST", response.url).prepare()
     writes = []

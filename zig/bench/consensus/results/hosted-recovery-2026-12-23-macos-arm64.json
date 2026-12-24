@@ -1,0 +1,225 @@
+{
+  "platform": "macOS arm64",
+  "strip": true,
+  "rolling_source_sha256": "685c965fff39fc3761cde1c00c4dbf95ddd01b93982b39132472bc8c29a3786a",
+  "rolling_source_commit": "2ea7c2abc7",
+  "target_commit": "09e9e2c6f9",
+  "builds": {
+    "Debug": {
+      "binary_sha256": "c977cf40c5689b7246c4050fde852ef119a0de5c78c59098b82c16db29d40a3a",
+      "rolling_upgrade": {
+        "duration_seconds": 130.738,
+        "passed": {
+          "test_rolling_restarts_preserve_live_writes_and_catalog_receipts[raft]": {
+            "metadata_2_first_write_ack_ms": 3622.8,
+            "metadata_3_first_write_ack_ms": 4166.8,
+            "metadata_1_first_write_ack_ms": 3651.1,
+            "data_1_first_write_ack_ms": 4119.8,
+            "data_2_first_write_ack_ms": 5290.1,
+            "data_3_first_write_ack_ms": 3247.2
+          },
+          "test_rolling_restarts_preserve_live_writes_and_catalog_receipts[quepaxa]": {
+            "metadata_1_first_write_ack_ms": 17.3,
+            "metadata_2_first_write_ack_ms": 15.5,
+            "metadata_3_first_write_ack_ms": 23.4,
+            "data_1_first_write_ack_ms": 22.9,
+            "data_2_first_write_ack_ms": 26.6,
+            "data_3_first_write_ack_ms": 24.3
+          },
+          "test_rolling_restarts_replay_index_backlog[raft]": {
+            "metadata_2_first_write_ack_ms": 3838.6,
+            "metadata_3_first_write_ack_ms": 15.2,
+            "metadata_1_first_write_ack_ms": 3473.8,
+            "data_1_first_write_ack_ms": 3509.4,
+            "data_2_first_write_ack_ms": 3986.3,
+            "data_3_first_write_ack_ms": 32.6
+          },
+          "test_rolling_restarts_replay_index_backlog[quepaxa]": {
+            "metadata_1_first_write_ack_ms": 20.1,
+            "metadata_2_first_write_ack_ms": 17.9,
+            "metadata_3_first_write_ack_ms": 54.8,
+            "data_1_first_write_ack_ms": 22.1,
+            "data_2_first_write_ack_ms": 30.8,
+            "data_3_first_write_ack_ms": 25.7
+          }
+        }
+      },
+      "replication_recovery": {
+        "duration_seconds": 284.927,
+        "passed": {
+          "test_catalog_agent_job_survives_cold_worker_handoff[raft]": {},
+          "test_catalog_agent_job_survives_cold_worker_handoff[quepaxa]": {},
+          "test_windowed_batch_replays_through_nonvoter_after_cold_quorums[quepaxa]": {},
+          "test_large_batch_repairs_a_lagging_cold_voter[raft]": {},
+          "test_large_batch_repairs_a_lagging_cold_voter[quepaxa]": {},
+          "test_document_mutations_survive_cold_catalog_and_data_quorums[raft]": {},
+          "test_document_mutations_survive_cold_catalog_and_data_quorums[quepaxa]": {},
+          "test_rolling_restarts_preserve_live_writes_and_catalog_receipts[raft]": {
+            "metadata_2_first_write_ack_ms": 5223.8,
+            "metadata_3_first_write_ack_ms": 30.3,
+            "metadata_1_first_write_ack_ms": 4997.9,
+            "data_1_first_write_ack_ms": 3204.3,
+            "data_2_first_write_ack_ms": 3494.9,
+            "data_3_first_write_ack_ms": 33.5
+          },
+          "test_rolling_restarts_preserve_live_writes_and_catalog_receipts[quepaxa]": {
+            "metadata_1_first_write_ack_ms": 29.3,
+            "metadata_2_first_write_ack_ms": 33.2,
+            "metadata_3_first_write_ack_ms": 28.8,
+            "data_1_first_write_ack_ms": 24.3,
+            "data_2_first_write_ack_ms": 31.9,
+            "data_3_first_write_ack_ms": 24.3
+          },
+          "test_rolling_restarts_replay_index_backlog[raft]": {
+            "metadata_2_first_write_ack_ms": 3662.2,
+            "metadata_3_first_write_ack_ms": 37.1,
+            "metadata_1_first_write_ack_ms": 5696.7,
+            "data_1_first_write_ack_ms": 5045.5,
+            "data_2_first_write_ack_ms": 33.9,
+            "data_3_first_write_ack_ms": 4231.7
+          },
+          "test_rolling_restarts_replay_index_backlog[quepaxa]": {
+            "metadata_1_first_write_ack_ms": 24.0,
+            "metadata_2_first_write_ack_ms": 27.2,
+            "metadata_3_first_write_ack_ms": 44.0,
+            "data_1_first_write_ack_ms": 25.0,
+            "data_2_first_write_ack_ms": 37.3,
+            "data_3_first_write_ack_ms": 26.2
+          },
+          "test_sql_notification_cursor_survives_cold_quorums[raft]": {},
+          "test_sql_notification_cursor_survives_cold_quorums[quepaxa]": {}
+        }
+      },
+      "backup_restore": {
+        "duration_seconds": 468.59,
+        "passed": {
+          "test_three_by_three_cluster_backup_restore_through_metadata_public_api[raft]": {},
+          "test_three_by_three_cluster_backup_restore_through_metadata_public_api[quepaxa]": {},
+          "test_distributed_partial_backup_reuses_id_after_cold_catalog[native-raft]": {},
+          "test_distributed_partial_backup_reuses_id_after_cold_catalog[native-quepaxa]": {},
+          "test_distributed_partial_backup_reuses_id_after_cold_catalog[portable-raft]": {},
+          "test_distributed_partial_backup_reuses_id_after_cold_catalog[portable-quepaxa]": {},
+          "test_distributed_cancel_running_restore_and_retry[raft]": {},
+          "test_distributed_cancel_running_restore_and_retry[quepaxa]": {},
+          "test_three_by_three_restore_recovers_after_coordinator_crash[raft]": {},
+          "test_three_by_three_restore_recovers_after_coordinator_crash[quepaxa]": {},
+          "test_distributed_cluster_restore_rejects_damage_and_can_restore_healthy_selection[raft]": {},
+          "test_distributed_cluster_restore_rejects_damage_and_can_restore_healthy_selection[quepaxa]": {},
+          "test_five_voter_cluster_backup_restore_overwrites_public_table[quepaxa]": {},
+          "test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash[portable-raft]": {},
+          "test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash[portable-quepaxa]": {},
+          "test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash[native-raft]": {},
+          "test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash[native-quepaxa]": {}
+        }
+      }
+    },
+    "ReleaseFast": {
+      "binary_sha256": "c959067067b761eaee554f0902650274431b2a22a54610ec02d2f17cbbade363",
+      "rolling_upgrade": {
+        "duration_seconds": 112.152,
+        "passed": {
+          "test_rolling_restarts_preserve_live_writes_and_catalog_receipts[raft]": {
+            "metadata_2_first_write_ack_ms": 3301.6,
+            "metadata_3_first_write_ack_ms": 4944.2,
+            "metadata_1_first_write_ack_ms": 5348.0,
+            "data_1_first_write_ack_ms": 22.9,
+            "data_2_first_write_ack_ms": 23.9,
+            "data_3_first_write_ack_ms": 4115.3
+          },
+          "test_rolling_restarts_preserve_live_writes_and_catalog_receipts[quepaxa]": {
+            "metadata_1_first_write_ack_ms": 21.0,
+            "metadata_2_first_write_ack_ms": 15.6,
+            "metadata_3_first_write_ack_ms": 30.5,
+            "data_1_first_write_ack_ms": 72.2,
+            "data_2_first_write_ack_ms": 20.2,
+            "data_3_first_write_ack_ms": 21.6
+          },
+          "test_rolling_restarts_replay_index_backlog[raft]": {
+            "metadata_2_first_write_ack_ms": 3346.5,
+            "metadata_3_first_write_ack_ms": 3518.5,
+            "metadata_1_first_write_ack_ms": 5219.8,
+            "data_1_first_write_ack_ms": 3976.4,
+            "data_2_first_write_ack_ms": 3823.9,
+            "data_3_first_write_ack_ms": 3786.2
+          },
+          "test_rolling_restarts_replay_index_backlog[quepaxa]": {
+            "metadata_1_first_write_ack_ms": 21.4,
+            "metadata_2_first_write_ack_ms": 15.8,
+            "metadata_3_first_write_ack_ms": 32.7,
+            "data_1_first_write_ack_ms": 19.8,
+            "data_2_first_write_ack_ms": 21.7,
+            "data_3_first_write_ack_ms": 18.5
+          }
+        }
+      },
+      "replication_recovery": {
+        "duration_seconds": 249.898,
+        "passed": {
+          "test_catalog_agent_job_survives_cold_worker_handoff[raft]": {},
+          "test_catalog_agent_job_survives_cold_worker_handoff[quepaxa]": {},
+          "test_windowed_batch_replays_through_nonvoter_after_cold_quorums[quepaxa]": {},
+          "test_large_batch_repairs_a_lagging_cold_voter[raft]": {},
+          "test_large_batch_repairs_a_lagging_cold_voter[quepaxa]": {},
+          "test_document_mutations_survive_cold_catalog_and_data_quorums[raft]": {},
+          "test_document_mutations_survive_cold_catalog_and_data_quorums[quepaxa]": {},
+          "test_rolling_restarts_preserve_live_writes_and_catalog_receipts[raft]": {
+            "metadata_2_first_write_ack_ms": 4218.1,
+            "metadata_3_first_write_ack_ms": 13.8,
+            "metadata_1_first_write_ack_ms": 3736.9,
+            "data_1_first_write_ack_ms": 3840.3,
+            "data_2_first_write_ack_ms": 23.9,
+            "data_3_first_write_ack_ms": 3743.0
+          },
+          "test_rolling_restarts_preserve_live_writes_and_catalog_receipts[quepaxa]": {
+            "metadata_1_first_write_ack_ms": 20.1,
+            "metadata_2_first_write_ack_ms": 20.1,
+            "metadata_3_first_write_ack_ms": 32.4,
+            "data_1_first_write_ack_ms": 18.6,
+            "data_2_first_write_ack_ms": 19.9,
+            "data_3_first_write_ack_ms": 18.2
+          },
+          "test_rolling_restarts_replay_index_backlog[raft]": {
+            "metadata_2_first_write_ack_ms": 3985.5,
+            "metadata_3_first_write_ack_ms": 27.4,
+            "metadata_1_first_write_ack_ms": 5555.4,
+            "data_1_first_write_ack_ms": 3376.4,
+            "data_2_first_write_ack_ms": 4455.9,
+            "data_3_first_write_ack_ms": 22.7
+          },
+          "test_rolling_restarts_replay_index_backlog[quepaxa]": {
+            "metadata_1_first_write_ack_ms": 17.4,
+            "metadata_2_first_write_ack_ms": 16.8,
+            "metadata_3_first_write_ack_ms": 29.2,
+            "data_1_first_write_ack_ms": 18.2,
+            "data_2_first_write_ack_ms": 16.9,
+            "data_3_first_write_ack_ms": 18.7
+          },
+          "test_sql_notification_cursor_survives_cold_quorums[raft]": {},
+          "test_sql_notification_cursor_survives_cold_quorums[quepaxa]": {}
+        }
+      },
+      "backup_restore": {
+        "duration_seconds": 403.893,
+        "passed": {
+          "test_three_by_three_cluster_backup_restore_through_metadata_public_api[raft]": {},
+          "test_three_by_three_cluster_backup_restore_through_metadata_public_api[quepaxa]": {},
+          "test_distributed_partial_backup_reuses_id_after_cold_catalog[native-raft]": {},
+          "test_distributed_partial_backup_reuses_id_after_cold_catalog[native-quepaxa]": {},
+          "test_distributed_partial_backup_reuses_id_after_cold_catalog[portable-raft]": {},
+          "test_distributed_partial_backup_reuses_id_after_cold_catalog[portable-quepaxa]": {},
+          "test_distributed_cancel_running_restore_and_retry[raft]": {},
+          "test_distributed_cancel_running_restore_and_retry[quepaxa]": {},
+          "test_three_by_three_restore_recovers_after_coordinator_crash[raft]": {},
+          "test_three_by_three_restore_recovers_after_coordinator_crash[quepaxa]": {},
+          "test_distributed_cluster_restore_rejects_damage_and_can_restore_healthy_selection[raft]": {},
+          "test_distributed_cluster_restore_rejects_damage_and_can_restore_healthy_selection[quepaxa]": {},
+          "test_five_voter_cluster_backup_restore_overwrites_public_table[quepaxa]": {},
+          "test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash[portable-raft]": {},
+          "test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash[portable-quepaxa]": {},
+          "test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash[native-raft]": {},
+          "test_three_by_three_mixed_relational_restore_survives_coordinator_and_owner_crash[native-quepaxa]": {}
+        }
+      }
+    }
+  }
+}
