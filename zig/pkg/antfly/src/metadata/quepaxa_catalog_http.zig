@@ -1737,6 +1737,73 @@ fn AdapterFor(comptime Group: type) type {
                     try input.store_root_enroll.validate();
                     return retryUnapplied(&session, request, submitStoreRootEnrollment, .{ a, request, input });
                 },
+                .store_root_pq_pins => |identities| {
+                    if (!request.setting_admin) return error.Forbidden;
+                    for (identities) |identity| try identity.validate();
+                    try request.ensureActive();
+                    try read(self, request);
+                    return self.store.storeRootControlJson(a, self.peer.log.config.group, .{ .pq_pins = identities });
+                },
+                .published_table_listing => |listing| {
+                    try read(self, request);
+                    const result = try self.store.listPublishedSystemCatalogTables(a, self.peer.log.config.group, listing);
+                    errdefer a.free(result);
+                    try request.ensureActive();
+                    return result;
+                },
+                // These placement and lifecycle operations require the Raft
+                // catalog's managed cohort or native primary authority.
+                .managed_table_file,
+                .advance_managed_table,
+                .reserve_managed_cohort_files,
+                .managed_file_offer_assignment,
+                .assemble_managed_replica_cohort,
+                .managed_cohort_attestation_scope,
+                .native_primary_preparation_cut,
+                .native_primary_writer_cut,
+                .native_primary_writer_resume_cut,
+                .native_primary_reclaim_cut,
+                .native_primary_canceled_restore_reclaim_cut,
+                .prepare_native_primary_mounts,
+                .publish_native_primary_routes,
+                .advance_native_canceled_restore_range,
+                .confirm_native_canceled_restore_drained_voter,
+                .confirm_native_restore_range,
+                .publish_native_restore_table,
+                .observe_native_restore_publication,
+                .native_primary_point_route,
+                .native_primary_backup_route,
+                .native_primary_backup_plan,
+                .native_primary_restore_route,
+                .native_primary_drop_target,
+                .begin_native_primary_retirement,
+                .native_primary_retirement_route,
+                .native_primary_canceled_restore_range,
+                .native_primary_canceled_restore_mount,
+                .native_primary_drain_scope,
+                .verify_native_primary_retirement_support,
+                .fence_native_primary_range,
+                .advance_native_primary_retirement,
+                .drain_native_primary_table,
+                .release_native_primary_name,
+                .drop_native_primary_table,
+                .prepare_native_primary_create,
+                .managed_file_provision_ticket,
+                .managed_file_work_page,
+                .managed_table_readiness,
+                .managed_table_enrollment_status,
+                .managed_table_point_route,
+                .managed_table_range_plan,
+                .seal_managed_table,
+                .publish_managed_table,
+                .advance_managed_table_grants,
+                .reserve_managed_table,
+                .admit_managed_replica_cohort,
+                .managed_checkpoint_authority,
+                .start_managed_checkpoint_policy,
+                .activate_managed_checkpoint_policy,
+                .managed_raft_bootstrap_ticket,
+                => return error.UnsupportedOperation,
                 .store_root_enrollment_status => |identity| return operations.storeRootEnrollmentStatus(&session, a, request, identity),
                 .fk_initial_retirement_signed_page => |page| return operations.storeRootPage(&session, a, request, page),
                 .fk_initial_retirement_ack => return retryUnapplied(&session, request, operations.storeRootMutation, .{ a, request, input }),

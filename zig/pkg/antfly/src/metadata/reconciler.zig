@@ -1321,7 +1321,7 @@ pub const Reconciler = struct {
                 // QuePaxa source preparation and destination bootstrap both
                 // reject coordinated integrity handoff. An admitted transition
                 // would fence the table without a voter able to prepare it.
-                if (self.config.automatic_split_backend == .quepaxa) {
+                if (self.config.automatic_transition_backend == .quepaxa) {
                     const integrity = @import("relational_topology_admission.zig");
                     if (try integrity.coordinated(self.alloc, table.schema_json) or
                         try integrity.coordinated(self.alloc, table.read_schema_json)) break;

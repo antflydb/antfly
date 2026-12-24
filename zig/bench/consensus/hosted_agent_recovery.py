@@ -433,21 +433,51 @@ def exercise(binary, root):
             host.mcp_task(node, "tasks/get", {"taskId": retrieval_task["taskId"]})
 
 
-def exercise_paired_backup(binary, root, *, fresh_openssl=None):
-    backup = root / "agent-backup.bin"
-    keyring = root / "agent-backup-keys.json"
+def _private_keyring(root, purpose):
+    path = root / f"{purpose}-keys.json"
     with os.fdopen(
-        os.open(keyring, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
+        os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
     ) as out:
         json.dump(
             {
-                "active": "agent",
-                "keys": [{"id": "agent", "key": secrets.token_hex(32)}],
+                "active": purpose,
+                "keys": [{"id": purpose, "key": secrets.token_hex(32)}],
             },
             out,
         )
+    return str(path)
+
+
+def _verify_staged_voter(root):
+    from hosted_catalog_recovery import require_encrypted_contents
+
+    envelopes = set()
+    for role in ("catalog", "catalog.quepaxa-agents"):
+        replica = root / role
+        files = list(replica.rglob("directory.key"))
+        for projection in (True, False):
+            matches = [
+                file
+                for file in files
+                if ("metadata-apply-store" in file.relative_to(replica).parts)
+                == projection
+            ]
+            if not matches:
+                kind = "projection" if projection else "journal"
+                raise AssertionError(f"missing {role} {kind} enrollment")
+            for file in matches:
+                raw = file.read_bytes()
+                if not raw or raw in envelopes:
+                    raise AssertionError(f"missing or reused key envelope in {file}")
+                envelopes.add(raw)
+    require_encrypted_contents([root], "captured before cancellation")
+
+
+def exercise_paired_backup(binary, root, *, fresh_openssl=None):
+    backup = root / "agent-backup.bin"
+    keyring = _private_keyring(root, "agent")
     with MetadataCluster(binary, root) as host:
-        host.credentials["ANTFLY_AGENT_BACKUP_KEYRING"] = str(keyring)
+        host.credentials["ANTFLY_AGENT_BACKUP_KEYRING"] = keyring
         for node in (1, 2, 3):
             host.start(node, "provision", 0 if node == 2 else None)
         for node in (1, 2, 3):
@@ -529,6 +559,14 @@ def admit_replacements(host, backup, grant, openssl):
     # This fixture controls every original voter and stops them before signing.
     if host.processes:
         raise AssertionError("an original voter can still serve")
+    # The replacement disks use independent wrapping keys. Keep the backup
+    # keyring for authenticating the original cut throughout admission.
+    for variable, purpose in (
+        ("ANTFLY_RAFT_METADATA_KEYRING", "catalog"),
+        ("ANTFLY_QUEPAXA_WAL_KEYRING", "agent-journal"),
+        ("ANTFLY_QUEPAXA_METADATA_KEYRING", "agent-projection"),
+    ):
+        host.credentials[variable] = _private_keyring(host.root, purpose)
     signer = host.root / "fencer.pem"
     subprocess.run(
         [openssl, "genpkey", "-algorithm", "ML-DSA-87", "-out", signer], check=True
@@ -570,6 +608,7 @@ def admit_replacements(host, backup, grant, openssl):
                 timeout=90,
             )
         )
+        _verify_staged_voter(fresh)
         challenge_file = fresh / "catalog" / "antfly-agent-backup-stage.v1"
         if len(challenge) != 112 or challenge_file.read_bytes() != challenge:
             raise AssertionError("operator challenge differs from staged bytes")

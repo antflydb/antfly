@@ -586,3 +586,32 @@ def test_receipt_header_requires_the_enrolled_format(tmp_path, protected):
                 snapshot_receipt_bytes(path, protected=protected)
         if magic == b"AFQASNP2":
             assert snapshot_receipt_bytes(path, predecessor=True) == (300, 76800)
+
+
+def test_agent_recovery_requires_separate_journal_and_projection_envelopes(tmp_path):
+    from hosted_agent_recovery import _private_keyring, _verify_staged_voter
+
+    rings = [Path(_private_keyring(tmp_path, name)) for name in ("agent", "catalog")]
+    assert all(not path.stat().st_mode & 0o077 for path in rings)
+    assert len({json.loads(path.read_text())["keys"][0]["key"] for path in rings}) == 2
+    voter = tmp_path / "voter"
+    files = []
+    for role in ("catalog", "catalog.quepaxa-agents"):
+        for store in ("wal", "metadata-apply-store"):
+            key = voter / role / store / "directory.key"
+            key.parent.mkdir(parents=True)
+            key.write_bytes(f"{role}-{store}".encode())
+            files.append(key)
+    _verify_staged_voter(voter)
+    for key in files:
+        saved = key.read_bytes()
+        key.unlink()
+        with pytest.raises(AssertionError, match="enrollment"):
+            _verify_staged_voter(voter)
+        key.write_bytes(saved)
+    files[-1].write_bytes(files[0].read_bytes())
+    with pytest.raises(AssertionError, match="reused"):
+        _verify_staged_voter(voter)
+    files[-1].write_bytes(b"captured before cancellation")
+    with pytest.raises(AssertionError, match="directory.key"):
+        _verify_staged_voter(voter)

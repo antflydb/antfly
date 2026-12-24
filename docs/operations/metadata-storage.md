@@ -37,7 +37,9 @@ does not write plaintext staging files.
 
 ## Recover a paired catalog and agent voter
 
-1. Restore access to the voter’s keyrings before opening retained storage.
+1. Set `ANTFLY_AGENT_BACKUP_KEYRING` to the archive keyring and restore
+   access to the paired backup HMAC key. Restore access to the voter’s
+   keyrings before opening retained storage.
    Preserve the original group and node identity. Keep the retained directory
    envelopes with the encrypted files.
 2. For fresh replacement disks, configure the destination keyrings during

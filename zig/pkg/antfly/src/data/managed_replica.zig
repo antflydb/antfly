@@ -4112,6 +4112,19 @@ pub const Replica = struct {
         return error.ManagedApplySnapshotProtectionRequired;
     }
 
+    fn projectedEntry(entry: state_machine.DecodedCommittedEntry, data: []const u8) raft.Entry {
+        return .{
+            .term = entry.term,
+            .index = entry.index,
+            .entry_type = switch (entry.entry_type) {
+                .normal => .normal,
+                .conf_change => .conf_change,
+                .conf_change_v2 => .conf_change_v2,
+            },
+            .data = @constCast(data),
+        };
+    }
+
     fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
         const self: *Replica = @ptrCast(@alignCast(ptr));
         if (batch.group_id != self.placement.record.group_id) return error.InvalidManagedApplyIdentity;
@@ -4130,7 +4143,7 @@ pub const Replica = struct {
         for (entries, 0..) |entry, i| {
             if (entry.index == 0 or entry.term == 0 or (i > 0 and entry.index - 1 != entries[i - 1].index))
                 return error.InvalidCommittedEntriesEncoding;
-            try self.requireEntry(.{ .term = entry.term, .index = entry.index, .entry_type = entry.entry_type, .data = @constCast(entry.data) });
+            try self.requireEntry(projectedEntry(entry, entry.data));
             if (row_log.looksLike(entry.data)) native += 1;
             const activation_index = if (activation) |current| current.index else entry.index;
             if (row_log.hasConditions(entry.data) and activation_index >= entry.index)
@@ -4207,7 +4220,7 @@ pub const Replica = struct {
                 data = receipt.encode(&redacted[next]);
                 next += 1;
             }
-            projection.* = .{ .term = entry.term, .index = entry.index, .entry_type = entry.entry_type, .data = @constCast(data) };
+            projection.* = projectedEntry(entry, data);
         }
         const bytes = try state_machine.encodeCommittedEntries(a, projected);
         defer a.free(bytes);
@@ -4237,7 +4250,7 @@ pub const Replica = struct {
             if (entry.term == 0 or entry.index == 0 or (i_entry != 0 and entries[i_entry - 1].index != entry.index - 1))
                 return error.InvalidCommittedEntriesEncoding;
             if (entry.entry_type != .normal) return error.InvalidNativePrimaryReadiness;
-            projection.* = .{ .term = entry.term, .index = entry.index, .entry_type = entry.entry_type, .data = @constCast(entry.data) };
+            projection.* = projectedEntry(entry, entry.data);
             if (entry.data.len == 0) {
                 if (retirement) |receipt| if (receipt.index == entry.index) return error.ConflictingDataApplyBatch;
             } else {

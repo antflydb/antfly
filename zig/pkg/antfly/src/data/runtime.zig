@@ -11703,7 +11703,7 @@ pub const DataServer = struct {
         defer std.crypto.secureZero(u8, &pq.seed);
         const detached = @import("../metadata/hybrid_proof.zig").detached;
         const adoption_signature = try adopted.signHybrid(root, &pq);
-        const response = try self.status_source.systemCatalog(a, context, .{ .fk_initial_create_mutate = .{
+        const response = try self.status_source.systemCatalog(a, context, .{ .fk_initial_create_mutate = &.{
             .catalog_coverage = plan.catalog_coverage,
             .plan_id = marker.plan_id,
             .child_table_id = marker.namespace.table_id,
@@ -23473,7 +23473,7 @@ pub const DataServer = struct {
         var authority = context;
         authority.setting_admin = true;
         authority.fk_generation_publication_authority = true;
-        const response = try self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_mutate = .{
+        const response = try self.status_source.systemCatalog(a, authority, .{ .fk_initial_create_mutate = &.{
             .catalog_coverage = decision.catalog_coverage,
             .plan_id = decision.plan_id,
             .child_table_id = decision.child.table_id,

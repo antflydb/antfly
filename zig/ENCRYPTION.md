@@ -27,7 +27,8 @@ envelopes reject AFSE v1. Previously released signed artifacts may require
 historical verifier keys and policy. Those keys do not authorize new proofs.
 
 Topology decoder 315 is reserved for the tenant writer barrier. Decoder 316
-binds catalog revisions to individual entries. The unreleased managed-file and proof extensions begin at 317. Do not reuse
+binds catalog revisions to individual entries. The unreleased managed-file
+and proof extensions begin at 317. Do not reuse
 metadata or decoder advertisements from earlier PR builds. The thresholds
 below refer to the merged protocol. Historical test results refer to the
 binaries used in those runs.
@@ -11286,7 +11287,28 @@ group- and node-scoped owners. The journal also protects its local snapshot
 payloads. See [metadata voter storage](../docs/operations/metadata-storage.md)
 for paired recovery and the separate QuePaxa settings.
 
+### Paired catalog and agent recovery
+
+Configure `ANTFLY_AGENT_BACKUP_KEYRING` separately for export and recovery.
+The paired archive streams the catalog, jobs and history into the same
+authenticated envelope as portable backups. The inner HMAC binds the two
+cuts. Keep its key and the archive wrapping keys available for recovery.
+The operator supplies the original group IDs and incarnations from the
+successful export. Keep that record separately from the archive.
+
+Recovery authenticates frames into one contiguous buffer. Budget up to
+the archive size (about 3 GiB at the package limit) plus the memory required
+by the installers. The buffer is cleared on release. A fresh voter must
+also pass ML-DSA-87 admission against the verifier pinned during staging.
+The [paired recovery drill](bench/consensus/README.md#recover-a-paired-backup-onto-fresh-metadata-disks)
+checks replacement journals and projections under separate wrapping keys.
+
 ### QuePaxa replica storage
+
+A QuePaxa catalog can authorize enrolled root lookups and published table
+listings. Managed cohort provisioning, native primary lifecycle commands
+and managed Raft checkpoint policy still require the Raft catalog.
+Selecting a QuePaxa data group does not change that catalog requirement.
 
 Set `ANTFLY_QUEPAXA_WAL_KEYRING` to the path of a private wrapping keyring
 on each metadata and data server before provisioning fresh QuePaxa replica

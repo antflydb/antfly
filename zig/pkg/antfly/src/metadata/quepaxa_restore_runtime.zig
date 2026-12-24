@@ -101,7 +101,7 @@ pub fn Runtime(comptime Group: type) type {
                 self.sessions = try Sessions.create(alloc, group.peer.log.config.group, @import("quepaxa_sessions.zig").host(group));
                 self.sessions.?.attach(&cfg);
                 cfg.sql_catalog_session_authority = true;
-                cfg.session_cleanup_generation = &self.ready_generation;
+                cfg.session_cleanup_generation = &self.dispatch.ready;
             }
             errdefer if (self.sessions) |sessions| sessions.destroy(alloc);
             cfg.session_router = self.issuers.withNodeResolver(issuerUri);
@@ -201,7 +201,7 @@ pub fn Runtime(comptime Group: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             // A cached scheduler assignment may outlive a quorum change.
             // Prove ownership before planning. Publication fences it again.
-            _ = capture(ptr, self.ready_generation.load(.acquire)) catch |err| switch (err) {
+            _ = capture(ptr, self.dispatch.ready.load(.acquire)) catch |err| switch (err) {
                 error.NotLeader => return error.MetadataMutationNotApplied,
                 else => return err,
             };
