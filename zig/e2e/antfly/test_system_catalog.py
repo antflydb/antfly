@@ -38,7 +38,12 @@ from conftest import (
     setting_authority_header,
 )
 from helpers import execute_distributed_sql as _execute_distributed_sql
-from helpers import read_committed_document, wait_for_ddl_restore, wait_until
+from helpers import (
+    read_committed_document,
+    retryable_precommit_read,
+    wait_for_ddl_restore,
+    wait_until,
+)
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
@@ -540,21 +545,55 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
             )
             assert [column["name"] for column in rows["columns"]] == columns, rows
             assert rows["rows"] == [row], rows
-        _execute_distributed_sql(
-            cluster,
-            session,
-            observer,
-            "INSERT INTO retirement_parent(id,payload) VALUES (2,'new')",
-            retry_precommit_read=True,
+
+        # nextval has effects even in a SELECT. Issue it exactly once and
+        # verify the recovered counter before any retryable insert can use it.
+        def next_identity():
+            response = session.post(
+                observer + "/sql",
+                json={"statement": "SELECT nextval('retirement_parent_seq_seq')"},
+                timeout=20,
+            )
+            assert response.ok, response.text
+            return int(response.json()["rows"][0][0])
+
+        assert next_identity() == 2
+        attempts = 0
+
+        def insert_once():
+            nonlocal attempts
+            attempts += 1
+            response = session.post(
+                observer + "/sql",
+                json={
+                    "statement": "INSERT INTO retirement_parent(id,payload) VALUES (2,'new') RETURNING seq"
+                },
+                timeout=20,
+            )
+            if response.status_code == 503 and retryable_precommit_read(
+                response.json()
+            ):
+                return None
+            assert response.ok, response.text
+            return int(response.json()["rows"][0][0])
+
+        # An aborted statement can consume its one nontransactional value.
+        assigned = wait_until(
+            insert_once, timeout_s=30, ready_when=lambda value: value is not None
+        )
+        assert assigned is not None and 3 <= assigned <= 2 + attempts, (
+            assigned,
+            attempts,
         )
         rows = _execute_distributed_sql(
             cluster,
             session,
             observer,
-            "SELECT seq FROM retirement_parent ORDER BY seq",
+            "SELECT id, seq FROM retirement_parent ORDER BY id",
             restart_read_snapshot=True,
         )
-        assert rows["rows"] == [["1"], ["2"]], rows
+        assert rows["rows"] == [["1", "1"], ["2", str(assigned)]], rows
+        assert next_identity() == assigned + 1
 
 
 @_replication_backends(auth_enabled=True)
