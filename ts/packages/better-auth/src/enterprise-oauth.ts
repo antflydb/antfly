@@ -37,25 +37,29 @@ export function installProviderPlanning(ctx: AuthContext) {
   const plugins = ctx.options.plugins as BetterAuthPlugin[] | undefined;
   if (!plugins) return;
   const index = plugins.findIndex((plugin) => plugin.id === "oauth-provider");
-  if (index < 0 || index < plugins.findIndex((plugin) => plugin.id === "antfly-enterprise")) return;
+  if (index < 0) return;
+  // Better Auth has already closed over earlier plugins' hooks. Allowing
+  // those to run would apply a second, stale revocation plan after commit.
+  if (index < plugins.findIndex((plugin) => plugin.id === "antfly-enterprise")) {
+    throw new Error("Register bridge.plugin before oauthProvider() for transactional logout");
+  }
   const provider = plugins[index];
   const init = provider?.init;
-  if (!provider || !init) return;
+  if (!provider || !init) throw new Error("Unsupported Better Auth OAuth provider");
   plugins[index] = {
     ...provider,
     async init(context) {
       const result = await init.call(provider, context);
       const hooks = result?.options?.databaseHooks?.session?.delete;
       const before = hooks?.before;
-      if (hooks && before) {
-        hooks.before = async (session, endpoint) => {
-          const plan = plans.get(session);
-          if (!plan || !endpoint) return before(session, endpoint);
-          plan.prepare = async () => {
-            await before(session, endpoint);
-          };
+      if (!hooks || !before) throw new Error("Unsupported Better Auth OAuth logout hooks");
+      hooks.before = async (session, endpoint) => {
+        const plan = plans.get(session);
+        if (!plan || !endpoint) return before(session, endpoint);
+        plan.prepare = async () => {
+          await before(session, endpoint);
         };
-      }
+      };
       return result ?? {};
     },
   };

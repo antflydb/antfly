@@ -568,7 +568,8 @@ const storageModes = [
 
 async function sessionFixture(
   { secondary, preserve }: (typeof storageModes)[number],
-  oauth = false
+  oauth = false,
+  order: "policy-first" | "provider-first" | "bridge-first" = "policy-first"
 ) {
   const database = new DatabaseSync(":memory:");
   const cache = new Map<string, string>();
@@ -582,6 +583,7 @@ async function sessionFixture(
     before: [] as string[],
     ended: [] as string[],
     cacheGets: 0,
+    indexUnavailable: false,
     onBefore: undefined as (() => Promise<void>) | undefined,
     onAfter: undefined as (() => void) | undefined,
     onDelete: undefined as ((key: string) => void) | undefined,
@@ -635,6 +637,7 @@ async function sessionFixture(
     secret: secret(),
     baseURL: issuer,
     plugins: [
+      ...(order === "bridge-first" ? [bridge.plugin] : []),
       {
         id: "session-policy",
         init: () => ({
@@ -652,7 +655,7 @@ async function sessionFixture(
           },
         }),
       },
-      bridge.plugin,
+      ...(order === "policy-first" ? [bridge.plugin] : []),
       ...(oauth
         ? [
             jwt({
@@ -669,6 +672,7 @@ async function sessionFixture(
             }),
           ]
         : []),
+      ...(order === "provider-first" ? [bridge.plugin] : []),
       testUtils(),
     ],
     databaseHooks: {
@@ -690,6 +694,8 @@ async function sessionFixture(
           secondaryStorage: {
             get: async (key: string) => {
               state.cacheGets++;
+              if (state.indexUnavailable && key.startsWith("active-sessions-"))
+                throw new Error("secondary storage down");
               return cache.get(key) ?? null;
             },
             getAndDelete: (key: string) => {
@@ -706,7 +712,7 @@ async function sessionFixture(
               cache.set(key, value);
             },
             delete: async (key: string) => {
-              state.onDelete?.(key);
+              await state.onDelete?.(key);
               cache.delete(key);
             },
           },
@@ -715,6 +721,7 @@ async function sessionFixture(
       : {}),
   };
   await (await getMigrations(options)).runMigrations();
+  if (order === "bridge-first" && options.secondaryStorage) Object.freeze(options.secondaryStorage);
   const auth = betterAuth(options);
   const ctx = await auth.$context;
   const api = ctx.internalAdapter;
@@ -859,6 +866,146 @@ it("supports explicit credential cleanup and account deletion without OAuth tabl
   expect(state.ended).toHaveLength(107);
   expect(disabled).toEqual([owners.get(second), owners.get(first)]);
 });
+
+it("rejects an OAuth provider that already installed its own grant writes", async () => {
+  await expect(
+    sessionFixture({ secondary: false, preserve: false }, true, "provider-first")
+  ).rejects.toThrow("Register bridge.plugin before oauthProvider()");
+});
+
+it.each([
+  "missing",
+  "incomplete",
+  "unavailable",
+])("finds preserved sessions with a %s cache index", async (mode) => {
+  const { auth, ctx, api, state, first, cache, database, revoked, bridge } = await sessionFixture(
+    {
+      secondary: true,
+      preserve: true,
+    },
+    true
+  );
+  const headers = await ctx.test.getAuthHeaders({ userId: first });
+  const index = `active-sessions-${first}`;
+  const others: string[] = [];
+  for (let i = 0; i < 6; i++) others.push((await api.createSession(first)).token);
+  const references = JSON.parse(cache.get(index) ?? "[]");
+  expect(references).toHaveLength(7);
+  if (mode === "missing") cache.delete(index);
+  if (mode === "incomplete") cache.set(index, JSON.stringify(references.slice(0, 3)));
+  state.indexUnavailable = mode === "unavailable";
+  expect((await auth.api.revokeOtherSessions({ headers })).status).toBe(true);
+  expect(state.before.sort()).toEqual(others.sort());
+  expect(state.ended.sort()).toEqual(others);
+  expect(revoked).toHaveLength(1);
+  expect(others.some((token) => cache.has(token))).toBe(false);
+  const rows = await ctx.adapter.findMany<{ expiresAt: Date }>({ model: "session" });
+  expect(rows).toHaveLength(7);
+  expect(rows.filter((row) => row.expiresAt > new Date())).toHaveLength(1);
+  if (state.indexUnavailable) {
+    const jobs = () => database.prepare("SELECT id FROM antflySessionCleanup").all();
+    expect(jobs()).toHaveLength(1);
+    state.indexUnavailable = false;
+    await bridge.maintain();
+    expect(jobs()).toHaveLength(0);
+    expect(JSON.parse(cache.get(index) ?? "[]")).toHaveLength(1);
+  }
+  expect(await auth.api.getSession({ headers })).toBeTruthy();
+});
+
+it.each([
+  "single",
+  "owner",
+  "expire",
+])("captures raw %s adapter eviction inside runWithTransaction", async (operation) => {
+  const { api, ctx, first, state, cache, database, bridge, revoked } = await sessionFixture({
+    secondary: true,
+    preserve: true,
+  });
+  const tokens: string[] = [];
+  for (let i = 0; i < (operation === "single" ? 1 : 7); i++)
+    tokens.push((await api.createSession(first)).token);
+  const jobs = () => database.prepare("SELECT id FROM antflySessionCleanup").all();
+  const remove = async (cancel: boolean) =>
+    runWithTransaction(ctx.adapter, async () => {
+      const tx = await getCurrentAdapter(ctx.adapter);
+      const target = { model: "session", where: [{ field: "userId", value: first }] };
+      if (operation === "single") await tx.delete(target);
+      else if (operation === "owner") await tx.deleteMany(target);
+      else
+        await tx.updateMany({
+          model: "session",
+          where: [...target.where, { field: "expiresAt", operator: "gt", value: new Date() }],
+          update: { expiresAt: new Date() },
+        });
+      expect(tokens.every((token) => cache.has(token))).toBe(true);
+      if (cancel) throw new Error("cancel");
+    });
+  await expect(remove(true)).rejects.toThrow("cancel");
+  expect(jobs()).toHaveLength(0);
+  expect(revoked).toHaveLength(0);
+  state.onDelete = (key) => {
+    if (key === tokens[0]) throw new Error("cache unavailable");
+  };
+  await remove(false);
+  expect(jobs()).toHaveLength(1);
+  expect(tokens.filter((token) => cache.has(token))).toEqual([tokens[0]]);
+  state.onDelete = undefined;
+  await bridge.maintain();
+  expect(jobs()).toHaveLength(0);
+  expect(tokens.some((token) => cache.has(token))).toBe(false);
+  expect(cache.has(`active-sessions-${first}`)).toBe(false);
+  expect(revoked).toHaveLength(1);
+});
+
+it.each([
+  { action: "deleteUser", order: "policy-first" },
+  { action: "deleteUser", order: "bridge-first" },
+  { action: "deleteUserSessions", order: "policy-first" },
+] as const)("uses bounded cache eviction for $action with $order and index failures", async ({
+  action,
+  order,
+}) => {
+  const { api, ctx, first, state, cache, bridge, database } = await sessionFixture(
+    {
+      secondary: true,
+      preserve: false,
+    },
+    false,
+    order
+  );
+  let concurrent = 0,
+    peak = 0;
+  const keys: string[] = [];
+  const tokens: string[] = [];
+  for (let i = 0; i < 132; i++) tokens.push((await api.createSession(first)).token);
+  state.onDelete = async (key) => {
+    keys.push(key);
+    peak = Math.max(peak, ++concurrent);
+    await Promise.resolve();
+    concurrent--;
+  };
+  // First verify the healthy path with a populated index, including
+  // account deletion's own hooks. A second account exercises the outage.
+  await api[action](first);
+  expect(keys.sort()).toEqual([...tokens, `active-sessions-${first}`].sort());
+  expect(peak).toBe(64);
+  expect(state.ended).toHaveLength(tokens.length);
+  const other = await api.createUser(
+    { name: "other", email: "next@example.test", emailVerified: true },
+    { method: "admin" }
+  );
+  const session = await api.createSession(other.id);
+  state.indexUnavailable = true;
+  await api[action](other.id);
+  expect(cache.has(session.token)).toBe(false);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toHaveLength(1);
+  state.indexUnavailable = false;
+  await bridge.maintain();
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toHaveLength(0);
+  expect(cache.has(`active-sessions-${other.id}`)).toBe(false);
+  expect(await ctx.adapter.findMany({ model: "session" })).toHaveLength(0);
+}, 30000);
 
 it("continues committed hooks and account cleanup when an application callback fails", async () => {
   const { ctx, api, state, cache, first, disabled, owners } = await sessionFixture({

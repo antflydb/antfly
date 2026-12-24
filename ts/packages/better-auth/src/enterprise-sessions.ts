@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AuthContext } from "@better-auth/core";
 import {
   getCurrentAdapter,
@@ -38,6 +39,71 @@ type Selection = { id: string; token: string; userId: string; expiresAt: Date };
 const sessionBatch = 100;
 
 type Internal = AuthContext["internalAdapter"];
+
+// Better Auth 1.7 snapshots the active index before any account hooks, then
+// schedules one serial cache delete per entry. We have already enumerated
+// the keys and stage them in the same transaction. Suppress just that first
+// read, leaving application hooks and concurrent requests on the real cache.
+type Cache = NonNullable<AuthContext["secondaryStorage"]>;
+const accountRead = new AsyncLocalStorage<{ cache?: Cache; index: string }>();
+const installed = new WeakSet<Cache>();
+
+function installAccountCleanup(ctx: AuthContext) {
+  const cache = ctx.secondaryStorage;
+  if (!cache || installed.has(cache)) return;
+  const get = cache.get.bind(cache);
+  const scopedGet: Cache["get"] = (key) => {
+    const current = key.startsWith("active-sessions-") ? accountRead.getStore() : undefined;
+    if (current?.cache === cache && current.index === key) {
+      current.cache = undefined;
+      return null;
+    }
+    return get(key);
+  };
+  const plugins = ctx.options.plugins ?? [];
+  const index = plugins.findIndex((p) => p.id === "antfly-enterprise");
+  if (!plugins.slice(0, index).some((p) => p.init)) {
+    // Better Auth creates instance-local options before initializing plugins.
+    // Keep the supplied storage (including frozen class instances) untouched.
+    ctx.options.secondaryStorage = {
+      get: scopedGet,
+      set: (...args) => cache.set(...args),
+      delete: (key) => cache.delete(key),
+      increment: (key, ttl) => cache.increment(key, ttl),
+      getAndDelete: (key) => cache.getAndDelete(key),
+    };
+    return;
+  }
+  // Earlier initializers may have copied the options with the original
+  // storage reference already captured. Decorate it once across instances.
+  if (!Reflect.set(cache, "get", scopedGet)) {
+    throw new Error("Register bridge.plugin first when using read-only secondary storage");
+  }
+  installed.add(cache);
+}
+
+// Only the exact predicate constructed for an already enumerated logout
+// owns its eviction. Sharing a transaction or endpoint does not transfer it.
+type Predicate = Parameters<DBTransactionAdapter["deleteMany"]>[0]["where"];
+const selections = new WeakSet<Predicate>();
+export function ownsEviction(where: Predicate) {
+  return selections.has(where);
+}
+function selectedWhere(where: Predicate) {
+  selections.add(where);
+  return where;
+}
+
+async function cacheCandidates(ctx: AuthContext, userId: string) {
+  if (!ctx.secondaryStorage) return [];
+  try {
+    return await references(ctx.secondaryStorage, userId);
+  } catch {
+    // The index only supplements the authoritative live database rows.
+    ctx.logger.warn("Better Auth session index unavailable, using database sessions");
+    return [];
+  }
+}
 
 // Better Auth 1.7 keeps plugin and application hook chains private. Its bulk
 // operation vetoes the entire selection on the first false. Give each chain
@@ -92,12 +158,10 @@ async function logoutEvictions(ctx: AuthContext, target: Logout) {
   const { userId, tokens } = target;
   const removed = new Map<string, Set<string>>();
   const missing = userId === undefined ? new Set(tokens) : undefined;
-  let accountIndex: string[] | undefined;
   if (userId !== undefined) {
     // Snapshot before selecting live rows. An earlier failed eviction can
     // leave an index entry after its row has already been removed.
-    const candidates = tokens ?? (await references(cache, userId)).map((ref) => ref.token);
-    if (target.deletingUser) accountIndex = candidates;
+    const candidates = tokens ?? (await cacheCandidates(ctx, userId)).map((ref) => ref.token);
     removed.set(userId, new Set(candidates));
   }
   const failed = () => ctx.logger.error("Failed to evict committed Better Auth sessions");
@@ -105,13 +169,6 @@ async function logoutEvictions(ctx: AuthContext, target: Logout) {
     const jobs = await stageEvictions(ctx, tx, directory, removed);
     await queueAfterTransactionHook(
       async () => {
-        // Better Auth deletes the account's indexed keys before compacting
-        // the index. Only repeat work for keys it missed or failed to clear.
-        if (accountIndex && userId !== undefined) {
-          const remaining = new Set((await references(cache, userId)).map((ref) => ref.token));
-          const keys = removed.get(userId);
-          for (const token of accountIndex) if (!remaining.has(token)) keys?.delete(token);
-        }
         // A token-only retry has no owner in the database. Read just the
         // missing keys after commit to recover their active-session indexes.
         const orphaned = missing ? [...missing] : [];
@@ -190,20 +247,20 @@ async function logout(ctx: AuthContext, original: Internal, directory: string, t
       if (expired.length) {
         await tx.deleteMany({
           model: "session",
-          where: [
+          where: selectedWhere([
             { field: "id", operator: "in", value: expired },
             { field: "expiresAt", operator: "lte", value: now },
-          ],
+          ]),
         });
       }
       if (oauth && approved.size) await revokeGrants(tx, [...approved.values()].flat(), now);
       for (const [owner, selected] of approved) {
-        const where = [
+        const where = selectedWhere([
           live,
           { field: "userId", value: owner },
           { field: "id", operator: "in" as const, value: selected.map((s) => s.id) },
           { field: "token", operator: "in" as const, value: selected.map((s) => s.token) },
-        ];
+        ]);
         const count = preserve
           ? await tx.updateMany({ model: "session", where, update: { expiresAt: now } })
           : await tx.deleteMany({ model: "session", where });
@@ -219,15 +276,19 @@ async function logout(ctx: AuthContext, original: Internal, directory: string, t
       // before Better Auth performs its account and user hook chains.
       await tx.deleteMany({
         model: "session",
-        where: [
+        where: selectedWhere([
           { field: "userId", value: userId },
           { field: "expiresAt", operator: "lte", value: now },
-        ],
+        ]),
       });
       const storage = await getCurrentDBAdapterAsyncLocalStorage();
       const scope = storage.getStore();
       if (!scope?.isTransactionActive) throw new Error("User deletion requires a transaction");
-      await storage.run({ ...scope, pendingHooks }, () => original.deleteUser(userId));
+      await storage.run({ ...scope, pendingHooks }, () =>
+        accountRead.run({ cache, index: `active-sessions-${userId}` }, () =>
+          original.deleteUser(userId)
+        )
+      );
     }
     // Isolate each callback even when logout joins an ambient transaction.
     // A failing application callback must not skip another session's hooks,
@@ -252,6 +313,7 @@ async function logout(ctx: AuthContext, original: Internal, directory: string, t
 // including direct admin calls that never run endpoint middleware.
 export function installSessionLogout(ctx: AuthContext, directory: string) {
   installProviderPlanning(ctx);
+  installAccountCleanup(ctx);
   const initial = ctx.internalAdapter;
   Object.defineProperty(ctx, "internalAdapter", {
     configurable: true,
@@ -277,23 +339,20 @@ export function installSessionLogout(ctx: AuthContext, directory: string) {
 }
 
 export function otherSessionLogout(context: AuthContext) {
-  const { adapter, secondaryStorage, options } = context;
+  const { adapter } = context;
   let owner: string | undefined;
   // The database-backed listSessions can stop at the adapter's
-  // first 100 rows. In preserved mode use the active index as candidates.
+  // first 100 rows. Page live rows even when audit history is preserved.
   // The transactional lookup checks owner and liveness in batches without
   // a serial secondary-storage round trip per token.
   async function listSessions(userId: string) {
     owner = userId;
     // Include cached orphans from an interrupted cleanup, even if the
-    // database rows were physically removed. Cache misses still fall back
-    // to the database unless Better Auth preserves expired rows.
-    const refs = secondaryStorage ? await references(secondaryStorage, userId) : [];
-    const sessions: { token: string; expiresAt: Date }[] = refs.map(({ token, expiresAt }) => ({
-      token,
-      expiresAt: new Date(expiresAt),
-    }));
-    if (secondaryStorage && options.session?.preserveSessionInDatabase) return sessions;
+    // database rows were physically removed.
+    const refs = await cacheCandidates(context, userId);
+    const sessions = new Map<string, { token: string; expiresAt: Date }>();
+    for (const { token, expiresAt } of refs)
+      sessions.set(token, { token, expiresAt: new Date(expiresAt) });
     const current = await getCurrentAdapter(adapter);
     const now = new Date();
     type Session = { id: string; token: string; expiresAt: Date };
@@ -310,8 +369,9 @@ export function otherSessionLogout(context: AuthContext) {
         limit: 256,
         sortBy: { field: "id", direction: "asc" },
       });
-      sessions.push(...page);
-      if (page.length < 256) return sessions;
+      // Let live database records override stale cached expiry values.
+      for (const row of page) sessions.set(row.token, row);
+      if (page.length < 256) return [...sessions.values()];
       after = page[page.length - 1]?.id;
     }
   }

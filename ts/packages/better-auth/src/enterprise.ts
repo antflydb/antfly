@@ -32,7 +32,7 @@ import {
   retryEvictions,
   stageEvictions,
 } from "./enterprise-evictions.js";
-import { installSessionLogout, otherSessionLogout } from "./enterprise-sessions.js";
+import { installSessionLogout, otherSessionLogout, ownsEviction } from "./enterprise-sessions.js";
 
 type Source = "scim" | "sso" | "revoke";
 type Roles = Readonly<Record<string, readonly string[]>>;
@@ -577,10 +577,6 @@ export function antflyEnterprise(options: EnterpriseOptions) {
     };
     type Run = <T>(work: (tx: DBTransactionAdapter, attempt: Attempt) => Promise<T>) => Promise<T>;
 
-    function standalone(attempt: Attempt) {
-      return !attempt.hooks && !deliveries(tryGetCurrentAuthEndpointContext()?.context);
-    }
-
     function evict(attempt: Attempt, user: string, token: string) {
       attempt.evictions ??= new Map();
       addEviction(attempt.evictions, user, token);
@@ -627,7 +623,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       function mutateMany(input: Bulk, expiresAt?: Date) {
         return run(async (tx, attempt) => {
           // Removing already-expired physical rows is housekeeping only.
-          if (
+          const expiredOnly =
             !expiresAt &&
             input.model === "session" &&
             input.where.every((f) => f.connector !== "OR") &&
@@ -637,15 +633,10 @@ export function antflyEnterprise(options: EnterpriseOptions) {
                 f.operator === "lte" &&
                 f.value instanceof Date &&
                 f.value.getTime() <= Date.now()
-            )
-          ) {
-            return tx.deleteMany(input);
-          }
+            );
+          const capture = cache && input.model === "session" && !ownsEviction(input.where);
+          if (expiredOnly && !capture) return tx.deleteMany(input);
           const { users } = attempt;
-          // Bare adapter calls have neither an endpoint after hook nor a
-          // transaction callback queue. Capture the exact deleted rows so
-          // delivery cannot get ahead of Better Auth's later cache cleanup.
-          const bare = cache && standalone(attempt);
           const apply = (where: Bulk["where"]) =>
             expiresAt
               ? tx.updateMany({ model: "session", where, update: { expiresAt } })
@@ -660,7 +651,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           );
           if (
             input.model === "session" &&
-            !bare &&
+            !capture &&
             typeof owner?.value === "string" &&
             input.where.every((f) => f.connector !== "OR")
           ) {
@@ -672,7 +663,6 @@ export function antflyEnterprise(options: EnterpriseOptions) {
           // Better Auth's token-based deleteSessions does not maintain the
           // per-user index. Collect the tokens alongside the owner IDs in
           // the same query, including for multi-user transactions.
-          const capture = cache && input.model === "session";
           // Guard the selected IDs against concurrent changes. Use keyset
           // pagination for preserved rows: the new expiry may still satisfy
           // Better Auth's earlier live-session cutoff.
@@ -702,7 +692,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             count += affected;
             if (input.model === "user") {
               for (const row of rows) await changed(tx, users, row.id, true);
-            } else {
+            } else if (!expiredOnly) {
               for (const user of new Set(rows.map((r) => r.userId)))
                 await changed(tx, users, user, false);
             }
@@ -722,8 +712,7 @@ export function antflyEnterprise(options: EnterpriseOptions) {
             );
             if (!deleted) return;
             const user = input.model === "user";
-            if (!user && cache && standalone(attempt))
-              evict(attempt, deleted.userId, deleted.token);
+            if (!user && cache) evict(attempt, deleted.userId, deleted.token);
             await changed(tx, attempt.users, user ? deleted.id : deleted.userId, user);
           });
         },
