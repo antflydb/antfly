@@ -117,7 +117,7 @@ def test_fold_profile_keeps_worker_cpu_separate():
     assert worst["exact"]["max_worker_us"] == 12000
 
 
-def statement_attempts(lines, duration_ms):
+def statement_attempts(lines, duration_ms, *, by_fold=None):
     # A terminal error is logged after the inner cleanup defers. Keep the
     # phase timestamps together by attempt, even when readers interleave.
     active = {}
@@ -135,12 +135,12 @@ def statement_attempts(lines, duration_ms):
                 if not attempt or "execute" not in attempt or "executed" in attempt:
                     continue
                 # A declined probe can be followed by multiple exact runs.
-                # Count all work, including partial probes, on this attempt.
+                # Count observed calls, including partial probes, on this attempt.
                 stats = folds.setdefault(ident, Counter())
                 stats["calls"] += 1
                 stats["exact_calls"] += row["exact"]
                 stats["wall_us"] += row["wall_us"]
-                stats["cpu_us"] += row["cpu_us"]
+                stats["observed_worker_cpu_us"] += row["cpu_us"]
                 stats["unmeasured"] += row["shards"] - row["measured"]
             continue
         match = pattern.fullmatch(line.rstrip("\r\n"))
@@ -163,19 +163,33 @@ def statement_attempts(lines, duration_ms):
             # Preserve the paired decomposition of the slowest successful
             # statement. Independent phase maxima may come from other reads.
             total = elapsed - attempt["acquire"]
+            sample = {
+                "total": total,
+                "acquisition": attempt["pinned"] - attempt["acquire"],
+                "handoff": attempt["execute"] - attempt["pinned"],
+                "execution": attempt["executed"] - attempt["execute"],
+                "post_execution": attempt["release"] - attempt["executed"],
+                "cleanup": elapsed - attempt["release"],
+            }
+            kind = "unobserved"
+            if stats:
+                if stats["unmeasured"]:
+                    del stats["observed_worker_cpu_us"]
+                sample["folds"] = dict(stats)
+                # These calls may decline. Only the response names the final route.
+                if not stats["exact_calls"]:
+                    kind = "temporal_only"
+                elif stats["exact_calls"] == stats["calls"]:
+                    kind = "exact_only"
+                else:
+                    kind = "mixed"
+            if by_fold is not None:
+                group = by_fold.setdefault(kind, {"count": 0})
+                group["count"] += 1
+                if "slowest" not in group or total > group["slowest"]["total"]:
+                    group["slowest"] = sample
             if not slowest or total > slowest["total"]:
-                slowest = {
-                    "total": total,
-                    "acquisition": attempt["pinned"] - attempt["acquire"],
-                    "handoff": attempt["execute"] - attempt["pinned"],
-                    "execution": attempt["executed"] - attempt["execute"],
-                    "post_execution": attempt["release"] - attempt["executed"],
-                    "cleanup": elapsed - attempt["release"],
-                }
-                if stats:
-                    if stats["unmeasured"]:
-                        del stats["cpu_us"]
-                    slowest["folds"] = dict(stats)
+                slowest = sample
         elif phase == "acquire":
             if ident in active:
                 active[ident] = None
@@ -257,10 +271,16 @@ def test_slowest_statement_pairs_its_own_folds_and_rejects_partial_cpu():
             for i in (2, 1)
             for t, name in enumerate(("executed", "release", "released"), 20 // i)
         )
-        _, slowest = statement_attempts(lines, 30)
+        paths = {}
+        _, slowest = statement_attempts(lines, 30, by_fold=paths)
+        assert paths["mixed"] == {"count": 1, "slowest": slowest}
+        assert paths["temporal_only"]["slowest"]["total"] == 12
+        assert (
+            paths["temporal_only"]["slowest"]["folds"]["observed_worker_cpu_us"] == 1800
+        )
         expected = dict(calls=2, exact_calls=1, wall_us=2400, unmeasured=2 - measured)
         if measured == 2:
-            expected["cpu_us"] = 3600
+            expected["observed_worker_cpu_us"] = 3600
         assert slowest["folds"] == expected
 
 
@@ -284,11 +304,13 @@ def read_profiles(path, start, end, duration_ms):
         bins, worst[name] = parser(lines(), trace_duration_ms=duration_ms)
         profiles.update({f"{name}_{k}": v for k, v in bins.items()})
     profiles.update(statement_phase_bins(lines(), trace_duration_ms=duration_ms))
-    failed, completed = statement_attempts(lines(), duration_ms)
+    paths = {}
+    failed, completed = statement_attempts(lines(), duration_ms, by_fold=paths)
     return {
         "slowest": worst,
         "failed_attempts_ms": failed,
         "slowest_completed_ms": completed,
+        "completed_by_observed_fold_attempts": paths,
         "alignment_repins": alignment_counts(lines()),
         "milliseconds": {
             k: dict(
@@ -393,10 +415,12 @@ def test_comparison_preserves_only_known_categories(body, expected):
     assert failure_category(response) == expected
 
 
-def measured_write(write, ids, shift, receipts):
+def measured_write(write, ids, shift, receipts, *, origin=None):
     """Submit once, preserving the first response even if confirmation fails."""
     before = time.monotonic_ns()
     receipt = dict(batch=shift, rows=len(ids))
+    if origin is not None:
+        receipt["start_ns"] = before - origin
 
     def acknowledged(status):
         receipt.update(status=status, ack_ns=time.monotonic_ns() - before)
@@ -420,6 +444,39 @@ def measured_write(write, ids, shift, receipts):
     assert "ack_ns" in receipt
     receipt["confirmed_ns"] = time.monotonic_ns() - before
     return None
+
+
+def overlapping_writes(receipts, start, end):
+    """Intersect client intervals, including time spent confirming a pending write."""
+    overlaps = []
+    for receipt in receipts:
+        if "confirmed_ns" not in receipt:
+            continue
+        before = receipt["start_ns"]
+        finish = before + receipt["confirmed_ns"]
+        overlap = min(end, finish) - max(start, before)
+        if overlap > 0:
+            overlaps.append(dict(batch=receipt["batch"], overlap_ns=overlap))
+    return overlaps
+
+
+def test_writer_intervals_share_reader_origin_and_exclude_boundary_touches(monkeypatch):
+    ticks = iter((110, 120, 140))
+    monkeypatch.setattr(time, "monotonic_ns", lambda: next(ticks))
+    receipts = []
+    measured_write(
+        lambda ids, shift, ack: ack("committed_pending"),
+        range(24),
+        1,
+        receipts,
+        origin=100,
+    )
+    assert receipts[0]["start_ns"] == 10
+    assert receipts[0]["ack_ns"] == 10
+    receipts.append(dict(batch=2, start_ns=40, ack_ns=1))
+    assert overlapping_writes(receipts, 25, 45) == [dict(batch=1, overlap_ns=15)]
+    assert not overlapping_writes(receipts, 0, 10)
+    assert not overlapping_writes(receipts, 40, 50)
 
 
 @pytest.mark.parametrize("pending", [False, True])
@@ -801,7 +858,9 @@ def test_hourly_comparison(stateful_api):
             writer_start = time.monotonic_ns()
             for i in range(rounds):
                 count = 120 if i % 2 else 24
-                stopped = measured_write(write, range(count), i + 1, receipts)
+                stopped = measured_write(
+                    write, range(count), i + 1, receipts, origin=clock[0]
+                )
                 if stopped:
                     break
                 batches[(receipts[-1]["confirmed_ns"] + 999999) // 1000000] += 1
@@ -923,6 +982,9 @@ def test_hourly_comparison(stateful_api):
                 start_ms=(started - clock[0]) // 1000000,
                 elapsed_ms=(finished - started + 999999) // 1000000,
                 overlap=overlapping_waits(data_path, offset, end_offset),
+                confirmed_writes=overlapping_writes(
+                    receipts, started - clock[0], finished - clock[0]
+                ),
             )
             for index, windows in enumerate(failed_windows)
             for started, finished, status, offset, end_offset in windows

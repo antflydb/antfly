@@ -14,7 +14,7 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | 1530 passed 3,416 optimized reads across 1,200 replacements. Upstream returned seven mixed histograms in 1492. | Repeat under replacement and revocation on both branches. |
-| No avoidable search failures | 1521 had zero public failures. 1502 returned a 504 and 1519 a QuePaxa 503. | Attribute both failures and repeat on an isolated host. |
+| No avoidable search failures | 1521 had zero public failures. 1502 returned a 504, 1519 a QuePaxa 503 and 1545 four admission failures. | Attribute these failures and repeat on an isolated host. |
 | Bounded readers with writer progress | 1521 retired 1,224 decisions and overlapped up to 11 commits with one scan. Peak combined RSS 2.32 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
@@ -1061,6 +1061,57 @@ and cannot be attributed to a specific wait from these runs.
   and exact fallback on that attempt. Missing worker samples suppress
   the CPU total. This measures local fold workers, excluding coordinator
   CPU and remote server CPU. Preserve untraced controls for timing.
+
+**Paired diagnostic at ff5d01b51d.** Run 1541 built the server with
+`zig build antfly --release=fast -Dstatement-terminal-trace=true -Dstatement-timeline=migrate -Dstrip=true -j1`.
+Use the 1530 fixture below with `ANTFLY_STATEMENT_PHASES=1`. Inspect
+`read_phases.completed_by_observed_fold_attempts`. These are observed
+calls, including declines. The HTTP response determines the final route.
+A statement is timed from acquisition to release. Client maxima also
+include transport and request work outside that span.
+
+| Run | Rows | Correct reads | Attempts on slowest statement of each kind | Total ms | Admission ms | Fold wall ms | Observed worker CPU ms |
+|---|---:|---:|---|---:|---:|---:|---:|
+| 1542 | 12k | 314 | Temporal | 288 | 222 | 28 | 1 |
+| 1542 | 12k | 314 | Exact | 304 | 225 | 42 | 21 |
+| 1543 | 120k | 3,398 | Temporal | 1,455 | 1,384 | 38 | 4 |
+| 1543 | 120k | 3,398 | Exact | 1,275 | 1,002 | 239 | 212 |
+| 1544 | 120k | 3,861 | Temporal | 5,440 | 687 | 4,727 | 65 |
+| 1544 | 120k | 3,861 | Exact | 5,852 | 686 | 4,890 | 272 |
+
+Read counts are per run. All three failed the compiler-overlap gate.
+The two full workloads each confirmed 1,200 replacement batches.
+Run 1543's longest acquisition included 652 ms of alignment sleep
+and 457 ms of fencing. Run 1544's longest exact fold had all 16 CPU
+samples and 3,838 ms from wave dispatch to the last worker start.
+This interval includes possible inline execution of earlier slots.
+The maximum worker duration was also 3,838 ms. Those intervals can
+overlap. The observed CPU does not explain the long wall time.
+Distinguish dispatch, inline work, blocking and host scheduling before
+changing concurrency or decreasing the 100 ms idle close interval.
+No historical Debug sample is attributed to these causes.
+
+- [ ] **Availability failure, 1545.** Four readers began at
+  129,046–129,052 ms and all exhausted admission in 5,002–5,009 ms
+  without reaching pinned execution. Three normal reads returned 504
+  and one forced scan returned 503. The slowest admission made three
+  attempts and spent 2,874 ms in the route phase and 868 ms fencing.
+  All 1,200 writes confirmed. Batch 766 took 5,301 ms. That build did
+  not capture its start offset, so overlap is unverified. Of 3,933 reads
+  3,929 succeeded. Host load peaked at 22.18 and 45 samples saw a Zig
+  compiler. This remains a failure even if a quiet run succeeds.
+  The harness now records write offsets against the reader clock and
+  intersects failed reads with confirmed writes, including confirmation
+  time. Check admission progress under scheduler and storage contention
+  without stretching deadlines or masking responses with retries.
+
+- [x] Run 1546 validated the write offsets and per-attempt timings.
+  All 4,006 responses passed with 1,200 confirmed batches. Maximum
+  observed exact fold wall time was 1,141 ms with 330 ms of worker
+  CPU. This run failed the timing gate at 49 compiler samples. Run
+  1547 waited 30 minutes without finding two consecutive minutes at
+  load ≤7 and zero observed Zig processes. No workload ran in 1547.
+  Keep the availability and isolated comparison gates open.
 
 - [x] Run 1532 passed 78 ranked and boundary checks with no leaks. The
   RPC fixture declines a temporal probe on one pinned owner, observes
