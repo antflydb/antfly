@@ -13194,6 +13194,10 @@ resume=("${rotate[@]}" --plan "$plan" --expect-plan-sha256 "$approved_digest")
 After interruption, inspect again with the original plan. The command
 checks both envelopes before each write, authenticates already replaced
 envelopes with the successor and checks explicit rejection of the old key.
+The same native checks used by data voters authenticate each store's
+`wal.protection` and current `wal/index` against its owner and exact
+envelope before proceeding. Metadata voters require logged storage in
+both directories. The command verifies the controls again after rewrap.
 The payload generation digest detects filesystem changes across calls.
 It does not authenticate payload contents. Keep the voter stopped until
 both roles have advanced. Reconcile retained dependencies separately and

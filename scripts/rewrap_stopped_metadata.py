@@ -27,6 +27,8 @@ import subprocess
 from recovery.authority import pin_executable, pin_file, read_bytes
 from recovery.envelope_rotation import (
     InvalidRotation,
+    authenticate_controls,
+    storage_controls,
     read_ring,
     require,
     rewrap,
@@ -128,6 +130,10 @@ def reconcile(args, root, fd):
             and before.keys() == paths.keys(),
             "changed metadata plan",
         )
+    controls = {
+        role: storage_controls(envelope.parent, pins, require_logged=True)
+        for role, envelope in paths.items()
+    }
     entries = {}
     pending = []
 
@@ -138,6 +144,7 @@ def reconcile(args, root, fd):
         current, successor = getattr(args, role)
         old, new = rings[role]
         if changed or (before and before[role]["sha256"] != digest):
+            ring = successor
             row = verified_successor(
                 binary,
                 envelope.parent,
@@ -149,10 +156,14 @@ def reconcile(args, root, fd):
                 before[role],
             )
         else:
+            ring = current
             row = verify(binary, envelope.parent, target.owner, current, (old["id"],))
             require(not before or row == before[role], "changed predecessor receipt")
             pending.append(target)
         require(row["sha256"] == digest, "receipt differs from disk")
+        authenticate_controls(
+            binary, envelope.parent, target.owner, ring, digest, controls[role]
+        )
         entries[role] = row
 
     for target in targets:

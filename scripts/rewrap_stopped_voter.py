@@ -30,6 +30,8 @@ from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
 from recovery.envelope_rotation import (
     InvalidRotation,
+    authenticate_controls,
+    storage_controls,
     read_ring,
     require,
     verify,
@@ -44,8 +46,6 @@ from recovery.evidence import (
     validate_data_root,
 )
 from recovery.generations import current_generations, recovery_generation
-from recovery.index_controls import WAL_RECEIPTS
-from recovery.native import verify_directory_control
 from recovery.retained_inventory import (
     directory_envelope_members,
     inventory,
@@ -210,42 +210,6 @@ def targets(
     return selected
 
 
-def storage_controls(path, pins):
-    # The authenticated mode is invariant under rewrap. A missing index can
-    # select the UNLOGGED verifier but cannot establish the mode on its own.
-    wal = path / "wal"
-    try:
-        info = wal.lstat()
-    except FileNotFoundError:
-        pins[wal] = None
-        logged = False
-    else:
-        require(stat.S_ISDIR(info.st_mode), "invalid WAL directory")
-        pins[wal] = file_generation(info)
-        with os.scandir(wal) as entries:
-            logged = next(entries, None) is not None
-    if not logged:
-        require(path.name != "api-transaction-sessions", "missing session WAL")
-        pins[path / "wal.log"] = None
-    marker = "wal_protection" if logged else "unlogged_protection"
-    controls = {marker: path / "wal.protection"}
-    if logged:
-        current = wal / "index"
-        try:
-            pins[current] = recovery_generation(current)[1]
-        except FileNotFoundError:
-            raise InvalidRotation("unexpected WAL without current index") from None
-        require(
-            pins[current][2] == WAL_RECEIPTS["wal_current"][1],
-            "invalid current WAL control",
-        )
-        controls["wal_current"] = current
-    return {
-        kind: (source, pin_inventory_file(source, pins[source], {})[1])
-        for kind, source in controls.items()
-    }
-
-
 def primary_inventory(args, root, selected, entries, snapshots, controls, retained):
     """Export rotated stores and their pinned history with separate recovery profiles."""
     indexes = ReplicaIndexes.for_keyring(
@@ -370,11 +334,12 @@ def reconcile(args, root, fd):
     for group in args.group:
         marker = root / f"group-{group}" / "table-directory-key.enrolled"
         pins[marker] = recovery_generation(marker)[1]
-    for path in selected:
-        marker = path / "wal.protection"
-        pins[marker] = recovery_generation(marker)[1]
-        require(pins[marker][2] == 64, "missing active WAL enrollment")
-    controls = {path: storage_controls(path, pins) for path in selected}
+    controls = {
+        path: storage_controls(
+            path, pins, require_logged=path.name == "api-transaction-sessions"
+        )
+        for path in selected
+    }
     # The marker is stable across envelope replacement and WAL advancement.
     # Pin its authenticated mode across separate bounded invocations.
     storage_modes = {}
@@ -456,19 +421,6 @@ def reconcile(args, root, fd):
     pending = []
     identities = set()
 
-    def authenticate_controls(path, ring, envelope_digest):
-        for kind, (source, digest) in controls[path].items():
-            verify_directory_control(
-                args.antfly,
-                source,
-                path / "directory.key",
-                selected[path],
-                ring,
-                kind,
-                digest,
-                envelope_digest,
-            )
-
     check()
     for name, path in paths.items():
         envelope = path / "directory.key"
@@ -493,7 +445,9 @@ def reconcile(args, root, fd):
                 before[name],
             )
             ring = args.successor
-        authenticate_controls(path, ring, physical_digest)
+        authenticate_controls(
+            args.antfly, path, selected[path], ring, physical_digest, controls[path]
+        )
         require(row["sha256"] == physical_digest, "directory receipt differs from disk")
         require(row["store_id"] not in identities, "duplicate voter store")
         identities.add(row["store_id"])
@@ -544,7 +498,14 @@ def reconcile(args, root, fd):
         )
         _, physical_digest = pin_inventory_file(envelope, pins[envelope], {})
         require(row["sha256"] == physical_digest, "directory receipt differs from disk")
-        authenticate_controls(path, args.successor, physical_digest)
+        authenticate_controls(
+            args.antfly,
+            path,
+            selected[path],
+            args.successor,
+            physical_digest,
+            controls[path],
+        )
         entries[name] = row
     remaining = pending[args.max_envelopes :]
     if snapshots is not None:

@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -24,7 +25,10 @@ import subprocess
 
 from .authority import read_bytes
 from .drills import verify_denial_diagnostic
-from .evidence import file_generation, unique_fields
+from .evidence import file_generation, unique_fields, pin_inventory_file
+from .generations import recovery_generation
+from .index_controls import WAL_RECEIPTS
+from .native import verify_directory_control
 from .key_dependency import EnvelopeDependency, valid_name
 
 
@@ -141,3 +145,56 @@ def rewrap(binary, path, owner, current, successor):
         timeout=60,
         check=True,
     )
+
+
+def storage_controls(path, pins, *, require_logged=False):
+    marker_path = path / "wal.protection"
+    pins[marker_path] = recovery_generation(marker_path)[1]
+    require(pins[marker_path][2] == 64, "missing active WAL enrollment")
+    # The authenticated mode is invariant under rewrap. A missing index can
+    # select the UNLOGGED verifier but cannot establish the mode on its own.
+    wal = path / "wal"
+    try:
+        info = wal.lstat()
+    except FileNotFoundError:
+        pins[wal] = None
+        logged = False
+    else:
+        require(stat.S_ISDIR(info.st_mode), "invalid WAL directory")
+        pins[wal] = file_generation(info)
+        with os.scandir(wal) as entries:
+            logged = next(entries, None) is not None
+    if not logged:
+        require(not require_logged, "missing required WAL")
+        pins[path / "wal.log"] = None
+    marker = "wal_protection" if logged else "unlogged_protection"
+    controls = {marker: path / "wal.protection"}
+    if logged:
+        current = wal / "index"
+        try:
+            pins[current] = recovery_generation(current)[1]
+        except FileNotFoundError:
+            raise InvalidRotation("unexpected WAL without current index") from None
+        require(
+            pins[current][2] == WAL_RECEIPTS["wal_current"][1],
+            "invalid current WAL control",
+        )
+        controls["wal_current"] = current
+    return {
+        kind: (source, pin_inventory_file(source, pins[source], {})[1])
+        for kind, source in controls.items()
+    }
+
+
+def authenticate_controls(binary, path, owner, ring, envelope_digest, controls):
+    for kind, (source, digest) in controls.items():
+        verify_directory_control(
+            binary,
+            source,
+            path / "directory.key",
+            owner,
+            ring,
+            kind,
+            digest,
+            envelope_digest,
+        )

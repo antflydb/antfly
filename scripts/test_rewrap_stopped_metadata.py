@@ -40,6 +40,9 @@ def voter(tmp_path, monkeypatch):
         directory.mkdir(parents=True)
         (directory / "directory.key").write_bytes(target.role.encode())
         (directory / "payload").write_bytes(b"data")
+        (directory / "wal.protection").write_bytes(bytes(64))
+        (directory / "wal").mkdir()
+        (directory / "wal/index").write_bytes(bytes(68))
         command.append("--" + target.role)
         for j in (0, 1):
             name = f"{target.role}-{j}"
@@ -58,6 +61,13 @@ def voter(tmp_path, monkeypatch):
             sha256=hashlib.sha256((path / "directory.key").read_bytes()).hexdigest(),
         )
 
+    def manifest(binary, source, envelope, owner, ring, kind, digest, envelope_digest):
+        assert ring.name == envelope.read_text() + "-0"
+        assert kind in ("wal_protection", "wal_current")
+        assert digest == hashlib.sha256(source.read_bytes()).hexdigest()
+        assert envelope_digest == hashlib.sha256(envelope.read_bytes()).hexdigest()
+
+    monkeypatch.setattr("recovery.envelope_rotation.verify_directory_control", manifest)
     monkeypatch.setattr(rotate, "verify", verify)
     writes = []
     monkeypatch.setattr(rotate, "rewrap", lambda *args: writes.append(args))
@@ -388,3 +398,31 @@ def test_manifest_needs_independent_cold_receipts_for_each_predecessor(
     cold["local_read"] = False
     recovery["sha256"] = save("cold", dict(version=1, voters=[cold]))
     assert check()["status"] == evidence.UNVERIFIED
+
+
+@pytest.mark.parametrize("control", ["wal.protection", "wal/index"])
+@pytest.mark.parametrize("fault", ["missing", "short", "unauthenticated"])
+def test_both_metadata_controls_required_before_any_write(
+    voter, monkeypatch, control, fault
+):
+    root, command, approved = voter
+    path = root / "metadata/metadata-apply-store" / control
+    if fault == "missing":
+        path.unlink()
+    elif fault == "short":
+        path.write_bytes(b"short")
+    else:
+        from recovery import envelope_rotation
+
+        original = envelope_rotation.verify_directory_control
+
+        def reject(binary, source, *args):
+            if source == path:
+                raise ValueError("unauthenticated control")
+            original(binary, source, *args)
+
+        monkeypatch.setattr(envelope_rotation, "verify_directory_control", reject)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        rotate.run(command)
+    with pytest.raises(ValueError):
+        rotate.run([*approved, "--advance"])
