@@ -589,6 +589,13 @@ class ArchiveRecovery:
 
             confirm()
             evidence = self.restore(archive, confirm)
+            # Cleanup can take longer than a keyring rotation on a large
+            # restore. Drop only the two disposable files checked above.
+            disposable = (archive, archive.parent / "recovered.aflite")
+            external = [pin for pin in self.observed if pin[0] not in disposable]
+        remaining_seconds(self.args.deadline)
+        if not current_generations(external):
+            raise VerificationError("recovery inputs changed during scratch cleanup")
         remaining_seconds(self.args.deadline)
         return {**report, **evidence}
 

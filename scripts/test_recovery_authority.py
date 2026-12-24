@@ -523,3 +523,46 @@ def test_cli_mount_is_stable_across_recovery_commands(tmp_path, monkeypatch, fau
     with pytest.raises(drills.VerificationError, match="executable changed"):
         cli("backup", "verify")
     assert len(calls) == (1 if fault == "during" else 0)
+
+
+@pytest.mark.parametrize("changed", ["archive", "destination", "antfly", "late"])
+def test_provider_cleanup_rechecks_external_inputs(tmp_path, monkeypatch, changed):
+    from contextlib import contextmanager
+
+    for name in ("archive", "destination", "antfly", "late"):
+        (tmp_path / name).touch()
+    recovery = drills.ArchiveRecovery(
+        SimpleNamespace(
+            antfly=tmp_path / "antfly",
+            archive_size=1,
+            timeout_seconds=30,
+            archive_sha256="01" * 32,
+            document_sha256="02" * 32,
+            archive_keyring=tmp_path / "archive",
+            file_keyring=tmp_path / "destination",
+            scratch_dir=tmp_path,
+        ),
+        managed=False,
+    )
+    temporary = drills.tempfile.TemporaryDirectory
+
+    @contextmanager
+    def cleanup(**kwargs):
+        with temporary(**kwargs) as directory:
+            yield directory
+        replacement = tmp_path / "replacement"
+        replacement.touch()
+        replacement.replace(tmp_path / changed)
+
+    def fetch(path):
+        path.write_bytes(b"x")
+        return {}
+
+    def restore(args, work, archive, source, target, observed):
+        observed.append(drills.recovery_generation(tmp_path / "late"))
+        return {}
+
+    monkeypatch.setattr(drills.tempfile, "TemporaryDirectory", cleanup)
+    monkeypatch.setattr(drills, "restore_lite_archive", restore)
+    with pytest.raises(drills.VerificationError, match="during scratch cleanup"):
+        recovery.restore_download("test-", fetch, lambda report: None)
