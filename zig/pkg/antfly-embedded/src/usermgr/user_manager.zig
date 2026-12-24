@@ -615,7 +615,7 @@ pub const UserManager = struct {
         }
     }
 
-    pub fn watchMapped(self: *UserManager, revision: u64, username: []const u8, roles: []const []const u8) !*MappedWatch {
+    fn watchMapped(self: *UserManager, revision: u64, username: []const u8, roles: []const []const u8) !*MappedWatch {
         const watch = try self.alloc.create(MappedWatch);
         errdefer self.alloc.destroy(watch);
         const names = try self.alloc.alloc([]const u8, roles.len + 1);
@@ -625,7 +625,7 @@ pub const UserManager = struct {
         self.watch_mutex.lockUncancelable(io);
         defer self.watch_mutex.unlock(io);
         // Close the race between resolving the graph and subscribing.
-        if (self.mapped_revision.load(.monotonic) != revision) return error.StaleAuthorization;
+        if (self.mapped_revision.load(.monotonic) != revision) return error.MappedPolicyChanged;
         var registered: usize = 0;
         errdefer self.unwatch(names[0..registered]);
         for (names, 0..) |*slot, i| {
@@ -975,9 +975,13 @@ pub const UserManager = struct {
         }
     };
 
-    pub fn acquireMappedPolicy(self: *UserManager, username: []const u8, roots: []const []const u8) !*MappedPolicy {
+    fn acquireMappedPolicy(self: *UserManager, username: []const u8, roots: []const []const u8) !*MappedPolicy {
         var lease = try self.acquireSnapshotLease();
         defer lease.release();
+        return self.acquireMappedPolicyLocked(username, roots);
+    }
+
+    fn acquireMappedPolicyLocked(self: *UserManager, username: []const u8, roots: []const []const u8) !*MappedPolicy {
         if (self.users.contains(username)) return error.Unauthorized;
         for (roots) |root| {
             if (!MappedPolicy.roleName(root) or self.users.contains(root)) return error.Unauthorized;
@@ -988,6 +992,41 @@ pub const UserManager = struct {
         std.debug.assert(graph.revision == revision);
         _ = graph.refs.fetchAdd(1, .monotonic);
         return graph;
+    }
+
+    pub const WatchedPolicy = struct {
+        graph: *MappedPolicy,
+        policy: MappedPolicy.Resolution,
+        watch: *MappedWatch,
+    };
+
+    /// Resolve against an immutable snapshot without holding up writers. The
+    /// caller keeps the graph until it has cloned the borrowed policy, and
+    /// transfers the watch to the admitted identity.
+    pub fn acquireWatchedPolicy(self: *UserManager, scratch: Allocator, username: []const u8, roots: []const []const u8) !WatchedPolicy {
+        return self.resolveAndWatchOwned(scratch, username, roots, try self.acquireMappedPolicy(username, roots));
+    }
+
+    fn resolveAndWatchOwned(self: *UserManager, scratch: Allocator, username: []const u8, roots: []const []const u8, snapshot: *MappedPolicy) !WatchedPolicy {
+        var graph = snapshot;
+        errdefer graph.release();
+        var policy = try graph.resolve(scratch, roots);
+        const watch = self.watchMapped(graph.revision, username, policy.roles) catch |err| switch (err) {
+            error.MappedPolicyChanged => retry: {
+                // A local write raced subscription. Resolve once under the
+                // writer lock, always taking mutation_mutex before watch_mutex.
+                // Even sustained churn cannot force a retry loop or token refresh.
+                var lease = try self.acquireSnapshotLease();
+                defer lease.release();
+                const latest = try self.acquireMappedPolicyLocked(username, roots);
+                graph.release();
+                graph = latest;
+                policy = try graph.resolve(scratch, roots);
+                break :retry try self.watchMapped(graph.revision, username, policy.roles);
+            },
+            else => return err,
+        };
+        return .{ .graph = graph, .policy = policy, .watch = watch };
     }
 
     /// Scoped authority snapshot. Readers that need credentials and policies
@@ -2943,20 +2982,31 @@ test "usermgr mapped policy snapshots traverse shared roles once and survive con
     var unrelated = try manager.createUser("unrelated", "password123", &.{});
     defer unrelated.deinit(a);
     const cached = try manager.acquireMappedPolicy("oauth:subject", roots);
-    defer cached.release();
     try std.testing.expect(cached == old);
     try manager.setSubjectRowFilter("group:shared", "docs", "{\"tenant\":1}");
     try manager.addRoleToSubject("role:other", "group:elsewhere");
     try std.testing.expect(watch.current());
-    try std.testing.expectError(error.StaleAuthorization, manager.watchMapped(old.revision, "oauth:subject", roots));
+    const retried = try manager.resolveAndWatchOwned(scratch, "oauth:subject", roots, cached);
+    defer retried.graph.release();
+    defer retried.watch.release();
+    try std.testing.expect(retried.watch.current());
+    try std.testing.expectEqual(manager.mapped_revision.load(.acquire), retried.graph.revision);
+    try std.testing.expectEqual(1, retried.policy.permissions.items.len);
+    const before_removal = try manager.acquireMappedPolicy("oauth:subject", roots);
     try manager.addRoleToSubject("group:shared", "role:extra");
     try manager.removeRoleFromSubject("group:shared", "role:extra");
     try std.testing.expect(!watch.current());
+    try std.testing.expect(!retried.watch.current());
     // The reader owns a reference, not the mutation mutex or live policy
     // strings. Removing the edges and filter must not change this snapshot.
     try manager.removeRoleFromSubject("role:a", "group:shared");
     try manager.removeRoleFromSubject("role:b", "group:shared");
     try manager.setSubjectRowFilter("group:shared", "docs", "{\"tenant\":3}");
+    const removed = try manager.resolveAndWatchOwned(scratch, "oauth:subject", roots, before_removal);
+    defer removed.graph.release();
+    defer removed.watch.release();
+    try std.testing.expectEqual(0, removed.policy.permissions.items.len);
+    try std.testing.expect(removed.watch.current());
     const current = try manager.acquireMappedPolicy("oauth:subject", roots);
     defer current.release();
     try std.testing.expect(old.revision != current.revision);

@@ -10169,30 +10169,33 @@ pub const ApiHttpServer = struct {
             error.StaleAuthorization => error.StaleAuthorization,
             else => error.Unauthorized,
         };
-        const graph = try manager.acquireMappedPolicy(verified.username, verified.roles);
-        defer graph.release();
-        var policy = try graph.resolve(a, verified.roles);
-        for (policy.roles) |role| {
-            for (verifier.role_index.tableGrants(role)) |grant| {
-                try policy.permissions.append(a, try usermgr.Permission.initOwned(a, .table, grant.table, switch (grant.operation) {
-                    .read => .read,
-                    .write => .write,
-                }));
+        const watched = try manager.acquireWatchedPolicy(a, verified.username, verified.roles);
+        defer watched.graph.release();
+        var identity = blk: {
+            errdefer watched.watch.release();
+            var policy = watched.policy;
+            for (policy.roles) |role| {
+                for (verifier.role_index.tableGrants(role)) |grant| {
+                    try policy.permissions.append(a, try usermgr.Permission.initOwned(a, .table, grant.table, switch (grant.operation) {
+                        .read => .read,
+                        .write => .write,
+                    }));
+                }
             }
-        }
-        if (policy.permissions.items.len == 0) return error.Unauthorized;
-        var identity = try cloneAuthenticatedIdentity(self.alloc, verified.username, verified.credential, policy.permissions.items, policy.filters, verified.metadata, policy.roles);
+            if (policy.permissions.items.len == 0) return error.Unauthorized;
+            break :blk try cloneAuthenticatedIdentity(self.alloc, verified.username, verified.credential, policy.permissions.items, policy.filters, verified.metadata, policy.roles);
+        };
         errdefer identity.deinit(self.alloc);
         identity.oauth_policy = .{
             .binding = binding,
             .manager = manager,
-            .watch = try manager.watchMapped(graph.revision, verified.username, policy.roles),
-            .revision = graph.revision,
+            .watch = watched.watch,
+            .revision = watched.graph.revision,
             .expires = verified.expires,
         };
         if (!identity.oauthCurrent()) return error.Unauthorized;
         _ = verifier.cache.accepted.fetchAdd(1, .monotonic);
-        return .{ .identity = identity, .expires = verified.expires, .revision = graph.revision };
+        return .{ .identity = identity, .expires = verified.expires, .revision = watched.graph.revision };
     }
 
     fn authenticateCredential(self: *ApiHttpServer, request: AuthenticatedRequest) !AuthenticatedIdentity {
