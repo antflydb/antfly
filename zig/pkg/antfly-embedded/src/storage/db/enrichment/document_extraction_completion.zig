@@ -120,6 +120,7 @@ pub const ManifestHeader = struct {
     retryable_incomplete_unit_count: u64 = 0,
     pdf_sha256: ?[]const u8 = null,
     ocr_attempted_count: ?u64 = null,
+    review_selection_version: u8 = 1,
     quality_counts: ?@import("../types.zig").QualitySummary = null,
     ocr_failed_count: u64 = 0,
     ocr_retryable_failed_count: u64 = 0,
@@ -274,6 +275,7 @@ pub const Snapshot = struct {
     // Count successful OCR pages to resume. Failed pages may still carry literal evidence.
     // An older manifest without counts must not authorize discarding text.
     retained_ocr: ?u64 = 0,
+    review_selection_version: u8 = 1,
     quality_known: bool = false,
     quality: @import("../types.zig").QualitySummary = .{},
     review_pages: u64 = 0,
@@ -320,7 +322,23 @@ pub fn snapshotFromHeader(h: *const ManifestHeader) !Snapshot {
         for (hex) |byte| if (!std.ascii.isHex(byte)) return error.InvalidDocumentExtractionManifest;
         break :blk hex[0..64].*;
     } else null;
-    return .{ .digest_pages = if (std.mem.eql(u8, h.route_type orelse "", "pdf") and h.ocr_attempted_count != null) h.unit_count else 0, .generation = h.generation, .state = h.state(), .reprocess_sequence = h.reprocess_sequence, .retained_ocr = retained, .quality_known = h.quality_counts != null and h.quality_counts.?.version == 1, .quality = h.quality_counts orelse .{}, .review_pages = if (converged_pdf and h.quality_counts != null) h.quality_counts.?.retryable_pages else 0, .failed_ocr = if (converged_pdf) h.ocr_failed_count else 0, .pdf_sha256 = digest };
+    // Future review policies must not disable reads or unrelated repair.
+    // Hide only the selection counts until their replay semantics are known.
+    const known_policy = h.review_selection_version == 1 or h.review_selection_version == @import("document_extraction.zig").review_selection_version;
+    const known_quality = known_policy and h.quality_counts != null and h.quality_counts.?.version == 1;
+    return .{
+        .review_selection_version = h.review_selection_version,
+        .digest_pages = if (std.mem.eql(u8, h.route_type orelse "", "pdf") and h.ocr_attempted_count != null) h.unit_count else 0,
+        .generation = h.generation,
+        .state = h.state(),
+        .reprocess_sequence = h.reprocess_sequence,
+        .retained_ocr = retained,
+        .quality_known = known_quality,
+        .quality = if (known_quality) h.quality_counts.? else .{},
+        .review_pages = if (converged_pdf and known_quality) h.quality_counts.?.retryable_pages else 0,
+        .failed_ocr = if (converged_pdf) h.ocr_failed_count else 0,
+        .pdf_sha256 = digest,
+    };
 }
 
 pub fn isComplete(alloc: std.mem.Allocator, manifest: []const u8) !bool {
@@ -691,6 +709,23 @@ test "incomplete PDF resume restricts crop recovery to output failures" {
     try std.testing.expect(permitsRegionRecovery("ReadOutputTruncated"));
     try std.testing.expect(!permitsRegionRecovery("ReadTransientFailure"));
     try std.testing.expect(!permitsRegionRecovery("ReadOutputTruncatedOther"));
+}
+
+test "content aware OCR replays the review selection policy of the published generation" {
+    const legacy = try snapshot(std.testing.allocator, "{}");
+    try std.testing.expectEqual(1, legacy.review_selection_version);
+    const current = try snapshot(std.testing.allocator,
+        \\{"review_selection_version":2,"merge_status":"converged","route_type":"pdf","ocr_attempted_count":3,"quality_counts":{"version":1,"needs_review":3,"retryable_pages":1,"by_reason":[1,0,0,0,0,0,0,0]}}
+    );
+    try std.testing.expectEqual(2, current.review_selection_version);
+    try std.testing.expectEqual(1, current.review_pages);
+    try std.testing.expectEqual(3, current.quality.needs_review);
+    const future = try snapshot(std.testing.allocator,
+        \\{"review_selection_version":3,"merge_status":"converged","route_type":"pdf","ocr_attempted_count":1,"quality_counts":{"version":1,"needs_review":1,"retryable_pages":1,"by_reason":[1,0,0,0,0,0,0,0]}}
+    );
+    try std.testing.expect(future.complete() and !future.quality_known);
+    try std.testing.expectEqual(0, future.review_pages);
+    try std.testing.expectEqual(0, future.quality.selected(0));
 }
 
 test "OCR resume rejects inconsistent review histograms before computing reuse" {

@@ -5770,6 +5770,31 @@ test "compatibility rendering fits the exact admitted fractional-box canvas" {
     }
 }
 
+test "compatibility crop evidence validates orientation, shifted origin and device padding" {
+    const Transform = @import("pdf_values").PageRasterTransform;
+    const raster = @import("pdf_values").RenderedPageRaster{
+        .bytes = &.{},
+        .pixel_format = undefined,
+        .width = 70,
+        .height = 50,
+        .stride = 0,
+        .requested_dpi = 144,
+        .effective_dpi = 144,
+        .quality = .compatibility_backend,
+        // x' = 2y + 25, y' = -2x + 35, with 5 pixels of padding on each edge.
+        .compatibility_transform = Transform.fromDrawingTransform(90, 1e-16, -2, 2, 0, 25, 35),
+    };
+    const page = @import("pdf_values").PageBox{ .min_x = -5, .min_y = -10, .max_x = 15, .max_y = 20 };
+    const crop = [4]f64{ 1, 9, 25, 33 };
+    try std.testing.expectEqual([4]f64{ -3, -10, 9, 0 }, raster.bboxToPagePoints(page, -270, crop).?);
+    try std.testing.expect(raster.bboxToPagePoints(page, 270, crop) == null);
+    try std.testing.expect(raster.bboxToPagePoints(page, 45, crop) == null);
+    try std.testing.expect(raster.bboxToPagePoints(page, 90, .{ 0, 0, 5, 5 }) == null);
+    try std.testing.expect(Transform.fromDrawingTransform(90, 0.1, -2, 2, 0, 25, 35) == null);
+    try std.testing.expect(Transform.fromDrawingTransform(270, 0, -2, 2, 0, 25, 35) == null);
+    try std.testing.expect(Transform.fromDrawingTransform(90, 0, 0, 2, 0, 25, 35) == null);
+}
+
 test "compatibility rendering scales page content up and down through rotations" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5809,12 +5834,12 @@ test "compatibility rendering scales page content up and down through rotations"
             };
             try std.testing.expectEqual(@as(usize, mark) * mark, black_pixels);
             try std.testing.expectEqualSlices(usize, &expected, &bounds);
-            if (rotation == 0) {
-                var bbox: [4]f64 = undefined;
-                for (bounds, &bbox) |coord, *dst| dst.* = @floatFromInt(coord);
-                const mapped = raw.compatibility_transform.?.toPagePoints(.{ .min_x = 0, .min_y = 0, .max_x = 20, .max_y = 30 }, width, height, bbox).?;
-                try std.testing.expectEqual([4]f64{ 0, 0, 10, 10 }, mapped);
-            }
+            var bbox: [4]f64 = undefined;
+            for (bounds, &bbox) |coord, *dst| dst.* = @floatFromInt(coord);
+            const transform = raw.compatibility_transform.?;
+            try std.testing.expectEqual(try normalizedPageRotation(rotation), transform.rotation);
+            const mapped = transform.toPagePoints(.{ .min_x = 0, .min_y = 0, .max_x = 20, .max_y = 30 }, width, height, bbox).?;
+            for ([_]f64{ 0, 0, 10, 10 }, mapped) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-9);
         }
     }
 }
