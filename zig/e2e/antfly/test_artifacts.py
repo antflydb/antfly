@@ -3965,7 +3965,16 @@ def _assert_repair_clears_debt(stateful_api, cluster=None):
 
     def failed_manifest():
         nonlocal last_manifest
-        response = stateful_api._request("GET", artifact_path + "?detail=raw")
+        try:
+            response = stateful_api._request("GET", artifact_path + "?detail=raw")
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            # A failed gateway GET supplies no evidence about the worker's
+            # fetch. Only the persisted manifest can prove ConnectionRefused.
+            if cluster is None:
+                raise
+            cluster.assert_processes_alive()
+            last_manifest = {"transport_error": str(exc)}
+            return None
         last_manifest = {"status": response.status_code, "body": response.text[:12000]}
         assert response.status_code in (200, 404, 503), response.text
         if response.status_code != 200:
