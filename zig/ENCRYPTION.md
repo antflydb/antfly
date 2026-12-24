@@ -11818,9 +11818,13 @@ voter. The collector checks the root checkpoint against the WAL owner
 and requires the group enrollment marker and separate primary and change
 journal envelopes. Include `--antfly "$ANTFLY_BINARY" --keyring-profiles
 "$profiles"` when collecting vector tables. Pass the same profile map to
-the verifier and add each physical `group-<group>/table-db` to its
-`--directory-envelope-root` list. Audit other group directories such as
-frozen imports separately.
+the verifier. With `--table`, the collector also inventories frozen imports,
+their independent journals, sealed generation images and installed frozen
+archives. It includes complete table and journal pairs under
+`table-db.restore-stage-*` and staged frozen imports. A missing key or
+incomplete journal blocks collection. Use the group directory as the envelope root for a group with
+history so the verifier sees the sibling imports, enrollment markers and
+voter WAL together. Avoid overlapping envelope roots.
 
 When disks need different WAL and transfer keyrings, add
 `--voter-profiles "$node_root" wal_current transfer_current` for each disk.
@@ -11840,7 +11844,7 @@ additional `--directory-envelope-root` in the verification command.
 - `$replica/data-apply-groups/group-$group`
 - `$replica/api-transaction-sessions`
 
-Here `$node_root` is `$replica/group-$group/node-$node`. The six
+Here `$node_root` is `$replica/group-$group/node-$node`. The six live
 directory envelopes include the WAL, table and journal. Inventory any
 other groups separately and count shared root stores only once per disk.
 
@@ -13033,6 +13037,12 @@ and primary recovery profile names. A retained copy can share its original
 voter's root identity. Different voters require distinct identities.
 The collector checks each disk's root checkpoint version, checksum and
 identity against the supplied root ID before assigning owners.
+For each declared group it also discovers the same frozen and staged
+table history as the Raft collector. Both collectors derive frozen owners from the
+physical root, consensus backend and group. They assign the disk’s primary
+profile to these copies. Supply access to retained key versions through
+that profile. Classify the historical references as retained when building
+the voter recovery plan. Only live stores can satisfy a cold reopen.
 
 ```sh
 python3.12 scripts/collect_quepaxa_data_inventory.py \

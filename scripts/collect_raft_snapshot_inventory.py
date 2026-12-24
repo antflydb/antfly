@@ -35,6 +35,7 @@ from recovery.replica_directories import group_projection, root_directories
 from recovery.replica_roster import ReplicaRoster
 from recovery.retained_inventory import (
     directory_envelope_members,
+    retained_table_envelopes,
     inventory,
     raft_snapshot_members,
 )
@@ -43,8 +44,7 @@ from recovery.retained_inventory import (
 def _table(root, owner, profile, position, cache, tables, inputs, indexes, copies):
     group = root.parent
     disk = group.parent
-    primary = group / "table-db"
-    if primary in tables:
+    if group in tables:
         raise ValueError("duplicate Raft table root")
     marker = group / "table-directory-key.enrolled"
     checkpoint = disk / "root_identity.checkpoint"
@@ -56,12 +56,16 @@ def _table(root, owner, profile, position, cache, tables, inputs, indexes, copie
     validate_data_root(disk, dict(inputs[-2:]), cache, parts[1])
     owners = table_owners("raft", parts[1], int(parts[2]))
     expected = enrollment_envelopes(marker)
-    snapshot = directory_envelope_members(primary, track_payloads=True)
+    snapshot = directory_envelope_members(group, track_payloads=True, table_group=True)
     envelopes, required, generations, snapshots = snapshot
-    if envelopes != set(expected) or not required <= envelopes or snapshots:
-        raise ValueError("expected exactly the Raft primary and change journal")
-    tables[primary] = snapshot
-    for path, identity in zip(expected, owners, strict=True):
+    targets = dict(zip(expected, owners, strict=True))
+    targets.update(retained_table_envelopes("raft", parts[1], {group}, generations))
+    if envelopes != set(targets) or not required <= envelopes or snapshots:
+        raise ValueError("expected Raft primary, change journal and enrolled history")
+    tables[group] = snapshot
+    start = len(copies)
+    primaries = {}
+    for path, identity in targets.items():
         _, digest = _pin(path, generations[path], cache)
         copies.append(
             dict(
@@ -73,7 +77,9 @@ def _table(root, owner, profile, position, cache, tables, inputs, indexes, copie
                 recovery_profile=profile,
             )
         )
-    indexes.extend(copies, generations, {primary: copies[-2]}, envelopes=copies[-2:])
+        if path.parent.name != "change_journal":
+            primaries[path.parent] = copies[-1]
+    indexes.extend(copies, generations, primaries, envelopes=copies[start:])
 
 
 def _projections(root, owner, data, primary, position, cache, layouts, copies):
@@ -184,6 +190,7 @@ def collect(
         antfly, keyring_profiles, retained_wals, retained_checkpoints
     )
     layouts = {}
+    table_groups = {}
     inputs = []
     copies = []
     cache = {}
@@ -237,7 +244,7 @@ def collect(
                 profiles[root][0],
                 position,
                 cache,
-                layouts,
+                table_groups,
                 inputs,
                 indexes,
                 copies,
@@ -260,6 +267,14 @@ def collect(
     for root, (_, _, snapshot) in roots.items():
         if directory_envelope_members(root) != snapshot:
             raise ValueError("voter layout changed during collection")
+    for group_path, snapshot in table_groups.items():
+        if (
+            directory_envelope_members(
+                group_path, track_payloads=True, table_group=True
+            )
+            != snapshot
+        ):
+            raise ValueError("Raft replica directory changed during collection")
     for directory, snapshot in layouts.items():
         if directory_envelope_members(directory, track_payloads=True) != snapshot:
             raise ValueError("Raft replica directory changed during collection")

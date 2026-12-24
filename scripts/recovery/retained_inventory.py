@@ -26,6 +26,7 @@ from recovery.evidence import (
     enrollment_envelopes,
     inherited_journal_marker,
     table_primary,
+    table_owners,
     file_generation,
     unique_fields,
 )
@@ -553,7 +554,67 @@ def inventory(raw):
     return copies
 
 
-def directory_envelope_members(root, *, track_payloads=False):
+def retained_table_envelopes(backend, root_id, groups, generations):
+    """Derive history from a pinned walk, restricted to declared table groups."""
+    result = {}
+    owners = {}
+    for path in generations:
+        frozen = True
+        if path.parent in groups and path.name != "table-db" and table_primary(path):
+            group = path.parent
+            if ".restore-stage-" in path.name:
+                # Generation exchange keeps the source owner, but each
+                # physical pair needs its own keys and journal inventory.
+                frozen = path.name.startswith("table-db.frozen-import-")
+                required = (
+                    path / "directory.key",
+                    path / "change_journal/directory.key",
+                )
+            else:
+                marker = path.with_name(path.name + ".enrolled")
+                if marker not in generations:
+                    raise ValueError(f"missing frozen table enrollment: {path}")
+                required = enrollment_envelopes(marker)
+        elif path.parent.parent in groups and (
+            (
+                table_primary(path.parent)
+                and re.fullmatch(r"frozen-archive-[0-9a-f]{64}", path.name)
+            )
+            or (
+                path.parent.name.startswith("table-db.frozen-import-")
+                and path.parent.name.endswith(".generation-images")
+                and re.fullmatch(r"[0-9a-f]{64}", path.name)
+            )
+        ):
+            group = path.parent.parent
+            marker = path / "manifest.bin"
+            required = enrollment_envelopes(marker)
+            if (
+                not required
+                or marker not in generations
+                or (
+                    path.parent.name.endswith(".generation-images")
+                    and path / "generation-image.json" not in generations
+                )
+            ):
+                raise ValueError(
+                    f"invalid or incomplete frozen table checkpoint: {path}"
+                )
+        else:
+            continue
+        key = group, frozen
+        if key not in owners:
+            owners[key] = table_owners(
+                backend, root_id, int(group.name.removeprefix("group-")), frozen=frozen
+            )
+        for index, envelope in enumerate(required):
+            if envelope not in generations:
+                raise ValueError("missing retained table envelope")
+            result[envelope] = owners[key][index]
+    return dict(sorted(result.items()))
+
+
+def directory_envelope_members(root, *, track_payloads=False, table_group=False):
     """Snapshot physical directories, envelopes and enrollment markers."""
     if root.resolve(strict=True) != root:
         raise ValueError("expected a physical directory envelope root")
@@ -570,6 +631,17 @@ def directory_envelope_members(root, *, track_payloads=False):
         generations[directory] = file_generation(info)
         with os.scandir(directory) as members:
             for item in members:
+                # A Raft group also contains independently inventoried voter
+                # WALs and snapshots. Pin the group and walk only its tables.
+                if (
+                    table_group
+                    and directory == root
+                    and not (
+                        item.name.startswith("table-db")
+                        or item.name == "table-directory-key.enrolled"
+                    )
+                ):
+                    continue
                 member = directory / item.name
                 # Account for every name under a voter snapshot root. Only
                 # retained/ can contain children. An unexpected subdirectory

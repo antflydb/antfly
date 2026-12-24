@@ -143,7 +143,7 @@ def enrollment_envelopes(marker):
             )
             and re.fullmatch(r"[0-9a-f]{64}", image.name)
         ) or (
-            image.parent.name == "table-db"
+            table_primary(image.parent)
             and re.fullmatch(r"frozen-archive-[0-9a-f]{64}", image.name)
         ):
             return (image / "directory.key",)

@@ -21,8 +21,13 @@ import re
 
 from recovery.evidence import pin_inventory_file
 from recovery.quepaxa_history import HistoryDirectory, history_fields
+from recovery.replica_directories import Directory
 from recovery.replica_roster import ReplicaRoster
-from recovery.retained_inventory import directory_envelope_members, inventory
+from recovery.retained_inventory import (
+    directory_envelope_members,
+    retained_table_envelopes,
+    inventory,
+)
 
 
 def collect_replicas(
@@ -57,7 +62,6 @@ def collect_replicas(
             if any(root.is_relative_to(r) or r.is_relative_to(root) for r in roots):
                 raise ValueError("overlapping QuePaxa roots")
             targets = list(derive_targets(int(node), scope, root, *options))
-            expected = {root / t.path / "directory.key" for _, t, _ in targets}
             snapshot = directory_envelope_members(root, track_payloads=True)
             envelopes, required, generations, snapshots = snapshot
             manifests = {
@@ -72,11 +76,34 @@ def collect_replicas(
                 and path.is_relative_to(root / "quepaxa-history-archives")
             }:
                 raise ValueError("incomplete QuePaxa history manifest inventory")
+            history = {}
             if validate_root is not None:
                 validate_root(root, generations, cache, *options)
+                profiles = {
+                    (root / t.path).parent: profile
+                    for _, t, profile in targets
+                    if Path(t.path).name == "table-db"
+                }
+                history = retained_table_envelopes(
+                    "quepaxa", options[0], profiles, generations
+                )
+                for path, owner in history.items():
+                    relative = path.parent.relative_to(root)
+                    profile = profiles[root / relative.parts[0]]
+                    targets.append(
+                        (
+                            str(relative),
+                            Directory("primary", str(relative), owner),
+                            profile,
+                        )
+                    )
+            expected = {root / t.path / "directory.key" for _, t, _ in targets}
             if envelopes != expected or not required <= envelopes or snapshots:
+                difference = (expected ^ envelopes) | (required - envelopes) | snapshots
+                first = min(difference).relative_to(root)
                 raise ValueError(
-                    "expected exactly the declared QuePaxa directory envelopes"
+                    f"expected exactly the declared QuePaxa directory envelopes, "
+                    f"{len(difference)} mismatches starting at {first}"
                 )
             primaries = {}
             start = len(copies)
@@ -94,7 +121,9 @@ def collect_replicas(
                         recovery_profile=profile,
                     )
                 )
-                if envelope.parent.name == "table-db":
+                if envelope.parent.name == "table-db" or (
+                    envelope in history and envelope.parent.name != "change_journal"
+                ):
                     primaries[envelope.parent] = copies[-1]
                 if isinstance(target, HistoryDirectory):
                     copies[-1].update(history_fields(root, target, generations, cache))
