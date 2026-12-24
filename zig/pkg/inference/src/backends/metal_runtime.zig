@@ -5245,6 +5245,30 @@ pub fn decoderRuntimeEmbeddingLookupDeviceToken(self: anytype, weight: MetalTens
     return output;
 }
 
+/// The same device-token lookup from a model table held as 16-bit rows (BF16,
+/// or IEEE half): the table is prepared once under its value identity, a
+/// mapped checkpoint aliased in place, and its rows are widened by the lookup
+/// kernel, so no F32 copy of the table exists.
+pub fn decoderRuntimeNative16EmbeddingLookupDeviceToken(comptime bf16: bool, self: anytype, bytes: []const u8, mapped: ?[]const u8, identity: EmbeddingTableIdentity, token_slot: usize, dim: usize, rows: usize) !?MetalTensor {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return null;
+    if (dim == 0 or rows == 0) return null;
+    const expected_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, dim), @sizeOf(u16));
+    // The lookup kernel indexes the table with a 32-bit element offset.
+    if (bytes.len < expected_bytes or expected_bytes / @sizeOf(u16) > std.math.maxInt(u32)) return null;
+    if (!prepareNative16Table(bf16, runtime, bytes, mapped, expected_bytes, rows, dim, identity, .supplied_bytes)) return null;
+    const shape = [_]i32{ 1, std.math.cast(i32, dim) orelse return error.InvalidTensorShape };
+    var output = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, &shape);
+    errdefer output.deinit();
+    const rc = antfly_metal_decode_runtime_embedding_lookup_raw16_prepared_device_token(runtime, @intFromBool(bf16), token_slot, dim, output.deviceHandle(), output.deviceByteOffset());
+    if (rc != 0) {
+        if (getenvBool("ANTFLY_WHISPER_TRACE_PIPELINE")) std.debug.print("whisper_pipeline: 16-bit device token embedding rc={d}\n", .{rc});
+        output.deinit();
+        return null;
+    }
+    return output;
+}
+
 pub fn decoderRuntimeApplyAddLayerNormInto(
     self: anytype,
     request: anytype,
@@ -22183,6 +22207,14 @@ pub extern fn antfly_metal_decode_runtime_set_whisper_pipelined_frames(
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_embedding_lookup_prepared_device_token(
     runtime: ?*RawMetalDecodeRuntime,
+    token_slot: usize,
+    dim: usize,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+) c_int;
+extern fn antfly_metal_decode_runtime_embedding_lookup_raw16_prepared_device_token(
+    runtime: ?*RawMetalDecodeRuntime,
+    bf16: c_int,
     token_slot: usize,
     dim: usize,
     output_handle: ?*anyopaque,
@@ -54925,6 +54957,56 @@ test "Metal model raw16 embedding cache separates F16 BF16 and revisions" {
     @memset(&words, 0x4000);
     try Check.run(true, &provider, std.mem.sliceAsBytes(&words), .{ .value = value, .revision = 1 }, 2.0);
     try Check.run(false, &provider, std.mem.sliceAsBytes(&words), .{ .value = value, .revision = 1 }, 2.0);
+}
+
+test "metal native device token lookup reads a 16-bit model table without an F32 copy" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    try std.testing.expect(setWhisperPipelinedFrames(&provider, true));
+    defer _ = setWhisperPipelinedFrames(&provider, false);
+    const rows = 3;
+    const dim = 4;
+    // Every value is exact in both 16-bit formats; row r starts at 2r.
+    var values: [rows * dim]f32 = undefined;
+    for (&values, 0..) |*value, i| value.* = @as(f32, @floatFromInt(2 * (i / dim))) + @as(f32, @floatFromInt(i % dim)) * 0.5;
+    var half: [rows * dim]u16 = undefined;
+    var brain: [rows * dim]u16 = undefined;
+    for (values, &half, &brain) |value, *h, *b| {
+        h.* = @bitCast(@as(f16, @floatCast(value)));
+        b.* = @intCast(@as(u32, @bitCast(value)) >> 16);
+    }
+    const grammar = [8]u32{ 1, 3, 3, 0, 0, 0, 0, 0 };
+    try std.testing.expect(whisperGrammarWrite(&provider, &grammar));
+    var logits = try testDeviceTensorFromSlice(runtime, &.{ 0.0, 1.0, 5.0 }, &.{ 1, 3 });
+    defer logits.deinit();
+    inline for (.{ false, true }, 0..) |bf16, slot| {
+        // The device chooses token 2 and leaves it in `slot`.
+        const params = WhisperLogitsParams{ .out_dim = 3, .suppress_count = 0, .ts_begin = 3, .text_allowed = 1, .ts_min = 3, .ts_max = 3, .eot = 3, .probe_id = 3, .mode = @import("../ops/ops.zig").whisper_logits_mode_choose, .token_slot = slot, .stats_slot = slot };
+        try beginFrame(runtime);
+        try std.testing.expect(try whisperLogitsStatsEncode(&provider, logits, &params, &.{}));
+        try submitFrame(runtime);
+        try waitFrame(runtime);
+        var stats: [16]f32 = undefined;
+        try std.testing.expect(whisperLogitsStatsRead(&provider, slot, &stats));
+        try std.testing.expectEqual(@as(u32, 2), @as(u32, @bitCast(stats[14])));
+
+        const identity = EmbeddingTableIdentity{ .value = @import("../execution/source_identity.zig").next(), .revision = 0 };
+        const bytes = std.mem.sliceAsBytes(if (bf16) &brain else &half);
+        // Outside a frame the host would have to read the token: declined.
+        try std.testing.expectEqual(@as(?MetalTensor, null), try decoderRuntimeNative16EmbeddingLookupDeviceToken(bf16, &provider, bytes, null, identity, slot, dim, rows));
+        try beginFrame(runtime);
+        var output = (try decoderRuntimeNative16EmbeddingLookupDeviceToken(bf16, &provider, bytes, null, identity, slot, dim, rows)) orelse return error.MissingModelRaw16Embedding;
+        defer output.deinit();
+        // A table of another width is not the prepared one.
+        try std.testing.expectEqual(@as(?MetalTensor, null), try decoderRuntimeNative16EmbeddingLookupDeviceToken(bf16, &provider, bytes[0 .. bytes.len - 2], null, identity, slot, dim, rows));
+        try submitFrame(runtime);
+        try waitFrame(runtime);
+        var host = try output.readView();
+        defer host.deinit();
+        try std.testing.expectEqualSlices(f32, values[2 * dim ..][0..dim], try tensorHostSlice(&host));
+    }
 }
 
 /// Cold metadata owner for admitted decoder cache backing across an explicit

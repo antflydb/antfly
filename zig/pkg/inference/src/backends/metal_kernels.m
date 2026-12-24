@@ -63079,17 +63079,19 @@ int antfly_metal_decode_runtime_set_whisper_pipelined_frames(
 }
 
 // Embed the token a previous frame's Whisper reduce kernel left in
-// `token_buffer[token_slot]`, from the prepared generic embedding table.
-// Frame-only: the whole point is that the host never reads the token.
-int antfly_metal_decode_runtime_embedding_lookup_prepared_device_token(
+// `token_buffer[token_slot]`, from the prepared generic embedding table, with
+// the lookup kernel of the table's element type (F32, or 16-bit rows widened
+// to F32). Frame-only: the whole point is that the host never reads the token.
+static int antfly_metal_embedding_lookup_device_token(
     antfly_metal_decode_runtime *runtime,
+    id<MTLComputePipelineState> pipeline,
     size_t token_slot,
     size_t dim,
     void *output_handle,
     size_t output_offset
 ) {
     if (runtime == NULL || output_handle == NULL) return -1;
-    if (runtime->embedding_lookup_pipeline == nil) return -2;
+    if (pipeline == nil) return -2;
     if (runtime->generic_embedding_table_buffer == nil) return -3;
     if (dim == 0 || dim != runtime->generic_embedding_dim) return -4;
     if (runtime->active_frame_cb == nil) return -5;
@@ -63119,15 +63121,41 @@ int antfly_metal_decode_runtime_embedding_lookup_prepared_device_token(
         {
             return -9;
         }
-        antfly_metal_set_compute_pipeline(encoder, (runtime->embedding_lookup_pipeline));
+        antfly_metal_set_compute_pipeline(encoder, pipeline);
         antfly_metal_bind_three_buffers(encoder, runtime->generic_embedding_table_buffer, runtime->generic_embedding_buffer_offset, runtime->token_buffer, token_offset, output_buffer, output_offset, &params, sizeof(params));
-        NSUInteger thread_width = runtime->embedding_lookup_pipeline.maxTotalThreadsPerThreadgroup;
+        NSUInteger thread_width = pipeline.maxTotalThreadsPerThreadgroup;
         if (thread_width == 0) thread_width = 64;
         if (thread_width > dim) thread_width = dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(dim, 1, 1), MTLSizeMake(thread_width, 1, 1));
         if (!planned_encoder) [encoder endEncoding];
         return 0;
     }
+}
+
+int antfly_metal_decode_runtime_embedding_lookup_prepared_device_token(
+    antfly_metal_decode_runtime *runtime,
+    size_t token_slot,
+    size_t dim,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL) return -1;
+    return antfly_metal_embedding_lookup_device_token(runtime, runtime->embedding_lookup_pipeline, token_slot, dim, output_handle, output_offset);
+}
+
+// The same lookup from a prepared 16-bit table: `bf16` selects the BF16
+// kernel, otherwise the rows are IEEE half floats.
+int antfly_metal_decode_runtime_embedding_lookup_raw16_prepared_device_token(
+    antfly_metal_decode_runtime *runtime,
+    int bf16,
+    size_t token_slot,
+    size_t dim,
+    void *output_handle,
+    size_t output_offset
+) {
+    if (runtime == NULL) return -1;
+    if (bf16 && runtime->generic_embedding_table_buffer != nil) antfly_metal_token_table_residency_track(runtime, runtime->generic_embedding_table_buffer);
+    return antfly_metal_embedding_lookup_device_token(runtime, bf16 ? runtime->embedding_lookup_bf16_pipeline : runtime->embedding_lookup_f16_pipeline, token_slot, dim, output_handle, output_offset);
 }
 
 int antfly_metal_decode_runtime_read_token_id(

@@ -5673,6 +5673,10 @@ pub const WhisperNativeDecoder = struct {
     /// A failed planned step wrote only the rows a rerun writes again.
     fn plannedStep(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput, workspace: ?usize) !?whisper_arch.StepResult {
         if (self.plan_off) return null;
+        // A plan forward reads the logits row back. Where the device can
+        // choose the token and embed it for the next step, a single greedy
+        // step runs eagerly instead: its statistics start pipelined decoding.
+        if (output == .stats and tokens.len == 1 and self.cache.positions != 0 and self.deviceTokenSteps()) return null;
         const plan = self.plan orelse made: {
             if (!plan_mod.requested() or !self.cache.preallocated() or self.cache.native_program != null) {
                 if (plan_mod.stats_requested()) std.log.info("whisper plan: off (requested {}, preallocated {}, dense program {})", .{ plan_mod.requested(), self.cache.preallocated(), self.cache.native_program != null });
@@ -5703,6 +5707,15 @@ pub const WhisperNativeDecoder = struct {
             return err;
         };
         return result;
+    }
+
+    /// Whether a decode step can leave its token on the device: the cache
+    /// never reallocates, the backend chooses from the logits row, and the
+    /// token table is one the device-token lookup reads.
+    fn deviceTokenSteps(self: *const WhisperNativeDecoder) bool {
+        const backend = &self.cb.backend;
+        return self.cache.preallocated() and backend.vtable.regions.token_selection.encodeLogitsStats != null and
+            backend.embeddingDeviceTokenTable(self.cache.weights.embed, self.config.d_model);
     }
 
     fn retireCompletedInitial(self: *WhisperNativeDecoder) void {

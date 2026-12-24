@@ -305,6 +305,28 @@ fn metalPagedAttentionKvFormatSupported(format: u32) bool {
     return format <= 4;
 }
 
+test "device token table admits only immutable 16-bit model rows of the requested width" {
+    const a = std.testing.allocator;
+    const words: [8]u16 = @splat(0x3c00);
+    var shape = [_]i64{ 2, 4 };
+    var table = MetalCompute.Buf{ .data = &.{}, .allocator = a, .owned = false, .logical_shape = &shape, .native_dense_bytes = std.mem.asBytes(&words), .native_dense_dtype = .f16, .native_dense_bytes_owned = true, .boundary_immutable_f32 = true, .cache_identity = 41 };
+    const half = MetalCompute.deviceTokenTable16(&table, 4).?;
+    try std.testing.expect(!half.bf16 and half.rows == 2 and half.identity.value == 41);
+    table.native_dense_dtype = .bf16;
+    try std.testing.expect(MetalCompute.deviceTokenTable16(&table, 4).?.bf16);
+    // Another width, a short payload, a mutable table and F32 bytes are not
+    // tables the device-token lookup reads.
+    try std.testing.expect(MetalCompute.deviceTokenTable16(&table, 8) == null);
+    table.native_dense_bytes = std.mem.asBytes(&words)[0..14];
+    try std.testing.expect(MetalCompute.deviceTokenTable16(&table, 4) == null);
+    table.native_dense_bytes = std.mem.asBytes(&words);
+    table.mutable_state = true;
+    try std.testing.expect(MetalCompute.deviceTokenTable16(&table, 4) == null);
+    table.mutable_state = false;
+    table.native_dense_dtype = .f32;
+    try std.testing.expect(MetalCompute.deviceTokenTable16(&table, 4) == null);
+}
+
 test "metal_compute: upload boundary accepts only concrete matching shapes" {
     try std.testing.expect(shouldUploadFloat32ShapeToMetal(6, &.{ 2, 3 }));
     try std.testing.expect(!shouldUploadFloat32ShapeToMetal(5, &.{ 2, 3 }));
@@ -25723,10 +25745,51 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return metal_runtime.whisperGrammarWrite(self.provider_impl, state);
     }
 
+    const DeviceTokenTable16 = struct { bf16: bool, rows: usize, identity: metal_runtime_mod.EmbeddingTableIdentity };
+
+    /// An immutable `[rows, dim]` model table held as BF16 or half-float
+    /// bytes, which the device-token lookup reads without an F32 copy.
+    fn deviceTokenTable16(weight: *const Buf, dim: usize) ?DeviceTokenTable16 {
+        const bytes = weight.native_dense_bytes orelse return null;
+        const bf16 = switch (weight.native_dense_dtype orelse return null) {
+            .bf16 => true,
+            .f16 => false,
+            else => return null,
+        };
+        if (weight.data.len != 0 or hasHostView(weight) or weight.lazy_multiply != null) return null;
+        const shape = weight.logical_shape orelse return null;
+        if (shape.len != 2 or dim == 0 or shape[0] <= 0 or shape[1] != @as(i64, @intCast(dim))) return null;
+        const rows: usize = @intCast(shape[0]);
+        const expected = std.math.mul(usize, std.math.mul(usize, rows, dim) catch return null, @sizeOf(u16)) catch return null;
+        if (bytes.len != expected) return null;
+        return .{ .bf16 = bf16, .rows = rows, .identity = embeddingTableIdentity(weight) orelse return null };
+    }
+
+    /// Whether `embeddingLookupDeviceToken` can serve `weight`: an F32 table
+    /// or 16-bit rows, never packed quantized storage.
+    fn embeddingDeviceTokenTableOp(ctx: *anyopaque, weight: CT, dim: usize) bool {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const weight_buf = toBuf(weight);
+        if (!self.provider_impl.hasDecoderRuntime() or bufHasAnyQuantizedStorage(weight_buf) or disableRuntimeEmbeddingLookup()) return false;
+        if (weight_buf.native_dense_bytes != null) return deviceTokenTable16(weight_buf, dim) != null;
+        const shape = weight_buf.logical_shape orelse return false;
+        return shape.len == 2 and shape[0] > 0 and shape[1] == @as(i64, @intCast(dim)) and !weight_buf.integer_storage and
+            (weight_buf.metal_tensor != null or embeddingTableIdentity(weight_buf) != null);
+    }
+
     fn embeddingLookupDeviceTokenOp(ctx: *anyopaque, weight: CT, token_slot: usize, dim: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const weight_buf = toBuf(weight);
-        if (bufHasAnyQuantizedStorage(weight_buf) or weight_buf.native_dense_bytes != null or disableRuntimeEmbeddingLookup()) return null;
+        if (bufHasAnyQuantizedStorage(weight_buf) or disableRuntimeEmbeddingLookup()) return null;
+        if (weight_buf.native_dense_bytes) |bytes| {
+            // A 16-bit checkpoint table stays 16-bit on the device.
+            const table = deviceTokenTable16(weight_buf, dim) orelse return null;
+            const mapped = self.modelEmbeddingMap(weight_buf.native_dense_mmap_source_bytes);
+            const tensor = (switch (table.bf16) {
+                inline else => |bf16| try metal_runtime.decoderRuntimeNative16EmbeddingLookupDeviceToken(bf16, self.provider_impl, bytes, mapped, table.identity, token_slot, dim, table.rows),
+            }) orelse return null;
+            return try self.takeTensor(tensor);
+        }
         var weight_mt = try self.ownedMetalTensorFromCt(weight);
         defer self.retireTemporaryWorkspaceValue(&weight_mt);
         const tensor = try metal_runtime.decoderRuntimeEmbeddingLookupDeviceToken(self.provider_impl, weight_mt, token_slot, dim, embeddingTableIdentity(weight_buf), self.modelF32TableMap(weight_buf)) orelse return null;
@@ -42589,6 +42652,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.regions.token_selection.readLogitsStats = whisperLogitsStatsReadOp;
         vt.regions.token_selection.writeGrammar = whisperGrammarWriteOp;
         vt.embeddingLookupDeviceToken = embeddingLookupDeviceTokenOp;
+        vt.embeddingDeviceTokenTable = embeddingDeviceTokenTableOp;
         vt.regions.commands.setPipelinedFrames = decoderRuntimeSetPipelinedFramesOp;
         vt.regions.commands.detachActivationViews = detachFrameActivationViewsOp;
         vt.regions.sequence_projection.retireInput = retireProjectionInputOp;

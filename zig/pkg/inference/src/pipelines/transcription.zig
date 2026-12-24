@@ -736,6 +736,7 @@ pub const TranscriptionPipeline = struct {
 
         var decoder_position: usize = 0;
         var completed = false;
+        var pipelined_offered = false;
         var termination: Termination = .context_limit;
         while (dec_len < max_len) {
             whisper_prompt.appendKnownForced(dec_ids, &dec_len, forced, &forced_index, offset);
@@ -865,10 +866,14 @@ pub const TranscriptionPipeline = struct {
 
             // Past the first free token every greedy step has the same
             // shape, so the device can choose tokens and keep the grammar
-            // itself while the host runs one step ahead. Anything the
-            // backend declines leaves the loop on the synchronous path.
+            // itself while the host runs one step ahead. It starts after the
+            // first free step that came back as device statistics (the
+            // prompt step itself, or the step after a prompt that was read
+            // back as logits) and is offered once: anything the backend
+            // declines leaves the loop on the synchronous path.
             if (decoder_runtime.nativeDecoder()) |decoder| {
-                if (temperature == 0 and step_stats != null and generated_position == prompt_end and dec_len < max_len and self.output_token_budget.remaining != 0) {
+                if (temperature == 0 and step_stats != null and generated_position >= prompt_end and !pipelined_offered and dec_len < max_len and self.output_token_budget.remaining != 0) {
+                    pipelined_offered = true;
                     switch (try self.decodePipelined(decoder, dec_ids, &dec_len, &generated, &suppress_scratch, rules, rules_active, &logprob_sum, timing)) {
                         .declined => {},
                         .eos => {

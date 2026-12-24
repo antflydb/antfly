@@ -3883,6 +3883,8 @@ pub const ComputeBackend = struct {
         residentInput: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!CT = null,
         conv1dIm2col: ?*const fn (ctx: *anyopaque, input: CT, batch: usize, in_channels: usize, time_steps: usize, kernel_size: usize, stride: usize, padding: usize, time_major: bool) anyerror!?CT = null,
         embeddingLookupDeviceToken: ?*const fn (ctx: *anyopaque, weight: CT, token_slot: usize, dim: usize) anyerror!?CT = null,
+        /// Whether `embeddingLookupDeviceToken` can serve this table.
+        embeddingDeviceTokenTable: ?*const fn (ctx: *anyopaque, weight: CT, dim: usize) bool = null,
 
         /// Planned variant for graph executors that already selected a
         /// backend-specific operator. Backends that leave this null use
@@ -6104,6 +6106,15 @@ pub const ComputeBackend = struct {
     /// Embed the token a previous frame's choice kernel left in the
     /// backend's token buffer slot, inside the active frame. Null when the
     /// backend cannot.
+    /// Whether the backend can embed a device-chosen token from `weight`
+    /// (`embeddingLookupDeviceToken`), asked before a decode commits to
+    /// steps whose token never reaches the host.
+    pub fn embeddingDeviceTokenTable(self: *const ComputeBackend, weight: CT, dim: usize) bool {
+        if (self.vtable.embeddingLookupDeviceToken == null) return false;
+        if (self.vtable.embeddingDeviceTokenTable) |f| return f(self.ptr, weight, dim);
+        return false;
+    }
+
     pub fn embeddingLookupDeviceToken(self: *const ComputeBackend, weight: CT, token_slot: usize, dim: usize) !?CT {
         if (self.vtable.embeddingLookupDeviceToken) |f| return f(self.ptr, weight, token_slot, dim);
         return null;
