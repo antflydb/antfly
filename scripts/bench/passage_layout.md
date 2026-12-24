@@ -48,6 +48,7 @@ and snapshot range reads. They leave the original defaults unchanged.
 | Extra setting | Treatment |
 | --- | --- |
 | `ANTFLY_EXPERIMENT_ORDINAL_EXPAND=1` | Use windows down to 1/16 density within the selected ordinal span, subject to the slot bound |
+| `ANTFLY_EXPERIMENT_ORDINAL_FIRST_FILL=1` | Allow the first successful lookup of at least 120 positions in one aligned 1,920-ordinal window to populate an empty slot. Keep normal probation for replacements, compact selections and sparse tails. Recheck vacancy at publication and charge the same optional page budget |
 | `ANTFLY_EXPERIMENT_ORDINAL_PARTIAL=1` | Gather missing positions from a partially valid window in batches of up to 256 and scatter back to request order |
 | `ANTFLY_EXPERIMENT_ORDINAL_TWO_WAY=1` | Probe a second slot for an existing match or a vacant slot before replacing the preferred entry |
 | `ANTFLY_EXPERIMENT_ORDINAL_MIB=64` or `128` | Raise the shared mapping ceiling from 32 MiB when the manager admits the directory. Payloads are charged as they become resident |

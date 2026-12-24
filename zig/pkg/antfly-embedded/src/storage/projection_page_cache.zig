@@ -179,6 +179,8 @@ pub const Cache = struct {
         ordinals: []const u32,
         window: ?u32 = null,
 
+        empty_only: bool = false,
+
         // 512 bytes of source identity, 240 bytes of validity bits and
         // 15,360 bytes of decoded IDs fit in one existing charged page.
         pub const width = 1920;
@@ -285,7 +287,20 @@ pub const Cache = struct {
                 return .hit;
             }
             self.misses += 1;
-            return if (found == .admit) .{ .admit = key } else .miss;
+            if (found == .admit) return .{ .admit = key };
+            // A dense window has already paid for a batch of primary mappings.
+            // Fill spare capacity once, keeping probation for replacements and
+            // scattered selections. The slot can change during primary I/O.
+            if (window != null and self.cache.manager.ordinal_first_fill and ordinals.len >= Mapping.width / 16) {
+                const slot = self.cache.mappingEntry(key.hash);
+                if (!slot.tryPin()) return .miss;
+                defer slot.unpin();
+                if (slot.bytes == null) {
+                    key.empty_only = true;
+                    return .{ .admit = key };
+                }
+            }
+            return .miss;
         }
 
         pub fn finish(self: *MappingScan) void {
@@ -465,6 +480,8 @@ pub const Cache = struct {
         defer slot.publish();
         var reservation: resources.Reservation = undefined;
         if (slot.bytes) |old| {
+            // A speculative fill cannot evict an intervening publication.
+            if (mapping and key.empty_only) return;
             const needed = if (mapping) capacity else bytes.len;
             if (old.len >= needed) return fill(slot, old, file, offset, bytes, key);
             // Keep a smaller page if we cannot charge the difference.
@@ -563,6 +580,55 @@ test "projection page cache identity, probation, and pressure reclamation" {
     try std.testing.expectEqual(@as(u64, page_size), Cache.reclaim(cache, 1));
     try std.testing.expectEqual(@as(u64, 0), cache.resident.load(.monotonic));
     try std.testing.expectEqual(.miss, cache.copy(1, 0, 0, &out));
+}
+
+test "projection page cache first fill reuses dense windows without displacing a racing publication" {
+    if (std.heap.pageSize() > page_size) return error.SkipZigTest;
+    var manager = resources.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.dense_snapshot_ordinal_windows = true;
+    manager.ordinal_expand = true;
+    manager.ordinal_first_fill = true;
+    const cache = try Cache.create(&manager);
+    defer cache.deinit();
+    var ordinals: [Cache.Mapping.width / 16]u32 = undefined;
+    var ids: [ordinals.len]u64 = undefined;
+    for (&ordinals, &ids, 0..) |*ordinal, *id, i| {
+        ordinal.* = @intCast(i * 16);
+        id.* = 1000 + i;
+    }
+    var dst: [ids.len]u64 = undefined;
+    var scan = cache.windowScan("source", &ordinals);
+    defer scan.finish();
+    try std.testing.expect(scan.windows);
+    const key = (scan.copy(0, &ordinals, &dst)).admit;
+    try std.testing.expect(key.empty_only);
+    try std.testing.expectEqual(0, cache.resident.load(.monotonic));
+    cache.putMapping(key, &ids);
+    try std.testing.expect(scan.copy(0, &ordinals, &dst) == .hit);
+    try std.testing.expectEqualSlices(u64, &ids, &dst);
+
+    // A different snapshot hashed to the same slot must wait for probation.
+    var next = cache.windowScan("restored", &ordinals);
+    defer next.finish();
+    next.base = scan.base;
+    try std.testing.expect(next.copy(0, &ordinals, &dst) == .miss);
+    const restored = next.copy(0, &ordinals, &dst).admit;
+    try std.testing.expect(!restored.empty_only);
+    var updated = ids;
+    updated[0] = 555;
+    cache.putMapping(restored, &updated);
+    cache.putMapping(key, &ids);
+    try std.testing.expect(next.copy(0, &ordinals, &dst) == .hit);
+    try std.testing.expectEqualSlices(u64, &updated, &dst);
+
+    // A sparse tail in an otherwise dense scan stays on probation.
+    try std.testing.expect(next.copy(1, &.{Cache.Mapping.width}, dst[0..1]) == .miss);
+    manager.ordinal_first_fill = false;
+    var ordinary = cache.windowScan("ordinary", &ordinals);
+    defer ordinary.finish();
+    ordinary.base = scan.base +% 2;
+    try std.testing.expect(ordinary.copy(0, &ordinals, &dst) == .miss);
 }
 
 test "projection page cache checks the whole mapping key across collisions and file leases" {
