@@ -26,6 +26,7 @@ from hosted_catalog_recovery import (
     measure_public_mixed_rows,
     measure_public_voter_crash,
     placement_intents_complete,
+    read_cold_receipt,
     write_failure_evidence,
 )
 from hosted_failover_comparison import (
@@ -200,6 +201,46 @@ class ComparisonTests(unittest.TestCase):
             report = write_failure_evidence(path)
             self.assertEqual(report["unconfirmed"], errors)
             self.assertEqual(len(report["refusals"]), 8)
+
+    def test_cold_receipt_reads_share_the_original_deadline_across_port_pressure(self):
+        uri = "http://localhost/documents/key?consistency=read_index"
+        busy = urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "busy"))
+        with (
+            patch(
+                "hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 1, 1, 1.05]
+            ),
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch(
+                "hosted_catalog_recovery.json_request",
+                side_effect=[busy, (503, b""), (404, b"")],
+            ) as get,
+        ):
+            self.assertEqual(read_cold_receipt(uri, 2), (404, b"", 1))
+        self.assertEqual([call.args for call in get.call_args_list], [(uri, "GET")] * 3)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in get.call_args_list], [2, 1, 0.95]
+        )
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 0.05])
+
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", side_effect=[0, 0, 0.5]),
+            patch("hosted_catalog_recovery.time.sleep") as sleep,
+            patch("hosted_catalog_recovery.json_request", side_effect=busy) as get,
+            self.assertRaises(TimeoutError),
+        ):
+            read_cold_receipt(uri, 0.5)
+        sleep.assert_called_once_with(0.5)
+        get.assert_called_once()
+        with (
+            patch("hosted_catalog_recovery.time.monotonic", return_value=0),
+            patch(
+                "hosted_catalog_recovery.json_request",
+                side_effect=ConnectionResetError(),
+            ) as get,
+            self.assertRaises(ConnectionResetError),
+        ):
+            read_cold_receipt(uri, 1)
+        get.assert_called_once()
 
     def test_unknown_increments_are_observed_without_replay_or_success(self):
         both = Barrier(2, timeout=5)

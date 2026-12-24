@@ -840,6 +840,27 @@ three increments. The client neither resubmitted them nor counted them
 as acknowledged. The logs do not establish the cause of the commit delay.
 The table excludes this entire interrupted run.
 
+The [isolated voter-loss trials](results/hosted-buffered-http-voter-loss-2026-12-24-macos-arm64.jsonl)
+used the same new binary with `--profile public_voter_crash --rounds 2
+--pairs-per-client 75 --cooldown-seconds 65`. Both majorities recovered
+all acknowledged writes. Two unacknowledged QuePaxa writes were present,
+so both are excluded from the acknowledged rates. The first new write
+column measures from voter loss to acknowledgement of a write dispatched
+after the loss. The shared machine was also running builds during part of
+this comparison. Rates and latencies are medians across two trials.
+
+| Engine | Acknowledged writes recovered | Unacknowledged present / absent | Ack/s | Write p99 ms | Strong read p99 ms | First new write ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Raft | 2,389 | 0 / 11 | 110.8 | 428.9 | 3546.8 | 4079.8 |
+| QuePaxa | 2,392 | 2 / 6 | 329.3 | 68.2 | 45.6 | 24.1 |
+
+Two previous full comparisons stopped during untimed Raft cold verification.
+The first exhausted local client ports. The second timed out reading while
+voters reported address unavailability. The verifier retries a local
+`EADDRNOTAVAIL` on the strong GET within the same 12-second deadline
+per key and voter. It reports the retry count and still fails on a socket
+timeout. All four isolated trials reported zero port retries.
+
 #### Coordinated catalog fault on macOS arm64, December 24
 
 The [24 trials](results/hosted-paired-midpoint-2026-12-24-macos-arm64.jsonl)

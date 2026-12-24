@@ -1262,6 +1262,31 @@ class UnconfirmedIncrement(AssertionError):
         super().__init__(f"writer_{client} increment {count} unconfirmed: {reason}")
 
 
+def local_port_exhausted(err):
+    return getattr(getattr(err, "reason", err), "errno", None) == errno.EADDRNOTAVAIL
+
+
+def read_cold_receipt(uri, deadline):
+    """Strong GET after the timed interval. Never replay the original mutation."""
+    port_retries = 0
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            status, body = json_request(uri, "GET", timeout=remaining)
+        except OSError as err:
+            if not local_port_exhausted(err):
+                raise
+            port_retries += 1
+            delay = 1
+        else:
+            if status != 503:
+                return status, body, port_retries
+            delay = 0.05
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
+    raise TimeoutError(
+        f"Cold receipt read expired after {port_retries} port retries: {uri}"
+    )
+
+
 def report_unconfirmed_increments(readers, key, expected, deadline):
     # Each writer has at most one outstanding increment. Observing its new
     # count proves visibility. An older count cannot rule out a later commit.
@@ -1278,11 +1303,7 @@ def report_unconfirmed_increments(readers, key, expected, deadline):
                     status, body = json_request(uri, "GET", timeout=min(8, remaining))
                     break
                 except OSError as err:
-                    if (
-                        getattr(getattr(err, "reason", err), "errno", None)
-                        != errno.EADDRNOTAVAIL
-                        or attempt == 30
-                    ):
+                    if not local_port_exhausted(err) or attempt == 30:
                         raise
                     evidence["port_retries"] = attempt + 1
                     time.sleep(1)
@@ -6219,6 +6240,7 @@ def assert_initial_placement(
 
         def verify(receipt):
             key, count, acknowledged = receipt
+            port_retries = 0
             present = []
             for voter in survivor_ids:
                 endpoint = restarted[voter]["api_url"]
@@ -6226,12 +6248,8 @@ def assert_initial_placement(
                     endpoint
                     + f"/db/v1/tables/placed/documents/{key}?consistency=read_index"
                 )
-                deadline = time.monotonic() + 12
-                while (remaining := deadline - time.monotonic()) > 0:
-                    status, body = json_request(uri, "GET", timeout=remaining)
-                    if status != 503:
-                        break
-                    time.sleep(0.05)
+                status, body, retries = read_cold_receipt(uri, time.monotonic() + 12)
+                port_retries += retries
                 assert status in (200, 404), (voter, key, status, body)
                 if status == 200:
                     row = json.loads(body)
@@ -6248,7 +6266,7 @@ def assert_initial_placement(
                 acknowledged,
                 present,
             )
-            return acknowledged, present[0]
+            return acknowledged, present[0], port_retries
 
         with ThreadPoolExecutor(max_workers=min(8, mixed_rows[0])) as pool:
             recovered = list(pool.map(verify, receipts))
@@ -6258,12 +6276,13 @@ def assert_initial_placement(
                     "phase": "public_voter_crash_cold_verification",
                     "data_backend": "quepaxa" if quepaxa_data else "raft",
                     "metadata_backend": metadata_backend,
-                    "acknowledged_recovered": sum(ack for ack, _ in recovered),
+                    "port_retries": sum(n for _, _, n in recovered),
+                    "acknowledged_recovered": sum(ack for ack, _, _ in recovered),
                     "unacknowledged_present": sum(
-                        not ack and present for ack, present in recovered
+                        not ack and present for ack, present, _ in recovered
                     ),
                     "unacknowledged_absent": sum(
-                        not ack and not present for ack, present in recovered
+                        not ack and not present for ack, present, _ in recovered
                     ),
                     "cold_voters": len(survivor_ids),
                 }
