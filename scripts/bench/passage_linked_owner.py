@@ -84,6 +84,20 @@ def sample(text):
     }
 
 
+def ordered_ids(reply, rows):
+    ids = [hit["_id"] for hit in reply.get("responses", [reply])[0]["hits"]["hits"]]
+    if (
+        len(ids) != 10
+        or len(set(ids)) != 10
+        or not all(
+            isinstance(i, str) and i.isascii() and i.isdecimal() and int(i) < rows
+            for i in ids
+        )
+    ):
+        raise ValueError("incomplete, duplicate or unknown result")
+    return ids
+
+
 def run(args, dense):
     def docker(*parts, **kwargs):
         return subprocess.check_output(
@@ -105,6 +119,7 @@ def run(args, dense):
         "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD",
         "-e",
         "ANTFLY_BENCH_OWNER_ALLOCATIONS=1",
+        *(["-e", "ANTFLY_EXPERIMENT_OWNER_SLABS=1"] if args.owner_slabs else []),
         "-p",
         "127.0.0.1::8080",
         "-p",
@@ -130,11 +145,23 @@ def run(args, dense):
         docker("cp", str(args.binary.resolve()), container + ":/antfly")
         docker("start", container)
         ports = {}
-        for port in (8080, 4200):
-            address = docker("port", container, f"{port}/tcp")
-            if not re.fullmatch(r"127\.0\.0\.1:\d+", address):
-                raise ValueError("expected loopback port")
-            ports[port] = int(address.split(":")[1])
+
+        def refresh_ports():
+            for port in (8080, 4200):
+                address = docker("port", container, f"{port}/tcp")
+                if not re.fullmatch(r"127\.0\.0\.1:\d+", address):
+                    raise ValueError("expected loopback port")
+                ports[port] = int(address.split(":")[1])
+
+        refresh_ports()
+
+        def measure():
+            snap = request("/metrics")
+            status = docker("exec", container, "cat", "/proc/1/status")
+            snap["anonymous"] = (
+                int(re.search(r"^RssAnon:\s+(\d+) kB$", status, re.MULTILINE)[1]) * 1024
+            )
+            return snap
 
         def request(path, obj=None):
             health = path == "/metrics"
@@ -214,6 +241,7 @@ def run(args, dense):
 
         rng = random.Random(17)
         timeline = {}
+        probes = []
         for start in range(0, args.rows, 128):
             docs = {}
             for k in range(start, start + 128):
@@ -222,21 +250,49 @@ def run(args, dense):
                     doc["_embeddings"] = {
                         "vec": [round(rng.uniform(-1, 1), 4) for _ in range(768)]
                     }
+                    if args.verify_restart and k % (args.rows // 8) == 0:
+                        probes.append(
+                            {
+                                "embeddings": doc["_embeddings"],
+                                "indexes": ["vec"],
+                                "limit": 10,
+                            }
+                        )
                 docs[str(k)] = doc
             result = request(table + "/batch", {"inserts": docs, "sync_level": "write"})
             if result.get("status") != "committed":
                 raise ValueError("missing acknowledgement")
             if (start + 128) % 4096 == 0:
-                timeline[str(start + 128)] = request("/metrics")
+                timeline[str(start + 128)] = measure()
         wait_for(ready)
         # Allow the server's normal stats sampler to observe each boundary.
         time.sleep(12)
-        timeline["indexed"] = request("/metrics")
+        timeline["indexed"] = measure()
         for _ in range(args.polls):
             if not ready():
                 raise ValueError("indexed count changed without a write")
         time.sleep(12)
-        timeline["idle"] = request("/metrics")
+        timeline["idle"] = measure()
+        if args.verify_restart:
+
+            def search():
+                return [
+                    ordered_ids(request(table + "/query", q), args.rows) for q in probes
+                ]
+
+            before = search()
+            docker("stop", "--timeout", "60", container)
+            if docker("inspect", "--format", "{{.State.ExitCode}}", container) != "0":
+                raise RuntimeError("unclean shutdown")
+            docker("start", container)
+            refresh_ports()
+            wait_for(up)
+            wait_for(ready)
+            if before != search():
+                raise ValueError("ordered results changed after restart")
+            # Wait for a fresh sample from the restarted metrics worker.
+            time.sleep(12)
+            timeline["recovered"] = measure()
         return timeline
     finally:
         docker("rm", "-f", "-v", container)
@@ -249,6 +305,8 @@ def main():
     p.add_argument("--rows", type=int, default=16384)
     p.add_argument("--polls", type=int, default=64)
     p.add_argument("--timeout", type=int, default=180)
+    p.add_argument("--owner-slabs", action="store_true")
+    p.add_argument("--verify-restart", action="store_true")
     p.add_argument("--require-attribution", action="store_true")
     args = p.parse_args()
     if not (
@@ -270,6 +328,8 @@ def main():
                     "dense": dense,
                     "sha256": digest,
                     "rows": args.rows,
+                    "owner_slabs": args.owner_slabs,
+                    "restart_checked": args.verify_restart,
                     "polls": args.polls,
                     "bytes_and_counts": series,
                 }
