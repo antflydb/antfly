@@ -38561,12 +38561,21 @@ pub const IndexManager = struct {
         const Pages = resource_manager_mod.ProjectionPageCache.Cache;
         const page_ordinals = 5 * snapshot_ordinal_batch;
 
-        // Dense ordinal values are inline primary metadata. Sharing the
-        // decoded bytes requires a proof of the complete pinned backend
-        // view. Neither a live ordinal map nor the replay number suffices.
+        // The scoped proof covers exactly the key family read by readAll.
+        // An unrelated mutable write need not invalidate an entire index.
+        // Unsupported backends and oversized proofs keep the full snapshot key.
+        fn ordinalProof(self: *@This(), txn: anytype, dst: []u8) ?[]const u8 {
+            var storage: [512]u8 = undefined;
+            var arena = std.heap.FixedBufferAllocator.init(&storage);
+            var list: std.ArrayListUnmanaged(u8) = .empty;
+            appendDenseMetadataPrefix(&list, arena.allocator(), self.index_name, "ordinal") catch return null;
+            return txn.snapshotPrefixCacheKey(list.items, dst);
+        }
+
         fn cacheContext(self: *@This(), rm: *resource_manager_mod.ResourceManager, ordinals: []const u32, dst: []u8) ?Pages.MappingScan {
             const txn = if (self.txn.read) |*t| t else return null;
-            const version = txn.snapshotCacheKey(dst[2..]) orelse return null;
+            const scoped = if (rm.ordinal_scope) self.ordinalProof(txn, dst[2..]) else null;
+            const version = scoped orelse txn.snapshotCacheKey(dst[2..]) orelse return null;
             if (self.index_name.len > dst.len - 2 - version.len) return null;
             std.mem.writeInt(u16, dst[0..2], @intCast(version.len), .little);
             const source = dst[0 .. 2 + version.len + self.index_name.len];
@@ -43801,13 +43810,17 @@ fn denseMetadataKeyAlloc(
 }
 
 fn denseMetadataPrefixAlloc(alloc: Allocator, index_name: []const u8, kind: ?[]const u8) !std.ArrayListUnmanaged(u8) {
-    const prefix = "\x00\x00__metadata__:dense2:";
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, prefix);
-    try internal_keys.appendEncodedComponent(&out, alloc, index_name);
-    if (kind) |kind_name| try internal_keys.appendEncodedComponent(&out, alloc, kind_name);
+    try appendDenseMetadataPrefix(&out, alloc, index_name, kind);
     return out;
+}
+
+fn appendDenseMetadataPrefix(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, index_name: []const u8, kind: ?[]const u8) !void {
+    const prefix = "\x00\x00__metadata__:dense2:";
+    try out.appendSlice(alloc, prefix);
+    try internal_keys.appendEncodedComponent(out, alloc, index_name);
+    if (kind) |kind_name| try internal_keys.appendEncodedComponent(out, alloc, kind_name);
 }
 
 fn legacyDenseIndexMetadataPrefixAlloc(alloc: Allocator, index_name: []const u8) ![]u8 {
@@ -50114,6 +50127,52 @@ test "dense bulk-ingest populates primary ordinal pages for identical pinned sou
     try std.testing.expectEqual(0, pages.resident.load(.monotonic));
 }
 
+test "dense bulk-ingest populates primary ordinal windows through unrelated writes only with scoped proof" {
+    const Reader = IndexManager.SnapshotOrdinalReader;
+    if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 4096;
+    const ordinals = try a.alloc(u32, n);
+    const ids = try a.alloc(u64, n);
+    const writes = try a.alloc(docstore_mod.KVPair, n);
+    for (ordinals, writes, 0..) |*ordinal, *write, j| {
+        ordinal.* = @intCast(j);
+        const value = try a.create([8]u8);
+        std.mem.writeInt(u64, value, 7 * j + 3, .little);
+        write.* = .{ .key = try denseOrdinalMappingKey(a, "vec", ordinal.*), .value = value };
+    }
+    try store.putBatchWithReplay(null, writes, &.{}, null);
+    try store.sync(true);
+    for ([_]bool{ false, true }) |scoped| {
+        var resources = resource_manager_mod.ResourceManager.init(.{});
+        defer resources.deinit(alloc);
+        resources.dense_snapshot_ordinal_ranges = true;
+        resources.dense_snapshot_ordinal_windows = true;
+        resources.ordinal_first_fill = true;
+        resources.ordinal_scope = scoped;
+        for (0..5) |round| {
+            try store.put("maintenance", &.{ @intFromBool(scoped), @intCast(round) });
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            var reader = Reader{ .alloc = alloc, .txn = &txn, .index_name = "vec" };
+            defer reader.close();
+            @memset(ids, 0);
+            try reader.readAll(ordinals, ids, true, &resources, std.testing.io);
+            try std.testing.expectEqual(@as(u64, if (scoped and round != 0) n else 0), reader.cache_hits);
+            for (ids, 0..) |id, j| try std.testing.expectEqual(7 * j + 3, id);
+        }
+    }
+}
+
 test "dense bulk-ingest populates primary ordinal windows across filters and snapshot changes" {
     const Reader = IndexManager.SnapshotOrdinalReader;
     if (std.heap.pageSize() > resource_manager_mod.ProjectionPageCache.page_size) return error.SkipZigTest;
@@ -50122,6 +50181,7 @@ test "dense bulk-ingest populates primary ordinal windows across filters and sna
     defer resources.deinit(alloc);
     resources.dense_snapshot_ordinal_ranges = true;
     resources.dense_snapshot_ordinal_windows = true;
+    resources.ordinal_scope = true;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);

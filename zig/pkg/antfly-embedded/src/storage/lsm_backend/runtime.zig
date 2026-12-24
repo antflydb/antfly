@@ -3863,6 +3863,26 @@ pub fn BoundReadTxn(comptime BackendType: type) type {
         /// Encode the actual immutable sources, including tombstones and
         /// ordering. Never sample a live revision or retain a source address.
         pub fn snapshotCacheKey(self: *const @This(), dst: []u8) ?[]const u8 {
+            return self.cacheKey(dst, null);
+        }
+
+        /// A projected key proves only inline point values under this prefix.
+        /// LSM deletes are point tombstones in the same ordered entry set.
+        /// Keep the full run version fence, even for unrelated compactions.
+        pub fn snapshotPrefixCacheKey(self: *const @This(), prefix: []const u8, dst: []u8) ?[]const u8 {
+            if (prefix.len == 0 or prefix.len > std.math.maxInt(u16)) return null;
+            return self.cacheKey(dst, prefix);
+        }
+
+        fn coversPrefix(self: *const @This(), table: *const State, prefix: []const u8) bool {
+            const pos = table.lowerBound(self.namespace, prefix);
+            if (pos == table.entryCount()) return false;
+            const first = table.entryAt(pos);
+            return state_mod.compareNamespace(state_mod.namespaceOf(first), self.namespace) == .eq and
+                std.mem.startsWith(u8, first.key, prefix);
+        }
+
+        fn cacheKey(self: *const @This(), dst: []u8, prefix: ?[]const u8) ?[]const u8 {
             const version = self.read_view.version orelse return null;
             if (!self.namespace.retainDataBlocks() or self.owns_mutable_snapshot) return null;
             const name = self.namespace.name orelse "";
@@ -3872,17 +3892,29 @@ pub fn BoundReadTxn(comptime BackendType: type) type {
             std.mem.writeInt(u64, dst[8..16], version.cacheId() orelse return null, .little);
             const mutable = self.mutable_snapshot.snapshot_id;
             if ((mutable == 0 and self.mutable_snapshot.entryCount() != 0) or mutable == std.math.maxInt(u64)) return null;
-            std.mem.writeInt(u64, dst[16..24], mutable, .little);
-            std.mem.writeInt(u64, dst[24..32], count, .little);
+            const keep_mutable = if (prefix) |p| self.coversPrefix(self.mutable_snapshot, p) else true;
+            std.mem.writeInt(u64, dst[16..24], if (keep_mutable) mutable else 0, .little);
             var pos: usize = 32;
             for (self.immutable_memtables) |table| {
                 if (table.snapshot_id == 0 or table.snapshot_id == std.math.maxInt(u64)) return null;
+                if (prefix) |p| if (!self.coversPrefix(table, p)) continue;
                 std.mem.writeInt(u64, dst[pos..][0..8], table.snapshot_id, .little);
                 pos += 8;
             }
+            std.mem.writeInt(u64, dst[24..32], (pos - 32) / 8, .little);
+            // The high flag separates scoped keys from whole-view identities.
             dst[pos] = @intFromBool(self.namespace.name != null);
-            @memcpy(dst[pos + 1 ..][0..name.len], name);
-            return dst[0 .. pos + 1 + name.len];
+            pos += 1;
+            if (prefix) |p| {
+                if (dst.len - pos - name.len < 2 + p.len) return null;
+                dst[pos - 1] |= 2;
+                std.mem.writeInt(u16, dst[pos..][0..2], @intCast(p.len), .little);
+                pos += 2;
+                @memcpy(dst[pos..][0..p.len], p);
+                pos += p.len;
+            }
+            @memcpy(dst[pos..][0..name.len], name);
+            return dst[0 .. pos + name.len];
         }
 
         pub fn open(backend: *BackendType, namespace: backend_types.Namespace) !@This() {
