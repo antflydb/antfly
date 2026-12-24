@@ -551,6 +551,71 @@ def test_managed_cli_rechecks_authority_at_durable_boundaries(
         page.assert_called_once()
 
 
+@pytest.mark.parametrize("boundary", ["open", "configure", "lock"])
+@pytest.mark.parametrize("kind", ["rotate", "migrate", "recover", "retire"])
+def test_first_intent_keeps_admitted_checkpoint_directory(
+    tmp_path, monkeypatch, boundary, kind
+):
+    from recovery import lifecycle
+
+    plan = rotation()
+    if kind == "migrate":
+        plan = dict(
+            operation=kind,
+            table="docs",
+            source=str(tmp_path / "source"),
+            source_sha256="ab" * 32,
+            schema={"storage_mode": "protected_document"},
+        )
+    elif kind != "rotate":
+        plan = dict(
+            operation=kind,
+            table="docs",
+            expected_file_id="ab" * 16,
+            version=None,
+            envelope_sha256="cd" * 32,
+        )
+    state = tmp_path / "receipts"
+    original = tmp_path / "original"
+    state.mkdir()
+    af = Mock()
+    db = Mock()
+    monkeypatch.setitem(sys.modules, "antfly_embedded", af)
+    advance_locked = lifecycle.advance
+
+    def replace(when):
+        if when == boundary:
+            state.rename(original)
+            state.mkdir()
+
+    def open_store(*args, **kwargs):
+        replace("open")
+        return nullcontext(db)
+
+    def lock(*args, **kwargs):
+        replace("lock")
+        return advance_locked(*args, **kwargs)
+
+    af.open.side_effect = open_store
+    db.configure_protected_tables.side_effect = lambda *a, **kw: replace("configure")
+    monkeypatch.setattr(lifecycle, "advance", lock)
+    with pytest.raises(ValueError, match="checkpoint directory changed before resume"):
+        lifecycle.advance_offline(
+            tmp_path / "store",
+            {},
+            {},
+            plan,
+            state / "cursor",
+            operator_secret=secrets.token_bytes(32),
+            store={"name": "offline"},
+            check_current=lambda: None,
+        )
+    assert db.configure_protected_tables.call_count == int(boundary != "open")
+    db.protected_table.assert_not_called()
+    assert not list(original.iterdir())
+    assert not list(state.iterdir())
+
+
 @pytest.mark.parametrize("boundary", ["stage", "publish"])
 def test_migration_rechecks_cursor_after_native_preflight(tmp_path, boundary):
     secret = secrets.token_bytes(32)

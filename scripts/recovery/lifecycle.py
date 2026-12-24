@@ -356,11 +356,27 @@ def _save(path, directory, state, secret, prior, before_publish=None):
 
 
 class CheckpointPin:
-    """Track one member across the gap between coordinator and member locks."""
+    """Track the cursor and its lock directory across offline store opens."""
 
     def __init__(self, path):
         self.path = path
+        self.directory = self._parent_identity()
         self.generation = self._observe()
+
+    def _parent_identity(self, fd=None):
+        # A first intent has no file to pin. Its parent is also the lock
+        # domain, and must survive the gap between admission and publication.
+        try:
+            info = self.path.parent.stat() if fd is None else os.fstat(fd)
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino
+
+    def check_directory(self, fd=None):
+        _require(
+            self._parent_identity(fd) == self.directory,
+            "lifecycle checkpoint directory changed before resume",
+        )
 
     def _observe(self):
         try:
@@ -371,6 +387,8 @@ class CheckpointPin:
         return file_generation(info)
 
     def check(self, *, before_resume=False):
+        if before_resume:
+            self.check_directory()
         _require(
             self._observe() == self.generation,
             "fleet member checkpoint changed before resume"
@@ -816,6 +834,7 @@ def pin_for_open(
     try:
         fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
         pin = CheckpointPin(path)
+        pin.check_directory(directory)
         cursor = LockedCheckpoint(
             path, directory, operator_secret, _initial(plan, kind, store)
         )
@@ -960,6 +979,8 @@ def advance(
     try:
         lock = fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX
         fcntl.flock(directory, lock | fcntl.LOCK_NB)
+        if checkpoint_pin is not None:
+            checkpoint_pin.check_directory(directory)
         cursor = LockedCheckpoint(
             path, directory, operator_secret, initial, dry_run=dry_run
         )
