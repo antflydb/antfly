@@ -51,12 +51,28 @@ pub const HostedGroupRouter = struct {
             policy: RoutePolicy,
             budget: RouteBudget,
         ) anyerror!?[]GroupRoute = null,
+        /// Whether this mounted voter can obtain the requested quorum proof
+        /// locally, without electing or forwarding to a leader.
+        local_quorum_read: ?*const fn (ptr: *anyopaque, group_id: u64) bool = null,
+        quorum_voter_endpoint: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, budget: RouteBudget) anyerror!?[]u8 = null,
+        /// Prefer the assigned worker for operations that wait for a shard's
+        /// derived projections. The destination still validates the request.
+        /// A catalog worker without a local replica may use the projection
+        /// owner as its preferred endpoint when the group has no leader.
+        prefer_projection_worker: bool = false,
+        projection_work_route: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, budget: RouteBudget) anyerror!?GroupRoute = null,
+        observe_read_endpoint_failure: ?*const fn (ptr: *anyopaque, uri: []const u8) void = null,
     };
 
     pub fn withBudget(self: HostedGroupRouter, budget: RouteBudget) HostedGroupRouter {
         var result = self;
         result.budget = budget;
         return result;
+    }
+
+    pub fn projectionWorkRoute(self: HostedGroupRouter, alloc: std.mem.Allocator, group: u64) !?GroupRoute {
+        const route = self.vtable.projection_work_route orelse return null;
+        return route(self.ptr, alloc, group, self.budget);
     }
 
     pub fn localNodeId(self: HostedGroupRouter) u64 {
@@ -91,6 +107,12 @@ pub const HostedGroupRouter = struct {
         try self.budget.check();
         if (self.vtable.node_base_uri_for_group) |fn_ptr| return try fn_ptr(self.ptr, alloc, group_id, node_id, self.budget);
         return try self.nodeBaseUri(alloc, node_id);
+    }
+
+    pub fn quorumVoterEndpoint(self: HostedGroupRouter, alloc: std.mem.Allocator, group: u64) !?[]u8 {
+        const read = self.vtable.quorum_voter_endpoint orelse return null;
+        try self.budget.check();
+        return read(self.ptr, alloc, group, self.budget);
     }
 
     pub fn fromManagedHttpHost(host: *raft_managed_host.ManagedHttpHost) HostedGroupRouter {
@@ -135,6 +157,10 @@ pub const CatalogBackedGroupRouter = struct {
     }
 
     pub fn router(self: *CatalogBackedGroupRouter) HostedGroupRouter {
+        return self.routerWithProjectionWork(null);
+    }
+
+    pub fn routerWithProjectionWork(self: *CatalogBackedGroupRouter, comptime resolve: @FieldType(HostedGroupRouter.VTable, "projection_work_route")) HostedGroupRouter {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -145,6 +171,9 @@ pub const CatalogBackedGroupRouter = struct {
                 .node_status = catalogBackedRouterNodeStatus,
                 .node_base_uri = catalogBackedRouterNodeBaseUri,
                 .node_base_uri_for_group = catalogBackedRouterNodeBaseUriForGroup,
+                .quorum_voter_endpoint = catalogBackedQuorumVoterEndpoint,
+                .prefer_projection_worker = resolve != null,
+                .projection_work_route = resolve,
             },
         };
     }
@@ -187,7 +216,7 @@ pub fn resolveCapturedGroupRoute(alloc: std.mem.Allocator, catalog: table_catalo
 pub fn resolveTableGroupRoutes(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, router: HostedGroupRouter, table: []const u8, groups: []const u64, policy: RoutePolicy) !?[]GroupRoute {
     var captured = (try table_catalog.authoritativeTableRoutingSnapshot(alloc, catalog, table, router.budget.clock.deadline_ns)) orelse return null;
     defer captured.deinit(alloc);
-    if (captured.execution == .raft) return resolveGroupRoutes(alloc, catalog, router, groups, policy);
+    if (captured.execution == .replicated) return resolveGroupRoutes(alloc, catalog, router, groups, policy);
     const routes = try alloc.alloc(GroupRoute, groups.len);
     var initialized: usize = 0;
     errdefer {
@@ -233,7 +262,18 @@ pub fn resolveGroupRoute(
     }
     const local_node_id = router.localNodeId();
     const local_status = router.localStatus(group_id);
+    if (local_status == .active) {
+        if (policy != .prefer_leader) return .local;
+        if (router.vtable.local_quorum_read) |local_quorum_read| {
+            if (local_quorum_read(router.ptr, group_id)) return .local;
+        }
+    }
     if (policy == .prefer_leader) {
+        // A successful lookup only selects an endpoint. Reads still take
+        // their requested barrier and writes still check authority there.
+        if (router.vtable.prefer_projection_worker) {
+            if (try router.projectionWorkRoute(alloc, group_id)) |worker| return worker;
+        }
         if (router.groupLeaderNodeId(group_id)) |leader_node_id| {
             if (leader_node_id == local_node_id and local_status == .active) return .local;
             if (leader_node_id != local_node_id) {
@@ -249,8 +289,6 @@ pub fn resolveGroupRoute(
             }
         }
     }
-
-    if (policy != .prefer_leader and local_status == .active) return .local;
 
     const maybe_router_node_ids = try router.groupNodeIds(alloc, group_id);
     const placement_node_ids = maybe_router_node_ids orelse blk: {
@@ -445,6 +483,26 @@ fn catalogBackedRouterNodeBaseUriForGroup(ptr: *anyopaque, alloc: std.mem.Alloca
     const store = storeForNode(snapshot.stores, node_id) orelse return null;
     if (!storeUsableForRemoteWrites(store)) return null;
     return try alloc.dupe(u8, store.api_url);
+}
+
+/// Discover a serving member of a leaderless group. The receiving endpoint
+/// still qualifies the route and establishes quorum safety before serving.
+fn catalogBackedQuorumVoterEndpoint(ptr: *anyopaque, a: std.mem.Allocator, group: u64, budget: RouteBudget) !?[]u8 {
+    const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
+    var clock = budget.clock;
+    if (budget.cancellation) |token| clock.cancellation = token;
+    var snapshot = try router.catalog.adminSnapshotWithBudget(clock);
+    defer router.catalog.freeAdminSnapshot(&snapshot);
+    var selected: ?metadata_table_manager.StoreRecord = null;
+    for (snapshot.placement_intents) |intent| {
+        if (intent.record.group_id != group or intent.serving_state != .serving) continue;
+        if (intent.record.bootstrap_mode != .quepaxa_genesis or intent.record.metadata_version == 0) return null;
+        const store = storeForNode(snapshot.stores, intent.record.local_node_id) orelse continue;
+        if (store.store_id != intent.store_id or !storeUsableForRemoteWrites(store)) continue;
+        if (selected == null or store.node_id < selected.?.node_id) selected = store;
+    }
+    try budget.check();
+    return if (selected) |store| try a.dupe(u8, store.api_url) else null;
 }
 
 fn groupLeaderStoreId(statuses: []const metadata_reconciler.MergedGroupStatus, group_id: u64) ?u64 {
@@ -842,9 +900,11 @@ fn consumerTests() type {
 
         test "catalog backed router skips non-serving relocation placements" {
             const FakeCatalog = struct {
-                fn iface() table_catalog.CatalogSource {
+                quepaxa: bool = false,
+
+                fn iface(self: *@This()) table_catalog.CatalogSource {
                     return .{
-                        .ptr = undefined,
+                        .ptr = self,
                         .vtable = &.{
                             .admin_snapshot = adminSnapshot,
                             .free_admin_snapshot = freeAdminSnapshot,
@@ -852,7 +912,15 @@ fn consumerTests() type {
                     };
                 }
 
-                fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+                fn placements(comptime quepaxa: bool) []raft_reconciler.PlacementIntent {
+                    return @constCast((&[_]raft_reconciler.PlacementIntent{
+                        .{ .store_id = 10, .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 1, .metadata_version = 1, .bootstrap_mode = if (quepaxa) .quepaxa_genesis else .empty }, .serving_state = .serving },
+                        .{ .store_id = 20, .record = .{ .group_id = 77, .replica_id = 2, .local_node_id = 2, .metadata_version = 1, .bootstrap_mode = if (quepaxa) .quepaxa_genesis else .empty }, .serving_state = .bootstrapping },
+                    })[0..]);
+                }
+
+                fn adminSnapshot(raw: *anyopaque) !metadata_api.AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
                     return .{
                         .status = .{ .metadata_group_id = 1, .metrics = .{} },
                         .tables = @constCast((&[_]metadata_table_manager.TableRecord{})[0..]),
@@ -861,10 +929,7 @@ fn consumerTests() type {
                             .{ .store_id = 10, .node_id = 1, .api_url = "http://node-1", .role = "data", .health_class = "healthy", .live = true },
                             .{ .store_id = 20, .node_id = 2, .api_url = "http://node-2", .role = "data", .health_class = "healthy", .live = true },
                         })[0..]),
-                        .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{
-                            .{ .store_id = 10, .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 1 }, .serving_state = .serving },
-                            .{ .store_id = 20, .record = .{ .group_id = 77, .replica_id = 2, .local_node_id = 2 }, .serving_state = .bootstrapping },
-                        })[0..]),
+                        .placement_intents = if (self.quepaxa) placements(true) else placements(false),
                         .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
                         .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
                         .merged_group_statuses = @constCast((&[_]metadata_reconciler.MergedGroupStatus{
@@ -876,9 +941,10 @@ fn consumerTests() type {
                 fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
             };
 
-            var catalog_router = CatalogBackedGroupRouter.init(FakeCatalog.iface(), 0);
+            var catalog: FakeCatalog = .{};
+            var catalog_router = CatalogBackedGroupRouter.init(catalog.iface(), 0);
             try std.testing.expectEqual(raft_host.HostedReplicaStatus.absent, catalog_router.router().nodeStatus(2, 77).?);
-            var route = (try resolveGroupRoute(std.testing.allocator, FakeCatalog.iface(), catalog_router.router(), 77, .prefer_leader)).?;
+            var route = (try resolveGroupRoute(std.testing.allocator, catalog.iface(), catalog_router.router(), 77, .prefer_leader)).?;
             defer route.deinit(std.testing.allocator);
             switch (route) {
                 .local => return error.TestExpectedRemoteServingRoute,
@@ -887,6 +953,11 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("http://node-1", remote.base_uri);
                 },
             }
+            try std.testing.expectEqual(null, try catalog_router.router().quorumVoterEndpoint(std.testing.allocator, 77));
+            catalog.quepaxa = true;
+            const voter = (try catalog_router.router().quorumVoterEndpoint(std.testing.allocator, 77)) orelse return error.TestExpectedRemoteServingRoute;
+            defer std.testing.allocator.free(voter);
+            try std.testing.expectEqualStrings("http://node-1", voter);
         }
     };
     return Suite;

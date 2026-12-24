@@ -26,6 +26,7 @@ pub const Token = struct {
     producer_name: []const u8,
     producer_kind: @FieldType(publication.Command, "producer_kind"),
     producer_generation: u64,
+    work_token: ?publication.WorkToken = null,
     artifact_name: []const u8,
     source: publication.Source,
     inherited_sources: std.ArrayList(publication.Source) = .empty,
@@ -195,9 +196,7 @@ pub const Token = struct {
     fn observeGuard(self: *Token, precondition: bool, key: []const u8, raw: ?[]const u8, position: ?publication.Position) !void {
         var digest: ?publication.Digest = null;
         if (raw) |value| {
-            var raw_digest: publication.Digest = undefined;
-            std.crypto.hash.sha2.Sha256.hash(value, &raw_digest, .{});
-            digest = raw_digest;
+            digest = try publication.guardDigest(key, value);
         }
         return self.observeDigest(precondition, key, digest, position, try self.sourceIndex(self.source.document_key));
     }

@@ -409,10 +409,30 @@ pub fn collectLocalSchemaProgressFromRuntime(
     ranges: []const table_manager.RangeRecord,
     stores: []const table_manager.StoreRecord,
 ) ![]table_manager.SchemaProgressRecord {
+    return (try runtimeSchemaProgressDelta(alloc, local_node_id, hosted_group_ids, tables, ranges, stores, &.{})).records;
+}
+
+pub const RuntimeSchemaProgress = struct {
+    records: []table_manager.SchemaProgressRecord,
+    needs_refresh: bool = false,
+};
+
+/// A missing or opening local range needs another observation even if no
+/// further writes arrive. A replicated acknowledgement for this host and
+/// schema version discharges that obligation until the catalog changes.
+pub fn runtimeSchemaProgressDelta(
+    alloc: std.mem.Allocator,
+    local_node_id: u64,
+    hosted_group_ids: []const u64,
+    tables: []const table_manager.TableRecord,
+    ranges: []const table_manager.RangeRecord,
+    stores: []const table_manager.StoreRecord,
+    acknowledged: []const table_manager.SchemaProgressRecord,
+) !RuntimeSchemaProgress {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const State = struct { version: u32, read_version: u32, target_full_text: bool, hosted: usize = 0, ready: bool = true };
+    const State = struct { version: u32, read_version: u32, target_full_text: bool, hosted: usize = 0, ready: bool = true, acknowledged: bool = false };
     var states: std.AutoHashMapUnmanaged(u64, State) = .empty;
     for (tables) |table| {
         if (table.read_schema_json.len == 0) continue;
@@ -423,7 +443,12 @@ pub fn collectLocalSchemaProgressFromRuntime(
             .target_full_text = try hasVersionedFullTextIndex(a, table.indexes_json, version),
         });
     }
-    if (states.count() == 0) return alloc.alloc(table_manager.SchemaProgressRecord, 0);
+    if (states.count() == 0) return .{ .records = &.{} };
+    for (acknowledged) |record| {
+        if (record.node_id != local_node_id) continue;
+        const state = states.getPtr(record.table_id) orelse continue;
+        state.acknowledged = record.schema_version == state.version;
+    }
     var ranges_by_group: std.AutoHashMapUnmanaged(u64, table_manager.RangeRecord) = .empty;
     for (ranges) |range| {
         const entry = try ranges_by_group.getOrPut(a, range.group_id);
@@ -450,9 +475,15 @@ pub fn collectLocalSchemaProgressFromRuntime(
     }
     var out: std.ArrayListUnmanaged(table_manager.SchemaProgressRecord) = .empty;
     errdefer out.deinit(alloc);
+    var pending = false;
     var entries = states.iterator();
     while (entries.next()) |entry| {
-        if (entry.value_ptr.hosted != 0 and entry.value_ptr.ready) try out.append(alloc, .{
+        if (entry.value_ptr.hosted == 0 or entry.value_ptr.acknowledged) continue;
+        if (!entry.value_ptr.ready) {
+            pending = true;
+            continue;
+        }
+        try out.append(alloc, .{
             .table_id = entry.key_ptr.*,
             .node_id = local_node_id,
             .schema_version = entry.value_ptr.version,
@@ -463,7 +494,7 @@ pub fn collectLocalSchemaProgressFromRuntime(
             return x.table_id < y.table_id or (x.table_id == y.table_id and x.node_id < y.node_id);
         }
     }.lessThan);
-    return out.toOwnedSlice(alloc);
+    return .{ .records = try out.toOwnedSlice(alloc), .needs_refresh = pending };
 }
 
 // Benchmark oracle for the former repeated-scan collector.
@@ -990,6 +1021,13 @@ fn findLocalRuntimeStatus(
     return null;
 }
 
+pub fn runtimeReadyForSchemaMigration(alloc: std.mem.Allocator, table: table_manager.TableRecord, range: table_manager.RangeRecord, runtime: table_manager.RuntimeGroupStatusReport) !bool {
+    const version = try schemaVersion(alloc, table.schema_json);
+    const read_version = try schemaVersion(alloc, table.read_schema_json);
+    return runtime.schema_epoch == version and runtime.target_observation_complete and
+        runtimeHasReadySchemaVersionIndex(runtime, range, version, read_version, try hasVersionedFullTextIndex(alloc, table.indexes_json, version));
+}
+
 fn runtimeHasReadySchemaVersionIndex(
     runtime: table_manager.RuntimeGroupStatusReport,
     range: table_manager.RangeRecord,
@@ -1478,29 +1516,30 @@ fn implementationTests() type {
                 .runtime_statuses = runtimes[0..1],
             }};
 
-            const partial = try collectLocalSchemaProgressFromRuntime(
-                std.testing.allocator,
-                3,
-                &hosted,
-                &tables,
-                &ranges,
-                &stores,
-            );
-            defer std.testing.allocator.free(partial);
-            try std.testing.expectEqual(@as(usize, 0), partial.len);
+            const stale = [_]table_manager.SchemaProgressRecord{
+                .{ .table_id = 11, .node_id = 3, .schema_version = 0 },
+                .{ .table_id = 11, .node_id = 4, .schema_version = 1 },
+            };
+            const partial = try runtimeSchemaProgressDelta(std.testing.allocator, 3, &hosted, &tables, &ranges, &stores, &stale);
+            defer std.testing.allocator.free(partial.records);
+            try std.testing.expectEqual(@as(usize, 0), partial.records.len);
+            try std.testing.expect(partial.needs_refresh);
+            const remote = try runtimeSchemaProgressDelta(std.testing.allocator, 3, &.{99}, &tables, &ranges, &stores, &.{});
+            defer std.testing.allocator.free(remote.records);
+            try std.testing.expect(!remote.needs_refresh);
 
             stores[0].runtime_statuses = &runtimes;
-            const complete = try collectLocalSchemaProgressFromRuntime(
-                std.testing.allocator,
-                3,
-                &hosted,
-                &tables,
-                &ranges,
-                &stores,
-            );
-            defer std.testing.allocator.free(complete);
-            try std.testing.expectEqual(@as(usize, 1), complete.len);
-            try std.testing.expectEqual(@as(u32, 1), complete[0].schema_version);
+            const complete = try runtimeSchemaProgressDelta(std.testing.allocator, 3, &hosted, &tables, &ranges, &stores, &stale);
+            defer std.testing.allocator.free(complete.records);
+            try std.testing.expect(!complete.needs_refresh);
+            try std.testing.expectEqual(@as(usize, 1), complete.records.len);
+            try std.testing.expectEqual(@as(u32, 1), complete.records[0].schema_version);
+
+            stores[0].runtime_statuses = &.{};
+            const acknowledged = try runtimeSchemaProgressDelta(std.testing.allocator, 3, &hosted, &tables, &ranges, &stores, complete.records);
+            defer std.testing.allocator.free(acknowledged.records);
+            try std.testing.expect(!acknowledged.needs_refresh);
+            try std.testing.expectEqual(@as(usize, 0), acknowledged.records.len);
         }
 
         test "table provisioner reads restore progress through shard owner adapter" {

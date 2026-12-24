@@ -52,7 +52,7 @@ pub fn causeId(a: A, owner: state.Owner, event: index.Invalidation) !groups.Dige
 pub fn currentProgress(a: A, txn: anytype, owner: state.Owner, event: index.Invalidation) !?Progress {
     const group = state.Group{ .definition = event.definition, .key = event.partition.group };
     const value = (try state.readRecord(Progress, a, txn, try selectedKey(a, group, owner, event))) orelse return null;
-    if (value.source_revision != event.source_revision or !std.mem.eql(u8, &value.event_digest, &(try fingerprint(a, event)))) return null;
+    if (value.source_revision != event.source_revision or !try state.matchesInvalidation(a, txn, owner, event, value.event_digest)) return null;
     if (try state.readSnapshot(a, txn, group, event.partition) == null and try state.pendingFor(a, txn, group, event.partition) == null) return null;
     return value;
 }
@@ -90,7 +90,6 @@ pub fn advanceHorizons(a: A, txn: anytype, owner: state.Owner, event: index.Inva
     }
     const revision = try state.invalidate(a, txn, owner, event);
     if (progress.source_revision < event.source_revision) progress = .{ .source_revision = event.source_revision, .event_digest = digest };
-    if (!std.mem.eql(u8, &progress.event_digest, &digest)) return error.GroupedSourceCorrupt;
     if (progress.enrollment != revision or progress.causal_version != 1) progress = .{ .source_revision = event.source_revision, .event_digest = digest, .enrollment = revision, .causal_version = 1 };
     if (progress.ordinal == null) {
         // Queue ordinals are scheduling lower bounds and can retain much older

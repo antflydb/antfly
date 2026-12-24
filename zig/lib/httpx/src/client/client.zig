@@ -1695,155 +1695,60 @@ pub const Client = struct {
 
     /// Executes the actual HTTP request.
     fn executeRequest(self: *Self, req: *Request, timeout_override_ms: ?u64, deadline_ms: ?i64, cancellation: ?CancellationToken) !Response {
-        if (cancellation) |signal| return self.executeRequestCancellable(req, timeout_override_ms, deadline_ms, signal);
-        try ensureRequestDeadline(self.io, deadline_ms);
-        var interrupt: RequestInterrupt = .{};
-        if (deadline_ms == null) return self.executeRequestWithRetries(req, timeout_override_ms, deadline_ms, &interrupt);
-
-        const RequestResult = anyerror!Response;
-        const SelectResult = union(enum) {
-            request: RequestResult,
-            watchdog: anyerror!RequestWatchdogOutcome,
-        };
-        const Task = struct {
-            fn requestTask(client: *Self, request_value: *Request, socket_timeout_ms: ?u64, request_deadline_ms: ?i64, request_interrupt: *RequestInterrupt) RequestResult {
-                return client.executeRequestWithRetries(request_value, socket_timeout_ms, request_deadline_ms, request_interrupt);
-            }
-
-            fn watchdogTask(io: Io, stop: *const std.atomic.Value(u32), deadline: ?i64) anyerror!RequestWatchdogOutcome {
-                return waitForRequestDeadline(io, stop, null, deadline);
-            }
-
-            fn drainLateResult(result: SelectResult) void {
-                switch (result) {
-                    .request => |request_result| {
-                        if (request_result) |response_value| {
-                            var response = response_value;
-                            response.deinit();
-                        } else |_| {}
-                    },
-                    .watchdog => {},
-                }
-            }
-        };
-
-        var select_buffer: [2]SelectResult = undefined;
-        var select = Io.Select(SelectResult).init(self.io, &select_buffer);
-        var watchdog_stop = std.atomic.Value(u32).init(0);
-        // The watchdog must own concurrency. `Io.async` is allowed to run it
-        // eagerly once the async pool is saturated; an eager watchdog cannot
-        // observe request completion because this caller has not reached
-        // `select.await` yet, turning a fast request into a full timeout.
-        // Admit the watchdog first: failure to reserve the network task must
-        // happen before any bytes are sent, not cancel an accepted mutation.
-        var admission = TaskAdmission.init(self.io, deadline_ms, null);
-        try admission.concurrent(&select, .watchdog, Task.watchdogTask, .{ self.io, &watchdog_stop, deadline_ms });
-        admission.concurrent(&select, .request, Task.requestTask, .{ self, req, timeout_override_ms, deadline_ms, &interrupt }) catch |err| {
-            stopRequestWatchdog(self.io, &watchdog_stop, null);
-            while (select.cancel()) |late| Task.drainLateResult(late);
-            return err;
-        };
-        errdefer {
-            interrupt.cancel(self.io);
-            while (select.cancel()) |late| Task.drainLateResult(late);
-        }
-
-        const first = try select.await();
-        switch (first) {
-            .request => |request_result| {
-                stopRequestWatchdog(self.io, &watchdog_stop, null);
-                select.cancelDiscard();
-                return try request_result;
-            },
-            .watchdog => |watchdog_result| {
-                interrupt.cancel(self.io);
-                while (select.cancel()) |late| Task.drainLateResult(late);
-                return switch (try watchdog_result) {
-                    .timed_out => error.Timeout,
-                    .cancelled => unreachable,
-                    .stopped => error.Canceled,
-                };
-            },
-        }
-    }
-
-    fn executeRequestCancellable(
-        self: *Self,
-        req: *Request,
-        timeout_override_ms: ?u64,
-        deadline_ms: ?i64,
-        cancellation: CancellationToken,
-    ) !Response {
-        if (cancellation.isCancelled()) return error.Cancelled;
+        if (cancellation) |signal| if (signal.isCancelled()) return error.Cancelled;
         try ensureRequestDeadline(self.io, deadline_ms);
         var interrupt: RequestInterrupt = .{ .external_cancellation = cancellation };
-        // Own the complete request attempt in a cancellable std.Io task for
-        // every protocol. The socket interrupt handles established HTTP/1 and
-        // HTTP/2 connections; cancelling the task also reaches operations that
-        // precede socket publication, including hostname lookup and connect.
-        const RequestResult = anyerror!Response;
-        const SelectResult = union(enum) {
-            request: RequestResult,
-            watchdog: anyerror!RequestWatchdogOutcome,
-        };
+        if (deadline_ms == null and cancellation == null)
+            return self.executeRequestWithRetries(req, timeout_override_ms, deadline_ms, &interrupt);
+
+        // The caller already waits for the network task. Park it on the
+        // completion word with the original deadline instead of reserving a
+        // second worker for the watchdog. Keep DNS and connect cancellable
+        // even before a socket is available to interrupt.
+        const Result = union(enum) { request: anyerror!Response };
         const Task = struct {
-            fn requestTask(client: *Self, request_value: *Request, socket_timeout_ms: ?u64, request_deadline_ms: ?i64, request_interrupt: *RequestInterrupt) RequestResult {
-                return client.executeRequestWithRetries(request_value, socket_timeout_ms, request_deadline_ms, request_interrupt);
-            }
-
-            fn watchdogTask(io: Io, stop: *const std.atomic.Value(u32), signal: CancellationToken, deadline: ?i64) anyerror!RequestWatchdogOutcome {
-                return waitForRequestDeadline(io, stop, signal, deadline);
-            }
-
-            fn drainLateResult(result: SelectResult) void {
-                switch (result) {
-                    .request => |request_result| if (request_result) |response_value| {
-                        var response = response_value;
-                        response.deinit();
-                    } else |_| {},
-                    .watchdog => {},
-                }
+            fn run(client: *Self, request_value: *Request, socket_timeout: ?u64, deadline: ?i64, control: *RequestInterrupt, done: *std.atomic.Value(u32)) anyerror!Response {
+                defer stopRequestWatchdog(client.io, done, control.external_cancellation);
+                return client.executeRequestWithRetries(request_value, socket_timeout, deadline, control);
             }
         };
-
-        var select_buffer: [2]SelectResult = undefined;
-        var select = Io.Select(SelectResult).init(self.io, &select_buffer);
-        var watchdog_stop = std.atomic.Value(u32).init(0);
+        var done = std.atomic.Value(u32).init(0);
+        var buffer: [1]Result = undefined;
+        var select = Io.Select(Result).init(self.io, &buffer);
         var admission = TaskAdmission.init(self.io, deadline_ms, cancellation);
-        try admission.concurrent(&select, .watchdog, Task.watchdogTask, .{ self.io, &watchdog_stop, cancellation, deadline_ms });
-        admission.concurrent(&select, .request, Task.requestTask, .{ self, req, timeout_override_ms, deadline_ms, &interrupt }) catch |err| {
-            stopRequestWatchdog(self.io, &watchdog_stop, cancellation);
-            while (select.cancel()) |late| Task.drainLateResult(late);
-            return err;
-        };
-        errdefer {
-            interrupt.cancel(self.io);
-            while (select.cancel()) |late| Task.drainLateResult(late);
-        }
-        const first = try select.await();
-        switch (first) {
-            .request => |request_result| {
-                stopRequestWatchdog(self.io, &watchdog_stop, cancellation);
-                select.cancelDiscard();
-                if (cancellation.isCancelled()) {
-                    if (request_result) |response_value| {
-                        var response = response_value;
+        try admission.concurrent(&select, .request, Task.run, .{ self, req, timeout_override_ms, deadline_ms, &interrupt, &done });
+        const result = wait: {
+            errdefer {
+                interrupt.cancel(self.io);
+                while (select.cancel()) |late| {
+                    if (late.request) |value| {
+                        var response = value;
                         response.deinit();
                     } else |_| {}
-                    return error.Cancelled;
                 }
-                return try request_result;
-            },
-            .watchdog => |watchdog_result| {
-                interrupt.cancel(self.io);
-                while (select.cancel()) |late| Task.drainLateResult(late);
-                return switch (try watchdog_result) {
-                    .cancelled => error.Cancelled,
-                    .timed_out => error.Timeout,
-                    .stopped => if (cancellation.isCancelled()) error.Cancelled else error.Canceled,
-                };
-            },
-        }
+            }
+            switch (try waitForRequestDeadline(self.io, &done, cancellation, deadline_ms)) {
+                .timed_out => return error.Timeout,
+                .cancelled => return error.Cancelled,
+                .stopped => {
+                    if (cancellation) |signal| if (signal.isCancelled()) return error.Cancelled;
+                    // Cancellation of the waiting task also stops a futex wait.
+                    if (done.load(.acquire) == 0) return error.Canceled;
+                },
+            }
+            // Completion is signaled just before the task publishes its result.
+            // Join before releasing any request-owned memory.
+            break :wait try select.await();
+        };
+        select.cancelDiscard();
+        if (cancellation) |signal| if (signal.isCancelled()) {
+            if (result.request) |value| {
+                var response = value;
+                response.deinit();
+            } else |_| {}
+            return error.Cancelled;
+        };
+        return result.request;
     }
 
     fn executeRequestWithRetries(self: *Self, req: *Request, timeout_override_ms: ?u64, deadline_ms: ?i64, interrupt: *RequestInterrupt) !Response {
@@ -5914,7 +5819,7 @@ test "request task admission bounds handoff retries cancellation and deadlines" 
     try std.testing.expectEqual(@as(usize, 0), fixture.sleeps);
 }
 
-test "request task admission saturation unwinds watchdog without sending" {
+test "request task admission saturation refuses before sending" {
     const allocator = std.testing.allocator;
     var io_impl = Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .limited(1) });
     defer io_impl.deinit();
@@ -5936,9 +5841,19 @@ test "request task admission saturation unwinds watchdog without sending" {
         }.send,
     };
     var cancel = std.atomic.Value(bool).init(false);
-    for ([_]?CancellationToken{ null, .fromAtomic(&cancel) }) |signal| {
+    const signals = [_]?CancellationToken{ null, .fromAtomic(&cancel) };
+    {
+        var blocked: Io.Event = .unset;
+        var busy = try io.concurrent(Io.Event.wait, .{ &blocked, io });
+        defer busy.cancel(io) catch {};
+        for (signals) |signal| {
+            const options: RequestOptions = .{ .cancellation = signal, .delivery_observer = observer };
+            try std.testing.expectError(error.ConcurrencyUnavailable, client.get("http://127.0.0.1:1/", options));
+        }
+    }
+    // Streaming still admits a watchdog before its network task.
+    for (signals) |signal| {
         const options: RequestOptions = .{ .cancellation = signal, .delivery_observer = observer };
-        try std.testing.expectError(error.ConcurrencyUnavailable, client.get("http://127.0.0.1:1/", options));
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
         defer bytes.deinit(allocator);
         try std.testing.expectError(error.ConcurrencyUnavailable, client.getToWriter("http://127.0.0.1:1/", options, arrayListWriter(&bytes, allocator), null, null));
@@ -5946,6 +5861,75 @@ test "request task admission saturation unwinds watchdog without sending" {
     }
     try std.testing.expectError(error.ConcurrencyUnavailable, client.connectHost("127.0.0.1", 1, null));
     try std.testing.expectEqual(@as(usize, 0), sends.load(.acquire));
+}
+
+test "request task admission needs only one worker for bounded buffered requests" {
+    const TestServer = @import("../testing.zig").TestServer;
+    const allocator = std.testing.allocator;
+    var pool = Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .limited(1) });
+    defer pool.deinit();
+    var client = Client.initWithConfig(allocator, pool.io(), .{
+        .keep_alive = false,
+        .retry_policy = .{ .max_retries = 0 },
+        .timeouts = .{ .connect_ms = 5000, .request_ms = 5000 },
+    });
+    defer client.deinit();
+    var cancelled = std.atomic.Value(bool).init(false);
+    for ([_]?CancellationToken{ null, .fromAtomic(&cancelled) }) |signal| {
+        var server = try TestServer.start(allocator, std.testing.io, &.{.{ .method = .GET, .path = "/", .respond = .{ .body = "ok" } }});
+        defer server.deinit();
+        var serving = try std.testing.io.concurrent(TestServer.handleOne, .{&server});
+        defer serving.cancel(std.testing.io) catch {};
+        var response = try client.get(server.baseUrl(), .{ .cancellation = signal });
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try serving.await(std.testing.io);
+        try std.testing.expectEqual(@as(usize, 1), server.routeHitCount(0));
+    }
+}
+
+test "request task admission drains a dispatched mutation when the waiting caller is cancelled" {
+    const fixture = @import("../testing.zig");
+    const io = std.testing.io;
+    const Task = struct {
+        var received: Io.Event = .unset;
+
+        fn observe(_: fixture.RequestInfo) !void {
+            received.set(std.testing.io);
+        }
+
+        fn send(client: *Client, url: []const u8) !void {
+            var response = try client.request(.POST, url, .{ .borrowed_body = "mutation" });
+            response.deinit();
+        }
+    };
+    Task.received = .unset;
+    var server = try fixture.TestServer.start(std.testing.allocator, io, &.{.{
+        .method = .POST,
+        .path = "/",
+        .assert_request = Task.observe,
+        .respond = .{ .wait_for_disconnect_ms = 5000 },
+    }});
+    defer server.deinit();
+    var serving = try io.concurrent(fixture.TestServer.handleOne, .{&server});
+    defer serving.cancel(io) catch {};
+    var client = Client.initWithConfig(std.testing.allocator, io, .{
+        .keep_alive = true,
+        .timeouts = .{ .request_ms = 30_000 },
+    });
+    defer client.deinit();
+    var caller = try io.concurrent(Task.send, .{ &client, server.baseUrl() });
+    defer caller.cancel(io) catch {};
+    try Task.received.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    try std.testing.expectError(error.Canceled, caller.cancel(io));
+    // abortRequest uses zero linger on native sockets. The server can
+    // observe a reset instead of EOF, but must never time out.
+    serving.await(io) catch |err| switch (err) {
+        error.RecvFailed => {},
+        else => return err,
+    };
+    try std.testing.expectEqual(@as(usize, 1), server.routeHitCount(0));
+    try std.testing.expectEqual(@as(usize, 0), client.pool.stats().total);
 }
 
 test "successful H1 requests do not wait for their timeout deadline" {

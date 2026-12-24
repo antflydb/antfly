@@ -15,7 +15,7 @@
 
 //! Durable receiver-verified census progress. Preparation owns its bytes and
 //! runs outside the writer; commit repeats causal fences and predecessor CAS.
-//! Root-only scope closure is receiver-derived, not a sender claim. Neither
+//! The receiver checks root or unit scope closure locally. Neither
 //! enumeration nor one closed stream is document discharge or replay ACK.
 const std = @import("std");
 const census = @import("artifact_stream_census.zig");
@@ -45,25 +45,30 @@ pub const Record = struct {
     digest: publication.Digest,
     /// Locally verified scope closure, never copied from a sender's claim.
     closed: bool,
+    tracks_production: bool,
 };
 
 fn decode(raw: []const u8, selected: *const Key, root: u128) !Record {
+    const current = std.mem.startsWith(u8, raw, "AVP3");
     if (raw.len < 343 or raw.len > 343 + 2 * checkpoints.max_cursor_bytes + @import("artifact_chunk_scan_position.zig").max_encoded_bytes or
-        !std.mem.eql(u8, raw[0..4], "AVP2") or raw[68] > 1) return error.ArtifactCatalogCorrupt;
+        (!current and !std.mem.eql(u8, raw[0..4], "AVP2")) or raw[68] > @as(u8, if (current) 3 else 1)) return error.ArtifactCatalogCorrupt;
     var digest: publication.Digest = undefined;
     std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], &digest, .{});
     if (!std.mem.eql(u8, &digest, raw[raw.len - 32 ..])) return error.ArtifactCatalogCorrupt;
     const loaded = try checkpoints.decode(raw[69 .. raw.len - 32]);
     const state = loaded.state;
-    if ((raw[68] == 1 and !state.enumerated) or root == 0 or state.root_incarnation != root or
+    const closed = raw[68] & 1 != 0;
+    const produced = raw[68] & 2 != 0;
+    if ((produced and state.members == 0) or (closed and !state.enumerated) or root == 0 or state.root_incarnation != root or
         !std.mem.eql(u8, selected[0..prefix.len], prefix) or
         !std.mem.eql(u8, selected[prefix.len..][0..24], &state.observation.authority.namespace) or
         std.mem.readInt(u64, selected[prefix.len + 24 ..][0..8], .big) != state.observation.authority.epoch or
         std.mem.readInt(u128, selected[prefix.len + 32 ..][0..16], .big) != root) return error.ArtifactCatalogCorrupt;
     return .{
-        .closed = raw[68] == 1,
+        .closed = closed,
+        .tracks_production = current,
         .root = root,
-        .progress = .{ .observation = state.observation, .cursor = state.cursor, .scan_cursor = state.scan_cursor, .logical_scan_cursor = state.logical_scan_cursor, .members = state.members, .chain = state.chain, .enumerated = state.enumerated },
+        .progress = .{ .observation = state.observation, .cursor = state.cursor, .scan_cursor = state.scan_cursor, .logical_scan_cursor = state.logical_scan_cursor, .members = state.members, .produced = produced, .chain = state.chain, .enumerated = state.enumerated },
         .claim = .{ .before = raw[4..36].*, .after = raw[36..68].* },
         .digest = digest,
     };
@@ -90,6 +95,7 @@ pub const Prepared = struct {
     expected: ?publication.Digest,
     record: Record,
     document: []u8,
+    coverage: ?bool = null,
     pub fn deinit(self: *Prepared) void {
         self.alloc.free(self.encoded);
         self.alloc.free(self.document);
@@ -128,20 +134,23 @@ pub const Closure = struct {
 };
 
 /// Prepare from the receiver's durable registry, never a sender's cursor or
-/// an uncommitted Page. The root-only producer contract establishes a closed
-/// scope set. Unit/extraction producers need their own upstream scope census;
-/// until it is certified they cannot reuse this root boundary as closure.
+/// an uncommitted Page. Recheck unit closure against this receiver's root.
 pub fn prepareClosure(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Request, plan: *const Plan) !Closure {
     if (root == 0) return error.DurableRootIncarnationUnavailable;
     const authority = (try publication.authority(txn)) orelse return error.ArtifactCatalogDrift;
     try census.requireStreamPlan(alloc, txn, request, plan, authority);
     const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
     const requirement = try completion.providerFor(request);
-    if (!try completion.rootChunkScopeClosed(request.artifact_name)) return error.ArtifactPublicationPending;
+    if (!completion.unit_children.contains(request.artifact_name) and !try completion.rootChunkScopeClosed(request.artifact_name)) return error.ArtifactPublicationPending;
     const record = (try load(txn, root, request, plan)) orelse return error.ArtifactPublicationPending;
-    if (!record.closed) return error.ArtifactPublicationPending;
-    const observation = record.progress.observation;
+    // A completion pass can race the producer's first scan after reopening
+    // an AVP2 prefix. Keep the obligation live until that scan has verified
+    // the outcome and installed a current record.
+    if (!record.closed or !record.tracks_production) return error.ArtifactPublicationPending;
+    var observation = record.progress.observation;
     try observation.requireCurrent(txn, request.doc_key);
+    if (completion.unit_children.contains(request.artifact_name))
+        try census.observeUpstream(alloc, txn, root, request, plan, &observation);
     const selected = try key(authority, root, request, plan);
     const raw = try txn.get(&selected);
     return .{
@@ -229,27 +238,12 @@ pub fn prepareExtractionClosure(alloc: std.mem.Allocator, txn: anytype, root: u1
     if (request.doc_key.len > checkpoints.max_cursor_bytes or request.artifact_name.len == 0 or request.kind != .asset) return error.InvalidBatchRequest;
     const authorized = (try @import("artifact_producer_input.zig").authorizeTemplate(alloc, txn, request, plan)) orelse return error.ArtifactCatalogDrift;
     if (authorized.requirement.scope != .producer_defined) return error.ArtifactCatalogDrift;
-    const extraction = @import("artifact_extraction_generation.zig");
-    const selected_scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(alloc, request.doc_key, request.artifact_name);
-    defer alloc.free(selected_scope);
-    var view = (try extraction.View(@typeInfo(@TypeOf(txn)).pointer.child).open(alloc, txn, selected_scope)) orelse return error.ArtifactPublicationPending;
-    defer view.deinit();
-    if (!std.meta.eql(view.plan.core.spec.authority, authorized.authority)) return error.ArtifactCatalogDrift;
-    const encoded_head = view.plan.core.spec.encode();
     const provenance = @import("artifact_producer_provenance.zig");
-    var accepted = (try provenance.readCurrentForArtifact(alloc, txn, view.plan.core.head_key, &encoded_head)) orelse return error.ArtifactPublicationPending;
+    var accepted = try provenance.AcceptedDirectory(@TypeOf(txn)).open(alloc, txn, authorized.authority, request.doc_key, request.artifact_name);
     defer accepted.deinit();
-    const proof = accepted.proof;
-    if (proof.producer_kind != .enrichment or proof.producer_scope_key.len != 0 or
-        proof.producer_generation != authorized.authority.epoch or
-        !std.mem.eql(u8, proof.producer_name, request.artifact_name) or
-        !std.mem.eql(u8, proof.producer_artifact_name, request.artifact_name) or
-        !std.mem.eql(u8, &proof.input_digest, &view.plan.core.spec.input_digest)) return error.ArtifactCatalogCorrupt;
-    const head_effect = for (proof.effects) |effect| {
-        if (std.mem.eql(u8, effect.key, view.plan.core.head_key)) break effect;
-    } else return error.ArtifactCatalogCorrupt;
-    if (head_effect.source_index >= proof.sources.len or
-        !std.mem.eql(u8, proof.sources[head_effect.source_index].document_key, request.doc_key)) return error.ArtifactCatalogCorrupt;
+    const view = &accepted.view;
+    const encoded_head = view.plan.core.spec.encode();
+    const proof = accepted.proof.proof;
     const certificate = try provenance.captureCurrentArtifactCertificate(txn, authorized.authority, view.plan.core.head_key, proof);
     const state_value = try txn.get(view.plan.core.state_key);
     const directory_value = try txn.get(view.plan.progress);
@@ -726,7 +720,33 @@ pub fn prepareCommand(alloc: std.mem.Allocator, txn: anytype, root: u128, comman
     }
     var request = selected orelse return error.ArtifactCatalogDrift;
     request.doc_key = page.document_key;
-    return (try prepare(alloc, txn, root, request, plan, .{ .visits = page.visits, .bytes = page.bytes }, .{ .before = page.before, .after = page.after })) orelse error.EnrichmentSourceChanged;
+    var result = (try prepare(alloc, txn, root, request, plan, .{ .visits = page.visits, .bytes = page.bytes }, .{ .before = page.before, .after = page.after })) orelse return error.EnrichmentSourceChanged;
+    errdefer result.deinit();
+    if (!result.record.closed) return result;
+    // A consumer with several streams earns one marker only after every
+    // sibling is verified against the same document and catalog revision.
+    var produced = result.record.progress.produced;
+    for (plan.generated_templates) |candidate| {
+        if (!std.mem.eql(u8, candidate.index_name, request.index_name)) continue;
+        // An index can also name its upstream chunk and asset templates.
+        // Those are dependencies, not sibling vector outputs.
+        if (candidate.kind != .dense_embedding and candidate.kind != .sparse_embedding) continue;
+        if (candidate.kind != request.kind or candidate.input_kind != .materialized_chunks) return result;
+        if (@import("artifact_producer_input.zig").sameDefinition(candidate, request)) continue;
+        var sibling = candidate;
+        sibling.doc_key = request.doc_key;
+        const previous = (try load(txn, root, sibling, plan)) orelse return result;
+        if (!previous.closed or !previous.tracks_production) return result;
+        previous.progress.observation.requireCurrent(txn, request.doc_key) catch |err| switch (err) {
+            error.EnrichmentSourceChanged => return result,
+            else => return err,
+        };
+        // A foreign input may change without changing this document.
+        if (previous.progress.observation.foreign_inputs) return result;
+        produced = produced or previous.progress.produced;
+    }
+    result.coverage = produced;
+    return result;
 }
 
 pub fn commandFor(prepared: *const Prepared, request: Request, plan: *const Plan, limits: census.Limits) !publication.Command {
@@ -767,6 +787,9 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Requ
     const old = try load(txn, root, request, plan);
     var start: census.Progress = undefined;
     const current = if (old) |record| blk: {
+        // AVP2 did not distinguish live outputs from accepted tombstones.
+        // Reverify before deriving an outcome from a historical prefix.
+        if (!record.tracks_production) break :blk false;
         record.progress.observation.requireCurrent(txn, request.doc_key) catch |err| switch (err) {
             error.EnrichmentSourceChanged => break :blk false,
             else => return err,
@@ -786,15 +809,15 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, request: Requ
         start = record.progress;
     } else start = .{ .observation = try Observation.capture(txn, request.doc_key) };
     var page = if (claimed) |claim|
-        try census.verify(alloc, txn, request, plan, start, limits, claim)
+        try census.verifyAtRoot(alloc, txn, root, request, plan, start, limits, claim)
     else
-        try census.scan(alloc, txn, request, plan, start, limits);
+        try census.scanAtRoot(alloc, txn, root, request, plan, start, limits);
     defer page.deinit();
     // The receiver has just checked every member, the selected producer
-    // boundary and their complete causal inputs. Only a root-only catalog
-    // shape closes here; an upstream unit scope census must close separately.
+    // boundary and their complete causal inputs. Unit streams also required
+    // a complete receiver-local unit census at EOF.
     const completion = if (plan.completion_plan) |*value| value else return error.ArtifactCatalogDrift;
-    const closed = page.progress.enumerated and try completion.rootChunkScopeClosed(request.artifact_name);
+    const closed = page.progress.enumerated and (completion.unit_children.contains(request.artifact_name) or try completion.rootChunkScopeClosed(request.artifact_name));
     return try own(alloc, try encodeAlloc(alloc, root, page.progress, page.claim, closed), selected, if (old) |record| record.digest else null, root, request.doc_key);
 }
 
@@ -813,10 +836,10 @@ fn encodeAlloc(alloc: std.mem.Allocator, root: u128, progress: census.Progress, 
     const encoded_state = try state.encodeAlloc(alloc);
     defer alloc.free(encoded_state);
     const raw = try alloc.alloc(u8, 101 + encoded_state.len);
-    @memcpy(raw[0..4], "AVP2");
+    @memcpy(raw[0..4], "AVP3");
     @memcpy(raw[4..36], &claim.before);
     @memcpy(raw[36..68], &claim.after);
-    raw[68] = @intFromBool(closed);
+    raw[68] = @as(u8, @intFromBool(closed)) | (@as(u8, @intFromBool(progress.produced)) << 1);
     @memcpy(raw[69 .. raw.len - 32], encoded_state);
     std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], raw[raw.len - 32 ..][0..32], .{});
     return raw;
@@ -843,6 +866,27 @@ pub fn stage(txn: anytype, root: u128, prepared: *const Prepared) !bool {
     } else if (prepared.expected != null) return error.EnrichmentSourceChanged;
     try txn.put(&prepared.selected, prepared.encoded);
     return true;
+}
+
+/// The ordered apply owner commits coverage with the exact census CAS.
+/// Duplicate commands cannot increment a marker twice.
+pub fn stageCommand(txn: anytype, root: u128, prepared: *const Prepared, command: publication.Command) !void {
+    if (!try stage(txn, root, prepared)) return;
+    const produced = prepared.coverage orelse return;
+    const alloc = prepared.alloc;
+    var accounting = command;
+    const deleted: ?publication.Source = publication.capturePrimaryTombstoneSource(alloc, txn, command.namespace, prepared.document) catch |err| switch (err) {
+        error.EnrichmentSourceChanged => null,
+        else => return err,
+    };
+    defer if (deleted) |source| alloc.free(source.document_key);
+    if (deleted) |*source| accounting.sources = source[0..1];
+    try publication.stageCoverage(alloc, txn, accounting, &.{.{
+        .index_name = command.producer_name,
+        .generation = command.producer_generation,
+        .document_key = prepared.document,
+        .outcome = if (produced) .produced else .skipped,
+    }});
 }
 
 pub fn collectObsoletePage(alloc: std.mem.Allocator, store_handle: anytype, root: u128) !bool {

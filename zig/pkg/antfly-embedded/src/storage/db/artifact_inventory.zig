@@ -159,6 +159,7 @@ pub const Catalogs = struct {
             defer @import("types.zig").freeIndexConfigs(alloc, configs);
             for (configs) |cfg| {
                 if (cfg.kind == .graph) {
+                    required = @max(required, 15);
                     var graph = try indexes.parseGraphConfig(alloc, cfg.config_json);
                     defer graph.deinit(alloc);
                     for (graph.edge_type_configs) |edge| {
@@ -202,6 +203,15 @@ pub const Catalogs = struct {
         try @import("relational/integrity/json.zig").write(self, stream);
     }
 
+    pub fn hasGraph(self: Catalogs) !bool {
+        if (self.indexes.len == 0) return false;
+        var indexes = try @import("artifact_catalog_view.zig").Iterator.init(self.indexes);
+        while (try indexes.next()) |index| {
+            if (index.kind == 3) return true;
+        }
+        return false;
+    }
+
     pub fn graphConfig(self: Catalogs, name: []const u8, generation: u64) ![]const u8 {
         var indexes = try @import("artifact_catalog_view.zig").Iterator.init(self.indexes);
         while (try indexes.next()) |index| {
@@ -232,6 +242,15 @@ pub const Catalogs = struct {
         }
         return hash.finalResult();
     }
+
+    pub fn clone(self: Catalogs, alloc: std.mem.Allocator) !Catalogs {
+        const indexes = try alloc.dupe(u8, self.indexes);
+        errdefer alloc.free(indexes);
+        const enrichments = try alloc.dupe(u8, self.enrichments);
+        errdefer alloc.free(enrichments);
+        return .{ .indexes = indexes, .enrichments = enrichments, .resolvers = try alloc.dupe(u8, self.resolvers) };
+    }
+
     pub fn deinit(self: *Catalogs, alloc: std.mem.Allocator) void {
         alloc.free(self.indexes);
         alloc.free(self.enrichments);
@@ -253,6 +272,43 @@ pub fn sourceGraphGeneration(scratch: std.mem.Allocator, txn: anytype, namespace
         generation = entry.generation;
     }
     return generation;
+}
+
+/// The cleanup tombstone reserves the physical name. Reclamation requires
+/// an installed withdrawal or its exact ordered reconciliation intent.
+pub fn requireRetiredGraph(scratch: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, name: []const u8, generation: u64) !?@import("artifact_reconcile_intent.zig").Context {
+    if (try findIndex(try get(txn, index_key), name) != null) return error.IndexArtifactCleanupPending;
+    const catalog = (try load(scratch, txn)) orelse return error.IndexArtifactCleanupPending;
+    defer catalog.deinit();
+    const command = catalog.value.command;
+    if (!std.meta.eql(command.namespace, active.namespace) or command.binding.epoch != active.epoch or
+        !std.meta.eql(command.binding.digest, active.catalog_digest)) return error.IndexArtifactCleanupPending;
+    const previous = (try findIndex(command.catalogs.indexes, name)) orelse return null;
+
+    // Compound admissions publish the catalog only after local materialization.
+    // Their durable intent fences writes and producer publication during that
+    // interval. A replacement can reserve the same name at a new generation.
+    const intent = (try @import("artifact_reconcile_intent.zig").load(scratch, txn)) orelse return error.IndexArtifactCleanupPending;
+    defer intent.deinit();
+    const next = intent.value.command;
+    if (!std.meta.eql(next.namespace, active.namespace) or !std.meta.eql(next.previous, @as(?Binding, command.binding)))
+        return error.IndexArtifactCleanupPending;
+    if (try findIndex(next.catalogs.indexes, name)) |replacement| {
+        // Replica-local generations can differ from the ordered catalog.
+        // A same-name graph successor must differ from both identities.
+        if (replacement.kind == 3 and (replacement.generation == generation or
+            (previous.kind == 3 and replacement.generation == previous.generation))) return error.IndexArtifactCleanupPending;
+    }
+    return .{ .token = intent.value.token };
+}
+
+fn findIndex(indexes: []const u8, name: []const u8) !?@import("artifact_catalog_view.zig").Entry {
+    if (indexes.len == 0) return null;
+    var entries = try @import("artifact_catalog_view.zig").Iterator.init(indexes);
+    while (try entries.next()) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry;
+    }
+    return null;
 }
 
 /// Missing generations have no ordered contributors. The fenced scan still
@@ -294,6 +350,7 @@ pub fn stageDagReaderFloor(scratch: std.mem.Allocator, txn: anytype) !void {
     if (!std.mem.eql(u8, raw, envelope)) {
         try @import("relational/integrity/topology.zig").requireUnfencedOrUnchanged(txn, resolver_key, envelope);
         try txn.put(resolver_key, envelope);
+        try refresh(txn);
     }
 }
 
@@ -634,12 +691,7 @@ pub fn catalogs(txn: anytype) !Catalogs {
     return .{ .indexes = try get(txn, index_key), .enrichments = try get(txn, enrichment_key), .resolvers = try get(txn, resolver_key) };
 }
 pub fn copyCatalogs(alloc: std.mem.Allocator, txn: anytype) !Catalogs {
-    const view = try catalogs(txn);
-    const indexes = try alloc.dupe(u8, view.indexes);
-    errdefer alloc.free(indexes);
-    const enrichments = try alloc.dupe(u8, view.enrichments);
-    errdefer alloc.free(enrichments);
-    return .{ .indexes = indexes, .enrichments = enrichments, .resolvers = try alloc.dupe(u8, view.resolvers) };
+    return (try catalogs(txn)).clone(alloc);
 }
 pub fn local(txn: anytype) !LocalBinding {
     const bytes = try get(txn, local_key);
@@ -741,6 +793,41 @@ pub fn load(alloc: std.mem.Allocator, txn: anytype) !?std.json.Parsed(Ordered) {
     if (parsed.value.applied_index == 0) return error.ArtifactCatalogCorrupt;
     return parsed;
 }
+
+/// Graph artifacts include keys scoped only by index name. A follower may
+/// still be draining a withdrawal when the next catalog reuses that name.
+/// Keep the withdrawal authoritative until the last cleanup page commits.
+/// Check in the catalog writer so deletion cannot race the admission check.
+pub const GraphRetirement = struct { name: []const u8, local_generation: ?u64 = null };
+
+pub fn pendingGraphRetirement(alloc: std.mem.Allocator, txn: anytype, command: Command) !?GraphRetirement {
+    if (command.catalogs.indexes.len == 0) return null;
+    var entries = try @import("artifact_catalog_view.zig").Iterator.init(command.catalogs.indexes);
+    while (try entries.next()) |entry| {
+        if (entry.kind != 3) continue;
+        const local_index = try findIndex(try get(txn, index_key), entry.name);
+        if (local_index) |installed| {
+            if (installed.kind != 3 or installed.generation == entry.generation or
+                std.mem.eql(u8, installed.config, entry.config)) continue;
+        } else {
+            const prefix = try @import("../internal_keys.zig").indexArtifactCleanupIndexPrefixAlloc(alloc, entry.name);
+            defer alloc.free(prefix);
+            if (!try txn.hasPrefix(prefix)) continue;
+        }
+        const old = try load(alloc, txn);
+        defer if (old) |value| value.deinit();
+        if (old) |value| {
+            if (try findIndex(value.value.command.catalogs.indexes, entry.name)) |prior| {
+                // Retaining the same producer cannot authorize reclamation.
+                if (prior.kind != 3 or prior.generation == entry.generation) continue;
+                if (local_index) |installed| if (prior.generation != installed.generation) continue;
+            }
+        } else if (local_index != null) continue;
+        return .{ .name = entry.name, .local_generation = if (local_index) |installed| installed.generation else null };
+    }
+    return null;
+}
+
 pub fn stageOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, applied_index: u64) !void {
     const raw = try prepareOrdered(alloc, txn, command, applied_index);
     defer if (raw) |value| alloc.free(value);
@@ -818,6 +905,161 @@ pub fn stageRemoteDagCatalog(scratch: std.mem.Allocator, txn: anytype, namespace
     try stageOrdered(scratch, txn, desired, applied);
 }
 
+const DagHandoff = @import("../../graph/dag_authority.zig").AuthorityHandoff;
+
+fn requireDagHandoffCatalog(scratch: std.mem.Allocator, txn: anytype, catalog: Command, namespace: [24]u8, publication: DagHandoff.Publication, expected_authority: [24]u8) !void {
+    if (!std.meta.eql(catalog.namespace, namespace) or
+        !std.meta.eql(catalog.binding.semantic_digest, publication.catalog_semantics))
+        return error.GraphConstraintRevisionChanged;
+    try checkDagCatalog(scratch, txn, catalog, &.{}, false);
+
+    const domains = try boundDagDomains(scratch, txn, namespace);
+    var next: usize = 0;
+    for (domains) |domain| {
+        if (!std.meta.eql(domain.authority_namespace, expected_authority)) continue;
+        if (next == publication.manifests.len or !std.meta.eql(domain.id, publication.manifests[next].cut.domain))
+            return error.GraphConstraintOwnerChanged;
+        next += 1;
+    }
+    if (next != publication.manifests.len) return error.GraphConstraintOwnerChanged;
+}
+
+/// A surviving producer must fence the exact published cohort before its
+/// field writers can switch authorities.
+pub fn requireDagHandoffProducer(alloc: std.mem.Allocator, txn: anytype, command: @import("../../graph/dag_authority.zig").SourceFenceCommand) !void {
+    const publication = command.authority_handoff orelse return error.InvalidDagAuthority;
+    const ordered = (try load(alloc, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    try requireDagHandoffCatalog(alloc, txn, ordered.value.command, command.namespace, publication, publication.manifests[0].cut.donor);
+}
+
+pub fn readDagHandoffPublication(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, publication: DagHandoff.Publication) !DagHandoff.ProducerStatus {
+    const dag = @import("../../graph/dag_authority.zig");
+    const fence = try publication.fence();
+    try publication.validateSource(namespace, fence);
+    const command: dag.SourceFenceCommand = .{ .namespace = namespace, .fence = fence, .action = .release };
+    if (!try command.alreadyReleased(txn)) {
+        if (try dag.SourceFence.read(txn)) |active| {
+            if (std.meta.eql(active, fence)) return .fenced;
+        }
+        return .unbound;
+    }
+    const receiver = publication.manifests[0].cut.receiver;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    try requireDagHandoffCatalog(scratch, txn, ordered.value.command, namespace, publication, receiver);
+    if (std.meta.eql(namespace, receiver)) {
+        for (publication.manifests) |manifest| {
+            const installation = try DagHandoff.Receiver.status(txn, manifest);
+            if (!installation.activated or !std.meta.eql(installation.progress, manifest.final)) return error.GraphConstraintNotReady;
+        }
+    }
+    return .{ .published = .{ .namespace = namespace, .fence = fence } };
+}
+
+/// Publish new authority bindings and the field-write projection in the
+/// same replica transaction. The receiver also activates its staged ledgers.
+pub fn stageDagAuthorityPublication(alloc: std.mem.Allocator, txn: anytype, command: @import("../../graph/dag_authority.zig").SourceFenceCommand) !void {
+    const dag = @import("../../graph/dag_authority.zig");
+    const publication = command.authority_handoff orelse return error.InvalidDagAuthority;
+    try publication.validateSource(command.namespace, command.fence);
+    if (try command.alreadyReleased(txn)) return;
+    const current = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+    if (!std.meta.eql(current, command.fence)) return error.GraphConstraintAttemptConflict;
+    const cut = publication.manifests[0].cut;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    const catalog = ordered.value.command;
+    try requireDagHandoffCatalog(scratch, txn, catalog, command.namespace, publication, cut.donor);
+
+    if (std.meta.eql(command.namespace, cut.receiver)) {
+        var enrollment = beginDagEnrollment(cut.transition, cut.donor, cut.receiver, cut.donor, publication.catalog_semantics);
+        for (publication.manifests) |manifest| {
+            try dag.AuthorityHandoff.Receiver.activate(scratch, txn, manifest);
+            enrollment.update(&manifest.cut.domain);
+        }
+        try txn.put(&dagReceiverQualificationKey(cut.transition), &enrollment.finalResult());
+    }
+    const BindingRecord = @import("artifact_publication.zig").LocalDagBinding;
+    var indexes = try @import("artifact_catalog_view.zig").Iterator.init(catalog.catalogs.indexes);
+    while (try indexes.next()) |index| {
+        if (index.kind != 3) continue;
+        const bound = (try BindingRecord.readForProducer(scratch, txn, command.namespace, index.name, index.generation)) orelse continue;
+        defer bound.deinit();
+        if (std.meta.eql(bound.value.authority_namespace orelse command.namespace, cut.donor)) {
+            try bound.value.rebindAuthority(scratch, txn, command.namespace, index.name, index.generation, cut.donor, cut.receiver);
+        }
+    }
+    try @import("dag_graph_effects.zig").stageFieldPlan(scratch, txn, command.namespace, catalog.catalogs.indexes);
+    try command.stageRelease(txn);
+}
+
+pub fn stageDagHandoffImport(alloc: std.mem.Allocator, txn: anytype, command: @import("../../graph/dag_authority.zig").SourceFenceCommand) !void {
+    const dag = @import("../../graph/dag_authority.zig");
+    const import = command.handoff_import orelse return error.InvalidDagAuthority;
+    if (try command.alreadyReleased(txn)) return;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try requireDagHandoffReceiverCut(scratch, txn, import);
+    const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    try requireDagHandoffCatalog(scratch, txn, ordered.value.command, command.namespace, import.publication, import.publication.manifests[0].cut.donor);
+    switch (import.step) {
+        .begin => {
+            try @import("../transactions.zig").TxnManager.stageDagSourceFence(txn, command.fence);
+            for (import.publication.manifests) |manifest| _ = try DagHandoff.Receiver.begin(scratch, txn, manifest);
+        },
+        .page => |page| {
+            const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+            if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
+            _ = try DagHandoff.Receiver.stage(scratch, txn, import.publication.manifests[page.domain_index], page.expected, page.rows);
+        },
+        .skip => |skip| {
+            const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+            if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
+            try DagHandoff.Receiver.skipExportRows(txn, import.publication.manifests[skip.domain_index], skip.expected, skip.cursor);
+        },
+        .fragment => |fragment| {
+            const fence = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+            if (!std.meta.eql(fence, command.fence)) return error.GraphConstraintAttemptConflict;
+            try DagHandoff.Receiver.stageChunk(scratch, txn, import.publication.manifests[fragment.domain_index], fragment.expected, fragment.chunk);
+        },
+    }
+}
+
+pub fn requireDagHandoffReceiverCut(scratch: std.mem.Allocator, txn: anytype, import: DagHandoff.Import) !void {
+    const pages = @import("merge_page_contract.zig");
+    const merge = @import("merge_state.zig");
+    const cut = import.publication.manifests[0].cut;
+    const raw = txn.get(pages.key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+    const parsed = try pages.decode(scratch, raw);
+    defer parsed.deinit();
+    const progress = parsed.value;
+    const namespaceBytes = @import("online_source_contract.zig").namespaceBytes;
+    const catalog = progress.source.artifact_catalog orelse return error.GraphConstraintRevisionChanged;
+    if (progress.phase != .complete or progress.transition_id != cut.transition or
+        !std.meta.eql(namespaceBytes(progress.source.namespace), cut.donor) or
+        !std.meta.eql(namespaceBytes(progress.receiver_namespace), cut.receiver) or
+        !std.meta.eql(progress.final_cut_digest, import.final_cut_digest) or
+        !std.meta.eql(catalog.semantic_digest, import.publication.catalog_semantics))
+        return error.GraphConstraintRevisionChanged;
+    const state_raw = txn.get(merge.key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+    var state = try merge.decodeAlloc(scratch, state_raw);
+    defer state.deinit(scratch);
+    if (state.phase != .finalized or !state.bootstrap_complete or state.transition_id != progress.transition_id or
+        state.donor_group_id != progress.donor_group_id or state.receiver_group_id != progress.receiver_group_id or
+        state.bootstrap_applied_index != progress.final_applied_index or !std.meta.eql(state.copy_attempt, progress.attempt))
+        return error.GraphConstraintRevisionChanged;
+}
+
 pub const ActiveDagDomain = struct {
     id: [32]u8,
     owner_epoch: u64,
@@ -860,6 +1102,126 @@ pub fn boundDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]
         if (index != 0 and std.mem.eql(u8, &result.items[index - 1].id, &entry.id)) return error.InvalidDagAuthority;
     }
     return result.toOwnedSlice(scratch);
+}
+
+/// Membership of an activated cohort whose cycle authority survives a merge.
+/// The same digest is derived independently by the donor and receiver.
+/// Graph decisions may advance while the merge copies rows, so the digest
+/// binds domain incarnations and definitions rather than decision revisions.
+pub const DagMergeEnrollment = struct {
+    authority_namespace: [24]u8,
+    domain_count: u8,
+    digest: [32]u8,
+
+    pub fn authority(self: DagMergeEnrollment) @import("doc_identity_namespace.zig").Namespace {
+        return .{
+            .table_id = std.mem.readInt(u64, self.authority_namespace[0..8], .big),
+            .shard_id = std.mem.readInt(u64, self.authority_namespace[8..16], .big),
+            .range_id = std.mem.readInt(u64, self.authority_namespace[16..24], .big),
+        };
+    }
+
+    pub fn survives(self: DagMergeEnrollment, donor: @import("doc_identity_namespace.zig").Namespace, receiver: @import("doc_identity_namespace.zig").Namespace) bool {
+        const owner = self.authority();
+        return self.valid() and owner.table_id == donor.table_id and owner.table_id == receiver.table_id and
+            owner.shard_id != donor.shard_id and (owner.shard_id != receiver.shard_id or owner.eql(receiver));
+    }
+
+    pub fn matchesMerge(self: DagMergeEnrollment, donor: @import("doc_identity_namespace.zig").Namespace, receiver: @import("doc_identity_namespace.zig").Namespace) bool {
+        return self.survives(donor, receiver) or
+            (self.valid() and self.authority().eql(donor) and donor.table_id == receiver.table_id and donor.shard_id != receiver.shard_id);
+    }
+
+    pub fn valid(self: DagMergeEnrollment) bool {
+        return self.domain_count > 0 and self.domain_count <= 64 and
+            !std.mem.allEqual(u8, &self.digest, 0) and
+            !std.mem.allEqual(u8, self.authority_namespace[0..8], 0) and
+            !std.mem.allEqual(u8, self.authority_namespace[8..16], 0) and
+            !std.mem.allEqual(u8, self.authority_namespace[16..24], 0);
+    }
+};
+
+/// Speculative reconciliation checks the ordered authority. Discovery and
+/// apply also require the follower-local materialization to have caught up.
+pub const DagMergeCatalogCheck = enum { materialized, ordered };
+
+/// Read one immutable owner transaction. Missing, partially activated or
+/// pending source bindings cannot certify an authority. A donor-owned
+/// enrollment preserves the old owner until the ordered ledger handoff.
+pub fn dagMergeEnrollment(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, scope: @import("online_source_contract.zig").Scope, check: DagMergeCatalogCheck) !?DagMergeEnrollment {
+    const contract = @import("online_source_contract.zig");
+    const donor = scope.namespace();
+    const receiver = contract.namespaceBytes(scope.receiver_namespace);
+    if (scope.authority != .raft or scope.fence.role != .merge_source or scope.fence.transition_id == 0 or
+        std.mem.eql(u8, &donor, &receiver) or
+        (!std.mem.eql(u8, &namespace, &donor) and !std.mem.eql(u8, &namespace, &receiver))) return error.InvalidOnlineSourceCommand;
+    return dagMergeEnrollmentForTransition(alloc, txn, namespace, scope.fence.transition_id, donor, receiver, check);
+}
+
+pub fn dagMergeEnrollmentForTransition(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, transition_id: u64, donor: [24]u8, receiver: [24]u8, check: DagMergeCatalogCheck) !?DagMergeEnrollment {
+    if (!try @import("artifact_publication.zig").LocalDagBinding.hasBindings(txn)) return null;
+    const dag = @import("../../graph/dag_authority.zig");
+    if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn)) return error.GraphConstraintBusy;
+    if (check == .materialized and try awaitingDagProjection(txn)) return error.ArtifactCatalogDrift;
+    const ordered = (try load(alloc, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    const command = ordered.value.command;
+    if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.GraphConstraintRevisionChanged;
+
+    // Check every declaration, including generations that currently have no
+    // artifacts. Iterating only the present bindings could certify a partial
+    // activation by silently skipping another declared edge type.
+    try checkDagCatalog(alloc, txn, command, &.{}, false);
+    const domains = try boundDagDomains(alloc, txn, namespace);
+    defer if (domains.len != 0) alloc.free(domains);
+    if (domains.len == 0) return null;
+    if (check == .materialized) try requireReady(alloc, txn, namespace, command.binding);
+    if (!command.binding.supportsProducerWitnesses()) return error.GraphConstraintNotReady;
+
+    const owner = domains[0].authority_namespace;
+    if (!std.mem.eql(u8, owner[0..8], donor[0..8]) or
+        !std.mem.eql(u8, owner[0..8], receiver[0..8]) or
+        (std.mem.eql(u8, owner[8..16], donor[8..16]) and !std.mem.eql(u8, &owner, &donor)) or
+        (std.mem.eql(u8, owner[8..16], receiver[8..16]) and !std.mem.eql(u8, &owner, &receiver)))
+        return error.GraphConstraintOwnerChanged;
+    var hash = beginDagEnrollment(transition_id, donor, receiver, owner, command.binding.semantic_digest);
+    for (domains) |domain| {
+        if (!std.meta.eql(domain.authority_namespace, owner)) return error.GraphConstraintOwnerChanged;
+        if (std.meta.eql(namespace, owner)) _ = try dag.Storage.requireActive(txn, domain.id);
+        hash.update(&domain.id);
+    }
+    return .{ .authority_namespace = owner, .domain_count = @intCast(domains.len), .digest = hash.finalResult() };
+}
+
+fn beginDagEnrollment(transition_id: u64, donor: [24]u8, receiver: [24]u8, owner: [24]u8, semantics: [32]u8) std.crypto.hash.sha2.Sha256 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    const on_receiver = std.meta.eql(owner, receiver);
+    hash.update(if (on_receiver) "antfly/dag-merge-enrollment/v1" else if (std.meta.eql(owner, donor))
+        "antfly/dag-merge-enrollment/v3"
+    else
+        "antfly/dag-merge-enrollment/v2");
+    var transition: [8]u8 = undefined;
+    std.mem.writeInt(u64, &transition, transition_id, .big);
+    hash.update(&transition);
+    hash.update(&donor);
+    hash.update(&receiver);
+    if (!on_receiver) hash.update(&owner);
+    hash.update(&semantics);
+    return hash;
+}
+
+const dag_receiver_qualification_prefix = "\x00\x00__metadata__:dag-merge-receiver-qualified:";
+
+fn dagReceiverQualificationKey(transition: u64) [dag_receiver_qualification_prefix.len + 8]u8 {
+    var encoded: [8]u8 = undefined;
+    std.mem.writeInt(u64, &encoded, transition, .big);
+    return dag_receiver_qualification_prefix.* ++ encoded;
+}
+
+pub fn requireDagReceiverPublication(txn: anytype, transition_id: u64, expected: DagMergeEnrollment) !void {
+    const saved = txn.get(&dagReceiverQualificationKey(transition_id)) catch |err|
+        if (err == error.NotFound) return error.OnlineSourceScopeChanged else return err;
+    if (!std.mem.eql(u8, saved, &expected.digest)) return error.OnlineSourceScopeChanged;
 }
 
 /// Independent historical imports cannot restore other roots at the same cut.

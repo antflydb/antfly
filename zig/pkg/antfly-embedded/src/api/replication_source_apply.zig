@@ -118,6 +118,39 @@ pub const Permit = struct {
     policy_epoch: PolicyEpoch = .{},
     pregrant_body_digest: [32]u8,
     request_digest: [32]u8,
+    ordered_image: bool = false,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "ordered_image") and !self.ordered_image;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!self.nativeJsonSkipField(field)) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    /// Ordered replicas join the same durable custody chain. The enrolled
+    /// store root still authenticates the individual reporter's receipt.
+    pub fn orderedImageIncarnation(custody: [32]u8) u128 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/source-ordered-image/v1\x00");
+        hash.update(&custody);
+        var bytes: [16]u8 = undefined;
+        hash.final(&bytes);
+        return @max(1, std.mem.readInt(u128, &bytes, .little));
+    }
+
+    pub fn receivingIncarnation(self: @This(), local_incarnation: u128) u128 {
+        if (!self.ordered_image or local_incarnation == 0) return local_incarnation;
+        return orderedImageIncarnation(self.target_custody_digest);
+    }
+
     pub fn validate(self: @This()) !void {
         try self.policy_epoch.validate();
         try self.semantic.requireReference(self.reference);
@@ -125,7 +158,9 @@ pub const Permit = struct {
         if (self.version != 1 or self.member >= 64 or self.owner_group_id == 0 or self.topology_epoch == 0 or self.namespace.table_id == 0 or self.namespace.shard_id == 0 or self.namespace.range_id == 0 or !std.mem.eql(u8, &self.decision_owner.metadata_incarnation, &self.semantic.metadata_incarnation) or zero(self.schema_digest) or zero(self.target_custody_digest) or zero(self.pregrant_body_digest) or zero(self.request_digest)) return error.InvalidReplicationCutoverIntent;
         if (self.expected_image) |image| {
             try image.validate();
-            if (!std.mem.eql(u8, &image.target_custody_digest, &self.target_custody_digest)) return error.ReplicationCutoverAuthorityLost;
+            if (!std.mem.eql(u8, &image.target_custody_digest, &self.target_custody_digest) or
+                (self.ordered_image and image.physical_root_incarnation != orderedImageIncarnation(self.target_custody_digest)))
+                return error.ReplicationCutoverAuthorityLost;
         } else if (self.previous_marker_digest != null) return error.ReplicationCutoverAuthorityLost;
         if (self.previous_marker_digest) |previous| if (zero(previous)) return error.InvalidReplicationCutoverIntent;
     }
@@ -152,6 +187,8 @@ pub const ApplyReceipt = struct {
         try self.image.validate();
         try self.position.requireNamespace(self.permit.namespace);
         if (self.version != 1 or zero(self.marker_digest) or !std.mem.eql(u8, &self.image.target_custody_digest, &self.permit.target_custody_digest)) return error.InvalidReplicationCutoverIntent;
+        if (self.permit.ordered_image and (self.position != .raft or self.image.physical_root_incarnation != Permit.orderedImageIncarnation(self.permit.target_custody_digest)))
+            return error.ReplicationCutoverAuthorityLost;
         if (self.permit.expected_image) |expected| if (!std.meta.eql(expected, self.image)) return error.ReplicationCutoverAuthorityLost;
     }
     pub fn digest(self: @This(), a: A) ![32]u8 {

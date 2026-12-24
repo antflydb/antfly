@@ -60,7 +60,7 @@ pub const Driver = struct {
     observe: *const fn (*anyopaque, A, []const u8, Request, Context) anyerror!?Observation,
 };
 
-pub const Proof = root.ProofFor("antfly/source-apply/signature/v1\x00", "antfly/source-apply/accepted/v1\x00");
+pub const Proof = root.OrderedProofFor("antfly/source-apply/signature/v1\x00", "antfly/source-apply/accepted/v1\x00");
 pub const Receipt = struct {
     value: apply.ApplyReceipt,
     proof: Proof,
@@ -70,6 +70,7 @@ pub const Receipt = struct {
         // never masquerade as ordinary native Source target provenance.
         if (self.proof.native_pin != null or !std.mem.eql(u8, &self.proof.identity.metadata_incarnation, &self.value.permit.semantic.metadata_incarnation) or
             ((self.value.position == .native) != (self.proof.authority == .native))) return error.InvalidReplicationCutoverIntent;
+        if (self.proof.quepaxa_prefix) |cut| if (!cut.covers(self.value.position)) return error.InvalidReplicationCutoverIntent;
         try self.proof.verify(try self.value.digest(a));
     }
     pub fn require(self: @This(), permit: apply.Permit, stage: @FieldType(apply.ApplyReceipt, "stage"), a: A) !void {
@@ -134,7 +135,7 @@ pub fn terminalCompletions(
     return result;
 }
 
-pub const AckProof = root.ProofFor("antfly/source-physical-ack/signature/v1\x00", "antfly/source-physical-ack/accepted/v1\x00");
+pub const AckProof = root.OrderedProofFor("antfly/source-physical-ack/signature/v1\x00", "antfly/source-physical-ack/accepted/v1\x00");
 
 pub const Acknowledged = struct {
     value: local.storage_db_replication_source_apply_store.AckRecord,
@@ -153,6 +154,7 @@ pub const Acknowledged = struct {
         if (self.proof.native_pin != null or ((self.value.position == .native) != (self.proof.authority == .native)) or
             !std.mem.eql(u8, &self.proof.identity.metadata_incarnation, &self.value.completion.permit.semantic.metadata_incarnation))
             return error.ReplicationCutoverAuthorityLost;
+        if (self.proof.quepaxa_prefix) |cut| if (!cut.covers(self.value.position)) return error.ReplicationCutoverAuthorityLost;
         try self.proof.verify(self.value.marker_digest);
     }
 

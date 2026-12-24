@@ -15,6 +15,7 @@
 
 //! Exact private metadata keys allowed in native transaction intents.
 const std = @import("std");
+const activation = @import("db/relational/integrity/activation_contract.zig");
 
 pub fn isRawMetadataKey(key: []const u8) bool {
     return @import("source_admission.zig").isKey(key) or
@@ -22,7 +23,9 @@ pub fn isRawMetadataKey(key: []const u8) bool {
         @import("range_protection.zig").counterBucket(key) != null or
         @import("range_protection.zig").indexCounterDigest(key) != null or
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:relational_integrity:") or
-        std.mem.eql(u8, key, "\x00\x00__metadata__:relational_integrity_activation") or
+        std.mem.eql(u8, key, activation.key) or
+        std.mem.eql(u8, key, activation.validation_key) or
+        std.mem.eql(u8, key, activation.validation_inputs_key) or
         std.mem.eql(u8, key, "\x00\x00__metadata__:relational_integrity_retirement") or
         std.mem.eql(u8, key, "\x00\x00__metadata__:relational_integrity_generation_retirement") or
         std.mem.eql(u8, key, "\x00\x00__metadata__:restore_staging_owner") or

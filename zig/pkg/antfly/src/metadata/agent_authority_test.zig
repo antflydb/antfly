@@ -57,6 +57,7 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         peer.raft_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{entry.*.?.socket.address.getPort()});
     };
     var servers: [3]runtime.Server = undefined;
+    var configs: [3]runtime.ServerConfig = undefined;
     var opened: usize = 0;
     defer for (servers[0..opened]) |*server| server.deinit();
     for (&servers, &endpoints, &reservations) |*server, *peer, *entry| {
@@ -70,7 +71,7 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
             peer_ports[opened] = null;
             break :blk port;
         } else 0;
-        server.* = try runtime.Server.init(alloc, .{
+        configs[opened] = .{
             .bind_port = bind_port,
             .agent_voter = if (scenario == .hosted_agents) .{
                 .io = std.testing.io,
@@ -85,7 +86,8 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
             .snapshot_root_dir = try std.fmt.allocPrint(a, "{s}/snapshots", .{root}),
             .admin_bind_port = admin_port,
             .observe_local_replica_root = false,
-        });
+        };
+        server.* = try runtime.Server.init(alloc, configs[opened]);
         opened += 1;
         try server.start();
         peer.raft_url = try server.baseUri(a);
@@ -154,10 +156,318 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         var response = try http.executor().execute(alloc, .{ .method = .GET, .uri = endpoint });
         defer response.deinit(alloc);
         try std.testing.expectEqual(200, response.status);
+
+        const agent_backup = @import("agent_backup.zig");
+        const cut = try agent_backup.capture(first, &worker.voter.jobs, .{});
+        var cut_pinned = true;
+        defer if (cut_pinned) cut.deinit();
+        const grant = cut.catalog.grant;
+        var mismatched = grant;
+        mismatched.metadata_incarnation = @splat('3');
+        try std.testing.expectError(error.AgentPlacementMismatch, worker.voter.jobs.pinBackup(mismatched));
+        const row_key = research.agent_research_prefix ++ key;
+        const at_cut = (try binding.persistence.get(a, row_key)) orelse return error.MissingJob;
+        const io = std.testing.io;
+        const limit = 4 * 1024 * 1024;
+        const backup_key = worker.voter.peer.config.key;
+        try std.testing.expectError(error.SnapshotTooLarge, servers[0].writeAgentBackup(tmp.dir, "agent-backup", 1, .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "agent-backup", .{}));
+        try servers[0].writeAgentBackup(tmp.dir, "agent-backup", limit, .{});
+
+        const cancel_endpoint = try std.fmt.allocPrint(a, "{s}/cancel", .{endpoint});
+        var cancel = try http.executor().execute(alloc, .{ .method = .POST, .uri = cancel_endpoint });
+        defer cancel.deinit(alloc);
+        try std.testing.expectEqual(200, cancel.status);
+        try std.testing.expect((try api.research_job_store.load(a, key, "")).?.cancel_requested);
+
+        _ = try first.proposeTransitionCommandAndWaitApplied(.{ .reserve_agent_placement = grant });
+        try std.testing.expectError(error.AgentBackupCatalogChanged, first.verifyAgentBackupCatalog(cut.catalog, .{}));
+
+        const encoded_backup = try tmp.dir.readFileAlloc(io, "agent-backup", a, .limited(limit));
+        try std.testing.expectEqualStrings("AFAGBKP5", encoded_backup[0..8]);
+        const package = try agent_backup.Package.open(encoded_backup, grant, backup_key, limit);
+        // Both pins must still describe the original cut after the live mutation.
+        // A failure in the last history entry must leave no published artifact.
+        try std.testing.expectError(error.SnapshotTooLarge, cut.write(alloc, io, tmp.dir, "short", backup_key, encoded_backup.len - 1, .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "short", .{}));
+        const CancelDuringReplay = struct {
+            fn probe(_: *const anyopaque) bool {
+                return true;
+            }
+
+            fn checkpoint(_: *const anyopaque) !void {}
+        };
+        try std.testing.expectError(error.Canceled, cut.write(alloc, io, tmp.dir, "canceled", backup_key, limit, .{
+            .cancellation = .{ .ptr = &cut, .is_cancelled_fn = CancelDuringReplay.probe, .check_fn = CancelDuringReplay.checkpoint },
+        }));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "canceled", .{}));
+        // Shutdown can race with the final sync. The private file must
+        // disappear and the same pinned cut must remain exportable.
+        const StopOnSync = struct {
+            var stopping: std.atomic.Value(bool) = .init(false);
+            fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+                try std.testing.io.vtable.fileSync(userdata, file);
+                stopping.store(true, .release);
+            }
+        };
+        StopOnSync.stopping.store(false, .release);
+        var vtable = io.vtable.*;
+        vtable.fileSync = StopOnSync.sync;
+        const stopping_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+        const stopping: @import("antfly_local_sources").api_operation.RequestContext = .{
+            .cancellation = .fromAtomic(&StopOnSync.stopping),
+        };
+        try std.testing.expectError(error.Canceled, cut.write(alloc, stopping_io, tmp.dir, "shutdown", backup_key, limit, stopping));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "shutdown", .{}));
+        try std.testing.expectError(error.Canceled, servers[0].writeAgentBackup(tmp.dir, "stopped", limit, stopping));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "stopped", .{}));
+        try cut.write(alloc, io, tmp.dir, "exact", backup_key, encoded_backup.len, .{});
+        try std.testing.expectEqualSlices(u8, encoded_backup, try tmp.dir.readFileAlloc(io, "exact", a, .limited(limit)));
+        {
+            // Older backups put both lengths before the catalog.
+            const legacy = try a.dupe(u8, encoded_backup);
+            const trailer = legacy.len - 48;
+            @memcpy(legacy[0..8], "AFAGBKP3");
+            @memcpy(legacy[144..160], encoded_backup[trailer..][0..16]);
+            @memcpy(legacy[160 .. legacy.len - 32], encoded_backup[144..trailer]);
+            var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&backup_key);
+            mac.update("Antfly paired agent backup v1");
+            mac.update(legacy[0 .. legacy.len - 32]);
+            @memcpy(legacy[legacy.len - 32 ..], &mac.finalResult());
+            const previous = try agent_backup.Package.open(legacy, grant, backup_key, limit);
+            try std.testing.expectEqualSlices(u8, package.catalog_payload, previous.catalog_payload);
+            try std.testing.expectEqualSlices(u8, package.jobs.payload, previous.jobs.payload);
+            try std.testing.expectEqual(package.catalog_members, previous.catalog_members);
+        }
+        try std.testing.expectEqual(cut.catalog.index, package.catalog_index);
+        try std.testing.expectEqual(cut.catalog.term, package.catalog_term);
+        try std.testing.expectEqual(cut.jobs.index, package.jobs.index);
+        try std.testing.expectEqual(cut.jobs.prefix, package.jobs.prefix);
+        cut.deinit();
+        cut_pinned = false;
+        const job_history = package.job_history orelse return error.MissingAgentBackupHistory;
+        try std.testing.expectEqual(worker.voter.peer.log.config.members, job_history.members);
+        try std.testing.expectEqual(job_history.members, package.catalog_members.?);
+        {
+            const staged = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/staged-agent-recovery", .{tmp.sub_path});
+            try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, staged, 99));
+            try agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, staged, 3);
+            try std.testing.expectError(error.PathAlreadyExists, agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, staged, 3));
+            const Wal = @import("../storage/wal_runtime.zig").WAL;
+            const Log = @TypeOf(worker.log);
+            const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/catalog.quepaxa-agents/wal", .{staged}, 0);
+            var journal = try Wal.open(wal_path.ptr, .{ .backend = .lsm });
+            defer journal.close();
+            var config = worker.log.config;
+            config.node = 3;
+            var log = try Log.recover(alloc, &journal, config);
+            defer log.deinit();
+            try std.testing.expectEqual(package.jobs.index, log.committed);
+            try std.testing.expectEqual(package.jobs.prefix, try log.prefixHash(log.committed));
+            var staged_jobs = try metadata_storage.ApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, "{s}/catalog.quepaxa-agents/metadata", .{staged}) });
+            defer staged_jobs.deinit();
+            try std.testing.expectEqualSlices(u8, at_cut, (try staged_jobs.getJobState(a, grant.agent_group, row_key)).?);
+
+            const staged_catalog = try std.fmt.allocPrint(a, "{s}/catalog", .{staged});
+            const raft_storage = @import("../raft/storage/mod.zig");
+            var layout = try raft_storage.ReplicaPathLayout.initForLocalNode(a, staged_catalog, group, 3);
+            defer layout.deinit(a);
+            var raft_state = try raft_storage.WalReplicaState.init(alloc, layout, .{});
+            defer raft_state.deinit();
+            try std.testing.expect(try raft_state.confirmsCommit(package.catalog_index, package.catalog_term));
+            try std.testing.expectEqual(package.catalog_index, raft_state.completedAppliedIndex());
+            var initial = try raft_state.storage().initialState(alloc);
+            defer initial.deinit(alloc);
+            try std.testing.expectEqualSlices(u64, &job_history.members, initial.conf_state.voters);
+            try std.testing.expectError(error.AgentBackupAwaitingAdmission, @import("agent_placement.zig").open(alloc, io, .{
+                .root = staged_catalog,
+                .catalog = null,
+                .snapshots = staged_catalog,
+            }, group, null, .recover));
+        }
+        try std.testing.expectError(error.AgentPlacementMismatch, agent_backup.Package.open(encoded_backup, mismatched, backup_key, limit));
+        encoded_backup[encoded_backup.len - 35] ^= 1;
+        try std.testing.expectError(error.InvalidAgentBackup, agent_backup.Package.open(encoded_backup, grant, backup_key, limit));
+        encoded_backup[encoded_backup.len - 35] ^= 1;
+        var restored_catalog = try metadata_storage.ApplyStore.init(alloc, .{
+            .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/backup-catalog", .{tmp.sub_path}),
+        });
+        defer restored_catalog.deinit();
+        try std.testing.expect(try restored_catalog.snapshotBuilder().installSnapshot(a, group, package.catalog_index, package.catalog_payload));
+        const Grant = @import("agent_placement_record.zig").Grant;
+        try std.testing.expectEqual(grant, try Grant.decode((try restored_catalog.getJobState(a, group, Grant.key)).?));
+
+        var restored_jobs = try metadata_storage.ApplyStore.init(alloc, .{
+            .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/backup-jobs", .{tmp.sub_path}),
+        });
+        defer restored_jobs.deinit();
+        try restored_jobs.enrollQuePaxaGroup(grant.agent_group);
+        try restored_jobs.installQuePaxaSnapshot(a, grant.agent_group, package.jobs.index, package.jobs.payload, null, package.jobs.prefix);
+        try std.testing.expectEqualSlices(u8, at_cut, (try restored_jobs.getJobState(a, grant.agent_group, row_key)).?);
         const successor = servers[2].agent_host.?;
         _ = try successor.voter.jobs.claim(started.lease_token.?.generation);
         try std.testing.expectError(error.JobOwnerChanged, worker.activate(other));
         try std.testing.expectError(error.NotLeader, binding.workAuthority().publish(started.lease_token.?, "documents/agents:research:late", null, "{}"));
+        var forwarded = try http.executor().execute(alloc, .{ .method = .POST, .uri = cancel_endpoint });
+        defer forwarded.deinit(alloc);
+        try std.testing.expectEqual(200, forwarded.status);
+        const current = servers[2].server.owned_public_http_server.?;
+        try std.testing.expectEqual(.cancelled, (try current.research_job_store.load(a, key, "")).?.state);
+        const later_catalog = try first.proposeTransitionCommandAndWaitApplied(.{ .upsert_node = .{ .node_id = 444, .role = "data" } });
+        try servers[2].server.svc.ensureLinearizableRead();
+
+        const end_row = (try successor.store.getJobState(a, grant.agent_group, row_key)) orelse return error.MissingJob;
+        const job_root = try std.fmt.allocPrint(a, "{s}.quepaxa-agents", .{servers[2].replica_root_dir});
+        const projection = try std.fs.path.join(a, &.{ job_root, "metadata" });
+        const parked_projection = try std.fs.path.join(a, &.{ job_root, "parked-metadata" });
+        drivers[2].deinit();
+        active -= 1;
+        servers[2].deinit();
+        opened -= 1;
+        const cwd = std.Io.Dir.cwd();
+        try std.Io.Dir.renamePreserve(cwd, projection, cwd, parked_projection, io);
+
+        const agent_host = @import("agent_voter_host.zig");
+        const Host = agent_host.Host(3);
+        var profile: agent_host.Profile = .{ .group = grant.agent_group, .incarnation = grant.agent_incarnation };
+        try std.testing.expectError(error.MissingMetadataCheckpoint, Host.open(alloc, io, profile, 3, &endpoints, job_root, backup_key, null));
+        profile.recover_job_projection_from_backup = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/agent-backup", .{tmp.sub_path});
+        var wrong_key = backup_key;
+        wrong_key[0] ^= 1;
+        try std.testing.expectError(error.InvalidAgentBackup, Host.open(alloc, io, profile, 3, &endpoints, job_root, wrong_key, null));
+        const end_index = replay: {
+            const recovered = try Host.open(alloc, io, profile, 3, &endpoints, job_root, backup_key, null);
+            defer recovered.deinit();
+            try std.testing.expectEqual(package.jobs.index, try recovered.voter.jobs.appliedIndex(grant.agent_group));
+            try std.testing.expectEqualSlices(u8, at_cut, (try recovered.store.getJobState(a, grant.agent_group, row_key)).?);
+            const end_index = recovered.log.committed;
+            try std.testing.expect(end_index > package.jobs.index);
+            try recovered.voter.peer.applyThrough(end_index, &recovered.voter.jobs, 128);
+            try std.testing.expectEqualSlices(u8, end_row, (try recovered.store.getJobState(a, grant.agent_group, row_key)).?);
+            break :replay end_index;
+        };
+        {
+            const reopened = try Host.open(alloc, io, profile, 3, &endpoints, job_root, backup_key, null);
+            defer reopened.deinit();
+            try std.testing.expectEqual(end_index, try reopened.voter.jobs.appliedIndex(grant.agent_group));
+        }
+
+        const catalog_root = configs[2].replica_root_dir;
+        const catalog_projection = try std.fs.path.join(a, &.{ catalog_root, "metadata-apply-store" });
+        const parked_catalog = try std.fs.path.join(a, &.{ catalog_root, "parked-metadata-apply-store" });
+        try std.Io.Dir.renamePreserve(cwd, projection, cwd, try std.fs.path.join(a, &.{ job_root, "parked-recovered-metadata" }), io);
+        try std.Io.Dir.renamePreserve(cwd, catalog_projection, cwd, parked_catalog, io);
+
+        var paired_cfg = configs[2];
+        paired_cfg.agent_voter.?.profile = .{
+            .group = grant.agent_group,
+            .incarnation = grant.agent_incarnation,
+            .recover_paired_projections_from_backup = profile.recover_job_projection_from_backup,
+        };
+        const compacted = restored: {
+            var paired = try runtime.Server.init(alloc, paired_cfg);
+            defer paired.deinit();
+            const paired_store = paired.server.svc.projectedStore().?;
+            try std.testing.expect((try paired_store.latestCheckpoint(group)).?.commit_index >= later_catalog.index);
+            const nodes = try paired_store.listNodes(a, group);
+            try std.testing.expect(for (nodes) |node| {
+                if (node.node_id == 444) break true;
+            } else false);
+            const snapshot_index = (try paired_store.latestCheckpoint(group)).?.commit_index;
+            const snapshot_bytes = try paired_store.snapshotBuilder().buildSnapshot(a, group);
+            const restored_host = paired.agent_host.?;
+            try std.testing.expectEqual(package.jobs.index, try restored_host.voter.jobs.appliedIndex(grant.agent_group));
+            try paired.start();
+            try paired.bootstrapCluster(group, 3, &endpoints);
+            var paired_driver = progress.init(io, paired.raftProgressSource(), 20 * std.time.ns_per_ms);
+            defer paired_driver.deinit();
+            try paired_driver.start();
+            try restored_host.activate(paired.server.svc);
+            const restored_api = paired.server.owned_public_http_server.?;
+            try std.testing.expectEqual(.cancelled, (try restored_api.research_job_store.load(a, key, "")).?.state);
+            break :restored .{ .index = snapshot_index, .bytes = snapshot_bytes };
+        };
+        const raft_storage = @import("../raft/storage/mod.zig");
+        {
+            var layout = try raft_storage.ReplicaPathLayout.initForLocalNode(a, catalog_root, group, 3);
+            defer layout.deinit(a);
+            var wal = try raft_storage.WalReplicaState.init(alloc, layout, .{});
+            defer wal.deinit();
+            const log = wal.storage();
+            var initial = try log.initialState(alloc);
+            defer initial.deinit(alloc);
+            try std.testing.expect(compacted.index > package.catalog_index);
+            try wal.groupStorage().compactSnapshot(group, .{
+                .metadata = .{ .index = compacted.index, .term = try log.term(compacted.index), .conf_state = initial.conf_state },
+                .data = compacted.bytes,
+            }, compacted.index);
+            try std.testing.expect((try log.firstIndex()) > package.catalog_index + 1);
+        }
+        {
+            var reopened_pair = try runtime.Server.init(alloc, paired_cfg);
+            defer reopened_pair.deinit();
+            const catalog = reopened_pair.server.svc.projectedStore().?;
+            try std.testing.expect((try catalog.latestCheckpoint(group)).?.commit_index >= compacted.index);
+        }
+        const parked_compacted = try std.fs.path.join(a, &.{ catalog_root, "parked-compacted-metadata-apply-store" });
+        try std.Io.Dir.renamePreserve(cwd, catalog_projection, cwd, parked_compacted, io);
+        // Without the live projection the old cut predates the retained WAL.
+        @import("antfly_test_error_logs").expectErrorLogs(1);
+        try std.testing.expectError(error.WrongApplicationHistory, runtime.Server.init(alloc, paired_cfg));
+
+        // The test owns all original voters and fences them by stopping all
+        // listeners and progress drivers before the authority signs.
+        while (active > 0) {
+            active -= 1;
+            drivers[active].deinit();
+        }
+        while (opened > 0) {
+            opened -= 1;
+            servers[opened].deinit();
+        }
+        const authority = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(41));
+        const public_key = authority.public_key.toBytes();
+        var replacements: [2][]const u8 = undefined;
+        for (&replacements, 1..) |*replacement, node| {
+            replacement.* = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/admitted-{d}", .{ tmp.sub_path, node });
+            try agent_backup.stageFreshVoter(alloc, io, encoded_backup, grant, backup_key, replacement.*, node);
+            const challenge = try agent_backup.admissionChallenge(io, replacement.*);
+            const signature = (try authority.sign(&challenge, null)).toBytes();
+            var wrong = signature;
+            wrong[0] ^= 1;
+            try std.testing.expectError(error.InvalidAgentBackupAdmission, agent_backup.admitFreshVoter(alloc, io, encoded_backup, grant, backup_key, replacement.*, node, public_key, wrong));
+            try agent_backup.admitFreshVoter(alloc, io, encoded_backup, grant, backup_key, replacement.*, node, public_key, signature);
+            try agent_backup.admitFreshVoter(alloc, io, encoded_backup, grant, backup_key, replacement.*, node, public_key, signature);
+        }
+        for (replacements, 0..) |replacement, index| {
+            var config = configs[index];
+            config.agent_voter.?.profile.mode = .recover;
+            config.agent_voter.?.profile.claim_from_generation = null;
+            config.replica_root_dir = try std.fmt.allocPrint(a, "{s}/catalog", .{replacement});
+            config.replica_catalog_path = try std.fmt.allocPrint(a, "{s}/catalog.txt", .{replacement});
+            config.snapshot_root_dir = try std.fmt.allocPrint(a, "{s}/snapshots", .{replacement});
+            servers[index] = try runtime.Server.init(alloc, config);
+            opened += 1;
+            try servers[index].start();
+        }
+        for (servers[0..opened], drivers[0..opened], 1..) |*server, *driver, node| {
+            try server.bootstrapCluster(group, node, &endpoints);
+            driver.* = progress.init(io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
+            try driver.start();
+            active += 1;
+        }
+        for (0..1000) |_| {
+            if (servers[0].server.svc.localMetadataLeadershipTerm() != null or servers[1].server.svc.localMetadataLeadershipTerm() != null) break;
+            clock.sleepMs(10);
+        } else return error.ElectionTimedOut;
+        for (servers[0..opened]) |*server| try server.agent_host.?.activate(server.server.svc);
+        const recovered_api = servers[1].server.owned_public_http_server.?;
+        const restored_row = (try recovered_api.research_job_store.load(a, key, "")).?;
+        try std.testing.expect(!restored_row.cancel_requested);
+        const new_job = "rsj_0123456789abcdef0123456789abcdee";
+        _ = try recovered_api.research_job_store.create(a, new_job, "", "committed by replacements", "{}");
+        const replica_api = servers[0].server.owned_public_http_server.?;
+        try std.testing.expect((try replica_api.research_job_store.load(a, new_job, "")) != null);
         return;
     }
     if (scenario == .external_placement) {
@@ -234,6 +544,33 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     const value = "{\"owner\":\"alice\",\"state\":\"queued\"}";
     const key = "documents/agents:research:late";
     try std.testing.expectError(error.NotLeader, binding.job_state.compareExchange(key, null, value, first_term));
+    // Plan a notification cleanup through the mounted catalog, then pause
+    // until the same node has lost and regained its leadership.
+    const locks = @import("../system_catalog/lock_authority.zig");
+    _ = try first.ensureTableTopologyProtocolReadyWithContext(.{}, @import("topology_protocol.zig").sql_notifications_version);
+    const selector = public_server.cfg.prepared_transaction_leadership.?;
+    const capture = selector.vtable.capture_metadata.?;
+    const scheduled = try capture(selector.ptr, group, .{});
+    const actor: locks.prepared.Actor = .{ .session_user = .bootstrap, .credential = "" };
+    const probe: @import("../system_catalog/server_call.zig").Call = .{ .sql_lock_read = .{
+        .incarnation = @splat(0),
+        .standalone = false,
+        .actor = actor,
+        .database = 0,
+        .notification_work = .{},
+    } };
+    const bytes = try public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, probe);
+    const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, a, bytes, .{});
+    try std.testing.expect(cut.notification_capable);
+    const cleanup: @import("../system_catalog/server_call.zig").Call = .{ .sql_lock_mutate = .{
+        .admission = .{ .head = cut.head, .nonce = @splat(7) },
+        .incarnation = cut.incarnation,
+        .standalone = false,
+        .actor = actor,
+        .database = 1,
+        .backend = .{ .incarnation = cut.incarnation, .id = @splat(1), .fence = 1 },
+        .operation = .{ .notification_gc = .{ .scope = .{ .group = group, .database = 1, .incarnation = cut.incarnation } } },
+    } };
     try Election.transfer(first, 2);
     const other_term = try Election.wait(other, first_term);
     const next_server = servers[1].server.owned_public_http_server orelse return error.MissingPublicApiServer;
@@ -246,6 +583,58 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     try worker.prepareReplicatedLeadership(returned);
     const current = try authority.acquire();
     try std.testing.expect(current.node == token.node and current.generation > token.generation);
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true }, cleanup));
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, cleanup));
+    // Reject stale scan progress before looking up the table, even though
+    // this node can once again accept ordinary table mutations.
+    const scan_table = @import("table_manager.zig").TableRecord{ .table_id = 1, .name = "paused-scan" };
+    try std.testing.expectError(error.NotLeader, public_server.source.replacePrivacyDefinition(.{ .replicated = scheduled }, scan_table, scan_table));
+    var restored = (try public_server.source.privacyAuthority()).?;
+    restored.replicated.incarnation[0] ^= 1;
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, probe));
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = restored.replicated }, probe));
+    _ = try public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = current }, probe);
+    try std.testing.expectError(error.NotLeader, public_server.source.replacePrivacyDefinition(restored, scan_table, scan_table));
+    try std.testing.expectError(error.NotLeader, binding.job_state.compareExchange("privacy/g", null, "cursor", returned));
+    try std.testing.expectError(error.NotLeader, authority.publishPrivacyCheckpoint(scheduled, "privacy/g", null, "cursor"));
+    try std.testing.expectError(error.NotLeader, authority.publishPrivacyCheckpoint(restored.replicated, "privacy/g", null, "cursor"));
+    try std.testing.expect(try authority.publishPrivacyCheckpoint(current, "privacy/g", null, "cursor"));
+    // A queued CDC pass can resume with a still-valid lease cache after
+    // election. The final proposal must reject the original assignment.
+    const cdc_status = @import("table_manager.zig").ReplicationSourceStatusRecord{
+        .table_id = 88,
+        .source_ordinal = 0,
+        .source_kind = "postgres",
+        .external_table = "users",
+        .phase = "cutover_preparing",
+        .slot_name = "new_slot",
+        .publication_name = "new_publication",
+        .cutover_mode = "exported_snapshot_pending",
+        .cutover_config_fingerprint = @splat(3),
+        .cutover_intent_id = 1,
+        .cutover_authority_id = 2,
+        .cutover_provider_identity = @splat(4),
+        .retired_cutover_authority_id = 1,
+        .retired_slot_name = "old",
+        .retired_publication_name = "old",
+    };
+    for ([_]@TypeOf(scheduled){ scheduled, restored.replicated }) |stale| {
+        try std.testing.expectError(error.NotLeader, first.upsertReplicationSourceStatusOwned(stale, cdc_status));
+        try std.testing.expectError(error.NotLeader, first.claimReplicationSourceCutoverDurableOwned(stale, "[]", 1, cdc_status));
+        try std.testing.expectError(error.NotLeader, first.completeReplicationSourceCutoverRetirementDurableOwned(stale, cdc_status));
+    }
+    // A lock supervisor uses ordinary catalog mutations too. Its captured
+    // term must reach admission even when the operation is not journal GC.
+    var close = cleanup;
+    close.sql_lock_mutate.admission.nonce = @splat(8);
+    close.sql_lock_mutate.operation = .close_step;
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, close));
+    var foreign = try capture(selector.ptr, group, .{});
+    foreign.incarnation[0] ^= 1;
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = foreign }, cleanup));
+    const reply = try public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = try capture(selector.ptr, group, .{}) }, cleanup);
+    const applied = try std.json.parseFromSliceLeaky(locks.outcomes.Outcome, a, reply, .{});
+    _ = try applied.result();
     const outcome: research.Outcome = .{ .state = .succeeded, .phase = "done", .request = claimed.request, .result = "\"stale\"" };
     try std.testing.expectError(error.NotLeader, worker.finish(a, claimed, outcome));
     try std.testing.expectError(error.NotLeader, authority.publish(token, key, null, value));

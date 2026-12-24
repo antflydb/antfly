@@ -33,9 +33,102 @@ pub const ReplicaIdentity = struct {
     node_id: u64,
     root_generation: u64,
 };
+
+/// Durable proof of an immutable QuePaxa genesis placement. It lives beside
+/// the application image, so it survives both an offline restart and a rename
+/// into the retirement trash. The process incarnation is intentionally absent.
+pub const QuePaxaAdmission = struct {
+    metadata_incarnation: [32]u8,
+    replica: ReplicaIdentity,
+    store_id: u64,
+    store_root_incarnation: u128,
+    table_id: u64,
+    range_id: u64,
+    plan_id: [16]u8,
+    plan_digest: [32]u8,
+
+    const prefix = ".antfly-quepaxa-initial-fk-v1-";
+    const Name = [prefix.len + 64]u8;
+
+    pub fn fromTicket(ticket: Ticket) QuePaxaAdmission {
+        const replica = ticket.replica;
+        return .{
+            .metadata_incarnation = ticket.metadata_incarnation,
+            .replica = .{
+                .group_id = replica.group_id,
+                .replica_id = replica.replica_id,
+                .node_id = replica.node_id,
+                .root_generation = replica.root_generation,
+            },
+            .store_id = replica.store_id,
+            .store_root_incarnation = replica.store_root_incarnation,
+            .table_id = replica.child_table_id,
+            .range_id = replica.range_id,
+            .plan_id = replica.plan_id,
+            .plan_digest = replica.plan_digest,
+        };
+    }
+
+    fn name(self: QuePaxaAdmission) Name {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(prefix);
+        hash.update(&self.metadata_incarnation);
+        hash.update(&self.plan_id);
+        hash.update(&self.plan_digest);
+        inline for (.{ self.replica.group_id, self.replica.replica_id, self.replica.node_id, self.replica.root_generation, self.store_id, self.store_root_incarnation, self.table_id, self.range_id }) |value| {
+            var bytes: [@sizeOf(@TypeOf(value))]u8 = undefined;
+            std.mem.writeInt(@TypeOf(value), &bytes, value, .little);
+            hash.update(&bytes);
+        }
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return prefix.* ++ std.fmt.bytesToHex(digest, .lower);
+    }
+
+    fn verifyDir(io: std.Io, dir: std.Io.Dir, expected: Name) !bool {
+        var found = false;
+        var entries = dir.iterate();
+        while (try entries.next(io)) |entry| {
+            if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
+            if (entry.kind != .file or !std.mem.eql(u8, entry.name, &expected))
+                return error.InitialFkRetirementWorkChanged;
+            found = true;
+        }
+        return found;
+    }
+
+    pub fn verify(self: QuePaxaAdmission, io: std.Io, path: []const u8) !bool {
+        const dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        defer dir.close(io);
+        return verifyDir(io, dir, self.name());
+    }
+
+    /// The caller holds placement exclusion and has validated the local
+    /// physical root against metadata's immutable roster.
+    pub fn persist(self: QuePaxaAdmission, io: std.Io, path: []const u8, parent: []const u8) !void {
+        try ensureDirectory(io, path);
+        const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(io);
+        const expected = self.name();
+        if (!try verifyDir(io, dir, expected)) {
+            const file = try dir.createFile(io, &expected, .{ .exclusive = true });
+            defer file.close(io);
+            try file.sync(io);
+        }
+        try fs.syncDirectoryHandlePortable(io, dir);
+        try fs.syncDirPortable(io, parent);
+    }
+};
 pub const Observation = struct {
     replica: ?ReplicaIdentity,
     publication: ?publication.Record,
+    /// An exact durable admission and a cold inspection proved that the
+    /// application never materialized. Absence of the publication alone is
+    /// insufficient.
+    unprovisioned: bool = false,
 };
 pub const Action = struct {
     ptr: *anyopaque,
@@ -57,10 +150,13 @@ pub const Callbacks = struct {
     cancel_hidden: ?*const fn (*anyopaque, Ticket, []const u8, publication.Record) anyerror!void = null,
     /// Stop/drain Raft and writers/readers/background owners; run action while
     /// exclusion is still held (table_writes.withQuiescedInitialFkReplica).
-    quiesce: *const fn (*anyopaque, Ticket, Action) anyerror!void,
+    quiesce: *const fn (*anyopaque, Ticket, []const u8, Action) anyerror!void,
+    /// Prove that a missing or empty group has no local admission or active
+    /// owner, then run the durable absence check under the same exclusion.
+    quiesce_missing: ?*const fn (*anyopaque, Ticket, Action) anyerror!void = null,
     /// Compare the entire local identity before removal; preserve a replacement.
     /// Must durably remove the exact old record before returning success.
-    remove_catalog_exact: *const fn (*anyopaque, Ticket) anyerror!void,
+    remove_catalog_exact: *const fn (*anyopaque, Ticket, []const u8) anyerror!void,
     acknowledge: *const fn (*anyopaque, auth.SignedReceipt) anyerror!void,
 };
 
@@ -77,7 +173,7 @@ pub const RecoveryCursor = struct {
         if (self.dir) |dir| dir.close(self.io.?);
         self.* = .{};
     }
-    fn ensure(self: *@This(), io: std.Io, path: []const u8) !bool {
+    pub fn ensure(self: *@This(), io: std.Io, path: []const u8) !bool {
         if (self.dir) |dir| {
             const current = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => {
@@ -139,24 +235,34 @@ pub const Worker = struct {
         // Newly created queue/trash directory names must survive a root crash.
         try fs.syncDirPortable(self.io, self.replica_root_dir);
 
-        var intent = (try self.load(paths.intent_path)) orelse try self.load(paths.done_path);
+        var intent = try self.load(paths.intent_path);
+        const completed = if (intent == null) try self.load(paths.done_path) else null;
+        intent = intent orelse completed;
         if (intent) |value| {
             if (!std.meta.eql(value.ticket, ticket)) return error.InitialFkRetirementWorkChanged;
-        } else {
-            if (!try isDirectory(self.io, paths.group_path)) return error.InitialFkRetirementProofUnavailable;
+        } else if (try hasDirectoryEntries(self.io, paths.group_path)) {
             try requireExactPhase(ticket, try self.callbacks.observe(self.callbacks.ptr, ticket, paths.group_path), self.callbacks.cancel_hidden != null);
             intent = .{ .ticket = ticket, .phase = .prepared };
             try self.persist(paths, intent.?);
             try self.hit(.prepared);
+        } else {
+            if (ticket.replica.retirement_authority != .canceled_plan or try isDirectory(self.io, paths.trash_path))
+                return error.InitialFkRetirementProofUnavailable;
+            const quiesce_missing = self.callbacks.quiesce_missing orelse return error.InitialFkRetirementProofUnavailable;
+            var continuation: Continuation = .{ .worker = self, .paths = paths, .ticket = ticket };
+            try quiesce_missing(self.callbacks.ptr, ticket, .{ .ptr = &continuation, .run = Continuation.runMissing });
+            if (!continuation.completed) return error.InitialFkRetirementNotUnlinked;
+            intent = .{ .ticket = ticket, .phase = .unlinked };
         }
         if (intent.?.phase == .prepared) {
             var continuation: Continuation = .{ .worker = self, .paths = paths, .ticket = ticket };
-            try self.callbacks.quiesce(self.callbacks.ptr, ticket, .{ .ptr = &continuation, .run = Continuation.run });
+            const path = try continuation.replicaPath();
+            try self.callbacks.quiesce(self.callbacks.ptr, ticket, path, .{ .ptr = &continuation, .run = Continuation.run });
             // A callback must actually execute the protected continuation.
             if (!continuation.completed) return error.InitialFkRetirementNotUnlinked;
             intent = .{ .ticket = ticket, .phase = .unlinked };
         }
-        try self.callbacks.remove_catalog_exact(self.callbacks.ptr, ticket);
+        if (completed == null) try self.callbacks.remove_catalog_exact(self.callbacks.ptr, ticket, paths.trash_path);
         try self.hit(.catalog_removed);
         // Network ACK never holds the placement/physical-owner exclusion.
         self.callbacks.release(self.callbacks.ptr, ticket);
@@ -394,26 +500,53 @@ pub const Worker = struct {
         ticket: Ticket,
         completed: bool = false,
 
+        fn replicaPath(self: *const Continuation) ![]const u8 {
+            const source_exists = try isDirectory(self.worker.io, self.paths.group_path);
+            const trash_exists = try isDirectory(self.worker.io, self.paths.trash_path);
+            if (source_exists == trash_exists) return error.InitialFkRetirementPathChanged;
+            return if (source_exists) self.paths.group_path else self.paths.trash_path;
+        }
+
         fn run(ptr: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const worker = self.worker;
-            const source_exists = try isDirectory(worker.io, self.paths.group_path);
-            const trash_exists = try isDirectory(worker.io, self.paths.trash_path);
-            if (source_exists == trash_exists) return error.InitialFkRetirementPathChanged;
             // Both fresh retirement and a crash after rename repeat cold AICH
             // and catalog validation while every physical owner is quiesced.
-            const path = if (source_exists) self.paths.group_path else self.paths.trash_path;
+            const path = try self.replicaPath();
             const observed = try worker.callbacks.observe(worker.callbacks.ptr, self.ticket, path);
             try requireExactPhase(self.ticket, observed, worker.callbacks.cancel_hidden != null);
-            if (observed.publication.?.phase == .hidden) {
-                try worker.callbacks.cancel_hidden.?(worker.callbacks.ptr, self.ticket, path, observed.publication.?);
+            if (observed.publication) |record| {
+                if (record.phase == .hidden) try worker.callbacks.cancel_hidden.?(worker.callbacks.ptr, self.ticket, path, record);
             }
             try requireExact(self.ticket, try worker.callbacks.observe(worker.callbacks.ptr, self.ticket, path));
             try worker.hit(.canceled);
-            if (source_exists) {
+            if (std.mem.eql(u8, path, self.paths.group_path)) {
                 try std.Io.Dir.rename(std.Io.Dir.cwd(), self.paths.group_path, std.Io.Dir.cwd(), self.paths.trash_path, worker.io);
                 try worker.hit(.renamed);
             }
+            try self.finish();
+        }
+
+        fn runMissing(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const io = self.worker.io;
+            if (try isDirectory(io, self.paths.trash_path)) return error.InitialFkRetirementPathChanged;
+            if (try isDirectory(io, self.paths.group_path)) {
+                // Admission creates the directory before writing the marker.
+                // A crash in between can leave an empty directory. Remove
+                // it only if it is still empty under placement exclusion.
+                std.Io.Dir.cwd().deleteDir(io, self.paths.group_path) catch |err| switch (err) {
+                    error.DirNotEmpty => return error.InitialFkRetirementPathChanged,
+                    else => return err,
+                };
+            }
+            // No path moved. The fsynced parent and the same unlinked journal
+            // make the observed absence durable before the receipt can leave.
+            try self.finish();
+        }
+
+        fn finish(self: *Continuation) !void {
+            const worker = self.worker;
             try fs.syncDirPortable(worker.io, worker.replica_root_dir);
             try fs.syncDirPortable(worker.io, self.paths.trash_dir);
             try worker.hit(.parents_synced);
@@ -466,7 +599,10 @@ fn requireExactPhase(ticket: Ticket, observed: Observation, allow_hidden: bool) 
     if (replica.group_id != ticket.replica.group_id or replica.replica_id != ticket.replica.replica_id or
         replica.node_id != ticket.replica.node_id or replica.root_generation != ticket.replica.root_generation)
         return error.InitialFkRetirementWorkChanged;
-    const record = observed.publication orelse return error.InitialFkRetirementProofUnavailable;
+    const record = observed.publication orelse {
+        if (observed.unprovisioned and ticket.replica.retirement_authority == .canceled_plan) return;
+        return error.InitialFkRetirementProofUnavailable;
+    };
     try record.validate();
     const phase_allowed = record.phase == .canceled or (allow_hidden and record.phase == .hidden) or
         (ticket.replica.retirement_authority == .published_obsolete and record.phase == .released);
@@ -542,6 +678,16 @@ fn isDirectory(io: std.Io, path: []const u8) !bool {
     return true;
 }
 
+fn hasDirectoryEntries(io: std.Io, path: []const u8) !bool {
+    const dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer dir.close(io);
+    var entries = dir.iterate();
+    return (try entries.next(io)) != null;
+}
+
 fn ensureDirectory(io: std.Io, path: []const u8) !void {
     if (try isDirectory(io, path)) return;
     try fs.createDirPathPortable(io, path);
@@ -597,6 +743,7 @@ const TestOwner = struct {
     ack_count: usize = 0,
     last_reporter: u64 = 0,
     fail_at: ?FaultPoint = null,
+    quepaxa: bool = false,
 
     fn acquire(ptr: *anyopaque, _: Ticket) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -608,18 +755,36 @@ const TestOwner = struct {
         std.debug.assert(self.held);
         self.held = false;
     }
-    fn observe(ptr: *anyopaque, _: Ticket, group_path: []const u8) !Observation {
+    fn observe(ptr: *anyopaque, ticket: Ticket, group_path: []const u8) !Observation {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try std.testing.expect(self.held);
         const path = try std.fs.path.join(self.worker.alloc, &.{ group_path, "aich.bin" });
         defer self.worker.alloc.free(path);
-        const raw = try std.Io.Dir.cwd().readFileAlloc(self.worker.io, path, self.worker.alloc, .limited(4096));
+        const raw = std.Io.Dir.cwd().readFileAlloc(self.worker.io, path, self.worker.alloc, .limited(4096)) catch |err| {
+            if (err != error.FileNotFound or !self.quepaxa) return err;
+            const admission = QuePaxaAdmission.fromTicket(ticket);
+            if (!try admission.verify(self.worker.io, group_path)) return err;
+            return .{ .replica = admission.replica, .publication = null, .unprovisioned = true };
+        };
         defer self.worker.alloc.free(raw);
+        if (self.quepaxa) {
+            const admission = QuePaxaAdmission.fromTicket(ticket);
+            return .{
+                .replica = if (try admission.verify(self.worker.io, group_path)) admission.replica else null,
+                .publication = try publication.Record.decode(raw),
+            };
+        }
         return .{ .replica = if (self.catalog_present) .{ .group_id = self.ticket.replica.group_id, .replica_id = self.ticket.replica.replica_id, .node_id = self.ticket.replica.node_id, .root_generation = self.root_generation } else null, .publication = try publication.Record.decode(raw) };
     }
-    fn quiesce(ptr: *anyopaque, _: Ticket, action: Action) !void {
+    fn quiesce(ptr: *anyopaque, _: Ticket, _: []const u8, action: Action) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try std.testing.expect(self.held);
+        try action.run(action.ptr);
+    }
+    fn quiesceMissing(ptr: *anyopaque, _: Ticket, action: Action) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try std.testing.expect(self.held);
+        if (self.catalog_present) return error.InitialFkRetirementProofUnavailable;
         try action.run(action.ptr);
     }
     fn cancelHidden(ptr: *anyopaque, _: Ticket, _: []const u8, expected: publication.Record) !void {
@@ -628,9 +793,12 @@ const TestOwner = struct {
         try std.testing.expectEqual(publication.Phase.hidden, expected.phase);
         try testWritePublication(self.worker, .canceled);
     }
-    fn remove(ptr: *anyopaque, ticket: Ticket) !void {
+    fn remove(ptr: *anyopaque, ticket: Ticket, trash_path: []const u8) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try std.testing.expect(self.held);
+        if (self.quepaxa) {
+            try std.testing.expect(try QuePaxaAdmission.fromTicket(ticket).verify(self.worker.io, trash_path));
+        }
         if (self.root_generation == ticket.replica.root_generation) self.catalog_present = false;
     }
     fn ack(ptr: *anyopaque, signed: auth.SignedReceipt) !void {
@@ -712,6 +880,73 @@ fn testWorker(alloc: std.mem.Allocator, io: std.Io, root: []const u8, owner: *Te
 }
 
 test "FK retirement worker recovers every durable unlink and ACK crash boundary" {
+    try testCrashBoundaries(false, true);
+}
+
+test "FK retirement worker recovers QuePaxa genesis admission through every durable unlink and ACK crash boundary" {
+    try testCrashBoundaries(true, true);
+}
+
+test "FK retirement worker recovers a canceled unprovisioned QuePaxa image and rejects the same proof for published work" {
+    var obsolete = testTicket();
+    obsolete.replica.retirement_authority = .published_obsolete;
+    try std.testing.expectError(error.InitialFkRetirementProofUnavailable, requireExact(obsolete, .{
+        .replica = QuePaxaAdmission.fromTicket(obsolete).replica,
+        .publication = null,
+        .unprovisioned = true,
+    }));
+    try testCrashBoundaries(true, false);
+}
+
+test "FK retirement worker signs durable absence only for canceled work without local admission" {
+    try testMissingAdmission(false);
+    try testMissingAdmission(true);
+}
+
+fn testMissingAdmission(empty_directory: bool) !void {
+    const alloc = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(alloc, .{});
+    defer io_impl.deinit();
+    const ticket = testTicket();
+    for ([_]FaultPoint{ .parents_synced, .unlinked, .catalog_removed, .acknowledged }) |point| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer alloc.free(root);
+        var worker: Worker = undefined;
+        var owner: TestOwner = .{ .worker = &worker, .ticket = ticket, .fail_at = point };
+        worker = try testWorker(alloc, io_impl.io(), root, &owner);
+        worker.callbacks.quiesce_missing = TestOwner.quiesceMissing;
+        var paths = try Paths.init(alloc, root, ticket);
+        defer paths.deinit(alloc);
+        if (empty_directory) try ensureDirectory(worker.io, paths.group_path);
+
+        try std.testing.expectError(error.InitialFkRetirementProofUnavailable, worker.process(ticket));
+        owner.catalog_present = false;
+        var obsolete = ticket;
+        obsolete.replica.retirement_authority = .published_obsolete;
+        try std.testing.expectError(error.InitialFkRetirementProofUnavailable, worker.process(obsolete));
+        try std.testing.expectEqual(@as(usize, 0), owner.ack_count);
+        try std.testing.expectError(error.InjectedRetirementCrash, worker.process(ticket));
+
+        owner.fail_at = null;
+        worker.reporter_incarnation += 1;
+        if (point == .parents_synced) {
+            // Nothing has been journaled yet. Metadata redelivers the ticket.
+            try std.testing.expectEqual(@as(usize, 0), try worker.recover(8));
+            try worker.process(ticket);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), try worker.recover(8));
+        }
+        try std.testing.expectEqual(@as(u64, 32), owner.last_reporter);
+        try std.testing.expect(try blocksPlan(alloc, worker.io, root, ticket.replica.group_id, ticket.replica.plan_id, ticket.replica.plan_digest));
+        try std.testing.expect(!try isDirectory(worker.io, paths.group_path));
+        try std.testing.expect(!try isDirectory(worker.io, paths.trash_path));
+        try std.testing.expect((try worker.load(paths.done_path)) != null);
+    }
+}
+
+fn testCrashBoundaries(quepaxa: bool, provisioned: bool) !void {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
@@ -721,9 +956,20 @@ test "FK retirement worker recovers every durable unlink and ACK crash boundary"
         const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
         defer alloc.free(root);
         var worker: Worker = undefined;
-        var owner: TestOwner = .{ .worker = &worker, .ticket = testTicket(), .fail_at = point };
+        var owner: TestOwner = .{ .worker = &worker, .ticket = testTicket(), .fail_at = point, .quepaxa = quepaxa };
         worker = try testWorker(alloc, io_impl.io(), root, &owner);
-        try testWritePublication(&worker, .canceled);
+        if (provisioned) try testWritePublication(&worker, .canceled);
+        var paths = try Paths.init(alloc, root, testTicket());
+        defer paths.deinit(alloc);
+        if (quepaxa) {
+            const admission = QuePaxaAdmission.fromTicket(testTicket());
+            try admission.persist(worker.io, paths.group_path, root);
+            try admission.persist(worker.io, paths.group_path, root);
+            var replacement = admission;
+            replacement.store_root_incarnation += 1;
+            try std.testing.expectError(error.InitialFkRetirementWorkChanged, replacement.persist(worker.io, paths.group_path, root));
+            try std.testing.expectError(error.InitialFkRetirementWorkChanged, replacement.verify(worker.io, paths.group_path));
+        }
         try std.testing.expectError(error.InjectedRetirementCrash, worker.process(testTicket()));
         try std.testing.expect(!owner.held);
         const identity: ReplicaIdentity = .{ .group_id = 5, .replica_id = 23, .node_id = 11, .root_generation = 27 };
@@ -737,8 +983,6 @@ test "FK retirement worker recovers every durable unlink and ACK crash boundary"
         try std.testing.expectEqual(@as(usize, 1), try worker.recover(8));
         try std.testing.expectEqual(@as(u64, 32), owner.last_reporter);
         try std.testing.expect(!owner.catalog_present);
-        var paths = try Paths.init(alloc, root, testTicket());
-        defer paths.deinit(alloc);
         try std.testing.expect(!try isDirectory(worker.io, paths.group_path));
         try std.testing.expect(try isDirectory(worker.io, paths.trash_path));
         try std.testing.expect((try worker.load(paths.intent_path)) == null);

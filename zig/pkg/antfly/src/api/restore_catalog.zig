@@ -83,6 +83,7 @@ pub const Catalog = struct {
             .routing_snapshot = routingSnapshot,
             .linearizable_routing_snapshot = routingSnapshot,
             .free_routing_snapshot = freeRoutingSnapshot,
+            .route_fence = routeFence,
             .restore_scope_for_group = restoreScopeForGroup,
             .restore_plan_for_group = restorePlanForGroup,
             .requires_linearizable_publication_fence = true,
@@ -158,6 +159,22 @@ pub const Catalog = struct {
     fn freeRoutingSnapshot(_: *anyopaque, snapshot: *metadata.CatalogRoutingSnapshot) void {
         snapshot.* = undefined;
     }
+
+    fn routeFence(ptr: *anyopaque, group_id: u64) !?metadata.CatalogRouteFence {
+        const self = cast(ptr);
+        try self.verify();
+        const range = for (self.snapshot.ranges) |range| {
+            if (range.group_id == group_id) break range;
+        } else return null;
+        const table = for (self.snapshot.tables) |table| {
+            if (table.table_id == range.table_id) break table;
+        } else return error.RestoreStagingScopeChanged;
+        // The hosted participant router needs the hidden generation's native
+        // delivery address. The wire request still carries the restore scope.
+        const selected = try routing.routedGroupIdSnapshotUntil(self.alloc, self.source(), table.name, group_id, null);
+        return selected.fence() orelse error.RestoreStagingScopeChanged;
+    }
+
     fn restorePlanForGroup(ptr: *anyopaque, name: []const u8, group_id: u64) !?[16]u8 {
         _ = try restoreScopeForGroup(ptr, name, group_id);
         return cast(ptr).plan_id;

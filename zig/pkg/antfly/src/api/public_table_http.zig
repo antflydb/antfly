@@ -110,7 +110,11 @@ pub const TableApi = struct {
         RelationalIndexKeyTooLarge,
         InvalidBatchRequest,
         IdentifiedBatchUnsupported,
+        IdentifiedGraphIndexRemoved,
         RequestConflict,
+        RequestExpired,
+        RequestFromFuture,
+        WrongRequestScope,
         Forbidden,
         UnsupportedSyncLevel,
         UnsupportedCommitRequirement,
@@ -482,6 +486,7 @@ pub const TableApi = struct {
         DeadlineExceeded,
         NotFound,
         MethodNotAllowed,
+        ArtifactPublicationPending,
         DocIdentityUnavailable,
         InternalFailure,
         InferenceUnavailable,
@@ -493,6 +498,7 @@ pub const TableApi = struct {
         NotFound,
         MethodNotAllowed,
         InvalidRequest,
+        ArtifactPublicationPending,
         DocIdentityUnavailable,
         InternalFailure,
     };
@@ -614,6 +620,7 @@ pub const TableApi = struct {
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
             table_name: []const u8,
+            logical_name: []const u8,
             request: operation.RequestContext,
         ) ExecuteListArtifactEnrichmentsError![]u8 = null,
         execute_document_artifact_manifest: ?*const fn (
@@ -789,10 +796,11 @@ pub const TableApi = struct {
         self: TableApi,
         alloc: std.mem.Allocator,
         table_name: []const u8,
+        logical_name: []const u8,
     ) ExecuteListArtifactEnrichmentsError![]u8 {
         const fn_ptr = self.vtable.execute_list_artifact_enrichments orelse return error.NotFound;
         try self.ensureActive();
-        return try fn_ptr(self.ptr, alloc, table_name, self.request);
+        return try fn_ptr(self.ptr, alloc, table_name, logical_name, self.request);
     }
 
     pub fn executeDocumentArtifactManifest(
@@ -1906,6 +1914,13 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
         error.IdentifiedBatchUnsupported => return .{ .status = 400, .body = try alloc.dupe(u8, "Idempotency-Key requires a single document shard with idempotent writes enabled and sync_level=write") },
         error.RequestConflict => return .{ .status = 409, .body = try alloc.dupe(u8, "Idempotency-Key was already used for a different batch") },
+        error.RequestExpired => return .{ .status = 410, .body = try alloc.dupe(u8, "windowed Idempotency-Key expired") },
+        error.WrongRequestScope, error.RequestFromFuture => return .{ .status = 409, .body = try alloc.dupe(u8, "windowed Idempotency-Key does not match the current shard history") },
+        error.IdentifiedGraphIndexRemoved => return .{
+            .status = 409,
+            .json = true,
+            .body = try alloc.dupe(u8, "{\"code\":\"graph_index_removed\",\"message\":\"The DAG index was removed before the write was admitted. This Idempotency-Key is closed.\",\"retryable\":false}"),
+        },
         error.InvalidBatchRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid batch request") },
         error.UnsupportedCommitRequirement => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported commit_requires on this mutation surface") },
         error.UnsupportedSyncLevel => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported sync_level") },
@@ -1992,7 +2007,11 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
             .status = 503,
             .body = try alloc.dupe(u8, "write committed locally; standby durability acknowledgment pending"),
         },
-        error.OutcomeUnknown => return .{
+        error.OutcomeUnknown => return if (api.request.batch_identity != null) .{
+            .status = 409,
+            .body = try alloc.dupe(u8, "{\"code\":\"transaction_outcome_unknown\",\"message\":\"The transaction outcome is unknown. Retry the same batch with the same Idempotency-Key.\",\"retryable\":true}"),
+            .json = true,
+        } else .{
             // An ambiguous commit is a stable, non-retryable application
             // outcome, not an internal server failure. Include the immutable
             // transaction identity for logs/support and reconciliation.
@@ -2916,9 +2935,10 @@ pub fn handleDeleteArtifactEnrichment(
 pub fn handleListArtifactEnrichments(
     alloc: std.mem.Allocator,
     table_name: []const u8,
+    logical_name: []const u8,
     api: TableApi,
 ) !OwnedResponse {
-    const response_body = api.executeListArtifactEnrichments(alloc, table_name) catch |err| switch (err) {
+    const response_body = api.executeListArtifactEnrichments(alloc, table_name, logical_name) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "artifact enrichment list failed") },
@@ -3225,6 +3245,7 @@ pub fn handleReprocessDocumentArtifact(
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "method not allowed") },
+        error.ArtifactPublicationPending => return .{ .status = 503, .body = try alloc.dupe(u8, "artifact publication pending") },
         error.DocIdentityUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "doc identity unavailable") },
         error.InferenceUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "{\"error\":\"artifact_inference_unavailable\",\"message\":\"Artifact inference is temporarily unavailable\",\"retryable\":true}") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "artifact reprocess failed") },
@@ -3318,6 +3339,7 @@ pub fn handleReprocessDocumentArtifactRange(
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "method not allowed") },
         error.InvalidRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid request") },
+        error.ArtifactPublicationPending => return .{ .status = 503, .body = try alloc.dupe(u8, "artifact publication pending") },
         error.DocIdentityUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "doc identity unavailable") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "artifact reprocess failed") },
     };
@@ -6906,6 +6928,7 @@ test "public document artifact reprocess handler returns accepted" {
             _: operation.RequestContext,
         ) TableApi.ExecuteReprocessDocumentArtifactError!db_mod.types.DocumentArtifactReprocessAcceptance {
             if (!std.mem.eql(u8, table_name, "docs")) return error.InternalFailure;
+            if (std.mem.eql(u8, doc_key, "doc:moved")) return error.ArtifactPublicationPending;
             if (std.mem.eql(u8, doc_key, "doc:retry")) return error.InferenceUnavailable;
             if (!std.mem.eql(u8, doc_key, "doc:a")) return error.InternalFailure;
             if (!std.mem.eql(u8, artifact_name, "document_units_v1")) return error.InternalFailure;
@@ -6924,6 +6947,9 @@ test "public document artifact reprocess handler returns accepted" {
 
     try std.testing.expectEqual(@as(u16, 202), resp.status);
     try std.testing.expectEqualStrings("{\"reprocess\":\"triggered\",\"accepted_sequence\":41}", resp.body);
+    var moved = try handleReprocessDocumentArtifact(std.testing.allocator, "docs", "doc:moved", "document_units_v1", Backend.iface());
+    defer moved.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 503), moved.status);
     var retry = try handleReprocessDocumentArtifact(std.testing.allocator, "docs", "doc:retry", "document_units_v1", Backend.iface());
     defer retry.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 503), retry.status);
@@ -6963,6 +6989,7 @@ test "public document artifact range reprocess handler returns bounded summary" 
             req: db_mod.types.DocumentArtifactTableReprocessRequest,
             _: operation.RequestContext,
         ) TableApi.ExecuteReprocessDocumentArtifactRangeError!db_mod.types.DocumentArtifactTableReprocessResult {
+            if (std.mem.eql(u8, table_name, "moving")) return error.ArtifactPublicationPending;
             if (!std.mem.eql(u8, table_name, "docs")) return error.InternalFailure;
             if (!std.mem.eql(u8, artifact_name, "document_units_v1")) return error.InternalFailure;
             if (req.selection != expected_selection) return error.InternalFailure;
@@ -7008,6 +7035,9 @@ test "public document artifact range reprocess handler returns bounded summary" 
         }
     };
 
+    var moved = try handleReprocessDocumentArtifactRange(std.testing.allocator, "moving", "document_units_v1", "{}", Backend.iface());
+    defer moved.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u16, 503), moved.status);
     var resp = try handleReprocessDocumentArtifactRange(
         std.testing.allocator,
         "docs",

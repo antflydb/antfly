@@ -187,6 +187,17 @@ pub fn documentHasSeedMember(alloc: Allocator, bytes: []const u8) error{OutOfMem
     };
 }
 
+/// Local transaction preparation and the Raft leader must classify
+/// explicit seed requests identically before resolving source transforms.
+pub fn hasExplicitMembers(alloc: Allocator, req: anytype) !bool {
+    for (req.writes) |write| if (try documentHasSeedMember(alloc, write.value)) return true;
+    for (req.transforms) |transform| for (transform.operations) |operation| {
+        const reserved = (@import("transform.zig").reservedProjectionPath(operation.path) catch null) orelse continue;
+        if (reserved.field == .artifacts or reserved.field == .chunks or reserved.field == .seed_conflict) return true;
+    };
+    return false;
+}
+
 fn scanSeedMembers(alloc: Allocator, json: []const u8) !bool {
     var scanner = std.json.Scanner.initCompleteInput(alloc, json);
     defer scanner.deinit();

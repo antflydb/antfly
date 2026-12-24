@@ -1264,7 +1264,7 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
             pub fn getSourceControl(self: *@This(), allocator: A, _: u64, _: u64, _: source_control.Digest) ![]u8 {
                 return source_control.encode(allocator, self.state);
             }
-            pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !u64 {
+            pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !u64 {
                 // Copy the mutation-owned reference into the same durable lifetime
                 // as the other actor state before simulating a lost reply.
                 var parsed = try source_control.parseWrite(self.alloc, command.apply_source_control);
