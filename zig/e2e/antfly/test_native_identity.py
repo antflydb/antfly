@@ -911,8 +911,10 @@ def _verifier(directory, issuer, path):
     }
 
 
-def _provision(api, headers, revision, change, status=200, operation_id=None):
-    response = requests.post(
+def _provision(
+    api, headers, revision, change, status=200, operation_id=None, *, client=requests
+):
+    response = client.post(
         api + "/provision",
         headers=headers,
         timeout=45,
@@ -1215,13 +1217,18 @@ def test_large_native_directory(tmp_path):
                 rev,
                 {"op": "create_users", "users": [_profile(0), _profile(0)]},
                 status=409,
+                client=client,
             )
             assert page(limit=0)["total"] == 0
             roster = []
             for start in range(0, count, 256):
                 profiles = [_profile(i) for i in range(start, min(count, start + 256))]
                 receipt = _provision(
-                    api, headers, rev, {"op": "create_users", "users": profiles}
+                    api,
+                    headers,
+                    rev,
+                    {"op": "create_users", "users": profiles},
+                    client=client,
                 )
                 assert len(receipt["ids"]) == len(profiles)
                 rev = receipt["revision"]
@@ -1260,6 +1267,7 @@ def test_large_native_directory(tmp_path):
                     "display_name": "All",
                     "members": [],
                 },
+                client=client,
             )
             assert (
                 client.get(
@@ -1276,7 +1284,7 @@ def test_large_native_directory(tmp_path):
                     "id": group["id"],
                     "add": roster[start : min(15_001, start + 1000)],
                 }
-                rev = _provision(api, headers, rev, delta)["revision"]
+                rev = _provision(api, headers, rev, delta, client=client)["revision"]
             server.restart()
             full = client.get(
                 api + "/resources/groups", params={"id": group["id"]}, timeout=30
