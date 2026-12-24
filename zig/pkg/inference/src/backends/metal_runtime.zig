@@ -6620,10 +6620,11 @@ pub fn decoderRuntimeSampleResidentLogits(self: anytype, request: anytype) !?usi
     return token_id;
 }
 
-/// Append exact sampling to the currently active decode frame. The LM-head
-/// logits must already reside in the checkpoint-exact sample buffer.
-pub fn decoderRuntimeEncodeSampleResidentLogits(self: anytype, request: anytype) bool {
+/// Append exact sampling to the currently active decode frame. `logits` is
+/// the tensor the frame's checkpoint-exact LM-head wrote.
+pub fn decoderRuntimeEncodeSampleResidentLogits(self: anytype, logits: *const MetalTensor, request: anytype) bool {
     const runtime = self.raw_decode_runtime orelse return false;
+    if (!logits.isDevice()) return false;
     const trace_decode = getenvBool("ANTFLY_METAL_TRACE_DECODER_RUNTIME_DECODE");
     if (!hasActiveFrame(runtime)) {
         if (trace_decode) std.debug.print("decoder-runtime-decode: nucleus-tail failure=no-active-frame\n", .{});
@@ -6643,6 +6644,8 @@ pub fn decoderRuntimeEncodeSampleResidentLogits(self: anytype, request: anytype)
     const seed = nextResidentSampleSeed(runtime, request.token_history);
     const rc = antfly_metal_decode_runtime_encode_sample_from_resident_logits(
         runtime,
+        logits.deviceHandle(),
+        logits.deviceByteOffset(),
         request.out_dim,
         request.temperature,
         request.top_k,
@@ -23364,6 +23367,8 @@ pub extern fn antfly_metal_decode_runtime_sample_from_resident_logits(
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_encode_sample_from_resident_logits(
     runtime: ?*RawMetalDecodeRuntime,
+    logits_handle: ?*anyopaque,
+    logits_offset: usize,
     out_dim: usize,
     temperature: f32,
     top_k: usize,
@@ -47651,6 +47656,58 @@ test "metal native full-vocabulary nucleus matches nonuniform softcap oracle" {
         const expected: isize = @intFromFloat(@round(@as(f32, @floatFromInt(draw_count)) * weight / expected_mass));
         const observed: isize = @intCast(counts[index]);
         try std.testing.expect(@abs(observed - expected) <= 80);
+    }
+}
+
+test "metal in-frame sampling reads the logits its frame's head wrote" {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    const metal_native_provider = @import("metal_native_provider.zig");
+    var provider = try metal_native_provider.MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+
+    // The frame's LM-head writes a tensor of its own, not a runtime slot. A
+    // nucleus this narrow keeps only the largest logit, so every seed must
+    // return it; logits read from anywhere else are flat and return any id.
+    const out_dim: usize = 513;
+    const expected: u32 = 7;
+    const logits = try std.testing.allocator.alloc(f32, out_dim);
+    defer std.testing.allocator.free(logits);
+    for (logits, 0..) |*value, id| value.* = -4.0 + @as(f32, @floatFromInt(id % 5)) * 0.25;
+    logits[expected] = 6.0;
+    var logits_tensor = try testDeviceTensorFromSlice(runtime, logits, &[_]i32{ 1, @intCast(out_dim) });
+    defer logits_tensor.deinit();
+
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_prepare_nucleus_sampling(runtime));
+    try std.testing.expect(decoderRuntimeReserveSampleTailScratch(&provider, out_dim, 0));
+    for (0..8) |seed| {
+        try beginPreparedFrame(runtime);
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_encode_sample_from_resident_logits(
+            runtime,
+            logits_tensor.deviceHandle(),
+            logits_tensor.deviceByteOffset(),
+            out_dim,
+            0.7,
+            0,
+            0.0001,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            null,
+            null,
+            0,
+            @intCast(seed),
+            30.0,
+        ));
+        try submitFrame(runtime);
+        try waitFrame(runtime);
+        var token: u32 = std.math.maxInt(u32);
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_read_token_id(runtime, &token));
+        try std.testing.expectEqual(expected, token);
     }
 }
 

@@ -62763,9 +62763,13 @@ int antfly_metal_decode_runtime_sample_from_resident_logits(
 }
 
 // Encode sampling into the active decode frame after its checkpoint-exact
-// LM-head has populated sample_logits_buffer. No submit/wait or replay occurs.
+// LM-head has been encoded into the same frame. The caller names the logits
+// that head wrote: the frame's LM-head owns its output, so no runtime slot
+// stands in for it. No submit/wait or replay occurs.
 int antfly_metal_decode_runtime_encode_sample_from_resident_logits(
     antfly_metal_decode_runtime *runtime,
+    void *logits_handle,
+    size_t logits_offset,
     size_t out_dim,
     float temperature,
     size_t top_k,
@@ -62780,8 +62784,10 @@ int antfly_metal_decode_runtime_encode_sample_from_resident_logits(
     uint32_t seed,
     float final_logit_softcap
 ) {
-    if (runtime == NULL || runtime->active_frame_cb == nil) return -1;
-    if (runtime->graph_plan_buffers[ANTFLY_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] == nil || runtime->graph_plan_capacities[ANTFLY_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT] < out_dim * sizeof(float)) return -2;
+    if (runtime == NULL || runtime->active_frame_cb == nil || logits_handle == NULL) return -1;
+    id<MTLBuffer> logits_buffer = (__bridge id<MTLBuffer>)logits_handle;
+    // The sampling kernels read their logits from the start of the buffer.
+    if (logits_offset != 0 || out_dim > logits_buffer.length / sizeof(float)) return -2;
     // The planned norm+LM-head path may leave its coalesced encoder open.
     // Dependent sampling dispatches use their own encoder, so end the planned
     // encoder before appending the nucleus stages to the same command buffer.
@@ -62789,7 +62795,7 @@ int antfly_metal_decode_runtime_encode_sample_from_resident_logits(
     return antfly_metal_decode_runtime_encode_sample_from_logits_buffer(
         runtime,
         runtime->active_frame_cb,
-        runtime->graph_plan_buffers[ANTFLY_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT],
+        logits_buffer,
         out_dim,
         temperature,
         top_k,

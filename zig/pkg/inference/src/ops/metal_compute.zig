@@ -37627,7 +37627,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     break :final_tail_blk;
                 };
                 defer self.retireTemporaryWorkspaceValue(&resident_logits);
-                if (!metal_runtime.decoderRuntimeEncodeSampleResidentLogits(self.provider_impl, sample_request)) {
+                if (!metal_runtime.decoderRuntimeEncodeSampleResidentLogits(self.provider_impl, &resident_logits, sample_request)) {
                     if (trace) std.debug.print("decoder-runtime-decode: sampled-tail failure=nucleus-encode\n", .{});
                     break :final_tail_blk;
                 }
