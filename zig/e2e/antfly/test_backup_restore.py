@@ -91,6 +91,7 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery.quepaxa import (
         Shard as QuePaxaShard,
         reconcile_activation,
+        reconcile_activation_chain,
     )
     from recovery.replica_roster import (
         LiveReplicaOwners,
@@ -181,38 +182,44 @@ def _pin_quepaxa_archives(cluster, nodes, ready):
     return pins
 
 
-def _audit_quepaxa_archives(cluster, nodes, ready, pins, ring):
-    """Replay the sealed predecessor against the independently observed activation."""
+def _audit_quepaxa_archives(cluster, histories, ring):
+    """Replay every sealed predecessor together against the observed activations."""
     scope = cluster.catalog_incarnation.encode().hex()
     copies, archives = [], []
     packages = set()
-    for node, (root, path, digest) in pins.items():
-        manifest = json.loads(path.read_bytes())
-        config = manifest["config"]
-        assert set(config["members"]) == nodes
-        assert config["node"] == node
-        pin = dict(
-            node=node,
-            voters=len(nodes),
-            ready=ready,
-            manifest_sha256=digest,
-            compacted="snapshot" in manifest,
-        )
-        package = manifest.get("snapshot") or manifest.get("handoff")
-        if package:
-            pin.update(
-                snapshot_index=package["index"],
-                transfer_scope=cluster.process_env[
-                    "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
-                ],
+    for nodes, ready, pins in histories:
+        # All voters have stopped. Include late archives and reject changes
+        # to any manifest pinned before the next handoff.
+        final = _pin_quepaxa_archives(cluster, nodes, ready)
+        assert pins and pins.items() <= final.items()
+        for node, (root, path, digest) in final.items():
+            ref = f"sealed-{ready['group']}-{ready['predecessor_epoch']}-{node}"
+            manifest = json.loads(path.read_bytes())
+            config = manifest["config"]
+            assert set(config["members"]) == nodes
+            assert config["node"] == node
+            pin = dict(
+                node=node,
+                voters=len(nodes),
+                ready=ready,
+                manifest_sha256=digest,
+                compacted="snapshot" in manifest,
             )
-        inventory = collect_archive(
-            root, node, scope, config["application"], pin, ref=f"sealed-{node}"
-        )
-        copies.extend(inventory["copies"])
-        archives.append(path.parent)
-        if package:
-            packages.add(f"sealed-{node}")
+            package = manifest.get("snapshot") or manifest.get("handoff")
+            if package:
+                pin.update(
+                    snapshot_index=package["index"],
+                    transfer_scope=cluster.process_env[
+                        "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
+                    ],
+                )
+            inventory = collect_archive(
+                root, node, scope, config["application"], pin, ref=ref
+            )
+            copies.extend(inventory["copies"])
+            archives.append(path.parent)
+            if package:
+                packages.add(ref)
 
     base = cluster.root / "sealed-history.json"
     base.write_text(json.dumps(dict(version=1, copies=copies)))
@@ -2485,7 +2492,14 @@ class ThreeByThreeBackupCluster:
         return roots
 
     def _assert_activation(self, group, original, successors, roots):
-        query = {"group": group, "predecessor_epoch": 1}
+        return reconcile_activation(
+            voters=[1, 2, 3],
+            incarnation=self.catalog_incarnation,
+            **self._activation_handoff(group, original, successors, roots, 1),
+        )
+
+    def _activation_records(self, group, epoch):
+        query = {"group": group, "predecessor_epoch": epoch}
 
         def read(voter, operation, **options):
             def fetch():
@@ -2498,12 +2512,6 @@ class ThreeByThreeBackupCluster:
             assert value, (voter, operation, options)
             return value
 
-        applications = set()
-        for node in successors:
-            root = self._data_volume(node) / f"data-{node}-replicas"
-            wal = root / QuePaxaShard.wal_path(group, node, 2)
-            applications.add(_quepaxa_application(wal, group))
-        (application,) = applications
         records = {}
         for node, voter in enumerate(self.metadata_admin_urls, 1):
             records[str(node)] = dict(
@@ -2511,12 +2519,19 @@ class ThreeByThreeBackupCluster:
                 ready=read(voter, "quepaxa_successor_ready_cut"),
                 active=read(voter, "quepaxa_successor_ready_cut", active=True),
             )
+        return records
+
+    def _activation_handoff(self, group, original, successors, roots, epoch):
+        applications = set()
+        for node in successors:
+            root = self._data_volume(node) / f"data-{node}-replicas"
+            wal = root / QuePaxaShard.wal_path(group, node, epoch + 1)
+            applications.add(_quepaxa_application(wal, group))
+        (application,) = applications
         assert self._replacement_roots(successors) == {n: roots[n] for n in successors}
-        return reconcile_activation(
-            records,
-            [1, 2, 3],
-            incarnation=self.catalog_incarnation,
-            shard=QuePaxaShard(group, application, 1),
+        return dict(
+            records=self._activation_records(group, epoch),
+            shard=QuePaxaShard(group, application, epoch),
             predecessor={node: roots[node] for node in original},
             successor={node: roots[node] for node in successors},
         )
@@ -7336,8 +7351,45 @@ def test_encrypted_vector_lost_volume(
     )
 
 
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "raft",
+        pytest.param(
+            "quepaxa",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+    ],
+)
+def test_encrypted_chained_replacement(
+    request, monkeypatch, rate_limited_openai_embedder, backend
+):
+    """Move a generated index through two replacements without regenerating it."""
+    _run_vector_replacement(
+        request,
+        monkeypatch,
+        rate_limited_openai_embedder,
+        backend,
+        chunked=True,
+        outage=False,
+        chained=True,
+    )
+
+
 def _run_vector_replacement(
-    request, monkeypatch, provider, backend, chunked, outage, *, lose_volume=False
+    request,
+    monkeypatch,
+    provider,
+    backend,
+    chunked,
+    outage,
+    *,
+    lose_volume=False,
+    chained=False,
 ):
     from encrypted_volumes import encrypted_image
 
@@ -7348,7 +7400,9 @@ def _run_vector_replacement(
         monkeypatch.delenv(f"ANTFLY_{backend.upper()}_{role}_KEYRING", raising=False)
     with encrypted_image(f"{backend}-vectors") as work, ExitStack() as mounts:
         disks = {}
-        volumes = [None] * 4
+        volumes = [None] * (5 if chained else 4)
+        if chained and backend == "quepaxa":
+            _quepaxa_session_keys(monkeypatch, work)
         if lose_volume:
             from test_encrypted_volume_recovery import keyring
 
@@ -7380,7 +7434,7 @@ def _run_vector_replacement(
             protect_quepaxa_replica=backend == "quepaxa",
             protect_raft_transfer=backend == "raft",
             protect_raft_wal=backend == "raft",
-            data_voters=4,
+            data_voters=len(volumes),
             repair_placements=True,
             repair_failed_stores=outage,
             auth_enabled=True,
@@ -7389,7 +7443,7 @@ def _run_vector_replacement(
             with requests.Session() as session:
                 session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
                 cut = _replace_vector_voter(
-                    cluster, session, provider, chunked, outage, disks
+                    cluster, session, provider, chunked, outage, disks, chained=chained
                 )
         finally:
             cluster.stop()
@@ -7397,7 +7451,9 @@ def _run_vector_replacement(
     record_volume_evidence(request)
 
 
-def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
+def _replace_vector_voter(
+    cluster, session, provider, chunked, outage, disks, *, chained
+):
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     table = f"vectors_{time.time_ns()}"
@@ -7419,7 +7475,9 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         }
 
     original = roster(cluster.last_metadata_snapshots[0])
-    (incoming,) = set(cluster.data_node_ids) - original
+    spares = set(cluster.data_node_ids) - original
+    assert len(spares) == (2 if chained else 1)
+    incoming = min(spares)
     outgoing = max(original)
     successors = original - {outgoing} | {incoming}
     writer = cluster.data_api_urls[incoming - 4]
@@ -7429,7 +7487,7 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         key: {"content": (word + " body ") * 5 + word + " tail"}
         for key, word in zip(keys, ("alpha", "beta"), strict=True)
     }
-    graph = bool(disks and chunked)
+    graph = bool((disks or chained) and chunked)
     if graph:
         # Track the original postings, a majority-only insert and two
         # replacements independently of vector ranking and graph traversal.
@@ -7501,6 +7559,153 @@ def _replace_vector_voter(cluster, session, provider, chunked, outage, disks):
         )
         _assert_markers_absent(replica, markers)
         return pending
+
+    if chained:
+        quepaxa = cluster.backend == "quepaxa"
+        roots = cluster._replacement_roots(cluster.data_node_ids)
+        current = original
+        retained = []
+        histories = []
+        remaining = set(spares)
+        expected = dict(docs)
+        for epoch in (1, 2):
+            leaving = max(current & original)
+            coordinator = (
+                1 if quepaxa else cluster.metadata_stable_leader_id(timeout_s=30)
+            )
+            assert coordinator, cluster.debug_logs()
+            url = f"{cluster.metadata_admin_urls[coordinator - 1]}/internal/v1/nodes/{leaving}/shutdown"
+            response = requests.put(
+                url,
+                headers=internal_service_headers(),
+                json={"type": "remove", "reason": "e2e"},
+                timeout=10,
+            )
+            assert response.status_code == 202, response.text
+
+            def activated():
+                snapshots = cluster.metadata_snapshots()
+                if not snapshots or not all(snapshots):
+                    return None
+                members = roster(snapshots[0])
+                if not all(roster(s) == members for s in snapshots):
+                    return None
+                if not any(members == current - {leaving} | {n} for n in remaining):
+                    return None
+                if not all(
+                    stable_voter_reports(s, {group: members}, backend=cluster.backend)
+                    for s in snapshots
+                ):
+                    return None
+                if not quepaxa:
+                    return members
+                if not all(
+                    (
+                        cluster._data_volume(n)
+                        / f"data-{n}-replicas"
+                        / f"quepaxa-data-admitted-{group}-epoch-{epoch + 1}"
+                    ).is_file()
+                    for n in members
+                ):
+                    return None
+                status = requests.get(
+                    url, headers=internal_service_headers(), timeout=5
+                )
+                if (
+                    status.status_code == 503
+                    or not _check_response(status)["safe_to_terminate"]
+                ):
+                    return None
+                return members
+
+            members = wait_until(activated, timeout_s=90)
+            assert members, cluster.debug_logs()
+            (added,) = members - current
+            remaining.remove(added)
+            if quepaxa:
+                retained.append(
+                    cluster._activation_handoff(group, current, members, roots, epoch)
+                )
+                cuts = reconcile_activation_chain(
+                    retained, [1, 2, 3], incarnation=cluster.catalog_incarnation
+                )
+                ready = cuts[-1]
+                pins = wait_until(
+                    partial(_pin_quepaxa_archives, cluster, current, ready),
+                    timeout_s=15,
+                )
+                assert pins, cluster.debug_logs()
+                histories.append((current, ready, pins))
+            current = members
+            assert check(current, expected) == chunks
+            assert provider.stats() == cut
+            # Make the next seal include a write served by the new voter.
+            # No embedding field is present on this independent document.
+            extra = {secrets.token_hex(24): {"title": terms[epoch + 1]}}
+            _batch_cluster_docs_when_writable(
+                cluster,
+                session,
+                table,
+                inserts=extra,
+                api_url=cluster.data_api_urls[added - 4],
+                timeout_s=60,
+            )
+            expected.update(extra)
+            markers.extend(_retained_row_markers(next(iter(extra.values()))))
+            assert check(current, expected) == chunks
+            assert provider.stats() == cut
+
+        assert current >= spares and not remaining
+        for proc in [*cluster.data_procs, *cluster.metadata_procs]:
+            proc.kill()
+            proc.wait(timeout=10)
+        for node in current:
+            audit(node)
+        if quepaxa:
+            _audit_quepaxa_archives(
+                cluster, histories, cluster.process_env["ANTFLY_QUEPAXA_WAL_KEYRING"]
+            )
+        _assert_table_protection(
+            cluster,
+            {group},
+            markers,
+            selected_nodes=current,
+            quepaxa_epoch=3,
+        )
+        # Rebuild the serving assignment from cold catalog replicas.
+        # Neither retired voter may supply an owner read or a replay.
+        cluster.restart_crashed_nodes(metadata=True, indices=range(3))
+        cluster.restart_crashed_nodes(metadata=False, indices=[n - 4 for n in current])
+        assert check(current, expected) == chunks
+        assert provider.stats() == cut
+        assert cluster._replacement_roots(current) == {n: roots[n] for n in current}
+
+        def recovered():
+            snapshots = cluster.metadata_snapshots()
+            return snapshots and all(
+                s
+                and roster(s) == current
+                and stable_voter_reports(s, {group: current}, backend=cluster.backend)
+                for s in snapshots
+            )
+
+        assert wait_until(recovered, timeout_s=60), cluster.debug_logs()
+        if quepaxa:
+            # Read both decisions again. Reuse only the preflight identities
+            # for the archived assignment whose serving cursor is now retired.
+            earlier = dict(retained[0], records=cluster._activation_records(group, 1))
+            latest = cluster._activation_handoff(
+                group, set(retained[-1]["predecessor"]), current, roots, 2
+            )
+            assert (
+                reconcile_activation_chain(
+                    [earlier, latest],
+                    [1, 2, 3],
+                    incarnation=cluster.catalog_incarnation,
+                )
+                == cuts
+            )
+        return cut
 
     def rotate(node, voters, expected):
         proc = cluster.data_procs[node - 4]
@@ -10392,7 +10597,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
 
             def inspect():
                 _audit_quepaxa_archives(
-                    cluster, original, activation, sealed, rings["WAL"]
+                    cluster, [(original, activation, sealed)], rings["WAL"]
                 )
                 for node in cluster.data_node_ids:
                     _assert_markers_absent(

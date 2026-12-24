@@ -398,7 +398,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("encrypted-raft-derived-grants", 33, {"antfly"}),
         ("encrypted-derived-grants", 22, {"antfly"}),
         ("checkpoint-verifier-archive", 10, {"antfly"}),
-        ("encrypted-replica-recovery", 39, {"antfly"}),
+        ("encrypted-replica-recovery", 41, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 16, {"antfly"}),

@@ -13016,13 +13016,31 @@ for intermediate encrypted builds or qualify every signed proof family.
 
 #### Local encrypted replica recovery
 
-Run the 39-case recovery check from the repository root with the E2E
+Run the 41-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --focus encrypted-replica-recovery --binary zig/zig-out/bin/antfly
 ```
+
+The [chained replacement test](e2e/antfly/test_backup_restore.py)
+uses three active data voters and two spares. It replaces two original
+voters in succession, writes through each incoming voter, and checks
+direct reads, full-text search, graph edges and chunked vector results.
+It disables the embedding provider after initial publication and verifies
+that its request counters do not change. The two retired voters stay
+offline during recovery. The test checks the physical roots, encrypted
+files and applied membership of the final roster.
+
+Stripped Debug CLI `babc762090d2` passed both chained replacement cases
+on local encrypted APFS. Each run stopped all five data processes and
+all three metadata processes before recovering the metadata voters and
+the final three data voters. QuePaxa also replayed the retained journals
+from both predecessor epochs in one fleet audit and rechecked both
+activation decisions from all three recovered catalog replicas.
+These were planned removals. The test does not interrupt a joint
+configuration or simulate two simultaneous disk failures.
 
 The Raft test `test_raft_encrypted_frozen_generation` commits a pgwire
 `COPY FREEZE` after `TRUNCATE`, updates the live rows and stops all voters.
@@ -18850,8 +18868,13 @@ continuity and increasing seal indexes across retained epochs. A recovered
 live WAL for that catalog and group must have advanced past every sealed
 epoch. Keep the sealed archives in the dependency inventory even after
 activation.
-These checks cover a single epoch transition and do not qualify a hosted
-rollout or prove deletion of a lost disk.
+For multiple transitions, use the [activation verifier's `--via` option](../docs/reference/backup-preflight.md#verify-a-quepaxa-handoff)
+to supply each intermediate physical roster independently of the capture.
+It requires the ordered successor identities of one plan to match the next
+predecessor, including the store IDs, root incarnations and public keys.
+Both the reservation and the application must stay bound to the same
+shard. The local two-handoff drill inventories both sealed epochs together.
+These checks cannot qualify a hosted rollout or prove deletion of a lost disk.
 
 Require operator evidence of replacement-only recovery on every voter and a
 second round of direct reads after the final restart. Pin each voter's
