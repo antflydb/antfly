@@ -282,8 +282,7 @@ pub fn admitUnlogged(storage: storage_io.Storage, allocator: Allocator, root_dir
         if (size != marker.len) return error.LsmProtectionModeMismatch;
         var tag: [64]u8 = undefined;
         try storage.readFileRangeInto(allocator, marker_path, 0, &tag);
-        if (!std.crypto.timing_safe.eql([64]u8, tag, marker)) return error.AuthenticationFailed;
-        return;
+        return verifyUnloggedMarker(key, tag);
     } else |err| if (err != error.FileNotFound) return err;
 
     if (mode != .create) return error.LsmWalProtectionMissing;
@@ -299,6 +298,11 @@ pub fn admitUnlogged(storage: storage_io.Storage, allocator: Allocator, root_dir
         try publishEmptyManifest(storage, allocator, root_dir, key);
     }
     try replaceFileAtomically(storage, allocator, marker_path, &marker);
+}
+
+pub fn verifyUnloggedMarker(key: *const Protection, tag: [64]u8) !void {
+    if (key.runs == null) return error.LsmProtectionModeMismatch;
+    if (!std.crypto.timing_safe.eql([64]u8, tag, key.unloggedMarker())) return error.AuthenticationFailed;
 }
 
 pub fn verifyRunMarker(key: *const Protection, tag: [64]u8) !void {

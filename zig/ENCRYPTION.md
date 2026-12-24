@@ -17344,16 +17344,22 @@ The current replacement drill rotates five directory envelopes per incoming
 voter. These cover both table primaries, both change journals and the API
 transaction session store. Each store retains its identity, changes its
 envelope digest and rejects the old keyring. The Raft WAL keeps its own
-keyring. The boot drill creates both UNLOGGED images after enrollment and
+keyring. The inventory verifies the SQL UNLOGGED primary and journal
+markers under separate envelopes and rejects mixed logged and unlogged
+state. The replacement drill audits the rotated inventory against the
+mounted directories before restarting the voter.
+The boot drill creates both UNLOGGED images after enrollment and
 checks that repeating enrollment preserves the verifier and first receipt.
 
-**Replacement data voter.** Stripped Debug CLI `af254d246378` passed
+**Replacement data voter.** Stripped Debug CLI `ea9d14e5f0ce` passed
 `test_enrolled_owner_becomes_encrypted_replacement_voter` on encrypted
 APFS with Raft and QuePaxa. Each cluster used three metadata voters and
 four data nodes. The incoming data voter already owned an ML-DSA-87
 enrolled UNLOGGED table. A live drain replaced one voter in the replicated
-document group. With the incoming node stopped, the test rewrapped four
-primary and change-journal envelopes, rejected the previous key and
+document group. With the incoming node stopped, the test rewrapped all
+five envelopes and rejected the previous key. It verified that the fleet
+report still required the successor key for every inventoried resource
+and that neither marker verified under the opposite WAL mode. It then
 restarted only two data nodes. That quorum recovered the existing
 document and committed another. The SQL row, pin and root survived.
 The test scanned the stopped incoming node's data, replica and snapshot

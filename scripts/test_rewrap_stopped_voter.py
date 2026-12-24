@@ -634,6 +634,72 @@ def test_secondary_inventory_covers_repair_generations(voter, fault, monkeypatch
         check_secondary_coverage(*args)
 
 
+def test_unlogged_rotation_requires_paired_markers_and_no_wal(voter, monkeypatch):
+    import sys
+    import collect_vector_inventory as collector
+    from recovery.index_controls import secondary_commitment
+    from verify_retained_backup_keys import check_secondary_coverage
+
+    primary, journal = voter.paths[1:3]
+    (journal / "wal/index").unlink()
+    rotate.run([*voter.command, "--max-envelopes", "5"])
+    command = [*voter.command, "--antfly", sys.executable, "--inventory-profile", "new"]
+    verified = set()
+
+    def authenticate(args, timeout):
+        _, _, op, path, key, owner, ring, kind, mid, seq = args
+        key = Path(key)
+        assert op == "verify-directory-manifest"
+        assert key == path.parent / "directory.key" and ring == voter.rings[1]
+        assert kind == "unlogged_protection" and mid == seq == "0"
+        if path.read_bytes() != bytes(64):
+            raise subprocess.CalledProcessError(1, args)
+        verified.add(path)
+        return dict(
+            format="directory_manifest_artifact",
+            kind=kind,
+            manifest_id=0,
+            sequence=0,
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            envelope_sha256=hashlib.sha256(key.read_bytes()).hexdigest(),
+        )
+
+    monkeypatch.setattr(collector, "native_report", authenticate)
+    rows = rotate.run(command)["copies"]
+    markers = [row for row in rows if row.get("kind") == "unlogged_protection"]
+    assert len(markers) == 2
+    assert verified == {primary / "wal.protection", journal / "wal.protection"}
+    results = {row["ref"]: dict(status="requires_key") for row in rows}
+    snapshot = rotate.directory_envelope_members(voter.root)
+    check_secondary_coverage(
+        voter.root, snapshot[2], rows, list(results.values()), voter.root
+    )
+    assert secondary_commitment(voter.root, voter.root, rows, results)
+    for root in (primary, journal):
+        unexpected = dict(
+            next(row for row in rows if row.get("kind") == "wal_current"),
+            path=str(root / "wal/index"),
+            envelope=str(root / "directory.key"),
+        )
+        with pytest.raises(ValueError):
+            secondary_commitment(voter.root, voter.root, [*rows, unexpected], results)
+    for marker in markers:
+        partial = [row for row in rows if row is not marker]
+        with pytest.raises(ValueError):
+            secondary_commitment(voter.root, voter.root, partial, results)
+        path = Path(marker["path"])
+        path.write_bytes(b"x" * 64)
+        with pytest.raises(subprocess.CalledProcessError):
+            rotate.run(command)
+        path.write_bytes(bytes(64))
+        wal = path.parent / "wal/00000000000000000001.log"
+        wal.parent.mkdir(exist_ok=True)
+        wal.write_bytes(b"unexpected")
+        with pytest.raises(ValueError, match="unexpected WAL"):
+            rotate.run(command)
+        wal.unlink()
+
+
 def test_stopped_inventory_binds_independent_journal_to_its_group(voter):
     import sys
     from recovery.index_controls import secondary_commitment

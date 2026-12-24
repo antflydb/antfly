@@ -1036,9 +1036,10 @@ For secondary stores, append `--lsm-scope S --index-name N` with the
 enrolled role and index name. Regenerate secondary inventories and audit
 pins from earlier PR builds using `secondary_index_version: 6`.
 
-Use `0 0` for `sealed`, `wal_protection`, `wal_current`, `wal_checkpoint`
-and `wal_replay`. These controls authenticate without data frames, so
-`aes256_gcm_frames` is zero. For `descriptor`, supply the checkpoint ID
+Use `0 0` for `sealed`, `wal_protection`, `unlogged_protection`, `wal_current`,
+`wal_checkpoint` and `wal_replay`. A sealed manifest authenticates one
+frame. The marker and WAL controls authenticate without data frames, so
+`aes256_gcm_frames` is zero for those controls. For `descriptor`, supply the checkpoint ID
 and sequence. For `next`, supply the source and successor segment IDs.
 
 Before detaching the volume, retain the full audit with each segment's
@@ -1124,12 +1125,18 @@ In all four inventory formats, set both `lsm_scope` and `index_name` to
 `change_journal`. The name is fixed by the key derivation. If a replica
 wraps its journal independently, verify its WAL and manifests using the
 journal's own envelope and owner and omit both selectors. Include its
-own recovery profile and envelope digest on every member. Version 5
-requires the independent envelope, protection marker, live manifest and
+own recovery profile and envelope digest on every member. For logged
+tables, version 6 requires the independent envelope, protection marker, live manifest and
 current WAL control, plus every retained generation and segment. For
 `wal.protection` and `wal/index`, use `verify-directory-manifest` with
 `wal_protection 0 0` and `wal_current 0 0` respectively. For each sorted run
 use `antfly storage verify-directory-index-artifact <file> <journal/directory.key> <owner> <keyring> directory_run <run-id>`.
+For SQL `UNLOGGED` replicas, authenticate both the table and change journal
+`wal.protection` files with `unlogged_protection 0 0`, each with its own
+envelope and owner. Neither store can have a row WAL. The collector checks
+both markers before export. A missing WAL index alone never establishes
+the storage mode. The journal still requires its manifest and retained runs.
+
 For standalone collection with `collect_vector_inventory.py`, pass
 `--journal-owner` for an independent journal. Add
 `--journal-recovery-profile` if it differs from the primary profile.

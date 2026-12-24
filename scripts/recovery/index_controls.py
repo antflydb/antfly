@@ -52,7 +52,9 @@ WAL_CONTROLS = {
     "replay.segments": None,
 }
 WAL_RECEIPTS = {spec[0]: (name, spec[1]) for name, spec in WAL_CONTROLS.items() if spec}
-WAL_RECEIPTS["wal_protection"] = ("wal.protection", 64)
+PROTECTION_MARKERS = {"wal_protection", "unlogged_protection"}
+for marker in PROTECTION_MARKERS:
+    WAL_RECEIPTS[marker] = ("wal.protection", 64)
 
 
 SECONDARY_INDEX_VERSION = 6
@@ -265,7 +267,7 @@ def wal_store(path, kind):
     name, _ = WAL_RECEIPTS[kind]
     if path.name != name:
         raise ValueError("misplaced secondary index WAL control")
-    if kind == "wal_protection":
+    if kind in PROTECTION_MARKERS:
         return path.parent
     if path.parent.name != "wal":
         raise ValueError("misplaced secondary index WAL control")
@@ -320,12 +322,31 @@ def secondary_members(generations, primaries, independent=()):
                 # An empty directory has no retained payload. Enrollment
                 # markers independently require a replica's own envelope.
                 unowned.add(store)
+    # SQL UNLOGGED disables the row WAL and its independently keyed
+    # change journal together. Missing files only select candidates. Both
+    # domain-separated markers must authenticate under their own keys.
+    unlogged = {s for s in independent if s / "wal/index" not in generations}
+    unlogged_roots = unlogged | {s.parent for s in unlogged}
+    for store in unlogged_roots:
+        marker = store / "wal.protection"
+        if marker not in generations or generations[marker][2] != 64:
+            raise ValueError("missing unlogged protection marker")
+        yield (
+            store,
+            marker,
+            dict(
+                format="directory_manifest_artifact",
+                kind="unlogged_protection",
+                manifest_id=0,
+                sequence=0,
+            ),
+        )
     for store in inherited.union(independent):
         if (
             (store / "directory.key" in generations) != (store in independent)
             or store / "wal.protection" not in generations
             or store / "manifest.bin" not in generations
-            or store / "wal/index" not in generations
+            or (store not in unlogged and store / "wal/index" not in generations)
         ):
             kind = "independent" if store in independent else "inherited"
             raise ValueError(f"incomplete {kind} journal enrollment")
@@ -338,6 +359,13 @@ def secondary_members(generations, primaries, independent=()):
         return _lsm_identity(store, parts, generations)
 
     for path in generations:
+        if unlogged_roots:
+            if path.parent in unlogged_roots and path.name == "wal.protection":
+                continue
+            if (path.parent.name == "wal" and path.parent.parent in unlogged_roots) or (
+                path.parent in unlogged_roots and path.name == "wal.log"
+            ):
+                raise ValueError("unexpected WAL in unlogged store")
         if path.parent in primaries and repair_candidate(path.name):
             if path.name != REPAIR or path.is_dir():
                 raise ValueError("unfinished or invalid index repair checkpoint")
@@ -818,6 +846,8 @@ def secondary_commitment(root, base, copies, results):
         if "inherited_journal_marker_sha256" in parent
     }
     independent = journal_envelopes(base, copies, primaries)
+    unlogged_markers = set()
+    logged_tables = set()
     journal_manifests = set()
     for store, scope, _ in controls:
         required_controls.add((store, scope, "wal_current"))
@@ -846,8 +876,26 @@ def secondary_commitment(root, base, copies, results):
         )
         if not journal and relative[:1] == ("change_journal",):
             raise ValueError("missing independent journal envelope")
+        if child in independent and (
+            relative[:1] in (("wal",), ("wal.log",))
+            or relative[:2]
+            in (("change_journal", "wal"), ("change_journal", "wal.log"))
+        ):
+            logged_tables.add(primary)
+        unlogged_marker = item.get("kind") == "unlogged_protection"
+        if unlogged_marker:
+            if (
+                child not in independent
+                or item["format"] != "directory_manifest_artifact"
+                or path not in (primary / "wal.protection", child / "wal.protection")
+                or "lsm_scope" in item
+                or "index_name" in item
+            ):
+                raise ValueError("misplaced unlogged protection marker")
+            unlogged_markers.add(path.parent)
         if (
             not journal
+            and not unlogged_marker
             and "indexes" not in relative
             and item.get("kind") != "index_repair"
             and not (len(relative) == 1 and repair_candidate(path.name))
@@ -905,7 +953,7 @@ def secondary_commitment(root, base, copies, results):
                 if kind in WAL_RECEIPTS:
                     store = wal_store(path, kind)
                     controls.add((store, scope, kind))
-                    if kind != "wal_protection":
+                    if kind not in PROTECTION_MARKERS:
                         encoded = result.get("wal_control_hex")
                         wals[store, scope].restore_control(
                             kind, encoded, item.get("sha256")
@@ -970,6 +1018,17 @@ def secondary_commitment(root, base, copies, results):
     published.verify()
     if journal_manifests:
         raise ValueError("missing change journal manifest")
+    for store in independent:
+        if store not in unlogged_markers and store.parent not in unlogged_markers:
+            continue
+        if (
+            not {store, store.parent} <= unlogged_markers
+            or store.parent in logged_tables
+            or (store, None) in wals
+        ):
+            raise ValueError("inconsistent unlogged journal coverage")
+        required_controls.discard((store, None, "wal_current"))
+        required_controls.discard((store, None, "wal_protection"))
     if required_controls - controls:
         raise ValueError("missing secondary index protection marker or WAL control")
     for wal in wals.values():
@@ -1270,7 +1329,7 @@ class SecondaryInventory:
                 raise ValueError("secondary index member differs from primary")
             published.record(primary, path, item, result)
             kind = identity.get("kind")
-            if kind in WAL_RECEIPTS and kind != "wal_protection":
+            if kind in WAL_RECEIPTS and kind not in PROTECTION_MARKERS:
                 store = wal_store(path, kind)
                 observe(
                     result,

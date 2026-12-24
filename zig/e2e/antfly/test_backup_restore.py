@@ -4420,7 +4420,7 @@ def _rotate_stopped_index_stores(cluster, inventory, observed):
     return successors["primary"], {successors[role]: ids[role] for role in counts}
 
 
-def _assert_independent_journals(copies, receipts=None):
+def _assert_independent_journals(copies, receipts=None, *, unlogged=None):
     """Compare stopped replica journals with their own physical keys and files."""
     keys = {
         Path(row["path"]).parent: row
@@ -4440,11 +4440,11 @@ def _assert_independent_journals(copies, receipts=None):
             if path.is_file()
             and path.name not in ("directory.key", "writer.lock", "wal.lock")
         }
-        assert {
-            root / "wal.protection",
-            root / "manifest.bin",
-            root / "wal/index",
-        } <= expected
+        assert {root / "wal.protection", root / "manifest.bin"} <= expected
+        if primary == unlogged:
+            assert not any(path.is_relative_to(root / "wal") for path in expected)
+        else:
+            assert root / "wal/index" in expected
         members = [
             row
             for row in copies
@@ -7192,6 +7192,37 @@ def _assert_graph_and_text_inventory(copies):
     } == {"graph_forward", "graph_reverse"}
 
 
+def _audit_rotated_copies(cluster, copies, roots, successor, key_id):
+    manifest = cluster.root / "rotated-primaries.json"
+    manifest.write_text(json.dumps(dict(version=1, copies=copies)))
+    profiles = cluster.root / "rotated-primary-profiles.json"
+    profiles.write_text(json.dumps({"rotated": {"keyring": str(successor)}}))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+            manifest,
+            "--antfly",
+            cluster.cli_binary,
+            "--keyring-profiles",
+            profiles,
+            "--require-key-descriptors",
+            "--retiring-key",
+            key_id,
+            *(arg for root in roots for arg in ("--directory-envelope-root", root)),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 1, (result.stderr, result.stdout[:1024])
+    report = json.loads(result.stdout)
+    assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
+        (row["ref"] for row in copies), "requires_key"
+    )
+    return manifest, report
+
+
 def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *, graph):
     """Reconcile all three new primary inventories, excluding the lost disk."""
     assert len(inventories) == 3
@@ -7212,32 +7243,8 @@ def _audit_replacement_primaries(cluster, inventories, successor, lost_scope, *,
     if graph:
         for inventory in inventories:
             _assert_graph_and_text_inventory(inventory["copies"])
-    manifest = cluster.root / "rotated-primaries.json"
-    manifest.write_text(json.dumps(dict(version=1, copies=copies)))
-    profiles = cluster.root / "rotated-primary-profiles.json"
-    profiles.write_text(json.dumps({"rotated": {"keyring": str(successor)}}))
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
-            manifest,
-            "--antfly",
-            cluster.cli_binary,
-            "--keyring-profiles",
-            profiles,
-            "--require-key-descriptors",
-            "--retiring-key",
-            "replacement",
-            *(arg for root in roots for arg in ("--directory-envelope-root", root)),
-        ],
-        capture_output=True,
-        timeout=120,
-    )
-    assert result.returncode == 1, (result.stderr, result.stdout[:1024])
-    report = json.loads(result.stdout)
-    assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
-        (row["ref"] for row in copies), "requires_key"
+    manifest, report = _audit_rotated_copies(
+        cluster, copies, roots, successor, "replacement"
     )
     _assert_independent_journals(copies, {row["ref"]: row for row in report["copies"]})
     dependencies = _check_voter_fleet(

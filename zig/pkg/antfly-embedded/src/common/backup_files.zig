@@ -518,7 +518,7 @@ pub fn verifyDirectorySourceControl(alloc: Allocator, io: std.Io, request: Direc
 }
 
 pub const DirectoryManifestArtifact = struct {
-    pub const Kind = enum { journal, checkpoint, descriptor, next, sealed, wal_protection, wal_current, wal_checkpoint, wal_replay };
+    pub const Kind = enum { journal, checkpoint, descriptor, next, sealed, wal_protection, unlogged_protection, wal_current, wal_checkpoint, wal_replay };
     path: []const u8,
     envelope: []const u8,
     owner: []const u8,
@@ -550,12 +550,15 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
             std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
             break :block .{ .sha256 = digest };
         },
-        .wal_protection => block: {
+        .wal_protection, .unlogged_protection => block: {
             if (request.manifest_id != 0 or request.sequence != 0) return error.InvalidArgument;
             var marker: [64]u8 = undefined;
             if (size != marker.len) return error.LsmProtectionModeMismatch;
             if (try artifact.file.readPositionalAll(io, &marker, 0) != marker.len) return error.SourceFileChanged;
-            try directory_wal.verifyRunMarker(&artifact.protection, marker);
+            if (request.kind == .unlogged_protection) {
+                if (request.lsm_scope != null) return error.InvalidArgument;
+                try directory_wal.verifyUnloggedMarker(&artifact.protection, marker);
+            } else try directory_wal.verifyRunMarker(&artifact.protection, marker);
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(&marker, &digest, .{});
             break :block .{ .sha256 = digest };

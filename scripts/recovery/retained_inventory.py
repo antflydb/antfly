@@ -25,6 +25,7 @@ from recovery.archives import managed_table_inventory
 from recovery.evidence import (
     enrollment_envelopes,
     inherited_journal_marker,
+    table_primary,
     file_generation,
     unique_fields,
 )
@@ -62,6 +63,7 @@ MANIFEST_KINDS = (
     "next",
     "sealed",
     "wal_protection",
+    "unlogged_protection",
     "wal_current",
     "wal_checkpoint",
     "wal_replay",
@@ -600,6 +602,8 @@ def directory_envelope_members(root, *, track_payloads=False):
                 elif (
                     snapshot_entry
                     or track_payloads
+                    or (directory.name == "wal" and table_primary(directory.parent))
+                    or (item.name == "wal.log" and table_primary(directory))
                     or directory.name in INDEX_DIRECTORIES
                     or repair_candidate(item.name)
                     or item.name.endswith(VECTOR_SUFFIXES)

@@ -248,6 +248,28 @@ class ReplicaIndexes:
                 _, digest = pin_inventory_file(
                     path, generations[path], self.secondary_files
                 )
+            if identity.get("kind") == "unlogged_protection":
+                report = native_report(
+                    [
+                        self.binary,
+                        "storage",
+                        "verify-directory-manifest",
+                        path,
+                        parent["path"],
+                        parent["owner"],
+                        self.sealed_ring(parent),
+                        "unlogged_protection",
+                        "0",
+                        "0",
+                    ],
+                    120,
+                )
+                if (
+                    any(report.get(k) != v for k, v in identity.items())
+                    or report.get("sha256") != digest
+                    or report.get("envelope_sha256") != parent["sha256"]
+                ):
+                    raise ValueError("unlogged marker differs from physical owner")
             if (
                 identity.get("kind") == "leann_graph"
                 and Path(parent["path"]).parent.name == "primary-lsm"
@@ -378,6 +400,10 @@ def collect(
     indexes = ReplicaIndexes(None, None, retained_checkpoints=retained_checkpoints)
     indexes.binary = binary
     indexes.profiles = {profile: {"keyring": ring}}
+    if journal_profile is not None:
+        # Standalone collection accepts one local ring. Recovery profile
+        # names select the independently configured rings during audit.
+        indexes.profiles[journal_profile] = {"keyring": ring}
     return _collect_vectors(
         binary,
         primary,

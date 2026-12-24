@@ -385,7 +385,14 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                 }, options.limit);
             }
             const identity = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
-            const zero_id_manifest = verify_manifest and (std.mem.eql(u8, variant, "sealed") or std.mem.startsWith(u8, variant, "wal_"));
+            const manifest_kind = if (verify_manifest)
+                std.meta.stringToEnum(local.common_backup_files.DirectoryManifestArtifact.Kind, variant) orelse return error.InvalidArguments
+            else
+                null;
+            const zero_id_manifest = if (manifest_kind) |tag| switch (tag) {
+                .sealed, .wal_protection, .unlogged_protection, .wal_current, .wal_checkpoint, .wal_replay => true,
+                .journal, .checkpoint, .descriptor, .next => false,
+            } else false;
             if (envelope.len == 0 or (!verify_index and (identity == 0) != zero_id_manifest)) return error.InvalidArguments;
             if (verify_index_wal) {
                 const wal_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryIndexWal.Kind, variant) orelse return error.InvalidArguments;
@@ -431,8 +438,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
                     .lsm_scope = options.lsm_scope,
                 }, options.limit);
             }
-            if (verify_manifest) {
-                const artifact_kind = std.meta.stringToEnum(local.common_backup_files.DirectoryManifestArtifact.Kind, variant) orelse return error.InvalidArguments;
+            if (manifest_kind) |artifact_kind| {
                 const sequence = std.fmt.parseInt(u64, iterator.next() orelse return error.InvalidArguments, 10) catch return error.InvalidArguments;
                 const options = try parseArtifactOptions(iterator);
                 break :artifact try local.common_backup_files.verifyDirectoryManifestArtifact(init.gpa, init.io, .{
@@ -936,7 +942,7 @@ fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-directory-source-artifact <source.afb2> <parent-directory.key> <owner-id> <keyring> <source-pin-lowercase-hex> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-source-control <control-file> <parent-directory.key> <owner-id> <keyring> <SOURCE_CHECKPOINT|SOURCE_DIRECTORY|GC_DEADLINE> [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
-    std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint|descriptor|next|sealed|wal_protection|wal_current|wal_checkpoint|wal_replay> <id> <sequence-or-next-id> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
+    std.debug.print("Usage: antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint|descriptor|next|sealed|wal_protection|unlogged_protection|wal_current|wal_checkpoint|wal_replay> <id> <sequence-or-next-id> [--lsm-scope S --index-name N] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage verify-directory-index-artifact <artifact-file> <directory.key> <owner-id> <keyring> <kind> <id> [index-name-or-shard] [--lsm-scope S] [--max-input-bytes BYTES]\n", .{});
     std.debug.print("Usage: antfly storage export-encrypted-directory <directory> <backup.afe> <archive-keyring> [--source-keyring <owner-id> <keyring>]\n", .{});
     std.debug.print("Usage: antfly storage restore-encrypted-directory <backup.afe> <new-directory> <archive-keyring> <owner-id> <directory-keyring> [--source-sha256 HEX] [--protected-authority <config.json> < signing-secret]\n", .{});

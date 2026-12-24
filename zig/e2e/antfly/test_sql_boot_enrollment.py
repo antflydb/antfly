@@ -1612,6 +1612,9 @@ def test_encrypted_private_fk_owner_loss(three_by_three_backup_cluster, scenario
 
 def _rewrap_replacement_primaries(cluster, node, groups):
     from test_backup_restore import (
+        _assert_independent_journals,
+        _audit_rotated_copies,
+        _check_voter_fleet,
         _raft_wal_directories,
         _rewrap_stopped_groups,
         _verify_directory_key,
@@ -1634,6 +1637,53 @@ def _rewrap_replacement_primaries(cluster, node, groups):
     assert {
         row["sha256"] for row in inventory["copies"] if row["format"] == "directory_key"
     } == {store["sha256"] for store in stores.values()}
+    copies = inventory["copies"]
+    roots = [
+        Path(row["path"]).parent
+        for row in copies
+        if row["format"] == "directory_key"
+        and Path(row["path"]).parent.name != "change_journal"
+    ]
+    assert len(roots) == 3
+    markers = {
+        Path(row["path"]).parent
+        for row in copies
+        if row.get("kind") == "unlogged_protection"
+    }
+    (cache,) = markers.intersection(roots)
+    assert markers == {cache, cache / "change_journal"}
+    manifest, report = _audit_rotated_copies(cluster, copies, roots, new, "next")
+    _assert_independent_journals(
+        copies, {row["ref"]: row for row in report["copies"]}, unlogged=cache
+    )
+    dependencies = _check_voter_fleet(manifest, roots, report, ["next"], 1)
+    assert len(dependencies["scopes"][0]["resources"]) == len(copies)
+    for row in copies:
+        if row.get("kind") not in ("unlogged_protection", "wal_protection"):
+            continue
+        other = (
+            "wal_protection"
+            if row["kind"] == "unlogged_protection"
+            else "unlogged_protection"
+        )
+        wrong_mode = subprocess.run(
+            [
+                cluster.cli_binary,
+                "storage",
+                "verify-directory-manifest",
+                row["path"],
+                row["envelope"],
+                row["owner"],
+                new,
+                other,
+                "0",
+                "0",
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        assert wrong_mode.returncode == 1, wrong_mode.stderr
+        assert b"AuthenticationFailed" in wrong_mode.stderr, wrong_mode.stderr
     if cluster.backend == "raft":
         ((directory, owner),) = _raft_wal_directories(
             replica, node, groups[:1], identity
