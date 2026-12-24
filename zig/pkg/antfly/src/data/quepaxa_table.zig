@@ -1606,7 +1606,24 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // Each peer route opens only after the local journal and owner
                 // are durable. Published restores require recovery from those
                 // roots, so every voter must be admitted before activation.
-                try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, restore_protocol });
+                // The read barrier needs only a quorum, so the last route
+                // may still be opening. Retry only the read-only probe,
+                // before submitting any activation or mutation.
+                var delay_ms: u64 = 10;
+                while (true) {
+                    quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, restore_protocol }) catch |err| switch (err) {
+                        error.ApplicationDecoderUnavailable => {
+                            try context.ensureActive();
+                            const remaining = quorum.clock.deadline_ns.? -| quorum.clock.nowNs();
+                            if (remaining <= delay_ms * std.time.ns_per_ms) return err;
+                            try self.peer.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
+                            delay_ms = @min(100, delay_ms * 2);
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    break;
+                }
                 const activation = try self.binding.activation(a);
                 defer a.free(activation);
                 predecessor = quorum.run(.admission, Peer.submitAfter, .{ self.peer, @as(u64, 0), @as(u128, 0), activation, random, self.max_rounds }) catch |err| switch (err) {

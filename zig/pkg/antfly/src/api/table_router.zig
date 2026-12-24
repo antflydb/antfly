@@ -147,6 +147,7 @@ pub const GroupRoute = union(enum) {
 };
 
 pub const CatalogBackedGroupRouter = struct {
+    read_endpoint_backoff: @import("../common/read_endpoint_backoff.zig").ReadEndpointBackoff = .{},
     catalog: table_catalog.CatalogSource,
     local_node_id: u64 = 0,
 
@@ -171,6 +172,7 @@ pub const CatalogBackedGroupRouter = struct {
                 .local_status = catalogBackedRouterLocalStatus,
                 .group_leader_node_id = catalogBackedRouterGroupLeaderNodeId,
                 .group_node_ids = catalogBackedRouterGroupNodeIds,
+                .observe_read_endpoint_failure = catalogBackedReadFailure,
                 .node_status = catalogBackedRouterNodeStatus,
                 .node_base_uri = resolve,
                 .node_base_uri_for_group = catalogBackedRouterNodeBaseUriForGroup,
@@ -435,6 +437,25 @@ fn catalogBackedRouterGroupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
     return store.node_id;
 }
 
+fn catalogBackedReadFailure(ptr: *anyopaque, uri: []const u8) void {
+    const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
+    router.read_endpoint_backoff.observe(uri, @import("antfly_platform").time.monotonicNs());
+}
+
+// A QuePaxa quorum can serve through any admitted voter. Store reports may
+// still list a stopped voter as healthy. Prefer reachable endpoints on the
+// next resolution without admitting new candidates or replaying an RPC.
+fn preferReachable(router: *CatalogBackedGroupRouter, ids: []u64, stores: []const metadata_table_manager.StoreRecord, now: u64) void {
+    if (router.read_endpoint_backoff.latest_until_ns.load(.acquire) <= now) return;
+    var next: usize = 0;
+    for (ids, 0..) |id, index| {
+        const store = storeForNode(stores, id) orelse continue;
+        if (!storeUsableForRemoteWrites(store) or router.read_endpoint_backoff.coolingDown(store.api_url, now)) continue;
+        std.mem.swap(u64, &ids[next], &ids[index]);
+        next += 1;
+    }
+}
+
 fn catalogBackedRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, _: RouteBudget) ![]u64 {
     const router: *CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
     var snapshot = try router.catalog.adminSnapshot();
@@ -442,12 +463,16 @@ fn catalogBackedRouterGroupNodeIds(ptr: *anyopaque, alloc: std.mem.Allocator, gr
 
     var node_ids = std.ArrayListUnmanaged(u64).empty;
     errdefer node_ids.deinit(alloc);
+    var quepaxa = true;
     for (snapshot.placement_intents) |intent| {
         if (intent.record.group_id != group_id) continue;
         if (!raft_reconciler.placementReadableWithPeers(snapshot.placement_intents, intent)) continue;
+        if (intent.record.bootstrap_mode != .quepaxa_genesis) quepaxa = false;
         if (containsNodeId(node_ids.items, intent.record.local_node_id)) continue;
         try node_ids.append(alloc, intent.record.local_node_id);
     }
+    if (quepaxa and node_ids.items.len > 1)
+        preferReachable(router, node_ids.items, snapshot.stores, @import("antfly_platform").time.monotonicNs());
     return try node_ids.toOwnedSlice(alloc);
 }
 
@@ -917,6 +942,25 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("http://node-2", remote.base_uri);
                 },
             }
+        }
+
+        test "catalog backed router defers only failed origins within the admitted roster" {
+            var router = CatalogBackedGroupRouter.init(undefined, 0);
+            const stores = [_]metadata_table_manager.StoreRecord{
+                .{ .store_id = 1, .node_id = 1, .api_url = "http://a:123" },
+                .{ .store_id = 2, .node_id = 2, .api_url = "http://a:1234" },
+                .{ .store_id = 3, .node_id = 3, .api_url = "http://extra" },
+            };
+            const routes = router.router();
+            try std.testing.expect(!routes.observeReadEndpointFailure("http://a:123/read", error.ReadIndexTimeout));
+            try std.testing.expect(routes.observeReadEndpointFailure("http://a:123/read", error.ConnectionRefused));
+            const until = router.read_endpoint_backoff.latest_until_ns.load(.acquire);
+            var ids = [_]u64{ 1, 2 };
+            preferReachable(&router, &ids, &stores, until - 1);
+            try std.testing.expectEqualSlices(u64, &.{ 2, 1 }, &ids);
+            ids = .{ 1, 2 };
+            preferReachable(&router, &ids, &stores, until);
+            try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, &ids);
         }
 
         test "catalog backed router skips non-serving relocation placements" {

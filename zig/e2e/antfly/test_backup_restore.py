@@ -9273,7 +9273,8 @@ def test_encrypted_quepaxa_metadata_sessions(monkeypatch, request):
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request):
+@pytest.mark.parametrize("compacted", [False, True], ids=["replay", "checkpoint"])
+def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request, compacted):
     """Require a fresh voter to recover a frozen import and its later update."""
     from encrypted_volumes import encrypted_image
 
@@ -9310,7 +9311,34 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request):
                 db.execute(
                     f"UPDATE frozen_transfer SET amount = 53, note = '{live}' WHERE id = 1"
                 )
-                db.execute("COMMIT")
+                try:
+                    db.execute("COMMIT")
+                except psycopg.errors.StatementCompletionUnknown as exc:
+                    # Never resubmit COMMIT. The maintenance worker can finish
+                    # the same sealed operation after the caller's deadline.
+                    detail = json.loads(exc.diag.message_detail or "{}")
+                    tx = detail["transaction_id"]
+                    assert re.fullmatch("[0-9a-f]{32}", tx)
+                    assert detail["retryable"] is False
+                    owner = cluster.pgwire_ports.index(db.info.port)
+                    base = cluster.metadata_public_urls[owner]
+
+                    def committed():
+                        response = requests.get(
+                            f"{base}/transactions/{tx}/status", timeout=5
+                        )
+                        if response.status_code == 503:
+                            return False
+                        receipt = _check_response(response)
+                        assert receipt["transaction_id"] == tx
+                        assert receipt["durable"] is True
+                        state = receipt["disposition"]
+                        if state in ("outcome_unknown", "committed_pending"):
+                            return False
+                        assert state == "committed", state
+                        return True
+
+                    assert wait_until(committed, timeout_s=30), cluster.debug_logs()
                 assert older.execute(query).fetchall() == [(52, historical)]
                 older.execute("COMMIT")
                 assert db.execute(query).fetchall() == [(53, live)]
@@ -9330,6 +9358,39 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request):
             replica = cluster.root / f"data-{incoming}-replicas"
             target = replica / f"group-{group}"
             assert not target.exists()
+            if compacted:
+                # Compact after publication, before requesting a seal. Every
+                # potential donor must have published a durable checkpoint.
+                command = cluster._data_command
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        cluster,
+                        "_data_command",
+                        lambda index: [
+                            *command(index),
+                            "--quepaxa-compact-group",
+                            str(group),
+                        ],
+                    )
+                    for node in sorted(original):
+                        index = cluster.data_node_ids.index(node)
+                        process = cluster.data_procs[index]
+                        process.kill()
+                        process.wait(timeout=10)
+                        cluster.restart_crashed_node(metadata=False, index=index)
+                        root = cluster.root / f"data-{node}-replicas" / f"group-{group}"
+                        assert wait_until(
+                            lambda: any(root.rglob("quepaxa-voter-wal.v1")),
+                            timeout_s=60,
+                        ), cluster.debug_logs()
+                        (selected,) = root.rglob("quepaxa-voter-wal.v1")
+                        generation = selected.read_bytes()[4:20].hex()
+                        image = (
+                            selected.parent
+                            / f"quepaxa-wal-{generation}"
+                            / "quepaxa-compaction-snapshot.v1"
+                        )
+                        assert image.stat().st_size > 0
             url = f"{cluster.metadata_admin_urls[0]}/internal/v1/nodes/{outgoing}/shutdown"
             response = requests.put(
                 url,
@@ -9338,6 +9399,24 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request):
                 timeout=10,
             )
             assert response.status_code == 202, response.text
+
+            def placement_state():
+                return [
+                    (
+                        _placement_rosters(snapshot, [group]),
+                        [
+                            (
+                                row["voter_count"],
+                                row["healthy_voter_reports"],
+                                row["transition_pending"],
+                            )
+                            for row in snapshot.get("merged_group_statuses", [])
+                            if int(row["group_id"]) == group
+                        ],
+                    )
+                    for snapshot in cluster.metadata_snapshots()
+                    if snapshot
+                ]
 
             def admitted():
                 snapshots = cluster.metadata_snapshots()
@@ -9383,6 +9462,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request):
                 replay = target / f"table-db.frozen-import-{scope}"
                 installed = primary / f"frozen-archive-{scope}"
                 (archive,) = [path for path in (replay, installed) if path.is_dir()]
+                assert (archive == installed) == compacted
                 if archive == replay:
                     assert replay.with_name(replay.name + ".enrolled").is_file()
                 _verify_directory_key(
@@ -9393,6 +9473,7 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request):
                 )
                 _verify_directory_key(binary, archive, owner, rings["PRIMARY"], None)
 
+            before = placement_state()
             cluster.restart_cold_majority(
                 metadata=False,
                 voters=tuple(
@@ -9401,13 +9482,16 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request):
                 inspect_stopped=inspect,
             )
             with cluster.connect() as db:
+                retries = {}
 
                 def recovered():
                     try:
                         rows = db.execute(query).fetchall()
-                    except psycopg.errors.SerializationFailure:
+                    except psycopg.errors.SerializationFailure as exc:
+                        retries[exc.sqlstate] = retries.get(exc.sqlstate, 0) + 1
                         return False
                     except psycopg.errors.TooManyConnections as exc:
+                        retries[exc.sqlstate] = retries.get(exc.sqlstate, 0) + 1
                         # Only retry the read while the cold quorum opens.
                         if (
                             "A consistent SQL statement read is temporarily unavailable"
@@ -9422,7 +9506,10 @@ def test_quepaxa_encrypted_frozen_replacement(monkeypatch, request):
                     assert rows == [(53, live)]
                     return True
 
-                assert wait_until(recovered, timeout_s=45), cluster.debug_logs()
+                assert wait_until(recovered, timeout_s=45), (
+                    f"{group=} {incoming=} {original=} {retries=} {before=} "
+                    f"after={placement_state()}\n{cluster.debug_logs()}"
+                )
         finally:
             cluster.stop()
     record_volume_evidence(request)

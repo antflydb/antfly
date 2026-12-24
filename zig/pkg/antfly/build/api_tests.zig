@@ -1515,7 +1515,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "hosted cross-range graph start set follows final reranking",
             "provisioned reads reject a group removed from the table topology",
             "provisioned table read source rejects uncertified point reads and permits explicit stale reads",
-            "catalog backed router skips non-serving relocation placements",
+            "catalog backed router",
             "resolve group routes uses one router-owned snapshot callback for fanout",
             "system catalog parallel hosted candidate fanout sends only owned keys",
         },

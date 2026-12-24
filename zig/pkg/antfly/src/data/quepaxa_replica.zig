@@ -373,6 +373,14 @@ pub fn Replica(comptime voters: usize) type {
             try self.beginMountedCompaction();
             errdefer self.compaction_active.store(false, .release);
             try self.follower.check();
+            if (comptime linked_storage) {
+                const projection = self.mount.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+                // A protected checkpoint must be portable before the log can
+                // shed its payloads. Probe all peers only on first activation.
+                if (projection.snapshot_transfer_configured and
+                    try projection.raftBatchProtocolVersionForRequest(self.log.config.group) < table.protected_snapshot_decoder_version)
+                    _ = try self.prepareProtectedCompaction(.{});
+            }
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const pin = try self.checkpoint.captureNativeSnapshotPin(self.alloc, &self.peer, entropy.interface(), self.mount.max_entries, self.mount.max_rounds, staged_snapshot_limit);
             defer pin.deinit();
@@ -929,8 +937,19 @@ pub fn Replica(comptime voters: usize) type {
             } else try self.genesis.openApplication(&self.log, self.machine.stateMachine(), self.results.observer());
             errdefer self.checkpoint.deinit();
             try self.validateProjection(options.projection);
+            // A spare replaying a complete, sealed predecessor starts at
+            // slot zero. It has no local primary until the private bootstrap
+            // is primed. Never recreate an admitted or retained voter's root.
+            const fresh_replay = if (successor) |input| spare: {
+                for (input.plan.predecessor) |member| {
+                    if (std.meta.eql(member, authority.local_root)) break :spare false;
+                }
+                break :spare !admitted and self.genesis.pending and input.retained == null and input.retained_root == null and
+                    input.predecessor != null and input.max_replay_entries != 0 and
+                    try self.checkpoint.appliedIndex(config.group) <= 1;
+            } else false;
             if (restore_owner) |value|
-                try self.prepareRestoreOwner(options, value);
+                try self.prepareRestoreOwner(options, value, fresh_replay);
             if (successor) |input| {
                 const cut = config.parent.?.index;
                 for (0..input.max_replay_entries) |_| {
@@ -945,6 +964,13 @@ pub fn Replica(comptime voters: usize) type {
                 }
                 if (try self.checkpoint.appliedIndex(config.group) < cut) return error.ApplyBudgetExhausted;
                 try self.validateProjection(options.projection);
+                // A crash can leave a partially replayed private bootstrap.
+                // Verify its publication receipt at the sealed cut even on
+                // resume, before the successor can vote.
+                if (comptime linked_storage) if (restore_owner) |value| {
+                    const native = options.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+                    try native.verifyPublishedRestoreOwner(a, config.group, value.table_name, value.scope);
+                };
             }
             if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
             try self.genesis.finish(&self.log, &self.checkpoint);
@@ -1037,7 +1063,11 @@ pub fn Replica(comptime voters: usize) type {
                 if (input.compacted_history) return error.HandoffUnavailable;
                 return null;
             };
-            if (!input.compacted_history and donor.history_epoch == null) return null;
+            // A generation handoff may already have compacted while the
+            // original roster was active. A fresh voter can discover its
+            // authenticated checkpoint without a controller-supplied hint.
+            if (!input.compacted_history and donor.history_epoch == null and input.plan.restore_reservation == null)
+                return null;
             if (comptime !linked_storage) {
                 if (input.compacted_history) return error.UnsupportedOperation;
                 return null;
@@ -1178,7 +1208,7 @@ pub fn Replica(comptime voters: usize) type {
             return true;
         }
 
-        fn prepareRestoreOwner(self: *Self, options: Options, admitted: placement.RestoreOwner) !void {
+        fn prepareRestoreOwner(self: *Self, options: Options, admitted: placement.RestoreOwner, fresh_replay: bool) !void {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const a = self.alloc;
             const group = options.authority.assignment.genesis.group_id;
@@ -1198,7 +1228,7 @@ pub fn Replica(comptime voters: usize) type {
                 return error.RestoreStagingScopeChanged;
             const applied = try self.checkpoint.appliedIndex(group);
             const native = options.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-            if (applied > 1 or admitted.published) {
+            if (applied > 1 or (admitted.published and !fresh_replay)) {
                 // The protocol barrier alone does not modify the native image.
                 // A replica that has applied restore commands needs its owner
                 // from the same physical root before it can replay or serve.
