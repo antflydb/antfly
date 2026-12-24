@@ -12618,6 +12618,7 @@ def test_rolling_process_resume_and_manifest(rolling_plan, tmp_path):
     cut = reconcile(rotation_progress=True)
     step = cut["clusters"]["cluster-1"]
     assert step["expected_before_process"] == "old-2"
+    assert step["expected_processes"] == {"1": "new-1", "2": "old-2", "3": "old-3"}
     checkpoint = tmp_path / "prior.json"
     checkpoint.write_text(json.dumps(cut))
     document.update(complete)
@@ -12989,10 +12990,18 @@ def test_membership_handoff_keeps_departing_replica_in_manifest(rolling_plan, tm
     checkpoint = tmp_path / "progress.json"
     cut = reconcile(rotation_progress=True)
     assert cut["clusters"]["cluster-1"]["next_check"] == "membership_transition"
+    assert (
+        cut["clusters"]["cluster-1"]["expected_processes"]
+        == (voters[1]["restart"]["transition"]["processes"])
+    )
     checkpoint.write_text(json.dumps(cut))
     document.update(voters=voters, final=final)
     completed = reconcile(rotation_progress=True, resume_from=checkpoint)
     assert completed["clusters"]["cluster-1"]["next_check"] == "verify_retirement"
+    assert (
+        completed["clusters"]["cluster-1"]["expected_processes"]
+        == (final["cluster-1"]["processes"])
+    )
     result = reconcile(dependency_manifest=True)
     assert result["status"] == evidence.CLEAR
     rows = manifest_scopes(result)["local"]["resources"]

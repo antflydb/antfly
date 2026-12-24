@@ -112,7 +112,9 @@ A voter-only rolling plan is insufficient when those copies exist.
 On resume it derives
 the earlier restart decision from the pinned roster and the corresponding
 prefix of verified receipts. The saved checkpoint must match that decision,
-including its next voter, scope, required keys and readiness set.
+including its next voter, scope, required keys and readiness set. Each
+checkpoint exposes `expected_processes` for all voters so the operator
+can detect a peer restart before taking the next voter offline.
 Rolling plans require `initial_processes` and `keyrings` for each cluster. Each restart must carry the canonical SHA-256 digests of the
 full process roster observed before and after the restart. The verifier
 checks that only the planned voter changed, that its successor is new

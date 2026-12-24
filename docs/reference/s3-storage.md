@@ -936,6 +936,8 @@ the same pod. A host-local PID alone can repeat across machines.
 Each restart receipt must include `before_process` and
 `after_process` inside `restart`. Compare the running identity with the
 checkpoint's `expected_before_process` before stopping that voter.
+Check the entire live roster against `expected_processes` before each
+stop and again before final reads. Stop the rollout if any peer changed.
 The successor must differ from every initial process and every earlier
 successor in the cluster.
 

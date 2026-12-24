@@ -56,6 +56,10 @@ def checkpoint(count, final=False):
         voter_rows(RECOVERY["roster"], observed=False, rolling=True),
         receipts,
         reads,
+        processes={
+            voter: ("new-" if i < count else "old-") + voter
+            for i, voter in enumerate(ORDER)
+        },
     )
     return {
         "version": 3,
@@ -80,6 +84,14 @@ def test_resume_requires_new_pins_for_restarts_and_final_reads(count):
         stale[pin] = current[pin]
         with pytest.raises(ValueError, match="rolling checkpoint"):
             require_continuation(stale, current, RECOVERY)
+
+
+@pytest.mark.parametrize("voter", ORDER)
+def test_resume_rechecks_completed_and_pending_processes(voter):
+    previous = checkpoint(1)
+    previous["clusters"]["primary"]["expected_processes"][voter] = "unexpected"
+    with pytest.raises(ValueError, match="checkpoint history"):
+        require_continuation(previous, checkpoint(3, final=True), RECOVERY)
 
 
 def test_retry_preserves_verified_cut_across_reencoding():

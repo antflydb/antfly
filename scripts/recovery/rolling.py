@@ -238,7 +238,7 @@ def check_transition(proof, prior, target, processes, previous, started):
         raise ValueError("incomplete or stale membership handoff")
 
 
-def rotation_step(cluster, pin, planned, receipts, final_sha256):
+def rotation_step(cluster, pin, planned, receipts, final_sha256, *, processes):
     """Project one verified receipt prefix onto the pinned restart plan."""
     order = pin["order"]
     count = len(receipts)
@@ -253,6 +253,7 @@ def rotation_step(cluster, pin, planned, receipts, final_sha256):
         "membership_sha256": stage["membership_sha256"],
         "completed": order[:count],
         "receipt_sha256": receipts,
+        "expected_processes": processes.copy(),
         "final_sha256": final_sha256,
         "voter_count": len(order),
     }
@@ -326,12 +327,17 @@ def require_continuation(previous, current, recovery):
         # Reconstruct the earlier decision even when multiple restarts have
         # since completed. Every field, including key requirements, scope and
         # quorum, must match the verified prefix and the approved roster.
+        pin = recovery["rolling"][cluster]
+        processes = pin["initial_processes"].copy()
+        for voter in pin["order"][:count]:
+            processes[voter] = step["expected_processes"][voter]
         expected = rotation_step(
             cluster,
-            recovery["rolling"][cluster],
+            pin,
             planned,
             step["receipt_sha256"][:count],
             step["final_sha256"] if row.get("final_sha256") is not None else None,
+            processes=processes,
         )
         if digest(row) != digest(expected):
             raise ValueError("rolling checkpoint history changed")
@@ -599,6 +605,7 @@ def check_rolling_recovery(
                 planned,
                 [digest(observed[cluster, v]) for v in order[:completed_count]],
                 digest(final[cluster]) if cluster in final else None,
+                processes=processes,
             )
             if cluster not in final:
                 continue
