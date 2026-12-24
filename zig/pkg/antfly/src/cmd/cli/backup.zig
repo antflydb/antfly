@@ -276,10 +276,22 @@ pub fn runManifestCommand(command: ManifestCommand, alloc: std.mem.Allocator, io
                 try attestation.verify(&policy, manifest, &encoded, provider.verifier());
                 if (output_path) |path| try writeManifestArtifact(io, path, &encoded);
             }
+            // Bind the receipt to the exact policy and detached bytes that
+            // passed verification, including the split-signature import path.
+            const pin = policy.pin();
+            var signature_digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(&encoded, &signature_digest, .{});
             const json = try std.json.Stringify.valueAlloc(alloc, .{
                 .manifest_sha256 = actual_digest,
                 .backup_id = parsed.value.backup_id,
-                .policy_generation = policy.generation,
+                .policy_generation = pin.generation,
+                .manifest_trust = .{
+                    .repository_id = &std.fmt.bytesToHex(pin.repository_id, .lower),
+                    .generation = pin.generation,
+                    .mldsa_key_sha256 = &std.fmt.bytesToHex(pin.mldsa_key_sha256, .lower),
+                    .slhdsa_key_sha256 = &std.fmt.bytesToHex(pin.slhdsa_key_sha256, .lower),
+                    .signature_set_sha256 = &std.fmt.bytesToHex(signature_digest, .lower),
+                },
             }, .{});
             defer alloc.free(json);
             try cli.output.writeJsonArtifact(alloc, io, json);

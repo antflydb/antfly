@@ -203,6 +203,35 @@ fn encrypted_restore_requires_the_admitted_policy_and_source() {
 }
 
 #[test]
+fn restore_job_round_trips_optional_manifest_pins() {
+    let mut job = serde_json::json!({
+        "job_id":"123", "attempt_id":1, "backup_id":"daily", "scope":"table",
+        "phase":"running", "cancel_requested":false, "completed_table_count":0,
+        "durability_pending_table_count":0, "published_table_count":0,
+        "created_at_ms":1, "updated_at_ms":2,
+    });
+    let plain: types::RestoreJob = serde_json::from_value(job.clone()).unwrap();
+    assert!(plain.manifest_repository_id.is_none());
+    assert!(plain.manifest_mldsa_key_sha256.is_none());
+    assert!(plain.manifest_slhdsa_key_sha256.is_none());
+
+    job["manifest_policy_generation"] = 2.into();
+    job["manifest_repository_id"] = "a".repeat(64).into();
+    job["manifest_mldsa_key_sha256"] = "b".repeat(64).into();
+    job["manifest_slhdsa_key_sha256"] = "c".repeat(64).into();
+    let signed: types::RestoreJob = serde_json::from_value(job.clone()).unwrap();
+    let serialized = serde_json::to_value(signed).unwrap();
+    for key in [
+        "manifest_policy_generation",
+        "manifest_repository_id",
+        "manifest_mldsa_key_sha256",
+        "manifest_slhdsa_key_sha256",
+    ] {
+        assert_eq!(serialized[key], job[key], "{key}");
+    }
+}
+
+#[test]
 fn mutation_success_decoding_preserves_status_and_etag() {
     fn response(status: u16, body: &str) -> reqwest::Response {
         http::Response::builder()

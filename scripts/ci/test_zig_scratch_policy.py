@@ -1475,6 +1475,40 @@ class HybridProofPolicy(unittest.TestCase):
                     flow.index("proofs.lookupVerifier(reader,group,confirmed)"),
                 )
 
+    def test_signed_restore_uses_the_admitted_policy_through_recovery(self):
+        root = ROOT / "antfly/src"
+
+        def flow(path, name):
+            return function_flow((root / path).read_text(), name)
+
+        source = "api/native_backup_recovery.zig"
+        self.assertIn(
+            ".manifest_policy=snapshot.manifest_pin.policy",
+            flow(source, "pinResolvedSnapshot"),
+        )
+        request = flow("api/restore_jobs.zig", "requestFingerprintAlloc")
+        view = flow("api/http_server.zig", "restoreJobViewFromStateAlloc")
+        self.assertIn("if(state.native_backup)|pin|pin.manifest_policyelsenull", view)
+        for field in (
+            "repository_id",
+            "generation",
+            "mldsa_key_sha256",
+            "slhdsa_key_sha256",
+        ):
+            with self.subTest(field=field):
+                self.assertIn("policy." + field, request)
+                self.assertIn("policy." + field, view)
+        prepare = flow(source, "preparePinned")
+        self.assertLess(
+            prepare.index("repository.resolvePinnedManifest("),
+            prepare.index(".policy=source_pin.manifest_policy"),
+        )
+        pinned = flow("storage/backup_repository.zig", "resolvePinnedManifest")
+        self.assertLess(
+            pinned.index("if(!std.meta.eql(required,authentication.policy.pin()))"),
+            pinned.index("returnresolvePinnedManifestWithAccess("),
+        )
+
     def test_retained_verifier_requires_the_historical_key_for_hybrid_records(self):
         root = ROOT / "antfly/src/metadata"
         source = (root / "hybrid_proof.zig").read_text()

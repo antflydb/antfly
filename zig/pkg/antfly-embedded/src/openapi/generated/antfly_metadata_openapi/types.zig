@@ -14138,6 +14138,12 @@ pub const RestoreJob = struct {
     destination_primary_key_policy_id: ?[]const u8 = null,
     /// Verifier policy generation pinned at signed native restore admission.
     manifest_policy_generation: ?u64 = null,
+    /// Repository ID pinned at signed native restore admission.
+    manifest_repository_id: ?[]const u8 = null,
+    /// SHA-256 of the pinned ML-DSA-87 public key.
+    manifest_mldsa_key_sha256: ?[]const u8 = null,
+    /// SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
+    manifest_slhdsa_key_sha256: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -14161,6 +14167,9 @@ pub const RestoreJob = struct {
         .{ "native_manifest_sha256", "native_manifest_sha256", true },
         .{ "destination_primary_key_policy_id", "destination_primary_key_policy_id", true },
         .{ "manifest_policy_generation", "manifest_policy_generation", true },
+        .{ "manifest_repository_id", "manifest_repository_id", true },
+        .{ "manifest_mldsa_key_sha256", "manifest_mldsa_key_sha256", true },
+        .{ "manifest_slhdsa_key_sha256", "manifest_slhdsa_key_sha256", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -14229,6 +14238,18 @@ pub const RestoreJob = struct {
         }
         if (self.manifest_policy_generation) |value| {
             try jw.objectField("manifest_policy_generation");
+            try jw.write(value);
+        }
+        if (self.manifest_repository_id) |value| {
+            try jw.objectField("manifest_repository_id");
+            try jw.write(value);
+        }
+        if (self.manifest_mldsa_key_sha256) |value| {
+            try jw.objectField("manifest_mldsa_key_sha256");
+            try jw.write(value);
+        }
+        if (self.manifest_slhdsa_key_sha256) |value| {
+            try jw.objectField("manifest_slhdsa_key_sha256");
             try jw.write(value);
         }
         try jw.endObject();
@@ -21024,6 +21045,9 @@ pub const OpenApiUpdateSchemaResponse202 = union(enum) {
             "native_manifest_sha256",
             "destination_primary_key_policy_id",
             "manifest_policy_generation",
+            "manifest_repository_id",
+            "manifest_mldsa_key_sha256",
+            "manifest_slhdsa_key_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }
@@ -21092,6 +21116,9 @@ pub const OpenApiPatchSchemaResponse202 = union(enum) {
             "native_manifest_sha256",
             "destination_primary_key_policy_id",
             "manifest_policy_generation",
+            "manifest_repository_id",
+            "manifest_mldsa_key_sha256",
+            "manifest_slhdsa_key_sha256",
         })) {
             if (try parseStructuralVariant(RestoreJob, allocator, source, options)) |parsed| return .{ .restore_job = parsed };
         }

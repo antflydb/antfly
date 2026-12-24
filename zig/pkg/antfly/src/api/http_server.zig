@@ -33936,6 +33936,9 @@ pub const ApiHttpServer = struct {
         native_manifest_sha256: ?[]const u8,
         destination_primary_key_policy_id: ?[]const u8,
         manifest_policy_generation: ?u64,
+        manifest_repository_id: ?[]const u8,
+        manifest_mldsa_key_sha256: ?[]const u8,
+        manifest_slhdsa_key_sha256: ?[]const u8,
     };
 
     fn restoreJobViewAlloc(self: *ApiHttpServer, arena: std.mem.Allocator, encoded: []const u8) !RestoreJobView {
@@ -33959,6 +33962,9 @@ pub const ApiHttpServer = struct {
             const count = summary.object.get("committed_table_count") orelse break :blk 0;
             break :blk if (count == .integer) std.math.cast(usize, count.integer) orelse 0 else 0;
         };
+        // Return the admission pin from the durable job. The currently
+        // configured verifier may have rotated before recovery is audited.
+        const admitted = if (state.native_backup) |pin| pin.manifest_policy else null;
         return .{
             .job_id = try std.fmt.allocPrint(arena, "{d}", .{state.job_id}),
             .idempotency_key = try arena.dupe(u8, state.idempotency_key),
@@ -33968,7 +33974,10 @@ pub const ApiHttpServer = struct {
             .backup_id = try arena.dupe(u8, state.backup_id),
             .native_manifest_sha256 = if (state.native_backup) |pin| try arena.dupe(u8, &std.fmt.bytesToHex(pin.source.manifest_sha256, .lower)) else null,
             .destination_primary_key_policy_id = if (state.native_backup) |pin| try arena.dupe(u8, &std.fmt.bytesToHex(pin.destination_policy_id, .lower)) else null,
-            .manifest_policy_generation = if (state.native_backup) |pin| if (pin.manifest_policy) |policy| policy.generation else null else null,
+            .manifest_policy_generation = if (admitted) |policy| policy.generation else null,
+            .manifest_repository_id = if (admitted) |policy| try arena.dupe(u8, &std.fmt.bytesToHex(policy.repository_id, .lower)) else null,
+            .manifest_mldsa_key_sha256 = if (admitted) |policy| try arena.dupe(u8, &std.fmt.bytesToHex(policy.mldsa_key_sha256, .lower)) else null,
+            .manifest_slhdsa_key_sha256 = if (admitted) |policy| try arena.dupe(u8, &std.fmt.bytesToHex(policy.slhdsa_key_sha256, .lower)) else null,
             .phase = state.phase,
             .cancel_requested = state.cancel_requested,
             .durability_pending_table_count = restore_jobs.tableIndexRangeCount(state.durability_pending_table_ranges orelse &.{}),

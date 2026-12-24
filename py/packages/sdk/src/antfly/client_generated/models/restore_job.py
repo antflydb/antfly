@@ -54,6 +54,9 @@ class RestoreJob:
         destination_primary_key_policy_id (str | Unset): Destination primary key policy pinned at native restore
             admission.
         manifest_policy_generation (int | Unset): Verifier policy generation pinned at signed native restore admission.
+        manifest_repository_id (str | Unset): Repository ID pinned at signed native restore admission.
+        manifest_mldsa_key_sha256 (str | Unset): SHA-256 of the pinned ML-DSA-87 public key.
+        manifest_slhdsa_key_sha256 (str | Unset): SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
     """
 
     job_id: str
@@ -76,6 +79,9 @@ class RestoreJob:
     native_manifest_sha256: str | Unset = UNSET
     destination_primary_key_policy_id: str | Unset = UNSET
     manifest_policy_generation: int | Unset = UNSET
+    manifest_repository_id: str | Unset = UNSET
+    manifest_mldsa_key_sha256: str | Unset = UNSET
+    manifest_slhdsa_key_sha256: str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -121,6 +127,12 @@ class RestoreJob:
 
         manifest_policy_generation = self.manifest_policy_generation
 
+        manifest_repository_id = self.manifest_repository_id
+
+        manifest_mldsa_key_sha256 = self.manifest_mldsa_key_sha256
+
+        manifest_slhdsa_key_sha256 = self.manifest_slhdsa_key_sha256
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -156,6 +168,12 @@ class RestoreJob:
             field_dict["destination_primary_key_policy_id"] = destination_primary_key_policy_id
         if manifest_policy_generation is not UNSET:
             field_dict["manifest_policy_generation"] = manifest_policy_generation
+        if manifest_repository_id is not UNSET:
+            field_dict["manifest_repository_id"] = manifest_repository_id
+        if manifest_mldsa_key_sha256 is not UNSET:
+            field_dict["manifest_mldsa_key_sha256"] = manifest_mldsa_key_sha256
+        if manifest_slhdsa_key_sha256 is not UNSET:
+            field_dict["manifest_slhdsa_key_sha256"] = manifest_slhdsa_key_sha256
 
         return field_dict
 
@@ -209,6 +227,12 @@ class RestoreJob:
 
         manifest_policy_generation = d.pop("manifest_policy_generation", UNSET)
 
+        manifest_repository_id = d.pop("manifest_repository_id", UNSET)
+
+        manifest_mldsa_key_sha256 = d.pop("manifest_mldsa_key_sha256", UNSET)
+
+        manifest_slhdsa_key_sha256 = d.pop("manifest_slhdsa_key_sha256", UNSET)
+
         restore_job = cls(
             job_id=job_id,
             attempt_id=attempt_id,
@@ -230,6 +254,9 @@ class RestoreJob:
             native_manifest_sha256=native_manifest_sha256,
             destination_primary_key_policy_id=destination_primary_key_policy_id,
             manifest_policy_generation=manifest_policy_generation,
+            manifest_repository_id=manifest_repository_id,
+            manifest_mldsa_key_sha256=manifest_mldsa_key_sha256,
+            manifest_slhdsa_key_sha256=manifest_slhdsa_key_sha256,
         )
 
         restore_job.additional_properties = d

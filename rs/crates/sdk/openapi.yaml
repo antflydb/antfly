@@ -35792,6 +35792,18 @@ components:
           type: integer
           format: uint64
           description: Verifier policy generation pinned at signed native restore admission.
+        manifest_repository_id:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: Repository ID pinned at signed native restore admission.
+        manifest_mldsa_key_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: SHA-256 of the pinned ML-DSA-87 public key.
+        manifest_slhdsa_key_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
     RestoreJobList:
       type: object
       additionalProperties: false

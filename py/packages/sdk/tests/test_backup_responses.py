@@ -152,6 +152,9 @@ def test_generated_restore_job_round_trips_native_pins(native: bool) -> None:
             native_manifest_sha256="a" * 64,
             destination_primary_key_policy_id="b" * 32,
             manifest_policy_generation=2,
+            manifest_repository_id="c" * 64,
+            manifest_mldsa_key_sha256="d" * 64,
+            manifest_slhdsa_key_sha256="e" * 64,
             result={"restore": "committed", "durability": "durable"},
         )
     parsed = parse_restore_job_response(

@@ -482,6 +482,19 @@ def test_offline_repository_manifest_signatures(tmp_path):
             policy[f"{name}_public_key"] = der[-public_bytes:].hex()
         return policy
 
+    def expected_trust(document, signatures):
+        return {
+            "repository_id": document["repository_id"],
+            "generation": document["generation"],
+            **{
+                f"{name}_key_sha256": hashlib.sha256(
+                    bytes.fromhex(document[f"{name}_public_key"])
+                ).hexdigest()
+                for name, _, _ in schemes
+            },
+            "signature_set_sha256": hashlib.sha256(signatures.read_bytes()).hexdigest(),
+        }
+
     policy = generate_policy(tmp_path, 42)
     object_digest = hashlib.sha256(b"inventory test").hexdigest()
     manifest = tmp_path / "manifest.json"
@@ -597,6 +610,7 @@ def test_offline_repository_manifest_signatures(tmp_path):
         "manifest_sha256": manifest_digest,
         "backup_id": "retained",
         "policy_generation": 42,
+        "manifest_trust": expected_trust(policy, signature_set),
     }
     assert cli(*verify, "--signature-set", signature_set).stdout == result.stdout
 
@@ -682,6 +696,7 @@ def test_offline_repository_manifest_signatures(tmp_path):
     assert json.loads(next_result.stdout) == {
         **json.loads(result.stdout),
         "policy_generation": 43,
+        "manifest_trust": expected_trust(successor, installed_next),
     }
     assert installed_next.read_bytes() != raw
     for command, wrong_set in ((verify, installed_next), (verify_next, installed)):

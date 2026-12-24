@@ -78,6 +78,29 @@ describe("backup and restore admission", () => {
     await expect(client.restoreJobs[method]("123")).rejects.toThrow("Restore job ID mismatch");
   });
 
+  it("preserves optional signed manifest pins on restore job lookup", async () => {
+    const pins = {
+      manifest_policy_generation: 2,
+      manifest_repository_id: "a".repeat(64),
+      manifest_mldsa_key_sha256: "b".repeat(64),
+      manifest_slhdsa_key_sha256: "c".repeat(64),
+    };
+    for (const signed of [false, true]) {
+      const { client } = fixture({ job_id: "123", ...(signed ? pins : {}) }, 200);
+      const job = await client.restoreJobs.get("123");
+      expect(job.manifest_policy_generation).toBe(
+        signed ? pins.manifest_policy_generation : undefined
+      );
+      expect(job.manifest_repository_id).toBe(signed ? pins.manifest_repository_id : undefined);
+      expect(job.manifest_mldsa_key_sha256).toBe(
+        signed ? pins.manifest_mldsa_key_sha256 : undefined
+      );
+      expect(job.manifest_slhdsa_key_sha256).toBe(
+        signed ? pins.manifest_slhdsa_key_sha256 : undefined
+      );
+    }
+  });
+
   it("keeps a retained generation available for reconciliation after a cluster backup", async () => {
     const outcome = {
       backup_id: "nightly",

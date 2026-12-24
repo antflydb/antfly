@@ -13448,6 +13448,12 @@ export interface components {
              * @description Verifier policy generation pinned at signed native restore admission.
              */
             manifest_policy_generation?: number;
+            /** @description Repository ID pinned at signed native restore admission. */
+            manifest_repository_id?: string;
+            /** @description SHA-256 of the pinned ML-DSA-87 public key. */
+            manifest_mldsa_key_sha256?: string;
+            /** @description SHA-256 of the pinned SLH-DSA-SHA2-256s public key. */
+            manifest_slhdsa_key_sha256?: string;
         };
         RestoreJobList: {
             jobs: components["schemas"]["RestoreJob"][];

@@ -94,6 +94,44 @@ func TestClusterRestoreCarriesConnectionAndExposesDurableJobLifecycle(t *testing
 	}
 }
 
+func TestRestoreJobRoundTripsOptionalManifestPins(t *testing.T) {
+	pins := map[string]any{
+		"manifest_policy_generation": float64(2),
+		"manifest_repository_id":     strings.Repeat("a", 64),
+		"manifest_mldsa_key_sha256":  strings.Repeat("b", 64),
+		"manifest_slhdsa_key_sha256": strings.Repeat("c", 64),
+	}
+	for _, signed := range []bool{false, true} {
+		payload := map[string]any{"job_id": "42", "scope": "table", "phase": "queued"}
+		if signed {
+			for k, v := range pins {
+				payload[k] = v
+			}
+		}
+		response := httptest.NewRecorder()
+		if err := stdjson.NewEncoder(response).Encode(payload); err != nil {
+			t.Fatal(err)
+		}
+		job, err := decodeRestoreJob(response.Result())
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := stdjson.Marshal(job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var actual map[string]any
+		if err := stdjson.Unmarshal(encoded, &actual); err != nil {
+			t.Fatal(err)
+		}
+		for name := range pins {
+			if got, present := actual[name]; present != signed || got != payload[name] {
+				t.Errorf("%s = %v, want %v (signed=%t)", name, got, payload[name], signed)
+			}
+		}
+	}
+}
+
 func TestTableRestoreOmitsEmptyIdempotencyHeader(t *testing.T) {
 	const policyID = "1234567890abcdef1234567890abcdef"
 	const job = `{"destination_primary_key_policy_id":"1234567890abcdef1234567890abcdef","job_id":"42","attempt_id":0,"scope":"table","table_name":"docs","backup_id":"daily","phase":"queued","cancel_requested":false,"published_table_count":0,"completed_table_count":0,"created_at_ms":1,"updated_at_ms":1}`
