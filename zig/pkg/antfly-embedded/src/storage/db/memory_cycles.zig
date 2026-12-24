@@ -160,13 +160,39 @@ const Census = struct {
     }
 };
 
+// Fixture-only routing. Preserve the production allocator for the other
+// two size classes, including on workers that free a transferred buffer.
+const SizeClass = enum {
+    small,
+    medium,
+    large,
+
+    fn of(len: usize) SizeClass {
+        if (len <= 32 * 1024) return .small;
+        if (len <= 1024 * 1024) return .medium;
+        return .large;
+    }
+};
+
 const Counter = struct {
     census: ?*Census = null,
     backing: Allocator,
+    selected: ?SizeClass = null,
+    selected_allocator: ?Allocator = null,
+
     pages: ?*Counter = null,
     live: Atomic = .init(0),
     blocks: Atomic = .init(0),
     peak: Atomic = .init(0),
+
+    fn backend(self: *Counter, len: usize) Allocator {
+        return if (self.selected == SizeClass.of(len)) self.selected_allocator.? else self.backing;
+    }
+
+    fn crossesClass(self: *Counter, old: usize, new: usize) bool {
+        const which = self.selected orelse return false;
+        return (SizeClass.of(old) == which) != (SizeClass.of(new) == which);
+    }
 
     fn allocator(self: *Counter) Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -182,7 +208,7 @@ const Counter = struct {
     }
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Counter = @ptrCast(@alignCast(ctx));
-        const result = self.backing.rawAlloc(len, alignment, ra) orelse return null;
+        const result = self.backend(len).rawAlloc(len, alignment, ra) orelse return null;
         if (self.census) |ledger| ledger.lock();
         defer if (self.census) |ledger| ledger.mutex.unlock();
         if (self.census) |ledger| ledger.record(result, len, ra);
@@ -195,7 +221,10 @@ const Counter = struct {
         const old = memory.len;
         if (self.census) |ledger| ledger.lock();
         defer if (self.census) |ledger| ledger.mutex.unlock();
-        if (!self.backing.rawResize(memory, alignment, len, ra)) return false;
+        // Force a copy at a backing transition. Length alone must keep
+        // identifying the owner on every successful resize or remap.
+        if (self.crossesClass(old, len)) return false;
+        if (!self.backend(old).rawResize(memory, alignment, len, ra)) return false;
         if (self.census) |ledger| {
             ledger.observe(@intFromPtr(memory.ptr), len);
             ledger.items.getPtr(@intFromPtr(memory.ptr)).?.len = len;
@@ -209,7 +238,8 @@ const Counter = struct {
         if (self.census) |ledger| ledger.lock();
         defer if (self.census) |ledger| ledger.mutex.unlock();
         const address = @intFromPtr(memory.ptr);
-        const result = self.backing.rawRemap(memory, alignment, len, ra) orelse return null;
+        if (self.crossesClass(old, len)) return null;
+        const result = self.backend(old).rawRemap(memory, alignment, len, ra) orelse return null;
         if (self.census) |ledger| ledger.record(result, len, ledger.remove(address, old));
         self.change(old, len);
         return result;
@@ -220,7 +250,7 @@ const Counter = struct {
         if (self.census) |ledger| ledger.lock();
         defer if (self.census) |ledger| ledger.mutex.unlock();
         if (self.census) |ledger| _ = ledger.remove(@intFromPtr(memory.ptr), old);
-        self.backing.rawFree(memory, alignment, ra);
+        self.backend(old).rawFree(memory, alignment, ra);
         self.change(old, 0);
         _ = self.blocks.fetchSub(1, .monotonic);
     }
@@ -304,6 +334,7 @@ const Sample = struct {
     resident: u64 = 0,
     anon: ?u64 = null,
     footprint: ?u64 = null,
+    class_peak_bytes: ?usize = null,
     backing_bytes: ?usize = null,
     small_seen_bytes: ?usize = null,
     small_resident_without_live_bytes: ?usize = null,
@@ -366,7 +397,10 @@ const Sample = struct {
     ordered_rows: ?[10]?usize = null,
 
     fn emit(self: *Sample, c: *Counter) !void {
-        if (c.pages) |pages| self.backing_bytes = pages.live.load(.monotonic);
+        if (c.pages) |pages| {
+            self.backing_bytes = pages.live.load(.monotonic);
+            if (c.selected != null) self.class_peak_bytes = pages.peak.load(.monotonic);
+        }
         self.superseded = @import("../hbc_adapter.zig").postingMemory()[3];
         self.hot_posting = @import("../hbc_adapter.zig").hotPostingBytes();
         self.idle_workspace = @import("../hbc_adapter.zig").retainedWorkspaceBytes();
@@ -759,6 +793,14 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     // Keep allocation policy changes in this fixture. Count backing page
     // requests separately from the database's individual allocations.
     const buckets = platform.env.getenvBool("ANTFLY_BENCH_MEMORY_BUCKETS");
+    const selected: ?SizeClass = switch (platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_PAGE_CLASS") orelse 0) {
+        0 => null,
+        1 => .small,
+        2 => .medium,
+        3 => .large,
+        else => return error.InvalidFixture,
+    };
+    if (buckets and selected != null) return error.InvalidFixture;
     var pages: Counter = .{ .backing = std.heap.page_allocator };
     var heap: std.heap.DebugAllocator(.{ .stack_trace_frames = 0, .safety = false }) = .{ .backing_allocator = pages.allocator() };
     var heap_live = true;
@@ -771,8 +813,27 @@ pub fn run(comptime DB: type, path: []const u8) !void {
     var counter: Counter = .{
         .census = if (platform.env.getenvBool("ANTFLY_BENCH_MEMORY_SITES")) &census else null,
         .backing = if (buckets) heap.allocator() else platform.allocator.processAllocator(std.heap.page_allocator),
-        .pages = if (buckets) &pages else null,
+        .selected = selected,
+        .selected_allocator = if (selected == .small) heap.allocator() else pages.allocator(),
+        .pages = if (buckets or selected != null) &pages else null,
     };
+    if (selected != null) {
+        // Exercise both boundaries outside the measurement. With only
+        // one class selected, crossing its boundary requires a copy.
+        var trial: Counter = .{ .backing = counter.backing, .selected = selected, .selected_allocator = std.heap.page_allocator };
+        const alloc = trial.allocator();
+        var block = try alloc.alloc(u8, 32 * 1024);
+        defer alloc.free(block);
+        block[0] = 42;
+        for ([_]usize{ 32 * 1024 + 1, 1024 * 1024 + 1, 1024 * 1024, 32 * 1024 }) |len| {
+            if (trial.crossesClass(block.len, len)) {
+                try std.testing.expect(!alloc.resize(block, len));
+                try std.testing.expect(alloc.remap(block, len) == null);
+            }
+            block = try alloc.realloc(block, len);
+            try std.testing.expectEqual(42, block[0]);
+        }
+    }
     const a = counter.allocator();
     const dense = !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_NO_VECTOR");
     const text = !platform.env.getenvBool("ANTFLY_BENCH_MEMORY_NO_TEXT");

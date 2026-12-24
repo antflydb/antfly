@@ -44,6 +44,9 @@ CASES = {
     },
     "ann_cut": {"SYNC": "1", "COLLECT": "1", "ANN_CUT": str(2 * 1024**2)},
     "buckets": {"BUCKETS": "1"},
+    "small_collect": {"PAGE_CLASS": "1", "SYNC": "1", "COLLECT": "1"},
+    "medium_collect": {"PAGE_CLASS": "2", "SYNC": "1", "COLLECT": "1"},
+    "large_collect": {"PAGE_CLASS": "3", "SYNC": "1", "COLLECT": "1"},
     "buckets_collect": {"BUCKETS": "1", "SYNC": "1", "COLLECT": "1"},
     "purge": {"PURGE": "1"},
 }
@@ -563,6 +566,11 @@ def main():
         if arm in PRESSURE_ARMS:
             summary["synthetic_pressure"] = pressure_counts(samples)
         summary["elapsed_ms"] = elapsed_ms
+        if "PAGE_CLASS" in config:
+            if not samples[-1].get("class_peak_bytes"):
+                raise ValueError("page-backed size class was never observed")
+            if samples[-1].get("backing_bytes") != 0:
+                raise ValueError("page-backed size class still active after close")
         if "WAL_POOL" in config and not any(summary["idle"]["serving_wal_pool"]):
             raise ValueError("no large WAL batch exercised the pool")
         if "ANN_CUT" in config and not summary.get("serving_checkpoint_advances"):
