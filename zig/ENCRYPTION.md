@@ -14116,13 +14116,24 @@ rerun after a full-text read timed out. The probe now retries a timed-out
 read within the existing convergence window and still checks exact results.
 
 The replacement drill starts a fresh rolling checkpoint after the new
-three-voter roster is admitted. It compares placement on every metadata
-node, checks each peer's process and keyring, and verifies local rows and
-quorum reads while each successor restarts in turn. It rechecks derived
+three-voter roster is admitted. The restart gate reads every metadata
+endpoint again before each stop. It requires matching placements and
+voter fingerprints on both engines. Raft replicas must have applied their
+reported membership index. QuePaxa must report an admitted public voter
+set without Raft state. The drill checks each peer's process and keyring,
+then verifies local rows and quorum reads while each successor restarts
+in turn. It rechecks derived
 results with inference disabled after each restart. The active inventory
 can clear the predecessor primary key while the missing disk still
 blocks fleet retirement. This drill does not attest the joint phase
 between the old and replacement rosters.
+
+With CLI `2d6db291c15d`, the fresh membership checks passed on encrypted
+APFS in four graph restarts, both chunked disk replacements and the
+QuePaxa document and relational archive rotation drills. The two archive
+drills initially stopped on a missing group report. Both passed after
+the operator discarded incomplete samples and obtained a complete set
+from all endpoints within 30 seconds. Conflicting reports fail immediately.
 
 For encrypted Raft journals, the canonical owner must match the group
 and stable node directory before the writer opens the WAL. The shared

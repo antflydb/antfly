@@ -1084,3 +1084,120 @@ def test_live_restart_gate_rechecks_peers_before_stop(fault):
         live["keyrings"]["c"].append("successor")
     with pytest.raises(ValueError):
         require_restart_ready(step, pin, **live)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_snapshot",
+        "placement",
+        "report",
+        "duplicate",
+        "joint",
+        "pending",
+        "missing_group",
+        "wrong_group",
+        "wrong_quorum",
+        "unknown_node",
+        "alias",
+        "unknown_voter",
+        "empty",
+        "changed_fingerprint",
+        "conflicting_and_missing",
+        "complementary_samples",
+        "wrong_node",
+        "duplicate_store",
+        "wrong_backend",
+        "missing_index",
+        "lag",
+    ],
+)
+@pytest.mark.parametrize("backend", ["raft", "quepaxa"])
+def test_live_export_checks_all_metadata_replicas(fault, backend):
+    from recovery.replica_roster import VoterReportsPending, stable_catalog_membership
+
+    voters = [104, 101, 102]
+    groups = {"17": dict(voters=list(map(str, voters)), quorum=2)}
+    report = dict(
+        group_id=17,
+        local_voter=True,
+        voter_set_known=True,
+        joint_consensus=False,
+        transition_pending=False,
+        raft_applied_index=8,
+        raft_membership_index=7,
+        voter_count=3,
+        voter_set_fingerprint=list(
+            bytes.fromhex(
+                "c95ccb1ae75c96f28e30de53be8cf686c644067e6b8e476edba56c8a2089420b"
+            )
+        ),
+    )
+    if backend == "quepaxa":
+        report.update(
+            raft_applied_index=0,
+            raft_membership_index=0,
+            raft_term=0,
+            local_leader=False,
+        )
+    snapshot = dict(
+        stores=[dict(store_id=v, group_statuses=[deepcopy(report)]) for v in voters],
+        placement_intents=[
+            dict(record=dict(group_id=17, local_node_id=v)) for v in voters
+        ],
+    )
+    snapshots = [deepcopy(snapshot), snapshot]
+    snapshots[0]["stores"].reverse()
+    assert stable_catalog_membership(
+        "prod", groups, snapshots, backend=backend
+    ) == digest(["prod", groups])
+    status = snapshot["stores"][0]["group_statuses"][0]
+    if fault == "missing_snapshot":
+        snapshots[-1] = None
+    elif fault == "placement":
+        snapshot["placement_intents"].pop()
+    elif fault == "report":
+        snapshot["stores"].pop()
+    elif fault == "duplicate":
+        snapshot["placement_intents"].append(snapshot["placement_intents"][0])
+    elif fault == "joint":
+        status["joint_consensus"] = True
+    elif fault == "pending":
+        status["transition_pending"] = True
+    elif fault == "missing_group":
+        groups["18"] = deepcopy(groups["17"])
+    elif fault == "wrong_group":
+        groups["18"] = groups.pop("17")
+    elif fault == "wrong_quorum":
+        groups["17"]["quorum"] = 1
+    elif fault == "unknown_node":
+        snapshot["placement_intents"][0]["record"]["local_node_id"] = 100
+    elif fault == "alias":
+        groups["17"]["voters"][0] = "0104"
+    elif fault == "unknown_voter":
+        groups["17"]["voters"][0] = "105"
+    elif fault == "empty":
+        snapshots.clear()
+    elif fault == "changed_fingerprint":
+        status["voter_set_fingerprint"][0] ^= 1
+    elif fault == "conflicting_and_missing":
+        snapshots[0]["stores"][0]["group_statuses"].clear()
+        status["voter_set_fingerprint"][0] ^= 1
+    elif fault == "complementary_samples":
+        snapshots[0]["stores"][0]["group_statuses"].clear()
+        snapshot["stores"][0]["group_statuses"].clear()
+    elif fault == "wrong_node":
+        snapshot["stores"][0]["node_id"] = 105
+    elif fault == "duplicate_store":
+        snapshot["stores"].append({"store_id": voters[0]})
+    elif fault == "wrong_backend":
+        backend = "quepaxa" if backend == "raft" else "raft"
+    elif fault == "missing_index":
+        del status["raft_membership_index"]
+    elif fault == "lag":
+        status["raft_applied_index"] = 6
+    with pytest.raises(ValueError) as failure:
+        stable_catalog_membership("prod", groups, snapshots, backend=backend)
+    assert isinstance(failure.value, VoterReportsPending) == (
+        fault in {"report", "complementary_samples"}
+    )

@@ -80,7 +80,12 @@ with pytest.MonkeyPatch.context() as patch:
     from recovery.evidence import canonical_json_sha256
     from recovery.retained_inventory import directory_envelope_members
     from recovery.quepaxa import Shard as QuePaxaShard
-    from recovery.replica_roster import LiveReplicaOwners
+    from recovery.replica_roster import (
+        LiveReplicaOwners,
+        VoterReportsPending,
+        stable_catalog_membership,
+        stable_voter_reports,
+    )
     from recovery.rolling import require_restart_ready
     from recovery.encrypted_indexes import (
         GraphEdge,
@@ -6625,37 +6630,7 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
     audit()
 
 
-def _raft_roster_applied(snapshot, expected):
-    """Serving placements can precede removal of the old voter from Raft."""
-    reports = {
-        (store["store_id"], status["group_id"]): status
-        for store in snapshot["stores"]
-        for status in store.get("group_statuses", ())
-    }
-    for group, voters in expected.items():
-        fingerprint = hashlib.sha256(
-            b"antfly-raft-voter-set-v1\0"
-            + struct.pack(f">{len(voters) + 1}Q", len(voters), *sorted(voters))
-        ).digest()
-        for voter in voters:
-            report = reports.get((voter, group))
-            if (
-                not report
-                or not report.get("local_voter")
-                or not report.get("voter_set_known")
-            ):
-                return False
-            value = report["voter_set_fingerprint"]
-            if (
-                report["joint_consensus"]
-                or report["transition_pending"]
-                or report["voter_count"] != len(voters)
-                or report["raft_applied_index"] < report["raft_membership_index"]
-                or (value.encode() if isinstance(value, str) else bytes(value))
-                != fingerprint
-            ):
-                return False
-    return True
+_raft_roster_applied = partial(stable_voter_reports, backend="raft")
 
 
 def _rotate_transfer_ring(work, transfer):
@@ -12495,9 +12470,17 @@ def _roll_recovered_voters(
         )
 
     def scan():
-        ready = admitted or (
-            lambda: cluster.fully_replicated_topology(table, shard_count=1) == topology
-        )
+        def ready():
+            if admitted is not None:
+                if not admitted():
+                    return False
+            elif cluster.fully_replicated_topology(table, shard_count=1) != topology:
+                return False
+            return all(
+                stable_voter_reports(snapshot, {group: nodes}, backend=cluster.backend)
+                for snapshot in cluster.last_metadata_snapshots
+            )
+
         assert wait_until(ready, timeout_s=60)
         snapshots = cluster.last_metadata_snapshots
         assert len(snapshots) == len(cluster.metadata_admin_urls) > 0
@@ -12588,6 +12571,18 @@ def _roll_recovered_voters(
             time.sleep(0.05)
         return stamp
 
+    def observe_membership():
+        snapshots = cluster.metadata_snapshots(request_timeout_s=5)
+        assert len(snapshots) == len(cluster.metadata_admin_urls)
+        try:
+            return stable_catalog_membership(
+                name, groups, snapshots, backend=cluster.backend
+            )
+        except VoterReportsPending:
+            # A heartbeat may omit a store's group reports. Discard the
+            # entire sample, never combine reports across observations.
+            return None
+
     previous = ""
     for node, receipt in zip(nodes, recovered, strict=True):
         index = positions[node]
@@ -12598,6 +12593,8 @@ def _roll_recovered_voters(
         assert step["expected_before_process"] == str(proc.pid)
         # Refuse a changed keyring or peer before stopping the next voter.
         verify_stores(node, receipt)
+        observed_membership = wait_until(observe_membership, timeout_s=30)
+        assert observed_membership is not None
         started = later(previous)
         keyrings = {str(n): available(n) for n in nodes}
         keys = keyrings[str(node)]
@@ -12606,7 +12603,7 @@ def _roll_recovered_voters(
             step,
             voter_plan["rolling"][name],
             voter=str(node),
-            membership_sha256=membership,
+            membership_sha256=observed_membership,
             processes=before_processes,
             ready=before,
             keyrings=keyrings,
@@ -12642,7 +12639,7 @@ def _roll_recovered_voters(
                 recovered_at=previous,
                 restart=dict(
                     started_at=started,
-                    membership_sha256=membership,
+                    membership_sha256=observed_membership,
                     before_process=str(proc.pid),
                     after_process=str(cluster.data_procs[index].pid),
                     processes_before_sha256=canonical_json_sha256(before_processes),

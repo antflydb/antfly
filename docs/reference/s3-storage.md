@@ -835,6 +835,22 @@ still has to obtain the roster independently from the cluster. For an
 external membership export with an independently pinned digest, omit
 `membership_format`. Unknown formats are rejected.
 
+For stable Raft and QuePaxa groups where node, store and voter IDs coincide, collect a
+fresh snapshot from every expected metadata endpoint immediately before
+stopping a voter. Check the endpoint roster independently. Pass the
+snapshots, backend, approved group map and cluster identity to
+[`stable_catalog_membership`](../../scripts/recovery/replica_roster.py).
+It compares the actual placements with the approved groups, then checks
+each voter's reported membership fingerprint. It checks Raft apply progress
+and requires QuePaxa public voter reports without Raft state. Pass its
+digest to `require_restart_ready`. If `VoterReportsPending` indicates
+a missing report, discard the sample and collect fresh snapshots from
+all endpoints within the operation deadline. Never combine partial
+samples. Other validation errors stop the rollout. The adapter rejects pending changes
+and joint consensus. A joint handoff requires independent observations
+of both committed configurations. A placement intent or a single joint
+status flag cannot establish the outgoing membership.
+
 When the pinned membership export records a group in joint consensus,
 put its incoming voters at the top level of that group and include the
 outgoing configuration in the same record. For example, a replacement

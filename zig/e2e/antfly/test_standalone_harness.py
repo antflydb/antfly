@@ -1022,6 +1022,12 @@ def test_cluster_delete_waits_for_visibility_after_committed_response(
         {"joint_consensus": True},
         {"transition_pending": True},
         {"raft_applied_index": 6},
+        {"raft_applied_index": 8.0},
+        {"raft_membership_index": 0},
+        {"raft_membership_index": True},
+        {"local_voter": 1},
+        {"voter_set_fingerprint": 32},
+        {"voter_set_fingerprint": [256] * 32},
         {"voter_count": 4},
         {"voter_set_fingerprint": [0] * 32},
     ],
@@ -1048,6 +1054,8 @@ def test_cold_restart_requires_applied_replacement_membership(change):
     ]
     assert backups._raft_roster_applied({"stores": stores}, expected)
     assert not backups._raft_roster_applied({"stores": stores[:2]}, expected)
+    assert not backups._raft_roster_applied({"stores": stores + stores[:1]}, expected)
+    assert not backups._raft_roster_applied({"stores": stores}, {})
     stores[-1]["group_statuses"][0].update(change)
     assert not backups._raft_roster_applied({"stores": stores}, expected)
 

@@ -15,12 +15,185 @@
 
 """Membership accounting for stopped consensus replica inventories."""
 
+import hashlib
 import re
+import struct
 from pathlib import Path
 
-from .evidence import enrollment_envelopes, table_owners
+from .evidence import canonical_json_sha256, enrollment_envelopes, table_owners
 from .key_dependency import validate_wal_owner
 from .quepaxa import CATALOG_APP, CATALOG_GROUP, Shard
+
+
+class VoterReportsPending(ValueError):
+    """A complete placement snapshot is missing at least one voter report."""
+
+
+def stable_voter_reports(snapshot, expected, *, backend):
+    return _stable_voter_reports(snapshot, expected, backend=backend) is True
+
+
+def _stable_voter_reports(snapshot, expected, *, backend):
+    """Check stable consensus membership on each expected store in a metadata snapshot.
+
+    Both engines report a fingerprint over the public voter IDs. Raft
+    additionally reports durable apply progress. QuePaxa supplies public
+    voters only for an admitted placement version. Retired stores may
+    still have old reports.
+    """
+    if (
+        backend not in ("raft", "quepaxa")
+        or not isinstance(snapshot, dict)
+        or not expected
+        or not isinstance(snapshot.get("stores"), list)
+    ):
+        return False
+    reports = {}
+    seen = set()
+    selected = {v for ids in expected.values() for v in ids}
+    for store in snapshot["stores"]:
+        if not isinstance(store, dict) or type(store.get("store_id")) is not int:
+            return False
+        store_id = store["store_id"]
+        if store_id not in selected:
+            continue
+        if store_id in seen or (
+            "node_id" in store
+            and (type(store["node_id"]) is not int or store["node_id"] != store_id)
+        ):
+            return False
+        seen.add(store_id)
+        statuses = store.get("group_statuses", [])
+        if not isinstance(statuses, list):
+            return False
+        for report in statuses:
+            if not isinstance(report, dict) or type(report.get("group_id")) is not int:
+                return False
+            key = (store_id, report["group_id"])
+            if key in reports:
+                return False
+            reports[key] = report
+
+    pending = False
+    for group, voters in expected.items():
+        if (
+            type(group) is not int
+            or not 0 < group < 2**64
+            or not voters
+            or any(type(v) is not int or not 0 < v < 2**64 for v in voters)
+            or len(set(voters)) != len(voters)
+        ):
+            return False
+        fingerprint = hashlib.sha256(
+            b"antfly-raft-voter-set-v1\0"
+            + struct.pack(f">{len(voters) + 1}Q", len(voters), *sorted(voters))
+        ).digest()
+        for voter in voters:
+            report = reports.get((voter, group))
+            if report is None:
+                pending = True
+                continue
+            membership = report.get("raft_membership_index")
+            applied = report.get("raft_applied_index")
+            if (
+                report.get("local_voter") is not True
+                or report.get("voter_set_known") is not True
+                or report.get("joint_consensus") is not False
+                or report.get("transition_pending") is not False
+                or type(report.get("voter_count")) is not int
+                or report["voter_count"] != len(voters)
+                or type(membership) is not int
+                or type(applied) is not int
+            ):
+                return False
+            if backend == "raft":
+                if not 0 < membership <= applied < 2**64:
+                    return False
+            elif (
+                applied != 0
+                or membership != 0
+                or type(report.get("raft_term")) is not int
+                or report["raft_term"] != 0
+                or report.get("local_leader") is not False
+            ):
+                return False
+            value = report.get("voter_set_fingerprint")
+            if isinstance(value, str):
+                value = value.encode()
+            elif (
+                isinstance(value, list)
+                and len(value) == 32
+                and all(type(byte) is int and 0 <= byte <= 255 for byte in value)
+            ):
+                value = bytes(value)
+            if value != fingerprint:
+                return False
+    return None if pending else True
+
+
+def stable_catalog_membership(cluster, groups, snapshots, *, backend):
+    """Bind catalog-groups-v1 to placement and voter reports.
+
+    Use one fresh snapshot per metadata endpoint. This adapter is for
+    numeric rosters with matching local node, store and voter IDs.
+    The catalog order fixes the digest, independent of report order.
+    """
+    if (
+        not isinstance(snapshots, list)
+        or not snapshots
+        or not isinstance(groups, dict)
+        or not groups
+        or not isinstance(cluster, str)
+        or not cluster.strip()
+    ):
+        raise ValueError("missing membership observations")
+    expected = {}
+    for name, group in groups.items():
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", name)
+            or not isinstance(group, dict)
+            or group.keys() != {"voters", "quorum"}
+            or not isinstance(group["voters"], list)
+            or any(
+                not isinstance(v, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", v)
+                for v in group["voters"]
+            )
+            or type(group["quorum"]) is not int
+            or group["quorum"] != len(group["voters"]) // 2 + 1
+        ):
+            raise ValueError("expected stable numeric consensus groups")
+        expected[int(name)] = list(map(int, group["voters"]))
+    pending = False
+    for snapshot in snapshots:
+        status = _stable_voter_reports(snapshot, expected, backend=backend)
+        if status is None:
+            pending = True
+        elif not status:
+            raise ValueError("voter reports differ from planned membership")
+        placements = {gid: set() for gid in expected}
+        intents = snapshot.get("placement_intents")
+        if not isinstance(intents, list):
+            raise ValueError("missing consensus placements")
+        for intent in intents:
+            if not isinstance(intent, dict) or not isinstance(
+                intent.get("record"), dict
+            ):
+                raise ValueError("invalid consensus placement")
+            record = intent["record"]
+            gid = record.get("group_id")
+            if type(gid) is not int:
+                raise ValueError("invalid consensus placement group")
+            if gid in placements:
+                node = record.get("local_node_id")
+                if type(node) is not int or node in placements[gid]:
+                    raise ValueError("invalid consensus placement")
+                placements[gid].add(node)
+        if any(placements[gid] != set(ids) for gid, ids in expected.items()):
+            raise ValueError("consensus placement differs from planned membership")
+    if pending:
+        raise VoterReportsPending("incomplete voter reports for stable membership")
+    return canonical_json_sha256([cluster, groups])
 
 
 def planned_node(member):
