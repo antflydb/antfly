@@ -518,6 +518,9 @@ enrolled authority. Paths can be relative to the checks file.
   permission. The worker requires a successful public read, denial of an
   explicit decrypt request, and a second successful public read. An expired
   proof, missing row or service failure cannot establish access denial.
+  Both grants use the same reader, `get` for documents and `get_columns`
+  for relational rows. After the last probe, the worker authenticates each
+  table's file and field envelopes again and rejects changed dependencies.
 
 Version 1 checks remain readable and omit `public_proof_file`. They only
 check redaction and authorized reads with the decrypt-capable grant. Pin
@@ -1921,8 +1924,31 @@ policy identities, cipher suites and key descriptors. The verifier
 reconciles these with the independent retention audit and with mirrors.
 The same checks file must describe the same tables and number of probes
 across local, S3 and GCS receipts. Regenerate older version 2 managed
-receipts that lack this evidence. Pin `backup_recovery.report_version`
-to 2 to exclude legacy version 1 reports.
+receipts that lack this evidence. A version 1 summary cannot qualify a
+managed archive.
+
+In the fleet plan, set `backup_recovery.report_version` to 2 and add a
+`backup_recovery.managed_probes` entry for every local managed copy.
+Use the scope ID and inventory ref, including a separate ref for each
+mirror. For example, the following object pins two probes for the
+`daily` copy in scope `local`.
+
+```json
+{
+  "local": {
+    "daily": {
+      "managed_checks_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "probe_count": 2
+    }
+  }
+}
+```
+
+Replace the example digest with the SHA-256 of the exact approved
+checks file bytes. Count the probes in that file independently of the
+receipt. Missing or unused pins block verification, even when all
+mirrors agree. These pins belong in the fleet plan. The local drill
+plan still uses version 1 and supplies the checks file path.
 
 The dependency manifest includes the number of documents scanned for
 Lite and the checks digest, probe count and table counts for managed

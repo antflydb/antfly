@@ -38,6 +38,7 @@ from .key_dependency import (
     managed_suites,
     require_descriptors,
     valid_cipher_count,
+    valid_name,
     valid_source_pin,
 )
 
@@ -243,12 +244,8 @@ def match_archive_payload(pin, report, copy):
     if managed:
         recovery = report["managed_restore"]
         validate_managed_restore(recovery, pin)
-        if (
-            "lite_restore" in report
-            or archive["payload_format"] != "managed_embedded"
-            or recovery["checks_sha256"] != pin["managed_checks_sha256"]
-            or recovery["verified_probe_count"] != pin["probe_count"]
-        ):
+        match_managed_probe(recovery, pin)
+        if "lite_restore" in report or archive["payload_format"] != "managed_embedded":
             raise ValueError("managed restore differs from pinned checks or tables")
         retained.update(
             tables=recovery["tables"], ordinary_tables=recovery["ordinary_tables"]
@@ -321,7 +318,49 @@ def managed_checks_binding(managed):
     )
 
 
-def local_managed_bindings(managed, retained):
+def validate_managed_probe(pin, *, minimum=1):
+    """Apply the same trusted checks contract to local and provider restores."""
+    if not isinstance(pin, dict) or not valid_source_pin(
+        pin.get("managed_checks_sha256")
+    ):
+        raise ValueError("invalid managed recovery checks digest")
+    if not valid_cipher_count(pin.get("probe_count")) or pin["probe_count"] < minimum:
+        raise ValueError("invalid managed recovery probe count")
+
+
+def managed_probes(recovery):
+    """Index trusted local probe requirements independently of restore receipts."""
+    if "managed_probes" not in recovery:
+        return {}
+    scopes = recovery["managed_probes"]
+    if not isinstance(scopes, dict) or not scopes:
+        raise ValueError("invalid managed recovery scopes")
+    pins = {}
+    for scope, entries in scopes.items():
+        if not valid_name(scope) or not isinstance(entries, dict) or not entries:
+            raise ValueError("invalid managed recovery scope")
+        for ref, pin in entries.items():
+            if (
+                not valid_name(ref)
+                or not isinstance(pin, dict)
+                or pin.keys() != {"managed_checks_sha256", "probe_count"}
+            ):
+                raise ValueError("invalid managed recovery probe")
+            validate_managed_probe(pin)
+            pins[scope, ref] = pin
+    return pins
+
+
+def match_managed_probe(managed, pin):
+    validate_managed_probe(pin)
+    if (
+        managed["checks_sha256"] != pin["managed_checks_sha256"]
+        or managed["verified_probe_count"] != pin["probe_count"]
+    ):
+        raise ValueError("managed restore differs from pinned checks or probe count")
+
+
+def local_managed_bindings(managed, retained, pin):
     validate_managed_restore(
         managed,
         {
@@ -329,6 +368,7 @@ def local_managed_bindings(managed, retained):
             "ordinary_tables": retained.get("ordinary_tables", []),
         },
     )
+    match_managed_probe(managed, pin)
     yield managed_checks_binding(managed)
     # Compare the restored child identities against the audited archive
     # and every mirror. The outer envelope comes from the retained audit.

@@ -689,3 +689,25 @@ def test_cli_fences_newly_acquired_inputs(tmp_path, monkeypatch, when):
     with pytest.raises(drills.VerificationError, match="recovery inputs changed"):
         cli("backup", "verify")
     assert len(calls) == int(when == "during")
+
+
+@pytest.mark.parametrize("changed", ["file", "field"])
+def test_managed_restore_rechecks_dependencies_after_rows(monkeypatch, changed):
+    import managed_restore_worker as worker
+
+    active = {"first": {"file": "a", "field": "b"}, "last": {"file": "c", "field": "d"}}
+
+    def table(name):
+        def dependencies(*, operator_secret, include_descriptors):
+            assert operator_secret == b"operator" and include_descriptors
+            return dict(active[name])
+
+        return SimpleNamespace(key_dependencies=dependencies)
+
+    def during_read(db, probes):
+        active["last"][changed] = "replacement"
+
+    monkeypatch.setattr(worker, "check_managed_recovery_rows", during_read)
+    db = SimpleNamespace(protected_table=table)
+    with pytest.raises(ValueError, match="active dependencies changed"):
+        worker.verify_restored_tables(db, list(active), b"operator", [{}])

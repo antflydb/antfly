@@ -34,6 +34,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
+from .key_dependency import confirm_active_dependencies
 from .evidence import (
     canonical_json_sha256,
     file_generation,
@@ -559,12 +560,6 @@ class LockedCheckpoint:
         self.check()
         self._state = progress
         return self.state
-
-
-def confirm_active_dependencies(table, secret, expected):
-    """A file rewrap can replace both envelope descriptors without changing file_id."""
-    current = table.key_dependencies(operator_secret=secret, include_descriptors=True)
-    _require(current == expected, "active dependencies changed during inventory")
 
 
 def _bind_active(state, active):

@@ -85,11 +85,13 @@ from recovery.archives import (
     archive_bindings,
     lite_scan_bindings,
     local_managed_bindings,
+    managed_probes,
     managed_table_inventory,
     match_archive_payload,
     reconcile_archive_restores,
     recovery_bindings,
     retained_archive_bindings,
+    validate_managed_probe,
 )
 from recovery.authority import pin_file, read_bytes
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
@@ -129,7 +131,6 @@ from recovery.key_dependency import (
     native_archive_descriptors,
     require_descriptors,
     restore_spool_descriptors,
-    valid_cipher_count,
     valid_transfer_scope,
 )
 from recovery.key_dependency import (
@@ -311,11 +312,7 @@ def read_archive_pins(entry, base):
             if gcs:
                 fields.update(("tables", "ordinary_tables"))
                 minimum = len(managed_table_inventory(pin)[0])
-            if (
-                not valid_cipher_count(pin.get("probe_count"))
-                or pin["probe_count"] < minimum
-            ):
-                raise ValueError("invalid managed recovery probe count")
+            validate_managed_probe(pin, minimum=minimum)
         else:
             digests.add("document_sha256")
         if (
@@ -718,6 +715,13 @@ def read_plan(raw, base):
             ):
                 raise ValueError("invalid backup recovery report version")
             fields.add("report_version")
+        if (
+            name == "backup_recovery"
+            and isinstance(recovery, dict)
+            and "managed_probes" in recovery
+        ):
+            fields.add("managed_probes")
+            managed_probes(recovery)
         if (
             name == "backup_recovery"
             and isinstance(recovery, dict)
@@ -2958,9 +2962,12 @@ def match_backup_recovery(
     recovery, raw, reports, now, *, allow_empty=False, sources=None, rolling=False
 ):
     """Require a restore for every audited backup, even byte-identical copies."""
+    managed_pins = managed_probes(recovery)
     versions = (
         (2,)
-        if "report_version" in recovery or "native_primary_probes" in recovery
+        if "report_version" in recovery
+        or "native_primary_probes" in recovery
+        or managed_pins
         else (1, 2)
     )
     version, copies = recovery_document(recovery, raw, versions=versions)
@@ -3038,7 +3045,14 @@ def match_backup_recovery(
                 earliest,
                 copy if entry["audit"] == LOCAL else None,
             )
-    if not required and not copies and not native and not primary and allow_empty:
+    if (
+        not required
+        and not copies
+        and not native
+        and not primary
+        and not managed_pins
+        and allow_empty
+    ):
         return {"status": "not_applicable", "copy_count": 0}
     if not required or len(copies) != len(required):
         raise ValueError("backup recovery coverage differs from audited inventory")
@@ -3094,9 +3108,12 @@ def match_backup_recovery(
                 raise ValueError(
                     "native primary recovery reused or could not distinguish source protection"
                 )
-        elif version == 2 and fmt == "managed_afe":
+        elif fmt == "managed_afe":
+            if version != 2:
+                raise ValueError("managed backup recovery requires version 2 receipts")
             expected_fields = fields | {"managed_restore"}
-            bindings = local_managed_bindings(row.get("managed_restore"), local)
+            pin = managed_pins.pop((row["scope_id"], local["ref"]), None)
+            bindings = local_managed_bindings(row.get("managed_restore"), local, pin)
         elif version == 2 and fmt in ("afe", "aflite"):
             expected_fields = fields | {"lite_scan"}
             proof = row.get("lite_scan")
@@ -3161,6 +3178,8 @@ def match_backup_recovery(
             for key, value in retained_bindings(*scope):
                 if key in scans and scans[key] != value:
                     raise ValueError("local recovery differs from retained evidence")
+    if managed_pins:
+        raise ValueError("unexpected managed recovery pins")
     if native or primary:
         raise ValueError("unexpected native recovery pins")
     if sources is None and not current_generations(observed):

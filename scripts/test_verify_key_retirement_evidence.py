@@ -4678,9 +4678,50 @@ def test_local_lite_scan_matches_mirrors_before_manifest(backup_plan, fault):
 
 
 @pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        {},
+        {"local": {}},
+        {"local": {"daily": {}}},
+        *[
+            {
+                "local": {
+                    "daily": dict(
+                        {"managed_checks_sha256": "db" * 32, "probe_count": 2}, **change
+                    )
+                }
+            }
+            for change in (
+                {"probe_count": False},
+                {"probe_count": True},
+                {"probe_count": 0},
+                {"probe_count": 2**64},
+                {"managed_checks_sha256": "0" * 64},
+                {"managed_checks_sha256": "invalid"},
+                {"extra": True},
+            )
+        ],
+    ],
+)
+def test_invalid_local_managed_pins(backup_plan, bad):
+    plan, _, _, _, _, publish, now = backup_plan
+    plan["backup_recovery"]["managed_probes"] = bad
+    with pytest.raises(ValueError, match="invalid managed recovery"):
+        evidence.reconcile(publish(), lambda: now)
+
+
+@pytest.mark.parametrize(
     "fault",
     [
         None,
+        "unpinned",
+        "missing_pin",
+        "spare_pin",
+        "wrong_scope",
+        "changed_checks",
+        "changed_count",
+        "legacy_summary",
         "missing",
         "checks",
         "probes",
@@ -4704,6 +4745,12 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
     inventory = tmp_path / scope["inventory"]
     document = json.loads(inventory.read_bytes())
     plan["backup_recovery"]["report_version"] = report["version"] = 2
+    pins = {
+        ref: dict(managed_checks_sha256="db" * 32, probe_count=2)
+        for ref in ("daily", "offline")
+    }
+    recovery = plan["backup_recovery"]
+    recovery["managed_probes"] = {"local": pins}
     remote = reports["s3"]["copies"][0]
     tables = deepcopy(remote["managed_tables"])
     for index, table in enumerate(tables, 1):
@@ -4751,7 +4798,26 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
     proof = second["managed_restore"]
     proof["tables"].reverse()
     table = proof["tables"][0]
-    if fault == "missing":
+    if fault == "unpinned":
+        del recovery["managed_probes"]
+    elif fault == "missing_pin":
+        del pins["offline"]
+    elif fault == "spare_pin":
+        pins["other"] = pins["daily"]
+    elif fault == "wrong_scope":
+        recovery["managed_probes"] = {"other": pins}
+    elif fault in ("changed_checks", "changed_count"):
+        for row in (first, second):
+            if fault == "changed_checks":
+                row["managed_restore"]["checks_sha256"] = "ee" * 32
+            else:
+                row["managed_restore"]["verified_probe_count"] = 3
+    elif fault == "legacy_summary":
+        del recovery["managed_probes"], recovery["report_version"]
+        report["version"] = 1
+        for row in (first, second):
+            del row["managed_restore"]
+    elif fault == "missing":
         del second["managed_restore"]
     elif fault == "checks":
         proof["checks_sha256"] = "0" * 64
@@ -5059,7 +5125,7 @@ def test_backup_receipt_required_for_each_local_payload_format(fmt):
             pin, raw, {"local": (entry, report, None)}, now
         )
 
-    if fmt == "native_primary_afe":
+    if fmt in ("managed_afe", "native_primary_afe"):
         with pytest.raises(ValueError, match="requires version 2"):
             check()
     elif fmt == "native_repository":
@@ -7220,6 +7286,10 @@ def test_gcs_only_rolling_rotation_requires_complete_generation_recovery(
         policy = tables[0].pop("policy_id")
         assert repin() == evidence.UNVERIFIED
         tables[0]["policy_id"] = policy
+        pin["managed_checks_sha256"] = "0" * 64
+        with pytest.raises(ValueError, match="invalid managed recovery checks digest"):
+            repin()
+        pin["managed_checks_sha256"] = recovery["checks_sha256"]
         pin["probe_count"] = recovery["verified_probe_count"] = 2**64
         with pytest.raises(ValueError, match="invalid managed recovery probe count"):
             repin()

@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 from recovery.authority import open_pinned, pin_file, read_managed_proof
+from recovery.key_dependency import confirm_active_dependencies
 from recovery.evidence import (
     canonical_json_sha256 as recovery_json_sha256,
     unique_fields,
@@ -34,8 +35,8 @@ def checked_proof(probe, field):
     return proof
 
 
-def check_public_projection(table, proof, probe):
-    visible, hidden = table.get(proof, probe["key"])
+def check_public_projection(read, proof, probe):
+    visible, hidden = read(proof, probe["key"])
     if hidden is not None or recovery_json_sha256(visible) != probe["public_sha256"]:
         raise ValueError("recovered public projection differs from expected digest")
 
@@ -43,6 +44,9 @@ def check_public_projection(table, proof, probe):
 def check_managed_recovery_rows(db, probes):
     for probe in probes:
         table = db.protected_table(probe["table"])
+        # Exercise the same projection and permission checks for both grants.
+        expected_columns = probe["private_columns_sha256"]
+        read = table.get if expected_columns is None else table.get_columns
         proof = checked_proof(probe, "proof_file")
         if "public_proof_file" in probe:
             public = checked_proof(probe, "public_proof_file")
@@ -50,25 +54,23 @@ def check_managed_recovery_rows(db, probes):
 
             if public == proof:
                 raise ValueError("expected independent public and decrypt proofs")
-            check_public_projection(table, public, probe)
+            check_public_projection(read, public, probe)
             try:
-                table.get(public, probe["key"], decrypt=True)
+                read(public, probe["key"], decrypt=True)
             except InvalidArgumentError:
                 # A failed read with an expired proof cannot establish denial.
-                check_public_projection(table, public, probe)
+                check_public_projection(read, public, probe)
             else:
                 raise ValueError("public recovery grant allowed decryption")
-        check_public_projection(table, proof, probe)
-        expected_columns = probe["private_columns_sha256"]
+        check_public_projection(read, proof, probe)
+        decrypted, private = read(proof, probe["key"], decrypt=True)
         if expected_columns is None:
-            decrypted, private = table.get(proof, probe["key"], decrypt=True)
             if private is not None:
                 raise ValueError("unexpected private columns in document probe")
         else:
-            decrypted, columns = table.get_columns(proof, probe["key"], decrypt=True)
             actual = {
                 name: hashlib.sha256(value).hexdigest()
-                for name, value in (columns or {}).items()
+                for name, value in (private or {}).items()
             }
             if actual != expected_columns:
                 raise ValueError(
@@ -112,17 +114,26 @@ def managed_restore(archive, archive_keyring, scratch, operator_path, archive_sh
             # Generic handles reject protected tables even with authority mounted.
             with db.open_table(name):
                 pass
-        dependencies = [
-            db.protected_table(name).key_dependencies(
-                operator_secret=operator, include_descriptors=True
-            )
-            for name in tables
-        ]
-        if checks:
-            probes = checks[0]["probes"]
-            check_managed_recovery_rows(db, probes)
-            return {"tables": dependencies, "verified_probe_count": len(probes)}
-        return dependencies
+        return verify_restored_tables(
+            db, tables, operator, checks[0]["probes"] if checks else None
+        )
+
+
+def verify_restored_tables(db, tables, operator, probes):
+    dependencies = [
+        db.protected_table(name).key_dependencies(
+            operator_secret=operator, include_descriptors=True
+        )
+        for name in tables
+    ]
+    if probes is not None:
+        check_managed_recovery_rows(db, probes)
+        # Reauthenticate after potentially long row checks. A cached row
+        # read cannot establish continuing custody of either wrapping key.
+        for name, expected in zip(tables, dependencies, strict=True):
+            confirm_active_dependencies(db.protected_table(name), operator, expected)
+        return {"tables": dependencies, "verified_probe_count": len(probes)}
+    return dependencies
 
 
 if __name__ == "__main__":

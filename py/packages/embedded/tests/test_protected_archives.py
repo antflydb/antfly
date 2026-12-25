@@ -536,6 +536,47 @@ def _audit_pinned_managed_archive(monkeypatch, binary, archive, archive_key, opt
     return report
 
 
+@pytest.mark.parametrize("fault", ["visible", "decrypt", "expired"])
+def test_managed_recovery_checks_public_column_reader(monkeypatch, fault):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "scripts"))
+    import managed_restore_worker as worker
+    from antfly_embedded.errors import InvalidArgumentError
+
+    monkeypatch.setattr(worker, "checked_proof", lambda probe, field: field)
+    visible = {"id": 1}
+    private = {"note": b"secret"}
+    denied = False
+
+    def columns(proof, key, *, decrypt=False):
+        nonlocal denied
+        if proof == "public_proof_file":
+            if decrypt and fault != "decrypt":
+                denied = True
+                raise InvalidArgumentError()
+            if denied and fault == "expired":
+                raise InvalidArgumentError()
+            if fault == "visible" or decrypt:
+                return visible, private
+        return visible, private if decrypt else None
+
+    def row(proof, key, *, decrypt=False):
+        if proof == "public_proof_file" and decrypt:
+            raise InvalidArgumentError()
+        return visible, None
+
+    db = SimpleNamespace(protected_table=lambda _: SimpleNamespace(get=row, get_columns=columns))
+    probe = dict(
+        table="items",
+        key="1",
+        public_proof_file="public",
+        public_sha256=worker.recovery_json_sha256(visible),
+        decrypted_json_sha256=worker.recovery_json_sha256(visible),
+        private_columns_sha256={"note": hashlib.sha256(b"secret").hexdigest()},
+    )
+    with pytest.raises(InvalidArgumentError if fault == "expired" else ValueError):
+        worker.check_managed_recovery_rows(db, [probe])
+
+
 def _drill_pinned_managed_rows(
     monkeypatch, binary, archive, archive_key, directory_key, config, operator, scratch, probes, inventory_audit
 ):
@@ -704,6 +745,22 @@ def _drill_pinned_managed_rows(
     assert not list(scratch.iterdir())
 
     import verify_key_retirement_evidence as fleet
+
+    raw = local_output.getvalue().encode()
+    (scope,) = json.loads((archive.parent / "retirement-plan.json").read_bytes())["scopes"]
+    retained = json.loads((archive.parent / "local-evidence.json").read_bytes())
+    reports = {scope["id"]: (scope, retained, fleet.FleetEvidence(set()))}
+    local_pin = dict(managed_checks_sha256=hashlib.sha256(checks_path.read_bytes()).hexdigest(), probe_count=2)
+    recovery = dict(
+        recovery_identity="local-drill",
+        sha256=hashlib.sha256(raw).hexdigest(),
+        managed_probes={scope["id"]: {"mixed": local_pin}},
+    )
+    recovered_at = fleet.timestamp(observation["recovered_at"])
+    assert fleet.match_backup_recovery(recovery, raw, reports, recovered_at) == {"status": "verified", "copy_count": 1}
+    local_pin["probe_count"] += 1
+    with pytest.raises(ValueError, match="pinned checks"):
+        fleet.match_backup_recovery(recovery, raw, reports, recovered_at)
 
     receipt_path = archive.parent / "s3-restore.json"
     receipt_path.write_text(output.getvalue())

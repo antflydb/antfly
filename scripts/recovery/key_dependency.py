@@ -1336,3 +1336,10 @@ def require_descriptors(copy):
             transfer_descriptors(copy, required=True)
     else:
         raise ValueError("unregistered key dependency format")
+
+
+def confirm_active_dependencies(table, secret, expected):
+    """A file rewrap can replace both envelope descriptors without changing file_id."""
+    current = table.key_dependencies(operator_secret=secret, include_descriptors=True)
+    if current != expected:
+        raise ValueError("active dependencies changed during inventory")
