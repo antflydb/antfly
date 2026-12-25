@@ -18618,6 +18618,10 @@ pub const ApiHttpServer = struct {
             return source.lookup(alloc, table_name, key, scoped, consistency) catch |err| switch (err) {
                 error.Timeout,
                 error.DeadlineExceeded,
+                // A mounted replica can fail its quorum barrier while
+                // another voter remains readable. Standby admission uses
+                // the separate HAReadWaitFor* and HAReadRequiresPrimary errors.
+                error.ReadUnavailable,
                 error.StorageReadTemporarilyUnavailable,
                 // A saturated forwarding lane rejects the read before
                 // dispatch. Retry after backoff, without marking a voter down.
@@ -18650,7 +18654,8 @@ pub const ApiHttpServer = struct {
                         if (retryDeadlineExpired(retry_deadline_ns, clock.nowNs())) return error.DeadlineExceeded;
                         if (consistency != .read_index or retry_timeout_ns == 0) return err;
                     }
-                    const terminal_error = if (timed_out or err == error.StorageKernelOwnerStaleDescriptor) error.StorageReadTemporarilyUnavailable else err;
+                    if (err == error.ReadUnavailable and consistency != .read_index) return err;
+                    const terminal_error = if (timed_out or err == error.ReadUnavailable or err == error.StorageKernelOwnerStaleDescriptor) error.StorageReadTemporarilyUnavailable else err;
                     const now_ns = clock.nowNs();
                     if ((!retrying or terminal_error != last_readiness_error) and db_mod.types.write_stall_trace.enabled())
                         std.log.info("antfly_stall_lookup phase=readiness_retry consistency={s} err={s} elapsed_ns={d}", .{
@@ -39645,7 +39650,7 @@ test "api http point lookup retries bounded local readiness races" {
         }
     };
 
-    const transient_errors = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.StorageReadTemporarilyUnavailable, error.ConcurrencyUnavailable, error.StorageBusy, error.WriterLocked, error.LsmRootWriterAlreadyOpen, error.ResidentDbRetryRequired, error.StorageKernelOwnerStaleDescriptor, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.UnknownGroup, error.ReadIndexTimeout, error.TopologyChanged, error.IdentityReadGenerationChanged, error.DocIdentityNamespaceMismatch };
+    const transient_errors = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.ConcurrencyUnavailable, error.StorageBusy, error.WriterLocked, error.LsmRootWriterAlreadyOpen, error.ResidentDbRetryRequired, error.StorageKernelOwnerStaleDescriptor, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.UnknownGroup, error.ReadIndexTimeout, error.TopologyChanged, error.IdentityReadGenerationChanged, error.DocIdentityNamespaceMismatch };
     for (transient_errors) |first_error| {
         var reads = FakeReads{ .first_error = first_error };
         var server = ApiHttpServer.init(
@@ -39688,12 +39693,20 @@ test "api http point lookup retries bounded local readiness races" {
     try std.testing.expectEqual(@as(u32, 1), stale_reads.attempts);
     for (transient_errors) |failure| {
         var reads = FakeReads{ .first_error = failure };
-        const expected = if (failure == error.StorageKernelOwnerStaleDescriptor) error.StorageReadTemporarilyUnavailable else failure;
+        const expected = if (failure == error.ReadUnavailable or failure == error.StorageKernelOwnerStaleDescriptor) error.StorageReadTemporarilyUnavailable else failure;
         try std.testing.expectError(expected, read_only_server.lookupWithReadinessRetry(std.testing.allocator, reads.source(), "docs", "doc:1", .{}, .read_index, .{}));
         try std.testing.expectEqual(@as(u32, 1), reads.attempts);
     }
     var server = ApiHttpServer.init(std.testing.allocator, .{}, FakeStatus.source(), null, DummyWrites.source());
     defer server.deinit();
+    for ([_]anyerror{ error.HAReadRequiresPrimary, error.HAReadWaitForMetadata, error.HAReadWaitForApply }) |failure| {
+        var standby = FakeReads{ .first_error = failure };
+        try std.testing.expectError(failure, server.lookupWithReadinessRetry(std.testing.allocator, standby.source(), "docs", "doc:1", .{}, .read_index, .{}));
+        try std.testing.expectEqual(@as(u32, 1), standby.attempts);
+    }
+    var stale_unavailable = FakeReads{ .first_error = error.ReadUnavailable };
+    try std.testing.expectError(error.ReadUnavailable, server.lookupWithReadinessRetry(std.testing.allocator, stale_unavailable.source(), "docs", "doc:1", .{}, .stale, .{}));
+    try std.testing.expectEqual(@as(u32, 1), stale_unavailable.attempts);
     var stale_timeout = FakeReads{ .first_error = error.Timeout };
     try std.testing.expectError(error.Timeout, server.lookupWithReadinessRetry(std.testing.allocator, stale_timeout.source(), "docs", "doc:1", .{}, .stale, .{}));
     try std.testing.expectEqual(@as(u32, 1), stale_timeout.attempts);
