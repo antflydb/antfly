@@ -12033,6 +12033,21 @@ Update the inventory with the new file `sha256` and `wrapping_key_id`.
 A retry authenticates the complete replacement and reports
 `changed=false`. Both commands accept a trailing `--max-input-bytes N`.
 
+For snapshots containing an encrypted transfer, supply the transfer keyring
+and its nonzero 16-byte scope as 32 lowercase hex digits to either command.
+
+```sh
+antfly storage rewrap-raft-snapshot "$snapshot" "$owner" "$old" "$new" "$index" "$term" \
+  --transfer-keyring "$transfer_ring" --transfer-scope "$scope"
+```
+
+The command authenticates the nested transfer during staged verification
+before replacing the original. A retry checks the transfer in the current
+file. A wrong key or scope fails either operation. Record the returned
+`transfer_dependencies` separately. Rewrapping changes only the outer WAL
+envelope. A receipt obtained without the paired flags cannot establish
+which transfer keys are safe to retire.
+
 Rewrap `raft-log/state-wal` with `storage rewrap-directory-primary`
 separately. Replacing one name leaves other hard links on their original
 key. If interrupted, check every name and finish the rotation before

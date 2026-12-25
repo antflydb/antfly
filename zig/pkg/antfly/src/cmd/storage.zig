@@ -157,10 +157,10 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         while (iterator.next()) |flag| {
             if (std.mem.eql(u8, flag, "--max-input-bytes") and limit == null) {
                 limit = try readPositiveId(iterator);
-            } else if (!rewrap_snapshot and std.mem.eql(u8, flag, "--transfer-keyring") and ring == null) {
+            } else if (std.mem.eql(u8, flag, "--transfer-keyring") and ring == null) {
                 ring = iterator.next() orelse return error.InvalidArguments;
                 if (ring.?.len == 0) return error.InvalidArguments;
-            } else if (!rewrap_snapshot and std.mem.eql(u8, flag, "--transfer-scope") and scope == null) {
+            } else if (std.mem.eql(u8, flag, "--transfer-scope") and scope == null) {
                 const hex = iterator.next() orelse return error.InvalidArguments;
                 var raw: [16]u8 = undefined;
                 if (hex.len != 32) return error.InvalidArguments;
@@ -937,7 +937,7 @@ fn parseArtifactOptions(iterator: *std.process.Args.Iterator) !ArtifactOptions {
 
 fn printUsage() void {
     std.debug.print("Usage: antfly storage verify-raft-snapshot <snapshot> <owner> <keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
-    std.debug.print("Usage: antfly storage rewrap-raft-snapshot <snapshot> <owner> <current-keyring> <new-keyring> <index> <term> [--max-input-bytes N]\n", .{});
+    std.debug.print("Usage: antfly storage rewrap-raft-snapshot <snapshot> <owner> <current-keyring> <new-keyring> <index> <term> [--transfer-keyring PATH --transfer-scope HEX] [--max-input-bytes N]\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-compaction <voter-directory> <catalog-incarnation-hex> <application> <group> <epoch> [--max-input-bytes <bytes>]\n", .{});
     std.debug.print("Usage: antfly storage verify-quepaxa-history <archive-directory> <wal-keyring> <manifest-sha256> < ready-cut.json\n", .{});
     std.debug.print("Usage: antfly storage verify-raft-cohort-selection <record> <keyring> <group> <enrollment-hex> <cohort-hex> <file-id-hex> [--max-input-bytes N]\n", .{});

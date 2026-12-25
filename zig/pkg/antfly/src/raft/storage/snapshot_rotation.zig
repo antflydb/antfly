@@ -84,41 +84,38 @@ fn encode(a: A, input: Input, result: *const encrypted.Verification, size: u64, 
     return dep.reportJson(a, .raft_snapshot, fields, .{ .emit_null_optional_fields = false });
 }
 
-fn verifyTransfer(a: A, io: std.Io, file: File, input: Input, current: encrypted.Config, transfer: Transfer, before: File.Stat) ![]u8 {
-    const group = (try RaftOwner.parse(input.owner)).group;
-    var retained = try apply_snapshot.RetainedTransfer.begin(a, io, transfer.keyring, transfer.scope);
-    var audit: encrypted.CiphertextAudit = .{};
-    var opened = try encrypted.Open.initAudited(a, file, io, input.index, input.term, current, &audit);
-    var transferred = false;
-    defer if (!transferred) opened.deinit();
-    audit.frames = .init(.{});
-    const witness = try opened.manifest(a);
-    defer {
-        std.crypto.secureZero(u8, witness);
-        a.free(witness);
+const TransferInspection = struct {
+    retained: apply_snapshot.RetainedTransfer,
+    group: u64,
+    input: Input,
+    keys: ?apply_snapshot.TransferKeys = null,
+
+    pub fn inspect(self: *@This(), reader: *std.Io.Reader, witness: []const u8) !void {
+        self.keys = try self.retained.verify(.raft, self.group, self.input.index, self.input.term, reader, witness, self.input.max_bytes);
     }
-    const stream = try encrypted.BodyReader.fromOpened(a, opened, witness, .{});
-    transferred = true;
-    defer stream.deinit();
-    const keys = try retained.verify(.raft, group, input.index, input.term, &stream.interface, witness, input.max_bytes);
-    defer keys.deinit(a);
-    try stream.finish();
-    const verified = try encrypted.finishAudit(&stream.opened);
-    try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-    return encode(a, input, &verified, before.size, keys);
-}
+};
 
 pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
-    if (input.transfer != null and input.replacement != null) return error.InvalidArguments;
+    var inspection: TransferInspection = undefined;
+    const inspector: ?*TransferInspection = if (input.transfer) |transfer| blk: {
+        inspection = .{
+            .group = (try RaftOwner.parse(input.owner)).group,
+            .retained = try apply_snapshot.RetainedTransfer.begin(a, io, transfer.keyring, transfer.scope),
+            .input = input,
+        };
+        break :blk &inspection;
+    } else null;
+    defer if (inspector) |visitor| {
+        if (visitor.keys) |keys| keys.deinit(a);
+    };
     const current: encrypted.Config = .{ .owner = input.owner, .keyring_path = input.keyring };
     const replacement = input.replacement orelse {
         var before: File.Stat = undefined;
         const file = try openSource(.cwd(), io, input.path, input.max_bytes, &before);
         defer file.close(io);
-        if (input.transfer) |transfer| return verifyTransfer(a, io, file, input, current, transfer, before);
-        const verified = try encrypted.verify(a, io, file, input.index, input.term, current);
+        const verified = try encrypted.verifyInspected(a, io, file, input.index, input.term, current, inspector);
         try requireSameFile(before, try Dir.cwd().statFile(io, input.path, .{ .follow_symlinks = false }));
-        return encode(a, input, &verified, before.size, null);
+        return encode(a, input, &verified, before.size, if (inspector) |v| v.keys.? else null);
     };
 
     // Catalog-managed cohort snapshots have additional pinned evidence.
@@ -166,7 +163,7 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
         const staged = try snapshots.createFile(io, tmp, .{ .exclusive = true, .read = true, .permissions = .fromMode(0o600) });
         defer staged.close(io);
         pending = true;
-        const outcome = try encrypted.rewrap(a, io, file, staged, input.index, input.term, current, .{ .owner = input.owner, .keyring_path = replacement });
+        const outcome = try encrypted.rewrapInspected(a, io, file, staged, input.index, input.term, current, .{ .owner = input.owner, .keyring_path = replacement }, inspector);
         if (outcome.changed) try staged.sync(io);
         candidate = try staged.stat(io);
         break :blk outcome;
@@ -182,5 +179,5 @@ pub fn run(a: A, io: std.Io, input: Input) ![]u8 {
     // Retry both directory barriers even if a previous rename succeeded.
     if (retained) try fs.syncDirectoryHandlePortable(io, dir);
     try fs.syncDirectoryHandlePortable(io, snapshots);
-    return encode(a, input, &result, if (result.changed) candidate.size else original.size, null);
+    return encode(a, input, &result, if (result.changed) candidate.size else original.size, if (inspector) |v| v.keys.? else null);
 }

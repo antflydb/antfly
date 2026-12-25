@@ -10976,7 +10976,9 @@ def _check_voter_fleet(
     return dependencies
 
 
-def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
+def _rotate_raft_snapshots(
+    binary, directory, owner, old, new, next_id, transfer, scope
+):
     active = sorted(directory.glob("state-*.snap"))
     assert active
     retained = directory / "retained"
@@ -11019,14 +11021,23 @@ def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
         )
     )
     for path in [*active, *sorted(set(retained.glob("*.snap")) - {reference})]:
-        before = _raft_snapshot_command(
-            binary, path, owner, old, limit=path.stat().st_size
+        inspect = partial(
+            _raft_snapshot_command, binary, path, owner, transfer=transfer, scope=scope
         )
+        before = inspect(old, limit=path.stat().st_size)
         assert before["wrapping_key_id"] == "test"
         frames = _raft_snapshot_frames(path)
         _raft_snapshot_command(binary, path, owner + "0", old, new, reject=True)
-        assert _raft_snapshot_command(binary, path, owner, old, new)["changed"]
-        after = _raft_snapshot_command(binary, path, owner, new)
+        rotated = inspect(old, new)
+        after = inspect(new)
+        assert rotated == dict(after, changed=True)
+        for field in (
+            "transfer_scope",
+            "transfer_dependencies",
+            "transfer_materialization",
+            "transfer_ciphers",
+        ):
+            assert rotated[field] == before[field]
         assert after["wrapping_key_id"] == next_id
         assert after["digest"] == before["digest"]
         assert after["sha256"] != before["sha256"]
@@ -11035,6 +11046,18 @@ def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
         _raft_snapshot_command(binary, path, owner, old, reject=True)
         # A reused key ID alone cannot authorize an idempotent retry.
         _raft_snapshot_command(binary, path, owner, old, wrong, reject=True)
+        # A completed WAL rewrap must still verify the caller's transfer on retry.
+        _raft_snapshot_command(
+            binary,
+            path,
+            owner,
+            old,
+            new,
+            transfer=transfer,
+            scope=secrets.token_hex(16),
+            reject=True,
+        )
+        assert inspect(old, new) == after
         assert not _raft_snapshot_command(binary, path, owner, old, new)["changed"]
         assert (
             _raft_snapshot_command(binary, path, owner, new)["sha256"]
@@ -12460,6 +12483,7 @@ def test_raft_encrypted_frozen_checkpoint_installs_on_replacement(monkeypatch, r
 def _check_frozen_install(monkeypatch, request, *, replacement):
     """Force a snapshot install and verify the receiver re-encrypted both cuts."""
     from encrypted_volumes import encrypted_image
+    from test_encrypted_volume_recovery import keyring
 
     pytest.importorskip("psycopg")
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -12635,16 +12659,35 @@ def _check_frozen_install(monkeypatch, request, *, replacement):
                 )
                 snapshots = list((wal.parent.parent / "snapshots").glob("state-*.snap"))
                 assert snapshots, cluster.debug_logs()
+                successor = keyring(work / "retained-wal.json", "retained-wal")
+                inspect_cut = partial(
+                    _raft_snapshot_command,
+                    binary,
+                    owner=wal_owner,
+                    transfer=rings["DATA_SNAPSHOT"],
+                    scope=cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"],
+                    frozen=True,
+                )
                 for snapshot in snapshots:
-                    _raft_snapshot_command(
-                        binary,
-                        snapshot,
-                        wal_owner,
-                        rings["WAL"],
-                        transfer=rings["DATA_SNAPSHOT"],
-                        scope=cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"],
-                        frozen=True,
+                    original = inspect_cut(snapshot, old=rings["WAL"])
+                    # Rotate a retained name independently of the live voter.
+                    link = (
+                        snapshot.parent / "retained" / f"{secrets.token_hex(32)}.snap"
                     )
+                    link.parent.mkdir(exist_ok=True)
+                    link.hardlink_to(snapshot)
+                    try:
+                        rotated = inspect_cut(link, old=rings["WAL"], new=successor)
+                        assert rotated == dict(
+                            inspect_cut(link, old=successor), changed=True
+                        )
+                        assert (
+                            rotated["transfer_dependencies"]
+                            == original["transfer_dependencies"]
+                        )
+                        assert inspect_cut(snapshot, old=rings["WAL"]) == original
+                    finally:
+                        link.unlink()
 
             if replacement:
                 # Require the new member for quorum on the first cold read.
@@ -12907,26 +12950,35 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
             for i in laggards:
                 replica, wal, owner, snapshots = voter_paths(i)
                 audit_graph(replica)
-                snapshot = next(snapshots.glob("state-*.snap"))
-                _raft_snapshot_command(
+                snapshot = min(snapshots.glob("state-*.snap"))
+                original = _raft_snapshot_command(
                     binary, snapshot, owner, old, transfer=transfer, scope=scope
                 )
+                inode = snapshot.stat().st_ino
                 for ring_path, expected_scope in (
                     (wrong, scope),
                     (transfer, secrets.token_hex(16)),
                 ):
-                    _raft_snapshot_command(
-                        binary,
-                        snapshot,
-                        owner,
-                        old,
-                        transfer=ring_path,
-                        scope=expected_scope,
-                        reject=True,
+                    for replacement in (None, new):
+                        _raft_snapshot_command(
+                            binary,
+                            snapshot,
+                            owner,
+                            old,
+                            replacement,
+                            transfer=ring_path,
+                            scope=expected_scope,
+                            reject=True,
+                        )
+                    assert snapshot.stat().st_ino == inode
+                    assert not list(snapshots.glob("state-*.snap.tmp-*"))
+                    assert (
+                        _raft_snapshot_command(binary, snapshot, owner, old)["sha256"]
+                        == original["sha256"]
                     )
                 before = _verify_directory_key(binary, wal, owner, old, "test")
                 reference = _rotate_raft_snapshots(
-                    binary, snapshots, owner, old, new, next_id
+                    binary, snapshots, owner, old, new, next_id, transfer, scope
                 )
                 # Snapshot payloads and the WAL directory have separate
                 # envelopes even though both use the same wrapping keyring.
@@ -12960,9 +13012,14 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(
                 assert after["store_id"] == before["store_id"]
                 _verify_directory_key(binary, wal, owner, old, None)
                 audit(old_paths={reference})
-                assert _raft_snapshot_command(binary, reference, owner, old, new)[
-                    "changed"
-                ]
+                retained = _raft_snapshot_command(
+                    binary, reference, owner, old, new, transfer=transfer, scope=scope
+                )
+                assert retained["changed"]
+                assert (
+                    retained["transfer_dependencies"]
+                    == original["transfer_dependencies"]
+                )
                 _raft_snapshot_command(binary, reference, owner, old, reject=True)
                 audit(old_paths=set())
                 references[i] = reference

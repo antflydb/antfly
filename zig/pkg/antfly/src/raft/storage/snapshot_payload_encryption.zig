@@ -434,15 +434,45 @@ pub fn finishAudit(opened: *const Open) !Verification {
 /// Authenticate the complete outer envelope, manifest and logical payload.
 /// Application-specific commitments inside the snapshot require their own audit.
 pub fn verify(a: A, io: std.Io, file: File, index: u64, term: u64, config: Config) !Verification {
+    return verifyInspected(a, io, file, index, term, config, null);
+}
+
+/// The optional inspector consumes application bytes in the same pass as the
+/// outer verification. Its observations are usable only after this succeeds.
+pub fn verifyInspected(a: A, io: std.Io, file: File, index: u64, term: u64, config: Config, inspector: anytype) !Verification {
     var audit: CiphertextAudit = .{};
     var opened = try Open.initAudited(a, file, io, index, term, config, &audit);
+    return verifyOpened(a, &opened, inspector);
+}
+
+// Takes ownership of the opened cipher on every path, including a retry.
+fn verifyOpened(a: A, opened: *Open, inspector: anytype) !Verification {
+    // BodyReader copies the inline file key. Wipe both copies.
     defer opened.deinit();
-    return verifyFrames(a, &opened);
+    if (@TypeOf(inspector) == @TypeOf(null)) return verifyFrames(a, opened);
+    const visitor = inspector orelse return verifyFrames(a, opened);
+    opened.audit.?.frames = .init(.{});
+    const witness = try opened.manifest(a);
+    defer {
+        std.crypto.secureZero(u8, witness);
+        a.free(witness);
+    }
+    const reader = try BodyReader.fromOpened(a, opened.*, witness, .{});
+    defer reader.deinit();
+    try visitor.inspect(&reader.interface, witness);
+    try reader.finish();
+    return finishAudit(&reader.opened);
 }
 
 /// The caller exclusively owns the stopped source and a fresh read/write
 /// staging file. Publish the synced staging file only on a changed result.
 pub fn rewrap(a: A, io: std.Io, source: File, staged: File, index: u64, term: u64, current: Config, replacement: Config) !Verification {
+    return rewrapInspected(a, io, source, staged, index, term, current, replacement, null);
+}
+
+/// Inspect the exact candidate that would be published, or the installed
+/// file on retry. The authenticated frame digest must match the source.
+pub fn rewrapInspected(a: A, io: std.Io, source: File, staged: File, index: u64, term: u64, current: Config, replacement: Config, inspector: anytype) !Verification {
     if (!std.mem.eql(u8, current.owner, replacement.owner) or try staged.length(io) != 0)
         return error.InvalidSnapshotRetention;
     var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = replacement.keyring_path };
@@ -459,8 +489,8 @@ pub fn rewrap(a: A, io: std.Io, source: File, staged: File, index: u64, term: u6
     const retry = std.mem.eql(u8, (try local.common_secret_record.decode(original)).key_id, target);
     var audit: CiphertextAudit = .{};
     var opened = try Open.initWrapped(a, source, io, if (retry) replacement else current, h, original, &audit);
+    if (retry) return verifyOpened(a, &opened, inspector);
     defer opened.deinit();
-    if (retry) return verifyFrames(a, &opened);
 
     const wrapped = try crypto.wrap(a, io, replacement, index, term, &opened.cipher);
     defer a.free(wrapped);
@@ -477,7 +507,7 @@ pub fn rewrap(a: A, io: std.Io, source: File, staged: File, index: u64, term: u6
     try sealReceipt(io, &opened.cipher, &next, wrapped);
     try staged.writePositionalAll(io, wrapped, fixed);
     try staged.writePositionalAll(io, &next.encode(), 0);
-    var after = try verify(a, io, staged, index, term, replacement);
+    var after = try verifyInspected(a, io, staged, index, term, replacement, inspector);
     if (!std.meta.eql(before.receipt, after.receipt) or
         !std.mem.eql(u8, &before.ciphertext_digest, &after.ciphertext_digest) or
         !std.mem.eql(u8, target, after.keyId())) return error.SnapshotPayloadIdentityConflict;
@@ -556,6 +586,36 @@ test "raft snapshot rewrap authenticates source and retry without rewriting fram
     try std.testing.expectError(error.Unavailable, verify(a, io, staged, 72, 4, old));
     try std.testing.expectError(error.SnapshotPayloadIdentityMismatch, rewrap(a, io, source, retry, 72, 5, old, next));
     try std.testing.expectError(error.CorruptInput, verify(a, io, source, 72, 4, .{ .owner = "voter-4", .keyring_path = old.keyring_path }));
+
+    const Inspector = struct {
+        mode: enum { reject, partial, consume },
+        calls: usize = 0,
+
+        pub fn inspect(self: *@This(), reader: *std.Io.Reader, witness: []const u8) !void {
+            self.calls += 1;
+            try std.testing.expectEqualStrings("manifest", witness);
+            switch (self.mode) {
+                .reject => return error.InvalidTransfer,
+                .partial => try reader.discardAll(1),
+                .consume => try std.testing.expectEqual(2 * crypto.block_bytes + 1, try reader.discardRemaining()),
+            }
+        }
+    };
+    var visitor: Inspector = .{ .mode = .reject };
+    const inspect: ?*Inspector = &visitor;
+    try std.testing.expectError(error.InvalidTransfer, rewrapInspected(a, io, staged, retry, 72, 4, old, next, inspect));
+    visitor.mode = .partial;
+    try std.testing.expectError(error.SnapshotPayloadSizeMismatch, rewrapInspected(a, io, staged, retry, 72, 4, old, next, inspect));
+    visitor.mode = .consume;
+    const inspected = try rewrapInspected(a, io, staged, retry, 72, 4, old, next, inspect);
+    try std.testing.expect(!inspected.changed);
+    try std.testing.expectEqual(after.sha256, inspected.sha256);
+    const candidate = try tmp.dir.createFile(io, "candidate", .{ .read = true });
+    defer candidate.close(io);
+    const changed = try rewrapInspected(a, io, source, candidate, 72, 4, old, next, inspect);
+    try std.testing.expect(changed.changed);
+    try std.testing.expectEqual(before.ciphertext_digest, changed.ciphertext_digest);
+    try std.testing.expectEqual(4, visitor.calls);
 
     const repeated = try rewrap(a, io, staged, retry, 72, 4, old, next);
     try std.testing.expect(!repeated.changed);
