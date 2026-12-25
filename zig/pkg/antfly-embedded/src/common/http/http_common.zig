@@ -30,7 +30,7 @@ pub const metadata_mutation_not_admitted_value = "true";
 pub fn canonicalTransportError(err: anyerror) anyerror {
     return switch (err) {
         error.SocketUnconnected => error.ConnectionResetByPeer,
-        error.UnexpectedEof => error.InvalidResponse,
+        error.UnexpectedEof => error.UpstreamResponseTruncated,
         else => err,
     };
 }
@@ -397,15 +397,15 @@ test "disconnected executor errors preserve uncertain mutation delivery without 
     try std.testing.expectEqual(@as(usize, 3), disconnected.calls);
     disconnected.failure = error.UnexpectedEof;
     tracker.markNotSent();
-    try std.testing.expectError(error.InvalidResponse, executor.execute(std.testing.allocator, request));
+    try std.testing.expectError(error.UpstreamResponseTruncated, executor.execute(std.testing.allocator, request));
     try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
     try std.testing.expectEqual(@as(usize, 4), disconnected.calls);
     tracker.markNotSent();
-    try std.testing.expectError(error.InvalidResponse, executor.executeStream(std.testing.allocator, request, writer));
+    try std.testing.expectError(error.UpstreamResponseTruncated, executor.executeStream(std.testing.allocator, request, writer));
     try std.testing.expectEqual(RequestDeliveryTracker.State.unknown, tracker.load());
     try std.testing.expectEqual(@as(usize, 5), disconnected.calls);
     try std.testing.expectEqual(error.OutOfMemory, canonicalTransportError(error.OutOfMemory));
-    try std.testing.expectEqual(error.InvalidResponse, canonicalTransportError(error.UnexpectedEof));
+    try std.testing.expectEqual(error.UpstreamResponseTruncated, canonicalTransportError(error.UnexpectedEof));
 }
 
 test "http common types compile" {

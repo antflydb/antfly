@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""End-to-end entity-resolution test over a live multi-node raft cluster.
+"""End-to-end entity-resolution test over a live distributed cluster.
 
 Exercises the full cross-shard loop with no inference dependency: a document's
 ``relations`` field is materialized into an extraction artifact by a graph
@@ -42,6 +42,7 @@ import pytest
 import requests
 from conftest import (
     DEFAULT_ANTFLY_BIN,
+    ready_index_status,
     resolve_binary_path,
 )
 from test_scaling import (
@@ -135,15 +136,23 @@ DOCUMENTS_INDEXES = {
 @pytest.fixture(scope="function")
 def resolution_cluster(request: pytest.FixtureRequest):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if not Path(binary).exists():
-        pytest.skip(f"Antfly binary not found: {binary} (set ANTFLY_BIN)")
-    if Path(binary).name != "antfly":
-        pytest.skip("distributed autograph e2e requires the antfly binary")
+    metadata = os.environ.get("ANTFLY_E2E_METADATA_BIN")
+    data = os.environ.get("ANTFLY_E2E_DATA_BIN")
+    if not (metadata and data):
+        if not Path(binary).exists():
+            pytest.skip(f"Antfly binary not found: {binary} (set ANTFLY_BIN)")
+        if Path(binary).name != "antfly":
+            pytest.skip("distributed autograph e2e requires the antfly binary")
+    backend = getattr(request, "param", None)
     startup_deadline = _Deadline(AUTOGRAPH_CLUSTER_STARTUP_TIMEOUT_S)
     cluster = MultiNodeScalingCluster(
         binary,
         initial_data_node_count=3,
         startup_deadline_at=startup_deadline.expires_at,
+        backend=backend or "raft",
+        replication_factor=3 if backend else 1,
+        metadata_binary=resolve_binary_path(metadata) if metadata else None,
+        data_binary=resolve_binary_path(data) if data else None,
     )
     try:
         yield cluster
@@ -949,6 +958,27 @@ def test_autograph_poll_preserves_context_at_request_deadline(monkeypatch, hydra
     assert now[0] <= deadline.timeout_s
 
 
+def _wait_for_graph_index(api: _Api, *, deadline: _Deadline) -> None:
+    endpoint = f"{api.url}/tables/documents/indexes/relations_graph"
+    last = None
+    while not deadline.expired():
+        try:
+            timeout = deadline.request_timeout()
+        except AssertionError:
+            break
+        response = api.s.get(endpoint, timeout=timeout)
+        last = (response.status_code, response.text)
+        if response.status_code not in (404, 503):
+            if ready_index_status(
+                api._check(response), until="queryable", require_query_fresh=True
+            ):
+                return
+        deadline.sleep()
+    raise AssertionError(
+        f"relations graph never became queryable: {last!r}\n{api.diagnostic()}"
+    )
+
+
 def _graph_result(result: dict, name: str) -> dict | None:
     responses = result.get("responses", [])
     if not responses:
@@ -1022,6 +1052,23 @@ def _wait_for_mention_hydration(
     )
 
 
+replicated_resolution_backends = pytest.mark.parametrize(
+    "resolution_cluster",
+    [
+        "raft",
+        pytest.param(
+            "quepaxa",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+    ],
+    indirect=True,
+)
+
+
+@replicated_resolution_backends
 @pytest.mark.parametrize("candidate_search", ["prefix", "exact_key"])
 def test_multinode_autograph_resolves_promotes_and_hydrates_entities(
     resolution_cluster,
@@ -1032,6 +1079,7 @@ def test_multinode_autograph_resolves_promotes_and_hydrates_entities(
     )
 
 
+@replicated_resolution_backends
 def test_multinode_autograph_recovers_after_data_restart(resolution_cluster):
     _exercise_multinode_autograph(resolution_cluster, restart_data=True)
 
@@ -1249,6 +1297,7 @@ def _exercise_multinode_autograph(
         deadline=_new_e2e_deadline(),
     )
 
+    _wait_for_graph_index(api, deadline=_new_e2e_deadline())
     mentions = _wait_for_mention_hydration(
         api,
         start_node="doc:a",

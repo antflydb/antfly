@@ -49,8 +49,13 @@ pub const CurrentView = struct {
         return .{ .probe = probe, .scan = scan };
     }
     pub fn initForTransaction(store: *@import("../../../docstore.zig").DocStore, alloc: Allocator, txn: transactions.TxnId) !CurrentView {
+        return initGuarded(store, alloc, txn);
+    }
+    // Statement planning has no participant of its own to exclude. It must
+    // defer decisions about claims while a committed release can still be pending.
+    pub fn initGuarded(store: *@import("../../../docstore.zig").DocStore, alloc: Allocator, exclude: ?transactions.TxnId) !CurrentView {
         var result = try init(store);
-        result.intent_read_guard = .init(alloc, txn);
+        result.intent_read_guard = .init(alloc, exclude);
         return result;
     }
     pub fn deinit(self: *CurrentView) void {
@@ -1511,6 +1516,18 @@ test "relational integrity transaction reads preserve shared guards and isolate 
         try validatePreparedEffects(alloc, &read, effects.operations);
         try std.testing.expectEqual(@as(usize, 1), effects.operations.len);
         try std.testing.expectEqual(.delete, effects.operations[0].kind);
+    }
+    try testCommands(&store, &manager, @splat(10), &release, false);
+    {
+        var planning = try CurrentView.initGuarded(&store, alloc, null);
+        defer planning.deinit();
+        try std.testing.expectError(error.IntentConflict, planning.get(&address.claimKey()));
+    }
+    try manager.resolveIntents(@splat(10), .committed, 11);
+    {
+        var planning = try CurrentView.initGuarded(&store, alloc, null);
+        defer planning.deinit();
+        try std.testing.expectError(error.NotFound, planning.get(&address.claimKey()));
     }
 }
 

@@ -155,34 +155,32 @@ pub const Controller = struct {
         var relation_owner = try self.validateConnection(a, null);
         // Completion remains publishable after request/task cancellation.
         const finish_nonce = try self.nonce();
-        const ticket = admitted: for (0..16) |_| {
-            for (0..16) |_| {
-                var owned = try self.load(a);
-                defer owned.deinit();
-                if (owned.value.recovery or owned.value.phase == .retired) return error.SqlConnectionNotFound;
-                if (owned.value.phase == .idle and owned.value.pending == null) break;
-                if (owned.value.phase != .finishing and !(owned.value.phase == .beginning and owned.value.body_skipped) and !(owned.value.phase == .idle and owned.value.pending != null and owned.value.pending.?.operation == .renew)) return error.SqlConnectionBusy;
-                try self.check();
-                try self.advance(a, owned.value);
-                // Assisting an earlier DISCARD can advance the connection's
-                // generation. Its successor command must pin the successor owner.
-                relation_owner = try self.validateConnection(a, null);
-            }
-            var prior = try self.load(a);
-            defer prior.deinit();
-            // Executor identifies the API process, including TEMP ownership and
-            // native lock admission. Sequence and nonce identify each command.
-            const command: authority.scopes.Command = .{ .sequence = prior.value.next_command, .nonce = try self.nonce(), .executor = self.instance };
-            break :admitted source.beginObserved(self.store, a, self.principal, prior.value, self.instance, command, body, try self.nonce(), self.now(), self.port) catch |err| switch (err) {
-                // Control (registration completion or a lease renewal) won the
-                // record CAS after the load. Nothing was staged, so observe the
-                // successor record rather than report an uncertain outcome.
-                error.SqlConnectionChanged => {
-                    try self.check();
+        const ticket = admission_loop: for (0..16) |_| {
+            try self.check();
+            var owned = try self.load(a);
+            defer owned.deinit();
+            const prior = owned.value;
+            if (prior.recovery or prior.phase == .retired) return error.SqlConnectionNotFound;
+            if (prior.phase == .idle and prior.pending == null) {
+                const command: authority.scopes.Command = .{ .sequence = prior.next_command, .nonce = try self.nonce(), .executor = self.instance };
+                break :admission_loop source.beginObserved(self.store, a, self.principal, prior, self.instance, command, body, try self.nonce(), self.now(), self.port) catch |err| {
+                    // No ticket was installed by a failed CAS. Assist only a
+                    // proven renewal, never retry an unknown result or SQL.
+                    if (err != error.SqlConnectionChanged) return err;
+                    var current = try self.load(a);
+                    defer current.deinit();
+                    if (!try source.idleRenewalOf(a, prior, current.value)) return err;
+                    if (current.value.pending != null) try self.advance(a, current.value);
+                    relation_owner = try self.validateConnection(a, null);
                     continue;
-                },
-                else => return err,
-            };
+                };
+            }
+            if (prior.phase != .finishing and !(prior.phase == .beginning and prior.body_skipped) and !(prior.phase == .idle and prior.pending != null and prior.pending.?.operation == .renew)) return error.SqlConnectionBusy;
+            try self.check();
+            try self.advance(a, prior);
+            // Assisting an earlier DISCARD can advance the connection's
+            // generation. Its successor command must pin the successor owner.
+            relation_owner = try self.validateConnection(a, null);
         } else return error.SqlConnectionBusy;
         errdefer self.abandon(a, ticket, finish_nonce) catch {};
         for (0..16) |_| {
@@ -217,21 +215,53 @@ pub const Controller = struct {
     /// Pending denotes only unfinished retirement, never a connection guard
     /// refusal or failed child control. One slice retains the bounded quantum.
     pub fn retireSlice(self: Controller, a: A) !RetirementProgress {
+        const time = @import("antfly_platform").time;
+        const started = time.monotonicNs();
+        var stage: enum { connection, producer, recovery, advance, temporary } = .connection;
+        var last = started;
+        defer {
+            const now_ns = time.monotonicNs();
+            if (now_ns -| started >= std.time.ns_per_s) std.log.debug("SQL retirement slice elapsed_ms={} last={s} last_ms={}", .{
+                (now_ns -| started) / std.time.ns_per_ms, @tagName(stage), (now_ns -| last) / std.time.ns_per_ms,
+            });
+        }
         try self.check();
         var connection = try @import("connections.zig").load(self.store, a, self.connection, self.principal, self.node, self.now());
         defer connection.deinit();
         if (connection.value.state != .idle) return error.SqlConnectionBusy;
+        var attempted_temporary_revision: ?u64 = null;
         for (0..16) |_| {
             try self.check();
+            stage = .producer;
+            last = time.monotonicNs();
             var owned = try self.load(a);
             defer owned.deinit();
             if (owned.value.phase == .retired and owned.value.temporaryRetirementComplete()) return .complete;
+            // A retained temporary job may require a different metadata
+            // owner to advance it. Repeating the same linearizable probe
+            // within this slice only competes with that worker. A changed
+            // revision can still advance immediately within the quantum.
+            if (owned.value.phase == .retired) {
+                if (attempted_temporary_revision == owned.value.revision) return .pending;
+                attempted_temporary_revision = owned.value.revision;
+            }
+            stage = if (!owned.value.recovery) .recovery else if (owned.value.phase == .retired) .temporary else .advance;
+            last = time.monotonicNs();
             if (!owned.value.recovery) {
                 source.requestRecovery(self.store, self.principal, owned.value) catch |err| switch (err) {
                     error.SqlConnectionChanged => continue,
                     else => return err,
                 };
-            } else try self.advance(a, owned.value);
+            } else self.advance(a, owned.value) catch |err| switch (err) {
+                // The retired session still owns an exact TEMP child. A
+                // concurrent lifecycle transition can block this quantum.
+                // Reobserve the retained job after yielding to its worker.
+                error.TableTransitionActive, error.ConstraintActivationPending, error.ConstraintRetirementInProgress => {
+                    if (owned.value.phase != .retired or owned.value.temporary_retirement == null) return err;
+                    return .pending;
+                },
+                else => return err,
+            };
         }
         return .pending;
     }
@@ -256,9 +286,12 @@ pub const Controller = struct {
                 else => return err,
             };
             if (result == .complete) return;
-            delay = 2;
             try self.check();
+            // Keep the normal foreground poll responsive while bounding
+            // sustained pressure on the catalog during a slow retirement.
+            delay = @min(delay, 20);
             try self.runtime.pause(self.runtime.ptr, delay);
+            delay = @min(delay * 2, 20);
         }
     }
     pub fn retire(self: Controller, a: A) !void {
@@ -522,7 +555,10 @@ pub const Request = struct {
         if (metadata.failed) return true;
         var authenticated = identity;
         var coordinator: @import("session.zig").Coordinator = .{ .server = server, .identity = &authenticated, .context = self.attach(self.native.context) };
-        try @import("session.zig").Coordinator.failed(&coordinator, .{ .principal = loan.controller.principal, .database = metadata.database, .namespace = metadata.namespace }, id);
+        @import("session.zig").Coordinator.failed(&coordinator, .{ .principal = loan.controller.principal, .database = metadata.database, .namespace = metadata.namespace }, id) catch |err| {
+            std.log.warn("SQL failure cleanup requires connection retirement err={s}", .{@errorName(err)});
+            return err;
+        };
         return true;
     }
 

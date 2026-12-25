@@ -19,7 +19,8 @@ const metadata_api = @import("../metadata/api.zig");
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
 const transactions_mod = @import("antfly_local_sources").storage_transactions;
 const tracing = @import("antfly_local_sources").tracing_antfly_trace_writer;
-const http_common = @import("../raft/transport/http_common.zig");
+const http_common = @import("antfly_local_sources").common_http_http_common;
+const write_outcome = @import("../replication/write_outcome.zig");
 const raft_host = @import("../raft/host.zig");
 const http_client_mod = @import("http_client.zig");
 const http_route_helpers = @import("http_route_helpers.zig");
@@ -231,7 +232,10 @@ pub const PreDecisionContext = @import("antfly_local_sources").api_local_transac
 
 pub const pre_decision_server_response_reserve_ms = contract.pre_decision_server_response_reserve_ms;
 
+pub const OwnedPrepare = @import("completion_participant.zig").OwnedPrepare;
+
 pub const ParticipantWorker = struct {
+    owned_prepare: ?*const OwnedPrepare = null,
     /// Reviewed BEGIN/PREPARE transport retains explicit producer identity.
     supports_transaction_producers: bool = false,
     ptr: *anyopaque,
@@ -324,6 +328,22 @@ pub const ParticipantWorker = struct {
             if (req.route_fence.?.route.group_id != group_id) return error.InvalidTxnRequest;
         }
         if ((req.req.completion_ordinary_producer or req.req.completion_legacy_producer) and !self.supports_transaction_producers) return error.ChangefeedCapabilityUnsupported;
+        if (self.owned_prepare) |scope| if (scope.group == group_id) {
+            try scope.context.ensureActive();
+            var fence = req.route_fence orelse return error.CatalogRouteFenceRequired;
+            if (fence.route.group_id != group_id or fence.topology_epoch != req.topology_epoch) return error.TopologyChanged;
+            const sealed = try sealTriggerPrepare(alloc, group_id, req);
+            defer sealed.deinit(alloc);
+            fence.admission_deadline_ns = scope.context.deadline_ns;
+            fence.admission_deadline_io = scope.context.deadline_io;
+            fence.admission_cancellation = scope.context.cancellation;
+            _ = (try scope.writer.write(alloc, .{ .catalog = fence }, group_id, table_name, sealed.request.req.asBatch(req.txn_id, req.topology_epoch), .{
+                .remaining_ms = @import("internal_batch_forwarding.zig").max_remaining_ms,
+                .forwards_remaining = 0,
+                .campaign_allowed = false,
+            }, scope.context)) orelse return error.UnknownGroup;
+            return;
+        };
         try self.vtable.prepare_group(self.ptr, alloc, group_id, table_name, req);
     }
 
@@ -895,7 +915,28 @@ pub const HostedParticipantWorker = struct {
         if (deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
         var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns orelse 0 };
         const operation_cancellation = if (deadline_ns != null) deadline_cancellation.token() else cancellation;
-        var route = (try (if (req.route_fence) |fence| table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader) else table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader))) orelse return error.UnknownGroup;
+        var route: table_router.GroupRoute = selected: {
+            const replicated = if (req.route_fence) |fence| fence.route.execution == .replicated else true;
+            if (replicated and req.restore_staging_scope == null and req.status == .committed and
+                (req.sync_level == .full_index or req.sync_level == .enrichments))
+            {
+                // Any voter can apply the commit, but ordered enrichment work
+                // runs at its assigned publisher. Send visibility waits there
+                // so a follower's local backlog cannot hold the receipt open.
+                var budget = self.router.budget;
+                budget.cancellation = operation_cancellation;
+                const preferred = self.router.withBudget(budget).projectionWorkRoute(alloc, group_id) catch |err| switch (err) {
+                    error.Cancelled => return error.Canceled,
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => null,
+                };
+                if (preferred) |owner| break :selected owner;
+            }
+            break :selected (try (if (req.route_fence) |fence|
+                table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader)
+            else
+                table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader))) orelse return error.UnknownGroup;
+        };
         defer route.deinit(alloc);
         if (through_service and route == .local) {
             // Recovery may execute on a host that also has a standalone write
@@ -1008,14 +1049,14 @@ pub const HostedParticipantWorker = struct {
         if (!decisionRouteUnavailable(failure) or self.internal_service_secret == null or self.router.localNodeId() != 0) return failure;
         try ensureDecisionRecoveryDeadline(deadline);
         if (req.route_fence) |fence| {
-            if (fence.route.execution != .raft or fence.route.group_id != group_id) return failure;
+            if (fence.route.execution != .replicated or fence.route.group_id != group_id) return failure;
             try fence.validate();
         } else {
             // Ordinary decision recovery can be unpinned. Confirm this
-            // group still belongs to the same Raft table before discovery.
+            // group still belongs to the same replicated table before discovery.
             var snapshot = (try table_catalog.authoritativeTableRoutingSnapshot(alloc, self.catalog, table_name, deadline)) orelse return failure;
             defer snapshot.deinit(alloc);
-            if (snapshot.execution != .raft) return failure;
+            if (snapshot.execution != .replicated) return failure;
             for (snapshot.ranges) |range| {
                 if (range.group_id == group_id) break;
             } else return failure;
@@ -1149,13 +1190,7 @@ fn shouldTryAnotherPreDecisionAttempt(
     err: anyerror,
     delivery_tracker: *const http_common.RequestDeliveryTracker,
 ) bool {
-    const delivery = delivery_tracker.load();
-    // An executor or client that explicitly proves no bytes were sent may
-    // safely retry regardless of the local failure class. Unknown delivery is
-    // fail-closed except for connection refusal, which occurs before a TCP
-    // connection exists and therefore cannot have delivered the request.
-    return delivery == .not_sent or
-        (delivery == .unknown and err == error.ConnectionRefused);
+    return write_outcome.transportFailure(delivery_tracker.load(), err).mayResubmit();
 }
 
 fn preDecisionSetupNotProposed(group_id: u64, stage: []const u8, err: anyerror) error{PreDecisionNotProposed} {
@@ -1395,9 +1430,20 @@ pub const ExternalDagPreparation = struct {
     plan: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, []const ExternalParticipant, *[]const db_mod.types.DagDomainPrepare) DagPortStatus,
 };
 
+/// The producer's captured shard authority travels with a generated source
+/// seal. Ordinary DAG writes use the public transaction participant path.
+pub const GeneratedDagSourceSeal = struct {
+    ptr: *anyopaque,
+    seal: @FieldType(ExternalDagPreparation, "seal"),
+};
+
+const CompletionOwner = @import("completion_plan.zig").completion.RoutedOwner;
+
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
-    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) DagPortStatus,
+    /// Schedule a recovery pass on the current owner of the selected shard.
+    may_schedule: ?*const fn (*anyopaque, u64) anyerror!bool = null,
+    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant, ?CompletionOwner) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
 };
 
@@ -1441,6 +1487,7 @@ const history_completion = completion_admission.Prepared;
 pub const ExternalAuthority = struct {
     ptr: *anyopaque,
     dag_preparation: ?ExternalDagPreparation = null,
+    generated_source_seal: ?GeneratedDagSourceSeal = null,
     dag_source_resolver: ?DagSourceResolver = null,
     read: *const fn (*anyopaque, std.mem.Allocator, [16]u8) anyerror!?ExternalRecord,
     admit: *const fn (*anyopaque, std.mem.Allocator, ExternalIdentity, []const ExternalParticipant) anyerror!ExternalRecord,
@@ -1477,7 +1524,7 @@ pub const NativeAtomicWorker = struct {
 /// Reuse the existing exact participant preparation. No native owner acts as
 /// a durable coordinator: only a single captured primary batch is eligible.
 /// Explicit transactions never call this stateless entry point.
-pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, worker: NativeAtomicWorker, tables: []const TableCommitRequest, timestamp: u64, sync: db_mod.types.SyncLevel, cancellation: db_mod.types.CancellationToken) !?CommitOutcome {
+pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, worker: NativeAtomicWorker, tables: []const TableCommitRequest, timestamp: u64, sync: db_mod.types.SyncLevel, context: @import("antfly_local_sources").api_operation.RequestContext) !?CommitOutcome {
     const producer = try contract.transactionProducer(tables);
     if (producer == .scoped_source or producer == .legacy_cdc) return null;
     for (tables) |table| if (table.document_revision_handoffs.len != 0 or table.source_admission != null) return null;
@@ -1485,6 +1532,7 @@ pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.Cat
         if (table.sql_persistence != null) break true;
     } else false;
     if (!has_native) return null;
+    const cancellation = context.deadlineCancellation();
     try cancellation.check();
     var participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, null, cancellation);
     const scoped = for (participants.items) |participant| {
@@ -1500,7 +1548,9 @@ pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.Cat
     if (captured.participants.items.len != 1 or captured.manifest.len != 1 or captured.manifest[0].route.route.execution != .native_local) return null;
     const participant = captured.participants.items[0];
     var route = participant.route_fence orelse return error.CatalogRouteFenceRequired;
-    route.admission_cancellation = cancellation;
+    route.admission_cancellation = context.cancellation;
+    route.admission_deadline_ns = context.deadline_ns;
+    route.admission_deadline_io = context.deadline_io;
     var intent = participant.intentRequest();
     // Atomic writes carry provenance on the row envelope, with no durable
     // transaction BEGIN or completion authority.
@@ -1516,6 +1566,7 @@ pub fn executeNativeAtomicBatch(a: std.mem.Allocator, catalog: table_catalog.Cat
         request = try @import("antfly_local_sources").sql_catalog.trigger_native_admission.seal(a, minter, participant.group_id, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), request);
         trigger_proof = request.trigger_preparation_proof;
     }
+    context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
     worker.apply(worker.ptr, a, route, participant.table_name, request, cancellation) catch |err| switch (err) {
         error.IntentConflict, error.VersionConflict => return .{ .conflict = .{ .table_name = participant.table_name, .key = "", .message = "native atomic precondition failed", .group_id = participant.group_id } },
         error.EnrichmentWaitCanceled, error.EnrichmentWaitTimeout, error.EnrichmentRetryInProgress => return .{ .committed = .{ .participant_count = 1, .visibility_pending = true, .visibility_retry_pending = true } },
@@ -1728,7 +1779,7 @@ pub const ExternalPreparation = struct {
     pub fn bindHistory(self: *ExternalPreparation, a: std.mem.Allocator, coordinator: completion_admission.Coordinator, transaction_id: [16]u8, begin_timestamp: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
         if (self.manifest.len == 0) return;
         if (self.history != null or self.publication_bindings != null) return error.InvalidTxnRequest;
-        for (self.manifest) |part| if (part.route.route.execution != .raft) return;
+        for (self.manifest) |part| if (part.route.route.execution != .replicated) return;
         const inputs = try a.alloc(completion_admission.Input, self.manifest.len);
         defer a.free(inputs);
         for (self.participants.items, inputs) |*part, *input| {
@@ -1736,6 +1787,9 @@ pub const ExternalPreparation = struct {
             // The independent revision reservation is bound to the external
             // admission owner when the prepare packet is dispatched.
             intent.document_revision_handoff = null;
+            // Authority votes are built from sealed source packets after
+            // BEGIN. The frozen history plan contains the row input only.
+            intent.dag_domains = &.{};
             input.* = .{ .table_name = part.table_name, .group_id = part.group_id, .topology_epoch = part.topology_epoch, .intent = intent };
         }
         var history = (try coordinator.prepare(a, transaction_id, begin_timestamp, inputs, context)) orelse return;
@@ -1758,8 +1812,8 @@ pub const ExternalPreparation = struct {
         for (bindings, self.manifest, self.participants.items, 0..) |candidate, *part, physical, index| {
             const binding = candidate orelse continue;
             try binding.roster.validate();
-            if (part.route.route.execution != .raft or binding.roster.relation.physical_table_id != part.route.table_id or
-                part.schema_version != binding.roster.relation.schema_version) return error.CatalogGenerationChanged;
+            if (part.route.route.execution != .replicated or binding.roster.relation.physical_table_id != part.route.table_id or
+                physical.relational_schema_version != binding.roster.relation.schema_version) return error.CatalogGenerationChanged;
             const ns = part.route.route.identity_namespace;
             const digests = try hashing.digests(a, .{
                 .namespace = .{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id },
@@ -1811,8 +1865,7 @@ pub const ExternalPreparation = struct {
         const has_dag_participants = for (self.manifest) |member| {
             if (member.dag != null) break true;
         } else false;
-        if (has_dag_participants and (identity.history_completion != null or authority.dag_preparation == null))
-            return error.GraphConstraintNotReady;
+        if (has_dag_participants and authority.dag_preparation == null) return error.GraphConstraintNotReady;
         try identity.validate();
         if (!std.mem.eql(u8, &identity.manifest_digest, &try external_registry.manifestDigest(a, self.manifest, identity.metadata_incarnation))) return error.InvalidCatalogMutation;
         const owner = try identity.owner(a);
@@ -1928,6 +1981,12 @@ const ExternalFanoutTask = struct {
                     if (member.routed_owner.?.group_id == p.route.route.group_id) break at;
                 } else return error.InvalidParticipant;
                 const member = admission.participants[plan_index];
+                if (operation == .resolve and record.decision.?.status == .committed) {
+                    if (p.dag) |dag| if (dag.capturesSource()) {
+                        const port = resolver orelse return error.GraphConstraintNotReady;
+                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants, member.routed_owner));
+                    };
+                }
                 var prepared_input: ?@import("antfly_local_sources").api_internal_batch.OwnedBatchRequest = null;
                 defer if (prepared_input) |*owned| owned.deinit(a);
                 var trigger_proof: ?[]const u8 = null;
@@ -1944,11 +2003,32 @@ const ExternalFanoutTask = struct {
                     },
                     .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => blk: {
                         const plan = &preparation.?.history.?.plan;
-                        prepared_input = try plan.prepare(a, plan_index);
+                        prepared_input = plan.prepare(a, plan_index) catch |err| {
+                            std.log.debug("history participant input rejected phase={s} group={} err={s}", .{ @tagName(operation), p.route.route.group_id, @errorName(err) });
+                            return err;
+                        };
                         var batch = prepared_input.?.req;
                         batch.transaction.?.prepare.external_decision_owner = owner;
                         batch.transaction.?.prepare.document_revision_handoff = preparation.?.participants.items[index].document_revision_handoff;
                         batch.transaction.?.prepare.publication_capture = try preparation.?.captureDemand(a, record, owner, index);
+                        if (operation == .vote_dag_source or operation == .vote_dag_authority) {
+                            var intent = try db_mod.types.TransactionIntentRequest.fromBatch(batch);
+                            prepareDagVote(a, authority, record, p, owner, operation, &intent) catch |err| {
+                                std.log.debug("graph history vote planning failed phase={s} group={} err={s}", .{ @tagName(operation), p.route.route.group_id, @errorName(err) });
+                                return err;
+                            };
+                            if (operation == .vote_dag_authority and p.dag.?.capturesSource()) {
+                                const time = batch.timestamp_ns;
+                                const scheme = batch.document_version_scheme;
+                                batch = intent.asBatch(record.identity.txn_id, p.route.topology_epoch);
+                                batch.timestamp_ns = time;
+                                batch.document_version_scheme = scheme;
+                                batch.sync_level = .write;
+                            } else {
+                                batch.transaction.?.prepare.dag_domains = intent.dag_domains;
+                                batch.transaction.?.prepare.dag_source_provisional = intent.dag_source_provisional;
+                            }
+                        }
                         if (batch.trigger_receipts.len != 0) {
                             const minter = p.route.admission_trigger_minter orelse return error.SqlTriggerContextRequired;
                             batch = try @import("antfly_local_sources").sql_catalog.trigger_native_admission.seal(a, minter, p.route.route.group_id, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), batch);
@@ -1965,7 +2045,17 @@ const ExternalFanoutTask = struct {
                     } } },
                     else => unreachable,
                 };
-                return dispatch(authority.ptr, a, member, p, request, deadline);
+                dispatch(authority.ptr, a, member, p, request, deadline) catch |err| {
+                    std.log.debug("history participant dispatch failed phase={s} group={} err={s}", .{ @tagName(operation), p.route.route.group_id, @errorName(err) });
+                    return err;
+                };
+                if (operation == .vote_dag_source and request.transaction.?.prepare.dag_source_provisional) {
+                    sealDagVote(a, authority, record, p, owner) catch |err| {
+                        std.log.debug("graph history source seal failed group={} err={s}", .{ p.route.route.group_id, @errorName(err) });
+                        return err;
+                    };
+                }
+                return;
             }
         }
         switch (operation) {
@@ -1984,28 +2074,9 @@ const ExternalFanoutTask = struct {
                 var intent = preparation.?.participants.items[index].intentRequest();
                 intent.external_decision_owner = owner;
                 intent.publication_capture = try preparation.?.captureDemand(a, record, owner, index);
-                if (operation == .vote_dag_authority) {
-                    const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
-                    const dag = p.dag.?;
-                    if (dag.capturesSource()) {
-                        intent = .{ .external_decision_owner = owner, .schema_version = intent.schema_version };
-                    }
-                    const domains = dag.domains;
-                    try checkDagPort(port.plan(port.ptr, a, p, record.identity.txn_id, record.participants, &intent.dag_domains));
-                    if (intent.dag_domains.len != domains.len) return error.GraphConstraintAttemptConflict;
-                    for (intent.dag_domains, domains) |vote, domain| {
-                        if (!std.mem.eql(u8, &vote.domain, &domain) or !std.mem.eql(u8, &vote.attempt.transaction, &record.identity.txn_id))
-                            return error.GraphConstraintAttemptConflict;
-                    }
-                } else if (p.dag) |dag| {
-                    intent.dag_domains = &.{};
-                    intent.dag_source_provisional = dag.capturesSource();
-                }
+                try prepareDagVote(a, authority, record, p, owner, operation, &intent);
                 try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{ .txn_id = record.identity.txn_id, .topology_epoch = p.route.topology_epoch, .route_fence = p.route, .req = intent });
-                if (intent.dag_source_provisional) {
-                    const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
-                    try checkDagPort(port.seal(port.ptr, a, p, record.identity.txn_id, owner, record.identity.begin_timestamp));
-                }
+                if (intent.dag_source_provisional) try sealDagVote(a, authority, record, p, owner);
             },
             .activate => try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{
                 .txn_id = record.identity.txn_id,
@@ -2025,7 +2096,7 @@ const ExternalFanoutTask = struct {
                     const durable_source = if (p.dag) |dag| dag.capturesSource() else false;
                     if (durable_source) {
                         const port = resolver orelse return error.GraphConstraintNotReady;
-                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants));
+                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants, null));
                     }
                 }
                 const request: TxnResolveRequest = .{
@@ -2046,6 +2117,37 @@ const ExternalFanoutTask = struct {
                 if (deadline) |limit| try worker.resolveGroupUntil(a, p.route.route.group_id, p.table_name, request, limit) else try worker.resolveGroupWithCancellation(a, p.route.route.group_id, p.table_name, request, .none);
             },
         }
+    }
+
+    fn prepareDagVote(a: std.mem.Allocator, authority: ExternalAuthority, record: ExternalRecord, participant: ExternalParticipant, owner: transactions_mod.ExternalDecisionOwner, operation: Operation, intent: *db_mod.types.TransactionIntentRequest) !void {
+        const dag = participant.dag orelse return;
+        if (operation != .vote_dag_authority) {
+            intent.dag_domains = &.{};
+            intent.dag_source_provisional = dag.capturesSource();
+            return;
+        }
+        const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
+        if (dag.capturesSource()) {
+            // The second vote attaches authority to the sealed source
+            // without repeating its already prepared row intent.
+            intent.* = .{ .external_decision_owner = owner, .schema_version = intent.schema_version, .completion_owner = intent.completion_owner };
+        }
+        try checkDagPort(port.plan(port.ptr, a, participant, record.identity.txn_id, record.participants, &intent.dag_domains));
+        if (intent.dag_domains.len != dag.domains.len) return error.GraphConstraintAttemptConflict;
+        for (intent.dag_domains, dag.domains) |vote, domain| {
+            if (!std.mem.eql(u8, &vote.domain, &domain) or !std.mem.eql(u8, &vote.attempt.transaction, &record.identity.txn_id))
+                return error.GraphConstraintAttemptConflict;
+        }
+    }
+
+    fn sealDagVote(a: std.mem.Allocator, authority: ExternalAuthority, record: ExternalRecord, participant: ExternalParticipant, owner: transactions_mod.ExternalDecisionOwner) !void {
+        const seal: GeneratedDagSourceSeal = if (participant.dag.?.publication_upload != null)
+            authority.generated_source_seal orelse return error.GraphConstraintNotReady
+        else ordinary: {
+            const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
+            break :ordinary .{ .ptr = port.ptr, .seal = port.seal };
+        };
+        try checkDagPort(seal.seal(seal.ptr, a, participant, record.identity.txn_id, owner, record.identity.begin_timestamp));
     }
 };
 
@@ -2318,8 +2420,13 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     const dag_handoff = participant.dag != null and record.decision.?.status == .committed;
                     if (index == 0 or (!native and !dag_handoff) or
                         record.nativeRetirementMask() & (@as(u64, 1) << @intCast(index)) != 0) continue;
-                    const id = try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
-                    defer a.free(id);
+                    // A history follower enlists the original coordinator
+                    // as its single durable roster member.
+                    const id = if (record.identity.history_completion) |admission|
+                        (try admission.coordinatorMember()).locator
+                    else
+                        try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
+                    defer if (record.identity.history_completion == null) a.free(id);
                     const acknowledged = single: {
                         const callback = worker.vtable.acknowledge_group orelse break :single false;
                         callback(worker.ptr, a, participant.route.route.group_id, participant.table_name, .{
@@ -2534,7 +2641,7 @@ pub fn executeMultiTableCommitWithOptions(
 const ParticipantRouting = struct {
     admin: ?table_catalog.TransactionRoutingSnapshot = null,
     compact: ?table_catalog.AuthoritativeTableRoutingSnapshot = null,
-    execution: @import("antfly_local_sources").metadata_catalog_route_contract.RouteExecution = .raft,
+    execution: @import("antfly_local_sources").metadata_catalog_route_contract.RouteExecution = .replicated,
     native_pin: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin = null,
     ranges: []const *const @import("../metadata/table_manager.zig").RangeRecord,
     topology_epoch: u64,
@@ -2584,7 +2691,10 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
     var budget = catalog.budget(null);
     budget.cancellation = cancellation;
     const producer = try contract.transactionProducer(tables);
-    for (tables) |table| if (table.source_admission != null) return error.UnsupportedOperation;
+    for (tables) |table| {
+        if (table.source_admission != null) return error.UnsupportedOperation;
+        if (table.graph_preparation != null and table.trigger_receipts.len == 0) return error.SqlTriggerContextRequired;
+    }
     var reserved_tables = std.StringHashMapUnmanaged(void).empty;
     defer reserved_tables.deinit(alloc);
     var participants = std.ArrayListUnmanaged(ParticipantTxn).empty;
@@ -2611,7 +2721,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
         defer routing.deinit(alloc);
         const topology_epoch = routing.topology_epoch;
         const captured_persistence = switch (routing.execution) {
-            .raft => null,
+            .replicated => null,
             .native_local => |value| @as(?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, value),
         };
         if (!std.meta.eql(table.sql_persistence, captured_persistence)) {
@@ -2902,6 +3012,11 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                         // prepared receipt set to this exact owner range.
                         minter.receipts_digest = try @import("antfly_local_sources").sql_catalog.trigger_handoff.receiptsDigest(alloc, participant.trigger_receipts);
                         participant.route_fence.?.admission_trigger_minter = minter;
+                        participant.graph_preparation = table.graph_preparation;
+                    } else if (table.graph_preparation != null and
+                        (participant.graph_writes.items.len != 0 or participant.graph_deletes.items.len != 0))
+                    {
+                        return error.SqlTriggerContextRequired;
                     }
                 }
             }
@@ -3041,36 +3156,46 @@ fn executeMultiTableCommitOnce(
     const special_routes = for (tables) |table| {
         if (table.dag_owners.len != 0 or table.trigger_receipts.len != 0 or table.sql_persistence != null or table.restore_staging_scope != null) break true;
     } else false;
-    const admitted = if (special_routes) special: {
-        participants = try buildParticipantTxns(alloc, catalog, tables, false);
-        const authority = table_catalog.decisionCatalog(catalog);
-        const budget = transactionRoutingBudget(authority);
-        var snapshot = try catalog.adminSnapshotWithBudget(catalog.budget(catalog.deadlineFrom(budget)));
-        defer catalog.freeAdminSnapshot(&snapshot);
-        const identity: RoutingIdentity = .{ .group_id = snapshot.status.metadata_group_id, .incarnation = snapshot.status.metadata_incarnation };
-        for (participants.items) |*participant| {
-            if (participant.route_fence) |fence| {
-                if (fence.metadata_group_id != identity.group_id or !std.meta.eql(fence.metadata_incarnation, identity.incarnation)) return error.CatalogGenerationChanged;
-            }
-            participant.decision_epoch = table_catalog.decisionEpochForAuthority(identity.group_id, identity.incarnation, participant.topology_epoch);
-        }
-        try validateParticipantEpochs(alloc, catalog, participants.items, identity, null);
-        break :special identity;
-    } else ordinary: {
+    const admitted = if (special_routes)
+        routeSpecialParticipants(alloc, catalog, tables, &participants) catch |err| return preDispatchRoutingError(err, options)
+    else ordinary: {
         var rejected_table: []const u8 = "";
-        break :ordinary routeParticipants(alloc, catalog, tables, &participants, options.retain_terminal, &rejected_table) catch |err| {
-            // Only this call site proves that BEGIN has not been dispatched.
+        break :ordinary routeParticipants(alloc, catalog, tables, &participants, options.retain_terminal, if (worker.owned_prepare) |scope| scope.group else null, &rejected_table) catch |err| {
+            // Route planning has not dispatched BEGIN.
             if (err == error.TopologyChanged and rejected_table.len != 0 and (!options.retain_terminal or options.fresh_retained_id))
                 return .{ .conflict = .{ .table_name = rejected_table, .key = "", .message = "topology changed", .phase = .begin, .retryable = true } };
-            if ((!options.retain_terminal or options.fresh_retained_id) and err == error.CatalogGenerationChanged) return error.PreDispatchCatalogGenerationChanged;
-            if (err == error.CatalogRouteFenceUnsupported or err == error.CatalogRoutingSnapshotTimeout) {
-                if (!options.retain_terminal or options.fresh_retained_id) return error.PreDispatchDecisionAdmissionUnavailable;
-                return error.StorageReadTemporarilyUnavailable;
-            }
-            return err;
+            return preDispatchRoutingError(err, options);
         };
     };
     defer if (admitted) |stamp| alloc.free(stamp.enlisted);
+
+    if (worker.owned_prepare) |scope| {
+        try scope.context.ensureActive();
+        // Require the maintenance root to enlist the shard whose authority
+        // was captured during planning.
+        const root = for (participants.items) |participant| {
+            if (participant.group_id == scope.group and participant.route_fence != null and
+                participant.route_fence.?.table_id == scope.table_id) break participant;
+        } else return error.TopologyChanged;
+        switch (scope.requirement) {
+            .activation => {
+                const page = root.relational_activation orelse return error.TopologyChanged;
+                if (!std.mem.eql(u8, page.routing_key, scope.key)) return error.TopologyChanged;
+            },
+            .retirement => {
+                const page = root.relational_retirement orelse return error.TopologyChanged;
+                if (!std.mem.eql(u8, page.routing_key, scope.key)) return error.TopologyChanged;
+            },
+            .delete => for (root.deletes.items) |key| {
+                if (std.mem.eql(u8, key, scope.key)) break;
+            } else return error.TopologyChanged,
+            // Memory index intents may modify other rows while observing
+            // the control row without changing its version.
+            .compare => for (root.predicates.items) |predicate| {
+                if (std.mem.eql(u8, predicate.key, scope.key)) break;
+            } else return error.TopologyChanged,
+        }
+    }
 
     // Native-local row stores cannot durably own the first-participant
     // decision. They must use the existing metadata ExternalAuthority lane.
@@ -3104,7 +3229,17 @@ fn executeMultiTableCommitOnce(
             .topology_epoch = participant.topology_epoch,
             .intent = participant.intentRequest(),
         };
-        if (try completion_coordinator.commit(alloc, txn_id, begin_timestamp, commit_version, inputs, sync_level, options.retain_terminal, options.completion_context)) |completed| {
+        const completion = completion_coordinator.commit(alloc, txn_id, begin_timestamp, commit_version, inputs, sync_level, options.retain_terminal, options.completion_context) catch |err| switch (err) {
+            // The completion coordinator reports uncertain mutation dispatch
+            // as CommitDecisionUnknown. These errors come from qualifying
+            // participants or reading the decision before it dispatches.
+            error.StorageReadTemporarilyUnavailable, error.ReadUnavailable, error.CatalogRoutingSnapshotTimeout, error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => if (!options.retain_terminal or options.fresh_retained_id)
+                return error.PreDispatchDecisionAdmissionUnavailable
+            else
+                return err,
+            else => return err,
+        };
+        if (completion) |completed| {
             if (options.report_post_commit_failure) {
                 if (completed.propagation_pending) return error.CommitPropagationIncomplete;
                 if (completed.visibility_retry_pending) return error.CommitVisibilityNotSatisfied;
@@ -3151,6 +3286,7 @@ fn executeMultiTableCommitOnce(
     if (participants.items.len > 0) coordinator_begin: {
         const participant = participants.items[0];
         worker.beginGroup(alloc, participant.group_id, participant.table_name, .{
+            .route_fence = participant.route_fence,
             .source_producer = participant.source_producer,
             .txn_id = txn_id,
             .begin_timestamp = begin_timestamp,
@@ -3166,12 +3302,17 @@ fn executeMultiTableCommitOnce(
                 abort_on_error = false;
                 return reason;
             }
+            if (!options.retain_terminal and beginDefinitelyCreatedNoState(err)) {
+                abort_on_error = false;
+                return .{ .conflict = participantUnavailableConflict(participant, .begin) };
+            }
             if (options.retain_terminal and participant.source_producer != .unlabelled and err != error.DecisionConflict) {
                 // An older peer can reject the envelope while still exposing
                 // an unlabelled committed record. Plain status is not origin
                 // evidence. Retry BEGIN until the original class is checked.
                 // An ephemeral ID is fresh, so no older execution can exist.
                 abort_on_error = false;
+                std.log.debug("producer transaction begin outcome unknown group={} err={s}", .{ participant.group_id, @errorName(err) });
                 return error.CommitDecisionUnknown;
             }
             if (options.retain_terminal or err == error.DecisionConflict) {
@@ -3213,10 +3354,6 @@ fn executeMultiTableCommitOnce(
                 // permanent 409 on the next commit attempt.
                 abort_on_error = false;
                 return error.CommitDecisionUnknown;
-            }
-            if (!options.retain_terminal and (err == error.UnknownGroup or err == error.PreDecisionNotProposed)) {
-                abort_on_error = false;
-                return .{ .conflict = participantUnavailableConflict(participant, .begin) };
             }
             // The failed call may have applied before its response failed,
             // so include it in abort delivery. A retained ID may also have
@@ -3582,6 +3719,8 @@ fn executeMultiTableCommitOnce(
 
 const coordinator_resolution_timeout_ns: u64 = 5 * std.time.ns_per_s;
 const coordinator_resolution_retry_ns: u64 = 25 * std.time.ns_per_ms;
+const coordinator_first_probe_ns: u64 = std.time.ns_per_s;
+const coordinator_first_retry_ns: u64 = 2 * std.time.ns_per_s;
 
 /// Resolve an ambiguous coordinator submission without changing transaction
 /// identity. Status is probed after every failed submission; retries are
@@ -3615,13 +3754,29 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
     var attempts: usize = 1;
     var last_resolve_error = initial_resolve_error;
     var last_status_error: ?anyerror = null;
+    // Recovery proves only the durable decision. Re-entering an enrichment
+    // wait here can block on a follower that cannot resolve until we confirm
+    // this commit. Keep all decision fields and fences intact. The caller
+    // reports the original visibility failure even after confirmation.
+    var confirmation = decision;
+    if (isPostCommitVisibilityError(initial_resolve_error) and
+        (decision.sync_level == .enrichments or decision.sync_level == .full_index))
+        confirmation.sync_level = .write;
     while (true) {
+        // A stale leader can consume the entire recovery budget waiting for
+        // a read index. Leave time for one idempotent resolve and a fresh
+        // status read if that resolve also loses its reply. Neither a timeout
+        // nor an enrichment retry is evidence of a durable decision.
+        const probe_deadline = if (attempts == 1)
+            @min(deadline_ns, platform_time.monotonicNs() +| coordinator_first_probe_ns)
+        else
+            deadline_ns;
         const status: ?db_mod.types.TxnStatus = worker.statusGroupWithRequest(
             alloc,
             participant.group_id,
             participant.table_name,
             participant.statusRequest(decision.txn_id),
-            deadline_ns,
+            probe_deadline,
         ) catch |status_err| status_failure: {
             last_status_error = status_err;
             break :status_failure null;
@@ -3645,7 +3800,11 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
         // cancellation cannot prove the first commit was not accepted. This
         // bounded recovery loop has its own deadline and repeats only the
         // exact same idempotent decision.
-        worker.resolveGroupUntil(alloc, participant.group_id, participant.table_name, decision, deadline_ns) catch |retry_err| {
+        const retry_deadline = if (attempts == 2)
+            @min(deadline_ns, platform_time.monotonicNs() +| coordinator_first_retry_ns)
+        else
+            deadline_ns;
+        worker.resolveGroupUntil(alloc, participant.group_id, participant.table_name, confirmation, retry_deadline) catch |retry_err| {
             last_resolve_error = retry_err;
             const now_ns = platform_time.monotonicNs();
             if (now_ns < deadline_ns) sleepNs(@min(coordinator_resolution_retry_ns, deadline_ns - now_ns));
@@ -3778,6 +3937,7 @@ const BeginFanoutTask = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         worker.beginGroup(arena.allocator(), participant.group_id, participant.table_name, .{
+            .route_fence = participant.route_fence,
             .source_producer = participant.source_producer,
             .txn_id = txn_id,
             .begin_timestamp = begin_timestamp,
@@ -3929,6 +4089,37 @@ fn runPrepareFanout(
     }
 }
 
+/// Only followers of an established decision reach this path. A hidden
+/// restore participant is outside ordinary serving routes. Redeliver the
+/// identical decision while the plan's scoped router is still attached.
+/// Never retry a prepare or infer success from an ambiguous response.
+fn deliverFollowerDecision(worker: anytype, alloc: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !void {
+    const scoped = req.restore_staging_scope != null and req.restore_staging_plan_id != null;
+    var retries: usize = 0;
+    while (true) {
+        worker.resolveGroupWithCancellation(alloc, group, table, req, cancellation) catch |err| {
+            if (!scoped) return err;
+            // A cancelled validation slice can leave a committed coordinator
+            // and a prepared hidden participant. The next activation page
+            // cannot acquire that intent, even under a fresh attempt. Use
+            // the same bounded recovery transport as decision confirmation
+            // while the private plan is still attached. Never acknowledge
+            // an unsuccessful delivery or retry a decision conflict.
+            if (err == error.Cancelled or err == error.Canceled) {
+                return worker.resolveGroupUntil(alloc, group, table, req, platform_time.monotonicNs() +| coordinator_resolution_timeout_ns);
+            }
+            if (retries == 2 or cancellation.isCancelled()) return err;
+            switch (err) {
+                error.UnexpectedHttpStatus, error.RaftBatchWriteOutcomeUnknown, error.StorageReadTemporarilyUnavailable, error.RestoreStagingProgressChanged, error.GroupLeaderUnavailable, error.ConnectionResetByPeer, error.ConnectionClosed, error.ConnectionRefused, error.Timeout => {},
+                else => return err,
+            }
+            retries += 1;
+            continue;
+        };
+        return;
+    }
+}
+
 const ResolveFollowerFanoutTask = struct {
     fn run(
         worker: ParticipantWorker,
@@ -3944,7 +4135,7 @@ const ResolveFollowerFanoutTask = struct {
     ) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        worker.resolveGroupWithCancellation(arena.allocator(), participant.group_id, participant.table_name, .{
+        deliverFollowerDecision(worker, arena.allocator(), participant.group_id, participant.table_name, .{
             .restore_staging_scope = participant.restore_staging_scope,
             .restore_staging_plan_id = participant.restore_staging_plan_id,
             .txn_id = txn_id,
@@ -4247,7 +4438,36 @@ fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity,
     }
 }
 
-fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, participants: *std.ArrayListUnmanaged(ParticipantTxn), retain_terminal: bool, failure: ?*[]const u8) !?RoutingIdentity {
+pub fn preDispatchRoutingError(err: anyerror, options: ExecuteOptions) anyerror {
+    // A resumed stable ID may already have a decision despite this attempt
+    // stopping before dispatch.
+    const fresh = !options.retain_terminal or options.fresh_retained_id;
+    return write_outcome.preDispatchRoutingError(err, fresh);
+}
+
+fn routeSpecialParticipants(
+    alloc: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    tables: []const TableCommitRequest,
+    participants: *std.ArrayListUnmanaged(ParticipantTxn),
+) !RoutingIdentity {
+    participants.* = try buildParticipantTxns(alloc, catalog, tables, false);
+    const authority = table_catalog.decisionCatalog(catalog);
+    const budget = transactionRoutingBudget(authority);
+    var snapshot = try catalog.adminSnapshotWithBudget(catalog.budget(catalog.deadlineFrom(budget)));
+    defer catalog.freeAdminSnapshot(&snapshot);
+    const identity: RoutingIdentity = .{ .group_id = snapshot.status.metadata_group_id, .incarnation = snapshot.status.metadata_incarnation };
+    for (participants.items) |*participant| {
+        if (participant.route_fence) |fence| {
+            if (fence.metadata_group_id != identity.group_id or !std.meta.eql(fence.metadata_incarnation, identity.incarnation)) return error.CatalogGenerationChanged;
+        }
+        participant.decision_epoch = table_catalog.decisionEpochForAuthority(identity.group_id, identity.incarnation, participant.topology_epoch);
+    }
+    try validateParticipantEpochs(alloc, catalog, participants.items, identity, null);
+    return identity;
+}
+
+fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, participants: *std.ArrayListUnmanaged(ParticipantTxn), retain_terminal: bool, owned_group: ?u64, failure: ?*[]const u8) !?RoutingIdentity {
     if (tables.len == 0) return null;
     const producer = try @import("antfly_local_sources").api_distributed_txn_contract.transactionProducer(tables);
     for (tables) |table| if (table.source_admission != null) return error.UnsupportedOperation;
@@ -4440,6 +4660,18 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
         }
         for (groups.values()) |index| {
             const participant = &participants.items[index];
+            if (participant.group_id == owned_group and participant.route_fence == null) {
+                if (generation) |selected| {
+                    const fence = try table_catalog.generationDecisionRoute(selected, table.table_name, participant.group_id, budget);
+                    if (fence.topology_epoch != topology_epoch) return error.TopologyChanged;
+                    participant.route_fence = fence;
+                } else {
+                    const range = for (routes.ranges) |range| {
+                        if (range.group_id == participant.group_id) break range;
+                    } else return error.TopologyChanged;
+                    try bindParticipantRoute(participant, identity, topology_epoch, range, true);
+                }
+            }
             participant.decision_epoch = decision_epoch;
             participant.source_producer = producer;
             participant.row_policy_principal_proof = table.row_policy_principal_proof;
@@ -4686,12 +4918,13 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
     if (req.req.completion_ordinary_producer and req.req.completion_legacy_producer) return error.InvalidTxnRequest;
     const producer: TransactionProducer = if (req.req.completion_ordinary_producer) .ordinary else if (req.req.completion_legacy_producer) .legacy_cdc else .unlabelled;
     if (producer != .unlabelled and (req.req.external_decision_owner != null or req.req.publication_capture != null or
-        req.req.document_revision_handoff != null or req.req.trigger_receipts.len != 0)) return error.InvalidTxnRequest;
+        req.req.document_revision_handoff != null)) return error.InvalidTxnRequest;
     if (req.req.publication_capture != null) {
         try requirePublicationPrepare(alloc, req);
         return encodeWrappedNativePrepare(alloc, req, "publication-prepare-v1");
     }
     if (req.req.document_revision_handoff != null) return encodeDocumentRevisionPrepare(alloc, req);
+    // The signed native payload carries its own validated producer marker.
     if (req.req.trigger_receipts.len != 0) return encodeTriggerPrepare(alloc, req);
     if (req.req.graph_preparation != null) return error.InvalidTxnRequest;
     try validateRestorePlan(req.req.restore_staging_scope, req.req.restore_staging_plan_id);
@@ -5129,7 +5362,7 @@ fn requirePublicationPrepare(a: std.mem.Allocator, req: TxnPrepareRequest) !void
     const owner = req.req.external_decision_owner orelse return error.InvalidTxnRequest;
     try route.validate();
     try demand.validate(a);
-    if (!owner.eql(demand.owner) or route.route.execution != .raft or route.native_participant != null or
+    if (!owner.eql(demand.owner) or route.route.execution != .replicated or route.native_participant != null or
         route.metadata_group_id != demand.reference.realm.group_id or
         !std.mem.eql(u8, &(route.metadata_incarnation orelse return error.InvalidTxnRequest), &demand.reference.realm.incarnation) or
         route.route.group_id != demand.owner_group_id or route.table_id != demand.roster.relation.physical_table_id or
@@ -6242,14 +6475,14 @@ const AbortFollowerFanoutTask = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         slot.reset();
-        if (resolve) worker.resolveGroup(arena.allocator(), participant.group_id, participant.table_name, .{
+        if (resolve) deliverFollowerDecision(worker, arena.allocator(), participant.group_id, participant.table_name, .{
             .restore_staging_scope = participant.restore_staging_scope,
             .restore_staging_plan_id = participant.restore_staging_plan_id,
             .txn_id = txn_id,
             .status = .aborted,
             .commit_version = timestamp,
             .sync_level = .write,
-        }) catch |err| {
+        }, .none) catch |err| {
             if (!allow_missing_state or err != error.TxnNotFound) {
                 slot.err = err;
                 return;
@@ -7590,7 +7823,7 @@ fn consumerTests() type {
                 }
             };
 
-            const LegacyDeadlineWrites = struct {
+            const LegacyWrites = struct {
                 fn source() table_writes.TableWriteSource {
                     return .{ .ptr = undefined, .vtable = &.{
                         .batch = batch,
@@ -7604,11 +7837,11 @@ fn consumerTests() type {
                 }
 
                 fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: u64, _: bool, _: []const []const u8) anyerror!?void {
-                    return error.DeadlineExceeded;
+                    return error.TestUnexpectedLegacyDispatch;
                 }
 
                 fn prepare(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: db_mod.types.TransactionIntentRequest) anyerror!?void {
-                    return error.DeadlineExceeded;
+                    return error.TestUnexpectedLegacyDispatch;
                 }
             };
 
@@ -7665,23 +7898,22 @@ fn consumerTests() type {
             }));
             try std.testing.expectEqual(@as(usize, 0), ambiguous_context_prepare_executor.calls);
 
-            // The local deadline cannot be dropped to call a legacy writer.
-            var legacy_deadline_begin_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
-            var legacy_deadline_begin_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyDeadlineWrites.source(), legacy_deadline_begin_executor.iface());
-            try std.testing.expectError(error.UnsupportedOperation, legacy_deadline_begin_worker.worker().beginGroup(std.testing.allocator, 7, "docs", .{
+            var legacy_begin_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
+            var legacy_begin_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyWrites.source(), legacy_begin_executor.iface());
+            try std.testing.expectError(error.UnsupportedOperation, legacy_begin_worker.worker().beginGroup(std.testing.allocator, 7, "docs", .{
                 .txn_id = txn_id,
                 .begin_timestamp = 42,
                 .participants = &.{"table2:docs:group:7"},
             }));
-            try std.testing.expectEqual(@as(usize, 0), legacy_deadline_begin_executor.calls);
+            try std.testing.expectEqual(@as(usize, 0), legacy_begin_executor.calls);
 
-            var legacy_deadline_prepare_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
-            var legacy_deadline_prepare_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyDeadlineWrites.source(), legacy_deadline_prepare_executor.iface());
-            try std.testing.expectError(error.UnsupportedOperation, legacy_deadline_prepare_worker.worker().prepareGroup(std.testing.allocator, 7, "docs", .{
+            var legacy_prepare_executor = FakeExecutor{ .first_outcome = null, .first_expected_node_id = 2 };
+            var legacy_prepare_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), LocalMissRouter.iface(), LegacyWrites.source(), legacy_prepare_executor.iface());
+            try std.testing.expectError(error.UnsupportedOperation, legacy_prepare_worker.worker().prepareGroup(std.testing.allocator, 7, "docs", .{
                 .txn_id = txn_id,
                 .req = .{ .writes = &.{.{ .key = "doc:1", .value = "{}" }} },
             }));
-            try std.testing.expectEqual(@as(usize, 0), legacy_deadline_prepare_executor.calls);
+            try std.testing.expectEqual(@as(usize, 0), legacy_prepare_executor.calls);
 
             var expired_executor = FakeExecutor{};
             var expired_worker = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, expired_executor.iface());
@@ -7707,6 +7939,9 @@ fn consumerTests() type {
             const Recorder = struct {
                 resolve_calls: usize = 0,
                 status_calls: usize = 0,
+                probe_deadline: u64 = 0,
+                retry_deadline: u64 = 0,
+                lose_retry: bool = false,
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{ .ptr = self, .vtable = &.{
@@ -7728,18 +7963,25 @@ fn consumerTests() type {
                     try std.testing.expectEqual(@as(u64, 0), req.topology_epoch);
                     try std.testing.expectEqual(@as(u64, 10_001), req.commit_version);
                     try std.testing.expectEqual(db_mod.types.SyncLevel.write, req.sync_level);
+                    try std.testing.expectEqualDeep(try parseTxnIdHex("00112233445566778899aabbccddeeff"), req.txn_id);
+                    if (self.lose_retry) return error.RaftBatchWriteOutcomeUnknown;
                 }
                 fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.status_calls += 1;
+                    if (self.status_calls == 2) return .committed;
                     return error.InjectedStatusFailure;
                 }
                 fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
                     try ensureDecisionRecoveryDeadline(deadline_ns);
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.retry_deadline = deadline_ns;
                     return try resolve(ptr, alloc, group_id, table_name, req);
                 }
                 fn statusUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: db_mod.types.TxnId, deadline_ns: u64) !db_mod.types.TxnStatus {
                     try ensureDecisionRecoveryDeadline(deadline_ns);
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.status_calls == 0) self.probe_deadline = deadline_ns;
                     return try status(ptr, alloc, group_id, table_name, txn_id);
                 }
             };
@@ -7756,6 +7998,22 @@ fn consumerTests() type {
             try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status);
             try std.testing.expectEqual(@as(usize, 1), recorder.status_calls);
             try std.testing.expectEqual(@as(usize, 1), recorder.resolve_calls);
+
+            recorder = .{ .lose_retry = true };
+            const deadline = platform_time.monotonicNs() + coordinator_resolution_timeout_ns;
+            const confirmed = try resolveCoordinatorDecisionAfterFailureUntil(
+                std.testing.allocator,
+                recorder.worker(),
+                .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 9 },
+                .{ .txn_id = txn_id, .commit_version = 10_001, .status = .committed, .topology_epoch = 0, .sync_level = .enrichments },
+                error.EnrichmentRetryInProgress,
+                deadline,
+            );
+            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, confirmed);
+            try std.testing.expectEqual(@as(usize, 2), recorder.status_calls);
+            try std.testing.expectEqual(@as(usize, 1), recorder.resolve_calls);
+            try std.testing.expect(recorder.probe_deadline < recorder.retry_deadline);
+            try std.testing.expect(recorder.retry_deadline < deadline);
         }
 
         test "distributed txn bounds unresolved coordinator decision retries" {
@@ -7906,6 +8164,65 @@ fn consumerTests() type {
                 ),
             );
             try std.testing.expectEqual(@as(usize, 1), local_probe.calls);
+        }
+
+        test "distributed txn scoped follower redelivery preserves the exact decision and bounds failure" {
+            const Fixture = struct {
+                expected: TxnResolveRequest,
+                calls: usize = 0,
+                failure: anyerror = error.UnexpectedHttpStatus,
+                recovery_failure: ?anyerror = null,
+                fn resolveGroupWithCancellation(self: *@This(), _: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, _: db_mod.types.CancellationToken) !void {
+                    try std.testing.expectEqual(@as(u64, 42), group);
+                    try std.testing.expectEqualStrings("hidden", table);
+                    try std.testing.expectEqualDeep(self.expected, req);
+                    self.calls += 1;
+                    if (self.calls != 2 or self.failure != error.UnexpectedHttpStatus) return self.failure;
+                }
+                fn resolveGroupUntil(self: *@This(), _: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                    const now = platform_time.monotonicNs();
+                    try std.testing.expect(deadline_ns > now and deadline_ns - now <= coordinator_resolution_timeout_ns);
+                    try std.testing.expectEqual(@as(u64, 42), group);
+                    try std.testing.expectEqualStrings("hidden", table);
+                    try std.testing.expectEqualDeep(self.expected, req);
+                    self.calls += 1;
+                    if (self.recovery_failure) |err| return err;
+                }
+                fn deliver(self: *@This()) !void {
+                    self.calls = 0;
+                    return deliverFollowerDecision(self, std.testing.allocator, 42, "hidden", self.expected, .none);
+                }
+            };
+            var fixture: Fixture = .{ .expected = .{ .txn_id = @splat(1), .commit_version = 17, .status = .committed, .sync_level = .write, .restore_staging_scope = @splat(2), .restore_staging_plan_id = @splat(3) } };
+            for ([_]db_mod.types.TxnStatus{ .committed, .aborted }) |status| {
+                fixture.expected.status = status;
+                try fixture.deliver();
+                try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+            }
+            fixture.failure = error.DecisionConflict;
+            try std.testing.expectError(error.DecisionConflict, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+            fixture.failure = error.ConnectionResetByPeer;
+            try std.testing.expectError(error.ConnectionResetByPeer, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+            for ([_]db_mod.types.TxnStatus{ .committed, .aborted }) |status| {
+                fixture.expected.status = status;
+                fixture.failure = error.Cancelled;
+                fixture.recovery_failure = null;
+                try fixture.deliver();
+                try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+                fixture.failure = error.Canceled;
+                fixture.recovery_failure = error.CommitDecisionUnknown;
+                try std.testing.expectError(error.CommitDecisionUnknown, fixture.deliver());
+                try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+            }
+            fixture.expected.restore_staging_scope = null;
+            fixture.expected.restore_staging_plan_id = null;
+            try std.testing.expectError(error.Canceled, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+            fixture.failure = error.ConnectionResetByPeer;
+            try std.testing.expectError(error.ConnectionResetByPeer, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 1), fixture.calls);
         }
 
         test "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery" {
@@ -8419,6 +8736,8 @@ fn consumerTests() type {
                     .{ .group_id = 7002, .table_id = 7, .start_key = "doc:n", .end_key = null },
                     .{ .group_id = 8001, .table_id = 8, .start_key = "", .end_key = null },
                 };
+                var initial_snapshot_failure: ?anyerror = null;
+
                 fn iface() table_catalog.CatalogSource {
                     return .{
                         .ptr = undefined,
@@ -8431,6 +8750,7 @@ fn consumerTests() type {
 
                 fn adminSnapshot(_: *anyopaque) !@import("../metadata/api.zig").AdminSnapshot {
                     snapshots += 1;
+                    if (initial_snapshot_failure) |err| return err;
                     const metadata_table_manager = @import("../metadata/table_manager.zig");
                     const raft_reconciler = @import("../raft/reconciler.zig");
                     const metadata_transition_state = @import("../metadata/transition_state.zig");
@@ -8456,6 +8776,7 @@ fn consumerTests() type {
                 topology_changed_begin: bool = false,
                 topology_changed_follower: bool = false,
                 move_range_on_prepare: bool = false,
+                labelled_begin_failure: ?anyerror = null,
                 status_calls: usize = 0,
                 begins: std.ArrayListUnmanaged(u64) = .empty,
                 prepares: std.ArrayListUnmanaged(u64) = .empty,
@@ -8483,7 +8804,7 @@ fn consumerTests() type {
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{
-                        .supports_transaction_producers = self.ambiguous_labelled_begin or self.topology_changed_begin or self.topology_changed_follower or self.move_range_on_prepare,
+                        .supports_transaction_producers = self.ambiguous_labelled_begin or self.topology_changed_begin or self.topology_changed_follower or self.move_range_on_prepare or self.labelled_begin_failure != null,
                         .ptr = self,
                         .vtable = &.{
                             .begin_group = begin,
@@ -8502,6 +8823,7 @@ fn consumerTests() type {
                     if (self.topology_changed_begin) return error.TopologyChanged;
                     // The coordinator admits BEGIN; the follower's range moved.
                     if (self.topology_changed_follower and self.begins.items.len != 0) return error.TopologyChanged;
+                    if (self.labelled_begin_failure) |err| return err;
                     try std.testing.expectEqual(@as(usize, if (self.includes_audit) 3 else 2), req.participants.len);
                     if (self.includes_audit) {
                         try std.testing.expectEqualStrings("table2:00000004:docs:7002", req.participants[0]);
@@ -8572,7 +8894,7 @@ fn consumerTests() type {
                 fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.status_calls += 1;
-                    return if (self.reject_origin or self.ambiguous_labelled_begin) .committed else .pending;
+                    return if (self.reject_origin or self.labelled_begin_failure != null) .committed else .pending;
                 }
 
                 fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, _: []const u8, req: TxnAcknowledgeRequest) !void {
@@ -8609,7 +8931,7 @@ fn consumerTests() type {
                     try std.testing.expectEqual(producer == .legacy_cdc, intent.completion_legacy_producer);
                 }
                 {
-                    var ambiguous: Recorder = .{ .ambiguous_labelled_begin = true };
+                    var ambiguous: Recorder = .{ .labelled_begin_failure = error.UnexpectedHttpStatus };
                     defer ambiguous.deinit(a);
                     try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), ambiguous.worker(), @splat(28), 10, 11, &labelled, .write, null, .{ .retain_terminal = true }));
                     try std.testing.expectEqual(@as(usize, 0), ambiguous.status_calls);
@@ -8661,6 +8983,16 @@ fn consumerTests() type {
                     try std.testing.expect(outcome == .conflict);
                     try std.testing.expectEqual(@as(?ParticipantPhase, .prepare), outcome.conflict.phase);
                     try std.testing.expect(outcome.conflict.retryable);
+                }
+                {
+                    var unproposed: Recorder = .{ .labelled_begin_failure = error.PreDecisionNotProposed };
+                    defer unproposed.deinit(a);
+                    const conflict = try executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), unproposed.worker(), @splat(28), 10, 11, &labelled, .write, null, .{});
+                    try std.testing.expectEqual(.conflict, std.meta.activeTag(conflict));
+                    try std.testing.expectEqual(.begin, conflict.conflict.phase.?);
+                    try std.testing.expectEqual(@as(usize, 0), unproposed.status_calls);
+                    try std.testing.expectEqual(@as(usize, 0), unproposed.prepares.items.len);
+                    try std.testing.expectEqual(@as(usize, 0), unproposed.resolves.items.len);
                 }
                 var untouched = Recorder{};
                 defer untouched.deinit(a);
@@ -8870,12 +9202,82 @@ fn consumerTests() type {
                 const stamp = try routeParticipants(arena.allocator(), compact_source, &.{
                     .{ .table_name = "docs", .bound_catalog_incarnation = @splat(0x11), .writes = &.{.{ .key = "a", .value = "{}" }} },
                     .{ .table_name = "audit", .writes = &.{.{ .key = "b", .value = "{}" }} },
-                }, &enlisted_participants, true, null);
+                }, &enlisted_participants, true, null, null);
                 for (enlisted_participants.items) |participant| try std.testing.expectEqual(participant.group_id, participant.route_fence.?.route.group_id);
                 try validateParticipantEpochs(arena.allocator(), compact_source, enlisted_participants.items, stamp, null);
                 try std.testing.expectEqual(@as(usize, 2), compact.checks);
                 try std.testing.expectEqual(before_compact + @as(usize, if (supports_batch) 0 else 2), FakeCatalog.snapshots);
             }
+            {
+                const Owner = struct {
+                    calls: usize = 0,
+                    compare: bool = false,
+                    fn prepare(raw: *anyopaque, _: std.mem.Allocator, authority: @import("internal_group_operations.zig").RoutedBatchAuthority, group: u64, _: []const u8, batch: db_mod.types.BatchRequest, forward: @import("internal_batch_forwarding.zig").Context, _: @import("antfly_local_sources").api_operation.RequestContext) !?void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        self.calls += 1;
+                        try std.testing.expectEqual(@as(u64, 7001), group);
+                        try std.testing.expectEqual(@as(u64, 7), authority.catalog.table_id);
+                        if (self.compare) {
+                            try std.testing.expectEqual(@as(usize, 0), batch.writes.len);
+                            try std.testing.expectEqual(@as(usize, 0), batch.deletes.len);
+                        } else try std.testing.expectEqualStrings("doc:a", batch.deletes[0]);
+                        try std.testing.expectEqual(@as(u64, 1), batch.predicates[0].expected_version);
+                        try std.testing.expectEqual(@as(u8, 0), forward.forwards_remaining);
+                        return error.GroupLeaderUnavailable;
+                    }
+                };
+                var owner_writer: Owner = .{};
+                var owned_worker = Recorder{};
+                defer owned_worker.deinit(std.testing.allocator);
+                var worker = owned_worker.worker();
+                var scope: OwnedPrepare = .{ .group = 7001, .table_id = 7, .key = "doc:a", .writer = .{ .ptr = &owner_writer, .write_fn = Owner.prepare }, .context = .{} };
+                worker.owned_prepare = &scope;
+                const expiry = [_]TableCommitRequest{
+                    .{ .table_name = "docs", .deletes = &.{"doc:a"}, .predicates = &.{.{ .key = "doc:a", .expected_version = 1 }} },
+                    .{ .table_name = "audit", .deletes = &.{"child"} },
+                };
+                compact.supports_batch = true;
+                compact.checks = 0;
+                scope.group = 7002;
+                try std.testing.expectError(error.TopologyChanged, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(35), 10, 11, &expiry, .write, null, .{}));
+                try std.testing.expectEqual(@as(usize, 0), owned_worker.begins.items.len);
+                scope.group = 7001;
+                compact.checks = 0;
+                try std.testing.expectError(error.GroupLeaderUnavailable, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(36), 10, 11, &expiry, .write, null, .{}));
+                try std.testing.expectEqual(@as(usize, 1), owner_writer.calls);
+                try std.testing.expectEqual(@as(usize, 2), owned_worker.resolves.items.len);
+                for (owned_worker.resolves.items) |decision| try std.testing.expectEqual(.aborted, decision.status);
+                compact.checks = 0;
+                scope.requirement = .compare;
+                const begins = owned_worker.begins.items.len;
+                const unfenced = [_]TableCommitRequest{
+                    .{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} },
+                    .{ .table_name = "audit", .deletes = &.{"child"} },
+                };
+                try std.testing.expectError(error.TopologyChanged, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(37), 10, 11, &unfenced, .write, null, .{}));
+                try std.testing.expectEqual(begins, owned_worker.begins.items.len);
+
+                compact.checks = 0;
+                // A control predicate or row write on the same shard cannot
+                // stand in for the captured maintenance page.
+                inline for (.{ .activation, .retirement }) |kind| {
+                    scope.requirement = kind;
+                    compact.checks = 0;
+                    try std.testing.expectError(error.TopologyChanged, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(39), 10, 11, &expiry, .write, null, .{}));
+                    try std.testing.expectEqual(begins, owned_worker.begins.items.len);
+                }
+                compact.checks = 0;
+                scope.requirement = .compare;
+                owner_writer.compare = true;
+                const fenced = [_]TableCommitRequest{
+                    .{ .table_name = "docs", .predicates = &.{.{ .key = "doc:a", .expected_version = 1 }} },
+                    .{ .table_name = "audit", .deletes = &.{"child"} },
+                };
+                try std.testing.expectError(error.GroupLeaderUnavailable, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(38), 10, 11, &fenced, .write, null, .{}));
+                try std.testing.expectEqual(@as(usize, 2), owner_writer.calls);
+                for (owned_worker.resolves.items) |decision| try std.testing.expectEqual(.aborted, decision.status);
+            }
+            compact.supports_batch = false;
             compact.supports_single = false;
             const begins_before_probe = recorder.begins.items.len;
             try std.testing.expectError(error.PreDispatchDecisionAdmissionUnavailable, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(2), 40_000, 40_001, &.{.{ .table_name = "docs", .writes = &.{.{ .key = "a", .value = "{}" }} }}, .write, null, .{ .retain_terminal = true, .fresh_retained_id = true }));
@@ -8893,7 +9295,7 @@ fn consumerTests() type {
                 _ = try routeParticipants(std.testing.allocator, FakeCatalog.iface(), &.{
                     .{ .table_name = "docs", .commit_requires = .direct_enrichments },
                     .{ .table_name = "docs", .commit_requires = .none, .writes = &.{.{ .key = "doc:z", .value = "{}" }} },
-                }, &participants, false, null);
+                }, &participants, false, null, null);
                 try std.testing.expectEqual(@as(usize, 1), participants.items.len);
                 try std.testing.expectEqual(@as(u64, 7002), participants.items[0].group_id);
                 try std.testing.expectEqual(db_mod.types.CommitRequires.direct_enrichments, participants.items[0].commit_requires.?);
@@ -8908,7 +9310,7 @@ fn consumerTests() type {
                     .{ .table_name = "docs", .commit_requires = .direct_enrichments },
                     .{ .table_name = "audit", .writes = &.{.{ .key = "log", .value = "{}" }} },
                     .{ .table_name = "docs", .writes = &.{.{ .key = "doc:z", .value = "{}" }} },
-                }, &participants, true, null);
+                }, &participants, true, null, null);
                 try std.testing.expectEqual(@as(usize, 3), participants.items.len);
                 try std.testing.expectEqual(@as(u64, 7001), participants.items[0].group_id);
                 try std.testing.expectEqual(@as(u64, 7002), participants.items[2].group_id);
@@ -8961,15 +9363,41 @@ fn consumerTests() type {
                     try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, recorder.resolves.items[recorder.resolves.items.len - 1].status);
                 }
             }
-            // Expiring the initial routing budget cannot dispatch BEGIN.
+            // Initial route admission failures cannot dispatch BEGIN.
             const before_timeout = recorder.begins.items.len;
             for ([_]bool{ true, false }) |fresh| {
-                compact.checks = 0;
-                compact.initial_failure = error.CatalogRoutingSnapshotTimeout;
-                const timed_out = executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(9), 70_000, 70_001, &recheck_tables, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
-                try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable, timed_out);
+                for ([_]anyerror{ error.CatalogRoutingSnapshotTimeout, error.StorageReadTemporarilyUnavailable }) |failure| {
+                    compact.checks = 0;
+                    compact.initial_failure = failure;
+                    const unavailable = executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(9), 70_000, 70_001, &recheck_tables, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
+                    try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable, unavailable);
+                }
+            }
+            for ([_]anyerror{ error.Timeout, error.DeadlineExceeded }) |failure| {
+                for ([_]bool{ true, false }) |fresh| {
+                    compact.checks = 0;
+                    compact.initial_failure = failure;
+                    const unavailable = executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, recorder.worker(), @splat(9), 70_000, 70_001, &recheck_tables, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
+                    try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else failure, unavailable);
+                }
             }
             try std.testing.expectEqual(before_timeout, recorder.begins.items.len);
+            {
+                defer FakeCatalog.initial_snapshot_failure = null;
+                const special: []const TableCommitRequest = &.{.{
+                    .table_name = "docs",
+                    .restore_staging_scope = @splat(4),
+                    .writes = &.{.{ .key = "doc:a", .value = "{}" }},
+                }};
+                for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable, error.MetadataSnapshotHeadMismatch }) |failure| {
+                    FakeCatalog.initial_snapshot_failure = failure;
+                    for ([_]bool{ true, false }) |fresh| {
+                        const unavailable = executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), recorder.worker(), @splat(10), 70_000, 70_001, special, .write, null, .{ .retain_terminal = true, .fresh_retained_id = fresh });
+                        try std.testing.expectError(if (fresh) error.PreDispatchDecisionAdmissionUnavailable else error.StorageReadTemporarilyUnavailable, unavailable);
+                    }
+                }
+                try std.testing.expectEqual(before_timeout, recorder.begins.items.len);
+            }
             compact.initial_failure = null;
             compact.checks = 0;
             compact.recheck_failure = null;
@@ -9781,6 +10209,7 @@ fn consumerTests() type {
                 acknowledgement_calls: usize = 0,
                 coordinator_resolve_calls: usize = 0,
                 coordinator_retry_sync_level: ?db_mod.types.SyncLevel = null,
+                follower_sync_level: ?db_mod.types.SyncLevel = null,
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{ .ptr = self, .vtable = &.{
@@ -9805,7 +10234,8 @@ fn consumerTests() type {
                     if (group_id == 7001) {
                         self.coordinator_resolve_calls += 1;
                         if (self.retry_ambiguous_coordinator) {
-                            if (self.coordinator_resolve_calls == 1) return error.InjectedPostCommitAckFailure;
+                            if (self.coordinator_resolve_calls == 1)
+                                return self.post_commit_policy_failure orelse error.InjectedPostCommitAckFailure;
                             self.coordinator_retry_sync_level = req.sync_level;
                             self.first_committed = true;
                             return;
@@ -9815,6 +10245,7 @@ fn consumerTests() type {
                         if (self.worker_failure) return error.EnrichmentWorkerFailed;
                         return error.InjectedPostCommitAckFailure;
                     }
+                    self.follower_sync_level = req.sync_level;
                     if (self.second_conflict) return error.DecisionConflict;
                     if (self.follower_retry_pending) return error.EnrichmentRetryInProgress;
                     if (self.follower_transported_visibility_pending) return error.CommitVisibilityNotSatisfied;
@@ -10070,6 +10501,28 @@ fn consumerTests() type {
             try std.testing.expect(ambiguous == .committed);
             try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, .write), recorder.coordinator_retry_sync_level);
             try std.testing.expectEqual(@as(usize, 0), recorder.abort_calls);
+
+            for ([_]db_mod.types.SyncLevel{ .enrichments, .full_index }) |level| {
+                recorder = .{ .retry_ambiguous_coordinator = true, .post_commit_policy_failure = error.EnrichmentRetryInProgress };
+                const deferred = try executeMultiTableCommitWithOptions(
+                    std.testing.allocator,
+                    FakeCatalog.iface(),
+                    recorder.worker(),
+                    ambiguous_txn_id,
+                    40_000,
+                    40_001,
+                    &.{.{ .table_name = "docs", .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } } }},
+                    level,
+                    null,
+                    .{ .report_post_commit_failure = false },
+                );
+                try std.testing.expect(deferred == .committed);
+                try std.testing.expect(deferred.committed.visibility_retry_pending);
+                try std.testing.expect(deferred.committed.visibility_pending);
+                try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, .write), recorder.coordinator_retry_sync_level);
+                try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, level), recorder.follower_sync_level);
+                try std.testing.expectEqual(@as(usize, 0), recorder.abort_calls);
+            }
         }
 
         test "distributed txn coordinator surfaces resolve decision conflicts deterministically" {
@@ -10964,14 +11417,14 @@ fn qualifyNativeParticipantCapture(atomic: bool) !void {
         tables[0].relational_integrity_generation_set = @splat(6);
         tables[0].predicates = &.{.{ .key = "key", .expected_version = 7 }};
         var effects: Effects = .{};
-        const result = (try executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .none)).?;
+        const result = (try executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .{})).?;
         try std.testing.expect(result == .committed);
         try std.testing.expectEqual(@as(usize, 1), result.committed.participant_count);
         effects.failure = error.UniqueConstraintViolation;
-        try std.testing.expectError(error.UniqueConstraintViolation, executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .none));
+        try std.testing.expectError(error.UniqueConstraintViolation, executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .{}));
         try std.testing.expectEqual(@as(usize, 2), effects.calls);
         effects.failure = error.EnrichmentWorkerFailed;
-        const pending = (try executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .none)).?;
+        const pending = (try executeNativeAtomicBatch(a, catalog.source(), .{ .ptr = &effects, .apply = Effects.apply }, &tables, 71, .write, .{})).?;
         try std.testing.expect(pending.committed.visibility_repair_required and pending.committed.visibility_pending);
     }
     catalog.tables[0].sql_persistence.?.data_generation += 1;
@@ -10981,7 +11434,7 @@ fn qualifyNativeParticipantCapture(atomic: bool) !void {
     tables[0].sql_persistence = null;
     var logged = try ExternalPreparation.init(a, catalog.source(), &tables);
     defer logged.deinit(a);
-    try std.testing.expect(logged.manifest[0].route.route.execution == .raft);
+    try std.testing.expect(logged.manifest[0].route.route.execution == .replicated);
 }
 
 test "SQL relation lifetime lock refresh preserves exact row trigger authority and fresh owner signer with independent command digests" {
@@ -11098,7 +11551,7 @@ test "SQL relation lifetime lock refresh preserves exact row trigger authority a
     try std.testing.expectError(error.SqlTriggerContextRequired, preparation.attachLocks(a, spec, admission));
 }
 
-test "SQL relation lifetime local participant seals trigger effects before actual native prepare encoding" {
+test "distributed txn SQL relation lifetime local participant seals trigger effects before actual native prepare encoding" {
     var region = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer region.deinit();
     const a = region.allocator();
@@ -11141,6 +11594,18 @@ test "SQL relation lifetime local participant seals trigger effects before actua
     missing.route_fence.?.admission_trigger_minter = null;
     try std.testing.expectError(error.SqlTriggerContextRequired, worker.worker().prepareGroup(a, 11, "docs", missing));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+
+    var ordinary = request;
+    ordinary.req.completion_ordinary_producer = true;
+    const sealed = try sealTriggerPrepare(a, 11, ordinary);
+    defer sealed.deinit(a);
+    const bytes = try encodeTxnPrepareRequest(a, sealed.request);
+    defer a.free(bytes);
+    var received = try parseTxnPrepareRequest(a, bytes);
+    defer freeTxnPrepareRequest(a, &received);
+    try std.testing.expect(received.req.completion_ordinary_producer);
+    try std.testing.expect(!received.req.completion_legacy_producer);
+    try local.sql_catalog.trigger_native_admission.verify(a, fixture.view, received.req.asBatch(received.txn_id, received.topology_epoch), "actual-local-user-key", "local-issuer", @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), false);
 }
 
 test "SQL native graph fanout keeps the witness with each row or graph receipt and preserves read guards" {

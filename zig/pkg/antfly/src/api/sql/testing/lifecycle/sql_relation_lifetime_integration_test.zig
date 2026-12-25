@@ -363,8 +363,22 @@ const Campaign = struct {
         try self.command(ctx, "ROLLBACK");
         try self.rows(ctx, "SELECT id,status FROM usage_session_records", &.{&.{ first_id, "session" }}, &.{ 2950, 25 });
         try self.rows(ctx, "SELECT payload->>'native' AS marker FROM usage_ingest_records", &.{&.{"preserved"}}, &.{25});
+        try verifyMetadataCheckpoint(ctx);
     }
+
+    // A cold reopen can use the local WAL without ever asking for a snapshot.
+    // Exercise the shared metadata checkpoint validator with live native
+    // relations, then again after shutdown retires their private namespaces.
+    fn verifyMetadataCheckpoint(ctx: *fixture.Context) !void {
+        const svc = ctx.metadata.server.svc;
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const bytes = try store.snapshotBuilder().buildSnapshot(ctx.alloc, svc.metadata_group_id);
+        defer ctx.alloc.free(bytes);
+        try std.testing.expect(bytes.len != 0);
+    }
+
     pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
+        try verifyMetadataCheckpoint(ctx);
         try self.credentials.activateWithCatalog(ctx, true);
         ctx.headers = ctx.admin_headers;
         self.connection = try open(ctx);

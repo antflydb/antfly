@@ -17,15 +17,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
 import requests
-from conftest import AUTH_BOOTSTRAP_PASSWORD, ready_index_status
+from catalog_mutations import mutate_owned_resource
+from conftest import (
+    AUTH_BOOTSTRAP_PASSWORD,
+    internal_service_headers,
+    ready_index_status,
+)
 from helpers import (
     assert_created_index,
     json_doc,
@@ -34,13 +41,24 @@ from helpers import (
     wait_until,
 )
 
+from replication_recovery_workload import assert_workload_state, withhold_batch_reply
+
 from test_backup_restore import (
+    _batch_cluster_docs_when_writable,
     _create_cluster_table_when_admitted,
+    _create_full_roster_table,
+    _exercise_online_document_merge,
+    _quepaxa_backend,
+    _replication_backends,
     _seed_cluster_docs_when_writable,
+    both_replication_backends,
     three_by_three_backup_cluster as replicated_cluster_fixture,
 )
 
+from test_online_merge_recovery import owner_link_fault as replica_link_fault
+
 three_by_three_backup_cluster = replicated_cluster_fixture
+owner_link_fault = replica_link_fault
 
 pytestmark = pytest.mark.reuse_antfly_process
 
@@ -284,6 +302,28 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     assert wait_until(retired, timeout_s=120, interval_s=0.5)["inserted"] == 1
 
 
+def _generated_dag_index_config():
+    return {
+        "type": "graph",
+        "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        "source": {
+            "artifact": "relations",
+            "path": "$",
+            "nodes": {
+                "source": "{{ _item.source }}",
+                "target": "{{ _item.target }}",
+            },
+            "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
+        },
+        "artifact": {
+            "name": "relations",
+            "kind": "asset",
+            "source": {"type": "field", "value": "relations"},
+            "content_type": "application/json",
+        },
+    }
+
+
 @pytest.fixture
 def generated_dag(dag_raft_api):
     api = dag_raft_api
@@ -297,25 +337,7 @@ def generated_dag(dag_raft_api):
         api,
         table,
         "taxonomy",
-        {
-            "type": "graph",
-            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
-            "source": {
-                "artifact": "relations",
-                "path": "$",
-                "nodes": {
-                    "source": "{{ _item.source }}",
-                    "target": "{{ _item.target }}",
-                },
-                "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
-            },
-            "artifact": {
-                "name": "relations",
-                "kind": "asset",
-                "source": {"type": "field", "value": "relations"},
-                "content_type": "application/json",
-            },
-        },
+        _generated_dag_index_config(),
     )
 
     def ready():
@@ -480,7 +502,8 @@ def _race_generated_and_explicit_opponents(generated_dag, generated="f4-mixed-fa
 
 
 @pytest.mark.slow
-def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
+@both_replication_backends
+def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cluster):
     cluster = three_by_three_backup_cluster
     table = "dag_leader_loss"
     with requests.Session() as session:
@@ -489,13 +512,32 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
             "type": "graph",
             "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
         }
-        _create_cluster_table_when_admitted(
-            cluster, session, table, {"num_shards": 3, "indexes": {"taxonomy": index}}
-        )
+        config = {"num_shards": 3}
+        if cluster.backend == "raft":
+            config["indexes"] = {"taxonomy": index}
+        _create_cluster_table_when_admitted(cluster, session, table, config)
         assert wait_until(
             lambda: cluster.fully_replicated_topology(table), timeout_s=90
-        )
+        ), cluster.debug_logs()
         path = f"/tables/{table}"
+        if cluster.backend == "quepaxa":
+            placed = cluster.metadata_snapshot(0, request_timeout_s=10)
+            table_id = cluster.table_ids[table]
+            shards = sorted(
+                (
+                    shard
+                    for shard in placed["ranges"]
+                    if int(shard["table_id"]) == table_id
+                ),
+                key=lambda shard: shard["start_key"],
+            )
+            _assign_dag_work_owners(cluster, session, table, placed, shards)
+            added = session.post(
+                f"{cluster.data_api_urls[0]}{path}/indexes/taxonomy",
+                json=index,
+                timeout=30,
+            )
+            assert added.status_code == 201, added.text
 
         def ready():
             cluster.assert_processes_alive()
@@ -525,11 +567,14 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
         _seed_cluster_docs_when_writable(
             cluster, session, table, {last: {}, middle: {"parents": last}}
         )
-        metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
-        assert metadata_leader
+        metadata_node = 0
+        if cluster.backend == "raft":
+            metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
+            assert metadata_leader
+            metadata_node = metadata_leader - 1
 
         def snapshot():
-            return cluster.metadata_snapshot(metadata_leader - 1)
+            return cluster.metadata_snapshot(metadata_node)
 
         ranges = sorted(
             (
@@ -543,33 +588,44 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
             assert key >= shard["start_key"] and (
                 shard["end_key"] is None or key < shard["end_key"]
             )
-        group = int(ranges[0]["group_id"])
-        old = int(cluster.wait_for_group_leader(group)["leader_store_id"])
-        process = cluster.data_procs[old - 4]
-        process.kill()
-        process.wait(timeout=10)
+        if cluster.backend == "quepaxa":
+            cluster.restart_cold_majority(metadata=False)
+            live_voters = cluster.data_node_ids[1:]
+            new = live_voters[0]
+        else:
+            group = int(ranges[0]["group_id"])
+            old = int(cluster.wait_for_group_leader(group)["leader_store_id"])
+            live_voters = [voter for voter in cluster.data_node_ids if voter != old]
+            process = cluster.data_procs[old - 4]
+            process.kill()
+            process.wait(timeout=10)
 
-        def successor():
-            return next(
-                (
-                    int(s["leader_store_id"])
-                    for s in snapshot()["merged_group_statuses"]
-                    if int(s["group_id"]) == group
-                    and s["leader_known"]
-                    and int(s["leader_store_id"]) not in (0, old)
-                ),
-                None,
-            )
+            def successor():
+                return next(
+                    (
+                        int(s["leader_store_id"])
+                        for s in snapshot()["merged_group_statuses"]
+                        if int(s["group_id"]) == group
+                        and s["leader_known"]
+                        and int(s["leader_store_id"]) not in (0, old)
+                    ),
+                    None,
+                )
 
-        new = wait_until(successor, timeout_s=60)
-        assert new, cluster.debug_logs()
+            new = wait_until(successor, timeout_s=60)
+            assert new, cluster.debug_logs()
         url = f"{cluster.data_api_urls[new - 4]}{path}/batch"
 
         def write(documents):
             def attempt():
                 response = session.post(url, json={"inserts": documents}, timeout=15)
                 if response.status_code == 503:
-                    response.raise_for_status()
+                    outcome = response.json()
+                    if outcome.get("retryable") and outcome.get("code") in {
+                        "graph_constraint_not_ready",
+                        "transaction_precommit_aborted",
+                    }:
+                        return None
                 return response
 
             result = wait_until(
@@ -583,7 +639,1454 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
             result.text
         )
         result = write({middle: {}, last: {"parents": first}})
-        assert result.status_code == 201 and result.json()["inserted"] == 2, result.text
+        assert result.status_code in (201, 202), result.text
+        outcome = result.json()
+        assert outcome["inserted"] == 2, result.text
+        if result.status_code == 202:
+            assert outcome["status"] == "committed_pending", result.text
+
+        def row_visible(voter, key, expected_parent):
+            response = session.get(
+                f"{cluster.data_api_urls[voter - 4]}{path}/documents/{key}",
+                params={"consistency": "read_index"},
+                timeout=10,
+            )
+            if response.status_code in (404, 503):
+                return False
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            return response.json().get("parents") == expected_parent
+
+        # A committed-pending response must converge without resubmitting.
+        for voter in live_voters:
+            assert wait_until(
+                lambda: (
+                    row_visible(voter, middle, None) and row_visible(voter, last, first)
+                ),
+                timeout_s=90,
+            ), cluster.debug_logs()
+
+
+@pytest.mark.slow
+@_replication_backends(data_voters=5)
+@pytest.mark.parametrize("owner_link_fault", ["dag_source_commit_reply"], indirect=True)
+@pytest.mark.parametrize("interruption", ["lost_reply", "blocked_delivery"])
+def test_hosted_dag_transactions_across_replica_sets(
+    owner_link_fault, three_by_three_backup_cluster, interruption
+):
+    cluster = three_by_three_backup_cluster
+    narrow, wide = "dag_three_voters", "dag_five_voters"
+    replica_counts = {narrow: 3, wide: 5}
+    base = cluster.data_api_urls[0]
+    fault = owner_link_fault
+    fault.heal()
+
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, narrow, {"num_shards": 1})
+        _create_full_roster_table(cluster, session, wide, {"num_shards": 1})
+        groups = {}
+        for table, count in replica_counts.items():
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(
+                    table, shard_count=1, replica_count=count
+                ),
+                timeout_s=90,
+            )
+            assert topology is not None, cluster.debug_logs()
+            _, (groups[table],) = topology
+            _add_taxonomy_to_hosted_table(cluster, session, base, table)
+            _seed_cluster_docs_when_writable(cluster, session, table, {"target": {}})
+
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+        members = {
+            table: {
+                int(intent["record"]["local_node_id"])
+                for intent in snapshot["placement_intents"]
+                if int(intent["record"]["group_id"]) == group
+            }
+            for table, group in groups.items()
+        }
+        assert members[narrow] < members[wide], members
+
+        def submit(endpoint, batch):
+            last_response = None
+
+            def attempt():
+                nonlocal last_response
+                response = session.post(
+                    f"{endpoint}/batch",
+                    json={"tables": batch, "sync_level": "write"},
+                    timeout=30,
+                )
+                last_response = (response.status_code, response.text)
+                if response.status_code == 503:
+                    outcome = response.json()
+                    if outcome.get("retryable") and outcome.get("code") in {
+                        "graph_constraint_not_ready",
+                        "transaction_precommit_aborted",
+                    }:
+                        return None
+                return response
+
+            response = wait_until(
+                attempt, timeout_s=60, ready_when=lambda value: value is not None
+            )
+            assert response is not None, (last_response, cluster.debug_logs())
+            return response
+
+        initial = {
+            table: {"inserts": {"source": {"parents": "target"}}}
+            for table in replica_counts
+        }
+        # Start the ingress after placement so both groups must be routed.
+        with cluster.additional_data_frontend() as (frontend, log, _):
+            if interruption == "lost_reply":
+                fault.heal_with_lost_reply()
+                observed_fault = fault.reply_dropped
+            else:
+                with fault.lock:
+                    fault.held_dag_group = str(groups[wide])
+                observed_fault = fault.dag_resolution_blocked
+            response = submit(frontend, initial)
+
+            def diagnostic():
+                return (
+                    f"{response.status_code} {response.text}\n{log.read_text()}\n"
+                    f"{fault.failed_responses()}\n{cluster.debug_logs()}"
+                )
+
+            assert observed_fault.wait(5), diagnostic()
+            assert response.status_code in (201, 202), diagnostic()
+            if interruption == "blocked_delivery":
+                assert response.status_code == 202, diagnostic()
+            result = response.json()
+            if response.status_code == 202:
+                assert result["status"] == "committed_recovery_pending", response.text
+            for table in initial:
+                assert result["tables"][table]["inserted"] == 1, response.text
+
+        # Remove one voter from the narrow group and one exclusive to the
+        # wide group. Cold-open the catalog as well, while the delivery fault
+        # is still held and the original ingress process is gone.
+        stopped = {min(members[narrow]), min(members[wide] - members[narrow])}
+        survivors = members[wide] - stopped
+        cluster.restart_cold_majority(metadata=True, voters=(1, 2))
+        cluster.restart_cold_majority(
+            metadata=False, voters=tuple(node - 4 for node in sorted(survivors))
+        )
+        with fault.lock:
+            fault.held_dag_group = None
+
+        def visible(voter, table, key, expected):
+            response = session.get(
+                f"{cluster.data_api_urls[voter - 4]}/tables/{table}/documents/{key}",
+                params={"consistency": "read_index"},
+                timeout=10,
+            )
+            if response.status_code in (404, 503):
+                return False
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            return response.json() == expected
+
+        for table, voters in members.items():
+            for voter in sorted(voters & survivors):
+                assert wait_until(
+                    lambda: visible(voter, table, "source", {"parents": "target"}),
+                    timeout_s=60,
+                ), cluster.debug_logs()
+
+        # An invalid reversal in one table may not publish the valid change
+        # in the other table. Enter on a voter that mounts only the wide table.
+        endpoint = cluster.data_api_urls[min(survivors - members[narrow]) - 4]
+        cycle_batch = {
+            narrow: {"inserts": {"target": {"parents": "source"}}},
+            wide: {"inserts": {"target": {"marker": "must-not-commit"}}},
+        }
+        if cluster.backend == "quepaxa" and interruption == "blocked_delivery":
+            with fault.lock:
+                fault.dag_evidence_group = groups[narrow]
+            try:
+                # One submission must reach cycle validation even though the
+                # first evidence endpoint closes without a reply.
+                cycle = session.post(
+                    f"{endpoint}/batch",
+                    json={"tables": cycle_batch, "sync_level": "write"},
+                    timeout=30,
+                )
+                with fault.lock:
+                    evidence_attempts = tuple(fault.dag_evidence_attempts)
+                    evidence_replies = tuple(fault.dag_evidence_replies)
+                assert len(evidence_attempts) == 2 and any(
+                    status == 200 and voter != evidence_attempts[0]
+                    for voter, status in evidence_replies
+                ), (
+                    evidence_attempts,
+                    evidence_replies,
+                    sorted(stopped),
+                    cycle.status_code,
+                    cycle.text,
+                    cluster.debug_logs(),
+                )
+            finally:
+                with fault.lock:
+                    fault.dag_evidence_group = None
+        else:
+            cycle = submit(endpoint, cycle_batch)
+        assert cycle.status_code == 409 and cycle.json()["code"] == "graph_cycle", (
+            f"{cycle.status_code} {cycle.text}\n{fault.failed_responses()}\n"
+            f"{cluster.debug_logs()}"
+        )
+        for table, voters in members.items():
+            for voter in sorted(voters & survivors):
+                assert wait_until(
+                    lambda: visible(voter, table, "target", {}), timeout_s=60
+                ), cluster.debug_logs()
+
+        # The recovered transaction must release its source intents and graph
+        # locks. Reparent those same sources through the surviving gateway.
+        reparent = {
+            table: {"inserts": {"source": {"parents": "new-target"}, "new-target": {}}}
+            for table in replica_counts
+        }
+        reparented = submit(endpoint, reparent)
+        assert reparented.status_code in (201, 202), (
+            reparented.text,
+            cluster.debug_logs(),
+        )
+        for table, voters in members.items():
+            for voter in sorted(voters & survivors):
+                assert wait_until(
+                    lambda: visible(voter, table, "source", {"parents": "new-target"}),
+                    timeout_s=60,
+                ), cluster.debug_logs()
+                assert wait_until(
+                    lambda: visible(voter, table, "new-target", {}), timeout_s=60
+                ), cluster.debug_logs()
+
+
+@_replication_backends()
+@pytest.mark.parametrize("owner_link_fault", ["dag_source_seal_reply"], indirect=True)
+def test_hosted_dag_retry_after_lost_prepare_reply(
+    owner_link_fault, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = "dag_prepare_reply"
+    prior = {"parents": "target"}
+    updated = {"parents": "new-target"}
+    mutation = {
+        "tables": {table: {"inserts": {"source": updated, "new-target": {}}}},
+        "sync_level": "write",
+    }
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {"source": prior, "target": {}}
+        )
+        _add_taxonomy_to_hosted_table(cluster, session, cluster.data_api_urls[0], table)
+
+        # Route the source seal through the proxy from a non-voting gateway.
+        with cluster.additional_data_frontend() as (frontend, log, _):
+            owner_link_fault.heal_with_lost_reply()
+            response = session.post(f"{frontend}/batch", json=mutation, timeout=30)
+            assert owner_link_fault.reply_dropped.is_set(), (
+                response.text,
+                log.read_text(),
+                cluster.debug_logs(),
+            )
+            assert response.status_code == 503, (response.text, log.read_text())
+            aborted = response.json()
+            assert aborted["status"] == "aborted" and aborted["retryable"] is True
+            assert aborted["code"] == "transaction_precommit_aborted", aborted
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        gateway = cluster.data_api_urls[1]
+
+        def lookup(key, status):
+            def attempt():
+                response = session.get(
+                    f"{gateway}/tables/{table}/documents/{key}",
+                    params={"consistency": "read_index"},
+                    timeout=10,
+                )
+                if response.status_code in (503, 504):
+                    return None
+                assert response.status_code == status, response.text
+                return response
+
+            result = wait_until(
+                attempt, timeout_s=30, ready_when=lambda r: r is not None
+            )
+            assert result is not None, cluster.debug_logs()
+            return result
+
+        assert lookup("source", 200).json() == prior
+        lookup("new-target", 404)
+        retried = session.post(f"{gateway}/batch", json=mutation, timeout=30)
+        assert retried.status_code in (201, 202), (retried.text, cluster.debug_logs())
+        assert lookup("source", 200).json() == updated
+        assert lookup("new-target", 200).json() == {}
+
+
+def _add_taxonomy_to_hosted_table(cluster, session, base, table):
+    url = f"{base}/tables/{table}/indexes/taxonomy"
+    added = session.post(
+        url,
+        json={
+            "type": "graph",
+            "edge_types": [{"name": "parent", "field": "parents", "topology": "dag"}],
+        },
+        timeout=30,
+    )
+    assert added.status_code == 201, (added.text, cluster.debug_logs())
+
+    def ready():
+        response = session.get(url, timeout=10)
+        if response.status_code in (404, 503):
+            return None
+        response.raise_for_status()
+        return ready_index_status(response.json(), until="queryable")
+
+    assert wait_until(ready, timeout_s=120), cluster.debug_logs()
+
+
+def _remove_hosted_taxonomy(cluster, session, base, table):
+    def verify(index):
+        config = index["config"]
+        assert config["name"] == "taxonomy" and config["type"] == "graph", config
+        assert config["edge_types"] == [
+            {"name": "parent", "field": "parents", "topology": "dag"}
+        ], config
+
+    mutate_owned_resource(
+        session,
+        f"{base}/tables/{table}/indexes/taxonomy",
+        method="DELETE",
+        verify=verify,
+        assert_alive=cluster.assert_processes_alive,
+    )
+
+
+def _add_hosted_dag_index(cluster, session, table, documents):
+    _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+    assert wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1),
+        timeout_s=90,
+    )
+    _seed_cluster_docs_when_writable(cluster, session, table, documents)
+    path = f"/tables/{table}/indexes/links"
+    added = session.post(
+        f"{cluster.data_api_urls[0]}{path}",
+        json={
+            "type": "graph",
+            "edge_types": [{"name": "parent", "field": "parents", "topology": "dag"}],
+        },
+        timeout=30,
+    )
+    assert added.status_code == 201, added.text
+    return path
+
+
+@both_replication_backends
+def test_hosted_dag_activation_recovers_cycle_rejection(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        path = _add_hosted_dag_index(
+            cluster,
+            session,
+            "dag_activation_recovery",
+            {"left": {"parents": "right"}, "right": {"parents": "left"}},
+        )
+
+        def rejected(voter):
+            result = session.get(f"{cluster.data_api_urls[voter]}{path}", timeout=5)
+            if result.status_code in (404, 503):
+                return False
+            result.raise_for_status()
+            status = result.json()["status"]
+            if status["readiness_state"] != "failed":
+                return False
+            assert "graph_cycle" in status["error"], status
+            assert not status["milestones"]["queryable"]["reached"], status
+            return True
+
+        assert wait_until(lambda: rejected(0), timeout_s=90), cluster.debug_logs()
+        cluster.restart_cold_majority(metadata=False)
+        for voter in (1, 2):
+            assert wait_until(lambda: rejected(voter), timeout_s=60), (
+                cluster.debug_logs()
+            )
+
+
+@_replication_backends(data_voters=6)
+@pytest.mark.parametrize(
+    "owner_link_fault", ["dag_activation_source_fences"], indirect=True
+)
+def test_hosted_dag_source_rejects_stale_activation_fences(
+    owner_link_fault, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = "dag_source_fence"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 2})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=2, replica_count=3
+            ),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        snapshot = cluster.metadata_snapshot(0)
+        groups = {
+            int(shard["group_id"])
+            for shard in snapshot["ranges"]
+            if int(shard["table_id"]) == cluster.table_ids[table]
+        }
+        rosters = [
+            {
+                int(intent["record"]["local_node_id"])
+                for intent in snapshot["placement_intents"]
+                if int(intent["record"]["group_id"]) == group
+            }
+            for group in groups
+        ]
+        assert len(rosters) == 2 and rosters[0].isdisjoint(rosters[1]), rosters
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {"0:root": {}, "z:child": {"parents": "0:root"}}
+        )
+        base = f"{cluster.data_api_urls[0]}/tables/{table}"
+        response = session.post(
+            f"{base}/indexes/links",
+            json={
+                "type": "graph",
+                "edge_types": [
+                    {"name": "parent", "field": "parents", "topology": "dag"}
+                ],
+            },
+            timeout=30,
+        )
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+
+        def queryable():
+            response = session.get(f"{base}/indexes/links", timeout=5)
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            return ready_index_status(response.json(), until="queryable")
+
+        assert wait_until(queryable, timeout_s=90), cluster.debug_logs()
+        assert owner_link_fault.unknown_attempt == (409, "GraphConstraintNotReady")
+        assert owner_link_fault.stale_acquire == (409, "GraphConstraintRevisionChanged")
+
+        response = session.post(
+            f"{base}/batch",
+            json={"inserts": {"0:root": {"parents": "z:child"}}},
+            timeout=30,
+        )
+        assert response.status_code == 409, (response.text, cluster.debug_logs())
+        assert response.json()["code"] == "graph_cycle", response.text
+        committed = _batch_cluster_docs_when_writable(
+            cluster, session, table, inserts={"z:child": {"parents": []}}
+        )
+        assert committed is not None and committed["status"] == "committed", committed
+
+
+@both_replication_backends
+def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "dag_backfill_existing"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _add_hosted_dag_index(
+            cluster,
+            session,
+            table,
+            {"source": {"parents": ["target"]}, "target": {}},
+        )
+        query = {
+            "graph_queries": {
+                "parents": {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"keys": ["source"]},
+                        "edge_types": ["parent"],
+                        "max_depth": 1,
+                    },
+                }
+            },
+            "limit": 10,
+        }
+
+        def published(voter, expected):
+            response = session.post(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/query",
+                json=query,
+                timeout=10,
+            )
+            if response.status_code == 503:
+                return False
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            graph = _graph_result(response.json(), "parents")
+            return (
+                graph is not None
+                and {node["key"] for node in graph.get("nodes", [])} == expected
+            )
+
+        assert wait_until(lambda: published(0, {"target"}), timeout_s=90), (
+            cluster.debug_logs()
+        )
+
+        def mutate(voter, documents, expected_status):
+            def attempt():
+                response = session.post(
+                    f"{cluster.data_api_urls[voter]}/tables/{table}/batch",
+                    json={"inserts": documents},
+                    timeout=30,
+                )
+                if (
+                    response.status_code == 503
+                    and response.json().get("code") == "graph_constraint_not_ready"
+                ):
+                    return None
+                assert response.status_code == expected_status, (
+                    f"{response.text}\n{cluster.debug_logs()}"
+                )
+                return response
+
+            result = wait_until(
+                attempt, timeout_s=60, ready_when=lambda r: r is not None
+            )
+            assert result is not None, cluster.debug_logs()
+            if expected_status == 409:
+                assert result.json()["code"] == "graph_cycle", result.text
+
+        mutate(0, {"source": {"parents": ["target", "leaf"]}, "leaf": {}}, 201)
+        reverse = {"target": {"parents": ["source"]}}
+        mutate(0, reverse, 409)
+        explicit = {"_edges": {"links": {"parent": [{"target": "source"}]}}}
+        mutate(0, {"target": explicit}, 409)
+        assert wait_until(lambda: published(0, {"target", "leaf"}), timeout_s=60), (
+            cluster.debug_logs()
+        )
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        for voter in (1, 2):
+            assert wait_until(
+                lambda: published(voter, {"target", "leaf"}), timeout_s=60
+            ), cluster.debug_logs()
+        mutate(1, reverse, 409)
+        for voter in (1, 2):
+            target = session.get(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/documents/target",
+                params={"consistency": "read_index"},
+                timeout=10,
+            )
+            assert target.status_code == 200, (target.text, cluster.debug_logs())
+            assert "parents" not in target.json(), target.text
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_identified_batch_replays_across_dag_index_activation(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "identified_dag_activation"
+    path = f"/tables/{table}"
+    with requests.Session() as session:
+        cluster._enroll_store_roots()
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology is not None, cluster.debug_logs()
+        _, (group,) = topology
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {"source": {"counter": 0, "parents": ["target"]}, "target": {}},
+        )
+
+        def increment(amount):
+            return {
+                "sync_level": "write",
+                "transforms": [
+                    {
+                        "key": "source",
+                        "operations": [
+                            {"op": "$inc", "path": "counter", "value": amount}
+                        ],
+                    }
+                ],
+            }
+
+        headers = {"Idempotency-Key": f"{group}:increment-before-activation"}
+
+        class LostReply(requests.ConnectionError):
+            pass
+
+        def discard_committed_reply(response, **_):
+            assert response.status_code == 201, (response.text, cluster.debug_logs())
+            assert response.json()["status"] == "committed", response.text
+            response.close()
+            raise LostReply
+
+        with pytest.raises(LostReply):
+            session.post(
+                f"{cluster.data_api_urls[0]}{path}/batch",
+                headers=headers,
+                json=increment(1),
+                hooks={"response": discard_committed_reply},
+                timeout=30,
+            )
+
+        _add_taxonomy_to_hosted_table(cluster, session, cluster.data_api_urls[0], table)
+
+        base = cluster.data_api_urls[1]
+
+        def replay(amount, expected_status, *, key=headers):
+            last_response = None
+
+            def attempt():
+                nonlocal last_response
+                response = session.post(
+                    f"{base}{path}/batch",
+                    headers=key,
+                    json=increment(amount),
+                    timeout=10,
+                )
+                last_response = (response.status_code, response.text)
+                if response.status_code == 503:
+                    return None
+                assert response.status_code == expected_status, (
+                    response.text,
+                    cluster.debug_logs(),
+                )
+                return response
+
+            result = wait_until(
+                attempt, timeout_s=45, ready_when=lambda r: r is not None
+            )
+            assert result is not None, (last_response, cluster.debug_logs())
+            return result
+
+        assert replay(1, 201).json()["status"] == "committed"
+        assert (
+            replay(2, 409).text
+            == "Idempotency-Key was already used for a different batch"
+        )
+        row = session.get(
+            f"{base}{path}/documents/source",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert row.status_code == 200, row.text
+        assert row.json() == {"counter": 1, "parents": ["target"]}, row.text
+
+        dag_key = {"Idempotency-Key": f"{group}:increment-with-dag"}
+        with pytest.raises(LostReply):
+            session.post(
+                f"{base}{path}/batch",
+                headers=dag_key,
+                json=increment(5),
+                hooks={"response": discard_committed_reply},
+                timeout=30,
+            )
+        assert replay(5, 201, key=dag_key).json()["status"] == "committed"
+
+        cycle_key = {"Idempotency-Key": f"{group}:cycle"}
+        cycle = {
+            "sync_level": "write",
+            "inserts": {"target": {"parents": ["source"]}},
+        }
+
+        def reject_cycle():
+            response = session.post(
+                f"{base}{path}/batch", headers=cycle_key, json=cycle, timeout=20
+            )
+            assert response.status_code == 409, (response.text, cluster.debug_logs())
+            assert response.json()["code"] == "graph_cycle", response.text
+            return response.json()
+
+        rejection = reject_cycle()
+        _remove_hosted_taxonomy(cluster, session, base, table)
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[2]
+        assert replay(1, 201).json()["status"] == "committed"
+        assert replay(5, 201, key=dag_key).json()["status"] == "committed"
+        assert (
+            replay(6, 409, key=dag_key).text
+            == "Idempotency-Key was already used for a different batch"
+        )
+        assert reject_cycle() == rejection
+        row = session.get(
+            f"{base}{path}/documents/source",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert row.status_code == 200, row.text
+        assert row.json() == {"counter": 6, "parents": ["target"]}, row.text
+        target = session.get(
+            f"{base}{path}/documents/target",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert target.status_code == 200 and target.json() == {}, target.text
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(automatic_split_bytes=32 * 1024)],
+    indirect=True,
+)
+@pytest.mark.parametrize("touch_both_ranges", [False, True], ids=["moved", "spanning"])
+def test_identified_dag_receipt_survives_source_shard_split(
+    three_by_three_backup_cluster,
+    touch_both_ranges,
+):
+    cluster = three_by_three_backup_cluster
+    table = "identified_dag_split"
+    parent, child = "0:parent", "z:child"
+    keys = (parent, child) if touch_both_ranges else (child,)
+
+    def increment(value):
+        return {
+            "sync_level": "write",
+            "transforms": [
+                {
+                    "key": key,
+                    "operations": [{"op": "$inc", "path": "counter", "value": value}],
+                }
+                for key in keys
+            ],
+        }
+
+    with requests.Session() as session:
+        base = cluster.data_api_urls[0]
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        initial = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert initial is not None, cluster.debug_logs()
+        table_id, (group,) = initial
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {parent: {"counter": 0}, child: {"counter": 0, "parents": [parent]}},
+        )
+        _add_taxonomy_to_hosted_table(cluster, session, base, table)
+        headers = {"Idempotency-Key": f"{group}:graph-before-split"}
+        response = withhold_batch_reply(
+            session, base, table, increment(1), headers=headers
+        )
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+        expected_receipt = response.json()
+        assert expected_receipt["status"] == "committed", response.text
+        _remove_hosted_taxonomy(cluster, session, base, table)
+
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {
+                f"doc:{i:03d}": {
+                    "payload": hashlib.shake_256(str(i).encode()).hexdigest(1024)
+                }
+                for i in range(96)
+            },
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=2),
+            timeout_s=180,
+        ), cluster.debug_logs()
+        snapshot = cluster.metadata_snapshot(0)
+        routed_groups = {
+            key: int(shard["group_id"])
+            for key in (parent, child)
+            for shard in snapshot["ranges"]
+            if int(shard["table_id"]) == table_id
+            and shard["start_key"] <= key
+            and (shard["end_key"] is None or key < shard["end_key"])
+        }
+        assert routed_groups[parent] == group != routed_groups[child], routed_groups
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        for base in cluster.data_api_urls[1:]:
+            path = f"{base}/tables/{table}"
+            replay = session.post(
+                f"{path}/batch", json=increment(1), headers=headers, timeout=30
+            )
+            assert replay.status_code == 201, (replay.text, cluster.debug_logs())
+            assert replay.json() == expected_receipt
+            conflict = session.post(
+                f"{path}/batch", json=increment(2), headers=headers, timeout=30
+            )
+            assert conflict.status_code == 409, conflict.text
+            assert (
+                conflict.text
+                == "Idempotency-Key was already used for a different batch"
+            )
+            unclaimed = session.post(
+                f"{path}/batch",
+                json=increment(2),
+                headers={"Idempotency-Key": f"{group}:never-admitted"},
+                timeout=30,
+            )
+            assert unclaimed.status_code == (400 if touch_both_ranges else 409), (
+                unclaimed.text
+            )
+            if touch_both_ranges:
+                assert (
+                    "Idempotency-Key requires a single document shard" in unclaimed.text
+                )
+            else:
+                assert unclaimed.text == "batch transaction conflicted"
+            assert_workload_state(
+                session,
+                base,
+                table,
+                table_id,
+                rows={
+                    parent: {"counter": int(touch_both_ranges)},
+                    child: {"counter": 1, "parents": [parent]},
+                },
+            )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_identified_dag_receipt_survives_online_merge(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    key = "0:small"
+    documents = {
+        "0:large": {"title": "donor companion"},
+        key: {"counter": 0, "parents": ["8:base"]},
+        "8:base": {"title": "receiver"},
+        "z:untouched": {"title": "unrelated range"},
+    }
+    donor = None
+    donor_admission = None
+    transition_id = None
+    receiver_id = None
+    headers = None
+    receipt = None
+
+    def increment(amount):
+        return {
+            "sync_level": "write",
+            "transforms": [
+                {
+                    "key": key,
+                    "operations": [{"op": "$inc", "path": "counter", "value": amount}],
+                }
+            ],
+        }
+
+    def commit_before_merge(cluster, session, table, rows):
+        nonlocal donor, donor_admission, headers, receipt
+        base = cluster.data_api_urls[0]
+
+        def find_donor_placement():
+            for snapshot in cluster.metadata_snapshots():
+                if snapshot is None:
+                    continue
+                for shard in snapshot["ranges"]:
+                    if (
+                        int(shard["table_id"]) == cluster.table_ids[table]
+                        and shard["start_key"] <= key
+                        and (shard["end_key"] is None or key < shard["end_key"])
+                    ):
+                        group = int(shard["group_id"])
+                        for intent in snapshot["placement_intents"]:
+                            record = intent["record"]
+                            if (
+                                int(record["group_id"]) == group
+                                and int(record["local_node_id"])
+                                == cluster.data_node_ids[1]
+                            ):
+                                return group, int(intent["store_id"])
+            return None
+
+        placement = wait_until(find_donor_placement, timeout_s=20)
+        assert placement is not None, cluster.debug_logs()
+        donor, store_id = placement
+        donor_admission = {
+            "group_id": donor,
+            "node_id": cluster.data_node_ids[1],
+            "store_id": store_id,
+        }
+        _add_taxonomy_to_hosted_table(cluster, session, base, table)
+        headers = {"Idempotency-Key": f"{donor}:dag-before-merge"}
+        response = withhold_batch_reply(
+            session, base, table, increment(1), headers=headers
+        )
+        if response.status_code == 202:
+            assert response.json()["status"] == "committed_pending", response.text
+
+            def completed():
+                retry = session.post(
+                    f"{base}/tables/{table}/batch",
+                    headers=headers,
+                    json=increment(1),
+                    timeout=10,
+                )
+                if retry.status_code == 202:
+                    assert retry.json()["status"] == "committed_pending", retry.text
+                    return None
+                return retry
+
+            response = wait_until(completed, timeout_s=60)
+            assert response is not None, cluster.debug_logs()
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+        receipt = response.json()
+        assert receipt["status"] == "committed", receipt
+        rows[key]["counter"] = 1
+        _remove_hosted_taxonomy(cluster, session, base, table)
+
+    def observe_admitted_merge(
+        cluster, _table_id, actual_donor, receiver, _table, _rows
+    ):
+        nonlocal transition_id, receiver_id
+        assert actual_donor == donor
+        receiver_id = receiver
+
+        def find_transition():
+            for snapshot in cluster.metadata_snapshots():
+                if snapshot is None:
+                    continue
+                for merge in snapshot["merge_transitions"]:
+                    if (
+                        int(merge["donor_group_id"]) == donor
+                        and int(merge["receiver_group_id"]) == receiver
+                    ):
+                        return merge
+            return None
+
+        merge = wait_until(find_transition, timeout_s=30)
+        assert merge is not None, cluster.debug_logs()
+        transition_id = int(merge["transition_id"])
+        return merge.get("online")
+
+    table = _exercise_online_document_merge(
+        cluster,
+        documents=documents,
+        before_merge=commit_before_merge,
+        after_accept=observe_admitted_merge,
+    )
+    table_id = cluster.table_ids[table]
+    assert receipt is not None and headers is not None
+    assert (
+        donor_admission is not None
+        and transition_id is not None
+        and receiver_id is not None
+    )
+    cluster.restart_cold_majority(metadata=True)
+    cluster.restart_cold_majority(metadata=False)
+    with requests.Session() as session:
+
+        def replica_admission(placement):
+            admission = session.post(
+                f"{cluster.metadata_admin_urls[1]}/internal/v1/system-catalog",
+                headers={
+                    **internal_service_headers(),
+                    "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                },
+                json={"quepaxa_replica_admission": placement},
+                timeout=10,
+            )
+            assert admission.status_code == 200, (admission.text, cluster.debug_logs())
+            return admission.json()
+
+        # Observe a live placement on this cold store before checking that
+        # neither the public route nor the retained merge can reopen the donor.
+        live = replica_admission({**donor_admission, "group_id": receiver_id})
+        assert live is not None and int(live["genesis"]["group_id"]) == receiver_id, (
+            live
+        )
+        assert replica_admission(donor_admission) is None
+        assert (
+            replica_admission({**donor_admission, "retained_merge": transition_id})
+            is None
+        )
+
+        for base in cluster.data_api_urls[1:]:
+            assert_workload_state(session, base, table, table_id, rows=documents)
+            path = f"{base}/tables/{table}/batch"
+            replay = session.post(path, headers=headers, json=increment(1), timeout=30)
+            assert replay.status_code == 201, (replay.text, cluster.debug_logs())
+            assert replay.json() == receipt
+            conflict = session.post(
+                path, headers=headers, json=increment(2), timeout=30
+            )
+            assert conflict.status_code == 409, conflict.text
+            assert (
+                conflict.text
+                == "Idempotency-Key was already used for a different batch"
+            )
+            assert_workload_state(session, base, table, table_id, rows=documents)
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+def test_identified_dag_reservation_rejects_after_index_removal(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "unadmitted_identified_dag"
+    path = f"/tables/{table}"
+    with requests.Session() as session:
+        cluster._enroll_store_roots()
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        _, (group,) = topology
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {"source": {"counter": 0}}
+        )
+        base = cluster.data_api_urls[1]
+        _add_taxonomy_to_hosted_table(cluster, session, base, table)
+        headers = {"Idempotency-Key": f"{group}:unadmitted-increment"}
+        batch = {
+            "sync_level": "write",
+            "transforms": [
+                {
+                    "key": "source",
+                    "operations": [{"op": "$inc", "path": "counter", "value": 1}],
+                }
+            ],
+        }
+
+        # A live majority can reserve the shard key. Activating the receipt
+        # decoder for the first graph admission requires every metadata voter.
+        offline = cluster.metadata_procs[0]
+        offline.kill()
+        offline.wait(timeout=10)
+        pending = session.post(
+            f"{base}{path}/batch", headers=headers, json=batch, timeout=30
+        )
+        assert pending.status_code in (409, 503), (pending.text, cluster.debug_logs())
+        if pending.status_code == 409:
+            assert pending.json()["code"] == "transaction_outcome_unknown", pending.text
+            assert pending.json()["retryable"] is True, pending.text
+        cluster.restart_crashed_node(metadata=True, index=0)
+        _remove_hosted_taxonomy(cluster, session, base, table)
+
+        def rejection(origin):
+            def attempt():
+                reply = session.post(
+                    f"{origin}{path}/batch", headers=headers, json=batch, timeout=20
+                )
+                if reply.status_code == 503:
+                    return None
+                assert reply.status_code == 409, (reply.text, cluster.debug_logs())
+                assert reply.json()["code"] == "graph_index_removed", reply.text
+                return reply.json()
+
+            result = wait_until(attempt, timeout_s=45)
+            assert result, cluster.debug_logs()
+            return result
+
+        original = rejection(base)
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        base = cluster.data_api_urls[2]
+        assert rejection(base) == original
+        response = session.get(
+            f"{base}{path}/documents/source",
+            params={"consistency": "read_index"},
+            timeout=10,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"counter": 0}, response.text
+
+
+def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
+    def acquire(group, voter):
+        return cluster.acquire_quepaxa_work(session, table, snapshot, group, voter)
+
+    for preferred, shard in enumerate(shards):
+        group = int(shard["group_id"])
+        voters = (preferred,) + tuple(
+            voter for voter in range(len(cluster.data_procs)) if voter != preferred
+        )
+
+        def find_owner():
+            return next((voter for voter in voters if acquire(group, voter)), None)
+
+        owner = wait_until(
+            find_owner, timeout_s=20, ready_when=lambda voter: voter is not None
+        )
+        assert owner is not None, cluster.debug_logs()
+        if owner == preferred:
+            continue
+
+        # An already assigned voter can be healthy before the graph exists.
+        # Preserve a quorum while moving its work to the intended test voter.
+        former = cluster.data_procs[owner]
+        former.send_signal(signal.SIGSTOP)
+        try:
+            assert wait_until(lambda: acquire(group, preferred), timeout_s=20), (
+                cluster.debug_logs()
+            )
+        finally:
+            former.send_signal(signal.SIGCONT)
+
+    # The workload depends on the two shards starting on different voters.
+    for voter, shard in enumerate(shards):
+        assert acquire(int(shard["group_id"]), voter), cluster.debug_logs()
+
+
+@both_replication_backends
+@pytest.mark.parametrize("shard_count", [1, 2])
+def test_hosted_generated_dag_publication(three_by_three_backup_cluster, shard_count):
+    _exercise_hosted_generated_dag_publication(
+        three_by_three_backup_cluster, shard_count
+    )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend(data_voters=6)], indirect=True
+)
+@pytest.mark.parametrize(
+    "create_with_index", [True, False], ids=["at-create", "after-placement"]
+)
+def test_hosted_generated_dag_publication_disjoint(
+    three_by_three_backup_cluster, create_with_index
+):
+    _exercise_hosted_generated_dag_publication(
+        three_by_three_backup_cluster,
+        2,
+        disjoint=True,
+        create_with_index=create_with_index,
+    )
+
+
+def _exercise_hosted_generated_dag_publication(
+    cluster, shard_count, *, disjoint=False, create_with_index=False
+):
+    table = "generated_dag_publication"
+    root, leaf, fact, other = "0:root", "z:leaf", "z:fact", "z:other"
+    survivors = (1, 2)
+    if disjoint:
+        cluster._enroll_store_roots()
+
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        config = {"num_shards": shard_count}
+        if create_with_index:
+            config["indexes"] = {"taxonomy": _generated_dag_index_config()}
+        _create_cluster_table_when_admitted(cluster, session, table, config)
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=shard_count, replica_count=3
+            ),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        if shard_count == 2:
+            snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+            authority, source = sorted(
+                (
+                    r
+                    for r in snapshot["ranges"]
+                    if int(r["table_id"]) == cluster.table_ids[table]
+                ),
+                key=lambda r: r["start_key"],
+            )
+            assert root < authority["end_key"] <= fact
+            assert source["start_key"] <= min(leaf, fact, other)
+            assert authority["group_id"] != source["group_id"]
+            if disjoint:
+                rosters = [
+                    sorted(
+                        int(intent["record"]["local_node_id"])
+                        - cluster.data_node_ids.start
+                        for intent in snapshot["placement_intents"]
+                        if intent["record"]["group_id"] == shard["group_id"]
+                    )
+                    for shard in (authority, source)
+                ]
+                assert all(len(roster) == 3 for roster in rosters), rosters
+                assert set(rosters[0]).isdisjoint(rosters[1]), rosters
+                survivors = tuple(
+                    sorted(voter for roster in rosters for voter in roster[1:])
+                )
+            elif cluster.backend == "quepaxa":
+                _assign_dag_work_owners(
+                    cluster, session, table, snapshot, (authority, source)
+                )
+        index = f"/tables/{table}/indexes/taxonomy"
+        base = cluster.data_api_urls[0]
+        if not create_with_index:
+            added = session.post(
+                f"{base}{index}", json=_generated_dag_index_config(), timeout=30
+            )
+            assert added.status_code == 201, (added.text, cluster.debug_logs())
+
+        last_index_response = None
+
+        def ready():
+            nonlocal last_index_response
+            response = session.get(f"{base}{index}", timeout=10)
+            last_index_response = (response.status_code, response.text)
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            return ready_index_status(response.json(), until="queryable")
+
+        assert wait_until(ready, timeout_s=120), (
+            last_index_response,
+            cluster.debug_logs(),
+        )
+
+        def write(key, value):
+            def attempt():
+                response = session.post(
+                    f"{base}/tables/{table}/batch",
+                    json={"inserts": {key: value}},
+                    timeout=30,
+                )
+                if response.status_code == 503:
+                    if response.text.strip() == "write unavailable":
+                        return None
+                    if response.headers.get("Content-Type", "").startswith(
+                        "application/json"
+                    ):
+                        if response.json().get("code") == "graph_constraint_not_ready":
+                            return None
+                assert response.status_code in (201, 202), (
+                    f"{response.text}\n{cluster.debug_logs()}"
+                )
+                return response
+
+            result = wait_until(attempt, timeout_s=60)
+            assert result is not None, cluster.debug_logs()
+            assert result.json()["inserted"] == 1, result.text
+            if result.status_code == 201:
+                return
+            assert result.json()["status"] == "committed_pending", result.text
+
+            def visible_row():
+                response = session.get(
+                    f"{base}/tables/{table}/documents/{key}",
+                    params={"consistency": "read_index"},
+                    timeout=10,
+                )
+                if response.status_code in (404, 503):
+                    return False
+                assert response.status_code == 200, (
+                    response.text,
+                    cluster.debug_logs(),
+                )
+                row = response.json()
+                return all(
+                    row.get(field) == expected for field, expected in value.items()
+                )
+
+            assert wait_until(visible_row, timeout_s=90), cluster.debug_logs()
+
+        def output(voter, state):
+            response = session.get(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/documents/{fact}/artifacts/taxonomy",
+                params={"detail": "raw"},
+                timeout=10,
+            )
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            manifest = response.json()
+            if manifest.get("route_type") != "graph_publication_inspection":
+                return None
+            report = json.loads(manifest["manifest_json"])
+            return report if report["output_status"] == state else None
+
+        write(root, {"parents": leaf, "relations": []})
+        write(leaf, {"relations": []})
+        write(other, {"relations": []})
+        write(fact, {"relations": [{"source": leaf, "target": root}]})
+        rejected = wait_until(lambda: output(0, "missing"), timeout_s=120)
+        assert rejected, cluster.debug_logs()
+        assert rejected["latest_rejection"]["code"] == "graph_cycle", rejected
+
+        write(fact, {"relations": [{"source": leaf, "target": other}]})
+        assert wait_until(lambda: output(0, "repaired"), timeout_s=120), (
+            cluster.debug_logs()
+        )
+        query = {
+            "graph_queries": {
+                "generated": {
+                    "index": "taxonomy",
+                    "traverse": {
+                        "start": {"keys": [leaf]},
+                        "edge_types": ["broader"],
+                        "max_depth": 1,
+                    },
+                }
+            },
+            "limit": 10,
+        }
+
+        def visible(voter):
+            response = session.post(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/query",
+                json=query,
+                timeout=10,
+            )
+            if response.status_code == 503:
+                return False
+            assert response.status_code == 200, (
+                f"{response.text}\n{cluster.debug_logs()}"
+            )
+            graph = _graph_result(response.json(), "generated")
+            return graph is not None and {
+                node["key"] for node in graph.get("nodes", [])
+            } == {other}
+
+        assert wait_until(lambda: visible(0), timeout_s=90), cluster.debug_logs()
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        if disjoint:
+            stopped = {
+                node
+                for voter, node in enumerate(cluster.data_node_ids)
+                if voter not in survivors
+            }
+            catalog = cluster.metadata_snapshot_response(0, request_timeout_s=10)
+            catalog.raise_for_status()
+            advertised = {
+                int(store["node_id"])
+                for store in catalog.json()["stores"]
+                if store["live"] and store["health_class"] == "healthy"
+            }
+            assert stopped <= advertised, (stopped, advertised)
+        for voter in survivors:
+            assert wait_until(lambda: visible(voter), timeout_s=90), (
+                cluster.debug_logs()
+            )
+
+        if disjoint and create_with_index:
+            # The traversal starts on the second shard. Check that a live
+            # endpoint for that shard cannot serve the query after quorum loss.
+            stopped_voter = cluster.data_procs[rosters[1][1]]
+            stopped_voter.kill()
+            stopped_voter.wait(timeout=10)
+            response = session.post(
+                f"{cluster.data_api_urls[rosters[0][1]]}/tables/{table}/query",
+                json={**query, "execution": {"timeout_ms": 2000}},
+                timeout=10,
+            )
+            assert response.status_code in (503, 504), (
+                response.status_code,
+                response.text,
+            )
+
+
+@both_replication_backends
+def test_graph_endpoint_cleanup_drains_large_fan_in(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "graph_cleanup_fan_in"
+    hub = "hub"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            cluster,
+            session,
+            table,
+            {
+                "num_shards": 1,
+                "indexes": {
+                    "links": {"type": "graph", "edge_types": [{"name": "ref"}]}
+                },
+            },
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        _seed_cluster_docs_when_writable(cluster, session, table, {hub: {"version": 1}})
+        # The planner limits a maintenance page to 256 effects.
+        for start in range(0, 520, 40):
+            documents = {
+                f"source-{idx:04d}": {"_edges": {"links": {"ref": [{"target": hub}]}}}
+                for idx in range(start, start + 40)
+            }
+            result = _seed_cluster_docs_when_writable(
+                cluster, session, table, documents, sync_level="full_index"
+            )
+            assert result is not None and result["inserted"] == len(documents)
+
+        def check_neighbors(expected, *, voter=0):
+            keys = ["source-0000", "source-0260", "source-0519"]
+            queries = {
+                key: {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"keys": [key]},
+                        "edge_types": ["ref"],
+                        "max_depth": 1,
+                    },
+                }
+                for key in keys
+            }
+            response = session.post(
+                f"{cluster.data_api_urls[voter]}/tables/{table}/query",
+                json={"graph_queries": queries, "limit": 10},
+                timeout=10,
+            )
+            # The graph read can report a generic query failure while its
+            # retirement queue is pending. Readiness still requires HTTP 200.
+            if response.status_code == 503 or (
+                not expected
+                and response.status_code == 500
+                and response.text == "query failed"
+            ):
+                return False
+            assert response.status_code == 200, (
+                response.status_code,
+                response.text,
+                cluster.debug_logs(),
+            )
+            results = response.json()["responses"][0].get("graph_results") or {}
+            return all(
+                key in results
+                and {node["key"] for node in results[key].get("nodes", [])} == expected
+                for key in keys
+            )
+
+        assert wait_until(lambda: check_neighbors({hub}), timeout_s=60)
+        deleted = _batch_cluster_docs_when_writable(
+            cluster, session, table, deletes=(hub,), sync_level="write"
+        )
+        assert deleted is not None and deleted["deleted"] == 1
+        assert wait_until(lambda: check_neighbors(set()), timeout_s=60)
+        _seed_cluster_docs_when_writable(cluster, session, table, {hub: {"version": 2}})
+        assert wait_until(lambda: check_neighbors(set()), timeout_s=60)
+        cluster.restart_cold_majority(metadata=False)
+        for voter in (1, 2):
+            assert wait_until(
+                lambda: check_neighbors(set(), voter=voter), timeout_s=60
+            ), cluster.debug_logs()
 
 
 @pytest.mark.fresh_antfly_process

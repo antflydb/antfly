@@ -78,6 +78,12 @@ pub const CatalogSource = struct {
         return self.budget(null).deadlineFrom(source);
     }
 
+    pub fn requestBudget(self: CatalogSource, context: @import("antfly_local_sources").api_operation.RequestContext) RoutingBudget {
+        var result = self.budget(self.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }));
+        result.cancellation = context.cancellation;
+        return result;
+    }
+
     pub fn routeFenceDeadline(self: CatalogSource, fence: metadata_api.CatalogRouteFence) ?u64 {
         return self.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
     }
@@ -173,6 +179,13 @@ pub const CatalogSource = struct {
         if (result.snapshot.metadata_group_id == 0 or result.snapshot.graph_intent_protocol < metadata_table_manager.graph_transaction_protocol_version) return error.TableTopologyProtocolUpgradeRequired;
         try request.requireSnapshot(alloc, result.snapshot);
         return result;
+    }
+
+    /// Translate at the catalog boundary, including when storage has already
+    /// normalized the request to the platform monotonic clock.
+    pub fn sqlRelationBindingForRequest(self: CatalogSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, context: @import("antfly_local_sources").api_operation.RequestContext) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
+        try context.ensureActive();
+        return self.sqlRelationBinding(alloc, query, self.requestBudget(context).deadline_ns);
     }
 
     pub fn sqlRelationBinding(self: CatalogSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
@@ -1547,7 +1560,7 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     snapshot: OwnedRoutingSnapshot,
     table_id: u64,
     has_dag: bool = false,
-    execution: RouteExecution = .raft,
+    execution: RouteExecution = .replicated,
     ranges: []const *const metadata_table_manager.RangeRecord,
     topology_epoch: u64,
     /// Captured through the linearizable routing read.
@@ -1577,6 +1590,26 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
                 .range_id = range_id,
             },
         };
+    }
+
+    /// Validate the exact group capability against the same cut used to
+    /// authorize row effects. A matching epoch alone cannot prove membership.
+    pub fn validateGroupFence(self: *const @This(), fence: metadata_api.CatalogRouteFence, budget: RoutingBudget) !void {
+        try budget.checkpoint();
+        const current = self.fenceForRoute(fence.route);
+        if (current.metadata_group_id != fence.metadata_group_id or
+            !std.meta.eql(current.metadata_incarnation, fence.metadata_incarnation) or
+            current.table_id != fence.table_id or current.topology_epoch != fence.topology_epoch)
+            return error.TopologyChanged;
+        var found = false;
+        for (self.ranges, 0..) |range, i| {
+            try budget.checkpointIndex(i);
+            if (range.group_id != fence.route.group_id) continue;
+            if (found or !std.meta.eql(self.routeForRange(range), fence.route)) return error.TopologyChanged;
+            found = true;
+        }
+        if (!found) return error.TopologyChanged;
+        try budget.checkpoint();
     }
 
     pub fn coversKeyspace(self: *const @This()) bool {
@@ -3375,7 +3408,7 @@ fn metadataServerGraphPreparationRead(ptr: *anyopaque, alloc: std.mem.Allocator,
     return readGraphPreparation(@import("http_server.zig").StatusSource.fromMetadataHttpService(server.svc), alloc, request, deadline_ns);
 }
 
-fn readSqlRelationBoot(source: @import("http_server.zig").StatusSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
+pub fn readSqlRelationBoot(source: @import("http_server.zig").StatusSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const bytes = try source.systemCatalog(alloc, .{ .setting_admin = true, .deadline_ns = deadline_ns }, .{ .sql_relation_boot_read = query });
     defer alloc.free(bytes);
     var parsed = try std.json.parseFromSlice(@import("../metadata/sql/relation_lifecycle/boots.zig").Observation, alloc, bytes, .{});
@@ -3959,6 +3992,22 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(u64, 71), left.identity_namespace.range_id);
                 try std.testing.expectEqual(@as(u64, 7002), right.group_id);
                 try std.testing.expectEqual(@as(u64, 72), right.identity_namespace.range_id);
+                const budget = state.source().budget(null);
+                var fence = routing.fenceForRoute(left);
+                fence.catalog_revision -= 1;
+                try routing.validateGroupFence(fence, budget);
+                fence.route.identity_namespace.range_id += 1;
+                try std.testing.expectError(error.TopologyChanged, routing.validateGroupFence(fence, budget));
+                fence = routing.fenceForRoute(right);
+                fence.topology_epoch ^= 1;
+                try std.testing.expectError(error.TopologyChanged, routing.validateGroupFence(fence, budget));
+                fence = routing.fenceForRoute(left);
+                fence.route.group_id = 7003;
+                try std.testing.expectError(error.TopologyChanged, routing.validateGroupFence(fence, budget));
+                const duplicate = [_]*const metadata_table_manager.RangeRecord{ routing.ranges[0], routing.ranges[0] };
+                var ambiguous = routing;
+                ambiguous.ranges = &duplicate;
+                try std.testing.expectError(error.TopologyChanged, ambiguous.validateGroupFence(routing.fenceForRoute(left), budget));
             }
             try std.testing.expectEqual(@as(usize, 1), state.linearizable_calls);
             try std.testing.expectEqual(@as(usize, 1), state.free_calls);
@@ -4318,7 +4367,7 @@ fn consumerTests() type {
             var owner = writes.ProvisionedTableWriteSource.init("unused", source);
             defer owner.deinit();
             var probe: Probe = .{ .source = &owner, .catalog = &snapshot };
-            _ = owner.withRaftBatcher(.{ .ptr = &probe, .vtable = &.{ .batch_group = Probe.unbound, .batch_group_local = Probe.unbound, .batch_group_routed_with_cancellation = Probe.routed } });
+            _ = owner.withReplicatedBatcher(.{ .ptr = &probe, .vtable = &.{ .batch_group = Probe.unbound, .batch_group_local = Probe.unbound, .batch_group_routed_with_cancellation = Probe.routed } });
             try std.testing.expect((try owner.source().txnResolveGroupLocalWithCancellation(std.testing.allocator, 2, "rows", @splat(1), .committed, 1, decision, .write, .none)) != null);
             probe.replace = true;
             try std.testing.expectError(error.DecisionNotProposed, owner.source().txnResolveGroupLocalWithCancellation(std.testing.allocator, 2, "rows", @splat(1), .committed, 1, decision, .write, .none));

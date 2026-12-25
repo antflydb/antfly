@@ -111,6 +111,7 @@ pub const SplitTransition = struct {
     new_shard_id: u64,
     split_key: []u8,
     allow_unprepared: bool = false,
+    initial_range: ?AppliedDataRange = null,
 };
 
 pub const MergeSourceTransition = struct {
@@ -123,11 +124,29 @@ pub const MergeSourceTransition = struct {
 pub const MergeReceiverCheckpoint = struct {
     checkpoint: db_types.MergeReplicationCheckpoint,
 
+    pub fn init(alloc: std.mem.Allocator, checkpoint: db_types.MergeReplicationCheckpoint) !MergeReceiverCheckpoint {
+        var owned = checkpoint;
+        owned.receiver_base_start = try alloc.dupe(u8, checkpoint.receiver_base_start);
+        errdefer alloc.free(owned.receiver_base_start);
+        owned.receiver_base_end = try alloc.dupe(u8, checkpoint.receiver_base_end);
+        errdefer alloc.free(owned.receiver_base_end);
+        owned.merged_start = try alloc.dupe(u8, checkpoint.merged_start);
+        errdefer alloc.free(owned.merged_start);
+        owned.merged_end = try alloc.dupe(u8, checkpoint.merged_end);
+        errdefer alloc.free(owned.merged_end);
+        owned.page_source_catalogs = if (checkpoint.page_source_catalogs) |catalogs| try catalogs.clone(alloc) else null;
+        return .{ .checkpoint = owned };
+    }
+
     pub fn deinit(self: MergeReceiverCheckpoint, alloc: std.mem.Allocator) void {
-        alloc.free(@constCast(self.checkpoint.receiver_base_start));
-        alloc.free(@constCast(self.checkpoint.receiver_base_end));
-        alloc.free(@constCast(self.checkpoint.merged_start));
-        alloc.free(@constCast(self.checkpoint.merged_end));
+        alloc.free(self.checkpoint.receiver_base_start);
+        alloc.free(self.checkpoint.receiver_base_end);
+        alloc.free(self.checkpoint.merged_start);
+        alloc.free(self.checkpoint.merged_end);
+        if (self.checkpoint.page_source_catalogs) |catalogs| {
+            var owned = catalogs;
+            owned.deinit(alloc);
+        }
     }
 };
 
@@ -217,7 +236,7 @@ pub fn currentRange(store: *docstore.DocStore, alloc: std.mem.Allocator, group_i
     return try currentRangeTxn(&txn, alloc, group_id);
 }
 
-fn hasCurrentRange(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !bool {
+pub fn hasCurrentRange(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !bool {
     const key = try groupRangeKeyAlloc(alloc, group_id);
     defer alloc.free(key);
     const raw = store.get(alloc, key) catch |err| switch (err) {
@@ -264,7 +283,7 @@ pub fn snapshotRequiresNativePrimary(txn: *docstore.DocStore.Txn, alloc: std.mem
     return try snapshotProtocolVersion(txn, alloc, group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
 }
 
-fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !AppliedDataRange {
+pub fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !AppliedDataRange {
     const start = try alloc.dupe(u8, byte_range.start);
     errdefer if (start.len > 0) alloc.free(start);
     const end = try alloc.dupe(u8, byte_range.end);
@@ -272,10 +291,14 @@ fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !Appli
 }
 
 fn currentRangeTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !AppliedDataRange {
+    return (try declaredRangeTxn(txn, alloc, group_id)) orelse .{ .start = "", .end = "" };
+}
+
+fn declaredRangeTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedDataRange {
     const key = try groupRangeKeyAlloc(alloc, group_id);
     defer alloc.free(key);
     const raw = txn.get(key) catch |err| switch (err) {
-        error.NotFound => return .{ .start = "", .end = "" },
+        error.NotFound => return null,
         else => return err,
     };
     return try range_state.decodeRangeAlloc(alloc, raw);
@@ -420,13 +443,13 @@ pub fn compareGroupSnapshot(
 }
 
 pub fn currentSplitState(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitState {
-    const key = try groupSplitStateKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    defer alloc.free(raw);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return splitStateAt(&probe, alloc, group_id);
+}
+
+fn splitStateAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitState {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupSplitStateKeyAlloc)) orelse return null;
     const decoded = try decodeSplitStateAlloc(alloc, raw);
     if (decoded.phase == .none) {
         freeSplitState(alloc, decoded);
@@ -445,13 +468,13 @@ pub fn currentMergeSourceState(
     alloc: std.mem.Allocator,
     group_id: u64,
 ) !?AppliedMergeSourceState {
-    const key = try groupMergeSourceStateKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    defer alloc.free(raw);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return mergeSourceStateAt(&probe, alloc, group_id);
+}
+
+fn mergeSourceStateAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedMergeSourceState {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupMergeSourceStateKeyAlloc)) orelse return null;
     return try decodeMergeSourceState(raw);
 }
 
@@ -460,13 +483,13 @@ pub fn currentMergeReceiverState(
     alloc: std.mem.Allocator,
     group_id: u64,
 ) !?merge_state.State {
-    const key = try groupMergeReceiverStateKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    defer alloc.free(raw);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return mergeReceiverStateAt(&probe, alloc, group_id);
+}
+
+fn mergeReceiverStateAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?merge_state.State {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupMergeReceiverStateKeyAlloc)) orelse return null;
     return try merge_state.decodeAlloc(alloc, raw);
 }
 
@@ -527,14 +550,47 @@ pub fn currentSplitAcknowledgement(store: *docstore.DocStore, alloc: std.mem.All
 }
 
 pub fn currentSplitTerminal(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitTerminal {
-    const key = try groupSplitTerminalKeyAlloc(alloc, group_id);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return splitTerminalAt(&probe, alloc, group_id);
+}
+
+fn splitTerminalAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitTerminal {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupSplitTerminalKeyAlloc)) orelse return null;
+    return try decodeSplitTerminalAlloc(alloc, raw);
+}
+
+fn probeMetadata(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64, comptime keyAlloc: fn (std.mem.Allocator, u64) anyerror![]u8) !?[]const u8 {
+    const key = try keyAlloc(alloc, group_id);
     defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
+    return probe.get(key) catch |err| switch (err) {
+        error.NotFound => null,
         else => return err,
     };
-    defer alloc.free(raw);
-    return try decodeSplitTerminalAlloc(alloc, raw);
+}
+
+/// The apply-store shard lock keeps the live projection fixed for this probe.
+pub fn observeBatchAdmission(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !@import("../../storage/data_raft_projection_wire.zig").BatchAdmission {
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    var observation: @import("../../storage/data_raft_projection_wire.zig").BatchAdmission = .{
+        .protocol_version = try snapshotProtocolVersion(&probe, alloc, group_id),
+    };
+    if (try splitStateAt(&probe, alloc, group_id)) |state| {
+        freeSplitState(alloc, state);
+        observation.split_active = true;
+        return observation;
+    }
+    if (try splitTerminalAt(&probe, alloc, group_id)) |terminal| {
+        defer freeSplitTerminal(alloc, terminal);
+        observation.split_finalized = terminal.outcome == .finalized;
+    }
+    if (try mergeSourceStateAt(&probe, alloc, group_id)) |source| {
+        observation.merge_source_blocked = source.phase != .rolled_back;
+        if (observation.merge_source_blocked) return observation;
+    }
+    observation.merge_receiver = try mergeReceiverStateAt(&probe, alloc, group_id);
+    return observation;
 }
 
 pub fn freeSplitTerminal(alloc: std.mem.Allocator, terminal: AppliedSplitTerminal) void {
@@ -739,11 +795,17 @@ pub fn writeNativeSnapshotPrefixTxn(
     writer: *std.Io.Writer,
     native_size: u64,
     cancelled: ?*const std.atomic.Value(bool),
+    native_range: ?AppliedDataRange,
 ) !void {
     if (native_size == 0) return error.InvalidGroupStateSnapshot;
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
-    const byte_range = try currentRangeTxn(txn, alloc, group_id);
-    defer range_state.freeRange(alloc, byte_range);
+    const projected = try declaredRangeTxn(txn, alloc, group_id);
+    defer if (projected) |range| range_state.freeRange(alloc, range);
+    if (projected) |range| if (native_range) |expected| {
+        if (!std.mem.eql(u8, range.start, expected.start) or !std.mem.eql(u8, range.end, expected.end))
+            return error.SnapshotRangeMismatch;
+    };
+    const byte_range: AppliedDataRange = projected orelse native_range orelse .{ .start = "", .end = "" };
     try writer.writeAll(group_snapshot_magic);
     try writer.writeByte(group_native_snapshot_version);
     try writeSnapshotBytes(writer, byte_range.start);
@@ -917,6 +979,21 @@ pub const GroupStateSnapshotStream = struct {
 
     pub fn entries(self: GroupStateSnapshotStream) Iterator {
         return .{ .encoded = self.encoded, .pos = self.entries_pos };
+    }
+
+    pub fn withMissingNativeBounds(self: GroupStateSnapshotStream, alloc: std.mem.Allocator, bounds: AppliedDataRange) ![]u8 {
+        if (self.native_primary == null or self.byte_range.start.len != 0 or self.byte_range.end.len != 0)
+            return error.SnapshotRangeMismatch;
+        const capacity = try std.math.add(usize, self.encoded.len, try std.math.add(usize, bounds.start.len, bounds.end.len));
+        const encoded = try alloc.alloc(u8, capacity);
+        errdefer alloc.free(encoded);
+        const header = group_snapshot_magic.len + 1;
+        var writer = std.Io.Writer.fixed(encoded);
+        try writer.writeAll(self.encoded[0..header]);
+        try writeSnapshotBytes(&writer, bounds.start);
+        try writeSnapshotBytes(&writer, bounds.end);
+        try writer.writeAll(self.encoded[self.entries_pos..]);
+        return encoded;
     }
 
     pub fn controls(self: GroupStateSnapshotStream) Iterator {
@@ -2787,8 +2864,10 @@ fn appendRaftBatchProtocolEffect(
     if (version == 0 or version > data_raft_protocol.batch_protocol_version)
         return error.InvalidRaftBatchProtocolVersion;
     const current = try currentRaftBatchProtocolVersion(store, alloc, group_id);
-    if (version < current) return error.RaftBatchProtocolVersionRegression;
-    if (version == current) return;
+    // A barrier activates a minimum decoder version. A leader can inherit
+    // a stronger unapplied barrier before its own probe observes the marker.
+    // Both entries are committed, so replay must keep the stronger floor.
+    if (version <= current) return;
     const key = try groupRaftBatchProtocolKeyAlloc(alloc, group_id);
     errdefer alloc.free(key);
     removeOwnedWriteByKey(alloc, writes, key);
@@ -3050,8 +3129,10 @@ pub fn appendOperationEffects(
                 if (merge_copy_allowed) if (replication) |context| if (page_progress) |progress| if (progress.value.matches(context)) return error.MergePageRequired;
             },
             .set_raft_batch_protocol => |version| {
-                if (version < raft_batch_protocol_version)
-                    return error.RaftBatchProtocolVersionRegression;
+                if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+                    return error.InvalidRaftBatchProtocolVersion;
+                // Include stronger barriers staged earlier in this apply batch.
+                if (version <= raft_batch_protocol_version) continue;
                 try appendRaftBatchProtocolEffect(
                     store,
                     alloc,
@@ -3151,6 +3232,19 @@ pub fn appendOperationEffects(
                     if (already_prepared) continue;
                     if (state.phase == .prepare or state.phase == .splitting or state.phase == .finalizing)
                         return error.ConflictingSplitTransition;
+                }
+                // The native owner can predate the projection's first range
+                // record. Bootstrap once from its ordered descriptor, after
+                // rejecting stale attempts and before capturing the old end.
+                if (!range_initialized and split_state == null and split_terminal == null and
+                    byte_range.start.len == 0 and byte_range.end.len == 0)
+                {
+                    if (prepare.initial_range) |bounds| {
+                        const initial = try dupeRangeAlloc(alloc, bounds);
+                        range_state.freeRange(alloc, byte_range);
+                        byte_range = initial;
+                        try appendGroupRangeWrite(alloc, group_id, byte_range, writes, deletes);
+                    }
                 }
                 const shard_split_state: ?shard_mod.SplitState = if (split_state) |state| .{
                     .phase = state.phase,
@@ -4256,6 +4350,18 @@ test "data raft history control protocol guard follows ordered activation withou
         for ([_]u16{ 0, 2, data_raft_protocol.batch_protocol_version + 1 }) |minimum| try std.testing.expectError(error.UnsupportedBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .require_batch_protocol = minimum }}, &writes, &deletes));
         try std.testing.expectEqual(@as(usize, 0), writes.items.len);
         try std.testing.expectEqual(@as(usize, 0), deletes.items.len);
+        for ([_]u16{ 0, data_raft_protocol.batch_protocol_version + 1 }) |invalid| {
+            try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{.{ .set_raft_batch_protocol = invalid }}, &writes, &deletes));
+            try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 601, &.{ .{ .set_raft_batch_protocol = invalid }, .{ .require_batch_protocol = 1 } }, &writes, &deletes));
+        }
+        try appendOperationEffects(&store, a, 601, &.{
+            .{ .set_raft_batch_protocol = 3 },
+            .{ .set_raft_batch_protocol = 2 },
+            .{ .require_batch_protocol = 3 },
+        }, &writes, &deletes);
+        try std.testing.expectEqual(@as(usize, 1), writes.items.len);
+        try putOwnedBatch(&store, a, writes.items, deletes.items);
+        try std.testing.expectEqual(@as(u16, 3), try currentRaftBatchProtocolVersion(&store, a, 601));
     }
 }
 
@@ -4309,6 +4415,47 @@ test "shard state store persists ranges and document state" {
     const snapshot = try buildSnapshot(&store, std.testing.allocator, 17);
     defer std.testing.allocator.free(snapshot);
     try std.testing.expect(snapshot.len > 0);
+}
+
+test "shard state store split prepare initializes only undeclared source bounds" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/split-bounds", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var store = try docstore.DocStore.open(a, path.ptr, .{});
+    defer store.close();
+
+    const Apply = struct {
+        fn run(db: *docstore.DocStore, group: u64, operation: DataOperation) !void {
+            var writes = std.ArrayListUnmanaged(docstore.OwnedKVPair).empty;
+            defer freeOwnedWrites(a, &writes);
+            var deletes = std.ArrayListUnmanaged([]u8).empty;
+            defer {
+                for (deletes.items) |key| a.free(key);
+                deletes.deinit(a);
+            }
+            try appendOperationEffects(db, a, group, &.{operation}, &writes, &deletes);
+            try putOwnedBatch(db, a, writes.items, deletes.items);
+        }
+    };
+    try Apply.run(&store, 24, .{ .set_range = .{ .start = @constCast(""), .end = @constCast("") } });
+    for ([_]u64{ 23, 24 }) |group| {
+        try Apply.run(&store, group, .{ .prepare_split = .{
+            .transition_id = 41,
+            .attempt_epoch = 1,
+            .new_shard_id = 42,
+            .split_key = @constCast("doc:m"),
+            .initial_range = .{ .start = "doc:a", .end = "doc:z" },
+        } });
+        const bounds = try currentRange(&store, a, group);
+        defer range_state.freeRange(a, bounds);
+        const state = (try currentSplitState(&store, a, group)).?;
+        defer freeSplitState(a, state);
+        try std.testing.expectEqualStrings(if (group == 23) "doc:a" else "", bounds.start);
+        try std.testing.expectEqualStrings(if (group == 23) "doc:z" else "", bounds.end);
+        try std.testing.expectEqualStrings(bounds.end, state.original_range_end);
+    }
 }
 
 test "shard state store persists split lifecycle and ownership" {
@@ -4589,13 +4736,33 @@ test "shard state snapshot v4 requires native authority and projects only verifi
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
     const native_bytes = "native checkpoint is owned and validated by the install boundary";
-    try writeNativeSnapshotPrefixTxn(&txn, alloc, 91, &output.writer, native_bytes.len, null);
+    try writeNativeSnapshotPrefixTxn(&txn, alloc, 92, &output.writer, native_bytes.len, null, null);
+    try output.writer.writeAll(native_bytes);
+    const legacy = try GroupStateSnapshotStream.init(output.written());
+    const repaired = try legacy.withMissingNativeBounds(alloc, .{ .start = "a", .end = "z" });
+    defer alloc.free(repaired);
+    const repaired_state = try GroupStateSnapshotStream.init(repaired);
+    try std.testing.expectEqualStrings("a", repaired_state.byte_range.start);
+    try std.testing.expectEqualStrings("z", repaired_state.byte_range.end);
+    try std.testing.expectEqualStrings(native_bytes, repaired_state.native_primary.?);
+    try std.testing.expectError(error.SnapshotRangeMismatch, repaired_state.withMissingNativeBounds(alloc, .{ .start = "b", .end = "z" }));
+    output.clearRetainingCapacity();
+    try writeNativeSnapshotPrefixTxn(&txn, alloc, 92, &output.writer, native_bytes.len, null, .{ .start = "a", .end = "z" });
+    try output.writer.writeAll(native_bytes);
+    const uninitialized_projection = try GroupStateSnapshotStream.init(output.written());
+    try std.testing.expectEqualStrings("a", uninitialized_projection.byte_range.start);
+    try std.testing.expectEqualStrings("z", uninitialized_projection.byte_range.end);
+    output.clearRetainingCapacity();
+    try std.testing.expectError(error.SnapshotRangeMismatch, writeNativeSnapshotPrefixTxn(&txn, alloc, 91, &output.writer, native_bytes.len, null, .{ .start = "b", .end = "z" }));
+    try writeNativeSnapshotPrefixTxn(&txn, alloc, 91, &output.writer, native_bytes.len, null, .{ .start = "a", .end = "z" });
     const prefix_length = output.written().len;
     try output.writer.writeAll(native_bytes);
     const encoded = output.written();
     const decoded = try GroupStateSnapshotStream.init(encoded);
     try validateGroupStateSnapshotStream(alloc, 91, decoded);
     try std.testing.expectEqualStrings(native_bytes, decoded.native_primary.?);
+    try std.testing.expectEqualStrings("a", decoded.byte_range.start);
+    try std.testing.expectEqualStrings("z", decoded.byte_range.end);
     var entries = decoded.entries();
     try std.testing.expect((try entries.next()) == null);
     try std.testing.expectError(error.NativeSnapshotRequired, installSnapshotStreamIntoEmptyStore(&target, alloc, 91, decoded, &.{}));

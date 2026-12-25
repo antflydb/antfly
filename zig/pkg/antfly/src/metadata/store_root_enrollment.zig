@@ -33,6 +33,11 @@ pub const Identity = struct {
         _ = Ed25519.PublicKey.fromBytes(self.public_key) catch return error.InvalidStoreRootEnrollment;
     }
 
+    pub fn sameStore(self: @This(), other: @This()) bool {
+        return self.node_id == other.node_id and self.store_id == other.store_id and
+            std.mem.eql(u8, &self.metadata_incarnation, &other.metadata_incarnation);
+    }
+
     pub fn digest(self: @This()) ![32]u8 {
         try self.validate();
         var hash = std.crypto.hash.Blake3.init(.{});
@@ -55,18 +60,45 @@ pub const Request = struct {
     /// Proof of possession is in addition to the administrator's body-bound
     /// grant. Neither possession nor the service credential grants enrollment.
     signature: [64]u8,
+    replaces_root: ?u128 = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.replaces_root) |old|
+            return writer.write(.{ .identity = self.identity, .signature = self.signature, .replaces_root = old });
+        return writer.write(.{ .identity = self.identity, .signature = self.signature });
+    }
+
+    fn digest(self: @This()) ![32]u8 {
+        const identity = try self.identity.digest();
+        const old = self.replaces_root orelse return identity;
+        if (old == 0 or old == self.identity.root_incarnation) return error.InvalidStoreRootEnrollment;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/store-root-replacement/v1");
+        hash.update(&identity);
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(u128, &bytes, old, .little);
+        hash.update(&bytes);
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
 
     pub fn validate(self: @This()) !void {
-        const digest = try self.identity.digest();
+        const message = try self.digest();
         const verifier = Ed25519.PublicKey.fromBytes(self.identity.public_key) catch return error.InvalidStoreRootEnrollment;
-        Ed25519.Signature.fromBytes(self.signature).verify(&digest, verifier) catch return error.InvalidStoreRootEnrollment;
+        Ed25519.Signature.fromBytes(self.signature).verify(&message, verifier) catch return error.InvalidStoreRootEnrollment;
     }
 
     pub fn sign(identity: Identity, seed: [32]u8) !@This() {
+        return signWithReplacement(identity, seed, null);
+    }
+
+    pub fn signWithReplacement(identity: Identity, seed: [32]u8, replaces_root: ?u128) !@This() {
         const pair = try Ed25519.KeyPair.generateDeterministic(seed);
         if (!std.mem.eql(u8, &identity.public_key, &pair.public_key.toBytes())) return error.InvalidStoreRootEnrollment;
-        const digest = try identity.digest();
-        return .{ .identity = identity, .signature = (try pair.sign(&digest, null)).toBytes() };
+        var request: @This() = .{ .identity = identity, .signature = undefined, .replaces_root = replaces_root };
+        request.signature = (try pair.sign(&try request.digest(), null)).toBytes();
+        return request;
     }
 };
 
@@ -76,6 +108,21 @@ pub fn prefix(buf: []u8, group_id: u64) ![]const u8 {
 
 pub fn key(buf: []u8, group_id: u64, store_id: u64, root: u128) ![]const u8 {
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:{x:0>16}:{x:0>32}", .{ group_id, store_id, root });
+}
+
+pub const Authority = struct {
+    origin: u128,
+    generation: u64 = 0,
+    successor: ?Identity = null,
+};
+
+/// Under the enrollment projection prefix so snapshots carry the fence.
+pub fn authorityKey(buf: []u8, group_id: u64, store_id: u64, root: u128) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:authority:{x:0>16}:{x:0>32}", .{ group_id, store_id, root });
+}
+
+pub fn authorityPrefix(buf: []u8, group_id: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:authority:", .{group_id});
 }
 
 test "store root enrollment proof binds cluster node store root and verifier" {
@@ -96,4 +143,19 @@ test "store root enrollment proof binds cluster node store root and verifier" {
     forged = request;
     forged.identity.metadata_incarnation = "ffffffffffffffffffffffffffffffff".*;
     try std.testing.expectError(error.InvalidStoreRootEnrollment, forged.validate());
+
+    const prior: u128 = (1 << 100) + 9;
+    const replacement = try Request.signWithReplacement(identity, seed, prior);
+    try replacement.validate();
+    forged = replacement;
+    forged.replaces_root = prior + 1;
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, forged.validate());
+    forged.replaces_root = null;
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, forged.validate());
+    const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, replacement, .{});
+    defer std.testing.allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(Request, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(prior, parsed.value.replaces_root.?);
+    try parsed.value.validate();
 }

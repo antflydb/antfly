@@ -41,6 +41,8 @@ def _token(
     expired=False,
     operations=None,
     row_filter=None,
+    tenant=None,
+    destination_tables=None,
 ):
     def encode(value):
         return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=")
@@ -57,6 +59,10 @@ def _token(
         if operations is not None
         else ([] if admin else ["read"]),
     }
+    if tenant is not None:
+        payload["tenant"] = tenant
+    if destination_tables is not None:
+        payload["destination_tables"] = destination_tables
     if row_filter is not None:
         payload["row_filter"] = row_filter
     message = encode({"alg": "HS256", "typ": "JWT"}) + b"." + encode(payload)

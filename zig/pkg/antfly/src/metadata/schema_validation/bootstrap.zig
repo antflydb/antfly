@@ -73,6 +73,42 @@ pub const CertifiedPreparation = struct {
         return result;
     }
 
+    pub fn signQuePaxa(preparation: attestation.SignedPreparation, key: local.storage_db_root_signing_identity.State) !@This() {
+        var result: @This() = .{
+            .preparation = preparation,
+            .completed = preparation.completed orelse return error.InvalidControlReceiptPosition,
+            .proof = .{
+                .identity = preparation.proof.identity,
+                .reporter_incarnation = preparation.proof.reporter_incarnation,
+                .authority = preparation.proof.authority,
+                .root_generation = preparation.proof.root_generation,
+                .signature = undefined,
+            },
+        };
+        try result.requireQuePaxa(preparation.value.binding, preparation.proof.identity.metadata_incarnation);
+        result.proof = try result.proof.sign(key, try result.evidenceDigest());
+        return result;
+    }
+
+    fn requireQuePaxa(self: @This(), binding: contract.Binding, incarnation: [32]u8) !void {
+        const prepared = self.preparation;
+        try prepared.verifyFor(binding, prepared.value.physical_root_incarnation);
+        const cut = self.completed.quepaxa orelse return error.InvalidControlReceiptPosition;
+        if (binding.authority != .raft or self.proof.authority != .raft or
+            !std.mem.eql(u8, &cut.incarnation, &incarnation) or
+            !std.mem.eql(u8, &self.proof.identity.metadata_incarnation, &incarnation) or
+            !std.meta.eql(prepared.completed, @as(?@TypeOf(self.completed), self.completed)) or
+            !std.meta.eql(self.proof.identity, prepared.proof.identity) or
+            self.proof.reporter_incarnation != prepared.proof.reporter_incarnation or
+            !std.meta.eql(self.proof.authority, prepared.proof.authority) or
+            self.proof.root_generation != prepared.proof.root_generation) return error.SchemaValidationJobChanged;
+    }
+
+    pub fn verifyQuePaxa(self: @This(), binding: contract.Binding, incarnation: [32]u8) !void {
+        try self.requireQuePaxa(binding, incarnation);
+        try self.proof.verify(try self.evidenceDigest());
+    }
+
     /// Cryptographic consistency only. Current enrollment, placement, source
     /// report, reader requirements and exact predecessor CAS belong to metadata.
     pub fn verify(self: @This(), scope: attestation.RaftScope) !void {

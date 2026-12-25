@@ -176,7 +176,8 @@ test "SQL relation lifetime TEMP access is sticky across savepoint rollback and 
     const info = try registry.beginForPrincipal(a, .{ .sql = .{ .database = "default", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice");
     const savepoint = (try registry.createSavepoint(a, try registry.mutation(a, info.txn_id, info.version.owner))).?;
     durable.fail_writes_for_test = true;
-    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.markSqlTemporaryAccess(a, info.txn_id));
+    const guard = try registry.mutation(a, info.txn_id, info.version.owner);
+    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.markSqlTemporaryAccess(a, guard));
     durable.fail_writes_for_test = false;
     {
         var state = (try registry.getSqlState(a, info.txn_id)).?;
@@ -186,10 +187,10 @@ test "SQL relation lifetime TEMP access is sticky across savepoint rollback and 
         defer a.free(bytes);
         try std.testing.expect(std.mem.indexOf(u8, bytes, "temporary_relation_access") == null);
     }
-    try registry.markSqlTemporaryAccess(a, info.txn_id);
+    try registry.markSqlTemporaryAccess(a, guard);
     // The allocation-free repeat cannot introduce a new durability failure.
     durable.fail_writes_for_test = true;
-    try registry.markSqlTemporaryAccess(a, info.txn_id);
+    try registry.markSqlTemporaryAccess(a, guard);
     durable.fail_writes_for_test = false;
     _ = try registry.rollbackToSavepoint(a, try registry.mutation(a, info.txn_id, info.version.owner), savepoint.savepoint_id);
     var recovered = (try durable.load(info.txn_id)).?;

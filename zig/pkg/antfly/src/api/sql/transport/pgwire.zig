@@ -801,6 +801,10 @@ pub const CatalogRetainedStream = struct {
                 try self.source.validate(allocator, state, namespace, fence, table, context_value);
             }
 
+            pub fn resolveRootFence(self: *HistoryPolicy, state: control.State, namespace: control.Namespace, frozen: @import("../../../metadata/api.zig").CatalogRouteFence, table: []const u8, context_value: operation.RequestContext) !@import("../../../metadata/api.zig").CatalogRouteFence {
+                return self.source.resolveRootFence(allocator, state, namespace, frozen, table, context_value);
+            }
+
             pub fn newAttempt(self: *HistoryPolicy, _: control.State, _: control.Namespace, context_value: operation.RequestContext) !control.Id {
                 var id: control.Id = undefined;
                 while (true) {
@@ -1275,6 +1279,10 @@ pub const CatalogSlotEnrollment = struct {
             try self.source.validate(self.allocator, state, namespace, fence, table, context_value);
         }
 
+        pub fn resolveRootFence(self: *Policy, state: control.State, namespace: control.Namespace, frozen: @import("../../../metadata/api.zig").CatalogRouteFence, table: []const u8, context_value: operation.RequestContext) !@import("../../../metadata/api.zig").CatalogRouteFence {
+            return self.source.resolveRootFence(self.allocator, state, namespace, frozen, table, context_value);
+        }
+
         pub fn newAttempt(self: *Policy, _: control.State, _: control.Namespace, context_value: operation.RequestContext) !control.Id {
             var id: control.Id = undefined;
             while (true) {
@@ -1744,7 +1752,7 @@ pub const Adapter = struct {
             .principal = credential.sessionPrincipal(),
             .database = request.database orelse "default",
             .namespace = request.session_namespace orelse request.namespace orelse "public",
-        }, options.isolation, options.mode);
+        }, .{ .isolation = options.isolation, .mode = options.mode, .deferrable = options.deferrable });
     }
 
     fn importSnapshot(raw: *anyopaque, a: std.mem.Allocator, identity: wire.Identity, request: wire.Request, name: []const u8) !void {
@@ -2659,7 +2667,7 @@ const OwnedRead = struct {
                 self.native_adapter.pending_transaction_cut = .{ .id = id, .slot = &self.native_cut };
                 self.native_adapter.statistics_reads_started = true;
                 self.native_adapter.range_reads = &self.range_guards;
-            } else try server.txn_sessions.lockSqlCharacteristics(server.alloc, id);
+            } else try server.txn_sessions.lockSqlCharacteristics(server.alloc, statement_admission.guard);
         }
         self.decision_runtime = try self.native_adapter.decisionRuntime();
         errdefer if (self.decision_runtime) |*active| active.deinit();

@@ -483,6 +483,29 @@ pub fn stampRepairSequence(record: []u8, sequence: u64) !void {
         std.mem.writeInt(u64, record[44..52], sequence, .little);
 }
 
+/// A pending review and a reprocess both target generation + 1. Let the
+/// accepted operation publish before another writer claims that generation.
+/// A reprocess may still retry its own failed work when there is no repair.
+pub fn checkPublicationSlot(a: Allocator, core: anytype, key: []const u8, name: []const u8, producer_json: []const u8, generation: u64, submitting_review: bool) !void {
+    const intents = @import("artifact_reprocess_intent.zig");
+    const id = try intents.keyAlloc(a, key, name);
+    defer a.free(id);
+    const current = try core.getStoreValue(a, id) orelse return;
+    defer a.free(current);
+    if (!try intents.pending(current, producer_json, generation)) return;
+    if (submitting_review) return error.VersionConflict;
+    const repair_id = try repairKeyAlloc(a, key, name);
+    defer a.free(repair_id);
+    const record = try core.getStoreValue(a, repair_id) orelse return;
+    defer a.free(record);
+    const receipt_id = try intents.receiptKeyAlloc(a, key, name);
+    defer a.free(receipt_id);
+    const receipt = try core.getStoreValue(a, receipt_id) orelse return error.VersionConflict;
+    defer a.free(receipt);
+    const sequence = intents.receiptSequence(receipt, current) orelse return error.VersionConflict;
+    if (try repairPending(record, generation, sequence)) return error.VersionConflict;
+}
+
 pub fn repairPending(record: []const u8, generation: u64, receipt_sequence: u64) !bool {
     const offset = try repairPayloadOffset(record);
     if (std.mem.readInt(u64, record[32..40], .little) != generation) return false;
@@ -511,7 +534,7 @@ pub fn mergeRepairAlloc(alloc: Allocator, old: ?[]const u8, url: []const u8, con
     var numbers: std.AutoHashMapUnmanaged(u32, void) = .empty;
     for (items.array.items) |*page| {
         try numbers.put(a, try artifact_seeds.pageNumber(page.*), {});
-        if (page.object.contains("review")) try page.object.put(a, "_review_generation", .{ .number_string = try std.fmt.allocPrint(a, "{d}", .{guard.generation}) });
+        if (page.object.contains("review") or page.object.contains("transcript")) try page.object.put(a, "_review_generation", .{ .number_string = try std.fmt.allocPrint(a, "{d}", .{guard.generation}) });
     }
     if (try repairSeed(old, url, config)) |raw| {
         const prev = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .parse_numbers = false });
