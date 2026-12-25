@@ -99,6 +99,9 @@ pub const DecisionConfig = struct {
     code_ids: ?[max_options]i32 = null,
     /// Maximum tokens per question prompt (special tokens included).
     max_len: usize,
+    /// Whether the decision config named `max_len`. A joint checkpoint
+    /// without one takes its backbone's position limit at load.
+    max_len_explicit: bool = false,
     /// Encoder truncation keeps this many head tokens plus the tail.
     trunc_head: usize,
     temperature: f64,
@@ -300,10 +303,33 @@ pub fn parseDecisionSidecars(allocator: std.mem.Allocator, json_bytes: []const u
         .joint = joint,
         .code_ids = code_ids,
         .max_len = max_len,
+        .max_len_explicit = obj.get("max_len") != null,
         .trunc_head = trunc_head,
         .temperature = temperature,
         .codes = codes,
     };
+}
+
+/// The backbone's position limit from a checkpoint's `config.json`
+/// (`text_config.max_position_embeddings` for a multimodal wrapper).
+pub fn backbonePositionLimit(allocator: std.mem.Allocator, config_json: []const u8) ?usize {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("text_config")) |text| if (text == .object) if (text.object.get("max_position_embeddings")) |v| return jsonUsize(v);
+    if (parsed.value.object.get("max_position_embeddings")) |v| return jsonUsize(v);
+    return null;
+}
+
+/// Perplexity's joint protocol leaves the length to the backbone
+/// (`max_length: null`); the publisher's package defaults to the backbone's
+/// 262,144 positions. GLiDE's 40,000-token decoder default is kept for
+/// checkpoints without a joint protocol or a readable backbone limit.
+pub fn applyJointLengthLimit(config: *DecisionConfig, backbone_positions: ?usize) void {
+    if (!config.joint or config.max_len_explicit) return;
+    if (backbone_positions) |limit| {
+        if (limit >= 16) config.max_len = limit;
+    }
 }
 
 pub fn loadDecisionConfig(allocator: std.mem.Allocator, model_dir: []const u8) !DecisionConfig {
@@ -316,7 +342,40 @@ pub fn loadDecisionConfig(allocator: std.mem.Allocator, model_dir: []const u8) !
     defer allocator.free(joint_path);
     const joint = if (c_file.fileExists(allocator, joint_path)) try c_file.readFileMax(allocator, joint_path, 1 << 16) else null;
     defer if (joint) |data| allocator.free(data);
-    return parseDecisionSidecars(allocator, bytes, joint);
+    var config = try parseDecisionSidecars(allocator, bytes, joint);
+    errdefer config.deinit(allocator);
+    if (config.joint and !config.max_len_explicit) {
+        const backbone_path = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
+        defer allocator.free(backbone_path);
+        if (c_file.fileExists(allocator, backbone_path)) {
+            const backbone = try c_file.readFileMax(allocator, backbone_path, 1 << 20);
+            defer allocator.free(backbone);
+            applyJointLengthLimit(&config, backbonePositionLimit(allocator, backbone));
+        }
+    }
+    return config;
+}
+
+test "a joint decision checkpoint takes its backbone's position limit" {
+    const a = std.testing.allocator;
+    // Perplexity Decider v1.2: a Qwen3.5 wrapper with the limit in text_config.
+    const backbone =
+        \\{"architectures": ["Qwen3_5ForConditionalGeneration"], "text_config": {"max_position_embeddings": 262144}}
+    ;
+    try std.testing.expectEqual(@as(?usize, 262144), backbonePositionLimit(a, backbone));
+    try std.testing.expectEqual(@as(?usize, 4096), backbonePositionLimit(a, "{\"max_position_embeddings\": 4096}"));
+    try std.testing.expectEqual(@as(?usize, null), backbonePositionLimit(a, "{}"));
+    var config = DecisionConfig{ .backbone = .decoder, .pooling = .last, .joint = true, .max_len = default_decoder_max_len, .trunc_head = default_trunc_head, .temperature = 1, .codes = &.{} };
+    // Inputs past 40,000 tokens were refused though the publisher serves them.
+    applyJointLengthLimit(&config, backbonePositionLimit(a, backbone));
+    try std.testing.expectEqual(@as(usize, 262144), config.max_len);
+    config.max_len = 50_000;
+    config.max_len_explicit = true;
+    applyJointLengthLimit(&config, 262144);
+    try std.testing.expectEqual(@as(usize, 50_000), config.max_len);
+    config = .{ .backbone = .decoder, .pooling = .last, .max_len = default_decoder_max_len, .trunc_head = default_trunc_head, .temperature = 1, .codes = &.{} };
+    applyJointLengthLimit(&config, 262144);
+    try std.testing.expectEqual(default_decoder_max_len, config.max_len);
 }
 
 /// Session-resident decision head: the decision config plus the readout
