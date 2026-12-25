@@ -406,6 +406,9 @@ Qualification must still include contention for storage and peer RPCs.
 
 | Acceptance check | Evidence | Status |
 |---|---|---|
+| Recovery cursor on `2075393967` | Run 1711 passed all eight Raft barrier tests, including cold recovery behind the commit head, completion under driver contention and invalidation on step-down and remount. Run 1712 passed 86 build steps | Main component pass |
+| Decision and split recovery | Runs 1713–1715 passed both lost-receipt and frontend-loss cases, live and restart minimum reads, and all four Raft split races | Main Raft pass |
+| Full #2164 on `2075393967` | Run 1716 passed 21,542 reads over 1,200 replacements with no public failures, mixed versions or incorrect buckets. No driver-busy or initial-proof misses. All 1,224 decisions retired | Main debug correctness pass |
 | Full #2164 on `1bcae6401b` | Run 1708 verified 27,351 reads and 1,200 replacements. All 1,224 decisions retired, no public failures or mixed buckets | Main debug correctness pass |
 | Combined candidate `1bcae6401b` | Run 1701 passed 86 build steps. Run 1702 hit the 20 GiB fixture guard. After reclaiming generated objects, run 1703 passed live and restart minimum reads, with 21 decisions retired and none pending | Main cluster pass |
 | Concurrent execution | Run 1704 passed 251 small and 378 medium queries, including 83 forced exact scans, with zero admission waits, mixed histograms or public failures and all 44 decisions retired | Main debug correctness pass |
@@ -422,6 +425,23 @@ Qualification must still include contention for storage and peer RPCs.
 | Concurrent correctness | Run 1693 passed 238 small and 511 medium reads without waits or failures | Main targeted pass |
 | Full #2164 workload | Run 1694 passed 27,801 reads over 1,200 replacements across 16 shards and 120,000 rows. Zero public failures or incorrect buckets. All 1,224 decisions retired. Up to 14 commits during one scan | Main debug correctness pass |
 | Idle optimized comparison | Competing compiler processes, high load and insufficient free space for three more fresh builds | Open |
+
+Run 1716 repeated the run 1708 command after moving recovery onto the
+completed-term cursor. The four readers completed 47.94 queries/s for
+449.332 seconds. There were 21,381 accelerated histograms (372 ms p99),
+160 forced scans (3,961 ms p99), and one ordinary request served by the
+exact fallback during temporal lag (1,738 ms). Full-index batch p99 was
+679 ms. Up to 13 commits overlapped a scan. Three background participant
+observations returned unavailable. The stage alone cannot distinguish a
+peer route miss from a quorum or observation conflict. No ReadIndex
+timeouts or recovery driver misses occurred. This is a correctness result
+on a busy host. Relative speed and optimized targets remain unqualified.
+
+Run 1710 caught a busy cold driver being reported as a lost leader when
+the apply tracker was absent. Run 1711 corrected the error classification
+and added a test with queued work before first recovery. Reproduce under
+`zig/` with
+`zig build antfly-data-runtime-test -Dtest-filter="published Raft prefix survives driver contention" -Dtest-filter="data raft read safety barrier" -Dstatement-timeline=fresh -Dstatement-terminal-trace=true -Dstrip=true -j1`.
 
 Run 1708 used the same stripped debug build and 16-shard workload
 as 1694. Reproduce with `ANTFLY_HOURLY_BATCHES=1200`,
@@ -498,9 +518,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 1708 passed 27,351 reads across 1,200 replacements. Upstream returned seven mixed histograms in 1492. | Repeat under replacement and revocation on both branches. |
-| No avoidable search failures | 1708 had zero public failures and 11 internal unavailable recovery reads. 1502 returned a 504, 1519 a QuePaxa 503 and 1545 four admission failures. Owner isolation and routing passed focused runs 1550–1551. | Attribute these failures and repeat on an isolated host. |
-| Bounded readers with writer progress | 1708 retired 1,224 decisions and overlapped up to 12 commits with one scan. Run 1521 measured peak combined RSS of 2.32 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
+| No mixed revisions | 1716 passed 21,542 reads across 1,200 replacements. Upstream returned seven mixed histograms in 1492. | Repeat under replacement and revocation on both branches. |
+| No avoidable search failures | 1716 had zero public failures and three unavailable participant observations. 1502 returned a 504, 1519 a QuePaxa 503 and 1545 four admission failures. Owner isolation and routing passed focused runs 1550–1551. | Attribute these failures and repeat on an isolated host. |
+| Bounded readers with writer progress | 1716 retired 1,224 decisions and overlapped up to 13 commits with one scan. Run 1521 measured peak combined RSS of 2.32 GiB. | Qualify extended retention, replacement and QuePaxa activation. |
 
 - [ ] **Main rollout.** Runs 1455, 1458, 1461 and 1464 failed qualification. Require an isolated
   comparison, investigation of write cost and resolution of the
