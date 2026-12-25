@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -457,5 +458,23 @@ func TestLegacyOCRPlaceholderIsNotLiteralEvidence(t *testing.T) {
 		if legacyLiteral(s) != s || candidateEvidence("id", 1, s) == nil {
 			t.Fatal("ambiguous image markup", s)
 		}
+	}
+}
+
+func TestPublicationReadabilityDoesNotAttestToAlternate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "grounded_page_json") {
+			t.Error("readability probe fetched private evidence")
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"one","_source":{
+			"text":"Open weekdays AB12345678","provenance":{"source_url":"source","page_number":1,
+			"method":"ocr_retained","ocr_attempted":true,"ocr_used":true,"extraction_status":"completed",
+			"tasks":{"ocr":"partial"},"quality":{"version":1,"status":"needs_review","reasons":["literal_disagreement"]},
+			"ocr_recovery":{"route":"quality_retry","calls":1,"outcome":"review"}}}}]}}]}`)
+	}))
+	defer srv.Close()
+	if _, err := qualifyProducerUnits(t.Context(), srv.Client(), srv.URL, "pdf", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, correctedUnits); err != nil {
+		t.Fatal(err)
 	}
 }
