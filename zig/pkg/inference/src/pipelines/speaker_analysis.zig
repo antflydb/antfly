@@ -58,6 +58,79 @@ pub const Options = struct {
 
 pub const sample_rate = 16000;
 
+/// Speech of a voice the diarizer has no slot for. The model folds such a
+/// voice into an occupied slot with a probability well under a separated
+/// speaker's: on read-speech mixes the folded ninth speaker's frames peak
+/// at 0.58 to 0.71 on average where every separated speaker's peak at 0.92
+/// to 1.00. A run of frames is unseparated speech once every slot has been
+/// active and the highest visible probability stays in `[low, high)`
+/// (short gaps bridged) for `min_ms`, or when a slot past `max_speakers`
+/// is active that long. Only frames from that point of the run are
+/// marked: what came before it was already reported.
+pub const Unseparated = struct {
+    pub const low: f32 = 0.25;
+    pub const high: f32 = 0.8;
+    pub const min_ms: u32 = 2000;
+    pub const bridge_ms: u32 = 100;
+
+    /// Model slots that have been active (probability at least 0.5).
+    slots: u8 = 0,
+    /// The current run of candidate frames, or none.
+    run_start: ?u64 = null,
+    run_last: u64 = 0,
+    /// Marked frames not yet turned into regions, in order.
+    marked: std.ArrayListUnmanaged(Frames) = .empty,
+    /// Whether any frame has been marked.
+    heard: bool = false,
+
+    pub const Frames = struct { start: u64, end: u64 };
+
+    fn deinit(self: *Unseparated, allocator: std.mem.Allocator) void {
+        self.marked.deinit(allocator);
+    }
+
+    /// Observe diarizer frame `frame`'s probabilities over all slots, of
+    /// which the first `visible` are reported.
+    fn observe(self: *Unseparated, allocator: std.mem.Allocator, frame: u64, row: []const f32, visible: usize, frame_ms: u32) !void {
+        var peak: f32 = 0;
+        var hidden = false;
+        for (row, 0..) |p, slot| {
+            if (p >= 0.5) self.slots |= @as(u8, 1) << @intCast(slot);
+            if (slot < visible) peak = @max(peak, p) else if (p >= 0.5) hidden = true;
+        }
+        const all: u8 = if (row.len >= 8) 0xff else (@as(u8, 1) << @intCast(row.len)) - 1;
+        const folded = self.slots == all and peak >= low and peak < high;
+        if (!(folded or hidden)) return;
+        const bridge = (bridge_ms + frame_ms - 1) / frame_ms;
+        if (self.run_start == null or frame - self.run_last > bridge) self.run_start = frame;
+        self.run_last = frame;
+        if ((frame - self.run_start.? + 1) * frame_ms < min_ms) return;
+        self.heard = true;
+        if (self.marked.items.len != 0) {
+            // A bridged gap of a run already marked is marked with it, so
+            // ranges are whole runs, more than `bridge_ms` apart.
+            const last = &self.marked.items[self.marked.items.len - 1];
+            if (last.end > self.run_start.?) {
+                last.end = frame + 1;
+                return;
+            }
+        }
+        try self.marked.append(allocator, .{ .start = frame, .end = frame + 1 });
+    }
+
+    /// Whether region frame `frame` is marked; frames before it are dropped
+    /// from the queue, so frames must be asked in order.
+    fn take(self: *Unseparated, frame: u64) bool {
+        var drop: usize = 0;
+        while (drop < self.marked.items.len and self.marked.items[drop].end <= frame) drop += 1;
+        if (drop != 0) {
+            std.mem.copyForwards(Frames, self.marked.items[0 .. self.marked.items.len - drop], self.marked.items[drop..]);
+            self.marked.shrinkRetainingCapacity(self.marked.items.len - drop);
+        }
+        return self.marked.items.len != 0 and self.marked.items[0].start <= frame;
+    }
+};
+
 pub const Analyzer = struct {
     allocator: std.mem.Allocator,
     config: model.Config,
@@ -75,6 +148,8 @@ pub const Analyzer = struct {
     /// Speakers ever active.
     seen: u8 = 0,
     finished: bool = false,
+    /// Voices beyond the slots (`Unseparated`).
+    unseparated: Unseparated = .{},
     /// Sortformer's subsampling reads 7 feature frames past each side of a
     /// group, so its embeddings come from a window with one group of context
     /// on either side: the last group pushed waits for the next push, and the
@@ -122,6 +197,12 @@ pub const Analyzer = struct {
         self.plan.deinit();
         self.stream.deinit();
         for (&self.smoothers) |*smoother| smoother.deinit(self.allocator);
+        self.unseparated.deinit(self.allocator);
+    }
+
+    /// Whether speech of a voice the diarizer had no slot for was heard.
+    pub fn speakersDropped(self: *const Analyzer) bool {
+        return self.unseparated.heard;
     }
 
     fn visibleSpeakers(self: *const Analyzer) usize {
@@ -254,6 +335,7 @@ pub const Analyzer = struct {
         const s = self.config.num_speakers;
         for (0..probabilities.len / s) |i| {
             const row = probabilities[i * s ..][0..s];
+            try self.unseparated.observe(self.allocator, self.smoothers[0].frames, row, self.visibleSpeakers(), self.config.frameMs());
             for (self.smoothers[0..self.visibleSpeakers()], row[0..self.visibleSpeakers()]) |*smoother, p| try smoother.push(self.allocator, p);
         }
     }
@@ -276,7 +358,7 @@ pub const Analyzer = struct {
             }
             self.active = speakers;
             self.seen |= speakers;
-            try self.appendRegion(out, .{ .start_ns = self.frameNs(frame), .end_ns = self.frameNs(frame + 1), .speakers = speakers });
+            try self.appendRegion(out, .{ .start_ns = self.frameNs(frame), .end_ns = self.frameNs(frame + 1), .speakers = speakers, .unseparated = self.unseparated.take(frame) });
             self.region_frames += 1;
         }
     }
@@ -285,7 +367,7 @@ pub const Analyzer = struct {
     fn appendRegion(self: *Analyzer, out: *std.ArrayListUnmanaged(Region), region: Region) !void {
         if (out.items.len != 0) {
             const last = &out.items[out.items.len - 1];
-            if (last.end_ns == region.start_ns and last.speakers == region.speakers) {
+            if (last.end_ns == region.start_ns and last.sameState(region)) {
                 last.end_ns = region.end_ns;
                 return;
             }
@@ -301,7 +383,7 @@ pub const Analyzer = struct {
     // -----------------------------------------------------------------------
     // Checkpoints
 
-    const magic = "AFDS0003";
+    const magic = "AFDS0004";
 
     /// Encoded analysis state; restoring it into an analyzer with the same
     /// model and options continues exactly where this one stopped. Caller
@@ -330,6 +412,18 @@ pub const Analyzer = struct {
         try w.writeInt(u32, @intCast(self.window.items.len), .little);
         try w.writeAll(std.mem.sliceAsBytes(self.window.items));
         for (self.smoothers[0..self.visibleSpeakers()]) |*smoother| try smoother.encode(w);
+        const u = &self.unseparated;
+        try w.writeAll(&.{ u.slots, @intFromBool(u.heard), @intFromBool(u.run_start != null) });
+        try w.writeInt(u64, u.run_start orelse 0, .little);
+        try w.writeInt(u64, u.run_last, .little);
+        // Only what regions have not reached yet.
+        var pending: u32 = 0;
+        for (u.marked.items) |run| pending += @intFromBool(run.end > self.region_frames);
+        try w.writeInt(u32, pending, .little);
+        for (u.marked.items) |run| if (run.end > self.region_frames) {
+            try w.writeInt(u64, @max(run.start, self.region_frames), .little);
+            try w.writeInt(u64, run.end, .little);
+        };
         return out.toOwnedSlice();
     }
 
@@ -387,6 +481,24 @@ pub const Analyzer = struct {
             // stop at the smoother's horizon.
             if (smoother.frames != drained or region_frames > smoother.frames) return error.InvalidSpeakerCheckpoint;
         }
+        const unseparated_flags = r.takeArray(3) catch return error.InvalidSpeakerCheckpoint;
+        const run_start = r.takeInt(u64, .little) catch return error.InvalidSpeakerCheckpoint;
+        const run_last = r.takeInt(u64, .little) catch return error.InvalidSpeakerCheckpoint;
+        const marked_len = r.takeInt(u32, .little) catch return error.InvalidSpeakerCheckpoint;
+        if (unseparated_flags[1] > 1 or unseparated_flags[2] > 1 or marked_len > drained or r.bufferedLen() != @as(usize, marked_len) * 16) return error.InvalidSpeakerCheckpoint;
+        try self.unseparated.marked.resize(self.allocator, marked_len);
+        var marked_end = region_frames;
+        for (self.unseparated.marked.items) |*run| {
+            run.start = r.takeInt(u64, .little) catch unreachable;
+            run.end = r.takeInt(u64, .little) catch unreachable;
+            if (run.start < marked_end or run.end <= run.start or run.end > drained) return error.InvalidSpeakerCheckpoint;
+            marked_end = run.end;
+        }
+        if (unseparated_flags[2] != 0 and (run_start > run_last or run_last >= drained)) return error.InvalidSpeakerCheckpoint;
+        self.unseparated.slots = unseparated_flags[0];
+        self.unseparated.heard = unseparated_flags[1] != 0;
+        self.unseparated.run_start = if (unseparated_flags[2] != 0) run_start else null;
+        self.unseparated.run_last = run_last;
         if (r.bufferedLen() != 0) return error.InvalidSpeakerCheckpoint;
         for ([_][]const f32{ cache.embeds[0 .. cache_frames * d], cache.probs[0 .. cache_frames * s], cache.fifo[0 .. fifo_frames * d], self.stream.pending.items, cache.silence_mean }) |values| {
             for (values) |v| if (!std.math.isFinite(v)) return error.InvalidSpeakerCheckpoint;
@@ -550,7 +662,10 @@ pub fn maxEncodedBytes(config: model.Config, profile: model.Profile) usize {
     }
     const smoother = 3 + 3 * 8 + 4 + 16 * (lookahead / 2 + 1);
     const window = 2 * config.subsampling_factor * config.num_mel_bins;
-    return 8 + 6 * 8 + 5 + 3 * 4 + 8 + 5 + 4 * (config.speaker_cache_length * (d + s) + profile.fifo_length * d + pending + d + window) + s * smoother;
+    // Unseparated speech: flags, the run, and marked ranges regions have
+    // not reached, which lag the stream by the smoothers' look-ahead.
+    const unseparated = 3 + 8 + 8 + 4 + 16 * (lookahead / 2 + 1);
+    return 8 + 6 * 8 + 5 + 3 * 4 + 8 + 5 + 4 * (config.speaker_cache_length * (d + s) + profile.fifo_length * d + pending + d + window) + s * smoother + unseparated;
 }
 
 // ---------------------------------------------------------------------------
@@ -840,4 +955,113 @@ test "diarization pads a partial Nemotron stack with a non-power-of-two factor" 
     var regions = try analyzeWith(a, config, stub.backend(), pcm, &.{ 6, 4 });
     defer regions.deinit(a);
     try std.testing.expectEqual(100 * std.time.ns_per_ms, regions.items[regions.items.len - 1].end_ns);
+}
+
+fn observeRows(u: *Unseparated, a: std.mem.Allocator, first: u64, count: u64, row: []const f32, visible: usize) !void {
+    for (0..count) |i| try u.observe(a, first + i, row, visible, 10);
+}
+
+test "a voice past the slots is heard once every slot is used and it holds a low peak" {
+    const a = std.testing.allocator;
+    var u = Unseparated{};
+    defer u.deinit(a);
+    // Eight speakers, each heard clearly for a second.
+    for (0..8) |slot| {
+        var row = @as([8]f32, @splat(0.01));
+        row[slot] = 0.97;
+        try observeRows(&u, a, slot * 100, 100, &row, 8);
+    }
+    try std.testing.expect(!u.heard);
+    // A separated speaker hesitating under 0.8 for 0.9 s is not a ninth.
+    var low = @as([8]f32, @splat(0.01));
+    low[3] = 0.6;
+    try observeRows(&u, a, 800, 90, &low, 8);
+    var clear = @as([8]f32, @splat(0.01));
+    clear[3] = 0.95;
+    try observeRows(&u, a, 890, 50, &clear, 8);
+    try std.testing.expect(!u.heard);
+    // A folded voice: 3 s at a 0.6 peak, with a 50 ms dip bridged.
+    try observeRows(&u, a, 940, 150, &low, 8);
+    try observeRows(&u, a, 1090, 5, &clear, 8);
+    try observeRows(&u, a, 1095, 145, &low, 8);
+    try std.testing.expect(u.heard);
+    // Marked from two seconds into the run, not before.
+    try std.testing.expect(!u.take(1100));
+    try std.testing.expect(u.take(1140));
+    try std.testing.expect(u.take(1239));
+    try std.testing.expect(!u.take(1240));
+}
+
+test "speech before every slot is used is never unseparated, a hidden slot always is" {
+    const a = std.testing.allocator;
+    var u = Unseparated{};
+    defer u.deinit(a);
+    var low = @as([8]f32, @splat(0.01));
+    low[0] = 0.6;
+    try observeRows(&u, a, 0, 500, &low, 8);
+    try std.testing.expect(!u.heard);
+    // Four speakers reported: a fifth slot active for 2 s is a dropped voice.
+    var fifth = @as([8]f32, @splat(0.01));
+    fifth[4] = 0.97;
+    try observeRows(&u, a, 500, 150, &fifth, 4);
+    try std.testing.expect(!u.heard);
+    try observeRows(&u, a, 650, 60, &fifth, 4);
+    try std.testing.expect(u.heard);
+}
+
+test "unseparated speech survives a checkpoint" {
+    const a = std.testing.allocator;
+    const pcm = try testAudio(a, 2 * sample_rate);
+    defer a.free(pcm);
+    var stub = try Stub.calibrated(a, pcm);
+    var first = try Analyzer.init(a, testConfig(), .{}, stub.backend());
+    defer first.deinit();
+    var regions: std.ArrayListUnmanaged(Region) = .empty;
+    defer regions.deinit(a);
+    const range = first.need(40, pcm.len);
+    try first.advance(stub.backend(), pcm[range.first..range.end], range.first, pcm.len, 40, &regions);
+    const drained: u64 = first.smoothers[0].frames;
+    try std.testing.expect(drained >= 2);
+    first.unseparated.slots = 0xff;
+    first.unseparated.heard = true;
+    first.unseparated.run_start = drained - 2;
+    first.unseparated.run_last = drained - 1;
+    // One range already reached by regions (dropped), one still pending.
+    if (first.region_frames > 0) try first.unseparated.marked.append(a, .{ .start = 0, .end = first.region_frames });
+    try first.unseparated.marked.append(a, .{ .start = drained - 1, .end = drained });
+    const saved = try first.encode(a);
+    defer a.free(saved);
+    try std.testing.expect(saved.len <= maxEncodedBytes(testConfig(), testConfig().offline));
+    var resumed = try Analyzer.init(a, testConfig(), .{}, stub.backend());
+    defer resumed.deinit();
+    try resumed.restore(saved);
+    try std.testing.expect(resumed.speakersDropped());
+    try std.testing.expectEqual(@as(?u64, drained - 2), resumed.unseparated.run_start);
+    try std.testing.expectEqual(@as(usize, 1), resumed.unseparated.marked.items.len);
+    try std.testing.expect(resumed.unseparated.take(drained - 1));
+}
+
+test "the folded ninth speaker of a recorded mix is heard and eight speakers are not" {
+    // Probabilities from `antfly-inference-dev diarize --format probs`
+    // saved as ours-<mix>.npy for the 180 s read-speech mixes.
+    const dir = @import("antfly_platform").env.getenv("ANTFLY_DIARIZATION_PROBS_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    inline for (.{ .{ "mix_s8_o00", false }, .{ "mix_s8_o10", false }, .{ "mix_s8_o30", false }, .{ "mix_s9_o00", true }, .{ "mix_s9_o10", true }, .{ "mix_s9_o30", true } }) |case| {
+        const path = try std.fs.path.join(a, &.{ dir, "ours-" ++ case[0] ++ ".npy" });
+        defer a.free(path);
+        const bytes = try @import("../util/c_file.zig").readFile(a, path);
+        defer a.free(bytes);
+        const header = std.mem.readInt(u16, bytes[8..10], .little);
+        const body = bytes[10 + header ..];
+        const values = try a.alloc(f32, body.len / 4);
+        defer a.free(values);
+        for (values, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, body[i * 4 ..][0..4], .little));
+        var u = Unseparated{};
+        defer u.deinit(a);
+        for (0..values.len / 8) |frame| try u.observe(a, frame, values[frame * 8 ..][0..8], 8, 10);
+        std.testing.expectEqual(case[1], u.heard) catch |err| {
+            std.debug.print("{s}: heard={}\n", .{ case[0], u.heard });
+            return err;
+        };
+    }
 }

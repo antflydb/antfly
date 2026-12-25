@@ -517,6 +517,9 @@ components:
         speakers_saturated:
           type: boolean
           description: "Diarization used every speaker slot; the recording may hold more voices than it separates, so some labels may be merged."
+        speakers_dropped:
+          type: boolean
+          description: "Diarization heard speech of a voice it had no slot for (more voices than its 8 slots, or than max_speakers); that speech is attributed to other labels."
 
     TranscriptSegment:
       type: object

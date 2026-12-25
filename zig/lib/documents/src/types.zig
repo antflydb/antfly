@@ -196,6 +196,8 @@ pub const AudioMetadata = struct {
     speakers: ?[]const []const u8 = null,
     /// Diarization used every speaker slot; labels may be merged.
     speakers_saturated: ?bool = null,
+    /// Speech of a voice without a diarizer slot was given to other labels.
+    speakers_dropped: ?bool = null,
 };
 
 /// Identity of a model that supplied accepted text or corroborating evidence.

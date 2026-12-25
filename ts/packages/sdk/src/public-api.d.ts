@@ -19121,7 +19121,7 @@ export interface components {
              */
             allow_partial?: boolean;
         };
-        /** @description Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true. */
+        /** @description Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels, speakers_saturated=true and, once a voice without a slot is heard, speakers_dropped=true. */
         DiarizationConfig: {
             /** @description Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer. */
             model?: string;
@@ -26652,6 +26652,8 @@ export interface components {
             speakers?: string[] | null;
             /** @description Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged. */
             speakers_saturated?: boolean | null;
+            /** @description Diarization heard speech of a voice it had no slot for (more voices than its 8 slots, or than max_speakers); that speech is attributed to other labels. */
+            speakers_dropped?: boolean | null;
         };
         /** @description Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only. */
         InferenceReadRequest: {
@@ -33364,6 +33366,8 @@ export interface components {
             speaker_spans?: components["schemas"]["ChunkSpeakerSpan"][];
             /** @description Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate. */
             speakers_saturated?: boolean;
+            /** @description By the end of this window the diarizer has heard speech of a voice it had no slot left for (more voices than its 8 slots, or than max_speakers); that speech is reported under other labels. */
+            speakers_dropped?: boolean;
             name: string;
             /** @enum {string} */
             kind: "embedding" | "transcribe" | "classify" | "diarize";

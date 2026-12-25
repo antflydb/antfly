@@ -498,6 +498,7 @@ pub const Model = struct {
             try self.analyzeProvider(allocator, &analyzer, pcm.provider(), &result);
         }
         result.saturated = analyzer.saturated();
+        result.dropped = analyzer.speakersDropped();
         return result;
     }
 
@@ -523,6 +524,8 @@ pub const Streamed = struct {
     /// Length of the recording in 16 kHz samples.
     samples: u64 = 0,
     saturated: bool = false,
+    /// Speech of a voice without a slot was heard (`Analyzer.speakersDropped`).
+    dropped: bool = false,
 
     pub fn deinit(self: *Streamed, allocator: std.mem.Allocator) void {
         self.regions.deinit(allocator);
@@ -707,7 +710,7 @@ pub fn diarizeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []con
                 }
             },
             .json => {
-                try out.print("{{\"file\":{f},\"speakers_saturated\":{},\"audio_seconds\":{d:.3},\"timing_ms\":{{\"load\":{d:.1},\"diarize\":{d:.1}}},\"segments\":[", .{ std.json.fmt(path, .{}), result.saturated, audio_seconds, load_ms, diarize_ms });
+                try out.print("{{\"file\":{f},\"speakers_saturated\":{},\"speakers_dropped\":{},\"audio_seconds\":{d:.3},\"timing_ms\":{{\"load\":{d:.1},\"diarize\":{d:.1}}},\"segments\":[", .{ std.json.fmt(path, .{}), result.saturated, result.dropped, audio_seconds, load_ms, diarize_ms });
                 for (segments, 0..) |segment, index| {
                     if (index != 0) try out.writeAll(",");
                     try out.print("{{\"start\":{d:.3},\"end\":{d:.3},\"speaker\":\"SPEAKER_{d:0>2}\"}}", .{

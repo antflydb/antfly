@@ -503,6 +503,7 @@ fn cloneTranscriptionResponse(
         .language = null,
         .duration_ms = response.duration_ms,
         .speakers_saturated = response.speakers_saturated,
+        .speakers_dropped = response.speakers_dropped,
         .segments = null,
         .speakers = null,
     };

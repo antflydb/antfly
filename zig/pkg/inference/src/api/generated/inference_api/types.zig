@@ -111,6 +111,8 @@ pub const AudioReadMetadata = struct {
     speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
     /// Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
     speakers_saturated: OpenApiOptionalNullable(bool) = .absent,
+    /// Diarization heard speech of a voice it had no slot for (more voices than its 8 slots, or than max_speakers); that speech is attributed to other labels.
+    speakers_dropped: OpenApiOptionalNullable(bool) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -120,6 +122,7 @@ pub const AudioReadMetadata = struct {
         .{ "segments", "segments", false },
         .{ "speakers", "speakers", false },
         .{ "speakers_saturated", "speakers_saturated", false },
+        .{ "speakers_dropped", "speakers_dropped", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -179,6 +182,17 @@ pub const AudioReadMetadata = struct {
             },
             .value => |value| {
                 try jw.objectField("speakers_saturated");
+                try jw.write(value);
+            },
+        }
+        switch (self.speakers_dropped) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers_dropped");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers_dropped");
                 try jw.write(value);
             },
         }

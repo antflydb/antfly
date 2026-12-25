@@ -22,7 +22,7 @@ const std = @import("std");
 /// The repository also ships a NeMo-named GGUF; the transformers checkpoint
 /// is the supported payload, so the default names it explicitly.
 pub const default_model = "nvidia/Nemotron-3-Diarization:safetensors";
-pub const algorithm = "antfly-speaker-activity-v1";
+pub const algorithm = "antfly-speaker-activity-v2";
 pub const max_speakers = 8;
 pub const max_spans = 65536;
 pub const Config = struct {
@@ -136,6 +136,27 @@ pub const Span = struct {
     start_ns: i64,
     end_ns: i64,
     speakers: u8 = 0,
+    /// Speech of a voice the diarizer had no slot left for is heard here;
+    /// it is reported under the labels of `speakers`.
+    unseparated: bool = false,
+
+    /// Whether two regions report the same thing (they merge when adjacent).
+    pub fn sameState(self: Span, other: Span) bool {
+        return self.speakers == other.speakers and self.unseparated == other.unseparated;
+    }
+
+    /// The speaker set and the unseparated flag as one stored word: the set
+    /// in the low byte, the flag in bit 8. A span without the flag stores
+    /// what it stored before the flag existed.
+    pub fn stateWord(self: Span) u32 {
+        return @as(u32, self.speakers) | (@as(u32, @intFromBool(self.unseparated)) << 8);
+    }
+
+    /// Inverse of `stateWord`; null for a word no span stores.
+    pub fn fromStateWord(start_ns: i64, end_ns: i64, word: u32) ?Span {
+        if (word > 0x1ff) return null;
+        return .{ .start_ns = start_ns, .end_ns = end_ns, .speakers = @truncate(word), .unseparated = word & 0x100 != 0 };
+    }
 
     /// The speaker alone in this region, if exactly one.
     pub fn single(self: Span) ?u8 {
@@ -308,7 +329,7 @@ pub const Timeline = struct {
         if (self.spans.items.len != 0) {
             const last = &self.spans.items[self.spans.items.len - 1];
             if (last.end_ns != span.start_ns) return error.InvalidSpeakerTimeline;
-            if (last.speakers == span.speakers) {
+            if (last.sameState(span)) {
                 last.end_ns = span.end_ns;
                 return;
             }

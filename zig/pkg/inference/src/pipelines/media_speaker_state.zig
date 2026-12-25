@@ -93,7 +93,7 @@ pub const Snapshot = struct {
             if (!std.mem.eql(u8, &self.prefixDigest(prefix), &old.prefixDigest(prefix))) return false;
             const span = old.spanAt(prefix);
             const current = self.spanAt(prefix);
-            if (span.start_ns != current.start_ns or span.speakers != current.speakers or current.end_ns < span.end_ns) return false;
+            if (span.start_ns != current.start_ns or !span.sameState(current) or current.end_ns < span.end_ns) return false;
         }
         if (self.next_window == old.next_window) {
             if (self.spanCount() != old.spanCount() or !std.mem.eql(u8, self.analysis, old.analysis)) return false;
@@ -146,7 +146,7 @@ fn encodeRaw(a: std.mem.Allocator, identity: [32]u8, value: Snapshot, first: usi
         const span = value.spanAt(i);
         std.mem.writeInt(i64, bytes[at..][0..8], span.start_ns, .little);
         std.mem.writeInt(i64, bytes[at + 8 ..][0..8], span.end_ns, .little);
-        std.mem.writeInt(u32, bytes[at + 16 ..][0..4], span.speakers, .little);
+        std.mem.writeInt(u32, bytes[at + 16 ..][0..4], span.stateWord(), .little);
         at += 20;
     }
     std.crypto.hash.sha2.Sha256.hash(bytes[0..at], bytes[at..][0..32], .{});
@@ -169,9 +169,8 @@ fn decodeParts(a: std.mem.Allocator, identity: [32]u8, bytes: []const u8, full: 
     errdefer a.free(spans);
     var at: usize = header_bytes + analysis_len;
     for (spans) |*span| {
-        const set = std.mem.readInt(u32, bytes[at + 16 ..][0..4], .little);
-        if (set > 0xff) return error.InvalidSpeakerCheckpoint;
-        span.* = .{ .start_ns = std.mem.readInt(i64, bytes[at..][0..8], .little), .end_ns = std.mem.readInt(i64, bytes[at + 8 ..][0..8], .little), .speakers = @intCast(set) };
+        const word = std.mem.readInt(u32, bytes[at + 16 ..][0..4], .little);
+        span.* = speakers.Span.fromStateWord(std.mem.readInt(i64, bytes[at..][0..8], .little), std.mem.readInt(i64, bytes[at + 8 ..][0..8], .little), word) orelse return error.InvalidSpeakerCheckpoint;
         at += 20;
     }
     const total = std.mem.readInt(u64, bytes[60..68], .little);
@@ -197,7 +196,7 @@ fn spansHash(spans: []const speakers.Span) [32]u8 {
     for (spans) |span| {
         std.mem.writeInt(i64, raw[0..8], span.start_ns, .little);
         std.mem.writeInt(i64, raw[8..16], span.end_ns, .little);
-        std.mem.writeInt(u32, raw[16..20], span.speakers, .little);
+        std.mem.writeInt(u32, raw[16..20], span.stateWord(), .little);
         hash.update(&raw);
     }
     return hash.finalResult();
@@ -306,7 +305,7 @@ pub const Store = struct {
         if (!std.mem.eql(u8, &cursor.prefix_hash, &value.prefixDigest(cursor.span_count -| 1))) return null;
         if (cursor.tail) |tail| {
             const current = value.spanAt(cursor.span_count - 1);
-            if (current.start_ns != tail.start_ns or current.speakers != tail.speakers or current.end_ns < tail.end_ns) return null;
+            if (current.start_ns != tail.start_ns or !current.sameState(tail) or current.end_ns < tail.end_ns) return null;
         }
         var name: [std.fs.max_path_bytes]u8 = undefined;
         const filename = try path(&name, context.models_dir, identity, false);

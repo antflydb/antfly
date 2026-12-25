@@ -25,7 +25,7 @@ pub fn hashSpan(hash: *Hash, span: speakers.Span) void {
     var raw: [20]u8 = undefined;
     std.mem.writeInt(i64, raw[0..8], span.start_ns, .little);
     std.mem.writeInt(i64, raw[8..16], span.end_ns, .little);
-    std.mem.writeInt(u32, raw[16..20], span.speakers, .little);
+    std.mem.writeInt(u32, raw[16..20], span.stateWord(), .little);
     hash.update(&raw);
 }
 pub const Block = struct {
@@ -35,6 +35,8 @@ pub const Block = struct {
     prefix: Hash = .init(.{}),
     /// Union of the speakers in this block and every earlier one.
     speakers_seen: u8 = 0,
+    /// Whether this block or an earlier one has an unseparated span.
+    unseparated_seen: bool = false,
     spans: [block_size]speakers.Span = undefined,
     fn create(a: std.mem.Allocator, admission: ?Admission) !*Block {
         var lease: ?memory.AdmissionLease = if (admission) |admit| try admit.acquire(admit.context, @sizeOf(Block)) else null;
@@ -119,6 +121,21 @@ pub const ReadView = union(enum) {
         return seen;
     }
 
+    /// Whether a span starting before `end` heard a voice the diarizer had
+    /// no slot for (`speakers.Span.unseparated`).
+    pub fn unseparatedBefore(self: ReadView, end: i64) bool {
+        if (end <= 0) return false;
+        const count = @min(self.len(), self.first(end - 1) + 1);
+        const full = if (self == .shared) count / block_size else 0;
+        if (full != 0 and self.shared.blocks[full - 1].unseparated_seen) return true;
+        for (full * block_size..count) |i| {
+            const span = self.at(i);
+            if (span.start_ns >= end) break;
+            if (span.unseparated) return true;
+        }
+        return false;
+    }
+
     pub fn coverage(self: ReadView) i64 {
         return if (self.len() == 0) 0 else self.at(self.len() - 1).end_ns;
     }
@@ -165,6 +182,7 @@ pub const Timeline = struct {
         const block = try Block.create(self.backing, self.admission);
         block.prefix = old.prefix;
         block.speakers_seen = old.speakers_seen;
+        block.unseparated_seen = old.unseparated_seen;
         const n = self.count - index * block_size;
         @memcpy(block.spans[0..n], old.spans[0..n]);
         self.blocks.items[index] = block;
@@ -182,7 +200,7 @@ pub const Timeline = struct {
         if (self.count > 0) {
             const last = self.at(self.count - 1);
             if (last.end_ns != span.start_ns) return error.InvalidSpeakerTimeline;
-            if (merge and last.speakers == span.speakers) {
+            if (merge and last.sameState(span)) {
                 const block = try self.mutableLast();
                 block.spans[(self.count - 1) % block_size].end_ns = span.end_ns;
                 return;
@@ -198,12 +216,14 @@ pub const Timeline = struct {
                 block.prefix = previous.prefix;
                 for (previous.spans) |item| hashSpan(&block.prefix, item);
                 block.speakers_seen = previous.speakers_seen;
+                block.unseparated_seen = previous.unseparated_seen;
             }
             self.blocks.appendAssumeCapacity(block);
         }
         const block = try self.mutableLast();
         block.spans[self.count % block_size] = span;
         block.speakers_seen |= span.speakers;
+        block.unseparated_seen = block.unseparated_seen or span.unseparated;
         self.count += 1;
     }
     const Q = speakers.Queries(Timeline);

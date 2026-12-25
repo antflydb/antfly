@@ -823,6 +823,8 @@ pub const ChunkOutputResult = struct {
     speaker_spans: ?[]const ChunkSpeakerSpan = null,
     /// Every speaker slot of the diarizer has been used in this source so far; the recording may hold more voices than it can separate.
     speakers_saturated: ?bool = null,
+    /// By the end of this window the diarizer has heard speech of a voice it had no slot left for (more voices than its 8 slots, or than max_speakers); that speech is reported under other labels.
+    speakers_dropped: ?bool = null,
     name: []const u8,
     kind: []const u8,
     required: bool,
@@ -849,6 +851,7 @@ pub const ChunkOutputResult = struct {
         .{ "speaker_model_revision", "speaker_model_revision", true },
         .{ "speaker_spans", "speaker_spans", true },
         .{ "speakers_saturated", "speakers_saturated", true },
+        .{ "speakers_dropped", "speakers_dropped", true },
         .{ "name", "name", false },
         .{ "kind", "kind", false },
         .{ "required", "required", false },
@@ -888,6 +891,10 @@ pub const ChunkOutputResult = struct {
         }
         if (self.speakers_saturated) |value| {
             try jw.objectField("speakers_saturated");
+            try jw.write(value);
+        }
+        if (self.speakers_dropped) |value| {
+            try jw.objectField("speakers_dropped");
             try jw.write(value);
         }
         try jw.objectField("name");
@@ -1143,7 +1150,7 @@ pub const ChunkTranscriptSpan = struct {
     }
 };
 
-/// Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels and speakers_saturated=true.
+/// Speaker diarization with a local end-to-end diarizer (default nvidia/Nemotron-3-Diarization). Its presence enables diarization; an empty object uses the defaults. Speakers are numbered SPEAKER_00, SPEAKER_01, ... in order of first appearance and are stable for the whole source. Overlapping speech is reported. The diarizer separates at most 8 speakers; a recording with more gets merged labels, speakers_saturated=true and, once a voice without a slot is heard, speakers_dropped=true.
 pub const DiarizationConfig = struct {
     /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization. For kind=diarize outputs the target model selects the diarizer.
     model: ?[]const u8 = null,

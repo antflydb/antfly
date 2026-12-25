@@ -131,6 +131,9 @@ pub const Result = struct {
     /// All visible speaker slots were used, even if some activity did
     /// not overlap any recognized words. Null when analysis did not run.
     speakers_saturated: ?bool = null,
+    /// Speech of a voice the diarizer had no slot for was heard and given
+    /// to other labels. Null when analysis did not run.
+    speakers_dropped: ?bool = null,
     decode_observation: transcription.DecodeObservation = .{},
     allocator: std.mem.Allocator,
     segments: []Segment,

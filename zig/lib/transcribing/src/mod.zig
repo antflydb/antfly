@@ -1236,6 +1236,7 @@ pub fn readResponseJsonAlloc(a: Allocator, model: []const u8, cfg: Config, respo
             .segments = .fromNullable(if (alignment) segments.items else null),
             .speakers = .fromNullable(if (options.diarization != null) speakers.items else null),
             .speakers_saturated = .fromNullable(if (options.diarization != null) response.speakers_saturated else null),
+            .speakers_dropped = .fromNullable(if (options.diarization != null) response.speakers_dropped else null),
         } },
     }};
     return std.json.Stringify.valueAlloc(a, inference_api.ReadResponse{ .object = "list", .model = model, .data = &items, .usage = null }, .{});
@@ -1277,6 +1278,7 @@ pub fn fromReadObjectAlloc(alloc: Allocator, first: inference_api.types.ReadObje
         .text = try alloc.dupe(u8, first.text),
         .duration_ms = if (metadata) |value| value.duration_ms else null,
         .speakers_saturated = if (metadata) |value| value.speakers_saturated.valueOrNull() else null,
+        .speakers_dropped = if (metadata) |value| value.speakers_dropped.valueOrNull() else null,
     };
     errdefer deinitResponse(alloc, &response);
     response.status = try dupOpt(alloc, first.status);

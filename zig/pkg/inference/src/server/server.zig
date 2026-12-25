@@ -13814,7 +13814,7 @@ pub const Node = struct {
     /// Diarize a whole recording into a region timeline. `options` name the
     /// diarizer and speaker limit; the control's audio execution pin, when
     /// present, fixes the diarizer revision. Caller deinits the timeline.
-    fn diarizePcm(self: *Node, allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32, options: transcribing_api.Diarization, control: InferenceExecutionControl) !struct { timeline: lib_chunker.diarization.Timeline, saturated: bool } {
+    fn diarizePcm(self: *Node, allocator: std.mem.Allocator, samples: []const f32, sample_rate: u32, options: transcribing_api.Diarization, control: InferenceExecutionControl) !struct { timeline: lib_chunker.diarization.Timeline, saturated: bool, dropped: bool } {
         const io = control.io orelse self.session_manager.io orelse std.Options.debug_io;
         const resolved = try self.resolveDiarizer(allocator, io, options.model, control);
         defer allocator.free(resolved.selected.path);
@@ -13842,7 +13842,7 @@ pub const Node = struct {
         var timeline = lib_chunker.diarization.Timeline{};
         errdefer timeline.deinit(allocator);
         for (regions.items) |region| try timeline.append(allocator, region);
-        return .{ .timeline = timeline, .saturated = analyzer.saturated() };
+        return .{ .timeline = timeline, .saturated = analyzer.saturated(), .dropped = analyzer.speakersDropped() };
     }
 
     /// Local diarization: replaces the phrases of `result` with
@@ -13864,6 +13864,7 @@ pub const Node = struct {
         defer analysis.timeline.deinit(allocator);
         const labelled = try speaker_attribution_mod.attributeSegmentsAlloc(allocator, analysis.timeline, result.segments, options);
         result.speakers_saturated = analysis.saturated;
+        result.speakers_dropped = analysis.dropped;
         long_transcription.freeSegments(result.allocator, result.segments);
         result.segments = labelled;
     }
@@ -13895,6 +13896,7 @@ pub const Node = struct {
         response.segments = try transcriptionSegmentsAlloc(allocator, result.segments);
         response.speakers = try transcriptionSpeakersAlloc(allocator, result.segments);
         response.speakers_saturated = result.speakers_saturated;
+        response.speakers_dropped = result.speakers_dropped;
         return response;
     }
 
@@ -25992,6 +25994,7 @@ pub const Node = struct {
             if (options.diarization != null) {
                 metadata.speakers = labels;
                 metadata.speakers_saturated = result.speakers_saturated;
+                metadata.speakers_dropped = result.speakers_dropped;
             }
             const text = try a.dupe(u8, result.text);
             errdefer a.free(text);
@@ -56514,6 +56517,7 @@ const MediaOutputExecution = struct {
     };
     const DiskSpeakerGeometry = struct {
         earlier_speakers: u8 = 0,
+        earlier_unseparated: bool = false,
         key: [32]u8,
         spans: []const speakers.Span,
         lease: runtime.tier.memory.AdmissionLease,
@@ -57267,7 +57271,7 @@ const MediaOutputExecution = struct {
             return false;
         };
         for (spans, first..) |*span, at| span.* = view.at(at);
-        self.disk_speaker_geometry[slot] = .{ .key = key, .spans = spans, .lease = lease, .earlier_speakers = view.seenBefore(spans[0].start_ns) };
+        self.disk_speaker_geometry[slot] = .{ .key = key, .spans = spans, .lease = lease, .earlier_speakers = view.seenBefore(spans[0].start_ns), .earlier_unseparated = view.unseparatedBefore(spans[0].start_ns) };
         self.speaker_output_views[index] = .{ .disk = slot };
         self.speaker_output_disk_checked[index] = false;
         return true;
@@ -57330,6 +57334,19 @@ const MediaOutputExecution = struct {
         return seen & visible == visible;
     }
 
+    /// Whether speech without a slot was heard before `end` in this source.
+    fn speakersDropped(self: *const MediaOutputExecution, target: outputs.Target, timeline: speaker_checkpoint.timeline.ReadView, end: i64) bool {
+        if (timeline.unseparatedBefore(end)) return true;
+        for (self.config.targets, 0..) |candidate, i| {
+            if (!std.mem.eql(u8, candidate.name, target.name)) continue;
+            if (self.speaker_output_views[i]) |output| if (output == .disk) {
+                return self.disk_speaker_geometry[output.disk].?.earlier_unseparated;
+            };
+            break;
+        }
+        return false;
+    }
+
     fn speakerOutputTimeline(self: *MediaOutputExecution, name: []const u8) !speaker_checkpoint.timeline.ReadView {
         for (self.config.targets, 0..) |target, i| {
             if (!std.mem.eql(u8, target.name, name)) continue;
@@ -57376,7 +57393,7 @@ const MediaOutputExecution = struct {
         if (self.speaker_video) |video| {
             const count = state.timeline.len();
             const block_size = speaker_checkpoint.timeline.block_size;
-            if (count != 0 and count % block_size == 0 and state.timeline.at(count - 1).speakers != span.speakers) {
+            if (count != 0 and count % block_size == 0 and !state.timeline.at(count - 1).sameState(span)) {
                 if (@sizeOf(speaker_checkpoint.timeline.Block) > video.budget -| self.videoSpeakerBytes())
                     return error.ChunkWorkingBudgetExceeded;
             }
@@ -58457,6 +58474,7 @@ const MediaOutputExecution = struct {
                 const visible = target.speakerConfig().mask();
                 value.speaker_spans = try timeline.speakerSpans(a, value.start_ns orelse return error.InvalidChunkCoordinates, window_end, visible);
                 value.speakers_saturated = self.speakersSaturated(target, resolved, timeline, window_end);
+                value.speakers_dropped = self.speakersDropped(target, timeline, window_end);
                 // Source preparation already verified the immutable timeline
                 // against the pinned speaker bytes; there is no ASR manifest.
                 return;
@@ -58468,7 +58486,10 @@ const MediaOutputExecution = struct {
                 const origin = value.start_ns orelse return error.InvalidChunkCoordinates;
                 const end = value.end_ns orelse return error.InvalidChunkCoordinates;
                 const timeline = if (target.hasDiarization()) try self.speakerOutputTimeline(target.name) else null;
-                if (timeline) |view| value.speakers_saturated = self.speakersSaturated(target, resolved, view, end);
+                if (timeline) |view| {
+                    value.speakers_saturated = self.speakersSaturated(target, resolved, view, end);
+                    value.speakers_dropped = self.speakersDropped(target, view, end);
+                }
                 if (response.segments) |segments| for (segments) |segment| {
                     const start_ns = try std.math.add(i64, origin, try std.math.mul(i64, segment.start_ms orelse return error.InvalidTranscriptCoordinates, std.time.ns_per_ms));
                     const end_ns = try std.math.add(i64, origin, try std.math.mul(i64, segment.end_ms orelse return error.InvalidTranscriptCoordinates, std.time.ns_per_ms));
