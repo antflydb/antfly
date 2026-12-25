@@ -2085,3 +2085,108 @@ def test_graph_probe_requires_both_directions_in_one_physical_generation(
     lane(owner, "reverse")
     encrypted_indexes.verify_graph_files(binary, owner, "table", ring)
     assert any(path.is_relative_to(alternate) for path in seen) == (other == "shadow")
+
+
+@pytest.mark.parametrize("lane,suffix", [("segments", ".seg"), ("runs", ".tbl")])
+@pytest.mark.parametrize(
+    "fault", ["alias", "id", "index", "suffix", "overflow", "kind"]
+)
+def test_repaired_payload_identity_after_volume_detachment(
+    tmp_path, lane, suffix, fault
+):
+    from recovery.index_controls import secondary_commitment, secondary_members
+
+    base = tmp_path.resolve()
+    table = base / "table-db"
+    key = dict(
+        format="directory_key",
+        path=str(table / "directory.key"),
+        owner="primary",
+        sha256="af" * 32,
+    )
+    copies = [key]
+    for i, root in enumerate((table, table / ".repair-shadow-7-1")):
+        store = root / "indexes/terms"
+        target = store / lane / ("1" + suffix)
+        target.parent.mkdir(parents=True)
+        target.touch()
+        common = dict(
+            owner=key["owner"],
+            envelope=key["path"],
+            envelope_sha256=key["sha256"],
+            index_name="terms",
+        )
+        if lane == "runs":
+            common["lsm_scope"] = "sparse"
+            copies.append(
+                dict(
+                    common,
+                    ref=f"marker{i}",
+                    path=str(store / "wal.protection"),
+                    format="directory_manifest_artifact",
+                    kind="wal_protection",
+                )
+            )
+        copies.append(
+            dict(
+                common,
+                ref=f"payload{i}",
+                path=str(target),
+                format="directory_index_artifact",
+                kind="text_segment" if lane == "segments" else "lsm_run",
+                artifact_id=1,
+            )
+        )
+    results = {
+        item["ref"]: dict(status="verified", index_cipher="aes256-gcm")
+        for item in copies[1:]
+    }
+    assert secondary_commitment(base, base, copies, results)
+    item = copies[-1]
+    if fault == "alias":
+        alias = target.with_name("01" + suffix)
+        alias.touch()
+        with pytest.raises(ValueError, match="duplicate index payload"):
+            list(secondary_members({target: None, alias: None}, {table}))
+        copies.append(dict(item, path=str(alias), ref="alias"))
+        results["alias"] = results[item["ref"]]
+    elif fault == "id":
+        item["artifact_id"] = 2
+    elif fault == "index":
+        item["index_name"] = "other"
+    elif fault == "suffix":
+        item["path"] += ".tmp"
+    elif fault == "kind":
+        item["kind"] = "leann_graph"
+    else:
+        item.update(path=str(target.with_name(str(2**64) + suffix)), artifact_id=2**64)
+    table.rename(base / "detached")
+    with pytest.raises(
+        ValueError, match="index payload|store scope|secondary index identity"
+    ):
+        secondary_commitment(base, base, copies, results)
+
+
+@pytest.mark.parametrize(
+    "extra", ["1.seg.tmp", "01.seg", "unknown", "subdirectory", "link"]
+)
+def test_text_probe_does_not_skip_unverified_retained_files(tmp_path, extra):
+    from recovery.encrypted_indexes import text_segments
+
+    table = tmp_path / "table-db"
+    files = []
+    for root in (table, table / ".repair-shadow-7-1"):
+        segment = root / "indexes/body/segments/1.seg"
+        segment.parent.mkdir(parents=True)
+        segment.touch()
+        files.append(segment)
+    assert text_segments(table, "body") == sorted(files)
+    path = segment.parent / extra
+    if extra == "subdirectory":
+        path.mkdir()
+    elif extra == "link":
+        path.symlink_to(files[0])
+    else:
+        path.touch()
+    with pytest.raises(ValueError, match="index payload"):
+        text_segments(table, "body")

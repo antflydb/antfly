@@ -312,10 +312,34 @@ def journal_envelopes(base, copies, primaries):
     return journals
 
 
+class IndexPayloads:
+    """Bind each numbered run or text segment once per physical generation."""
+
+    def __init__(self):
+        self._claimed = defaultdict(set)
+
+    def claim(self, path):
+        lane = path.parent
+        suffix = {"runs": ".tbl", "segments": ".seg"}.get(lane.name)
+        if path.suffix != suffix or not re.fullmatch("[0-9]+", path.stem):
+            raise ValueError(f"unexpected secondary index payload: {path}")
+        number = int(path.stem)
+        if number >= 2**64:
+            raise ValueError("invalid secondary index identity")
+        # Preserve padded filenames but never allow two spellings of one
+        # artifact ID under the same generation and key.
+        ids = self._claimed[lane]
+        if number in ids:
+            raise ValueError(f"duplicate index payload identity: {path}")
+        ids.add(number)
+        return number
+
+
 def secondary_members(generations, primaries, independent=()):
     """Identify mounted secondary files, including retained repair generations."""
     manifests = {}
     payloads = []
+    identities = IndexPayloads()
     inherited = set()
     unowned = set()
     if isinstance(primaries, dict):
@@ -537,12 +561,17 @@ def secondary_members(generations, primaries, independent=()):
         changefeed = parts[-3:-1] == ("wal", "replay")
         if changefeed:
             parts = parts[:-2] + parts[-1:]
-        if len(parts) not in (3, 4) or not re.fullmatch("[0-9]+", path.stem):
+        if len(parts) not in (3, 4):
             raise ValueError("unknown secondary index member")
         name, lane = parts[0], parts[-2]
-        number = int(path.stem)
-        if number >= 2**64:
-            raise ValueError("invalid secondary index identity")
+        if lane in ("runs", "segments"):
+            number = identities.claim(path)
+        else:
+            if not re.fullmatch("[0-9]+", path.stem):
+                raise ValueError("unknown secondary index member")
+            number = int(path.stem)
+            if number >= 2**64:
+                raise ValueError("invalid secondary index identity")
         if len(parts) == 3 and lane == "segments" and path.suffix == ".seg":
             yield (
                 primary,
@@ -866,6 +895,7 @@ def secondary_commitment(root, base, copies, results):
         required_controls.add((store, None, "wal_protection"))
         journal_manifests.add(store / "manifest.bin")
     published = PublishedRoots()
+    identities = IndexPayloads()
     for item in copies:
         if "disposition" in item:
             continue
@@ -936,6 +966,30 @@ def secondary_commitment(root, base, copies, results):
                     and "authority_sha256" not in item
                 ):
                     raise ValueError("missing sealed posting authority")
+        payload = item.get("kind") in ("text_segment", "lsm_run")
+        if "indexes" in relative and path.parent.name in ("segments", "runs"):
+            # An index may itself be called "runs" or "segments".
+            if len(relative) - relative.index("indexes") >= 4 and not payload:
+                raise ValueError("unexpected secondary index payload kind")
+        if payload:
+            text = item["kind"] == "text_segment"
+            if (
+                item["format"] != "directory_index_artifact"
+                or path.parent.name != ("segments" if text else "runs")
+                or type(item.get("artifact_id")) is not int
+                or item["artifact_id"] != identities.claim(path)
+                or (
+                    text
+                    and (
+                        "indexes" not in relative
+                        or "lsm_scope" in item
+                        or relative[relative.index("indexes") + 1 :]
+                        != (item.get("index_name"), "segments", path.name)
+                    )
+                )
+                or (not text and "lsm_scope" not in item)
+            ):
+                raise ValueError("misplaced secondary index payload")
         result = results[item["ref"]]
         receipt = result.get("manifest_cipher_counts")
         if direct and ("lsm_scope" in item or "index_name" in item):

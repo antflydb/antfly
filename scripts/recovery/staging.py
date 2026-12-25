@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .authority import open_pinned
+from .evidence import file_generation
 
 TRANSFER_BYTES = 1024 * 1024
 
@@ -200,15 +201,20 @@ class NativeStage:
         # Consume the expected roster as we enumerate it, without building
         # a second full tree or retaining unexpected entries in memory.
         directories = set(self.directories) - {self.root}
+        scanned = {}
         for path, inode in self.directories.items():
-            if self.check(path, stat.S_ISDIR).st_ino != inode:
+            info = self.check(path, stat.S_ISDIR)
+            if info.st_ino != inode:
                 raise ValueError("staging directory changed")
+            scanned[path] = file_generation(info)
             with os.scandir(path) as entries:
                 for entry in entries:
                     child = path / entry.name
                     if child in directories:
                         directories.remove(child)
                     elif child in self.files:
+                        if self.check(child, stat.S_ISREG).st_nlink != 1:
+                            raise ValueError("shared staged file")
                         self.files.remove(child)
                     else:
                         raise ValueError("unexpected staged entry")
@@ -216,6 +222,12 @@ class NativeStage:
             raise ValueError("missing staged entries")
         if not validate():
             raise ValueError("recovery inputs changed")
+        # The verifier pins individual files, so it cannot see a new ref
+        # added after enumeration. Recheck each directory generation after
+        # the potentially long verification pass, including on receipt replay.
+        for path, generation in scanned.items():
+            if file_generation(self.check(path, stat.S_ISDIR)) != generation:
+                raise ValueError("staging directory changed")
         if self.verify_published:
             return
         if not self.published:

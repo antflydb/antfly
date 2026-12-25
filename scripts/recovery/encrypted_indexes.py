@@ -17,6 +17,7 @@
 
 import hashlib
 import json
+import stat
 import subprocess
 from dataclasses import dataclass
 from functools import partial, wraps
@@ -25,6 +26,7 @@ from pathlib import Path
 from .evidence import frozen_checkpoint
 from .generations import current_generations, recovery_generation, root_generation
 from .index_controls import (
+    IndexPayloads,
     SecondaryWal,
     checkpoint_members,
     native_member,
@@ -178,12 +180,26 @@ def _index_owner(path, primaries):
     )
 
 
+def _payload_files(lane):
+    # A suffix glob would omit incomplete publications and other unverified
+    # files in retained generations. Only immutable numbered files belong here.
+    if not stat.S_ISDIR(lane.lstat().st_mode):
+        raise ValueError(f"unexpected index payload directory: {lane}")
+    identities = IndexPayloads()
+    for path in lane.iterdir():
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"unexpected index payload: {path}")
+        identities.claim(path)
+        yield path
+
+
 def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
     verify = partial(_verify_index_file, binary, primary, owner, ring, name)
     stores = [
         path / subdir
-        for path in primary.rglob(f"indexes/{name}")
-        if _index_owner(path, {primary}) == primary
+        for path in primary.rglob("indexes/*")
+        if path.name == name
+        and _index_owner(path, {primary}) == primary
         and ((path / subdir / "wal").is_dir() or (path / subdir / "runs").is_dir())
     ]
     if not stores:
@@ -240,8 +256,10 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
             if records:
                 verified.add(store)
         wal.verify()
-        runs = sorted((store / "runs").glob("*.tbl"))
-        for path in runs:
+        runs = store / "runs"
+        if not runs.exists():
+            continue
+        for path in _payload_files(runs):
             report = verify(
                 "index-artifact",
                 path,
@@ -431,8 +449,10 @@ def _text_generations(primaries, name):
     for primary in primaries:
         if any(p in primaries for p in primary.parents):
             continue  # The outer walk covers nested roots exactly once.
-        for path in primary.rglob(f"indexes/{name}/segments/*.seg"):
-            yield _index_owner(path, primaries), path
+        for lane in primary.rglob("indexes/*/segments"):
+            if lane.parent.name == name:
+                for path in _payload_files(lane):
+                    yield _index_owner(path, primaries), path
 
 
 def text_segments(primary, name="full_text_index_v0"):

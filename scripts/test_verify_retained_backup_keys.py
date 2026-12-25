@@ -7194,3 +7194,65 @@ def test_retained_quepaxa_donors_remain_independent_in_fleet(
             for use in entry["resources"]
         ]
         assert sorted(refs) == sorted(copy["ref"] for copy in copies)
+
+
+@pytest.mark.parametrize("published", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "extra_ref",
+        "nested_blob",
+        "replace_refs",
+        "shared_blob",
+        "public_blob",
+        "linked_blob",
+    ],
+)
+def test_native_stage_checks_roster_through_final_validation(
+    tmp_path, published, change
+):
+    from recovery.staging import NativeStage
+
+    root = tmp_path / "stage"
+
+    def populate(stage):
+        stage.metadata(stage.refs / "daily", b"approved")
+        return stage.metadata(Path("blobs/sha256/object"), b"archive")
+
+    if published:
+        first = NativeStage(root, "plan", False, None)
+        with first.locked():
+            populate(first)
+            first.publish(lambda: True)
+
+    stage = NativeStage(root, "plan", False, None, verify_published=published)
+    with stage.locked():
+        blob = populate(stage)
+        refs = root / stage.refs
+        if change == "shared_blob":
+            os.link(blob, tmp_path / "alias")
+        elif change == "public_blob":
+            blob.chmod(0o644)
+        elif change == "linked_blob":
+            outside = tmp_path / "object"
+            blob.rename(outside)
+            blob.symlink_to(outside)
+
+        def validate():
+            if change == "extra_ref":
+                (refs / "other").write_bytes(b"unapproved")
+            elif change == "nested_blob":
+                (blob.parent / "unexpected").write_bytes(b"unapproved")
+            elif change == "replace_refs":
+                refs.rename(tmp_path / "prior")
+                refs.mkdir(mode=0o700)
+            return True
+
+        with pytest.raises(
+            ValueError,
+            match="staging directory changed|shared staged file|unsafe staging path",
+        ):
+            stage.publish(validate)
+        if not published:
+            assert not (root / "refs").exists()
+            assert stage.marker.is_dir()
