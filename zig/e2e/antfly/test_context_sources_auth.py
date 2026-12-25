@@ -4270,7 +4270,9 @@ def test_graph_source_qualifiers_preserve_row_grants_and_membership(
                     "org": "beta",
                 },
             },
-            "sync_level": "write",
+            # The first reader request immediately joins lexical hits, graph
+            # edges and row predicates. Wait for all three projections here.
+            "sync_level": "full_index",
         },
     )
     reader = "source_link_reader"
