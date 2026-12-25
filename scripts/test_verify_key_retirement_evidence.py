@@ -1345,6 +1345,19 @@ def test_overlapping_prefixes_bind_provider_versions(
     for key, value in change.items():
         if key in inventory["copies"][0]:
             inventory["copies"][0][key] = value
+    if "version_id" in change or "restore_token" in change:
+        # Compare independent versions within two complete listings. Both
+        # prefixes must include the full set, even below a delete marker.
+        primary = next(item for item in plan["scopes"] if item["id"] == provider)
+        parent = json.loads((tmp_path / primary["inventory"]).read_bytes())
+        for left, right in ((parent, inventory), (reports[provider], report)):
+            left["copies"].append(deepcopy(right["copies"][0]))
+            right["copies"].append(deepcopy(left["copies"][0]))
+        raw = json.dumps(parent).encode()
+        (tmp_path / primary["inventory"]).write_bytes(raw)
+        primary["inventory_sha256"] = reports[provider]["inventory_sha256"] = (
+            hashlib.sha256(raw).hexdigest()
+        )
     raw = json.dumps(inventory).encode()
     (tmp_path / scope["inventory"]).write_bytes(raw)
     scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
@@ -1423,6 +1436,72 @@ def test_overlapping_inventories_reject_missing_current_key(
     assert result["fleet"]["unverified_scopes"] == [provider, "overlap"]
 
 
+@pytest.mark.parametrize("missing", ["parent", "child"])
+@pytest.mark.parametrize("provider", ["s3", "gcs"])
+def test_overlapping_inventories_require_complete_history(
+    inventories, tmp_path, missing, provider
+):
+    plan, reports, write, now = inventories
+    parent = next(s for s in plan["scopes"] if s["id"] == provider)
+    child = deepcopy(parent)
+    child.update(id="nested", report="nested.json", inventory="nested.inventory")
+    child["scope"]["prefix"] = "vault/b" if provider == "s3" else "cold/o"
+    plan["scopes"].append(child)
+    reports["nested"] = deepcopy(reports[provider])
+    original = json.loads((tmp_path / parent["inventory"]).read_bytes())
+    sibling = deepcopy(parent)
+    sibling.update(id="sibling", report="sibling.json", inventory="sibling.inventory")
+    sibling["scope"]["prefix"] = "vault/c" if provider == "s3" else "cold/p"
+    plan["scopes"].append(sibling)
+    reports["sibling"] = deepcopy(reports[provider])
+    for name, scope in (("parent", parent), ("child", child), ("sibling", sibling)):
+        report = reports[scope["id"]]
+        inventory = deepcopy(original)
+        inventory["prefix"] = report["prefix"] = scope["scope"]["prefix"]
+        if provider == "s3":
+            report["latest_versions"][0].update(version_id="marker", delete_marker=True)
+            report["delete_marker_count"] = 1
+        if name == "sibling":
+            report["copies"] = inventory["copies"] = []
+            if provider == "s3":
+                report.update(latest_versions=[], delete_marker_count=0)
+        elif name != missing:
+            for document in (inventory, report):
+                extra = deepcopy(document["copies"][0])
+                if provider == "s3":
+                    extra["version_id"] = "archived"
+                else:
+                    extra["restore_token"] = "second"
+                document["copies"].append(extra)
+            if provider == "gcs":
+                key = report["retiring_keys"][0]
+                report["copies"][-1].update(
+                    kms_key_name=key + "/cryptoKeyVersions/1",
+                    required_retiring_keys=[key],
+                )
+                report["status"] = evidence.DEPENDENCY
+        raw = json.dumps(inventory).encode()
+        (tmp_path / scope["inventory"]).write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert result["fleet"]["unverified_scopes"] == [provider, "nested"]
+    assert "dependency_manifest" not in result
+    if provider == "gcs":
+        target = next(row for row in result["fleet"]["keys"] if row["key"] == key)
+        assert target["dependencies"] == [
+            dict(
+                scope_id="nested" if missing == "parent" else provider,
+                name="cold/one",
+                generation="12",
+                state="soft_deleted",
+                restore_token="second",
+            )
+        ]
+
+
 @pytest.mark.parametrize("deleted", [False, True])
 def test_overlapping_s3_heads_must_agree(inventories, tmp_path, deleted):
     plan, reports, write, now = inventories
@@ -1456,8 +1535,8 @@ def test_overlapping_s3_heads_must_agree(inventories, tmp_path, deleted):
         ("soft_deleted", {}, {"state": "noncurrent"}, True),
         ("soft_deleted", {}, {"metageneration": "6"}, True),
         ("soft_deleted", {}, {"size_bytes": 1025}, True),
-        ("soft_deleted", {}, {"generation": "13", "size_bytes": 1025}, False),
-        ("noncurrent", {}, {"generation": "13"}, False),
+        ("soft_deleted", {}, {"generation": "13", "size_bytes": 1025}, True),
+        ("noncurrent", {}, {"generation": "13"}, True),
         ("live", {}, {}, False),
         ("live", {}, {"generation": "13"}, True),
         ("live", {}, {"generation": "13", "state": "noncurrent"}, True),

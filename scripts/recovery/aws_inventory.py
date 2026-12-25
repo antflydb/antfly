@@ -20,6 +20,7 @@ import re
 
 from .archives import managed_table_inventory
 from .evidence import VerificationError, unique_fields
+from .key_dependency import evidence_rows
 from .retirement_targets import KMS_KEY_ARN
 
 
@@ -181,6 +182,28 @@ def s3_version_ref(prefix, key, version):
     if not isinstance(version, str) or version in ("", "null") or "\0" in version:
         raise VerificationError("expected a non-null S3 version ID")
     return key, version
+
+
+def validate_s3_heads(report, identities):
+    keys = {key for key, _ in identities}
+    heads = set()
+    deleted = 0
+    for row in evidence_rows(report["latest_versions"]):
+        ref = s3_version_ref(report["prefix"], row["object_key"], row["version_id"])
+        key = ref[0]
+        marker = row["delete_marker"]
+        if type(marker) is not bool or key in heads or marker == (ref in identities):
+            raise ValueError("inconsistent S3 latest version evidence")
+        heads.add(key)
+        deleted += marker
+    count = report["delete_marker_count"]
+    if (
+        type(count) is not int
+        or count < deleted
+        or (count and not heads)
+        or not keys.issubset(heads)
+    ):
+        raise ValueError("incomplete S3 latest version evidence")
 
 
 def validate_s3_key(arn, region):

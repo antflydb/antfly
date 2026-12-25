@@ -68,7 +68,6 @@ import json
 import os
 import re
 import sys
-from bisect import bisect_left, bisect_right
 from datetime import UTC, datetime
 from functools import partial
 from itertools import chain
@@ -208,7 +207,7 @@ from recovery.aws_inventory import (
     backup_point_bindings,
     validate_backup_vault_report,
     s3_retirement_inventory,
-    s3_version_ref,
+    validate_s3_heads,
     validate_s3_key,
 )
 from recovery.compute_inventory import (
@@ -217,6 +216,7 @@ from recovery.compute_inventory import (
 from recovery.compute_inventory import (
     inventory_copies as compute_inventory,
 )
+from recovery.object_inventory import conflicting_object_versions
 from recovery.retirement_targets import GCS
 from recovery.gcs_inventory import (
     SCOPE as GCS_SCOPE,
@@ -857,28 +857,6 @@ class FleetEvidence:
         return row
 
 
-def validate_s3_heads(report, identities):
-    keys = {key for key, _ in identities}
-    heads = set()
-    deleted = 0
-    for row in evidence_rows(report["latest_versions"]):
-        ref = s3_version_ref(report["prefix"], row["object_key"], row["version_id"])
-        key = ref[0]
-        marker = row["delete_marker"]
-        if type(marker) is not bool or key in heads or marker == (ref in identities):
-            raise ValueError("inconsistent S3 latest version evidence")
-        heads.add(key)
-        deleted += marker
-    count = report["delete_marker_count"]
-    if (
-        type(count) is not int
-        or count < deleted
-        or (count and not heads)
-        or not keys.issubset(heads)
-    ):
-        raise ValueError("incomplete S3 latest version evidence")
-
-
 def retained_bindings(entry, report, scan):
     """Compare independently pinned versions as well as identical bytes."""
     yield from scan.envelope_bindings
@@ -963,60 +941,6 @@ def retained_bindings(entry, report, scan):
         fmt = copy.get("format", "afe")
         if fmt in BACKUP_FORMATS:
             yield from retained_archive_bindings(copy, fmt, local=False)
-
-
-def conflicting_object_heads(reports):
-    """All scans covering an object must agree on its current version or deletion."""
-    buckets = {}
-    for scope_id, (entry, report, _) in reports.items():
-        provider = entry["audit"]
-        if provider in (S3, GCS):
-            buckets.setdefault((provider, report["bucket"]), {})[scope_id] = report
-    for (provider, _), scopes in buckets.items():
-        if len(scopes) < 2:
-            continue
-        # Historical copies remain independently inventoried. An S3 delete
-        # marker has an explicit version. GCS returns no live row on deletion.
-        views = {}
-        for scope_id, report in scopes.items():
-            if provider == S3:
-                views[scope_id] = {
-                    row["object_key"]: (row["version_id"], row["delete_marker"])
-                    for row in report["latest_versions"]
-                }
-            else:
-                views[scope_id] = {
-                    row["name"]: row["generation"]
-                    for row in report["copies"]
-                    if row["state"] == "live"
-                }
-        heads, counts, conflicts = {}, {}, set()
-        for view in views.values():
-            for key, head in view.items():
-                counts[key] = counts.get(key, 0) + 1
-                if heads.setdefault(key, head) != head:
-                    conflicts.add(key)
-        # Each prefix covers one contiguous interval. Count expected reports
-        # without scanning every key for every prefix.
-        keys = sorted(heads)
-        delta = [0] * (len(keys) + 1)
-        incomplete = set()
-        for scope_id, report in scopes.items():
-            prefix = report["prefix"]
-            start = bisect_left(keys, prefix)
-            end = bisect_right(keys, prefix, lo=start, key=lambda k: k[: len(prefix)])
-            delta[start] += 1
-            delta[end] -= 1
-            if end - start != len(views[scope_id]):
-                incomplete.add(scope_id)
-        covering = 0
-        for i, key in enumerate(keys):
-            covering += delta[i]
-            if covering != counts[key]:
-                conflicts.add(key)
-        for scope_id, view in views.items():
-            if scope_id in incomplete or not conflicts.isdisjoint(view):
-                yield scope_id
 
 
 def fleet_cipher_status(targets, reports, results):
@@ -1141,9 +1065,9 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
             status=UNVERIFIED,
             reason="table sibling coverage differs from fleet inventory",
         )
-    for scope_id in conflicting_object_heads(reports):
+    for scope_id in conflicting_object_versions(reports):
         results[scope_id].update(
-            status=UNVERIFIED, reason="conflicting current object versions"
+            status=UNVERIFIED, reason="conflicting current or retained object versions"
         )
     cipher_rows = (
         fleet_cipher_status(fleet_ciphers, reports, results) if fleet_ciphers else []

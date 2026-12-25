@@ -511,11 +511,14 @@ contains `object_key`, `version_id` and the boolean `delete_marker`.
 Refresh older S3 retirement reports that lack this evidence before
 running fleet reconciliation. The inventory schema stays unchanged.
 
-Overlapping prefix audits in the same bucket must agree on each current
-object version. A missing current object in one scope also blocks
-retirement. For GCS this comparison uses live generations. For S3 it
-includes the latest delete markers. Retained versions behind a marker
-continue to count toward recovery key dependencies.
+Overlapping prefix audits of a bucket must list the same current and
+retained versions for each object in their shared prefix. S3 audits must
+agree on the latest version or delete marker and every retained version
+behind it. GCS audits must agree on live, noncurrent and soft-deleted
+generations, including restore tokens. Distinct versions can use different
+keys. If a version appears in only one listing, retirement stays unverified
+for every scope covering that object. Refresh the affected inventories and
+audits together after a lifecycle change.
 
 An ordinary AFE version can select its own application keyring. For
 example, set `"recovery_profile": "previous"` on a historical version
