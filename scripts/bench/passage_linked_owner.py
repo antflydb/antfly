@@ -110,14 +110,29 @@ def scoped_reply(reply, group, rows):
     return ids, lookups, hits
 
 
-def checked_stop(docker, container, phase):
+def close_progress(log):
+    # A DB may close and reopen multiple times. Use the last phase of each
+    # attempt, never report IDs, paths, request contents or other log lines.
+    attempts = {}
+    for step, attempt in re.findall(
+        r"antfly_close phase=([a-z_]+) at_ns=\d+ close_id=(\d+)", log
+    ):
+        attempts[attempt] = step
+    return sorted(attempts.values())
+
+
+def checked_stop(docker, container, phase, *, profile=False):
     # Stop is idempotent even for a process that already crashed.
     docker("stop", "--timeout", "60", container)
     state = json.loads(docker("inspect", "--format", "{{json .State}}", container))
     if state["Status"] != "exited" or state["ExitCode"] != 0 or state["OOMKilled"]:
+        detail = ""
+        if profile:
+            logs = docker("logs", "--tail", "4096", container, stderr=subprocess.STDOUT)
+            detail = f", close phases={close_progress(logs)}"
         raise RuntimeError(
             f"unclean shutdown after {phase}, exit={state['ExitCode']} "
-            f"oom={state['OOMKilled']}"
+            f"oom={state['OOMKilled']}{detail}"
         )
 
 
@@ -131,6 +146,20 @@ def run(args, dense):
     auth = "Basic " + base64.b64encode(("admin:" + secret).encode()).decode()
     image = docker("image", "inspect", "-f", "{{.Id}}", "busybox:1.36")
     check_scope = dense and args.verify_ordinal_scope
+    transition = dense and args.serving_transition
+    extra = []
+    if transition:
+        for setting in (
+            "ORDINAL_EXPAND=1",
+            "ORDINAL_MIB=64",
+            "LSM_RELEASE_MIB=128",
+            "HOT_POSTING_MIB=320",
+            "DENSE_REPLAY_SUBTREES=1",
+            "POST_REPLAY_RECLAIM=1",
+            "POST_INGEST_READ_TRIM=1",
+        ):
+            extra.extend(("-e", "ANTFLY_EXPERIMENT_" + setting))
+        extra.extend(("-e", "ANTFLY_DB_OPEN_PROFILE=1"))
     # Run both paths over the same durable tree. The marker only affects
     # the second process, which performs authoritative uncached lookups.
     launcher = []
@@ -156,6 +185,7 @@ def run(args, dense):
         "nofile=65536:65536",
         "-e",
         "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD",
+        *extra,
         *([] if args.unprofiled else ["-e", "ANTFLY_BENCH_OWNER_ALLOCATIONS=1"]),
         *(["-e", "ANTFLY_EXPERIMENT_OWNER_SLABS=1"] if args.owner_slabs else []),
         "-p",
@@ -252,36 +282,55 @@ def run(args, dense):
                 "type": "string",
                 "x-antfly-field": {"type": "keyword"},
             }
-        info = request(
-            table,
-            {
-                "num_shards": 1,
-                "schema": {
-                    "default_type": "default",
-                    "document_schemas": {"default": {"schema": schema}},
-                },
-            },
-        )
-        names = ["full_text_index_v" + str(info["schema"]["version"])]
-        if dense:
-            names.append("vec")
-            request(
-                table + "/indexes/vec",
+
+        def create_table(target):
+            info = request(
+                target,
                 {
-                    "type": "embeddings",
-                    "dimension": 768,
-                    "external": True,
-                    "distance_metric": "cosine",
-                    "quantization_bits": 4,
+                    "num_shards": 1,
+                    "schema": {
+                        "default_type": "default",
+                        "document_schemas": {"default": {"schema": schema}},
+                    },
                 },
+            )
+            names = ["full_text_index_v" + str(info["schema"]["version"])]
+            if dense:
+                names.append("vec")
+                request(
+                    target + "/indexes/vec",
+                    {
+                        "type": "embeddings",
+                        "dimension": 768,
+                        "external": True,
+                        "distance_metric": "cosine",
+                        "quantization_bits": 4,
+                    },
+                )
+            return names
+
+        serving = table + "active"
+        serving_rows = 4096
+        serving_names = create_table(serving) if transition else []
+        names = create_table(table)
+
+        def indexed(target, indexes, count):
+            return all(
+                request(target + "/indexes/" + name)["status"]["total_indexed"] == count
+                for name in indexes
             )
 
         def ready():
-            return all(
-                request(table + "/indexes/" + name)["status"]["total_indexed"]
-                == args.rows
-                for name in names
+            return indexed(table, names, args.rows) and indexed(
+                serving, serving_names, serving_rows
             )
+
+        def insert(target, docs):
+            result = request(
+                target + "/batch", {"inserts": docs, "sync_level": "write"}
+            )
+            if result.get("status") != "committed":
+                raise ValueError("missing acknowledgement")
 
         rng = random.Random(17)
         timeline = {}
@@ -305,10 +354,14 @@ def run(args, dense):
                             }
                         )
                 docs[str(k)] = doc
-            result = request(table + "/batch", {"inserts": docs, "sync_level": "write"})
-            if result.get("status") != "committed":
-                raise ValueError("missing acknowledgement")
+            if transition and start < serving_rows:
+                insert(serving, docs)
+                if start + 128 == serving_rows:
+                    wait_for(lambda: indexed(serving, serving_names, serving_rows))
+            insert(table, docs)
             if (start + 128) % 4096 == 0:
+                if transition:
+                    ordered_ids(request(serving + "/query", probes[0]), serving_rows)
                 timeline[str(start + 128)] = measure()
         wait_for(ready)
         # Allow the server's normal stats sampler to observe each boundary.
@@ -325,6 +378,12 @@ def run(args, dense):
 
             def search(cached):
                 results = []
+                if transition:
+                    results.append(
+                        ordered_ids(
+                            request(serving + "/query", probes[0]), serving_rows
+                        )
+                    )
                 total, hits = 0, 0
                 for q in probes:
                     results.append(ordered_ids(request(table + "/query", q), args.rows))
@@ -351,7 +410,7 @@ def run(args, dense):
             before = search(True)
             if check_scope:
                 docker("exec", container, "touch", "/tmp/control")
-            checked_stop(docker, container, "ingestion")
+            checked_stop(docker, container, "ingestion", profile=transition)
             for cycle in range(1, args.restarts + 1):
                 docker("start", container)
                 refresh_ports()
@@ -364,7 +423,7 @@ def run(args, dense):
                     if not args.unprofiled:
                         time.sleep(12)
                     timeline["recovered"] = measure()
-                checked_stop(docker, container, f"recovery {cycle}")
+                checked_stop(docker, container, f"recovery {cycle}", profile=transition)
         return timeline
     finally:
         docker("rm", "-f", "-v", container)
@@ -378,6 +437,11 @@ def main():
     p.add_argument("--polls", type=int, default=64)
     p.add_argument("--timeout", type=int, default=180)
     p.add_argument("--owner-slabs", action="store_true")
+    p.add_argument(
+        "--serving-transition",
+        action="store_true",
+        help="exercise two live owners, posting residency, replay reclamation and shutdown",
+    )
     p.add_argument("--verify-restart", action="store_true")
     p.add_argument("--restarts", type=int, default=1)
     p.add_argument(
@@ -400,6 +464,8 @@ def main():
         p.error("--unprofiled is incompatible with --require-attribution")
     if args.verify_ordinal_scope and not args.verify_restart:
         p.error("--verify-ordinal-scope requires --verify-restart")
+    if args.serving_transition and not args.verify_ordinal_scope:
+        p.error("--serving-transition requires --verify-ordinal-scope")
     if not (
         4096 <= args.rows <= 65536
         and args.rows % 128 == 0
@@ -420,6 +486,7 @@ def main():
                     "sha256": digest,
                     "rows": args.rows,
                     "owner_slabs": args.owner_slabs,
+                    "serving_transition": args.serving_transition and dense,
                     "ordinal_scope_checked": dense and args.verify_ordinal_scope,
                     "restart_checked": args.verify_restart,
                     "clean_restarts": args.restarts if args.verify_restart else 0,

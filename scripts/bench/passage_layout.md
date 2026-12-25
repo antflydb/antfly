@@ -1200,6 +1200,16 @@ pass, including the last one. A nonzero exit fails the run even if all
 searches matched and Docker successfully completed the stop request.
 Successful recovery from a copy of a failed run is a separate observation.
 
+Add `--serving-transition` with `--verify-restart --verify-ordinal-scope`
+to keep a 4,096-row owner active while the second owner ingests data.
+The dense arm enables the 320 MiB posting budget, 64 MiB ordinal windows,
+128 MiB LSM release setting and replay and read trimming. It also enables
+the built-in close phase log. Use `--owner-slabs` to include the allocator
+experiment. The fixture issues one serving query per 4,096 writes and
+checks the ordering for both owners across restarts. A shutdown failure
+reports the final recorded phase per close attempt. These lifecycle
+markers can narrow a failure to a stage but do not prove its cause.
+
 Here are the idle readings from one Linux arm64 smoke comparison using
 the v0.3.x build at `77c4e4dc79`, four CPUs and a 3 GiB container limit.
 

@@ -45,6 +45,30 @@ def metrics():
 
 
 class LinkedOwnerTest(unittest.TestCase):
+    def test_shutdown_progress_separates_owners_and_redacts_other_events(self):
+        def docker(*args, **kwargs):
+            if args[0] == "inspect":
+                return json.dumps(
+                    {"Status": "exited", "ExitCode": 139, "OOMKilled": False}
+                )
+            if args[0] == "logs":
+                return (
+                    "unrelated log output\n"
+                    "antfly_close phase=begin at_ns=22 close_id=5\n"
+                    "antfly_close phase=begin at_ns=34 close_id=6\n"
+                    "antfly_close phase=core_deinit at_ns=35 close_id=6\n"
+                    "antfly_close phase=end at_ns=47 close_id=5\n"
+                )
+            return "subject"
+
+        with self.assertRaises(RuntimeError) as failure:
+            checked_stop(docker, "subject", "ingestion", profile=True)
+        self.assertEqual(
+            str(failure.exception),
+            "unclean shutdown after ingestion, exit=139 oom=False, "
+            "close phases=['core_deinit', 'end']",
+        )
+
     def test_shutdown_status_is_checked_even_after_a_successful_stop(self):
         state = {"Status": "exited", "ExitCode": 0, "OOMKilled": False}
 
