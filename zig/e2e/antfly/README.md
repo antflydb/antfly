@@ -339,6 +339,30 @@ known plaintext markers. These cases exercise engine encryption. To test
 filesystem remounts separately, run `test_encrypted_tenant_streamed_snapshot`
 with `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` on an encrypted-volume test host.
 
+To produce a JSON report for all four protected restore routes, run the
+following from the repository root after building the probe above.
+
+```bash
+ANTFLY_TENANT_SDK_PROBE="$PWD/zig/zig-out/bin/tenant-sdk-probe" \
+PYTHONPATH="$PWD/scripts" zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus protected-tenant-recovery --binary zig/zig-out/bin/antfly
+```
+
+The runner fingerprints the server and probe and requires all four
+source and destination combinations of Raft and QuePaxa. Cross-backend
+cases start by migrating a nine-row in-memory plaintext backup to an
+encrypted stream. They add the same 129-row increment as the direct
+streaming cases and never stage the plaintext archive on disk.
+Each deployment has three metadata and three data voters. Each data
+voter has two shared directory keys and four keys per table for the
+grants, source and destination tables. The
+test authenticates all 42 data stores and six catalog stores on each
+side, moves the source keyrings out of their configured paths before
+restoring and checks that no store ID survives the transfer. The report
+records the cold read count, process restarts, source access denial and
+verified store counts for each route.
+It records zero filesystem remounts.
+
 The operator cases reopen an older image with the same node identities and
 require current grants before serving tenant rows. Both use the original
 replication backend. The rolling case verifies a cursor issued before the

@@ -135,13 +135,23 @@ def tenant_cluster(request, monkeypatch):
 @e2e_resource("antfly_process")
 def recovery_cluster(request, monkeypatch):
     # The source has to be completely gone before starting the destination.
-    return lambda **options: _tenant_cluster(request, monkeypatch, **options)
+    return lambda: _tenant_cluster(request, monkeypatch)
 
 
 @contextmanager
-def _tenant_cluster(request, monkeypatch, *, encrypted_root=None, protected_work=None):
+def _tenant_cluster(
+    request,
+    monkeypatch,
+    *,
+    encrypted_root=None,
+    protected_work=None,
+    protected_backend=None,
+):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     mode = getattr(request, "param", None)
+    if protected_backend is not None:
+        assert protected_backend in ("raft", "quepaxa")
+        mode = f"{protected_backend}-protected"
     if isinstance(mode, dict):
         mode = mode.copy()
     if mode in ("rolling", "rolling-quepaxa") or (
@@ -449,16 +459,35 @@ def test_tenant_quota_process_loss(tenant_cluster):
     c.assert_processes_alive()
 
 
-def _setup_ddl_rejected(diagnostic, *, policy=False):
+def _idle_retry(diagnostic, *, standalone=False):
     # Listening can precede catalog publication. A transaction ID, receipt
     # or mutation outcome requires reconciliation instead of a blind retry.
-    if not (
+    fields = {"code", "message", "retryable"}
+    if not standalone:
+        fields.add("transaction_status")
+    return (
         isinstance(diagnostic, dict)
-        and diagnostic.keys() == {"code", "message", "retryable", "transaction_status"}
+        and diagnostic.keys() == fields
         and diagnostic["code"] == "53300"
         and diagnostic["retryable"] is True
-        and diagnostic["transaction_status"] == "idle"
-    ):
+        and (standalone or diagnostic["transaction_status"] == "idle")
+    )
+
+
+def _retryable_consistent_read(diagnostic):
+    message = "A consistent SQL statement read is temporarily unavailable."
+    # A standalone SELECT can omit transaction_status. DDL still
+    # requires an explicit idle status via _setup_ddl_rejected.
+    return (
+        _idle_retry(diagnostic) or _idle_retry(diagnostic, standalone=True)
+    ) and diagnostic["message"] in (
+        message,
+        message + " Retry the complete statement after a bounded delay.",
+    )
+
+
+def _setup_ddl_rejected(diagnostic, *, policy=False):
+    if not _idle_retry(diagnostic):
         return False
     if diagnostic["message"] == (
         "The relation catalog publication is not ready to authorize this DDL. "
@@ -466,11 +495,7 @@ def _setup_ddl_rejected(diagnostic, *, policy=False):
         "then retry the complete DDL."
     ):
         return True
-    message = "A consistent SQL statement read is temporarily unavailable."
-    return policy and diagnostic["message"] in (
-        message,
-        message + " Retry the complete statement after a bounded delay.",
-    )
+    return policy and _retryable_consistent_read(diagnostic)
 
 
 def _setup_ddl(admin, endpoint, statement, *params, policy=False):
@@ -504,6 +529,11 @@ def test_policy_precommit_read_failure():
         "retryable": True,
     }
     assert _setup_ddl_rejected(idle, policy=True)
+    assert _retryable_consistent_read(idle)
+    standalone = idle.copy()
+    del standalone["transaction_status"]
+    assert _retryable_consistent_read(standalone)
+    assert not _setup_ddl_rejected(standalone, policy=True)
     for changed in (
         {"transaction_id": "1"},
         {"mutation_outcome": "unknown"},
@@ -512,6 +542,7 @@ def test_policy_precommit_read_failure():
         {"retryable": False},
     ):
         assert not _setup_ddl_rejected({**idle, **changed}, policy=True)
+        assert not _retryable_consistent_read({**idle, **changed})
 
 
 def _create_documents(admin, endpoint):
@@ -2747,6 +2778,54 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
     c.assert_processes_alive()
 
 
+def _cold_tenant_read(base, auth, body):
+    # Registration can precede availability of the consistent SQL read.
+    # Retry only the fixture's read-only probes while the roster is pinned.
+    assert body["statement"] in {
+        "SELECT label FROM tenant_docs",
+        "SELECT count(*) FROM tenant_restore",
+        "SELECT label FROM tenant_restore ORDER BY label",
+    }
+    deadline = time.monotonic() + 45
+    while True:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "cold tenant SQL read timed out"
+        response = requests.post(
+            base + "/sql", auth=auth, json=body, timeout=min(30, remaining)
+        )
+        if response.status_code != 503 or not _retryable_consistent_read(
+            response.json()
+        ):
+            return response
+        time.sleep(0.25)
+
+
+def test_cold_tenant_read_retries_only_consistency_diagnostic(monkeypatch):
+    from unittest.mock import Mock
+
+    body = {"statement": "SELECT label FROM tenant_docs"}
+    unavailable = Mock(status_code=503)
+    unavailable.json.return_value = dict(
+        code="53300",
+        retryable=True,
+        message="A consistent SQL statement read is temporarily unavailable. Retry the complete statement after a bounded delay.",
+    )
+    denied = Mock(status_code=403)
+    post = Mock(side_effect=[unavailable, denied])
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    assert _cold_tenant_read("local", None, body) is denied
+    assert post.call_count == 2
+    assert all(call.kwargs["json"] == body for call in post.call_args_list)
+    post.reset_mock()
+    post.side_effect = [unavailable]
+    unavailable.json.return_value["transaction_id"] = 1
+    assert _cold_tenant_read("local", None, body) is unavailable
+    with pytest.raises(AssertionError):
+        _cold_tenant_read("local", None, {"statement": "DELETE FROM tenant_docs"})
+    assert post.call_count == 1
+
+
 def _tenant_worker(
     c,
     base,
@@ -2799,16 +2878,25 @@ def _tenant_worker(
                 {key: {"enabled": True, "revision": 1, "audience_id": "red", **fields}},
             )
 
-    def sql(statement, params=None, expected=200, *, limit=None, recover=False):
+    def sql(
+        statement,
+        params=None,
+        expected=200,
+        *,
+        limit=None,
+        recover=False,
+        cold_read=False,
+    ):
         body = {"statement": statement, "parameters": params or []}
         if limit is not None:
             body["limit"] = limit
-        response = requests.post(
-            base + "/sql",
-            auth=(username, password),
-            json=body,
-            timeout=30,
-        )
+        if cold_read:
+            assert not recover
+            response = _cold_tenant_read(base, (username, password), body)
+        else:
+            response = requests.post(
+                base + "/sql", auth=(username, password), json=body, timeout=30
+            )
         # Only a tenant transaction carries a request-bound durable receipt.
         # Ask again with the exact same body after an explicit unknown result.
         # A timeout, a generic refusal, or another unknown remains a failure.
@@ -5074,7 +5162,7 @@ def test_restored_grant_waits_for_readiness(monkeypatch):
         assert admin.get.call_count == 1
 
 
-def _tenant_replica_envelopes(cluster, groups, values, work):
+def _tenant_replica_envelopes(cluster, groups, markers, work, *, expected_groups):
     """Authenticate stopped stores before backup, then audit the restored image."""
     from test_backup_restore import (
         QuePaxaShard,
@@ -5087,7 +5175,7 @@ def _tenant_replica_envelopes(cluster, groups, values, work):
         quepaxa_inventory,
         raft_inventory,
     )
-    from recovery_files import assert_voter_no_cleartext, embedded_markers
+    from recovery_files import assert_voter_no_cleartext
 
     def register(name, members):
         rows = {
@@ -5103,12 +5191,10 @@ def _tenant_replica_envelopes(cluster, groups, values, work):
             json.dump(dict(version=1, envelopes=rows), output)
         return path, file_sha256(path).hex()
 
-    assert len(groups) == 2
-    markers = tuple(
-        marker for value in values for marker in embedded_markers(value.encode())
-    )
+    assert len(groups) == expected_groups
     roots = {
-        node: cluster.root / f"data-{node}-replicas" for node in cluster.data_node_ids
+        node: cluster._data_volume(node) / f"data-{node}-replicas"
+        for node in cluster.data_node_ids
     }
     ids = {
         node: (root / "root_identity.checkpoint").read_bytes()
@@ -5190,7 +5276,7 @@ def _tenant_replica_envelopes(cluster, groups, values, work):
                 )
             )
     for node in roots:
-        assert_voter_no_cleartext(cluster.root, node, markers)
+        assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
     assert len(stores) == len(set(stores.values())) == 3 * (2 + 4 * len(groups))
 
     def check_restore():
@@ -5199,7 +5285,8 @@ def _tenant_replica_envelopes(cluster, groups, values, work):
         for collect, options in audits:
             collect(**options)
         for node in roots:
-            assert_voter_no_cleartext(cluster.root, node, markers)
+            assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
+        return frozenset(stores.values())
 
     return check_restore
 
@@ -5421,8 +5508,14 @@ def _operator_cluster_restore(c, tmp_path, monkeypatch, *, live, protected):
         groups = _placed_raft_groups(c)
     quiesce()
     if protected:
+        from recovery_files import embedded_markers
+
+        markers = [
+            *embedded_markers(revoked.encode()),
+            *embedded_markers(prefix.encode()),
+        ]
         check_restore = _tenant_replica_envelopes(
-            c, groups, (revoked, prefix), tmp_path
+            c, groups, markers, tmp_path, expected_groups=2
         )
     # Exclude only the fixture's open stdout/stderr handles. Preserve all
     # database files, including any storage or replication logs.
@@ -5936,20 +6029,53 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     _check_tenant_streamed_snapshot(recovery_cluster, tmp_path)
 
 
+def _tenant_catalog_stores(cluster, markers):
+    from recovery_files import assert_no_cleartext
+    from test_backup_restore import _verify_directory_key
+
+    with pytest.MonkeyPatch.context() as env:
+        env.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+        from recovery.quepaxa import catalog_targets
+        from recovery.replica_directories import raft_catalog_targets
+
+    stores = set()
+    for node in range(1, 4):
+        root = cluster.root / f"metadata-{node}-replicas"
+        assert_no_cleartext(root, markers)
+        targets = (
+            raft_catalog_targets(node)
+            if cluster.backend == "raft"
+            else catalog_targets(node, cluster.catalog_incarnation.encode().hex())
+        )
+        for target in targets:
+            role = target.role.upper()
+            ring = cluster.process_env[
+                f"ANTFLY_{cluster.backend.upper()}_{role}_KEYRING"
+            ]
+            receipt = _verify_directory_key(
+                cluster.cli_binary, root / target.path, target.owner, ring, role
+            )
+            stores.add(receipt["store_id"])
+    assert len(stores) == 6
+    return stores
+
+
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
 )
+@e2e_resource("antfly_process")
 @pytest.mark.parametrize(
-    "recovery_cluster",
-    ["raft-protected", _quepaxa_case("quepaxa-protected")],
-    indirect=True,
+    "route",
+    [
+        "raft-protected",
+        _quepaxa_case("quepaxa-protected"),
+        _quepaxa_case("raft-to-quepaxa"),
+        _quepaxa_case("quepaxa-to-raft"),
+    ],
 )
-def test_protected_tenant_streamed_snapshot(recovery_cluster, tmp_path):
-    from recovery_files import (
-        assert_no_cleartext,
-        assert_voter_no_cleartext,
-        embedded_markers,
-    )
+def test_protected_tenant_streamed_snapshot(route, tmp_path, request, monkeypatch):
+    from test_backup_restore import _placed_raft_groups
+    from recovery_files import assert_no_cleartext, embedded_markers
 
     archive = tmp_path / "archive"
     archive.mkdir(mode=0o700)
@@ -5959,25 +6085,63 @@ def test_protected_tenant_streamed_snapshot(recovery_cluster, tmp_path):
         b"added-128",
         _native_key("t0", "a8").encode(),
     ]
-    stages = iter(("source", "target"))
+    stores = {}
+    source, _, target = route.removesuffix("-protected").partition("-to-")
+    stages = iter((("source", source), ("target", target or source)))
 
     @contextmanager
     def protected_cluster():
         # Open the destination with fresh local keys. Only the portable
         # stream and its separately supplied key cross between deployments.
-        work = tmp_path / next(stages)
+        stage, backend = next(stages)
+        work = tmp_path / stage
         work.mkdir(mode=0o700)
-        with recovery_cluster(protected_work=work) as cluster:
+        with (
+            monkeypatch.context() as env,
+            _tenant_cluster(
+                request, env, protected_work=work, protected_backend=backend
+            ) as cluster,
+        ):
+            assert cluster.backend == backend
             yield cluster
             cluster.assert_processes_alive()
+            groups = _placed_raft_groups(cluster)
             for group in (cluster.data_procs, cluster.metadata_procs):
                 stop_processes(group, grace_s=35)
                 assert all(p.returncode in (0, -15) for p in group)
-            for node in cluster.data_node_ids:
-                assert_voter_no_cleartext(cluster._data_volume(node), node, markers)
+            # Authenticate the two shared stores and all four stores
+            # for each of grants, source documents and restored documents.
+            verify = _tenant_replica_envelopes(
+                cluster, groups, markers, work, expected_groups=3
+            )
+            data = verify()
+            catalog = _tenant_catalog_stores(cluster, markers)
+            assert data.isdisjoint(catalog)
+            stores[stage] = data | catalog
+            request.node.user_properties.extend(
+                [
+                    (f"tenant_cold_{stage}_{cluster.backend}_stores", len(data)),
+                    (
+                        f"tenant_cold_{stage}_{cluster.backend}_catalog_stores",
+                        len(catalog),
+                    ),
+                ]
+            )
             assert_no_cleartext(archive, markers)
+        if stage == "source":
+            # A retained path in the restore configuration must not be
+            # able to open a source ring after the source has shut down.
+            work.rename(tmp_path / "source-offline")
 
-    cold = _check_tenant_streamed_snapshot(protected_cluster, archive, prefix=prefix)
+    migrate = bool(target)
+    cold = _check_tenant_streamed_snapshot(
+        protected_cluster, archive, prefix=prefix, migrate=migrate
+    )
+    cold.setdefault("migrated_base_rows", 0)
+    assert stores["source"].isdisjoint(stores["target"])
+    request.node.user_properties.extend(
+        ("tenant_cold_" + field, value) for field, value in cold.items()
+    )
     assert cold["readback_rows"] == 138
     assert cold["restarted_processes"] == 6
 
@@ -6360,15 +6524,19 @@ def _check_retained_tenant_backups(root, reports):
             "merged",
             "rotated",
         ]
-        return [
-            (c["role"], c["key_reference"], c["key_version"], c["member"])
-            for row in scan.resources
-            for c in row["components"]
-        ], scan.tenant_chains["rotated"]
+        return (
+            [
+                (c["role"], c["key_reference"], c["key_version"], c["member"])
+                for row in scan.resources
+                for c in row["components"]
+            ],
+            scan.tenant_chains["rotated"],
+            scan.tenant_chains["chain"]["base_rows"],
+        )
 
 
 def _check_tenant_streamed_snapshot(
-    recovery_cluster, tmp_path, *, offline=None, prefix=""
+    recovery_cluster, tmp_path, *, offline=None, prefix="", migrate=False
 ):
     def fresh_key():
         return base64.b64encode(secrets.token_bytes(32)).decode()
@@ -6405,7 +6573,7 @@ def _check_tenant_streamed_snapshot(
         )
         grant(export_rows=True, raw_changes=True, sql_transactions=True)
         run(
-            "tenant-stream-export",
+            "tenant-stream-migrate" if migrate else "tenant-stream-export",
             base,
             password=password,
             key=key,
@@ -6456,11 +6624,15 @@ def _check_tenant_streamed_snapshot(
         labels.extend(prefix + row_label("t0", i) for i in range(9))
 
         def verify_rows():
-            denied = sql("SELECT label FROM tenant_docs", expected=403)
+            denied = sql("SELECT label FROM tenant_docs", expected=403, cold_read=True)
             assert "rows" not in denied
-            assert sql("SELECT count(*) FROM tenant_restore")["rows"] == [["138"]]
+            assert sql("SELECT count(*) FROM tenant_restore", cold_read=True)[
+                "rows"
+            ] == [["138"]]
             result = sql(
-                "SELECT label FROM tenant_restore ORDER BY label", limit=len(labels) + 1
+                "SELECT label FROM tenant_restore ORDER BY label",
+                limit=len(labels) + 1,
+                cold_read=True,
             )
             assert result["rows"] == [[label] for label in labels]
             target.assert_processes_alive()
@@ -6520,7 +6692,7 @@ def _check_tenant_streamed_snapshot(
         assert wait_until(ready, timeout_s=90) == topology
         # Verify all retained generations after the destination remount,
         # using report digests saved outside the volume before the crash.
-        members, chain = _check_retained_tenant_backups(tmp_path, reports)
+        members, chain, base_rows = _check_retained_tenant_backups(tmp_path, reports)
         assert members == [
             ("base", "fixture", "1", pins["BaseSHA256"]),
             ("segment", "fixture", "2", pins["SegmentSHA256"]),
@@ -6538,13 +6710,16 @@ def _check_tenant_streamed_snapshot(
             chain,
             probe,
         )
-        return dict(
+        cold = dict(
             inventory_members=len(members),
             restarted_processes=len(processes),
             remounts=int(offline is not None),
             readback_rows=summary["row_count"],
             source_status=403,
         )
+        if migrate:
+            cold["migrated_base_rows"] = base_rows
+        return cold
 
 
 @tenant_replication_backends

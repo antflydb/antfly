@@ -93,6 +93,7 @@ RELEASE_FOCUSES = (STANDBY_UPGRADE_FOCUS, RAFT_UPGRADE_FOCUS)
 PEER_FOCUS = "consensus-peer-tls"
 PEER_DISK_FOCUS = "encrypted-peer-recovery"
 TENANT_FOCUS = "encrypted-tenant-sdk"
+TENANT_STORAGE_FOCUS = "protected-tenant-recovery"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
 DERIVED_FOCUS = "encrypted-derived-grants"
@@ -256,6 +257,12 @@ def derived_matrix(backend):
     }
 
 
+TENANT_STORAGE_ROUTES = {
+    "raft-protected": ("raft", "raft"),
+    "quepaxa-protected": ("quepaxa", "quepaxa"),
+    "raft-to-quepaxa": ("raft", "quepaxa"),
+    "quepaxa-to-raft": ("quepaxa", "raft"),
+}
 FOCUSED = {
     **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
@@ -289,6 +296,11 @@ FOCUSED = {
     },
     OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
     GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
+    TENANT_STORAGE_FOCUS: {
+        "test_tenant_failover": {
+            "test_protected_tenant_streamed_snapshot": tuple(TENANT_STORAGE_ROUTES),
+        },
+    },
     TENANT_FOCUS: {
         "test_tenant_failover": {
             "test_encrypted_tenant_sdk": ("transaction", "backup", "delivery"),
@@ -507,6 +519,10 @@ TENANT_COLD = {
     "readback_rows": 138,
     "source_status": 403,
 }
+TENANT_STORAGE_CASES = {
+    f"test_tenant_failover.py::test_protected_tenant_streamed_snapshot[{route}]": endpoints
+    for route, endpoints in TENANT_STORAGE_ROUTES.items()
+}
 TENANT_LARGE_CASE = (
     "test_tenant_failover.py::test_encrypted_tenant_streamed_snapshot[large]"
 )
@@ -718,18 +734,31 @@ def session_measurements(case, name):
 
 def recovery_timings(case, name):
     timings = session_measurements(case, name)
+    route = TENANT_STORAGE_CASES.get(name)
+    cold = TENANT_COLD if name == TENANT_INCREMENTAL_CASE else None
+    if route:
+        source, target = route
+        cold = {
+            **TENANT_COLD,
+            "remounts": 0,
+            "migrated_base_rows": 9 if source != target else 0,
+            f"source_{source}_stores": 42,
+            f"target_{target}_stores": 42,
+            f"source_{source}_catalog_stores": 6,
+            f"target_{target}_catalog_stores": 6,
+        }
     measurements = {}
     for prop in case.findall("./properties/property"):
         key = prop.get("name")
-        if name == TENANT_INCREMENTAL_CASE and key and key.startswith("tenant_cold_"):
+        if cold and key and key.startswith("tenant_cold_"):
             field = key.removeprefix("tenant_cold_")
             if (
-                field not in TENANT_COLD
+                field not in cold
                 or field in measurements
-                or prop.get("value") != str(TENANT_COLD[field])
+                or prop.get("value") != str(cold[field])
             ):
                 raise ValueError(f"invalid tenant measurement: {key}")
-            measurements[field] = TENANT_COLD[field]
+            measurements[field] = cold[field]
             continue
         if key and key.startswith("tenant_"):
             if (
@@ -759,9 +788,11 @@ def recovery_timings(case, name):
         if not math.isfinite(seconds) or seconds <= 0:
             raise ValueError(f"invalid recovery measurement: {key}")
         timings[key] = seconds
-    if name == TENANT_INCREMENTAL_CASE:
-        if measurements.keys() != TENANT_COLD.keys():
+    if cold:
+        if measurements.keys() != cold.keys():
             raise ValueError("missing tenant measurements for cold recovery")
+        if route:
+            return {f"{source}_to_{target}_tenant_recovery": measurements}
         return {"tenant_cold_recovery": measurements}
     if name == TENANT_LARGE_CASE:
         if missing := TENANT_METRICS.keys() - measurements.keys():
@@ -1060,7 +1091,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None):
         PEER_DISK_FOCUS,
     )
     required = TLS_TOOLS if tls else ()
-    if focus == TENANT_FOCUS:
+    if focus in (TENANT_FOCUS, TENANT_STORAGE_FOCUS):
         if not os.environ.get("ANTFLY_TENANT_SDK_PROBE"):
             raise ValueError("set ANTFLY_TENANT_SDK_PROBE to the Go tenant probe")
         required = (("tenant_sdk", "ANTFLY_TENANT_SDK_PROBE"),)
@@ -1082,6 +1113,7 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None):
         PEER_DISK_FOCUS,
         OWNER_FOCUS,
         QUEPAXA_DERIVED_FOCUS,
+        TENANT_STORAGE_FOCUS,
     ):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
     if focus in VOLUME_FOCUSES:
