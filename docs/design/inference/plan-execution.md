@@ -6254,6 +6254,40 @@ on the other 8- and 9-speaker mixes. Left as tuned: the cause is the
 post-processing's trade-off, tuned on meeting recordings, and these
 read-speech mixes are the evaluation set, not a tuning set.
 
+A request can now choose: `min_silence_ms` on `DiarizationConfig` and
+the transcription diarization options (0 to 10,000; default the profile's
+value, 750 for a whole recording and 0 for streaming; 0 disables the
+merge) replaces the merge for chunk outputs, read, transcription,
+dictation, live sessions and the diarize CLI (`--min-silence-ms`). The
+default joins sub-750 ms pauses within a turn so a turn does not fragment
+at breaths; 0 reports them as silence, as benchmarks that score in-turn
+pauses do. The value enters the diarization configuration's identity
+only when set, so a speaker analysis or chunk recipe made under one value
+is never served for another, and existing caches keep their identity.
+Served on 36d4d8bc47 (chunk route, every 180 s mix once per setting),
+DER %:
+
+| Mix | Shipped (default) | `min_silence_ms: 0` | Reference |
+|-----|-------------------|---------------------|-----------|
+| 1, 0% | 0.18 | 0.20 | 0.48 |
+| 2, 0% | 1.55 | 0.80 | 0.70 |
+| 2, 10% | 1.68 | 0.43 | 0.26 |
+| 2, 30% | 3.82 | 2.87 | 2.74 |
+| 4, 0% | 2.07 | 1.83 | 2.60 |
+| 4, 10% | 2.16 | 1.86 | 2.74 |
+| 4, 30% | 2.74 | 2.32 | 3.47 |
+| 8, 0% | 2.60 | 2.39 | 3.61 |
+| 8, 10% | 1.90 | 2.26 | 2.91 |
+| 8, 30% | 2.78 | 2.90 | 3.81 |
+| 9, 0% | 7.71 | 7.96 | 8.22 |
+| 9, 10% | 5.74 | 6.30 | 7.73 |
+| 9, 30% | 5.32 | 6.32 | 7.05 |
+
+Both columns are the replay's to the hundredth. Strict is within 0.1 to
+0.2 points of the reference at two speakers (the padding) and ahead of it
+from four speakers up; `speakers_dropped` is unchanged by the setting.
+A value over 10,000 is refused with HTTP 400.
+
 **A ninth speaker.** On the 9-speaker mixes the voice without a slot is
 folded into an occupied slot at a low peak probability: 0.58 to 0.71 on
 average over its frames, where every separated speaker's averages 0.92 to
@@ -7133,8 +7167,9 @@ were back-pressured, not timed).
     10% overlap).
   - With two speakers the diarizer's error is 0.9 to 1.4 points over
     the reference's on read-speech mixes. Traced: identical
-    probabilities; the shipped post-processing's 750 ms gap merge. Left
-    as tuned on meeting recordings.
+    probabilities; the shipped post-processing's 750 ms gap merge. Kept
+    as the default (tuned on meeting recordings); `min_silence_ms: 0`
+    turns it off per request and is within 0.2 points of the reference.
   - `DictationSegment.words` in `specs/openapi/inference/api.yaml`
     still describes word spans as estimated; for Parakeet they are
     measured. The spec and generated clients were not regenerated.
