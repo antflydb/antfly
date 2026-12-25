@@ -24,6 +24,15 @@ for workload details and remaining release checks.
 | [Disk exhaustion](#a-full-disk-on-a-quepaxa-data-voter) | Three data and four metadata cases recovered acknowledged writes and accepted new ones. | QuePaxa on capacity-limited APFS images |
 | [Mixed writes and cold recovery](#mixed-writes-and-cold-recovery-on-a-shared-macos-arm64-host-december-24) | All 24 paired benchmark trials passed cold verification. | Shared host performance measurements need an isolated rerun. |
 
+The [matched harness](hosted_failover_comparison.py) reports two
+client-visible measures of interruption. Resume time starts at the fault
+and ends with the first successful request dispatched after it. The longest
+acknowledgement gap measures the largest interval between consecutive
+successful replies over the entire trial, including requests already in
+flight. Data and catalog operations have separate timelines. Only confirmed
+catalog receipts contribute. A stream with fewer than two confirmations has
+no measurable gap. Neither metric measures the internal quorum commit time.
+
 ### 256 KiB documents during voter loss
 
 On December 25, 2026 the harness at `91a74a7ee1` ran on a shared macOS arm64

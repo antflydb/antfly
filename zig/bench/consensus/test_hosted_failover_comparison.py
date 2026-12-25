@@ -27,6 +27,7 @@ from hosted_catalog_recovery import (
     create_mixed_catalog_objects,
     journal_counters,
     journal_deltas,
+    longest_ack_gap_ms,
     measure_public_mixed_rows,
     measure_public_voter_crash,
     placement_intents_complete,
@@ -134,6 +135,13 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 journal_deltas(invalid, start)
 
+    def test_ack_gaps_follow_completion_order_and_require_two_successes(self):
+        self.assertIsNone(longest_ack_gap_ms([]))
+        self.assertIsNone(longest_ack_gap_ms([42]))
+        self.assertEqual(longest_ack_gap_ms([42, 42]), 0)
+        completions = (t for t in [14_000_000, 1_750_000, 19_000_000, 1_000_000])
+        self.assertEqual(longest_ack_gap_ms(completions), 12.25)
+
     def test_trial_summary_keeps_fault_and_throughput_units_distinct(self):
         storage = {
             "metadata": {"total_bytes": 20, "allocated_total_bytes": 16},
@@ -160,7 +168,11 @@ class ComparisonTests(unittest.TestCase):
             "ms_to_first_new_update_ack": 11,
             "ms_to_first_new_catalog_commit": 200,
         }
+        row["updates"]["longest_ack_gap_ms"] = 0
+        row["catalog_creates"]["longest_ack_gap_ms"] = 250
         first = trial_metrics("metadata_crash", row, storage)
+        self.assertEqual(first["longest_catalog_ack_gap_ms"], 250)
+        self.assertEqual(first["longest_update_ack_gap_ms"], 0)
         self.assertEqual(first["retained_allocated_bytes"], 48)
         self.assertEqual(first["ms_to_first_new_catalog_commit"], 200)
         self.assertEqual(first["data_operations_per_s"], 123)
@@ -192,12 +204,14 @@ class ComparisonTests(unittest.TestCase):
                 "acknowledged_write_latency": {"p99_ms": 17},
                 "strong_read_latency": {"p99_ms": 8},
                 "ms_to_first_new_write_ack": 150,
+                "longest_ack_gap_ms": 170,
             },
             storage,
         )
         self.assertNotIn("data_operations_per_s", crash)
         self.assertEqual(crash["acknowledged_writes_per_s"], 45)
         self.assertEqual(crash["ms_to_first_new_write_ack"], 150)
+        self.assertEqual(crash["longest_write_ack_gap_ms"], 170)
 
     def test_voter_outcomes_survive_unrelated_log_traffic(self):
         with tempfile.TemporaryDirectory() as root:

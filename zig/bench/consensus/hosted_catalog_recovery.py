@@ -1087,6 +1087,14 @@ class CrashRead(NamedTuple):
         ), (self, present)
 
 
+def longest_ack_gap_ms(completions_ns):
+    """Measure observed silence between replies, including in-flight successes."""
+    ordered = sorted(completions_ns)
+    if len(ordered) < 2:
+        return None
+    return round(max(b - a for a, b in zip(ordered, ordered[1:])) / 1e6, 3)
+
+
 def measure_public_voter_crash(
     writer,
     survivor_urls,
@@ -1264,7 +1272,6 @@ def measure_public_voter_crash(
     pre_crash = [observed for _, observed, _ in acknowledgements if observed < cut]
     post_crash = [observed for sent, observed, _ in acknowledgements if sent >= cut]
     assert pre_crash and post_crash, (len(pre_crash), len(post_crash))
-    ordered_acks = sorted(observed for _, observed, _ in acknowledgements)
     receipts = [receipt for writes, _, _, _ in results for receipt in writes]
     timings = {
         **resources,
@@ -1283,13 +1290,8 @@ def measure_public_voter_crash(
         "ms_between_acks_across_fault": round(
             (min(post_crash) - max(pre_crash)) / 1e6, 3
         ),
-        "longest_ack_gap_ms": round(
-            max(
-                later - earlier
-                for earlier, later in zip(ordered_acks, ordered_acks[1:])
-            )
-            / 1e6,
-            3,
+        "longest_ack_gap_ms": longest_ack_gap_ms(
+            observed for _, observed, _ in acknowledgements
         ),
         "pre_crash_acknowledged_writes_per_s": round(
             len(pre_crash) * 1e9 / (cut - started), 2
@@ -1623,8 +1625,7 @@ def measure_public_mixed_rows(
                 raise UnconfirmedIncrement(client, count, err) from err
             finished = time.monotonic_ns()
             writes.append(finished - begin)
-            if catalog_crash is not None:
-                update_windows.append((begin, finished))
+            update_windows.append((begin, finished))
             write_retries.update(retries)
             assert result["transformed"] == 1, result
             begin = time.monotonic_ns()
@@ -1794,13 +1795,16 @@ def measure_public_mixed_rows(
         for kind in results[0]["samples"]
     }
     operation_count = sum(summary["count"] for summary in latencies.values())
+    windows = [window for result in results for window in result["update_windows"]]
+    latencies["updates"]["longest_ack_gap_ms"] = longest_ack_gap_ms(
+        finish for _, finish in windows
+    )
     fault_metrics = {}
     if catalog_fault is not None:
         voter, crash_ns = catalog_fault
         assert begin < crash_ns < data_finished, (
             "metadata fault missed live data workload"
         )
-        windows = [window for result in results for window in result["update_windows"]]
         before = [finish for _, finish in windows if finish < crash_ns]
         after = [finish for start, finish in windows if start >= crash_ns]
         assert before and after, (
@@ -1837,6 +1841,9 @@ def measure_public_mixed_rows(
         latencies["catalog_creates"] = {
             **({"system_catalog_proposals": journal} if journal else {}),
             **summarize_latency_ns(finish - start for start, finish in catalog_samples),
+            "longest_ack_gap_ms": longest_ack_gap_ms(
+                finish for _, finish in catalog_samples
+            ),
             "concurrency": catalog_workers,
             "kind": catalog_kind,
             "operations_per_s": round(

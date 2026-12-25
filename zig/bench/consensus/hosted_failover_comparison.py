@@ -266,6 +266,16 @@ def trial_metrics(profile, measured, storage):
         metrics["retained_allocated_bytes"] = sum(
             role["allocated_total_bytes"] for role in storage.values()
         )
+    # A completion from a pre-fault dispatch can end a quiet period without
+    # establishing that the cluster has admitted fresh work.
+    streams = (
+        (("write", measured),)
+        if profile == "public_voter_crash"
+        else (("update", measured["updates"]), ("catalog", measured["catalog_creates"]))
+    )
+    for name, stream in streams:
+        if (gap := stream.get("longest_ack_gap_ms")) is not None:
+            metrics[f"longest_{name}_ack_gap_ms"] = gap
     if profile == "public_voter_crash":
         metrics.update(
             acknowledged_writes_per_s=measured["acknowledged_writes_per_s"],
