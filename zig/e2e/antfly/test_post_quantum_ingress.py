@@ -1626,7 +1626,7 @@ def _require_relay_sessions(log, start, *, accepted):
         with log.open("rb") as stream:
             stream.seek(start)
             rows = stream.read().decode().splitlines()
-        channels = set()
+        channels = {}
         for line in rows:
             fields = line.split()
             if len(fields) != 11 or fields[0] != "relay":
@@ -1640,7 +1640,7 @@ def _require_relay_sessions(log, start, *, accepted):
                 upstream_tls,
                 upstream_group,
                 sent,
-                _,
+                termination,
                 cipher,
                 upstream_cipher,
             ) = fields
@@ -1663,11 +1663,15 @@ def _require_relay_sessions(log, start, *, accepted):
                     and upstream_cipher == cipher
                 ), line
             else:
-                assert sent == "0", line
-            channels.add(channel)
-        return channels == {"api", "pgwire"}
+                # A client disconnect or an empty application response is
+                # insufficient evidence of a rejected upstream connection.
+                assert sent == "0" and termination == "SC", line
+            channels.setdefault(channel, line)
+        return channels if channels.keys() == {"api", "pgwire"} else None
 
-    assert wait_until(observed, timeout_s=4, interval_s=0.1), log.read_text()
+    sessions = wait_until(observed, timeout_s=4, interval_s=0.1)
+    assert sessions, log.read_text()
+    return sessions
 
 
 def _check_relay_minimums(openssl, ca, api, pg):
@@ -1712,8 +1716,7 @@ def _check_relay_clients(binary, psql, client, pg_env, ca, accepted, log):
         "ML-DSA-87",
         accepted,
     )
-    if accepted:
-        _require_relay_sessions(log, start, accepted=True)
+    return start
 
 
 @contextmanager
@@ -1744,7 +1747,7 @@ def _held_pg_session(psql, env):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
+def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path, record_property):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     psql = os.environ.get("ANTFLY_PSQL") or shutil.which("psql")
@@ -1880,12 +1883,18 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                     haproxy, configs / "antfly-pq-relay.cfg", edge_env, log, (api, pg)
                 ) as relay,
             ):
-                _check_relay_clients(
-                    binary, psql, client, pg_env, edge_ca, accepted, log
-                )
 
-                if not accepted:
-                    _require_relay_sessions(log, 0, accepted=False)
+                def check(scenario, trust_bundle, session_log, allow=True):
+                    start = _check_relay_clients(
+                        binary, psql, client, pg_env, trust_bundle, allow, session_log
+                    )
+                    sessions = _require_relay_sessions(
+                        session_log, start, accepted=allow
+                    )
+                    for channel, line in sessions.items():
+                        record_property(f"relay_session.{scenario}.{channel}", line)
+
+                check(case, edge_ca, log, accepted)
                 if case == "valid":
                     _check_relay_minimums(openssl, edge_ca, api, pg)
                     rotation = tmp_path / "edge-rotation"
@@ -1900,7 +1909,7 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                     both.write_bytes(
                         edge_ca.read_bytes() + b"\n" + next_ca.read_bytes()
                     )
-                    _check_relay_clients(binary, psql, client, pg_env, both, True, log)
+                    check("edge-overlap-old", both, log)
                     _check_relay_clients(
                         binary, psql, client, pg_env, next_ca, False, log
                     )
@@ -1951,12 +1960,8 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                             assert wait_until(switched, timeout_s=10, interval_s=0.1), (
                                 new_log.read_text()
                             )
-                            _check_relay_clients(
-                                binary, psql, client, pg_env, both, True, new_log
-                            )
-                            _check_relay_clients(
-                                binary, psql, client, pg_env, next_ca, True, new_log
-                            )
+                            check("edge-overlap-new", both, new_log)
+                            check("edge-successor-only", next_ca, new_log)
                             _check_relay_clients(
                                 binary, psql, client, pg_env, edge_ca, False, new_log
                             )
@@ -1964,9 +1969,7 @@ def test_strict_tls_relay_verifies_both_http_and_pgwire_hops(tmp_path):
                             assert relay.poll() is None
                             query()
                         assert relay.wait(timeout=10) == 0
-                        _check_relay_clients(
-                            binary, psql, client, pg_env, next_ca, True, new_log
-                        )
+                        check("edge-drained", next_ca, new_log)
         success = True
     finally:
         server.stop(test_failed=not success)

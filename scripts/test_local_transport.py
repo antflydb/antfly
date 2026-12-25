@@ -137,6 +137,19 @@ def results(path, names, *, volume=False):
                         )
                     ),
                 )
+        if name == local.RELAY_CASE:
+            props = ET.SubElement(case, "properties")
+            for scenario in (*local.RELAY_ALLOWED, *local.RELAY_DENIED):
+                outcome = "124 --" if scenario in local.RELAY_ALLOWED else "0 SC"
+                for channel in ("api", "pgwire"):
+                    ET.SubElement(
+                        props,
+                        "property",
+                        name=f"relay_session.{scenario}.{channel}",
+                        value=f"relay {channel}~ {channel} TLSv1.3 SecP384r1MLKEM1024 "
+                        f"TLSv1.3 SecP384r1MLKEM1024 {outcome} "
+                        "TLS_AES_256_GCM_SHA384 TLS_AES_256_GCM_SHA384",
+                    )
         if name == local.CUTOVER_CASE:
             properties = ET.SubElement(case, "properties")
             for key, value in TIMINGS.items():
@@ -158,6 +171,59 @@ def test_require_historical_verifier_evidence(tmp_path, missing):
             local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize("channel", ["api", "pgwire"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "duplicate",
+        "misplaced",
+        "channel",
+        "front-group",
+        "back-group",
+        "back-tls",
+        "back-cipher",
+        "no-response",
+        "disconnect",
+        "data-on-denial",
+    ],
+)
+def test_relay_requires_paired_sessions(tmp_path, channel, change):
+    matrix = local.FOCUSED[local.GO_TLS_FOCUS]
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(matrix))
+    case = next(item for item in suite if item.find("properties") is not None)
+    properties = case.find("properties")
+    scenario = (
+        "wrong-host" if change in ("disconnect", "data-on-denial") else "edge-drained"
+    )
+    prop = properties.find(f"property[@name='relay_session.{scenario}.{channel}']")
+    if change == "missing":
+        properties.remove(prop)
+    elif change == "duplicate":
+        properties.append(prop)
+    elif change == "misplaced":
+        other = next(item for item in suite if item is not case)
+        ET.SubElement(other, "properties").append(prop)
+    else:
+        fields = prop.get("value").split()
+        index, value = {
+            "channel": (2, "api" if channel == "pgwire" else "pgwire"),
+            "front-group": (4, "X25519"),
+            "back-group": (6, "X25519MLKEM768"),
+            "back-tls": (5, "-"),
+            "back-cipher": (10, "TLS_AES_128_GCM_SHA256"),
+            "no-response": (7, "0"),
+            "disconnect": (8, "CC"),
+            "data-on-denial": (7, "124"),
+        }[change]
+        fields[index] = value
+        prop.set("value", " ".join(fields))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="relay"):
+        local.verify_results(path, matrix)
+
+
 def test_exact_inventory(tmp_path):
     path = tmp_path / "report.xml"
     for matrix, size in (
@@ -170,7 +236,10 @@ def test_exact_inventory(tmp_path):
         assert len(names) == size
         results(path, reversed(names))
         expected = TIMINGS if matrix is local.SIGNED_SERVER else {}
-        assert local.verify_results(path, matrix) == (names, expected)
+        cases, metrics = local.verify_results(path, matrix)
+        if matrix in (local.SERVER, local.SIGNED_SERVER):
+            assert len(metrics.pop("relay_sessions")) == 14
+        assert (cases, metrics) == (names, expected)
     assert local.expected_cases(local.ARCHIVE) < local.expected_cases(
         local.SDK_RECOVERY
     )
@@ -193,7 +262,9 @@ def test_exact_inventory(tmp_path):
 def test_reject_invalid_cutover_evidence(tmp_path, change):
     path = tmp_path / "report.xml"
     suite = results(path, sorted(local.expected_cases(local.SIGNED_SERVER)))
-    case = next(item for item in suite if item.find("properties") is not None)
+    case = next(
+        item for item in suite if item.get("name") == local.CUTOVER_CASE.split("::")[1]
+    )
     properties = case.find("properties")
     if change == "missing":
         properties.remove(properties[0])
@@ -214,12 +285,15 @@ def test_reject_invalid_cutover_evidence(tmp_path, change):
 def test_cutover_measurements_ignore_unrelated_properties(tmp_path):
     path = tmp_path / "report.xml"
     suite = results(path, local.expected_cases(local.SIGNED_SERVER))
-    properties = suite.find("testcase/properties")
+    properties = next(
+        item for item in suite if item.get("name") == local.CUTOVER_CASE.split("::")[1]
+    ).find("properties")
     # Exercise the 1 ms rounding allowance on a complete inventory.
     properties[2].set("value", "10.876")
     ET.SubElement(properties, "property", name="debug", value="omit this")
     ET.ElementTree(suite).write(path)
     _, measurements = local.verify_results(path, local.SIGNED_SERVER)
+    assert len(measurements.pop("relay_sessions")) == 14
     assert measurements == {**TIMINGS, "aes_restore_to_verified_read_seconds": 10.876}
 
 
@@ -506,6 +580,22 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     report = local.qualify_focused(tools[0], focus)
     assert len(calls) == 1
     assert report["scope"] == "local-loopback/" + focus
+    if focus == local.GO_TLS_FOCUS:
+        sessions = report["relay_sessions"]
+        assert len(sessions) == 14
+        for channel in ("api", "pgwire"):
+            valid = sessions["overlap-new"][channel]
+            assert (
+                valid["frontend"]
+                == valid["upstream"]
+                == dict(
+                    protocol="TLSv1.3",
+                    group="SecP384r1MLKEM1024",
+                    cipher="TLS_AES_256_GCM_SHA384",
+                )
+            )
+            assert valid["response_bytes"] == 124
+            assert sessions["retired-issuer"][channel]["upstream"] == {"rejected": True}
     if focus == local.TENANT_FOCUS:
         assert report["tenant_cold_recovery"] == dict(
             inventory_members=4,

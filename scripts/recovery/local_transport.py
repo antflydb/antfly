@@ -525,6 +525,95 @@ CONTINUITY_BACKENDS = {
 }
 
 
+RELAY_CASE = "test_post_quantum_ingress.py::test_strict_tls_relay_verifies_both_http_and_pgwire_hops"
+RELAY_ALLOWED = (
+    "valid",
+    "overlap-old",
+    "overlap-new",
+    "successor-only",
+    "edge-overlap-old",
+    "edge-overlap-new",
+    "edge-successor-only",
+    "edge-drained",
+)
+RELAY_DENIED = (
+    "retired-issuer",
+    "wrong-host",
+    "wrong-ca",
+    "weaker-group",
+    "classical-group",
+    "classical-signature",
+)
+
+
+def relay_measurements(case, name):
+    # Each property is a complete HAProxy session. Never combine a frontend
+    # from one connection with a backend observed on another.
+    profiles = (*RELAY_ALLOWED, *RELAY_DENIED)
+    sessions = {}
+    for prop in case.findall("./properties/property"):
+        key = prop.get("name", "")
+        if not key.startswith("relay_session."):
+            continue
+        _, profile, channel = key.split(".")
+        if (
+            name != RELAY_CASE
+            or profile not in profiles
+            or channel not in ("api", "pgwire")
+            or channel in sessions.setdefault(profile, {})
+        ):
+            raise ValueError(f"unexpected or duplicate relay session: {key}")
+        fields = prop.get("value", "").split()
+        if len(fields) != 11 or fields[:3] != ["relay", channel + "~", channel]:
+            raise ValueError(f"invalid relay session: {key}")
+        (
+            tls,
+            group,
+            upstream_tls,
+            upstream_group,
+            sent,
+            termination,
+            cipher,
+            upstream_cipher,
+        ) = fields[3:]
+        if (
+            tls != "TLSv1.3"
+            or group.upper() != "SECP384R1MLKEM1024"
+            or cipher != "TLS_AES_256_GCM_SHA384"
+        ):
+            raise ValueError(f"invalid relay frontend: {key}")
+        observation = {"frontend": dict(protocol=tls, group=group, cipher=cipher)}
+        if profile in RELAY_ALLOWED:
+            if (
+                upstream_tls != tls
+                or upstream_group.upper() != group.upper()
+                or upstream_cipher != cipher
+                or not sent.isascii()
+                or not sent.isdecimal()
+                or len(sent) > 20
+                or int(sent) <= 0
+            ):
+                raise ValueError(f"invalid relay upstream: {key}")
+            observation["upstream"] = dict(
+                protocol=upstream_tls, group=upstream_group, cipher=upstream_cipher
+            )
+        else:
+            # Failed certificate checks can still log a cipher. Never report
+            # attempted parameters as a successfully negotiated upstream.
+            if sent != "0" or termination != "SC":
+                raise ValueError(f"missing relay upstream rejection: {key}")
+            observation["upstream"] = {"rejected": True}
+        observation["response_bytes"] = int(sent)
+        sessions[profile][channel] = observation
+    if name != RELAY_CASE:
+        return {}
+    if any(
+        sessions.get(profile, {}).keys() != {"api", "pgwire"} for profile in profiles
+    ):
+        raise ValueError("missing relay sessions")
+    return {"relay_sessions": sessions}
+
+
 def session_measurements(case, name):
     continuity = name in CONTINUITY_BACKENDS
     backend = (
@@ -729,6 +818,7 @@ def verify_results(path, matrix, *, require_volume=False):
                 raise ValueError(
                     f"missing or invalid encrypted volume evidence: {name}"
                 )
+        timings.update(relay_measurements(case, name))
         timings.update(recovery_timings(case, name))
         seen.add(name)
     if missing := expected - seen:

@@ -4363,6 +4363,24 @@ TLS version, cipher and verified chain. Strict clients also require
 ML-DSA-87. The relay test checks fresh connections during issuer overlap
 and after withdrawal while an existing PostgreSQL session stays open.
 
+The local qualification report includes `relay_sessions` for the strict
+two-hop test. Each scenario contains an `api` and a `pgwire` observation.
+The runner takes both legs from one HAProxy log record per channel.
+A successful record includes the protocol, group and cipher on each
+leg and the response byte count. A rejected upstream must show a server
+connection failure and zero response bytes. A failed certificate check
+can log a cipher, so the report marks the upstream as rejected and
+omits those attempted parameters.
+
+The stripped Debug CLI `98249693a1ec` passed all four ingress tests with
+HAProxy 3.5.0, the Go SDK probe and psql. Both channels negotiated TLS 1.3,
+SecP384r1MLKEM1024 and TLS_AES_256_GCM_SHA384 on both legs in all eight
+successful scenarios, including issuer overlap and edge drain. Both
+channels rejected a retired issuer, a wrong hostname, a wrong CA,
+ML-KEM-768, classical key exchange and a classical leaf signature under
+the strict profile. This loopback report covers the relay and sidecar.
+The final sidecar connection to Antfly uses plaintext on loopback.
+
 Hybrid key establishment protects session confidentiality. For
 post-quantum server authentication, supply a PEM with an ML-DSA-87 leaf
 key and a chain issued and trusted under your post-quantum PKI. Use a
