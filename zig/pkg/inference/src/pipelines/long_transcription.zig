@@ -239,9 +239,10 @@ fn transcribeLongObserved(
     decode_observation: *transcription.DecodeObservation,
 ) !Result {
     if (sample_rate == 0 or samples.len == 0) return error.UnsupportedAudioFormat;
-    const windows = try planWindows(allocator, samples, sample_rate, options);
-    defer allocator.free(windows);
-    decode_observation.planned_windows = windows.len;
+    const planned = try planWindows(allocator, samples, sample_rate, options);
+    var plan = std.ArrayListUnmanaged(Window).fromOwnedSlice(planned);
+    defer plan.deinit(allocator);
+    decode_observation.planned_windows = plan.items.len;
 
     var segments = std.ArrayListUnmanaged(Segment).empty;
     errdefer {
@@ -270,7 +271,10 @@ fn transcribeLongObserved(
     var prefix = std.ArrayListUnmanaged(i32).empty;
     defer prefix.deinit(allocator);
 
-    for (windows, 0..) |window, index| {
+    var index: usize = 0;
+    while (index < plan.items.len) : (index += 1) {
+        const window = plan.items[index];
+        const windows = plan.items;
         if (options.control) |control| try control.check();
         const window_samples = samples[window.start..window.end];
         if (window_samples.len == 0) continue;
@@ -326,10 +330,24 @@ fn transcribeLongObserved(
             _ = transcriber.lockLanguage(detected);
         };
         const window_start_ms = vad.samplesToMs(sample_rate, window.start);
-        const window_end_ms = vad.samplesToMs(sample_rate, window.end);
-        if (result.segments.len > 0) {
-            try segments.ensureUnusedCapacity(allocator, result.segments.len);
-            for (result.segments) |timed| {
+        // The model marks a phrase the window cuts by opening it and
+        // stopping. The audio from that mark is decoded again as the start
+        // of the next window, and this window keeps what precedes it.
+        const cut_at: ?Resume = resumeWithin(result.resume_point, window, sample_rate);
+        const window_end_ms = if (cut_at) |point| vad.samplesToMs(sample_rate, point.sample) else vad.samplesToMs(sample_rate, window.end);
+        const kept_segments = if (cut_at) |point| result.segments[0..@min(point.segments, result.segments.len)] else result.segments;
+        const kept_tokens = if (cut_at) |point| result.tokens[0..@min(point.tokens, result.tokens.len)] else result.tokens;
+        if (cut_at) |point| {
+            const tail = try planWindows(allocator, samples[point.sample..], sample_rate, options);
+            defer allocator.free(tail);
+            plan.shrinkRetainingCapacity(index + 1);
+            try plan.ensureUnusedCapacity(allocator, tail.len);
+            for (tail) |next| plan.appendAssumeCapacity(.{ .start = point.sample + next.start, .end = point.sample + next.end });
+            decode_observation.planned_windows = plan.items.len;
+        }
+        if (cut_at != null or result.segments.len > 0) {
+            try segments.ensureUnusedCapacity(allocator, kept_segments.len);
+            for (kept_segments) |timed| {
                 const start_ms = @min(window_end_ms, window_start_ms + timed.start_ms);
                 const end_ms = @min(window_end_ms, @max(start_ms, window_start_ms + timed.end_ms));
                 segments.appendAssumeCapacity(try makeSegment(allocator, timed.text, start_ms, end_ms, timed.granularity));
@@ -343,7 +361,7 @@ fn transcribeLongObserved(
         }
         if (options.condition_on_previous) {
             previous_tokens.clearRetainingCapacity();
-            try previous_tokens.appendSlice(allocator, result.tokens);
+            try previous_tokens.appendSlice(allocator, kept_tokens);
         }
     }
 
@@ -361,13 +379,28 @@ fn transcribeLongObserved(
         .text = text,
         .language = language,
         .duration_ms = vad.samplesToMs(sample_rate, samples.len),
-        .windows = windows.len,
+        .windows = plan.items.len,
         .silent = silent,
         .truncated = truncated,
         .unresolved = unresolved,
         .output_tokens = output_tokens,
         .timing = timing,
     };
+}
+
+/// Shortest advance a resume mark may make. A mark nearer the window's
+/// start than this is ignored and the window keeps all it decoded, so a
+/// model that keeps opening a phrase at once cannot hold the plan in place.
+const min_resume_ms: u64 = 1000;
+
+const Resume = struct { sample: usize, segments: usize, tokens: usize };
+
+fn resumeWithin(point: ?transcription.TranscribeResult.ResumePoint, window: Window, sample_rate: u32) ?Resume {
+    const mark = point orelse return null;
+    if (mark.ms < min_resume_ms) return null;
+    const offset = std.math.cast(usize, mark.ms * @as(u64, sample_rate) / 1000) orelse return null;
+    if (offset >= window.end - window.start) return null;
+    return .{ .sample = window.start + offset, .segments = mark.segments, .tokens = mark.tokens };
 }
 
 /// The first of `windows` the loop above transcribes: not empty and, when
@@ -565,6 +598,77 @@ test "long transcription stitches timed segments and skips silent windows" {
     // Words are estimated inside each window-level segment.
     try std.testing.expect(result.segments[0].words.len >= 1);
     try std.testing.expect(std.mem.startsWith(u8, result.segments[0].words[0].word, "hello1("));
+}
+
+test "long transcription decodes again from the phrase a window cuts" {
+    const allocator = std.testing.allocator;
+    const rate: u32 = 1000;
+    const samples = try allocator.alloc(f32, rate * 50);
+    defer allocator.free(samples);
+    tone(samples, rate, 0, 50);
+
+    // A window that starts before the mark closes a phrase at 20 s into
+    // itself and opens one it does not finish; later windows are complete.
+    const Cutting = struct {
+        allocator: std.mem.Allocator,
+        base: [*]const f32,
+        starts: [8]usize = @splat(0),
+        lens: [8]usize = @splat(0),
+        prefixes: [8]usize = @splat(0),
+        calls: usize = 0,
+
+        pub fn encodePromptText(_: *@This(), a: std.mem.Allocator, _: []const u8) ![]i32 {
+            return a.alloc(i32, 0);
+        }
+        pub fn lockLanguage(_: *@This(), _: []const u8) bool {
+            return true;
+        }
+        pub fn transcribePcmConditioned(self: *@This(), window: []const f32, _: u32, prefix: []const i32) (error{InferenceOutputTokensExceeded} || std.mem.Allocator.Error)!transcription.TranscribeResult {
+            const a = self.allocator;
+            const start = (@intFromPtr(window.ptr) - @intFromPtr(self.base)) / @sizeOf(f32);
+            self.starts[self.calls] = start;
+            self.lens[self.calls] = window.len;
+            self.prefixes[self.calls] = prefix.len;
+            self.calls += 1;
+            const cut = self.calls == 1;
+            const segments = try a.alloc(transcription.TimedSegment, if (cut) 2 else 1);
+            segments[0] = .{ .text = try std.fmt.allocPrint(a, "whole{d}", .{self.calls}), .granularity = .phrase, .start_ms = 0, .end_ms = if (cut) 20_000 else 5_000 };
+            if (cut) segments[1] = .{ .text = try a.dupe(u8, "cut"), .granularity = .window, .start_ms = 0, .end_ms = 30_000 };
+            const tokens = try a.alloc(i32, if (cut) 5 else 3);
+            @memset(tokens, 7);
+            return .{
+                .text = try a.dupe(u8, "unused"),
+                .language = null,
+                .allocator = a,
+                .segments = segments,
+                .tokens = tokens,
+                .resume_point = if (cut) .{ .ms = 20_000, .segments = 1, .tokens = 3 } else null,
+            };
+        }
+    };
+    var fake = Cutting{ .allocator = allocator, .base = samples.ptr };
+    var result = try transcribeLong(allocator, &fake, samples, rate, .{});
+    defer result.deinit();
+    // The second window starts at the mark, not where the first ended, and
+    // the plan from there covers the rest of the recording.
+    try std.testing.expectEqual(@as(usize, 0), fake.starts[0]);
+    try std.testing.expectEqual(@as(usize, 20_000), fake.starts[1]);
+    try std.testing.expectEqual(samples.len, fake.starts[fake.calls - 1] + fake.lens[fake.calls - 1]);
+    for (2..fake.calls) |call| try std.testing.expectEqual(fake.starts[call - 1] + fake.lens[call - 1], fake.starts[call]);
+    try std.testing.expectEqual(fake.calls, result.windows);
+    // The cut phrase's text is the next window's: only what precedes the
+    // mark is kept, as text and as the next window's conditioning.
+    try std.testing.expect(std.mem.indexOf(u8, result.text, "cut") == null);
+    try std.testing.expect(std.mem.indexOf(u8, result.text, "whole1").? < std.mem.indexOf(u8, result.text, "whole2").?);
+    try std.testing.expectEqual(@as(usize, 3), fake.prefixes[1]);
+    try std.testing.expectEqual(@as(u64, 20_000), result.segments[0].end_ms);
+    try std.testing.expectEqual(@as(u64, 20_000), result.segments[1].start_ms);
+
+    // A mark that would not advance a second is ignored: the window keeps
+    // everything and the plan is unchanged.
+    try std.testing.expectEqual(@as(?Resume, null), resumeWithin(.{ .ms = 980, .segments = 1, .tokens = 3 }, .{ .start = 0, .end = 30_000 }, rate));
+    try std.testing.expectEqual(@as(?Resume, null), resumeWithin(.{ .ms = 30_000, .segments = 1, .tokens = 3 }, .{ .start = 0, .end = 30_000 }, rate));
+    try std.testing.expectEqual(Resume{ .sample = 12_000, .segments = 1, .tokens = 3 }, resumeWithin(.{ .ms = 2_000, .segments = 1, .tokens = 3 }, .{ .start = 10_000, .end = 40_000 }, rate).?);
 }
 
 test "long transcription names the next transcribed window before each call" {

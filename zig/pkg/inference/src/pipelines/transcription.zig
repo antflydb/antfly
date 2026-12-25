@@ -259,6 +259,14 @@ pub const TranscribeResult = struct {
     truncated: bool = false,
     /// Every generated token, including EOS, timestamps and discarded retries.
     output_tokens: usize = 0,
+    /// Set when the decoder closed a phrase and opened one it did not
+    /// finish, the model's mark for a phrase the window cuts. A caller that
+    /// decodes the audio from `ms` again takes only the first `segments`
+    /// segments and `tokens` tokens of this result; the rest is that next
+    /// window's to decode. A caller that does not keeps everything.
+    resume_point: ?ResumePoint = null,
+
+    pub const ResumePoint = struct { ms: u64, segments: usize, tokens: usize };
 
     pub fn deinit(self: *TranscribeResult) void {
         self.allocator.free(self.text);
@@ -559,14 +567,27 @@ pub const TranscriptionPipeline = struct {
             for (segments.items) |segment| allocator.free(segment.text);
             segments.deinit(allocator);
         }
+        var resume_point: ?TranscribeResult.ResumePoint = null;
         if (self.config.timestamps and !silent) {
             const token_segments = try whisper_timestamps.parseSegments(allocator, rules, attempt.generated.items, window_ms);
             defer allocator.free(token_segments);
+            const cut_at = whisper_timestamps.resumePoint(rules, attempt.generated.items);
+            if (cut_at) |point| {
+                var kept_tokens: usize = 0;
+                for (attempt.generated.items[0..point.tokens]) |token| kept_tokens += @intFromBool(!rules.isTimestamp(token));
+                resume_point = .{ .ms = point.ms, .segments = 0, .tokens = kept_tokens };
+            }
             for (token_segments) |segment| {
+                if (cut_at) |point| if (segment.token_end <= point.tokens) {
+                    resume_point.?.segments = segments.items.len + 1;
+                };
                 const raw = try self.tokenizer.decodeText(allocator, attempt.generated.items[segment.token_start..segment.token_end]);
                 defer allocator.free(raw);
                 const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-                if (trimmed.len == 0) continue;
+                if (trimmed.len == 0) {
+                    if (resume_point) |*point| point.segments = @min(point.segments, segments.items.len);
+                    continue;
+                }
                 try segments.ensureUnusedCapacity(allocator, 1);
                 segments.appendAssumeCapacity(.{
                     .text = try allocator.dupe(u8, trimmed),
@@ -595,6 +616,7 @@ pub const TranscriptionPipeline = struct {
 
             .truncated = !attempt.completed and (!silent or self.output_token_budget.remaining == 0),
             .output_tokens = output_tokens,
+            .resume_point = resume_point,
         };
     }
 

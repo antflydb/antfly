@@ -520,6 +520,45 @@ pub fn parseSegments(
     return out.toOwnedSlice(allocator);
 }
 
+/// Where the model asks decoding to resume: it closed a phrase and opened
+/// the next without finishing it, which is how it marks a phrase the window
+/// cuts. `tokens` counts the generated tokens through the closing
+/// timestamp; what follows belongs to the window that starts at `ms`.
+pub const ResumePoint = struct { ms: u64, tokens: usize };
+
+/// The last pair of adjacent timestamps in `tokens`, unless the tokens end
+/// with text and one closing timestamp: that ending says nothing follows in
+/// this window, and the next window starts where this one ends.
+pub fn resumePoint(rules: Rules, tokens: []const i32) ?ResumePoint {
+    var len = tokens.len;
+    for (tokens, 0..) |token, index| if (token == rules.eot) {
+        len = index;
+        break;
+    };
+    if (len < 2) return null;
+    if (rules.isTimestamp(tokens[len - 1]) and !rules.isTimestamp(tokens[len - 2])) return null;
+    var index = len - 1;
+    while (index > 0) : (index -= 1) {
+        if (rules.isTimestamp(tokens[index]) and rules.isTimestamp(tokens[index - 1]))
+            return .{ .ms = @as(u64, @intCast(tokens[index - 1] - rules.timestamp_begin)) * step_ms, .tokens = index };
+    }
+    return null;
+}
+
+test "resume point is the last adjacent timestamp pair unless one closing timestamp ends the window" {
+    const rules = test_rules;
+    // <0.00> a b <2.00><2.00> c d <4.00><4.00>: the next phrase starts at 4.00.
+    try std.testing.expectEqual(ResumePoint{ .ms = 4000, .tokens = 8 }, resumePoint(rules, &.{ 100, 10, 11, 200, 200, 12, 13, 300, 300 }).?);
+    // The cut phrase's own text, when the model wrote some, follows the pair.
+    try std.testing.expectEqual(ResumePoint{ .ms = 4000, .tokens = 8 }, resumePoint(rules, &.{ 100, 10, 11, 200, 200, 12, 13, 300, 300, 14, 15 }).?);
+    try std.testing.expectEqual(ResumePoint{ .ms = 4000, .tokens = 8 }, resumePoint(rules, &.{ 100, 10, 11, 200, 200, 12, 13, 300, 300, 14, 3, 300, 300 }).?);
+    // Text and one closing timestamp: the window is complete.
+    try std.testing.expectEqual(@as(?ResumePoint, null), resumePoint(rules, &.{ 100, 10, 11, 200, 200, 12, 13, 300 }));
+    try std.testing.expectEqual(@as(?ResumePoint, null), resumePoint(rules, &.{ 100, 10, 11, 200 }));
+    try std.testing.expectEqual(@as(?ResumePoint, null), resumePoint(rules, &.{ 10, 11 }));
+    try std.testing.expectEqual(@as(?ResumePoint, null), resumePoint(rules, &.{}));
+}
+
 pub const Word = struct {
     word: []const u8,
     start_ms: u64,
