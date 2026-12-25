@@ -6704,6 +6704,10 @@ components:
             table_id:
               type: string
               description: Immutable physical table identity, preserved by catalog renames.
+            statement_ready:
+              type: boolean
+              description: False while a distributed table awaits its initial statement timeline. Omitted for tables without this requirement.
+              x-go-type-skip-optional-pointer: false
             storage_status:
               $ref: "#/components/schemas/StorageStatus"
             artifact_enrichments:

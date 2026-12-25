@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from ..models.read_requirements import ReadRequirements
     from ..models.regexp_query import RegexpQuery
     from ..models.reranker_config import RerankerConfig
+    from ..models.search_read_requirement import SearchReadRequirement
     from ..models.similar_query import SimilarQuery
     from ..models.sort_field import SortField
     from ..models.term_query import TermQuery
@@ -160,6 +161,7 @@ class QueryRequest:
             | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
             NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery |
             TermQuery | TermRangeQuery | Unset | WildcardQuery):
+        consistency (SearchReadRequirement | Unset):
         full_text_index (str | Unset): Full-text index used by `full_text_search` and by scoring text clauses in
             `query`.
             Use this to query a named document- or artifact-backed full-text index. The selected
@@ -515,6 +517,7 @@ class QueryRequest:
         | Unset
         | WildcardQuery
     ) = UNSET
+    consistency: SearchReadRequirement | Unset = UNSET
     full_text_index: str | Unset = UNSET
     semantic_search: str | Unset = UNSET
     embedding_template: str | Unset = UNSET
@@ -781,6 +784,10 @@ class QueryRequest:
             full_text_search = self.full_text_search.to_dict()
         else:
             full_text_search = self.full_text_search.to_dict()
+
+        consistency: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.consistency, Unset):
+            consistency = self.consistency.to_dict()
 
         full_text_index = self.full_text_index
 
@@ -1064,6 +1071,8 @@ class QueryRequest:
             field_dict["graph"] = graph
         if full_text_search is not UNSET:
             field_dict["full_text_search"] = full_text_search
+        if consistency is not UNSET:
+            field_dict["consistency"] = consistency
         if full_text_index is not UNSET:
             field_dict["full_text_index"] = full_text_index
         if semantic_search is not UNSET:
@@ -1191,6 +1200,7 @@ class QueryRequest:
         from ..models.read_requirements import ReadRequirements
         from ..models.regexp_query import RegexpQuery
         from ..models.reranker_config import RerankerConfig
+        from ..models.search_read_requirement import SearchReadRequirement
         from ..models.similar_query import SimilarQuery
         from ..models.sort_field import SortField
         from ..models.term_query import TermQuery
@@ -1588,6 +1598,13 @@ class QueryRequest:
             return componentsschemas_query_type_32
 
         full_text_search = _parse_full_text_search(d.pop("full_text_search", UNSET))
+
+        _consistency = d.pop("consistency", UNSET)
+        consistency: SearchReadRequirement | Unset
+        if isinstance(_consistency, Unset):
+            consistency = UNSET
+        else:
+            consistency = SearchReadRequirement.from_dict(_consistency)
 
         full_text_index = d.pop("full_text_index", UNSET)
 
@@ -2360,6 +2377,7 @@ class QueryRequest:
             post_filter=post_filter,
             graph=graph,
             full_text_search=full_text_search,
+            consistency=consistency,
             full_text_index=full_text_index,
             semantic_search=semantic_search,
             embedding_template=embedding_template,

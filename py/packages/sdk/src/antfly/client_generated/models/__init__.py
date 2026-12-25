@@ -2649,6 +2649,12 @@ from .scoped_row_filter import ScopedRowFilter
 from .scoped_row_filter_filter import ScopedRowFilterFilter
 from .score_decision_question import ScoreDecisionQuestion
 from .score_decision_question_type import ScoreDecisionQuestionType
+from .search_read_freshness import SearchReadFreshness
+from .search_read_observation import SearchReadObservation
+from .search_read_observation_config import SearchReadObservationConfig
+from .search_read_requirement import SearchReadRequirement
+from .search_read_requirement_mode import SearchReadRequirementMode
+from .search_shard_read import SearchShardRead
 from .secret_entry import SecretEntry
 from .secret_list import SecretList
 from .secret_status import SecretStatus
@@ -5349,6 +5355,12 @@ __all__ = (
     "ScopedRowFilterFilter",
     "ScoreDecisionQuestion",
     "ScoreDecisionQuestionType",
+    "SearchReadFreshness",
+    "SearchReadObservation",
+    "SearchReadObservationConfig",
+    "SearchReadRequirement",
+    "SearchReadRequirementMode",
+    "SearchShardRead",
     "SecretEntry",
     "SecretList",
     "SecretStatus",

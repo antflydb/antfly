@@ -11964,6 +11964,8 @@ export interface components {
         TableStatus: components["schemas"]["Table"] & {
             /** @description Immutable physical table identity, preserved by catalog renames. */
             table_id?: string;
+            /** @description False while a distributed table awaits its initial statement timeline. Omitted for tables without this requirement. */
+            statement_ready?: boolean;
             storage_status: components["schemas"]["StorageStatus"];
             /** @description Table-level generated artifact enrichments registered outside a specific index. */
             artifact_enrichments?: components["schemas"]["EnrichmentConfig"][];
@@ -12650,6 +12652,15 @@ export interface components {
              * @enum {string}
              */
             status?: "committed" | "committed_pending" | "committed_repair_required";
+            /**
+             * @description Optional opaque commit revision for a distributed proposal with
+             *     asynchronous participant delivery. Pass this value as
+             *     consistency.minimum_revision_token with mode at_least on the same
+             *     table to wait for visibility. A committed_pending response is a
+             *     durable decision even when the token is absent. Do not resubmit
+             *     the write. The token retains no snapshot and grants no access.
+             */
+            revision_token?: string;
             /** @description Number of documents successfully inserted */
             inserted?: number;
             /** @description Number of documents successfully deleted */
@@ -15260,6 +15271,7 @@ export interface components {
              *     }
              */
             full_text_search?: components["schemas"]["RawQuery"];
+            consistency?: components["schemas"]["SearchReadRequirement"];
             /**
              * @description Full-text index used by `full_text_search` and by scoring text clauses in `query`.
              *     Use this to query a named document- or artifact-backed full-text index. The selected
@@ -16816,6 +16828,12 @@ export interface components {
             next_source_cursor?: string;
             /** @description Opaque snapshot to echo with ordered pagination. Native tokens retain the complete physical generation; lake tokens retain the archive publication, metadata and accepted WAL cut, for the configured retention period (default five minutes; maximum one hour). Every use rechecks access, incarnation and recipe. Unavailable retained generations return 409. */
             remote_snapshot?: string;
+            consistency?: components["schemas"]["SearchReadObservation"];
+            freshness?: components["schemas"]["SearchReadFreshness"];
+            /** @description Opaque lower bound for subsequent reads on this table. Does not pin storage. A change in revision domain can invalidate the token. */
+            revision_token?: string;
+            /** @description Published observations for a coordinated read across independent shard revision spaces. Replaces top-level consistency and freshness. Revisions are comparable only within the same shard. A scalar minimum_revision cannot describe this frontier. */
+            shard_reads?: components["schemas"]["SearchShardRead"][];
             /** @description True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before. */
             live_read?: boolean;
             /** @description Function evaluation scope, population, usage, and scoped aggregations. */
@@ -16850,6 +16868,40 @@ export interface components {
             error?: string;
             /** @description Which table this result came from */
             table?: string;
+        };
+        SearchReadRequirement: {
+            /** @enum {string} */
+            mode: "published" | "at_least" | "snapshot";
+            /**
+             * Format: uint64
+             * @description Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
+             */
+            minimum_revision?: number;
+            /** @description Opaque revision_token returned by a query or batch on this table. Use with at_least instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions. */
+            minimum_revision_token?: string;
+        };
+        SearchShardRead: {
+            /** Format: uint64 */
+            group_id: number;
+            consistency: components["schemas"]["SearchReadObservation"];
+            freshness: components["schemas"]["SearchReadFreshness"];
+        };
+        SearchReadFreshness: {
+            /** Format: uint64 */
+            target_revision: number;
+            caught_up: boolean;
+        };
+        SearchReadObservation: {
+            mode: string;
+            /** Format: uint64 */
+            read_revision: number;
+            /** @description Opaque identity of a composite read frontier. Never a bearer credential. */
+            revision_token?: string;
+            index?: string;
+            /** @description Public retrieval projection observed by this query. */
+            config?: {
+                [key: string]: unknown;
+            };
         };
         /** @description Result of a canonical query operation. */
         QueryResult: components["schemas"]["QueryResultBase"] & {

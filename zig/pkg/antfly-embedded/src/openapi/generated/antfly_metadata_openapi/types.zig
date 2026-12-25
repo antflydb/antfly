@@ -1726,6 +1726,8 @@ pub const BatchRequest = struct {
 pub const BatchResponse = struct {
     /// Durable commit outcome. `committed_pending` means requested visibility or participant propagation is still completing. `committed_repair_required` means the primary write committed, but a terminal background materialization failure needs operator repair and will not be retried indefinitely. Inspect `failure` when present; retrying the document write is unnecessary.
     status: ?[]const u8 = null,
+    /// Optional opaque commit revision for a distributed proposal with asynchronous participant delivery. Pass this value as consistency.minimum_revision_token with mode at_least on the same table to wait for visibility. A committed_pending response is a durable decision even when the token is absent. Do not resubmit the write. The token retains no snapshot and grants no access.
+    revision_token: ?[]const u8 = null,
     /// Number of documents successfully inserted
     inserted: ?i64 = null,
     /// Number of documents successfully deleted
@@ -1739,6 +1741,7 @@ pub const BatchResponse = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "status", "status", true },
+        .{ "revision_token", "revision_token", true },
         .{ "inserted", "inserted", true },
         .{ "deleted", "deleted", true },
         .{ "transformed", "transformed", true },
@@ -1758,6 +1761,10 @@ pub const BatchResponse = struct {
         try jw.beginObject();
         if (self.status) |value| {
             try jw.objectField("status");
+            try jw.write(value);
+        }
+        if (self.revision_token) |value| {
+            try jw.objectField("revision_token");
             try jw.write(value);
         }
         if (self.inserted) |value| {
@@ -16862,7 +16869,7 @@ pub const SearchReadRequirement = struct {
     mode: []const u8,
     /// Minimum visible revision for at_least. Use remote_snapshot for snapshot mode.
     minimum_revision: ?u64 = null,
-    /// Opaque revision_token returned by a query on this table. Use with at_least instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions.
+    /// Opaque revision_token returned by a query or batch on this table. Use with at_least instead of a numeric minimum_revision. Does not retain a snapshot or convey permissions.
     minimum_revision_token: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -18876,6 +18883,8 @@ pub const TableStatus = struct {
     field_capabilities: ?[]const FieldCapability = null,
     /// Immutable physical table identity, preserved by catalog renames.
     table_id: ?[]const u8 = null,
+    /// False while a distributed table awaits its initial statement timeline. Omitted for tables without this requirement.
+    statement_ready: ?bool = null,
     storage_status: StorageStatus,
     /// Table-level generated artifact enrichments registered outside a specific index.
     artifact_enrichments: ?[]const antfly_indexes_openapi.EnrichmentConfig = null,
@@ -18892,6 +18901,7 @@ pub const TableStatus = struct {
         .{ "replication_sources", "replication_sources", true },
         .{ "field_capabilities", "field_capabilities", true },
         .{ "table_id", "table_id", true },
+        .{ "statement_ready", "statement_ready", true },
         .{ "storage_status", "storage_status", false },
         .{ "artifact_enrichments", "artifact_enrichments", true },
     };
@@ -18941,6 +18951,10 @@ pub const TableStatus = struct {
         }
         if (self.table_id) |value| {
             try jw.objectField("table_id");
+            try jw.write(value);
+        }
+        if (self.statement_ready) |value| {
+            try jw.objectField("statement_ready");
             try jw.write(value);
         }
         try jw.objectField("storage_status");

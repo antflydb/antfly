@@ -2514,6 +2514,7 @@ fn buildTableStatusWithRanges(
         null;
     return .{
         .name = table.name,
+        .statement_ready = if (table.requires_statement_timeline) !table.awaitingStatementTimeline() else null,
         .table_id = try std.fmt.allocPrint(alloc, "{d}", .{table.table_id}),
         .description = if (table.description.len > 0) table.description else null,
         .storage = .{ .engine = @tagName(table.storage.engine), .dense_embeddings = @tagName(table.storage.dense_embeddings) },

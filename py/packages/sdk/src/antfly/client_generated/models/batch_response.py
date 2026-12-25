@@ -26,6 +26,12 @@ class BatchResponse:
             means the primary write committed, but a terminal background materialization
             failure needs operator repair and will not be retried indefinitely. Inspect
             `failure` when present; retrying the document write is unnecessary.
+        revision_token (str | Unset): Optional opaque commit revision for a distributed proposal with
+            asynchronous participant delivery. Pass this value as
+            consistency.minimum_revision_token with mode at_least on the same
+            table to wait for visibility. A committed_pending response is a
+            durable decision even when the token is absent. Do not resubmit
+            the write. The token retains no snapshot and grants no access.
         inserted (int | Unset): Number of documents successfully inserted
         deleted (int | Unset): Number of documents successfully deleted
         transformed (int | Unset): Number of documents successfully transformed
@@ -43,6 +49,7 @@ class BatchResponse:
     """
 
     status: BatchResponseStatus | Unset = UNSET
+    revision_token: str | Unset = UNSET
     inserted: int | Unset = UNSET
     deleted: int | Unset = UNSET
     transformed: int | Unset = UNSET
@@ -54,6 +61,8 @@ class BatchResponse:
         status: str | Unset = UNSET
         if not isinstance(self.status, Unset):
             status = self.status.value
+
+        revision_token = self.revision_token
 
         inserted = self.inserted
 
@@ -77,6 +86,8 @@ class BatchResponse:
         field_dict.update({})
         if status is not UNSET:
             field_dict["status"] = status
+        if revision_token is not UNSET:
+            field_dict["revision_token"] = revision_token
         if inserted is not UNSET:
             field_dict["inserted"] = inserted
         if deleted is not UNSET:
@@ -103,6 +114,8 @@ class BatchResponse:
         else:
             status = BatchResponseStatus(_status)
 
+        revision_token = d.pop("revision_token", UNSET)
+
         inserted = d.pop("inserted", UNSET)
 
         deleted = d.pop("deleted", UNSET)
@@ -127,6 +140,7 @@ class BatchResponse:
 
         batch_response = cls(
             status=status,
+            revision_token=revision_token,
             inserted=inserted,
             deleted=deleted,
             transformed=transformed,
