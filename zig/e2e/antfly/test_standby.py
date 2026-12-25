@@ -3360,6 +3360,18 @@ def test_standby_promotion_preserves_ranked_graph_grants(
         api, inference_reranker_server, token, ranked_alias, revoke_notes
     )
     assert admitted["hits"]["hits"][0]["_highlights"]["statement"]
+    # Keep every table grant, but withdraw the middle hop while the model
+    # handles a previously admitted hit. Reuse this key after promotion.
+    row_policy = "/auth/v1/users/filtered/row-filters/inputs"
+    api.delete(row_policy)
+    filtered_key = api.post("/auth/v1/users/filtered/api-keys", {"name": "walker"})
+
+    def restrict_walk():
+        api.put(row_policy, {"term": {"org": "permitted"}})
+
+    _revoke_during_rerank(
+        api, inference_reranker_server, filtered_key, ranked_alias, restrict_walk
+    )
     identity, check_revoked = _seed_context_standby(
         cluster, monkeypatch, api, projection, sources=sources
     )
@@ -3439,10 +3451,7 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     def denied(client):
         check(client, status=403)
 
-    def verify(client):
-        _as(client, "both_tables", "both_tables")
-        check(client, status=200)
-        _as(client, "filtered", "filtered")
+    def check_filtered(client):
         for key in ("start", "end"):
             assert client.get(f"/tables/inputs/documents/{key}")["org"] == "permitted"
         assert (
@@ -3450,6 +3459,14 @@ def test_standby_promotion_preserves_ranked_graph_grants(
             == 404
         )
         check(client, status=404)
+
+    def verify(client):
+        _as(client, "both_tables", "both_tables")
+        check(client, status=200)
+        _as(client, "filtered", "filtered")
+        check_filtered(client)
+        client.s.headers["Authorization"] = f"Bearer {filtered_key['encoded']}"
+        check_filtered(client)
         bearer(client)
         assert client.get("/tables/inputs/documents/middle")["org"] == "restricted"
         denied(client)
@@ -3458,6 +3475,13 @@ def test_standby_promotion_preserves_ranked_graph_grants(
     check_revoked(api, denied)
     promoted = _promote_context_standby(cluster, _primary_lsn(cluster), identity)
     _check_promoted_source_revocation(promoted, verify, denied, check_revoked)
+    _as(promoted, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    blocked = promoted.request_raw("DELETE", row_policy)
+    assert blocked.status_code == 503, blocked.text
+    assert blocked.json()["code"] == "ha_mutation_not_replicated"
+    assert blocked.json()["surface"] == "auth_row_filter"
+    promoted.s.headers["Authorization"] = f"Bearer {filtered_key['encoded']}"
+    check_filtered(promoted)
 
 
 def test_standby_promotion_preserves_artifact_source_access(
