@@ -13226,6 +13226,26 @@ that its request counters do not change. The two retired voters stay
 offline during recovery. The test checks the physical roots, encrypted
 files and applied membership of the final roster.
 
+Each handoff pins the enrolled catalog incarnation and serving placement
+generations on all three metadata replicas before the incoming voter takes
+a write. The last placement must match after cold recovery. Before the
+second QuePaxa handoff, the fixture copies sealed predecessor journals
+and transfer images to separate directories on the encrypted volume.
+The audit replays these copies and every surviving original, including
+late publications. A missing first-epoch donor is accepted only after
+the next activation advances the cut, the original archive directory is
+gone and the retained manifest matches its pre-handoff digest.
+
+Stripped Debug CLI `4ea389eb8b8d` passed chained replacement on both
+backends and the Raft frozen checkpoint replacement drill on encrypted
+APFS. Earlier QuePaxa runs timed out on vector reads while a committed
+write waited for a historical table owner. After the previous owner
+closes, a queued committed entry now gets up to 100 ms to begin reopening
+the same table before ordinary cold opens can compete. The interval
+starts after storage drains. Warm leases remain available and a stalled
+worker loses this preference when the interval expires. Storage draining
+and committed entry application can still take longer.
+
 Stripped Debug CLI `babc762090d2` passed both chained replacement cases
 on local encrypted APFS. Each run stopped all five data processes and
 all three metadata processes before recovering the metadata voters and

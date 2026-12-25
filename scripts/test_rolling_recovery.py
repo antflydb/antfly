@@ -1582,6 +1582,9 @@ def test_placement_schedule_checks_future_generations_before_restart(backend, fa
     [
         None,
         "missing_catalog",
+        "missing_identity",
+        "foreign_catalog",
+        "foreign_cluster",
         "conflicting_generation",
         "missing_member",
         "duplicate_member",
@@ -1601,6 +1604,7 @@ def test_raft_pending_bootstrap_agrees_before_catalog_restart(fault):
     from recovery.replica_roster import raft_bootstrap_placement
 
     snapshot = dict(
+        status=dict(metadata_incarnation="approved"),
         placement_intents=[
             dict(
                 record=dict(local_node_id=n, group_id=91),
@@ -1611,7 +1615,7 @@ def test_raft_pending_bootstrap_agrees_before_catalog_restart(fault):
                 relocation_generation=n - 4,
             )
             for n in (4, 5, 6, 7)
-        ]
+        ],
     )
     records = {str(v): deepcopy(snapshot) for v in (1, 2, 3)}
     rows = records["2"]["placement_intents"]
@@ -1620,6 +1624,13 @@ def test_raft_pending_bootstrap_agrees_before_catalog_restart(fault):
     old, new = [4, 5, 6], [4, 5, 7]
     if fault == "missing_catalog":
         del records["3"]
+    elif fault == "missing_identity":
+        del records["2"]["status"]
+    elif fault == "foreign_catalog":
+        records["2"]["status"]["metadata_incarnation"] = "other"
+    elif fault == "foreign_cluster":
+        for record in records.values():
+            record["status"]["metadata_incarnation"] = "other"
     elif fault == "conflicting_generation":
         incoming["relocation_generation"] += 1
     elif fault == "missing_member":
@@ -1651,7 +1662,12 @@ def test_raft_pending_bootstrap_agrees_before_catalog_restart(fault):
 
     def observe():
         return raft_bootstrap_placement(
-            records, [1, 2, 3], group=91, predecessor=old, successor=new
+            records,
+            [1, 2, 3],
+            cluster="approved",
+            group=91,
+            predecessor=old,
+            successor=new,
         )
 
     if fault:

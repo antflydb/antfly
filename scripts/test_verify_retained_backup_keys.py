@@ -6706,3 +6706,142 @@ def test_compaction_requires_pinned_nested_keys(sealed_history, monkeypatch, fau
         assert retention.verify(copy, args, {})["status"] == "requires_key"
     package.write_bytes(b"replaced")
     assert not retention.current_generations(sources["sealed"])
+
+
+@pytest.mark.parametrize("reclaimed", [False, True])
+def test_retained_quepaxa_donors_remain_independent_in_fleet(
+    tmp_path, sealed_history, reclaimed, monkeypatch, capsys
+):
+    """Reclaiming a predecessor cannot erase its independently retained donor."""
+    import shutil
+    from datetime import UTC, datetime, timedelta
+
+    from recovery.quepaxa_history import collect_archive
+
+    args, first, _ = sealed_history
+    pin = first["quepaxa_history"]
+    scope = first["owner"].split("/")[1]
+    relative = Path("quepaxa-history-archives", scope, "42-7")
+    live = tmp_path / "sealed" / relative
+    saved = tmp_path / "retained" / relative
+    (live / "wal").mkdir(parents=True)
+    (live / "wal/directory.key").write_bytes(b"same WAL envelope")
+    (live / "archive.v1.json").write_bytes(b"same sealed manifest")
+    (live / "quepaxa-handoff-archive.v1").write_bytes(b"same transfer")
+    pin["manifest_sha256"] = hashlib.sha256(
+        (live / "archive.v1.json").read_bytes()
+    ).hexdigest()
+    shutil.copytree(live, saved)
+    if reclaimed:
+        shutil.rmtree(live)
+    roots = [saved] if reclaimed else [saved, live]
+    copies = [
+        collect_archive(root.parents[2], 1, scope, 2, pin, ref=root.parents[2].name)[
+            "copies"
+        ][0]
+        for root in roots
+    ]
+    args.inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING", args.directory_keyring)
+    envelope = {
+        "format": "directory_key",
+        "store_id": "aa" * 16,
+        "sha256": copies[0]["sha256"],
+        "index_format": "primary",
+        "required_wal_cipher": "aes256-gcm",
+        "wrapping_key_id": "WAL",
+        "envelope_cipher": "aes256-gcm",
+        "key_dependency": {
+            "version": 1,
+            "revision": 1,
+            "scope": "antfly/directory-primary-key/v1",
+            "role": "directory",
+            "member": first["owner"],
+            "cipher": "aes256-gcm",
+            "key_reference": "WAL",
+            "key_version": None,
+            "recovery": "cold_reopen_and_read",
+        },
+    }
+    replayed = []
+
+    def native(command, timeout, *, request=None):
+        if command[2] == "verify-directory-key":
+            return envelope
+        assert command[2] == "verify-quepaxa-history"
+        assert json.loads(request) == pin["ready"]
+        replayed.append(command[3])
+        return {
+            "version": 1,
+            "envelope": envelope,
+            **pin,
+            "transfer": history_transfer(),
+        }
+
+    monkeypatch.setattr(retention, "native_report", native)
+    keys = ["WAL", "payload"]
+    code = retention.main(
+        [
+            str(args.inventory),
+            "--directory-keyring",
+            args.directory_keyring,
+            "--require-key-descriptors",
+            *[arg for key in keys for arg in ("--retiring-key", key)],
+            *[
+                arg
+                for root in roots
+                for arg in ("--directory-envelope-root", str(root))
+            ],
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert code == 1, report
+    assert replayed == roots
+    audit = tmp_path / "audit.json"
+    audit.write_text(json.dumps(report))
+    now = datetime.now(UTC)
+    plan = tmp_path / "plan.json"
+    plan.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "require_audit_pins": True,
+                "not_before": report["started_at"],
+                "valid_until": (now + timedelta(minutes=5)).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "fleet_retiring_keys": keys,
+                "scopes": [
+                    {
+                        "id": "voter",
+                        "audit": "retained-backup-keys",
+                        "key_dependency_version": 1,
+                        "scope": {
+                            "repository_roots": [],
+                            "directory_envelope_roots": list(map(str, roots)),
+                        },
+                        "inventory": args.inventory.name,
+                        "inventory_sha256": hashlib.sha256(
+                            args.inventory.read_bytes()
+                        ).hexdigest(),
+                        "report": audit.name,
+                        "report_sha256": hashlib.sha256(audit.read_bytes()).hexdigest(),
+                        "retiring_keys": keys,
+                        "retiring_archive_ciphers": [],
+                    }
+                ],
+            }
+        )
+    )
+    decision = fleet.reconcile(plan, lambda: now, dependency_manifest=True)
+    assert decision["status"] == fleet.DEPENDENCY, decision
+    manifest = decision["dependency_manifest"]
+    resources = manifest["scopes"][0]["resources"]
+    for key in keys:
+        refs = [
+            resources[use["resource_index"]]["resource"]["ref"]
+            for entry in manifest["key_index"]
+            if entry["key_reference"] == key
+            for use in entry["resources"]
+        ]
+        assert sorted(refs) == sorted(copy["ref"] for copy in copies)

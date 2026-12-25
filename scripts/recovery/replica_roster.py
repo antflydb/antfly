@@ -39,7 +39,15 @@ class VoterReportsPending(ValueError):
     """A complete placement snapshot is missing at least one voter report."""
 
 
-def raft_bootstrap_placement(records, voters, *, group, predecessor, successor):
+def _require_catalog_identity(snapshot, cluster):
+    status = snapshot.get("status")
+    if not isinstance(status, dict) or status.get("metadata_incarnation") != cluster:
+        raise ValueError("catalog incarnation differs from approved cluster")
+
+
+def raft_bootstrap_placement(
+    records, voters, *, cluster, group, predecessor, successor
+):
     """Pin a one-for-one bootstrap across catalog replicas. Never authorizes removal."""
 
     def valid_id(value):
@@ -55,6 +63,7 @@ def raft_bootstrap_placement(records, voters, *, group, predecessor, successor):
             raise ValueError("invalid Raft handoff voter list")
         return set(values)
 
+    _require_cluster(cluster)
     old, new = roster(predecessor), roster(successor)
     if (
         not valid_id(group)
@@ -74,6 +83,7 @@ def raft_bootstrap_placement(records, voters, *, group, predecessor, successor):
             snapshot.get("placement_intents"), list
         ):
             raise ValueError("missing Raft placements")
+        _require_catalog_identity(snapshot, cluster)
         generations = {}
         for intent in snapshot["placement_intents"]:
             if not isinstance(intent, dict) or not isinstance(
@@ -496,12 +506,7 @@ def stable_catalog_placements(cluster, groups, snapshots, *, backend):
     for snapshot in snapshots:
         if not isinstance(snapshot, dict):
             raise ValueError("missing consensus snapshot")
-        status = snapshot.get("status")
-        if (
-            not isinstance(status, dict)
-            or status.get("metadata_incarnation") != cluster
-        ):
-            raise ValueError("catalog incarnation differs from approved cluster")
+        _require_catalog_identity(snapshot, cluster)
         incarnations = {}
         intents = snapshot.get("placement_intents")
         if not isinstance(intents, list):

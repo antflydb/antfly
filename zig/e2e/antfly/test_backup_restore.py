@@ -185,19 +185,51 @@ def _pin_quepaxa_archives(cluster, nodes, ready):
     return pins
 
 
-def _audit_quepaxa_archives(cluster, histories, ring):
+def _retain_quepaxa_archives(cluster, pins):
+    """Copy sealed donors on the encrypted fixture volume before the next activation."""
+    saved = {}
+    for node, (root, manifest, digest) in pins.items():
+        target = cluster.root / "retained-donors" / root.name
+        copied = target / manifest.relative_to(root)
+        # Published archives are immutable. The following epoch may reclaim
+        # its predecessor, so keep the complete WAL and image independently.
+        shutil.copytree(manifest.parent, copied.parent, symlinks=True)
+        assert file_sha256(copied).hex() == digest
+        saved[node] = (target, copied, digest)
+    return saved
+
+
+def _audit_quepaxa_archives(cluster, histories, ring, *, retained=None):
     """Replay every sealed predecessor together against the observed activations."""
     scope = cluster.catalog_incarnation.encode().hex()
     copies, archives = [], []
     placements = []
     packages = set()
     for nodes, ready, pins in histories:
-        # All voters have stopped. Include late archives and reject changes
-        # to any manifest pinned before the next handoff.
+        # Replay every surviving donor, including late publications. Only
+        # the superseded epoch can be reclaimed, and each original pin must
+        # still have a separate retained copy with its exact manifest.
         final = _pin_quepaxa_archives(cluster, nodes, ready)
-        assert pins and pins.items() <= final.items()
-        for node, (root, path, digest) in final.items():
-            ref = f"sealed-{ready['group']}-{ready['predecessor_epoch']}-{node}"
+        saved = (retained or {}).get(ready["predecessor_epoch"], {})
+        assert pins
+        if saved:
+            assert any(
+                later["group"] == ready["group"]
+                and later["predecessor_epoch"] == ready["predecessor_epoch"] + 1
+                and later["cut"]["index"] > ready["cut"]["index"]
+                for _, later, _ in histories
+            )
+            for node in pins.keys() - final.keys():
+                assert not pins[node][1].parent.exists(), "partial history reclamation"
+            assert saved.keys() == pins.keys()
+            assert all(saved[n][2] == pins[n][2] for n in pins)
+            assert all(final[n] == pins[n] for n in pins.keys() & final.keys())
+        else:
+            assert pins.items() <= final.items()
+        donors = [("sealed", node, pin) for node, pin in final.items()]
+        donors.extend(("retained", node, pin) for node, pin in saved.items())
+        for role, node, (root, path, digest) in donors:
+            ref = f"{role}-{ready['group']}-{ready['predecessor_epoch']}-{node}"
             manifest = json.loads(path.read_bytes())
             config = manifest["config"]
             assert set(config["members"]) == nodes
@@ -6913,6 +6945,17 @@ def _create_generated_index(session, api, table, provider, *, chunked):
 
 
 def _generated_chunks(session, apis, table, keys, documents):
+    # The documents endpoint is a read. On an explicitly retryable 503,
+    # discard the entire sample, including any already observed peer rows.
+    sample = partial(
+        _sample_generated_chunks, session, tuple(apis), table, tuple(keys), documents
+    )
+    observed = wait_until(sample, timeout_s=30, interval_s=0.25)
+    assert observed is not None, "generated chunks unavailable after voter handoff"
+    return observed
+
+
+def _sample_generated_chunks(session, apis, table, keys, documents):
     observed = {}
     for api in apis:
         for key in keys:
@@ -6935,6 +6978,48 @@ def _generated_chunks(session, apis, table, keys, documents):
             assert documents[key]["content"].split()[0] in json.dumps(chunks)
             assert observed.setdefault(key, chunks) == chunks
     return observed
+
+
+@pytest.mark.parametrize(
+    "fault", ["retry", "forbidden", "unmarked", "different_chunks"]
+)
+def test_generated_chunk_observations_require_complete_sample(fault):
+    from unittest.mock import Mock
+
+    def reply(status, body):
+        response = requests.Response()
+        response.status_code = status
+        response._content = json.dumps(body).encode()
+        return response
+
+    def row(text):
+        return reply(200, {"_chunks": {"generated_chunks": ["first", text]}})
+
+    session = Mock()
+    second = {
+        "retry": reply(503, {"retryable": True}),
+        "forbidden": reply(403, {"retryable": True}),
+        "unmarked": reply(503, {"retryable": False}),
+        "different_chunks": row("different"),
+    }[fault]
+    session.post.side_effect = [row("previous"), second, row("next"), row("next")]
+
+    def read():
+        return _generated_chunks(
+            session, iter(["a", "b"]), "docs", iter(["k"]), {"k": {"content": "first"}}
+        )
+
+    if fault == "retry":
+        assert read() == {"k": ["first", "next"]}
+        assert [call.args[0] for call in session.post.call_args_list] == [
+            f"{api}/tables/docs/documents" for api in ("a", "b", "a", "b")
+        ]
+    else:
+        with pytest.raises(
+            AssertionError if fault == "different_chunks" else requests.HTTPError
+        ):
+            read()
+        assert session.post.call_count == 2
 
 
 def _exercise_generated_vectors(cluster, session, provider, *, chunked):
@@ -8649,6 +8734,7 @@ def _restart_pending_handoff(
         return raft_bootstrap_placement(
             reports,
             [1, 2, 3],
+            cluster=cluster.catalog_incarnation,
             group=group,
             predecessor=current,
             successor=current - {leaving} | {spare},
@@ -8816,8 +8902,24 @@ def _replace_vector_voter(
         current = original
         retained = []
         histories = []
+        saved_archives = {}
         remaining = set(spares)
         expected = dict(docs)
+
+        def serving_placement(members):
+            snapshots = cluster.metadata_snapshots()
+            if len(snapshots) != 3 or not all(
+                s and roster(s) == members for s in snapshots
+            ):
+                return None
+            catalog = {str(group): {"voters": sorted(map(str, members)), "quorum": 2}}
+            try:
+                return stable_catalog_placements(
+                    catalog_id, catalog, snapshots, backend=cluster.backend
+                )
+            except VoterReportsPending:
+                return None
+
         for epoch in (1, 2):
             leaving = max(current & original)
             coordinator = (
@@ -8897,6 +8999,16 @@ def _replace_vector_voter(
 
             members = wait_until(activated, timeout_s=90)
             assert members, cluster.debug_logs()
+            # Pin each serving roster before using its incoming voter. Cold
+            # recovery must retain the last admitted generations on both engines.
+            admitted_placement = wait_until(
+                lambda: serving_placement(members), timeout_s=60
+            )
+            assert admitted_placement, cluster.debug_logs()
+            if interrupt and not quepaxa:
+                assert admitted_placement["generations"][str(group)] == {
+                    str(n): reserved[n] for n in members
+                }
             (added,) = members - current
             remaining.remove(added)
             if quepaxa:
@@ -8914,6 +9026,8 @@ def _replace_vector_voter(
                     timeout_s=15,
                 )
                 assert pins, cluster.debug_logs()
+                if epoch == 1:
+                    saved_archives[epoch] = _retain_quepaxa_archives(cluster, pins)
                 histories.append((current, ready, pins))
             current = members
             assert check(current, expected) == chunks
@@ -8942,7 +9056,10 @@ def _replace_vector_voter(
             audit(node)
         if quepaxa:
             _audit_quepaxa_archives(
-                cluster, histories, cluster.process_env["ANTFLY_QUEPAXA_WAL_KEYRING"]
+                cluster,
+                histories,
+                cluster.process_env["ANTFLY_QUEPAXA_WAL_KEYRING"],
+                retained=saved_archives,
             )
         _assert_table_protection(
             cluster,
@@ -8959,32 +9076,8 @@ def _replace_vector_voter(
         assert provider.stats() == cut
         assert cluster._replacement_roots(current) == {n: roots[n] for n in current}
 
-        def recovered():
-            snapshots = cluster.metadata_snapshots()
-            if len(snapshots) != 3 or not all(
-                s
-                and roster(s) == current
-                and stable_voter_reports(s, {group: current}, backend=cluster.backend)
-                for s in snapshots
-            ):
-                return False
-            catalog = {str(group): {"voters": sorted(map(str, current)), "quorum": 2}}
-            try:
-                live = stable_catalog_placements(
-                    catalog_id,
-                    catalog,
-                    snapshots,
-                    backend=cluster.backend,
-                )
-            except VoterReportsPending:
-                return False
-            if not quepaxa:
-                assert live["generations"][str(group)] == {
-                    str(n): reserved[n] for n in current
-                }
-            return True
-
-        assert wait_until(recovered, timeout_s=60), cluster.debug_logs()
+        recovered = wait_until(lambda: serving_placement(current), timeout_s=60)
+        assert recovered == admitted_placement, cluster.debug_logs()
         if quepaxa:
             # Read both decisions again. Reuse only the preflight identities
             # for the archived assignment whose serving cursor is now retired.
