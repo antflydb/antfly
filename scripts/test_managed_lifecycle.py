@@ -1185,6 +1185,12 @@ def test_offline_fleet_rollout_and_reclaim(tmp_path, monkeypatch, relational):
         with monkeypatch.context() as patch:
             patch.setattr(lifecycle, "_save", Mock(side_effect=OSError("no space")))
             receipt = step(*flags)
+            checked = step("--verify-phase", phase)
+            assert checked["verified_members"] == checked["count"] == len(rows)
+            assert checked["phase"] == phase
+            assert all(
+                target["progress"]["phase"] == phase for target in checked["targets"]
+            )
         assert receipt["phase"] == phase and receipt["step"] is None
         for path, info in zip(paths, original, strict=True):
             assert os.path.samestat(info, path.stat())
@@ -3629,3 +3635,96 @@ def test_checkpoint_progress_is_isolated_from_callers(tmp_path):
         )
     finally:
         os.close(directory)
+
+
+def test_fleet_verification_requires_the_approved_terminal_cut(tmp_path, monkeypatch):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    step = Mock(side_effect=AssertionError("unexpected native operation"))
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    with pytest.raises(ValueError, match="unexpected fleet checkpoint phase"):
+        call("--verify-phase", "complete")
+    with pytest.raises(ValueError, match="invalid verification phase"):
+        call("--verify-phase", "verified")
+    assert not list(state.iterdir())
+
+    pending = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=call("--dry-run")["plan_sha256"],
+        phase="verifying",
+        cursor=2,
+        pending=False,
+    )
+    path = state / "fleet.json"
+    secret = (tmp_path / "secret").read_bytes()
+    path.write_bytes(lifecycle._checkpoint_bytes(pending, secret))
+    path.chmod(0o600)
+    (state / "members").mkdir(mode=0o700)
+    for i, store in enumerate(("left", "right")):
+        fleet_receipt(
+            tmp_path,
+            store,
+            state / f"members/{i}.json",
+            phase="complete",
+            rows=3,
+            file_id="cd" * 16,
+        )
+    approved = tmp_path / "approval"
+    approved.write_text(json.dumps(call("--dry-run")))
+    with pytest.raises(ValueError, match="unexpected fleet checkpoint phase"):
+        call("--verify-phase", "complete")
+    assert path.read_bytes() == lifecycle._checkpoint_bytes(pending, secret)
+    path.write_bytes(
+        lifecycle._checkpoint_bytes(dict(pending, phase="complete"), secret)
+    )
+    flags = ("--verify-phase", "complete", "--expect-progress", str(approved))
+    with pytest.raises(ValueError, match="differs from approved preview"):
+        call(*flags)
+    step.assert_not_called()
+    approved.write_text(json.dumps(call("--dry-run")))
+    step.side_effect = None
+    step.return_value = {"phase": "complete"}
+    result = call(*flags)
+    assert result["verified_members"] == step.call_count == 2
+    assert all(c.kwargs["verify_phase"] == "complete" for c in step.call_args_list)
+
+
+def test_fleet_verification_distinguishes_cancelled_and_untouched(
+    tmp_path, monkeypatch
+):
+    import managed_fleet
+    from recovery import lifecycle
+
+    call, _, state = mock_fleet(tmp_path)
+    control = dict(
+        version=1,
+        operation="fleet",
+        plan_sha256=call("--dry-run")["plan_sha256"],
+        phase="cancelled",
+        cursor=1,
+        pending=False,
+        cancelled_member=False,
+    )
+    secret = (tmp_path / "secret").read_bytes()
+    path = state / "fleet.json"
+    path.write_bytes(lifecycle._checkpoint_bytes(control, secret))
+    path.chmod(0o600)
+    (state / "members").mkdir(mode=0o700)
+    fleet_receipt(
+        tmp_path,
+        "left",
+        state / "members/0.json",
+        phase="complete",
+        rows=3,
+        file_id="cd" * 16,
+    )
+    step = Mock(return_value={"phase": "complete"})
+    monkeypatch.setattr(managed_fleet.Member, "step", step)
+    result = call("--verify-phase", "cancelled")
+    assert result["verified_members"] == step.call_count == 1
+    assert result["targets"][1]["progress"] is None
+    assert step.call_args.kwargs["verify_phase"] == "complete"
+    assert not (state / "members/1.json").exists()

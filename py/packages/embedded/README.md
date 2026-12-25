@@ -466,6 +466,31 @@ for the active generation. Keep both historical wrapping keys available for
 verification. A missing or unverifiable predecessor cannot establish that a
 key is safe to retire.
 
+### Verifying an offline fleet
+
+From an Antfly source checkout with the embedded package installed, keep
+writers stopped and use the original rollout plan and private state directory.
+For example, to check a completed rotation against an approved dry-run report,
+run the following command from the repository root.
+
+```sh
+python scripts/managed_fleet.py --plan fleet.json --state-dir rotation-state \
+  --operator-secret-file fleet.secret --verify-phase complete \
+  --expect-progress approved-progress.json
+```
+
+Use `--dry-run` separately to obtain the progress report without opening
+stores. Verification requires the requested phase to be durable before it
+opens any store. It reopens each member with a receipt and leaves all
+checkpoints unchanged. The JSON result includes `verified_members` and each
+target's progress. For a cancelled rotation, untouched members have null
+progress and do not count toward verification.
+
+Use `--verify-phase verified` to check a retirement before reclaim and
+`--verify-phase cancelled` to check a cancelled rotation. Verification
+never reclaims files or resumes work. Check retained copies and backups
+separately before retiring a wrapping key.
+
 ## Cypher and SQL graph composition
 
 `graph_catalog_json`, `cypher_json`, and `graph_write_status` expose durable named graphs, Cypher queries and mutations, and

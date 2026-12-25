@@ -263,7 +263,16 @@ def run(argv=None):
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--reclaim", action="store_true")
     actions.add_argument("--cancel", action="store_true")
+    actions.add_argument(
+        "--verify-phase",
+        choices=("complete", "verified", "cancelled"),
+        help="cold-check existing receipts at this fleet phase without advancing any member",
+    )
     args = parser.parse_args(argv)
+    if args.verify_phase and args.dry_run:
+        parser.error(
+            "--verify-phase opens stores and cannot be combined with --dry-run"
+        )
     state = args.state_dir.resolve(strict=True)
     control = state / "fleet.json"
     operator_pins = pin_file(args.operator_secret_file)
@@ -277,6 +286,8 @@ def run(argv=None):
     kind = members[0].plan["operation"]
     if (args.reclaim and kind != "retire") or (args.cancel and kind != "rotate"):
         raise ValueError("invalid fleet action")
+    if args.verify_phase:
+        lifecycle._require_verifiable_phase(kind, args.verify_phase)
     # Pin both the independent store identities and every authority file.
     # The authenticated control record stays constant size as the roster grows.
     inputs = {}
@@ -336,6 +347,10 @@ def run(argv=None):
         )
         progress = checkpoint.state
         resuming = checkpoint.generation is not None
+        if args.verify_phase and (
+            not resuming or progress["phase"] != args.verify_phase
+        ):
+            raise ValueError("unexpected fleet checkpoint phase")
 
         def preview(receipts):
             return dict(
@@ -487,6 +502,28 @@ def run(argv=None):
             lifecycle.require_expected_progress(preview(receipts), approved_progress)
             check_roster()
 
+        # Explicit verification and lost-reply retries use the same cold
+        # reopen path. Loading the coordinator above also syncs its parent
+        # in case an interrupted rename was visible but not yet durable.
+        if phase in {"complete", "cancelled"} or (
+            phase == "verified" and not args.reclaim
+        ):
+            # Admission checked the member phases and pinned absent
+            # receipts for any untouched suffix of a cancelled roster.
+            # Verification never enters the coordinator's mutation paths.
+            verified = 0
+            for member, receipt in zip(members, receipts, strict=True):
+                if receipt is not None:
+                    member.verify(receipt["phase"], check_roster)
+                    verified += 1
+            check_roster()
+            if args.verify_phase:
+                return dict(preview(receipts), verified_members=verified)
+            result = dict(progress, count=len(members), kind=kind)
+            if phase != "cancelled":
+                result["step"] = None
+            return result
+
         def publish(phase, cursor, step=None):
             check_roster()
             pending = bool(step and step["phase"] in {"copying", "staged"})
@@ -508,12 +545,6 @@ def run(argv=None):
                 member.verify("complete", check_roster)
             check_roster()
 
-        if phase == "cancelled":
-            verify_published_prefix()
-            if progress["cancelled_member"]:
-                members[cursor].verify("cancelled", check_roster)
-            check_roster()
-            return dict(progress, count=len(members), kind=kind)
         if args.cancel:
             verify_published_prefix()
             target = members[cursor]
@@ -557,11 +588,6 @@ def run(argv=None):
             ):
                 continue
             member.verify(expected, check_roster)
-        if phase == "complete" or (phase == "verified" and not args.reclaim):
-            # A lost reply can leave the requested receipt already durable.
-            # Revalidate the entire cold cut without replacing its pinned inode.
-            check_roster()
-            return dict(progress, count=len(members), kind=kind, step=None)
         if kind != "retire" or phase == "confirming":
             return publish("complete", len(members))
         if not args.reclaim:
