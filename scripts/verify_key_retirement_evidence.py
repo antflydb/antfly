@@ -2278,7 +2278,7 @@ def match_voter_recovery(
     # collected during cutover can still hold its old WAL.
     for entry, _, scan in reports.values():
         if entry["audit"] == LOCAL:
-            owners.check_predecessors(scan.envelope_bindings)
+            owners.check_quepaxa_history(scan.envelope_bindings)
     for scope, refs in retained.items():
         scan = reports[scope][2]
         for ref in refs:
@@ -2321,6 +2321,7 @@ def match_voter_recovery(
             planned,
             indexes,
             data_owners=data_owners,
+            data_floors=owners.quepaxa_recovery_floors,
             history=history,
             decoder_pins=voter_decoders,
             raft_packages=raft_packages,

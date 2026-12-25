@@ -50,7 +50,7 @@ from .retained_inventory import (
     LAKE_CACHE_FORMAT,
     RAFT_COHORT_IDS,
     match_history_pin,
-    predecessor_binding,
+    quepaxa_cut_bindings,
     predecessor_conflicts,
 )
 
@@ -242,38 +242,46 @@ def directory_bindings(item, row):
 
 def history_bindings(item, row):
     """Match QuePaxa journal cuts, selectors and transfer images across mirrors."""
-    if "quepaxa_generation" in item or "quepaxa_generation" in row:
-        match_history_pin(item, row)
+    if not any(
+        field in item or field in row
+        for field in ("quepaxa_generation", "quepaxa_history")
+    ):
+        return
+    match_history_pin(item, row)
+    yield from quepaxa_cut_bindings(item)
+    owner = item["owner"]
+    package = quepaxa_package_digest(row)
+    if "quepaxa_history" in item:
+        pin = item["quepaxa_history"]
+        yield (
+            ("quepaxa_manifest", pin["manifest_sha256"]),
+            (owner, pin, row.get("quepaxa_transfer"), package),
+        )
+    else:
         pin = item["quepaxa_generation"]
-        package = quepaxa_package_digest(row)
         # Rewrapping a WAL changes its envelope, never its selection or snapshot.
         if pin["id"] is None:
-            yield ("quepaxa_successor", item["owner"]), (pin, package)
-            yield (
-                package,
-                ("quepaxa_package", str(pin["group"]), row["quepaxa_transfer"]),
-            )
-            return
-        yield ("quepaxa_generation", item["owner"], pin["id"]), pin["selector_sha256"]
+            yield ("quepaxa_successor", owner), (pin, package)
+        else:
+            yield ("quepaxa_generation", owner, pin["id"]), pin["selector_sha256"]
+            yield ("quepaxa_selector", pin["selector_sha256"]), (owner, pin, package)
+        if "install_tag" in pin:
+            yield ("quepaxa_install_tag", package), pin["install_tag"]
+    if package is not None:
+        # The same transfer can be installed, archived or inherited by another
+        # voter. Its catalog, application, position and key set stay fixed.
+        _, catalog, application, group, _, _ = owner.split("/")
         yield (
-            ("quepaxa_selector", pin["selector_sha256"]),
-            (item["owner"], pin, package),
+            package,
+            (
+                "quepaxa_package",
+                catalog,
+                application,
+                group,
+                pin["snapshot_index"],
+                row["quepaxa_transfer"],
+            ),
         )
-        yield package, ("quepaxa_package", str(pin["group"]), row["quepaxa_transfer"])
-    elif "quepaxa_history" in item:
-        owner = item["owner"]
-        history = item["quepaxa_history"]
-        group = owner.split("/")[3]
-        yield predecessor_binding(item)
-        package = quepaxa_package_digest(row)
-        yield (
-            ("quepaxa_manifest", history["manifest_sha256"]),
-            (owner, history, row.get("quepaxa_transfer"), package),
-        )
-        # Different voter manifests may carry the same handoff bytes.
-        # Those bytes must agree on every transfer key and member.
-        if package is not None:
-            yield package, ("quepaxa_package", group, row["quepaxa_transfer"])
 
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()

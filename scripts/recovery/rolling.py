@@ -532,6 +532,10 @@ def _data_progress(pin, cluster, key_index):
             ):
                 raise ValueError("unexpected QuePaxa data WAL")
             expected.remove((name, str(node)))
+            if floor := use.get("quepaxa_recovery_floor"):
+                checkpoints.append(
+                    (name, floor["index"], bytes.fromhex(floor["prefix"]))
+                )
             if "quepaxa_anchors" in use:
                 anchors = use["quepaxa_anchors"]
                 if "install_tag" in anchors:

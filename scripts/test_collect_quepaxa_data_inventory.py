@@ -870,3 +870,37 @@ def test_matching_checkpoint_indices_require_one_prefix(tmp_path, monkeypatch, f
             collector.collect(SCOPE, [5], SHARDS, voters[1:])
         else:
             collector.collect(SCOPE, [5, 4], SHARDS, voters[::-1])
+
+
+@pytest.mark.parametrize("index,prefix", [(17, b"c"), (20, b"h")])
+def test_seal_matches_live_cursor_and_results_after_handoff(tmp_path, index, prefix):
+    live = replica(tmp_path, 4)
+    root = live[1]
+    write_results(root / "group-12/node-4-quepaxa-epoch-2", shard=SHARDS[0])
+    archive = root / "quepaxa-history-archives" / SCOPE.encode().hex() / "12-1"
+    (archive / "wal").mkdir(parents=True)
+    (archive / "wal/directory.key").write_bytes(b"sealed")
+    raw = b"prior epoch"
+    (archive / "archive.v1.json").write_bytes(raw)
+    pin = dict(
+        manifest_sha256=hashlib.sha256(raw).hexdigest(),
+        node=4,
+        voters=3,
+        compacted=False,
+        ready=dict(
+            group=12,
+            predecessor_epoch=1,
+            plan_digest=[1] * 32,
+            cut=dict(index=index, hash=list(prefix * 32)),
+        ),
+    )
+
+    def collect():
+        return collector.collect(
+            SCOPE, [4], SHARDS, [live], histories=[(root, 91, "previous", pin)]
+        )
+
+    assert collect()["copies"]
+    pin["ready"]["cut"]["hash"][0] ^= 1
+    with pytest.raises(ValueError, match="conflicting QuePaxa log prefix"):
+        collect()

@@ -1160,15 +1160,13 @@ class LiveReplicaOwners:
                     # epoch in the authenticated owner for each live WAL.
                     require_live(candidate[1])
 
-    def check_predecessors(self, bindings):
-        """A sealed predecessor cannot still be serving after cold recovery."""
+    def check_quepaxa_history(self, bindings):
         for key, value in bindings:
-            if not isinstance(key, tuple) or key[0] != "quepaxa_predecessor":
-                continue
-            _, catalog, group, epoch = key
-            self._lineage.retained(
-                catalog, int(group), int(value[0]), int(epoch), sealed=True
-            )
+            self._lineage.observe_audit(key, value)
+
+    @property
+    def quepaxa_recovery_floors(self):
+        return self._lineage.recovery_floors
 
     def check_retained_wal(self, owner):
         if not owner.startswith("quepaxa-wal/"):

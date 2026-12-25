@@ -19,7 +19,6 @@ import json
 import os
 import re
 import stat
-from itertools import pairwise
 from pathlib import Path
 
 from recovery.manifest_trust import policy_binding, trust_pin
@@ -30,7 +29,12 @@ from recovery.replica_directories import (
     raft_catalog_location,
 )
 from recovery.quepaxa_journals import SELECTOR_NAME, transfer_member
-from recovery.quepaxa import metadata_role, parse_consensus_owner, require_ready_cut
+from recovery.quepaxa import (
+    metadata_role,
+    parse_consensus_owner,
+    require_ready_cut,
+    quepaxa_position,
+)
 from recovery.archives import managed_table_inventory
 from recovery.evidence import (
     canonical_json_sha256,
@@ -215,36 +219,58 @@ def require_history_pin(copy):
         raise ValueError("QuePaxa history pin differs from directory owner")
 
 
-def predecessor_binding(item):
-    """Every archive for one catalog, group and epoch must share a sealed cut."""
-    _, catalog, application, group, epoch, _ = item["owner"].split("/")
-    history = item["quepaxa_history"]
-    return (
-        ("quepaxa_predecessor", catalog, group, epoch),
-        (application, history["voters"], history["ready"]),
-    )
+def quepaxa_cut_bindings(item):
+    """Bind validated journal and archive observations independently of paths or keys."""
+    if "quepaxa_history" in item:
+        _, catalog, application, group, epoch, _ = item["owner"].split("/")
+        history = item["quepaxa_history"]
+        yield (
+            ("quepaxa_predecessor", catalog, group, epoch),
+            (application, history["voters"], history["ready"]),
+        )
+    elif "quepaxa_generation" in item:
+        _, catalog, application, group, epoch, _ = item["owner"].split("/")
+        pin = item["quepaxa_generation"]
+        for name in ("snapshot", "cut"):
+            index = pin[name + "_index"]
+            if index is not None:
+                yield (
+                    ("quepaxa_position", catalog, group, epoch, index),
+                    (application, pin[name + "_hash"]),
+                )
 
 
 def predecessor_conflicts(bindings):
-    """Match catalog successor sequencing even when retention skips epochs."""
+    """Compare committed prefixes and seal bounds across independent inventories."""
     groups = {}
     for key, value in bindings.items():
-        if isinstance(key, tuple) and key[0] == "quepaxa_predecessor":
-            _, catalog, group, epoch = key
-            application, _, ready = value
-            groups.setdefault((catalog, group), []).append(
-                (int(epoch), application, ready["cut"]["index"], key)
-            )
+        position = quepaxa_position(key, value)
+        if position is None:
+            continue
+        _, catalog, group, epoch = key[:4]
+        groups.setdefault((catalog, group), []).append(
+            (int(epoch), key[0] == "quepaxa_predecessor", position, value[0], key)
+        )
     for cuts in groups.values():
         if len(cuts) < 2:
             continue
-        cuts.sort()
-        # The application stays fixed. A new seal consumes at least one
-        # slot per epoch, even for epochs whose files have expired.
-        for prior, current in pairwise(cuts):
-            if prior[1] != current[1] or current[2] - prior[2] < current[0] - prior[0]:
-                yield from (item[3] for item in cuts)
+        # ReplicaLog.prefixHash retains original entry epochs on handoff.
+        # An inherited snapshot can predate the receiving epoch, but its
+        # prefix must agree with every observation of the same index.
+        prefixes = {}
+        minimum = None
+        for epoch, sealed, (index, prefix), application, _ in sorted(cuts):
+            # Process snapshots before the seal at the same epoch. Every
+            # intervening epoch requires at least one additional seal slot.
+            if (
+                application != cuts[0][3]
+                or prefixes.setdefault(index, prefix) != prefix
+                or (sealed and minimum is not None and index - epoch < minimum)
+            ):
+                yield from (item[4] for item in cuts)
                 break
+            if minimum is None or index - epoch > minimum:
+                minimum = index - epoch
 
 
 def match_history_pin(copy, row):

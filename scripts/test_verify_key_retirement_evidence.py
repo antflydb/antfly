@@ -16370,3 +16370,153 @@ def test_quepaxa_handoff_checks_durable_apply(voter_plan, rolling_plan, fault):
     document.update(voters=document["voters"][:2], final={})
     result = reconcile(rotation_progress=True)
     assert ("clusters" in result) == (fault in {"idle", "final", "missing_final"})
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+@pytest.mark.parametrize("fault", ["behind", "prefix", "caught_up", "other_catalog"])
+def test_quepaxa_retained_generation_gates_handoff(
+    voter_plan, rolling_plan, tmp_path, fault
+):
+    from test_compacted_dependencies import write_selected_generation
+    from test_verify_retained_backup_keys import history_transfer
+
+    plan, reports, document, reconcile = rolling_plan
+    pin, _ = _configure_handoff(voter_plan, rolling_plan, "quepaxa", True, False)
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    path = tmp_path / scope["inventory"]
+    inventory = json.loads(path.read_bytes())
+    local = reports["local"]
+    local["directory_envelope_coverage"][0]["envelope_count"] += 1
+    item = next(r for r in inventory["copies"] if r["ref"] == "generation")
+    row = next(r for r in local["copies"] if r["ref"] == item["ref"])
+    wal, _, package, selected = write_selected_generation(
+        tmp_path / "replica/offline/group-17/node-1", 17
+    )
+    catalog = "62" if fault == "other_catalog" else "61"
+    anchors = dict(
+        quepaxa_generation=selected,
+        quepaxa_package_sha256=hashlib.sha256(package.read_bytes()).hexdigest(),
+    )
+    item.update(
+        path=str(wal.relative_to(tmp_path)),
+        owner=f"quepaxa-wal/{catalog * 32}/7/17/1/1",
+        **anchors,
+    )
+    row.update(quepaxa_transfer=history_transfer(group=17), **anchors)
+    path.write_text(json.dumps(inventory))
+    _bind_live_owners(voter_plan, {})
+    if fault in ("prefix", "caught_up"):
+        _add_placement_reports(pin, document, base_index=23)
+        if fault == "caught_up":
+            for peer in document["voters"][0]["restart"]["data_checkpoints"][
+                "before"
+            ].values():
+                peer["17"] = _checkpoint(33, prefix=b"2")
+    result = reconcile(dependency_manifest=True)
+    allowed = fault in ("caught_up", "other_catalog")
+    assert result["status"] == (evidence.CLEAR if allowed else evidence.UNVERIFIED), (
+        result.get("fleet", {}).get("voter_recovery")
+    )
+    assert ("dependency_manifest" in result) == allowed
+    if not allowed:
+        reason = result["fleet"]["voter_recovery"]["reason"]
+        assert ("progress" if fault == "behind" else "prefix") in reason
+    document.update(voters=[], final={})
+    progress = reconcile(rotation_progress=True)
+    assert progress["status"] == evidence.PROGRESS, progress
+    active = [
+        u for u in progress["voter_key_index"]["new"] if "quepaxa_data_owner" in u
+    ]
+    assert len(active) == 4
+    for use in active:
+        assert use.get("quepaxa_recovery_floor") == (
+            None if fault == "other_catalog" else dict(index=33, prefix="32" * 32)
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same",
+        "wrong_prefix",
+        "past_seal",
+        "different_app",
+        "other_catalog",
+        "gap",
+        "next_seal",
+    ],
+)
+def test_quepaxa_generation_reconciles_remote_seal(inventories, tmp_path, case):
+    from test_compacted_dependencies import write_selected_generation
+    from test_verify_retained_backup_keys import history_transfer
+
+    plan, reports, publish, now = inventories
+    local = next(s for s in plan["scopes"] if s["id"] == "local")
+    remote = deepcopy(local)
+    remote.update(id="remote", inventory="remote.inventory", report="remote.json")
+    plan["scopes"].append(remote)
+    reports["remote"] = deepcopy(reports["local"])
+    wal, _, package, pin = write_selected_generation(
+        tmp_path / "local/group-42/node-1-quepaxa-epoch-7", 42
+    )
+    anchors = dict(
+        quepaxa_generation=pin,
+        quepaxa_package_sha256=hashlib.sha256(package.read_bytes()).hexdigest(),
+    )
+    reports["local"]["copies"][0].update(**anchors, quepaxa_transfer=history_transfer())
+    epoch = 10 if case in ("gap", "next_seal") else 7
+    index = {"past_seal": 32, "gap": 35, "next_seal": 36}.get(case, 33)
+    prefix = 51 if case in ("wrong_prefix", "other_catalog") else 50
+    history = dict(
+        manifest_sha256="da" * 32,
+        node=4,
+        voters=5,
+        compacted=False,
+        ready=dict(
+            group=42,
+            predecessor_epoch=epoch,
+            plan_digest=[17] * 32,
+            cut=dict(index=index, hash=[prefix] * 32),
+        ),
+    )
+    reports["remote"]["copies"][0].update(
+        expected_sha256="de" * 32, object_id="ed" * 16, quepaxa_history=history
+    )
+    for scope in (local, remote):
+        name = scope["id"]
+        report = reports[name]
+        row = report["copies"][0]
+        report["directory_envelope_coverage"][0].update(
+            path=str(tmp_path / name), envelope_count=1
+        )
+        scope["scope"]["directory_envelope_roots"] = [str(tmp_path / name)]
+        item = dict(
+            ref=row["ref"], format="directory_key", sha256=row["expected_sha256"]
+        )
+        if scope is local:
+            item.update(
+                path=str(wal.relative_to(tmp_path)),
+                owner=f"quepaxa-wal/{'ce' * 32}/2/42/7/1",
+                **anchors,
+            )
+        else:
+            catalog = "ab" if case == "other_catalog" else "ce"
+            app = 3 if case == "different_app" else 2
+            item.update(
+                path="remote/wal/directory.key",
+                owner=f"quepaxa-history-archive/{catalog * 32}/{app}/42/{epoch}/4",
+                quepaxa_history=history,
+            )
+        raw = json.dumps(dict(version=1, copies=[item])).encode()
+        (tmp_path / scope["inventory"]).write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    allowed = case in ("same", "other_catalog", "next_seal")
+    assert result["status"] == (evidence.CLEAR if allowed else evidence.UNVERIFIED), (
+        result.get("scopes")
+    )
+    assert ("dependency_manifest" in result) == allowed
+    if not allowed:
+        assert set(result["fleet"]["unverified_scopes"]) == {"local", "remote"}

@@ -510,6 +510,7 @@ def voter_key_index(
     snapshot_pins=None,
     decoder_pins=None,
     data_owners=None,
+    data_floors=None,
 ):
     """Link live and retained on-disk wrapping keys to each restart.
 
@@ -558,6 +559,11 @@ def voter_key_index(
                 primary = dict(use, raft_snapshot_rotation=pin) if pin else use
                 if not retained and (owner := (data_owners or {}).get((scope, ref))):
                     primary = dict(primary, quepaxa_data_owner=owner)
+                    # A separate retained volume can prove a later position
+                    # even when this WAL has never been compacted.
+                    identity = tuple(owner.split("/")[1:4])
+                    if floor := (data_floors or {}).get(identity):
+                        primary["quepaxa_recovery_floor"] = floor
                     if generation := copy.get("quepaxa_generation"):
                         primary["quepaxa_anchors"] = {
                             name: generation[name]

@@ -143,7 +143,9 @@ class CheckpointPrefixes:
         self._prefixes = {}
 
     def observe(self, shard, index, prefix):
-        if self._prefixes.setdefault((shard, index), prefix) != prefix:
+        # Successors carry the original epochs of the inherited log.
+        key = (shard.group, shard.application, index)
+        if self._prefixes.setdefault(key, prefix) != prefix:
             raise ValueError("conflicting QuePaxa log prefix at the same index")
 
 
@@ -231,12 +233,47 @@ class DataProgress:
                 raise ValueError("returning QuePaxa voter missed the outage cut")
 
 
+def quepaxa_position(key, value):
+    """Return a common position for a selected WAL, snapshot or sealed predecessor."""
+    if not isinstance(key, tuple) or not key:
+        return None
+    if key[0] == "quepaxa_predecessor":
+        cut = value[2]["cut"]
+        return cut["index"], bytes(cut["hash"]).hex()
+    if key[0] == "quepaxa_position":
+        return key[4], value[1]
+    return None
+
+
 class DataLineage:
     """Register serving placements first, then compare stopped and sealed copies."""
 
     def __init__(self):
         self.applications = {}
         self.live_epochs = {}
+        self.recovery_floors = {}
+
+    def observe_audit(self, key, value):
+        """Check all scopes against serving epochs and keep one floor per group."""
+        position = quepaxa_position(key, value)
+        if position is None:
+            return
+        catalog, group, epoch = key[1:4]
+        application = value[0]
+        self.retained(
+            catalog,
+            int(group),
+            int(application),
+            int(epoch),
+            sealed=key[0] == "quepaxa_predecessor",
+        )
+        identity = catalog, application, group
+        index, prefix = position
+        prior = self.recovery_floors.get(identity)
+        if prior is None or prior["index"] < index:
+            self.recovery_floors[identity] = dict(index=index, prefix=prefix)
+        elif prior["index"] == index and prior["prefix"] != prefix:
+            raise ValueError("conflicting QuePaxa recovery positions")
 
     def live(self, catalog, group, application, epoch):
         key = catalog, group

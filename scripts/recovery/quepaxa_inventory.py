@@ -26,13 +26,13 @@ from recovery.quepaxa_journals import (
     require_transfer_coverage,
     resolve_generation,
 )
-from recovery.quepaxa import CheckpointPrefixes, parse_consensus_owner
+from recovery.quepaxa import CheckpointPrefixes, Shard, parse_consensus_owner
 from recovery.quepaxa_history import HistoryDirectory, history_fields
 from recovery.replica_directories import Directory
 from recovery.replica_inventory import collect_stopped
 from recovery.retained_inventory import (
     retained_table_envelopes,
-    predecessor_binding,
+    quepaxa_cut_bindings,
     predecessor_conflicts,
     inventory,
 )
@@ -141,6 +141,15 @@ def collect_replicas(
         for _, target, _ in targets:
             if isinstance(target, HistoryDirectory):
                 fields[target.path] = history_fields(root, target, generations, cache)
+                # An uncompacted live WAL may have no generation pin. Still
+                # compare its cursor and archive header with each earlier seal.
+                _, app, group, epoch, _, _ = parse_consensus_owner(
+                    target.predecessor_owner
+                )
+                cut = target.quepaxa_history["ready"]["cut"]
+                prefixes.observe(
+                    Shard(group, app, epoch), cut["index"], bytes(cut["hash"])
+                )
             elif target.path in selected:
                 fields[target.path] = generation_fields(
                     target,
@@ -171,8 +180,7 @@ def validate_collection(manifest):
     inventory(json.dumps(manifest))
     predecessors = {}
     for copy in manifest["copies"]:
-        if "quepaxa_history" in copy:
-            key, cut = predecessor_binding(copy)
+        for key, cut in quepaxa_cut_bindings(copy):
             if predecessors.setdefault(key, cut) != cut:
                 raise ValueError("conflicting QuePaxa predecessor cuts")
     if any(predecessor_conflicts(predecessors)):

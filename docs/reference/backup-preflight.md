@@ -651,6 +651,19 @@ and volume drills also compare checkpoint prefixes across voter
 observations and require Python `blake3`. Cold recovery still needs to verify
 the prefix against the authenticated log and read the stored rows.
 
+Fleet reconciliation compares selected WAL and snapshot positions with
+sealed predecessor histories across independently audited volumes. A
+successor retains the original log prefixes, so two observations at the
+same index must agree even across membership epochs. Each later seal must
+leave at least one log slot for each intervening epoch.
+
+For `catalog-placements-v1`, the highest audited position for each catalog,
+application and group appears as `quepaxa_recovery_floor` on the live WAL
+entries in `voter_key_index`. A retained disk can raise this floor. Every
+serving voter must reach it before the next restart, and a voter exactly
+at that index must report the same prefix. A detached disk contributes
+evidence without becoming a serving voter.
+
 For an installed snapshot (`QWG2`), the collector records the package’s
 32-byte authentication tag as lowercase hex in `quepaxa_generation.install_tag`.
 Keep this field through rotation and restore. Each settled checkpoint must

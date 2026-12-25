@@ -629,3 +629,71 @@ def test_restart_data_checkpoints_follow_selected_generation(
     selector.write_bytes(b"changed")
     with pytest.raises(ValueError, match="selector"):
         files.data_checkpoints("cluster", index, members)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same",
+        "different_tag",
+        "different_catalog",
+        "different_package",
+        "different_prefix",
+    ],
+)
+def test_installation_bindings_across_retained_epochs(compacted, case):
+    from recovery.quepaxa_inventory import validate_collection
+    from test_quepaxa_journals import selector_bytes
+
+    item, audit, _, _ = compacted
+
+    def installed(epoch, tag, prefix, catalog, package):
+        raw = selector_bytes(
+            b"QWG2",
+            generation_id=bytes([epoch]) * 16,
+            cut_index=28,
+            snapshot_index=28,
+            cut_hash=prefix * 32,
+            snapshot_hash=prefix * 32,
+        )
+        pin = dict(
+            item["quepaxa_generation"],
+            id=raw[4:20].hex(),
+            selector_sha256=digest(raw),
+            cut_index=28,
+            cut_hash=(prefix * 32).hex(),
+            snapshot_hash=(prefix * 32).hex(),
+            install_tag=(tag * 32).hex(),
+        )
+        shared = dict(
+            ref=f"epoch-{epoch}",
+            quepaxa_generation=pin,
+            quepaxa_package_sha256=digest(package),
+        )
+        source = dict(item, **shared)
+        source.update(
+            path=f"group-42/node-1-quepaxa-epoch-{epoch}/quepaxa-wal-{pin['id']}/wal/directory.key",
+            owner=f"quepaxa-wal/{catalog * 32}/2/42/{epoch}/1",
+            sha256=digest(bytes([epoch])),
+        )
+        receipt = dict(audit, **shared)
+        receipt.update(object_id=f"{epoch:02x}" * 16, expected_sha256=source["sha256"])
+        return source, receipt
+
+    first, first_row = installed(7, b"t", b"h", "ce", b"image")
+    second, second_row = installed(
+        8,
+        b"x" if case in ("different_tag", "different_package") else b"t",
+        b"p" if case == "different_prefix" else b"h",
+        "cf" if case == "different_catalog" else "ce",
+        b"new" if case in ("different_package", "different_prefix") else b"image",
+    )
+    copies = [second, first]
+    conflict = retention_conflict(copies, [second_row, first_row])
+    if case in ("same", "different_package"):
+        assert conflict is None
+    else:
+        assert conflict == "conflicting_directory_evidence"
+    if case == "different_prefix":
+        with pytest.raises(ValueError, match="predecessor sequence"):
+            validate_collection(dict(version=1, copies=copies))
