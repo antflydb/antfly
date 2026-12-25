@@ -63018,7 +63018,11 @@ test "content aware OCR retains a verified literal without contaminating groundi
     suggestion.ocr_rendered_width = 600;
     suggestion.ocr_rendered_height = 700;
     suggestion.ocr_recovery = doc.Recovery.init("alternate", 1, .quality_retry, .review);
-    for ([_]struct { text: []const u8, disputed: bool, width: u32 = 600, reader: []const u8 = "alternate" }{
+    for ([_]struct { text: []const u8, disputed: bool, width: u32 = 600, reader: []const u8 = "alternate", code: ?[]const u8 = null, confirmed: bool = true }{
+        .{ .text = prior.text, .code = "ABCD00000012", .disputed = false },
+        .{ .text = prior.text, .code = "ABCD0000001", .disputed = true },
+        .{ .text = prior.text, .code = "BCD00000012", .disputed = true },
+        .{ .text = prior.text, .code = "ABCD00000013", .confirmed = false, .disputed = true },
         .{ .text = "Open  weekdays from nine until five  \n← →\nABCD00000012", .disputed = false },
         .{ .text = "Open weekends from noon until six\nABCD00000012", .disputed = true },
         .{ .text = "ABCD00000012", .disputed = true },
@@ -63030,7 +63034,11 @@ test "content aware OCR retains a verified literal without contaminating groundi
             .width = 600,
             .height = 700,
             .recovery_reader = case.reader,
-            .candidates = &.{.{ .box = .{ 0, 0, @floatFromInt(case.width), 700 }, .text = case.text }},
+            .candidates = &.{.{
+                .box = .{ 0, 0, @floatFromInt(case.width), 700 },
+                .text = case.text,
+                .detail = if (case.code) |code| .{ .width = 600, .height = 700, .dpi = 240, .rotation_ccw = 0, .code128 = code, .corroborated = case.confirmed } else null,
+            }},
         }, .{});
         for ([_]LiteralSelection{ .migration, .review }) |mode| {
             const retained = (try retainLiteral(a, mode, prior, suggestion, "units", 7, "fp", digest)).?;

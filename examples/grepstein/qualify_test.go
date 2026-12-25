@@ -219,7 +219,7 @@ func TestPublicationConflict(t *testing.T) {
 }
 
 func TestPDFUnitContinuation(t *testing.T) {
-	for _, tc := range []string{"exact", "extra", "changed", "missing", "partial"} {
+	for _, tc := range []string{"exact", "extra", "changed", "missing", "partial", "position only"} {
 		t.Run(tc, func(t *testing.T) {
 			expected := 100
 			if tc == "extra" {
@@ -233,10 +233,14 @@ func TestPDFUnitContinuation(t *testing.T) {
 				}
 				hits := []any{}
 				snapshot := "a"
+				var pinned any = "a"
+				if tc == "position only" {
+					snapshot, pinned = "", nil
+				}
 				group := map[string]any{"status": 200}
 				first, last := 1, 100
 				if body["search_after"] != nil {
-					if fmt.Sprint(body["search_after"]) != "[100 last]" || body["remote_snapshot"] != "a" {
+					if fmt.Sprint(body["search_after"]) != "[100 last]" || body["remote_snapshot"] != pinned {
 						t.Error("lost continuation")
 					}
 					first, last = 101, expected
@@ -258,7 +262,7 @@ func TestPDFUnitContinuation(t *testing.T) {
 			}))
 			defer server.Close()
 			_, err := qualifyMediaUnits(context.Background(), server.Client(), server.URL, "doc", "source", expected, corpusProfile{Evidence: pdfPageEvidence})
-			if (err == nil) != (tc == "exact" || tc == "extra") {
+			if (err == nil) != (tc == "exact" || tc == "extra" || tc == "position only") {
 				t.Fatalf("unexpected continuation result %v", err)
 			}
 		})

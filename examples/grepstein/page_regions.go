@@ -78,6 +78,30 @@ type reviewCandidates struct {
 	Items  []reviewCandidate `json:"candidates"`
 }
 
+// Match ocr_region_recovery.containsCode. A partial serial number
+// cannot confirm a barcode, even on a previously published page.
+func containsBarcode(text, code string) bool {
+	if code == "" {
+		return false
+	}
+	alnum := func(c byte) bool {
+		return '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+	}
+	for start := 0; start < len(text); {
+		offset := strings.Index(text[start:], code)
+		if offset < 0 {
+			return false
+		}
+		i := start + offset
+		end := i + len(code)
+		if (i == 0 || !alnum(text[i-1])) && (end == len(text) || !alnum(text[end])) {
+			return true
+		}
+		start = i + 1
+	}
+	return false
+}
+
 func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	receipt := g.Recovery
 	plain := receipt.Route == "quality_retry" && receipt.Calls <= 2
@@ -101,13 +125,16 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	}
 	for _, item := range page.Items {
 		b := item.Box
-		if d := item.Detail; d != nil && (d.Width <= 0 || d.Height <= 0 || d.Width > 8192 || d.Height > 8192 || d.DPI <= 0 || d.DPI > 600 || d.Rotation < 0 || d.Rotation > 270 || d.Rotation%90 != 0 || len(d.Code) > 96 || d.Corroborated && (d.Code == "" || !strings.Contains(item.Text, d.Code))) {
+		if len(item.Text) > 8192 || strings.TrimSpace(item.Text) == "" {
+			return nil
+		}
+		if d := item.Detail; d != nil && (d.Width <= 0 || d.Height <= 0 || d.Width > 8192 || d.Height > 8192 || d.DPI <= 0 || d.DPI > 600 || d.Rotation < 0 || d.Rotation > 270 || d.Rotation%90 != 0 || len(d.Code) > 96 || d.Corroborated && !containsBarcode(item.Text, d.Code)) {
 			return nil
 		}
 		if plain && item.Detail == nil && (len(b) != 4 || b[0] != 0 || b[1] != 0 || b[2] != page.Width || b[3] != page.Height) {
 			return nil
 		}
-		if len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] <= b[0] || b[3] <= b[1] || b[2] > page.Width || b[3] > page.Height || len(item.Text) > 8192 || strings.TrimSpace(item.Text) == "" {
+		if len(b) != 4 || b[0] < 0 || b[1] < 0 || b[2] <= b[0] || b[3] <= b[1] || b[2] > page.Width || b[3] > page.Height {
 			return nil
 		}
 	}
@@ -134,6 +161,9 @@ func (g alternateEvidence) alternateDisagrees(text string) bool {
 			return true
 		}
 		item := candidates.Items[0]
+		if d := item.Detail; d != nil && d.Code != "" && !d.Corroborated {
+			return true
+		}
 		b := item.Box
 		return b[0] != 0 || b[1] != 0 || b[2] != g.Width || b[3] != g.Height || !sameLiteral(text, item.Text)
 	default:

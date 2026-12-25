@@ -391,6 +391,9 @@ A footer alone can trigger a search for localized strokes above the footer.
 Uncertain geometry keeps the full alternate view. Barcode orientation
 requires two distinct scanlines with matching checksums, payload and
 direction. Agreement with a reader requires a complete identifier token.
+Validate that boundary again when reading a saved suggestion. An
+unconfirmed barcode requires review even if the reader and the frozen
+transcript agree with each other.
 Never splice an alternate suggestion or barcode into literal text.
 An interrupted alternate keeps its primary and continuation slot. When
 a terminal crop error would discard eligible frozen text, retain that
@@ -462,7 +465,10 @@ page-policy extractions with partial semantic coverage, non-text visuals,
 a majority of invisible runs and only fallback glyph mappings. This signal
 does not schedule another reader call. Check the visible page before
 verifying a transcript. A complete native literal page uses the same repair
-transaction and digest guards as a page with an OCR attempt.
+transaction and digest guards as a page with an OCR attempt. This includes
+a native page marked `skipped_covered` when the router kept its text and
+skipped the reader. Frozen transcripts can still disagree with that text.
+A `skipped_blank` page cannot be edited through this path.
 
 `reviewed_transcript` retires displaced text spans and reader attribution.
 It retains the opaque event, original generation and prior text digest in
