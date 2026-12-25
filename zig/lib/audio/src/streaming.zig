@@ -134,6 +134,45 @@ pub fn inspectWav(bytes: []const u8) !Info {
     if (frame_bytes == 0 or parsed.format.sample_rate == 0) return error.UnsupportedAudioFormat;
     return .{ .samples = parsed.data.len / frame_bytes, .sample_rate = parsed.format.sample_rate };
 }
+/// Access units decoded to learn an MP4 track's output clock.
+const mp4_probe_units = 8;
+
+/// The length an MP4 track states (its edit list or `iTunSMPB` count), at
+/// the clock its first access units decode to. `visit` already requires a
+/// track to decode to exactly that many frames, so the count needs no
+/// decode of its own. Null when the track states no length or its decoder
+/// runs at another clock than the track declares (implicit SBR), and the
+/// caller counts.
+fn inspectMp4(a: std.mem.Allocator, bytes: []const u8, control: @import("work_control.zig").Control) !?Info {
+    const scope = @import("work_control.zig").Scope.enter(control);
+    defer scope.deinit();
+    var demuxed = try audio.mp4.demux(a, bytes);
+    defer demuxed.deinit();
+    const frames = demuxed.playable_frames orelse return null;
+    if (frames == 0 or demuxed.access_units.len == 0) return null;
+    const Probe = struct {
+        rate: u32 = 0,
+        mixed: bool = false,
+        fn write(raw: *anyopaque, _: []const f32, rate: u32, _: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.rate != 0 and self.rate != rate) self.mixed = true;
+            self.rate = rate;
+        }
+    };
+    var probe = Probe{};
+    const sink = Sink{ .context = &probe, .write = Probe.write };
+    const head = demuxed.access_units[0..@min(demuxed.access_units.len, mp4_probe_units)];
+    (if (demuxed.codec == .alac)
+        audio.alac.visitPacketized(a, demuxed.decoder_config, head, sink)
+    else
+        audio.aac.visitAccessUnits(a, demuxed.decoder_config, head, sink)) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled, error.Cancelled, error.Timeout => return err,
+        // The counting pass reports what is wrong with the track.
+        else => return null,
+    };
+    if (probe.rate == 0 or probe.mixed or probe.rate != demuxed.sample_rate) return null;
+    return .{ .samples = std.math.cast(usize, frames) orelse return error.AudioTooLarge, .sample_rate = probe.rate };
+}
 pub fn inspect(a: std.mem.Allocator, bytes: []const u8, control: @import("work_control.zig").Control) !Info {
     const format = audio.detectFormat(bytes) orelse return error.UnsupportedAudioFormat;
     if (format == .flac) {
@@ -152,6 +191,9 @@ pub fn inspect(a: std.mem.Allocator, bytes: []const u8, control: @import("work_c
             count = try std.math.add(usize, count, @as(usize, plan.side_info.granule_count) * 576);
         };
         return .{ .samples = count, .sample_rate = plans[0].header.sample_rate };
+    }
+    if (format == .mp4) {
+        if (try inspectMp4(a, bytes, control)) |info| return info;
     }
     // Containers without a trustworthy duration use a bounded validation pass.
     // This retains no PCM, and the execution pass still uses one codec state.

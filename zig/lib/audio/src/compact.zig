@@ -235,3 +235,47 @@ test "compact decode resamples to the target rate while decoding" {
     defer reference.deinit();
     for (decoded.samples, 0..) |sample, i| try std.testing.expectApproxEqAbs(reference.samples[i * 3], sample, 1e-6);
 }
+
+test "compact decode sizes an MP4 track from its stated length without decoding it twice" {
+    const a = std.testing.allocator;
+    const m4a = @embedFile("../testdata/codec-corpus/tone-mono-44k.m4a");
+    var demuxed = try audio.mp4.demux(a, m4a);
+    const units = demuxed.access_units.len;
+    const stated = demuxed.playable_frames.?;
+    demuxed.deinit();
+    try std.testing.expect(units > 16);
+
+    // A whole decode touches every access unit.
+    const Count = struct {
+        frames: usize = 0,
+        fn write(raw: *anyopaque, pcm: []const f32, _: u32, _: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.frames += pcm.len;
+        }
+    };
+    var counted = Count{};
+    audio.aac.resetPerfCounters();
+    defer audio.aac.disablePerfCounters();
+    try streaming.visit(a, m4a, .{}, .{ .context = &counted, .write = Count.write });
+    try std.testing.expect(audio.aac.snapshotPerfCounters().access_unit_count >= units);
+    try std.testing.expectEqual(@as(usize, @intCast(stated)), counted.frames);
+
+    // Sizing it decodes only the units that establish the output clock.
+    audio.aac.resetPerfCounters();
+    const planned = try plan(a, m4a, .{}, 16000);
+    try std.testing.expect(audio.aac.snapshotPerfCounters().access_unit_count < units);
+    try std.testing.expectEqual(counted.frames, planned.source.samples);
+    try std.testing.expectEqual(@as(u32, 44100), planned.source.sample_rate);
+
+    // The decode fills exactly what was planned.
+    var decoded = try decode(a, m4a, .{}, planned);
+    defer decoded.deinit();
+    try std.testing.expectEqual(planned.frames, decoded.samples.len);
+
+    // A track whose decoder doubles the declared clock is still counted.
+    const sbr = @embedFile("../testdata/codec-corpus/owned-he-aac-48000-mono.m4a");
+    var sbr_counted = Count{};
+    try streaming.visit(a, sbr, .{}, .{ .context = &sbr_counted, .write = Count.write });
+    const sbr_planned = try plan(a, sbr, .{}, 16000);
+    try std.testing.expectEqual(sbr_counted.frames, sbr_planned.source.samples);
+}
