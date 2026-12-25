@@ -25,9 +25,8 @@ from recovery.replica_roster import (
 )
 from recovery.key_dependency import EnvelopeDependency, evidence_rows, valid_source_pin
 from recovery.quepaxa import (
-    CheckpointPrefixes,
+    DataProgress as CheckpointProgress,
     Shard,
-    applied_checkpoint,
     catalog_targets,
     data_directories,
     data_store_count,
@@ -200,68 +199,29 @@ def verify_receipts(report):
 
 
 class DataProgress:
-    """Replay the per-shard application cursors of one kind data drill."""
+    """The kind fixture uses epoch one and writes to every shard during each outage."""
 
     def __init__(self, applications):
-        self.applications = applications
-        self.prefixes = CheckpointPrefixes()
-        self.positions = {}
+        self.progress = CheckpointProgress(
+            {str(group): Shard(group, app) for group, app in applications.items()}
+        )
+
+    def members(self, nodes):
+        return {group: [str(n) for n in nodes] for group in self.progress.shards}
 
     def sample(self, reports, nodes):
-        if not isinstance(reports, dict) or reports.keys() != {str(n) for n in nodes}:
-            raise ValueError("wrong kind checkpoint voter roster")
-        positions = {}
-        for node in nodes:
-            rows = reports[str(node)]
-            if not isinstance(rows, dict) or rows.keys() != {
-                str(g) for g in self.applications
-            }:
-                raise ValueError("wrong kind checkpoint shard roster")
-            for group, expected in self.applications.items():
-                encoded = rows[str(group)]
-                if (
-                    not isinstance(encoded, str)
-                    or len(encoded) not in (184, 264)
-                    or not re.fullmatch("[0-9a-f]+", encoded)
-                ):
-                    raise ValueError("malformed kind application checkpoint")
-                raw = bytes.fromhex(encoded)
-                app, index = applied_checkpoint(raw, group)
-                if (
-                    app != expected
-                    or not index
-                    or index < self.positions.get((node, group), 0)
-                ):
-                    raise ValueError("wrong kind checkpoint application or progress")
-                self.prefixes.observe(Shard(group, app), index, raw[28:60])
-                positions[node, group] = index
-        self.positions.update(positions)
-        return positions
+        return self.progress.sample(reports, self.members(nodes))
 
     def after_write(self, reports):
-        prior = self.positions.copy()
+        prior = self.progress.positions.copy()
         current = self.sample(reports, (4, 5, 6))
         if any(index <= prior[key] for key, index in current.items()):
             raise ValueError("kind shard did not advance after recovery write")
 
     def restart(self, captures, voter):
-        if not isinstance(captures, dict) or captures.keys() != {
-            "before",
-            "during",
-            "after",
-        }:
-            raise ValueError("missing kind data restart checkpoints")
-        nodes = (4, 5, 6)
-        peers = [node for node in nodes if node != voter]
-        before = self.sample(captures["before"], nodes)
-        during = self.sample(captures["during"], peers)
-        after = self.sample(captures["after"], nodes)
-        for group in self.applications:
-            # The fixture writes to every shard with exactly one voter stopped.
-            prior = max(before[node, group] for node in nodes)
-            cuts = [during[node, group] for node in peers]
-            if min(cuts) <= prior or after[voter, group] < max(cuts):
-                raise ValueError("kind voter missed the offline write")
+        self.progress.restart(
+            captures, str(voter), self.members((4, 5, 6)), require_write=True
+        )
 
 
 def data_roster(groups):

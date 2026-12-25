@@ -29,6 +29,7 @@ from recovery.evidence import (
     verify_checkpoint_publication,
 )
 from recovery.generations import current_generations
+from recovery.quepaxa import DataProgress, Shard, parse_consensus_owner
 from recovery.replica_roster import (
     PLACEMENT_FORMAT,
     RAFT_CATALOG_GROUP,
@@ -500,6 +501,51 @@ def _survivors(stage, voter):
     }
 
 
+def _data_progress(pin, cluster, key_index):
+    """Derive the complete data roster from independently audited live WALs."""
+    if (
+        pin.get("membership_format") != PLACEMENT_FORMAT
+        or pin["placement"]["backend"] != "quepaxa"
+    ):
+        return None
+    expected = set()
+    for stage in (pin, *pin.get("membership_transitions", ())):
+        for group, nodes in stage["placement"]["generations"].items():
+            expected.update((group, node) for node in nodes)
+    shards = {}
+    checkpoints = []
+    for uses in key_index.values():
+        for use in uses:
+            owner = use.get("quepaxa_data_owner")
+            if use["cluster"] != cluster or owner is None:
+                continue
+            _, app, group, epoch, node, role = parse_consensus_owner(owner)
+            shard = Shard(group, app, epoch)
+            name = str(group)
+            if (
+                role != "wal"
+                or use.get("retained")
+                or use["voter"] != str(node)
+                or (name, str(node)) not in expected
+                or shards.setdefault(name, shard) != shard
+            ):
+                raise ValueError("unexpected QuePaxa data WAL")
+            expected.remove((name, str(node)))
+            if "quepaxa_anchors" in use:
+                anchors = use["quepaxa_anchors"]
+                for anchor in ("snapshot", "cut"):
+                    if (index := anchors[anchor + "_index"]) is not None:
+                        checkpoints.append(
+                            (name, index, bytes.fromhex(anchors[anchor + "_hash"]))
+                        )
+    if expected:
+        raise ValueError("missing QuePaxa data WAL")
+    progress = DataProgress(shards)
+    for name, index, prefix in checkpoints:
+        progress.anchor(name, index, prefix)
+    return progress
+
+
 def _restart_placement_floor(step, pin, voter, cluster, evidence):
     """Recover progress from the last verified receipt or approved handoff."""
     schedule = membership_schedule(pin, set(pin["order"]), cluster=cluster)
@@ -516,7 +562,8 @@ def _restart_placement_floor(step, pin, voter, cluster, evidence):
     if not index:
         if evidence is not None:
             raise ValueError("unexpected prior placement evidence")
-        return stage, None
+        return stage, None, None
+    previous = schedule[max(n for n in schedule if n < index)][-1][0]
     if index in schedule:
         expected = step.get("transition_sha256", {}).get(voter)
         if not expected or digest(evidence) != expected:
@@ -524,10 +571,14 @@ def _restart_placement_floor(step, pin, voter, cluster, evidence):
         last = evidence[-1] if isinstance(evidence, list) else evidence
         reports = last["committed_placements"]
         check_committed_placements(reports, stage)
-        return stage, committed_positions(reports)
+        return stage, committed_positions(reports), previous
     if digest(evidence) != step["receipt_sha256"][-1]:
         raise ValueError("missing or changed prior placement receipt")
-    return stage, check_placement_sample(evidence["restart"]["placement_after"], stage)
+    return (
+        stage,
+        check_placement_sample(evidence["restart"]["placement_after"], stage),
+        previous,
+    )
 
 
 def require_restart_ready(
@@ -540,6 +591,7 @@ def require_restart_ready(
     key_index,
     restart_files,
     prior_evidence=None,
+    prior_data_receipt=None,
 ):
     """Collect a live restart sample between the file audit and its final recheck.
 
@@ -555,8 +607,22 @@ def require_restart_ready(
         raise ValueError("restart decision no longer matches the live roster")
     placement = pin.get("membership_format") == PLACEMENT_FORMAT
     if placement:
-        stage, floor = _restart_placement_floor(
+        stage, floor, previous = _restart_placement_floor(
             step, pin, voter, cluster, prior_evidence
+        )
+    data = _data_progress(pin, cluster, key_index)
+    if data and step["completed"]:
+        # Handoff evidence already occupies prior_evidence at a transition.
+        prior = (
+            prior_data_receipt
+            if voter in step.get("transition_sha256", {})
+            else prior_evidence
+        )
+        if digest(prior) != step["receipt_sha256"][-1]:
+            raise ValueError("missing or changed prior data receipt")
+        data.sample(
+            prior["restart"]["data_checkpoints"]["after"],
+            previous["placement"]["generations"],
         )
     files = restart_files.check(cluster, step["expected_processes"], key_index)
     sample = observe()
@@ -565,6 +631,7 @@ def require_restart_ready(
         or sample.keys()
         != {"membership_sha256", "processes", "ready", "keyrings"}
         | ({"placement_reports"} if placement else set())
+        | ({"data_checkpoints"} if data else set())
         or step["membership_sha256"] != sample["membership_sha256"]
         or step["expected_processes"] != sample["processes"]
         or string_set(sample["ready"]) != string_set(step["required_ready"])
@@ -572,6 +639,8 @@ def require_restart_ready(
         raise ValueError("restart decision no longer matches the live roster")
     if placement:
         check_placement_sample(sample["placement_reports"], stage, floor)
+    if data:
+        data.sample(sample["data_checkpoints"], stage["placement"]["generations"])
     processes = sample["processes"]
     keyrings = sample["keyrings"]
     if (
@@ -973,6 +1042,7 @@ def check_rolling_recovery(
         prior_views = None
         positions = None
         placement = pin.get("membership_format") == PLACEMENT_FORMAT
+        data = _data_progress(pin, cluster, key_index)
         completed_count = 0
         for voter in pin["order"]:
             if (cluster, voter) not in observed:
@@ -996,6 +1066,7 @@ def check_rolling_recovery(
                     if placement
                     else set()
                 )
+                | ({"data_checkpoints"} if data else set())
                 | ({catalog_kind} if voter in catalog else set())
                 | {
                     "before_process",
@@ -1060,6 +1131,12 @@ def check_rolling_recovery(
                     positions,
                     stage,
                     voter,
+                )
+            if data:
+                data.restart(
+                    restart["data_checkpoints"],
+                    voter,
+                    stage["placement"]["generations"],
                 )
             successor = restart["after_process"]
             if (
@@ -1150,6 +1227,7 @@ def check_rolling_recovery(
             not isinstance(result, dict)
             or result.keys()
             != ({"placement_reports"} if placement else set())
+            | ({"data_checkpoints"} if data else set())
             | {
                 "processes",
                 "live_inputs",
@@ -1169,6 +1247,8 @@ def check_rolling_recovery(
             raise ValueError("incomplete or stale final cluster verification")
         if placement:
             check_placement_sample(result["placement_reports"], stage, positions)
+        if data:
+            data.sample(result["data_checkpoints"], stage["placement"]["generations"])
         check_live_inputs(result["live_inputs"], live, rings)
     summary = {"cluster_count": len(clusters), "group_count": group_count}
     if progress or record_steps:

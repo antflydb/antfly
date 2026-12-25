@@ -494,3 +494,82 @@ def test_envelope_only_scan_blocks_unlisted_transfers(tmp_path, extra):
         {root: directory_envelope_members(root)}, [], [], root
     )
     assert report[0]["reason"] == "incomplete_quepaxa_inventory"
+
+
+@pytest.mark.parametrize("magic", [b"QWG1", b"QWG2", b"QWG3"])
+def test_restart_data_checkpoints_follow_selected_generation(
+    compacted, tmp_path, magic
+):
+    import struct
+    from recovery.rolling import _data_progress
+    from test_quepaxa_journals import selector_bytes
+
+    item, audit, selector, image = compacted
+    cut = 28 if magic == b"QWG2" else 33
+    prefix = b"3" if cut == 28 else b"2"
+    selector.write_bytes(
+        selector_bytes(
+            magic,
+            generation_id=b"1" * 16,
+            cut_index=cut,
+            cut_hash=prefix * 32,
+            snapshot_index=28,
+            snapshot_hash=b"3" * 32,
+        )
+    )
+    for row in (item, audit):
+        row["quepaxa_generation"].update(
+            cut_index=cut,
+            cut_hash=(prefix * 32).hex(),
+            selector_sha256=digest(selector.read_bytes()),
+        )
+    base = tmp_path.resolve()
+    raw = json.dumps(dict(version=1, copies=[item])).encode()
+    (base / "inventory.json").write_bytes(raw)
+    scope = dict(
+        id="local",
+        audit="retained-backup-keys",
+        inventory="inventory.json",
+        inventory_sha256=digest(raw),
+    )
+    files = RestartFiles(base, [scope])
+    index = voter_key_index(
+        {"cluster": {"order": ["1"]}},
+        {("cluster", "1"): dict(scope_id="local", stores={"selected": "wal"})},
+        {"local": {"selected": audit}},
+        data_owners={("local", "selected"): item["owner"]},
+    )
+    assert [
+        key
+        for key, uses in index.items()
+        if any("quepaxa_data_owner" in u for u in uses)
+    ] == ["wal"]
+    members = {"42": {"1": 0}}
+    pin = dict(
+        membership_format="catalog-placements-v1",
+        placement=dict(backend="quepaxa", generations=members),
+    )
+
+    def checkpoint(position, value):
+        payload = b"QPC4" + struct.pack("<QQQ", 42, 2, position) + value * 32
+        return payload + blake3(payload).digest()
+
+    cursor = checkpoint(cut, prefix)
+    active = selector.parent if magic == b"QWG1" else image.parent
+    for root in (selector.parent, image.parent):
+        (root / "quepaxa-applied.v1").write_bytes(
+            cursor if root == active else b"stale"
+        )
+    reports = files.data_checkpoints("cluster", index, members)
+    assert reports == {"1": {"42": cursor.hex()}}
+    _data_progress(pin, "cluster", index).sample(reports, members)
+    for invalid in (checkpoint(cut - 1, prefix), checkpoint(cut, b"x")):
+        with pytest.raises(ValueError):
+            _data_progress(pin, "cluster", index).sample(
+                {"1": {"42": invalid.hex()}}, members
+            )
+    with pytest.raises(ValueError, match="offline"):
+        files.data_checkpoints("cluster", index, members, offline="9")
+    selector.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="selector"):
+        files.data_checkpoints("cluster", index, members)

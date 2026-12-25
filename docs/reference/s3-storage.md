@@ -970,9 +970,30 @@ stopping the voter and after it returns.
 The gate recomputes the survivor roster from the approved plan before
 admitting a restart. Each Raft group must preserve its highest observed
 applied index through the outage. The returning voter must reach the
-highest survivor index in each of its groups. QuePaxa placement reports
-attest membership and generation only. Retain independent readiness,
-local read and recovery evidence for both engines.
+highest survivor index in each of its groups.
+
+For QuePaxa data groups in `catalog-placements-v1`, collect settled
+`quepaxa-applied.v1` checkpoints alongside placement reports. Call
+`RestartFiles.data_checkpoints(cluster, key_index, members)` with the
+approved stage’s `placement.generations` as `members`. During the outage
+pass the decimal voter **string** as `offline`. The result maps voter IDs
+to group IDs to lowercase hex of the complete checkpoint. The collector
+uses the WAL generation selected by the audited inventory.
+
+Return `data_checkpoints` in the live observation. Save the three samples
+under `restart.data_checkpoints.before`, `.during` and `.after` and collect
+`final[cluster].data_checkpoints` after the final reads. At a handoff,
+also pass the previous voter receipt as `prior_data_receipt` to
+`require_restart_ready` alongside the approved transition in `prior_evidence`.
+
+Every survivor must reach the highest pre-stop index and the returning
+voter must reach the highest outage index. When membership changes, every
+voter in the next configuration must reach the prior group cut. Idle groups
+can retain the same index. The verifier compares checksums, application
+identities and observed prefixes against the audited snapshot and WAL
+cuts. Cold reopen still needs to authenticate the checkpoint against the
+log. Retain independent readiness, local read and recovery evidence for
+both engines.
 
 If `VoterReportsPending` indicates a missing report, discard the sample
 and collect fresh snapshots from all endpoints within the operation deadline. Never combine partial

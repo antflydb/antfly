@@ -108,6 +108,87 @@ class CheckpointPrefixes:
             raise ValueError("conflicting QuePaxa log prefix at the same index")
 
 
+class DataProgress:
+    """Replay settled checkpoints by shard, epoch and voter across one rotation."""
+
+    def __init__(self, shards):
+        self.shards = shards
+        self.prefixes = CheckpointPrefixes()
+        self.positions = {}
+        self.floors = {}
+        self.roster = {}
+
+    def anchor(self, group, index, prefix):
+        self.prefixes.observe(self.shards[group], index, prefix)
+        self.floors[group] = max(index, self.floors.get(group, 0))
+
+    def sample(self, reports, members, *, offline=None):
+        expected = {}
+        for group, nodes in members.items():
+            for node in nodes:
+                if node != offline:
+                    expected.setdefault(node, set()).add(group)
+        if not isinstance(reports, dict) or reports.keys() != expected.keys():
+            raise ValueError("wrong QuePaxa checkpoint voter roster")
+        positions = {}
+        for node, groups in expected.items():
+            rows = reports[node]
+            if not isinstance(rows, dict) or rows.keys() != groups:
+                raise ValueError("wrong QuePaxa checkpoint shard roster")
+            for group in groups:
+                encoded = rows[group]
+                if (
+                    not isinstance(encoded, str)
+                    or len(encoded) not in (184, 264)
+                    or not re.fullmatch("[0-9a-f]+", encoded)
+                ):
+                    raise ValueError("malformed QuePaxa application checkpoint")
+                raw = bytes.fromhex(encoded)
+                shard = self.shards[group]
+                app, index = applied_checkpoint(raw, shard.group)
+                if (
+                    app != shard.application
+                    or not index
+                    or index < self.positions.get((node, group), 0)
+                    or index < self.floors.get(group, 0)
+                ):
+                    raise ValueError("wrong QuePaxa checkpoint application or progress")
+                self.prefixes.observe(shard, index, raw[28:60])
+                positions[node, group] = index
+        if offline is None:
+            # Only full samples define a membership boundary. A stopped voter
+            # is still in the configuration while the outage is in progress.
+            for group, nodes in members.items():
+                previous = self.roster.get(group)
+                if previous and previous != set(nodes):
+                    prior = max(self.positions[node, group] for node in previous)
+                    if any(positions[node, group] < prior for node in nodes):
+                        raise ValueError("QuePaxa handoff missed the prior group cut")
+            self.roster = {group: set(nodes) for group, nodes in members.items()}
+        self.positions.update(positions)
+        return positions
+
+    def restart(self, captures, voter, members, *, require_write=False):
+        if not isinstance(captures, dict) or captures.keys() != {
+            "before",
+            "during",
+            "after",
+        }:
+            raise ValueError("missing QuePaxa data restart checkpoints")
+        before = self.sample(captures["before"], members)
+        during = self.sample(captures["during"], members, offline=voter)
+        after = self.sample(captures["after"], members)
+        for group, nodes in members.items():
+            if voter not in nodes:
+                continue
+            prior = max(before[node, group] for node in nodes)
+            cuts = [during[node, group] for node in nodes if node != voter]
+            if not cuts or min(cuts) < prior + int(require_write):
+                raise ValueError("QuePaxa survivors missed the pre-restart cut")
+            if after[voter, group] < max(cuts):
+                raise ValueError("returning QuePaxa voter missed the outage cut")
+
+
 class DataLineage:
     """Register serving placements first, then compare stopped and sealed copies."""
 

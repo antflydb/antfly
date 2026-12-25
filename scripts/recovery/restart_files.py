@@ -24,6 +24,7 @@ from .authority import pin_file, read_bytes
 from .evidence import enrollment_envelopes, file_generation, pin_inventory_file
 from .generations import ReservedDirectories, current_generations, path_absent
 from .key_dependency import validate_wal_owner
+from .quepaxa import applied_checkpoint, parse_consensus_owner
 from .quepaxa_journals import (
     SELECTOR_NAME,
     SNAPSHOT_NAME,
@@ -196,6 +197,81 @@ class RestartFiles:
             copies = {item["ref"]: item for item in inventory(raw)}
             self.loaded[scope] = path.parent, copies, observations
         return self.loaded[scope]
+
+    def data_checkpoints(self, cluster, key_index, members, *, offline=None):
+        """Sample only the approved QuePaxa WAL generations on available voters."""
+        if offline is not None and not any(
+            use["cluster"] == cluster and use["voter"] == offline
+            for uses in key_index.values()
+            for use in uses
+        ):
+            raise ValueError("unknown offline QuePaxa voter")
+        expected = {
+            (node, group)
+            for group, nodes in members.items()
+            for node in nodes
+            if node != offline
+        }
+        reports = {}
+        observed = set()
+        for uses in key_index.values():
+            for use in uses:
+                if use["cluster"] != cluster or "quepaxa_data_owner" not in use:
+                    continue
+                owner = use["quepaxa_data_owner"]
+                _, app, group, _, node, _ = parse_consensus_owner(owner)
+                voter = str(node)
+                if voter != use["voter"] or use.get("retained"):
+                    raise ValueError("wrong QuePaxa checkpoint voter")
+                name = str(group)
+                if voter == offline or voter not in members.get(name, {}):
+                    continue
+                if (voter, name) not in expected:
+                    raise ValueError("duplicate QuePaxa checkpoint voter")
+                expected.remove((voter, name))
+                base, copies, pins = self._scope(use["scope_id"])
+                observed.update(pins)
+                item = copies[use["ref"]]
+                directory = (base / item["path"]).parent
+                if (
+                    item["owner"] != owner
+                    or item["sha256"] != use["envelope_sha256"]
+                    or directory.name != "wal"
+                ):
+                    raise ValueError("QuePaxa checkpoint owner differs from audit")
+                selected = directory.parent
+                generation = item.get("quepaxa_generation")
+                if generation and generation["id"] is not None:
+                    selector = selected.parent / SELECTOR_NAME
+                    pins = pin_file(selector)
+                    if len(pins) != 1:
+                        raise ValueError("expected physical QuePaxa selector")
+                    raw = read_bytes(pins, limit=132)
+                    observed.update(pins)
+                    if (
+                        len(raw) != 132
+                        or hashlib.sha256(raw).hexdigest()
+                        != generation["selector_sha256"]
+                        or raw[4:20].hex() != generation["id"]
+                        or selected.name != "quepaxa-wal-" + generation["id"]
+                        or raw[:4] not in (b"QWG1", b"QWG2", b"QWG3")
+                    ):
+                        raise ValueError("changed QuePaxa checkpoint selector")
+                    if raw[:4] == b"QWG1":
+                        selected = selected.parent
+                else:
+                    observed.add((selected / SELECTOR_NAME, None))
+                path = selected / "quepaxa-applied.v1"
+                cursor_pins = pin_file(path)
+                if len(cursor_pins) != 1:
+                    raise ValueError("expected physical QuePaxa checkpoint")
+                cursor = read_bytes(cursor_pins, limit=132)
+                if applied_checkpoint(cursor, group)[0] != app:
+                    raise ValueError("wrong QuePaxa checkpoint application")
+                reports.setdefault(voter, {})[name] = cursor.hex()
+        if expected or not current_generations(observed):
+            raise ValueError("incomplete or changed QuePaxa checkpoint inventory")
+        return reports
 
     def check(self, cluster, voters, key_index):
         """Check all peers before acting on a single cluster's next step."""

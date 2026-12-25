@@ -130,7 +130,7 @@ from recovery.key_dependency import (
 from recovery.manifest_trust import match_trust, policy_binding
 from recovery.native import match_signed_publications, native_probes, replay_native
 from recovery.native_primary import native_primary_probes, verify_primary_restore
-from recovery.replica_roster import LiveReplicaOwners
+from recovery.replica_roster import LiveReplicaOwners, PLACEMENT_FORMAT
 from recovery.replica_envelopes import EnvelopeRegister, conflicting_mounts
 from recovery.replica_directories import live_table_root
 from recovery.envelope_rotation import (
@@ -2301,10 +2301,26 @@ def match_voter_recovery(
                         "retained voter generation lacks directory coverage"
                     )
                 history.setdefault(identity, {})[source, ref] = copy
+        if not isinstance(recovery["rolling"], dict):
+            raise ValueError("incomplete rolling recovery coverage")
+        data_owners = {}
+        for (cluster, _), member in planned.items():
+            pin = recovery["rolling"].get(cluster)
+            if (
+                not isinstance(pin, dict)
+                or pin.get("membership_format") != PLACEMENT_FORMAT
+            ):
+                continue
+            scope = member["scope_id"]
+            for ref in member["stores"]:
+                owner = reports[scope][2].directory_owners.get(ref, "")
+                if isinstance(owner, str) and owner.startswith("quepaxa-wal/"):
+                    data_owners[scope, ref] = owner
         key_index = voter_key_index(
             recovery["rolling"],
             planned,
             indexes,
+            data_owners=data_owners,
             history=history,
             decoder_pins=voter_decoders,
             raft_packages=raft_packages,

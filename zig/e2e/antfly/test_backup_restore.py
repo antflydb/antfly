@@ -17139,6 +17139,11 @@ def _roll_recovered_voters(
             time.sleep(0.05)
         return stamp
 
+    def data_sample(stopped=None):
+        return restart_files.data_checkpoints(
+            name, key_index, placement["generations"], offline=stopped
+        )
+
     previous = ""
     for node, receipt in zip(nodes, recovered, strict=True):
         index = positions[node]
@@ -17157,6 +17162,7 @@ def _roll_recovered_voters(
             ready = scan()
             observed, reports = wait_until(observe_membership, timeout_s=30)
             return dict(
+                **({} if raft else dict(data_checkpoints=data_sample())),
                 ready=ready,
                 membership_sha256=observed,
                 placement_reports=reports,
@@ -17207,6 +17213,11 @@ def _roll_recovered_voters(
         outage_cut = max(
             row["raft_applied_index"] for row in during_reports[str(group)].values()
         )
+        checkpoint_fields = {}
+        if not raft:
+            checkpoint_fields["data_checkpoints"] = dict(
+                before=sample["data_checkpoints"], during=data_sample(str(node))
+            )
         cluster.assert_processes_alive(offline_data=(*offline, index))
         cluster.restart_crashed_node(metadata=False, index=index)
         after = scan()
@@ -17214,6 +17225,8 @@ def _roll_recovered_voters(
             lambda: observe_membership(catch_up=node, floor=outage_cut), timeout_s=30
         )
         assert after_digest == observed_membership
+        if not raft:
+            checkpoint_fields["data_checkpoints"]["after"] = data_sample()
         if check_index is not None:
             check_index()
         verify_stores(node, receipt)
@@ -17226,6 +17239,7 @@ def _roll_recovered_voters(
                 receipt,
                 recovered_at=previous,
                 restart=dict(
+                    **checkpoint_fields,
                     started_at=started,
                     membership_sha256=observed_membership,
                     placement_before=sample["placement_reports"],
@@ -17257,6 +17271,7 @@ def _roll_recovered_voters(
     report["final"][name] = dict(
         membership_sha256=final_membership,
         placement_reports=final_reports,
+        **({} if raft else dict(data_checkpoints=data_sample())),
         rollout=recovered[0]["rollout"],
         verified_at=later(previous),
         ready=reads,

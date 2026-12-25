@@ -11987,13 +11987,11 @@ def test_retirement_across_mounted_handoff(
         from test_compacted_dependencies import write_selected_generation
         from test_verify_retained_backup_keys import history_transfer
 
-        # Application zero is an opaque log without snapshot materialization.
-        for item in items["copies"]:
-            if item["ref"].startswith("live-"):
-                item["owner"] = item["owner"].replace("/0/17/", "/2/17/")
         destination, selector, snapshot, generation = write_selected_generation(
             tmp_path / node, 17
         )
+        # All outage samples postdate the selected compaction cut.
+        _add_placement_reports(pin, document, base_index=generation["cut_index"])
         old.rename(destination)
         selected = dict(
             quepaxa_generation=generation,
@@ -14200,7 +14198,15 @@ def _placement_heartbeats(stage, applied):
     }
 
 
-def _add_placement_reports(pin, document):
+def _checkpoint(index, app=7, prefix=b"h"):
+    from blake3 import blake3
+    import struct
+
+    payload = b"QPC4" + struct.pack("<QQQ", 17, app, index) + prefix * 32
+    return (payload + blake3(payload).digest()).hex()
+
+
+def _add_placement_reports(pin, document, *, base_index=0):
     stages = {pin["membership_sha256"]: pin}
     stages.update(
         {
@@ -14220,6 +14226,18 @@ def _add_placement_reports(pin, document):
         during = deepcopy(sample)
         during["17"].pop(row["voter"], None)
         restart["placement_during"] = during
+        if stage["placement"]["backend"] == "quepaxa":
+            cut = base_index + 10 * int(row["voter"])
+            restart["data_checkpoints"] = {
+                phase: {
+                    node: {"17": _checkpoint(cut + offset)}
+                    for node in restart["placement_" + phase]["17"]
+                }
+                for phase, offset in (("before", 0), ("during", 1), ("after", 1))
+            }
+            document["final"]["cluster-1"]["data_checkpoints"] = deepcopy(
+                restart["data_checkpoints"]["after"]
+            )
         if (
             "outgoing" in stage["groups"]["17"]
             and stage["placement"]["backend"] == "raft"
@@ -14261,7 +14279,7 @@ def _configure_handoff(voter_plan, rolling_plan, backend, placements, between_re
                 f"live-{v}": (
                     f"antfly/data-raft/wal/v1/{int(v):032x}/17/{v}"
                     if backend == "raft"
-                    else f"quepaxa-wal/{'61' * 32}/0/17/1/{v}"
+                    else f"quepaxa-wal/{'61' * 32}/7/17/1/{v}"
                 )
                 for v in order
             },
@@ -15693,7 +15711,7 @@ def test_stable_placement_pin_binds_physical_owners_and_receipts(
             f"live-{v}": (
                 f"antfly/data-raft/wal/v1/{int(v):032x}/17/{v}"
                 if backend == "raft"
-                else f"quepaxa-wal/{'61' * 32}/0/17/1/{v}"
+                else f"quepaxa-wal/{'61' * 32}/7/17/1/{v}"
             )
             for v in pin["order"]
         },
@@ -16100,7 +16118,12 @@ def test_rolling_gate_replays_approved_placement_floor(
         placement_reports=deepcopy(voters[count]["restart"]["placement_before"]),
     )
 
-    def check(prior):
+    if backend == "quepaxa":
+        live["data_checkpoints"] = deepcopy(
+            voters[count]["restart"]["data_checkpoints"]["before"]
+        )
+
+    def check(prior, data_receipt=voters[count - 1]):
         return require_restart_ready(
             step,
             pin,
@@ -16110,9 +16133,28 @@ def test_rolling_gate_replays_approved_placement_floor(
             restart_files=SimpleNamespace(check=lambda *_: []),
             observe=lambda: live,
             prior_evidence=prior,
+            prior_data_receipt=data_receipt
+            if backend == "quepaxa" and not after_handoff
+            else None,
         )
 
     assert check(prior) == live
+    if backend == "quepaxa":
+        if not after_handoff:
+            with pytest.raises(ValueError, match="prior data receipt"):
+                check(prior, None)
+            with pytest.raises(ValueError, match="prior data receipt"):
+                check(prior, voters[count])
+            incoming = live["data_checkpoints"]["4"]["17"]
+            live["data_checkpoints"]["4"]["17"] = _checkpoint(1)
+            with pytest.raises(ValueError, match="handoff"):
+                check(prior)
+            live["data_checkpoints"]["4"]["17"] = incoming
+        current = live["data_checkpoints"]["2"]["17"]
+        live["data_checkpoints"]["2"]["17"] = _checkpoint(1)
+        with pytest.raises(ValueError, match="progress"):
+            check(prior)
+        live["data_checkpoints"]["2"]["17"] = current
     if "placement" in pin:
         survivors = step.pop("required_placement_survivors")
         with pytest.raises(ValueError, match="placement survivors"):
@@ -16265,3 +16307,66 @@ def test_joint_quepaxa_restart_requires_surviving_placements(
     assert ("dependency_manifest" in result) == (fault is None)
     document.update(voters=document["voters"][:2], final={})
     assert ("clusters" in reconcile(rotation_progress=True)) == (fault is None)
+
+
+@pytest.mark.parametrize("voter_plan", [4], indirect=True)
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "checksum",
+        "app",
+        "surplus",
+        "missing_peer",
+        "stale",
+        "fork",
+        "regression",
+        "prior",
+        "final",
+        "missing_final",
+        "incoming",
+        "idle",
+    ],
+)
+def test_quepaxa_handoff_checks_durable_apply(voter_plan, rolling_plan, fault):
+    _, _, document, reconcile = rolling_plan
+    _configure_handoff(voter_plan, rolling_plan, "quepaxa", True, False)
+    row = document["voters"][1]["restart"]
+    cuts = row["data_checkpoints"]
+    if fault == "missing":
+        del row["data_checkpoints"]
+    elif fault == "checksum":
+        raw = bytearray.fromhex(cuts["during"]["1"]["17"])
+        raw[-1] ^= 1
+        cuts["during"]["1"]["17"] = raw.hex()
+    elif fault == "app":
+        cuts["during"]["1"]["17"] = _checkpoint(21, app=8)
+    elif fault == "surplus":
+        cuts["during"]["2"] = cuts["before"]["2"]
+    elif fault == "missing_peer":
+        del cuts["during"]["1"]
+    elif fault == "stale":
+        cuts["after"]["2"] = cuts["before"]["2"]
+    elif fault == "fork":
+        cuts["after"]["2"]["17"] = _checkpoint(21, prefix=b"x")
+    elif fault == "regression":
+        cuts["before"]["3"]["17"] = _checkpoint(1)
+    elif fault == "prior":
+        cuts["before"]["2"]["17"] = _checkpoint(22)
+        cuts["after"]["2"]["17"] = _checkpoint(22)
+    elif fault == "final":
+        document["final"]["cluster-1"]["data_checkpoints"]["4"]["17"] = _checkpoint(1)
+    elif fault == "missing_final":
+        del document["final"]["cluster-1"]["data_checkpoints"]
+    elif fault == "incoming":
+        cuts["before"]["4"]["17"] = _checkpoint(1)
+    elif fault == "idle":
+        cuts["before"] = deepcopy(cuts["after"])
+    result = reconcile(dependency_manifest=True)
+    assert result["status"] == (
+        evidence.CLEAR if fault == "idle" else evidence.UNVERIFIED
+    )
+    assert ("dependency_manifest" in result) == (fault == "idle")
+    document.update(voters=document["voters"][:2], final={})
+    result = reconcile(rotation_progress=True)
+    assert ("clusters" in result) == (fault in {"idle", "final", "missing_final"})

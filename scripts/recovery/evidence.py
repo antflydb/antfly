@@ -509,6 +509,7 @@ def voter_key_index(
     raft_packages=None,
     snapshot_pins=None,
     decoder_pins=None,
+    data_owners=None,
 ):
     """Link live and retained on-disk wrapping keys to each restart.
 
@@ -554,9 +555,20 @@ def voter_key_index(
                 # Attach rotation authority once to the WAL use. Nested key
                 # uses already identify that WAL by scope and reference.
                 pin = (snapshot_pins or {}).get((scope, ref))
-                uses.setdefault(copy["wrapping_key_id"], []).append(
-                    dict(use, raft_snapshot_rotation=pin) if pin else use
-                )
+                primary = dict(use, raft_snapshot_rotation=pin) if pin else use
+                if not retained and (owner := (data_owners or {}).get((scope, ref))):
+                    primary = dict(primary, quepaxa_data_owner=owner)
+                    if generation := copy.get("quepaxa_generation"):
+                        primary["quepaxa_anchors"] = {
+                            name: generation[name]
+                            for name in (
+                                "snapshot_index",
+                                "snapshot_hash",
+                                "cut_index",
+                                "cut_hash",
+                            )
+                        }
+                uses.setdefault(copy["wrapping_key_id"], []).append(primary)
                 for key, detail in (raft_packages or {}).get((scope, ref), ()):
                     uses.setdefault(key, []).append(dict(use, **detail))
                 # The selected snapshot survives WAL rewrap and is opened by
