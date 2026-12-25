@@ -89,7 +89,7 @@
           const seen = new Set();
           for (const entry of data.items) {
             const card = node(result,"article");
-            const reasons = [...new Set([entry.status,...(entry.reasons || [])])];
+            const reasons = [...new Set([entry.status,...(entry.reasons || []),entry.recovery_interruption].filter(Boolean))];
             filters.set(card,reasons);
             for (const reason of reasons) if (!seen.has(reason)) { seen.add(reason); node(filter,"option",reason); }
             node(card,"strong",entry.id);
@@ -101,9 +101,9 @@
             if (entry.recovery) {
               const r = entry.recovery;
               node(card,"p",r.route+" · "+r.calls+" calls · "+r.outcome+" · configured model SHA-256 "+r.configured_model_sha256);
-              if (r.outcome==="failed" && ["detected","quality_retry"].includes(r.route) && /; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed)(?:; region_preflight=true)?; region_calls=[1-8]$/.test(entry.warning || "")) {
-                node(card,"p","Check reader readiness and outstanding work before retrying. Select needs_review to request recovery from the saved page.");
-              }
+            }
+            if (entry.recovery_interruption) {
+              node(card,"p","Recovery interrupted · "+entry.recovery_interruption+". Check reader readiness and pending work before trying again. A needs_review retry uses the saved page if it is still eligible.");
             }
             if (entry.review_crop) node(card,"pre","Unverified crop · compare with the original before publishing\n"+entry.review_crop);
             const original = "/original?"+new URLSearchParams({id:entry.id,collection:data.collection});
