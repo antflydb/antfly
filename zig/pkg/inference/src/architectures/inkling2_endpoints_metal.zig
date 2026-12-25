@@ -23,6 +23,8 @@ const Tensor = tensors.MetalTensor;
 pub const Endpoints = struct {
     weights: [5]Tensor,
     adapter_numerics: bool = false,
+    /// Serving's one-row and matrix projection schedules for the vocabulary head.
+    prefer_matrix: bool = false,
     adapter: ?@import("inkling2_adapter_metal.zig").Factors = null,
     width: u32,
     vocab: u32,
@@ -130,6 +132,7 @@ pub const Endpoints = struct {
             .input_width = self.width,
             .output_width = self.vocab,
             .softcap = self.softcap,
+            .prefer_matrix = self.prefer_matrix,
             .interleaved_q8_0 = self.weights[4].dtype == .u8 and self.width % 128 == 0,
         };
         try head.encode(runtime, normalized, &self.weights[4], output);
