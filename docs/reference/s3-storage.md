@@ -1525,8 +1525,32 @@ The operator must independently verify the destination identity and
 collect these observations from live processes. The fleet manifest
 publishes only counts from this evidence.
 
-Include this report even when the
-local audit lists only directory keys. A verified empty tenant root,
+The trusted recovery controller can issue the complete row with
+`recovery.tenant_backups.drill`. Supply the original JSON pin, its plan
+directory and trusted callbacks. The restore callback must apply the
+pinned inputs and return the actual `members` and `end_after`. The read
+callback must return all ordered rows. The restart callback must block
+until the isolated destination has reopened with its recovery keys.
+A failed check raises an exception and returns no receipt.
+
+```python
+from recovery import tenant_backups
+
+receipt = tenant_backups.drill(
+    scope_id=scope_id,
+    inventory_sha256=local_inventory_digest,
+    base=plan_path.parent,
+    pin=tenant_pin,
+    expected=plan["backup_recovery"]["tenant_probes"][scope_id][tenant_pin["ref"]],
+    restore=restore_pinned_chain,
+    processes=destination_process_ids,
+    read=ordered_destination_rows,
+    restart=restart_destination,
+)
+report["copies"].append(receipt)
+```
+
+Include this report even when the local audit lists only directory keys. A verified empty tenant root,
 confirmed local destructions and empty cloud prefixes require no backup
 drill. Live disks and volumes alone require no snapshot drill. The verifier
 checks only the scopes in the trusted inventory. Reconcile that inventory

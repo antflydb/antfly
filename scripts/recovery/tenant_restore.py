@@ -60,37 +60,51 @@ def validate_probe(pin):
         raise ValueError("invalid tenant recovery expectation")
 
 
-def verify_restore(proof, chain, pin):
+def check_chain(chain, pin):
     validate_probe(pin)
+    if "segment" not in chain["members"] and pin["row_count"] != chain["base_rows"]:
+        raise ValueError("tenant recovery base count mismatch")
+
+
+def check_admission(admission, chain):
     if (
-        not isinstance(proof, dict)
-        or proof.keys() != {"members", "end_after", "before", "after"}
-        or proof["members"] != chain["members"]
-        or type(proof["end_after"]) is not int
-        or proof["end_after"] != chain["end_after"]
-        or (
-            "segment" not in chain["members"] and pin["row_count"] != chain["base_rows"]
-        )
+        not isinstance(admission, dict)
+        or admission.keys() != {"members", "end_after"}
+        or admission["members"] != chain["members"]
+        or type(admission["end_after"]) is not int
+        or admission["end_after"] != chain["end_after"]
     ):
         raise ValueError("tenant recovery chain mismatch")
-    voters = set(pin["voters"])
-    seen = set()
-    for phase in ("before", "after"):
-        read = proof[phase]
-        if (
-            not isinstance(read, dict)
-            or read.keys() != {"processes", "row_count", "rows_sha256"}
-            or type(read["row_count"]) is not int
-            or read["row_count"] != pin["row_count"]
-            or read["rows_sha256"] != pin["rows_sha256"]
-        ):
-            raise ValueError("tenant recovery read mismatch")
-        ids = process_ids(read["processes"], voters)
-        if seen.intersection(ids):
-            raise ValueError("incomplete tenant restart")
-        seen.update(ids)
+
+
+def check_read(read, pin):
+    if (
+        not isinstance(read, dict)
+        or read.keys() != {"processes", "row_count", "rows_sha256"}
+        or type(read["row_count"]) is not int
+        or read["row_count"] != pin["row_count"]
+        or read["rows_sha256"] != pin["rows_sha256"]
+    ):
+        raise ValueError("tenant recovery read mismatch")
+    return process_ids(read["processes"], set(pin["voters"]))
+
+
+def verify_restore(proof, chain, pin):
+    check_chain(chain, pin)
+    if not isinstance(proof, dict) or proof.keys() != {
+        "members",
+        "end_after",
+        "before",
+        "after",
+    }:
+        raise ValueError("invalid tenant recovery proof")
+    check_admission({k: proof[k] for k in ("members", "end_after")}, chain)
+    before = check_read(proof["before"], pin)
+    after = check_read(proof["after"], pin)
+    if before.intersection(after):
+        raise ValueError("incomplete tenant restart")
     return dict(
         row_count=pin["row_count"],
         member_count=len(chain["members"]),
-        restarted_processes=len(voters),
+        restarted_processes=len(after),
     )

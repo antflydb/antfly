@@ -20,11 +20,14 @@ import json
 import os
 import re
 import stat
+from copy import deepcopy
 from pathlib import Path
 from typing import NamedTuple
 
-from recovery.evidence import file_generation, unique_fields
-from recovery.key_dependency import KeyDependency, TENANT_SNAPSHOT
+from recovery import tenant_restore
+from recovery.evidence import audit_timestamp, file_generation, unique_fields
+from recovery.generations import current_generations
+from recovery.key_dependency import KeyDependency, TENANT_SNAPSHOT, valid_source_pin
 from recovery.retirement_targets import KMS_KEY, NUMBER
 
 SHA = re.compile("[0-9a-f]{64}")
@@ -262,4 +265,64 @@ def _verify(pin, sources, verified_files):
         start,
         report["base_rows"],
         end,
+    )
+
+
+def restore_chain(components, identity):
+    return dict(
+        members={c.role: c.member for c in components},
+        base_rows=identity.base_rows,
+        end_after=identity.end_after,
+    )
+
+
+def drill(
+    *,
+    scope_id,
+    inventory_sha256,
+    base,
+    pin,
+    expected,
+    restore,
+    processes,
+    read,
+    restart,
+):
+    """Issue a tenant receipt from trusted controller callbacks and staged files."""
+    if not identifier(scope_id) or not valid_source_pin(inventory_sha256):
+        raise ValueError("invalid tenant drill scope")
+    pin = deepcopy(pin)
+    expected = deepcopy(expected)
+    validate_pins([pin], base)
+    sources = []
+    components, identity = _verify(pin, sources, {})
+    chain = restore_chain(components, identity)
+    tenant_restore.check_chain(chain, expected)
+    if not current_generations(sources):
+        raise ValueError("tenant inputs changed before restore")
+
+    # The adapter supplies the hashes and cursor it actually restored.
+    # Do not infer a successful restore from staged inventory alone.
+    admission = deepcopy(restore())
+    tenant_restore.check_admission(admission, chain)
+    before = tenant_restore.observe_rows(processes, read)
+    tenant_restore.check_read(before, expected)
+    if not current_generations(sources):
+        raise ValueError("tenant inputs changed before restart")
+    restart()
+    after = tenant_restore.observe_rows(processes, read)
+    proof = dict(admission, before=before, after=after)
+    tenant_restore.verify_restore(proof, chain, expected)
+    if not current_generations(sources):
+        raise ValueError("tenant inputs changed during recovery")
+    return dict(
+        scope_id=scope_id,
+        inventory_sha256=inventory_sha256,
+        source={"ref": pin["ref"]},
+        sha256=pin["sha256"],
+        recovered_at=audit_timestamp(),
+        restored=True,
+        cold_reopen=True,
+        data_verified=True,
+        tenant_restore=proof,
     )

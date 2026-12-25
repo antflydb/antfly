@@ -1950,10 +1950,8 @@ def match_tenant_backups(entry, report, sources, fleet):
     for pin, components, identity in tenant_backups.verify_chains(pins, sources):
         if pin["ref"] in refs:
             raise ValueError("tenant backup collides with local inventory")
-        fleet.tenant_chains[pin["ref"]] = dict(
-            members={c.role: c.member for c in components},
-            base_rows=identity.base_rows,
-            end_after=identity.end_after,
+        fleet.tenant_chains[pin["ref"]] = tenant_backups.restore_chain(
+            components, identity
         )
         for component in components:
             binding = identity if component.role == "segment" else identity[:-1]

@@ -14045,6 +14045,91 @@ def tenant_drill(root, pin):
     return {"local": {pin["ref"]: probe}}, proof
 
 
+@pytest.mark.parametrize("segment", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "source",
+        "cursor",
+        "first_read",
+        "after_read",
+        "process",
+        "during_read",
+        "during_restart",
+    ],
+)
+def test_controller_tenant_drill(backup_plan, tmp_path, monkeypatch, segment, fault):
+    plan, _, _, report, _, publish, now = backup_plan
+    pin = add_tenant_backup(plan, tmp_path, segment=segment)
+    probes, proof = tenant_drill(tmp_path, pin)
+    expected = probes["local"]["tenant"]
+    sample = report["copies"][0]
+    monkeypatch.setattr(
+        evidence.tenant_backups, "audit_timestamp", lambda: sample["recovered_at"]
+    )
+    calls = []
+    roster = {"data": "a", "meta": "b"}
+
+    def restore():
+        calls.append("restore")
+        return dict(
+            members=proof["members"],
+            end_after=proof["end_after"] + int(fault == "cursor"),
+        )
+
+    def read():
+        phase = "after_read" if "restart" in calls else "first_read"
+        calls.append(phase)
+        if fault == "during_read":
+            replace_identical(tmp_path / pin["base"])
+        for i in range(expected["row_count"]):
+            yield [i + int(fault == phase)]
+
+    def restart():
+        calls.append("restart")
+        if fault == "during_restart":
+            replace_identical(tmp_path / pin["inventory"])
+        if fault != "process":
+            roster.update(data="c", meta="d")
+
+    if fault == "source":
+        (tmp_path / pin["base"]).write_bytes(b"changed")
+
+    def run():
+        return evidence.tenant_backups.drill(
+            scope_id="local",
+            inventory_sha256=sample["inventory_sha256"],
+            base=tmp_path,
+            pin=pin,
+            expected=expected,
+            restore=restore,
+            processes=lambda: roster,
+            read=read,
+            restart=restart,
+        )
+
+    if fault:
+        with pytest.raises(ValueError):
+            run()
+        if fault == "source":
+            assert not calls
+        if fault == "cursor":
+            assert calls == ["restore"]
+        if fault in ("first_read", "during_read"):
+            assert calls == ["restore", "first_read"]
+        return
+
+    receipt = run()
+    assert calls == ["restore", "first_read", "restart", "after_read"]
+    assert receipt["tenant_restore"] == proof
+    plan["backup_recovery"]["tenant_probes"] = probes
+    report["copies"].append(receipt)
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] != evidence.UNVERIFIED, result
+    assert "dependency_manifest" in result
+
+
 def test_tenant_empty_recovery_requires_empty_commitment_and_matching_base():
     restore = evidence.tenant_restore
     members = {"base": "ab" * 32}
