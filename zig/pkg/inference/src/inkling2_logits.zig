@@ -165,8 +165,8 @@ fn runCuda(allocator: std.mem.Allocator, io: std.Io, source: *const checkpoint.C
         .pack_attention_weights = fast_matvec,
         .attention_pack_mode = decoder.Decoder.servingAttentionPackMode(),
         .prepare_greedy = true,
-        // Serving keeps BF16 expert activations on the GB10; this takes the
-        // checkpoint's declared activation quantization instead.
+        // Serving decode keeps BF16 expert activations on the GB10; this
+        // takes the block-scaled activations batched prefill uses.
         .quantized_expert_activations = quantized_experts,
     });
     defer model.deinit();
