@@ -199,7 +199,7 @@ pub fn writeErrorResponse(writer: *std.Io.Writer, limit: u32, code: []const u8, 
 pub const Session = struct {
     selinux_ingress: ?backend.SelinuxIngress = null,
     logical: ?@import("logical_replication_frontend.zig").Port = null,
-    replication_failed: bool = false,
+    fatal_stream_error: bool = false,
     alloc: std.mem.Allocator,
     io: std.Io,
     source: backend.Backend,
@@ -406,6 +406,12 @@ pub const Session = struct {
             };
             self.cleanupCredit(tag == 'C' or tag == 'S');
             defer self.cleanupCredit(false);
+            // Renewal is a private control frame, independent of the
+            // extended-query cycle and any pending COPY drain.
+            if (tag == 'p') {
+                try self.receiveRenewal();
+                continue;
+            }
             var local: [512]u8 = undefined;
             const received = try self.readFrontendPayload(&local);
             const payload = received orelse local[0..0];
@@ -424,15 +430,6 @@ pub const Session = struct {
                 }
                 self.discard_copy_data = false;
             }
-            if (tag == 'p') {
-                if (!self.identity.?.renewable) return error.Unauthorized;
-                // PasswordMessage after startup is reserved for trusted gateway
-                // renewal. Never emit a client-visible response or retry work.
-                if (payload.len < 2 or payload.len > backend.max_renewal_payload or payload[payload.len - 1] != 0) return error.ProtocolViolation;
-                const renew = self.source.vtable.refresh orelse return error.Unauthorized;
-                try renew(self.source.context, self.alloc, self.identity.?, payload[0 .. payload.len - 1]);
-                continue;
-            }
             if (self.replication_mode == .logical and tag != 'Q') {
                 try self.sendError("08P01", "logical replication connections require simple query protocol");
                 try self.writer.flush();
@@ -450,7 +447,7 @@ pub const Session = struct {
             dispatched catch |failure| {
                 if (failure == error.AdminShutdown) return self.shutdownResponse();
                 self.cleanupCredit(true);
-                if (self.replication_failed) return failure;
+                if (self.fatal_stream_error) return failure;
                 if (self.replication_copy_active) {
                     // Cancelled reads may have consumed a partial frontend
                     // frame. Close after the error, never resume SQL framing
@@ -586,7 +583,7 @@ pub const Session = struct {
         if (sasl) try self.message('R', "\x00\x00\x00\x0aOAUTHBEARER\x00\x00") else try self.message('R', &.{ 0, 0, 0, 3 });
         try self.writer.flush();
         if (try self.reader.takeByte() != 'p') return error.ProtocolViolation;
-        const password_payload = try self.readPayload(5);
+        const password_payload = try self.readPassword();
         defer {
             std.crypto.secureZero(u8, password_payload);
             self.alloc.free(password_payload);
@@ -695,8 +692,39 @@ pub const Session = struct {
         return len - 4;
     }
 
-    fn readPayload(self: *Session, minimum: u32) ![]u8 {
-        return self.reader.readAlloc(self.alloc, try self.payloadLength(minimum));
+    fn readPassword(self: *Session) ![]u8 {
+        const size = try self.payloadLength(5);
+        if (size > backend.max_renewal_payload) return error.ProtocolViolation;
+        const bytes = try self.alloc.alloc(u8, size);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            self.alloc.free(bytes);
+        }
+        try self.reader.readSliceAll(bytes);
+        return bytes;
+    }
+
+    fn receiveRenewal(self: *Session) !void {
+        // A failed renewal ends the connection even inside COPY. Never
+        // continue consuming data under the previous gateway authority.
+        errdefer self.fatal_stream_error = true;
+        if (!self.identity.?.renewable) return error.Unauthorized;
+        const payload = try self.readPassword();
+        defer {
+            std.crypto.secureZero(u8, payload);
+            self.alloc.free(payload);
+        }
+        try self.checkConnection();
+        try self.applyRenewal(payload);
+    }
+
+    fn applyRenewal(self: *Session, payload: []const u8) !void {
+        if (!self.identity.?.renewable) return error.Unauthorized;
+        if (payload.len < 2 or payload.len > backend.max_renewal_payload or payload[payload.len - 1] != 0) return error.ProtocolViolation;
+        const token = payload[0 .. payload.len - 1];
+        if (std.mem.indexOfScalar(u8, token, 0) != null) return error.ProtocolViolation;
+        const renew = self.source.vtable.refresh orelse return error.Unauthorized;
+        try renew(self.source.context, self.alloc, self.identity.?, token);
     }
 
     fn readFrontendPayload(self: *Session, local: []u8) !?[]u8 {
@@ -1552,8 +1580,7 @@ pub const Session = struct {
                         .terminate => return error.EndOfStream,
                         .abort => return error.QueryCanceled,
                         .renew => |bytes| {
-                            const renew = self.source.vtable.refresh orelse return error.Unauthorized;
-                            try renew(self.source.context, self.alloc, self.identity.?, bytes[0 .. bytes.len - 1]);
+                            try self.applyRenewal(bytes);
                             try owner.authorizeRequest(a, request_value, command_value);
                         },
                         .feedback => |feedback| {
@@ -2780,6 +2807,7 @@ pub const Session = struct {
         try self.message('G', response.written());
         try self.writer.flush();
         self.receiveCopy(&decoder, &batch) catch |err| {
+            if (self.fatal_stream_error) return err;
             const code = sqlstate(err);
             if (!batch.admission_started and (std.mem.startsWith(u8, code, "22") or err == error.ProtocolViolation or err == error.CopyAborted or err == error.EndOfStream)) {
                 // Earlier accepted input precedes this framing/conversion error.
@@ -2818,6 +2846,10 @@ pub const Session = struct {
         while (true) {
             try self.request("", &.{}, &.{}).check();
             const tag = try self.reader.takeByte();
+            if (tag == 'p') {
+                try self.receiveRenewal();
+                continue;
+            }
             var local: [512]u8 = undefined;
             const bytes = try self.readFrontendPayload(&local) orelse return error.OutOfMemory;
             defer if (bytes.len > local.len) self.alloc.free(bytes);
@@ -3099,7 +3131,7 @@ pub const Session = struct {
         // One reader survives timer ticks, including fragmented headers and
         // feedback payloads. Only this coordinator writes or mutates the sender.
         errdefer {
-            self.replication_failed = true;
+            self.fatal_stream_error = true;
             self.setDeadline(self.limits.statement_timeout_ms);
             var cleanup: std.heap.ArenaAllocator = .init(self.alloc);
             defer cleanup.deinit();
@@ -3145,9 +3177,7 @@ pub const Session = struct {
                     },
                     'p' => {
                         defer std.crypto.secureZero(u8, frame.body);
-                        if (!self.identity.?.renewable or frame.body.len < 2 or frame.body[frame.body.len - 1] != 0) return error.Unauthorized;
-                        const renew = self.source.vtable.refresh orelse return error.Unauthorized;
-                        try renew(self.source.context, self.alloc, self.identity.?, frame.body[0 .. frame.body.len - 1]);
+                        try self.applyRenewal(frame.body);
                     },
                     'f' => {
                         if (frame.body.len == 0 or frame.body[frame.body.len - 1] != 0) return error.ProtocolViolation;

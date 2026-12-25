@@ -4711,6 +4711,54 @@ test "pgwire rejects a COPY frame at saturation and can read the next query" {
     try expectPoolReady(&reader.interface, 'I', null);
 }
 
+test "pgwire trusted envelope renews inside COPY without changing a fragmented row" {
+    const a = std.testing.allocator;
+    const token = try a.alloc(u8, backend.max_renewal_payload);
+    defer a.free(token);
+    @memset(token, 'r');
+    token[token.len - 1] = 0;
+    for ([_]bool{ true, false }) |valid| {
+        var input: std.Io.Writer.Allocating = .init(a);
+        defer input.deinit();
+        try startup(&input.writer);
+        try frame(&input.writer, 'Q', "COPY t FROM STDIN\x00");
+        for (0..128) |_| try frame(&input.writer, 'd', "1\n");
+        try frame(&input.writer, 'd', "4");
+        try frame(&input.writer, 'p', if (valid) token else "expired\x00");
+        try frame(&input.writer, 'd', "2\n");
+        try frame(&input.writer, 'c', "");
+        try frame(&input.writer, 'X', "");
+        var mock: Mock = .{ .copy_in = .{}, .renewable_auth = true, .renewal_token = token[0 .. token.len - 1] };
+        if (!valid) {
+            try std.testing.expectError(error.Unauthorized, run(&mock, input.written(), .{}));
+            try std.testing.expectEqual(0, mock.copy_committed);
+            try std.testing.expectEqual(1, mock.copy_rollbacks);
+        } else {
+            var output = try run(&mock, input.written(), .{});
+            defer output.deinit();
+            try std.testing.expectEqual(1, mock.renewals);
+            try std.testing.expectEqual(129, mock.copy_committed);
+            try std.testing.expectEqual(170, mock.copy_sum);
+        }
+        try std.testing.expectEqual(0, mock.copy_staged);
+    }
+}
+
+test "pgwire trusted envelope checks the header before reading an oversized password" {
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |initial| {
+        var input: std.Io.Writer.Allocating = .init(a);
+        defer input.deinit();
+        try startup(&input.writer);
+        if (initial) input.writer.end -= 5 + "secret\x00".len;
+        try input.writer.writeByte('p');
+        try input.writer.writeInt(u32, backend.max_renewal_payload + 5, .big);
+        var mock: Mock = .{ .renewable_auth = true };
+        try std.testing.expectError(error.ProtocolViolation, run(&mock, input.written(), .{}));
+        try std.testing.expectEqual(0, mock.renewals);
+    }
+}
+
 test "pgwire COPY input aborts an implicit transaction after a staged batch and drains queued data" {
     const a = std.testing.allocator;
     for ([_]bool{ true, false }) |copy_fail| {
