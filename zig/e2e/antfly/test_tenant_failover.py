@@ -4657,6 +4657,7 @@ def _run_tenant_probe(name, *args, input, timeout, env=None):
         pytest.fail(f"tenant SDK probe did not complete {name}")
     if name == "TestTenantRotatingStream" and args[0] in (
         "tenant-stream-restore",
+        "tenant-stream-restore-merged",
         "tenant-stream-chain",
     ):
         admissions = re.findall(
@@ -6723,7 +6724,80 @@ def _check_large_tenant_restore(cluster, archive, properties):
         target.assert_processes_alive()
 
 
-def _check_retained_tenant_backups(root, reports):
+@_requires_tenant_probe
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+def test_retained_tenant_fleet_recovery(request, monkeypatch, tmp_path):
+    # Recover each retained generation onto its own freshly keyed destination.
+    stages = iter(
+        (
+            ("source", "raft"),
+            ("chain", "quepaxa"),
+            ("merged", "raft"),
+            ("rotated", "quepaxa"),
+        )
+    )
+    incarnations = set()
+
+    @contextmanager
+    def cluster():
+        name, backend = next(stages)
+        work = tmp_path / name
+        work.mkdir(mode=0o700)
+        with (
+            monkeypatch.context() as env,
+            _tenant_cluster(
+                request, env, protected_work=work, protected_backend=backend
+            ) as c,
+        ):
+            assert c.catalog_incarnation not in incarnations
+            incarnations.add(c.catalog_incarnation)
+            yield c
+        work.rename(tmp_path / (name + "-offline"))
+
+    archive = tmp_path / "archive"
+    archive.mkdir(mode=0o700)
+    _check_tenant_streamed_snapshot(cluster, archive, all_generations=True)
+    assert len(incarnations) == 4
+
+
+def _check_tenant_fleet_receipts(fleet, entry, scan, evidence):
+    from datetime import UTC, datetime
+
+    inventory, completed, probes, receipts = evidence
+    entry.update(audit=fleet.LOCAL, inventory_sha256=inventory)
+    audit = dict(copies=[], completed_at=completed)
+    now = datetime.now(UTC)
+
+    def reconcile(rows):
+        raw = json.dumps(
+            dict(version=2, recovery_identity="fixture", copies=rows)
+        ).encode()
+        recovery = dict(
+            recovery_identity="fixture",
+            sha256=hashlib.sha256(raw).hexdigest(),
+            tenant_probes={"local": probes},
+        )
+        return fleet.match_backup_recovery(
+            recovery, raw, {"local": (entry, audit, scan)}, now, rolling=True
+        )
+
+    assert len(receipts) == 3
+    for index in range(3):
+        with pytest.raises(ValueError, match="coverage differs"):
+            reconcile(receipts[:index] + receipts[index + 1 :])
+    assert reconcile(receipts) == {"status": "verified", "copy_count": 3}
+    scan.receipts.require_complete("backup_recovery")
+    assert {
+        row["resource"]["ref"]: row["backup_recovery"]["tenant_restore"]["member_count"]
+        for row in scan.resources
+    } == {"chain": 2, "merged": 1, "rotated": 1}
+
+
+def _check_retained_tenant_backups(root, reports, *, evidence=None):
     with pytest.MonkeyPatch.context() as env:
         env.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
         import verify_key_retirement_evidence as fleet
@@ -6750,6 +6824,9 @@ def _check_retained_tenant_backups(root, reports):
             "merged",
             "rotated",
         ]
+        if evidence is not None:
+            _check_tenant_fleet_receipts(fleet, entry, scan, evidence)
+            assert fleet.current_generations(sources)
         return (
             [
                 (c["role"], c["key_reference"], c["key_version"], c["member"])
@@ -6769,6 +6846,7 @@ def _check_tenant_streamed_snapshot(
     prefix="",
     migrate=False,
     chain_restore=False,
+    all_generations=False,
     archive_offline=None,
     rotated=None,
 ):
@@ -6816,18 +6894,7 @@ def _check_tenant_streamed_snapshot(
         pins = {"BaseSHA256": digest("base"), "SegmentSHA256": digest("segment")}
         source.assert_processes_alive()
 
-    # Recreate schema and permissions on a fresh cluster. The destination
-    # writer has neither permission to read the source nor a log grant.
-    with recovery_cluster() as target:
-        base = _install_document_cluster(
-            target, 2, documents=True, delivery=True, recovery=True
-        )[0]
-        password = secrets.token_urlsafe(24)
-        grant, sql, _ = _tenant_worker(
-            target, base, ["tenant_restore"], password=password
-        )
-        grant(restore_rows=True)
-        sql("SELECT label FROM tenant_docs", expected=403)
+    def prepare():
         merged_key, replacement = fresh_key(), fresh_key()
         run(
             "tenant-stream-merge",
@@ -6847,6 +6914,21 @@ def _check_tenant_streamed_snapshot(
         reports["merged.json"] = digest("merged.json")
         rotated_digest = digest("rotated")
         reports["rotated.json"] = digest("rotated.json")
+        return merged_key, replacement, reports, merged_digest, rotated_digest
+
+    receipts, probes = [], {}
+
+    def recover(target, ref):
+        chain_restore = ref == "chain"
+        base = _install_document_cluster(
+            target, 2, documents=True, delivery=True, recovery=True
+        )[0]
+        password = secrets.token_urlsafe(24)
+        grant, sql, _ = _tenant_worker(
+            target, base, ["tenant_restore"], password=password
+        )
+        grant(restore_rows=True)
+        sql("SELECT label FROM tenant_docs", expected=403)
         labels = [f"added-{i:03d}" for i in range(129)]
         labels.extend(prefix + row_label("t0", i) for i in range(9))
 
@@ -6895,7 +6977,7 @@ def _check_tenant_streamed_snapshot(
                 ref="chain", base="base", segment="segment", inventory="inventory.json"
             )
         else:
-            selected = dict(ref="rotated", base="rotated", inventory="rotated.json")
+            selected = dict(ref=ref, base=ref, inventory=ref + ".json")
         selected["sha256"] = reports[selected["inventory"]]
 
         def restore():
@@ -6910,6 +6992,14 @@ def _check_tenant_streamed_snapshot(
                     DestinationKey=merged_key,
                     SourceSHA256=merged_digest,
                     pins=pins,
+                )
+            elif ref == "merged":
+                admission = run(
+                    "tenant-stream-restore-merged",
+                    base,
+                    password=password,
+                    key=merged_key,
+                    SourceSHA256=merged_digest,
                 )
             else:
                 admission = run(
@@ -6970,6 +7060,8 @@ def _check_tenant_streamed_snapshot(
             restart=restart,
             archive_offline=archive_offline,
         )
+        receipts.append(receipt)
+        probes[ref] = probe
         # Verify all retained generations after the destination remount,
         # using report digests saved outside the volume before the crash.
         members, chains, base_rows = _check_retained_tenant_backups(tmp_path, reports)
@@ -6997,6 +7089,23 @@ def _check_tenant_streamed_snapshot(
         if migrate:
             cold["migrated_base_rows"] = base_rows
         return cold
+
+    with recovery_cluster() as target:
+        merged_key, replacement, reports, merged_digest, rotated_digest = prepare()
+        if not all_generations:
+            return recover(target, "chain" if chain_restore else "rotated")
+
+        with pytest.MonkeyPatch.context() as env:
+            env.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+            from recovery.evidence import audit_timestamp, canonical_json_sha256
+
+        _check_retained_tenant_backups(tmp_path, reports)
+        evidence = (canonical_json_sha256(reports), audit_timestamp(), probes, receipts)
+        recover(target, "chain")
+    for ref in ("merged", "rotated"):
+        with recovery_cluster() as target:
+            recover(target, ref)
+    _check_retained_tenant_backups(tmp_path, reports, evidence=evidence)
 
 
 @tenant_replication_backends

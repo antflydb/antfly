@@ -539,11 +539,15 @@ func TestTenantRotatingStream(t *testing.T) {
 		clear(auth.Key)
 		clear(auth.SegmentKey)
 		restoreTenantStream(t, tenantFixtureClient(t, args[1], "tenant-worker", auth.Password), merged.Name(), auth.DestinationKey, "", handle)
-	case "tenant-stream-restore":
+	case "tenant-stream-restore", "tenant-stream-restore-merged":
 		if len(auth.SegmentKey) != 0 || len(auth.DestinationKey) != 0 || auth.Pins != (TenantSegmentPins{}) {
 			t.Fatal("unexpected historical material")
 		}
-		restoreTenantStream(t, tenantFixtureClient(t, args[1], "tenant-worker", auth.Password), filepath.Join(dir, "rotated"), auth.Key, auth.SourceSHA256, nil)
+		name := "rotated"
+		if args[0] == "tenant-stream-restore-merged" {
+			name = "merged"
+		}
+		restoreTenantStream(t, tenantFixtureClient(t, args[1], "tenant-worker", auth.Password), filepath.Join(dir, name), auth.Key, auth.SourceSHA256, nil)
 	default:
 		t.Fatal("unknown stream phase")
 	}

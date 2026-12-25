@@ -371,6 +371,14 @@ then independently checks ordered rows before and after restart.
 The standalone cases require one admitted member. Both reports count
 the four retained members across the three backup generations.
 
+To reconcile one archive across all three generations, run
+`test_tenant_failover.py::test_retained_tenant_fleet_recovery` with
+`ANTFLY_E2E_QUEPAXA=1` and the same probe. The test starts a new
+protected deployment per generation, restarts all six processes on each
+destination and submits three receipts to the fleet recovery verifier.
+Omitting any one receipt must prevent verification. The four original
+key versions remain required while those files are retained.
+
 For real filesystem recovery, use the same probe with the mounted
 runner on macOS with `hdiutil` or on a Linux host with permission to
 create disposable LUKS2 mappings and mount ext4.
