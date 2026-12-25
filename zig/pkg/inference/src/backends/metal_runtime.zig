@@ -8328,9 +8328,11 @@ pub fn decoderRuntimeSdpaF32Device(self: anytype, request: anytype) !?MetalTenso
     const mask_tensor: ?MetalTensor = if (@hasField(@TypeOf(request), "mask")) request.mask else null;
     const bias_mode: u32 = if (@hasField(@TypeOf(request), "bias_mode")) request.bias_mode else 0;
     // Stable C ABI policy value: 0 generic, 1 Qwen3 VL, 2 Gemma4, 3 F32
-    // query tiles, 4 F32 TensorOps rows else generic, 5 the same else 3.
+    // query tiles, 4 F32 TensorOps rows else generic, 5 the same else 3,
+    // 6 Qwen3 VL with the packed half TensorOps kernel at any head count.
     const tensor_rows = @hasField(@TypeOf(request), "tensor_rows_f32") and request.tensor_rows_f32;
-    const qwen3vl_vision_flash: u32 = if (@hasField(@TypeOf(request), "embedding_gemma2_vision_f32") and request.embedding_gemma2_vision_f32) (if (tensor_rows) 5 else 3) else if (tensor_rows) 4 else if (@hasField(@TypeOf(request), "gemma4_vision_flash") and request.gemma4_vision_flash) 2 else if (@hasField(@TypeOf(request), "qwen3vl_vision_flash") and request.qwen3vl_vision_flash) 1 else 0;
+    const packed_tensor = @hasField(@TypeOf(request), "packed_tensor_f32") and request.packed_tensor_f32;
+    const qwen3vl_vision_flash: u32 = if (packed_tensor) 6 else if (@hasField(@TypeOf(request), "embedding_gemma2_vision_f32") and request.embedding_gemma2_vision_f32) (if (tensor_rows) 5 else 3) else if (tensor_rows) 4 else if (@hasField(@TypeOf(request), "gemma4_vision_flash") and request.gemma4_vision_flash) 2 else if (@hasField(@TypeOf(request), "qwen3vl_vision_flash") and request.qwen3vl_vision_flash) 1 else 0;
     if (bias_mode > 3) return null;
     if (bias_mode != 0 and (bias_tensor == null or !bias_tensor.?.isDevice())) return null;
     if (mask_tensor) |mask| {
@@ -53113,6 +53115,78 @@ test "metal F32 TensorOps row attention matches the one-row kernel and independe
                 var sum: f64 = 0;
                 for (scores, 0..) |score, key| sum += score * @as(f64, v_values[(b * seq + key) * hidden + h * dim + d]);
                 try std.testing.expectApproxEqAbs(sum / denominator, @as(f64, actual[(b * seq + row) * hidden + h * dim + d]), 5e-6);
+            }
+        };
+    }
+}
+
+extern fn antfly_metal_decode_runtime_packed_attention_dispatches(runtime: *const anyopaque) u64;
+
+test "metal packed half TensorOps attention serves a declared caller at any head count" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.UnexpectedNull;
+    const batch = 2;
+    const dim = 64;
+    const Case = struct { seq: usize, heads: usize, packed_runs: bool };
+    // Head counts outside the LightOnOCR pair with a partial last tile (300)
+    // and exact tiles (384); a sequence below the kernel's floor (200) takes
+    // the caller's ordinary policy.
+    for ([_]Case{ .{ .seq = 300, .heads = 3, .packed_runs = true }, .{ .seq = 384, .heads = 5, .packed_runs = true }, .{ .seq = 200, .heads = 3, .packed_runs = false } }) |case| {
+        const seq = case.seq;
+        const hidden = case.heads * dim;
+        const count = batch * seq * hidden;
+        const q_values = try a.alloc(f32, count);
+        defer a.free(q_values);
+        const k_values = try a.alloc(f32, count);
+        defer a.free(k_values);
+        const v_values = try a.alloc(f32, count);
+        defer a.free(v_values);
+        for (q_values, k_values, v_values, 0..) |*q, *k, *v, i| {
+            const x: f32 = @floatFromInt(i);
+            q.* = @sin(x * 0.273) * 1.71341 + @cos(x * 0.031) * 0.21317;
+            k.* = @cos(x * 0.193) * 1.29721 + @sin(x * 0.071) * 0.39133;
+            v.* = @sin(x * 0.097) * 0.91731 + @as(f32, @floatFromInt(i / (seq * hidden))) * 0.19317;
+        }
+        const shape = [_]i32{ @intCast(batch * seq), @intCast(hidden) };
+        var q = try testDeviceTensorFromSlice(runtime, q_values, &shape);
+        defer q.deinit();
+        var k = try testDeviceTensorFromSlice(runtime, k_values, &shape);
+        defer k.deinit();
+        var v = try testDeviceTensorFromSlice(runtime, v_values, &shape);
+        defer v.deinit();
+        // Without the declaration these head counts stay off the packed kernel.
+        const undeclared_before = antfly_metal_decode_runtime_packed_attention_dispatches(runtime);
+        var undeclared = (try decoderRuntimeSdpaF32Device(&provider, .{ .q = q, .k = k, .v = v, .batch = batch, .seq_len = seq, .num_heads = case.heads, .head_dim = dim, .qwen3vl_vision_flash = true })) orelse return error.UnexpectedNull;
+        defer undeclared.deinit();
+        try std.testing.expectEqual(undeclared_before, antfly_metal_decode_runtime_packed_attention_dispatches(runtime));
+        const before = antfly_metal_decode_runtime_packed_attention_dispatches(runtime);
+        var declared = (try decoderRuntimeSdpaF32Device(&provider, .{ .q = q, .k = k, .v = v, .batch = batch, .seq_len = seq, .num_heads = case.heads, .head_dim = dim, .qwen3vl_vision_flash = true, .packed_tensor_f32 = true })) orelse return error.UnexpectedNull;
+        defer declared.deinit();
+        try std.testing.expectEqual(before + @intFromBool(case.packed_runs), antfly_metal_decode_runtime_packed_attention_dispatches(runtime));
+        const actual = try declared.toHostSlice();
+        const scores = try a.alloc(f64, seq);
+        defer a.free(scores);
+        for (0..batch) |b| for (0..case.heads) |h| for ([_]usize{ 0, seq / 2 + 1, seq - 1 }) |row| {
+            var maximum: f64 = -std.math.inf(f64);
+            for (scores, 0..) |*score, key| {
+                var dot: f64 = 0;
+                for (0..dim) |d| dot += @as(f64, q_values[(b * seq + row) * hidden + h * dim + d]) * @as(f64, k_values[(b * seq + key) * hidden + h * dim + d]);
+                score.* = dot * 0.125;
+                maximum = @max(maximum, score.*);
+            }
+            var denominator: f64 = 0;
+            for (scores) |*score| {
+                score.* = @exp(score.* - maximum);
+                denominator += score.*;
+            }
+            for ([_]usize{ 0, 17, 63 }) |d| {
+                var sum: f64 = 0;
+                for (scores, 0..) |score, key| sum += score * @as(f64, v_values[(b * seq + key) * hidden + h * dim + d]);
+                // Half operands: the bound is the half rounding of Q, K and V.
+                try std.testing.expectApproxEqAbs(sum / denominator, @as(f64, actual[(b * seq + row) * hidden + h * dim + d]), 4e-3);
             }
         };
     }

@@ -1329,6 +1329,7 @@ typedef enum antfly_metal_frame_env_key {
     ANTFLY_METAL_FRAME_DISABLE_F32_AFFINE_EPILOGUES,
     ANTFLY_METAL_FRAME_DISABLE_F32_PRODUCT_TILE,
     ANTFLY_METAL_FRAME_DISABLE_SDPA_F32_TENSOR_ROWS,
+    ANTFLY_METAL_FRAME_DISABLE_SDPA_PACKED_TENSOR,
     ANTFLY_METAL_FRAME_DISABLE_LIGHTONOCR3_BATCH_PROJECTIONS,
     ANTFLY_METAL_FRAME_DISABLE_LIGHTONOCR3_DOWN_SPLIT,
     ANTFLY_METAL_FRAME_DISABLE_LIGHTONOCR3_FFN_SMALL_TILE,
@@ -1390,6 +1391,7 @@ static const char *const antfly_metal_frame_env_names[ANTFLY_METAL_FRAME_ENV_COU
     "ANTFLY_METAL_DISABLE_F32_AFFINE_EPILOGUES",
     "ANTFLY_METAL_DISABLE_F32_PRODUCT_TILE",
     "ANTFLY_METAL_DISABLE_SDPA_F32_TENSOR_ROWS",
+    "ANTFLY_METAL_DISABLE_SDPA_PACKED_TENSOR",
     "ANTFLY_METAL_DISABLE_LIGHTONOCR3_BATCH_PROJECTIONS",
     "ANTFLY_METAL_DISABLE_LIGHTONOCR3_DOWN_SPLIT",
     "ANTFLY_METAL_DISABLE_LIGHTONOCR3_FFN_SMALL_TILE",
@@ -67579,14 +67581,26 @@ int antfly_metal_decode_runtime_cast_typed_device(antfly_metal_decode_runtime *r
     }
 }
 
-// Cold admission and the actual producer call this same bound before allocation.
-size_t antfly_metal_vision_qkv_bank_bytes(size_t batch, size_t rows, size_t heads, size_t dim, size_t *padded_rows) {
+// Attentions that ran on the packed half TensorOps kernel.
+uint64_t antfly_metal_decode_runtime_packed_attention_dispatches(const antfly_metal_decode_runtime *runtime) {
+    return runtime == NULL ? 0 : runtime->lightonocr3_vision_mpp_dispatches;
+}
+
+// The packed half Q/K/V bank of one unmasked head-width-64 attention, for any
+// head count.
+static size_t antfly_metal_packed_qkv_bank_bytes(size_t batch, size_t rows, size_t heads, size_t dim, size_t *padded_rows) {
     if (batch == 0 || batch > ANTFLY_VISION_QKV_MAX_BATCH ||
         rows < ANTFLY_VISION_QKV_MIN_ROWS || rows > ANTFLY_VISION_QKV_MAX_ROWS ||
-        (heads != 12 && heads != 16) || dim != ANTFLY_VISION_QKV_HEAD_DIM) return 0;
+        heads == 0 || heads > 64 || dim != ANTFLY_VISION_QKV_HEAD_DIM) return 0;
     const size_t padded = (rows + ANTFLY_VISION_QKV_ROW_TILE - 1) / ANTFLY_VISION_QKV_ROW_TILE * ANTFLY_VISION_QKV_ROW_TILE;
     if (padded_rows != NULL) *padded_rows = padded;
     return batch * padded * heads * dim * ANTFLY_VISION_QKV_PLANES * sizeof(uint16_t);
+}
+
+// Cold admission and the actual producer call this same bound before allocation.
+size_t antfly_metal_vision_qkv_bank_bytes(size_t batch, size_t rows, size_t heads, size_t dim, size_t *padded_rows) {
+    if (heads != 12 && heads != 16) return 0;
+    return antfly_metal_packed_qkv_bank_bytes(batch, rows, heads, dim, padded_rows);
 }
 
 // At most two command buffers may own packed vision storage. Reusing within
@@ -67682,7 +67696,7 @@ int antfly_metal_decode_runtime_sdpa_f32_device(
 ) {
     if (runtime == NULL || q_handle == NULL || k_handle == NULL || v_handle == NULL || output_handle == NULL) return -1;
     if (runtime->sdpa_f32_pipeline == nil) return -2;
-    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0 || bias_mode > 3u || has_mask > 1u || layout > 1u || qwen3vl_vision_flash > 5u || nomic_mode > 1u) return -3;
+    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0 || bias_mode > 3u || has_mask > 1u || layout > 1u || qwen3vl_vision_flash > 6u || nomic_mode > 1u) return -3;
     if (bias_mode != 0u && bias_handle == NULL) return -4;
     if (has_mask != 0u && mask_handle == NULL) return -5;
     if (batch > UINT32_MAX || seq_len > UINT32_MAX || num_heads > UINT32_MAX || head_dim > UINT32_MAX) return -6;
@@ -67724,6 +67738,17 @@ int antfly_metal_decode_runtime_sdpa_f32_device(
             .layout = layout,
             .reserved1 = 0,
         };
+        // Policy 6 is the Qwen3-VL policy with the packed half TensorOps
+        // kernel declared by the caller: Q/K/V packed once into head-major
+        // half planes, 16 queries by 128 keys per step, F32 accumulation.
+        BOOL packed_tensor = NO;
+        if (qwen3vl_vision_flash == 6u) {
+            qwen3vl_vision_flash = 1u;
+            if (!antfly_metal_frame_env_enabled(runtime, ANTFLY_METAL_FRAME_DISABLE_SDPA_PACKED_TENSOR)) {
+                antfly_metal_initialize_lightonocr3_mpp(runtime);
+                packed_tensor = YES;
+            }
+        }
         // Policies 4 and 5 ask for the F32 TensorOps row schedule: token-major
         // Q/K/V read in place, 16 queries by 128 keys per step, F32 scores,
         // probabilities and accumulation. Without it 4 is the generic policy
@@ -67868,9 +67893,11 @@ int antfly_metal_decode_runtime_sdpa_f32_device(
         // tiles and F32 accumulation/output as the original Qwen vision flash.
         id<MTLBuffer> vision_packed = nil;
         size_t vision_padded = 0;
-        const size_t vision_bank_bytes = antfly_metal_vision_qkv_bank_bytes(batch, seq_len, num_heads, head_dim, &vision_padded);
+        const size_t vision_bank_bytes = packed_tensor
+            ? antfly_metal_packed_qkv_bank_bytes(batch, seq_len, num_heads, head_dim, &vision_padded)
+            : antfly_metal_vision_qkv_bank_bytes(batch, seq_len, num_heads, head_dim, &vision_padded);
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 1u &&
-            vision_bank_bytes != 0 && antfly_metal_lightonocr3_fast_projections(runtime) &&
+            vision_bank_bytes != 0 && (packed_tensor || antfly_metal_lightonocr3_fast_projections(runtime)) &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP")) &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_MPP")) &&
             runtime->lightonocr3_vision_pack_pipeline != nil && runtime->lightonocr3_vision_mpp_pipeline != nil &&

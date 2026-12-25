@@ -94,6 +94,11 @@ pub const MetalPolicy = struct {
     /// probabilities and accumulation on the TensorOps row schedule, whose
     /// online softmax sums in a different order than the one-row kernel.
     f32_tensor_attention: bool = false,
+    /// Unmasked token-major attention at head width 64 that the Qwen3-VL
+    /// policy would take runs on the packed half TensorOps kernel for any
+    /// head count: Q/K/V packed once into head-major half planes, F32
+    /// accumulation, online softmax over 128-key steps.
+    packed_tensor_attention: bool = false,
     /// Stride-1 conv1d runs as unfolded rows through the dense projection.
     dense_conv1d: bool = false,
     encoder_rms_norm: bool = false,
@@ -150,6 +155,7 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
     compute.shared_bf16_matrices = policy.shared_bf16_matrices;
     compute.prefer_vendor_batched_f32 = policy.prefer_vendor_batched_f32;
     compute.f32_tensor_attention = policy.f32_tensor_attention;
+    compute.packed_tensor_attention = policy.packed_tensor_attention;
     compute.dense_conv1d = policy.dense_conv1d;
     compute.qwen35_ocr_deferred_attention = policy.deferred_attention;
     compute.lightonocr3_projections = policy.projection_fusions;

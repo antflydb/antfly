@@ -1908,6 +1908,9 @@ fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocato
         .force_f32_dense_weights = self.memorilla_profile != null,
         .shared_bf16_matrices = self.memorilla_metal_bf16,
         .encoder_rms_norm = self.arch_config == .embedding_gemma2,
+        // Whisper's encoder attention (1500 rows, 6 to 20 heads of 64): the
+        // packed kernel gives the same transcripts as the query-tile one.
+        .packed_tensor_attention = self.arch_config == .whisper,
         .deferred_attention = deferred_attention,
         .projection_fusions = deferred_attention,
         // Gemma 4's text decoders give the same tokens under the parallel

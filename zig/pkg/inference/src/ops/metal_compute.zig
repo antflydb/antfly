@@ -1982,6 +1982,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     shared_bf16_matrices: bool = false,
     prefer_vendor_batched_f32: bool = false,
     f32_tensor_attention: bool = false,
+    packed_tensor_attention: bool = false,
     dense_conv1d: bool = false,
     prefer_lossless_f16_linears: bool = false,
     /// Largest F32 weight, in elements, the lossless F16 preference scans.
@@ -20087,6 +20088,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .gemma4_vision_flash = vision_policy == .gemma4,
             .embedding_gemma2_vision_f32 = vision_policy == .embedding_gemma2,
             .tensor_rows_f32 = tensor_rows,
+            .packed_tensor_f32 = self.packed_tensor_attention and vision_policy == .qwen3vl and mask == null and attn_bias_ct == null,
         })) orelse return null;
         return self.takeTensor(tensor);
     }
