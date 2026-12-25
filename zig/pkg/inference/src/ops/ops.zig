@@ -416,6 +416,7 @@ pub const WhisperLogitsParams = extern struct {
     token_slot: u32 = 0,
     /// Which of the two statistics slots receives this step's output.
     stats_slot: u32 = 0,
+    /// Noise seed of a sampled choice (`whisper_logits_mode_sample`); zero otherwise.
     reserved: u32 = 0,
 };
 
@@ -429,6 +430,19 @@ pub const whisper_logits_mode_choose: u32 = 2;
 pub const whisper_logits_mode_timestamps: u32 = 4;
 /// End-of-text may be chosen.
 pub const whisper_logits_mode_eot_allowed: u32 = 8;
+/// With `whisper_logits_mode_choose`: the choice is a draw from
+/// softmax(logits / temperature) under the same rules instead of the best
+/// token. Bits 16 to 31 hold the temperature in thousandths and `reserved`
+/// the step's noise seed (`whisperLogitsSampleMode`).
+pub const whisper_logits_mode_sample: u32 = 16;
+
+/// The mode bits of a sampled choice at `temperature` (0 < t <= 65).
+pub fn whisperLogitsSampleMode(temperature: f32) ?u32 {
+    if (!(temperature > 0) or temperature > 65.0) return null;
+    const thousandths: u32 = @intFromFloat(@round(temperature * 1000.0));
+    if (thousandths == 0) return null;
+    return whisper_logits_mode_sample | (thousandths << 16);
+}
 
 /// Device grammar state: window for the next step (text_allowed, ts_min,
 /// ts_max), then last_is_ts, penult_is_ts, has_last_ts, last_ts, and the

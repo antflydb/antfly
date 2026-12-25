@@ -198,6 +198,12 @@ kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0
     float ts_v = -INFINITY; uint ts_i = 0xffffffffu;
     float raw_v = -INFINITY; uint raw_i = 0xffffffffu;
     float all_m = -INFINITY; float all_s = 0.0f; float tsl_m = -INFINITY; float tsl_s = 0.0f; float raw_m = -INFINITY; float raw_s = 0.0f;
+    // Sampled choice (mode bit 4): the best of logit / temperature plus
+    // Gumbel noise is a draw from softmax(logits / temperature), kept
+    // apart for text and timestamps so the reduce can apply the mass rule.
+    const bool sample = (p.mode & 16u) != 0u;
+    const float inv_t = sample ? 1000.0f / float(max(p.mode >> 16u, 1u)) : 1.0f;
+    float st_v = -INFINITY; uint st_i = 0xffffffffu; float ss_v = -INFINITY; uint ss_i = 0xffffffffu;
     for (uint i = start + uint(tid); i < end; i += uint(tg_size)) {
         float v = logits[i];
         antfly_whisper_best_push(raw_v, raw_i, v, i);
@@ -210,6 +216,10 @@ kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0
         antfly_whisper_lse_push(all_m, all_s, v);
         if (is_ts) { antfly_whisper_best_push(ts_v, ts_i, v, i); antfly_whisper_lse_push(tsl_m, tsl_s, v); }
         else { antfly_whisper_best_push(text_v, text_i, v, i); }
+        if (sample) {
+            const float pv = v * inv_t + antfly_gumbel_noise(i, p.reserved);
+            if (is_ts) antfly_whisper_best_push(ss_v, ss_i, pv, i); else antfly_whisper_best_push(st_v, st_i, pv, i);
+        }
     }
     const uint n = uint(tg_size);
     sh[0u * n + tid] = best_v; sh[1u * n + tid] = as_type<float>(best_i);
@@ -219,6 +229,8 @@ kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0
     sh[8u * n + tid] = all_m; sh[9u * n + tid] = all_s;
     sh[10u * n + tid] = tsl_m; sh[11u * n + tid] = tsl_s;
     sh[12u * n + tid] = raw_m; sh[13u * n + tid] = raw_s;
+    sh[14u * n + tid] = st_v; sh[15u * n + tid] = as_type<float>(st_i);
+    sh[16u * n + tid] = ss_v; sh[17u * n + tid] = as_type<float>(ss_i);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint stride = n >> 1u; stride > 0u; stride >>= 1u) {
         if (uint(tid) < stride) {
@@ -236,10 +248,20 @@ kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0
                 antfly_whisper_lse_merge(m, sm, sh[(2u * c) * n + o], sh[(2u * c + 1u) * n + o]);
                 sh[(2u * c) * n + tid] = m; sh[(2u * c + 1u) * n + tid] = sm;
             }
+            if (sample) for (uint c = 7u; c < 9u; ++c) {
+                uint id = as_type<uint>(sh[(2u * c + 1u) * n + o]);
+                if (id != 0xffffffffu) {
+                    float bv = sh[(2u * c) * n + tid]; uint bi = as_type<uint>(sh[(2u * c + 1u) * n + tid]);
+                    antfly_whisper_best_push(bv, bi, sh[(2u * c) * n + o], id);
+                    sh[(2u * c) * n + tid] = bv; sh[(2u * c + 1u) * n + tid] = as_type<float>(bi);
+                }
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0u) { for (uint c = 0u; c < 14u; ++c) partials[block * 16u + c] = sh[c * n]; partials[block * 16u + 14u] = 0.0f; partials[block * 16u + 15u] = 0.0f; }
+    // The sampled candidates follow the sixteen-float records of every block.
+    if (tid == 0u && sample) { const uint q = ((p.out_dim + block_size - 1u) / block_size) * 16u + block * 4u; for (uint c = 0u; c < 4u; ++c) partials[q + c] = sh[(14u + c) * n]; }
 }
 // native-program:entry antfly_whisper_logits_reduce
 // native-program:indent 11
@@ -280,6 +302,31 @@ kernel void antfly_whisper_logits_reduce(device const float *logits [[buffer(0)]
         }
     }
     if (!chosen && best_i != 0xffffffffu) { tok = best_i; lp = best_v - ((all_s <= 0.0f) ? -INFINITY : (all_m + log(all_s))); }
+    if ((p.mode & 16u) != 0u && (chosen || best_i != 0xffffffffu)) {
+        // Sampled choice under the same rule: a draw among the timestamps
+        // (and eot) when their mass wins, else among every allowed token.
+        // The log-probability is the untempered one of the drawn token.
+        const float inv_t = 1000.0f / float(max(p.mode >> 16u, 1u));
+        float st_v = -INFINITY; uint st_i = 0xffffffffu; float ss_v = -INFINITY; uint ss_i = 0xffffffffu;
+        for (uint b = 0u; b < partial_count; ++b) {
+            const uint q = partial_count * 16u + b * 4u;
+            uint id;
+            id = as_type<uint>(partials[q + 1u]); if (id != 0xffffffffu) antfly_whisper_best_push(st_v, st_i, partials[q + 0u], id);
+            id = as_type<uint>(partials[q + 3u]); if (id != 0xffffffffu) antfly_whisper_best_push(ss_v, ss_i, partials[q + 2u], id);
+        }
+        if (chosen) {
+            const float lse_ts = (tsl_s <= 0.0f) ? -INFINITY : (tsl_m + log(tsl_s));
+            float lse = lse_ts; tok = ss_i;
+            if (eot_ok && eot_logit != -INFINITY) {
+                const float hi = max(lse_ts, eot_logit); lse = hi + log(exp(lse_ts - hi) + exp(eot_logit - hi));
+                if (eot_logit * inv_t + antfly_gumbel_noise(p.eot, p.reserved) >= ss_v) tok = p.eot;
+            }
+            lp = logits[tok] - lse;
+        } else {
+            tok = (ss_i != 0xffffffffu && (st_i == 0xffffffffu || ss_v > st_v)) ? ss_i : st_i;
+            lp = logits[tok] - ((all_s <= 0.0f) ? -INFINITY : (all_m + log(all_s)));
+        }
+    }
     output[14] = as_type<float>(tok); output[15] = lp;
     token_out[p.token_slot] = tok;
     // Advance the timestamp grammar so the next step's window is ready

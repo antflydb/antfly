@@ -2556,6 +2556,8 @@ typedef struct antfly_metal_decode_runtime {
     size_t active_frame_host_staging_offset;
     size_t token_capacity;
     size_t whisper_stats_partials_capacity;
+    // The partials pipeline is the generated one, which has no sampled channel.
+    bool whisper_logits_partials_generated;
     uint32_t moe_expert_slot_map_counts[ANTFLY_METAL_MOE_LAYER_SLOT_CAPACITY];
     size_t attention_span_encoded_key_capacities[ANTFLY_METAL_ATTENTION_SPAN_SLOT_CAPACITY];
     size_t attention_span_v_capacities[ANTFLY_METAL_ATTENTION_SPAN_SLOT_CAPACITY];
@@ -15443,6 +15445,13 @@ static NSString *antfly_metal_shader_source(void) {
            "inline void antfly_whisper_best_push(thread float &bv, thread uint &bi, float v, uint i) {\n"
            "    if (bi == 0xffffffffu || v > bv || (v == bv && i < bi)) { bv = v; bi = i; }\n"
            "}\n"
+           "// Gumbel noise for element i of a row under a step seed: the best of\n"
+           "// value + noise over a row is a draw from softmax(values). Host\n"
+           "// mirror: whisper_timestamps.gumbelNoise.\n"
+           "inline float antfly_gumbel_noise(uint i, uint seed) {\n"
+           "    uint h = (i * 0x9E3779B1u) ^ seed; h ^= h >> 16u; h *= 0x7feb352du; h ^= h >> 15u; h *= 0x846ca68bu; h ^= h >> 16u;\n"
+           "    return -log(-log((float(h >> 8u) + 0.5f) * (1.0f / 16777216.0f)));\n"
+           "}\n"
            // tile-codegen:begin projection.direct.18 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0)]], device const int *suppress_ids [[buffer(1)]], device float *partials [[buffer(2)]], constant antfly_metal_whisper_logits_params &p [[buffer(3)]], device const uint *grammar [[buffer(4)]], threadgroup float *sh [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort tg_size [[threads_per_threadgroup]], uint block [[threadgroup_position_in_grid]]) {\n"
            "    const uint block_size = 1024u;\n"
@@ -15455,6 +15464,12 @@ static NSString *antfly_metal_shader_source(void) {
            "    float ts_v = -INFINITY; uint ts_i = 0xffffffffu;\n"
            "    float raw_v = -INFINITY; uint raw_i = 0xffffffffu;\n"
            "    float all_m = -INFINITY; float all_s = 0.0f; float tsl_m = -INFINITY; float tsl_s = 0.0f; float raw_m = -INFINITY; float raw_s = 0.0f;\n"
+           "    // Sampled choice (mode bit 4): the best of logit / temperature plus\n"
+           "    // Gumbel noise is a draw from softmax(logits / temperature), kept\n"
+           "    // apart for text and timestamps so the reduce can apply the mass rule.\n"
+           "    const bool sample = (p.mode & 16u) != 0u;\n"
+           "    const float inv_t = sample ? 1000.0f / float(max(p.mode >> 16u, 1u)) : 1.0f;\n"
+           "    float st_v = -INFINITY; uint st_i = 0xffffffffu; float ss_v = -INFINITY; uint ss_i = 0xffffffffu;\n"
            "    for (uint i = start + uint(tid); i < end; i += uint(tg_size)) {\n"
            "        float v = logits[i];\n"
            "        antfly_whisper_best_push(raw_v, raw_i, v, i);\n"
@@ -15467,6 +15482,10 @@ static NSString *antfly_metal_shader_source(void) {
            "        antfly_whisper_lse_push(all_m, all_s, v);\n"
            "        if (is_ts) { antfly_whisper_best_push(ts_v, ts_i, v, i); antfly_whisper_lse_push(tsl_m, tsl_s, v); }\n"
            "        else { antfly_whisper_best_push(text_v, text_i, v, i); }\n"
+           "        if (sample) {\n"
+           "            const float pv = v * inv_t + antfly_gumbel_noise(i, p.reserved);\n"
+           "            if (is_ts) antfly_whisper_best_push(ss_v, ss_i, pv, i); else antfly_whisper_best_push(st_v, st_i, pv, i);\n"
+           "        }\n"
            "    }\n"
            "    const uint n = uint(tg_size);\n"
            "    sh[0u * n + tid] = best_v; sh[1u * n + tid] = as_type<float>(best_i);\n"
@@ -15476,6 +15495,8 @@ static NSString *antfly_metal_shader_source(void) {
            "    sh[8u * n + tid] = all_m; sh[9u * n + tid] = all_s;\n"
            "    sh[10u * n + tid] = tsl_m; sh[11u * n + tid] = tsl_s;\n"
            "    sh[12u * n + tid] = raw_m; sh[13u * n + tid] = raw_s;\n"
+           "    sh[14u * n + tid] = st_v; sh[15u * n + tid] = as_type<float>(st_i);\n"
+           "    sh[16u * n + tid] = ss_v; sh[17u * n + tid] = as_type<float>(ss_i);\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    for (uint stride = n >> 1u; stride > 0u; stride >>= 1u) {\n"
            "        if (uint(tid) < stride) {\n"
@@ -15493,10 +15514,20 @@ static NSString *antfly_metal_shader_source(void) {
            "                antfly_whisper_lse_merge(m, sm, sh[(2u * c) * n + o], sh[(2u * c + 1u) * n + o]);\n"
            "                sh[(2u * c) * n + tid] = m; sh[(2u * c + 1u) * n + tid] = sm;\n"
            "            }\n"
+           "            if (sample) for (uint c = 7u; c < 9u; ++c) {\n"
+           "                uint id = as_type<uint>(sh[(2u * c + 1u) * n + o]);\n"
+           "                if (id != 0xffffffffu) {\n"
+           "                    float bv = sh[(2u * c) * n + tid]; uint bi = as_type<uint>(sh[(2u * c + 1u) * n + tid]);\n"
+           "                    antfly_whisper_best_push(bv, bi, sh[(2u * c) * n + o], id);\n"
+           "                    sh[(2u * c) * n + tid] = bv; sh[(2u * c + 1u) * n + tid] = as_type<float>(bi);\n"
+           "                }\n"
+           "            }\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    }\n"
            "    if (tid == 0u) { for (uint c = 0u; c < 14u; ++c) partials[block * 16u + c] = sh[c * n]; partials[block * 16u + 14u] = 0.0f; partials[block * 16u + 15u] = 0.0f; }\n"
+           "    // The sampled candidates follow the sixteen-float records of every block.\n"
+           "    if (tid == 0u && sample) { const uint q = ((p.out_dim + block_size - 1u) / block_size) * 16u + block * 4u; for (uint c = 0u; c < 4u; ++c) partials[q + c] = sh[(14u + c) * n]; }\n"
            "}\n"
            // tile-codegen:end projection.direct.18 family
            // tile-codegen:begin projection.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -15537,6 +15568,31 @@ static NSString *antfly_metal_shader_source(void) {
            "        }\n"
            "    }\n"
            "    if (!chosen && best_i != 0xffffffffu) { tok = best_i; lp = best_v - ((all_s <= 0.0f) ? -INFINITY : (all_m + log(all_s))); }\n"
+           "    if ((p.mode & 16u) != 0u && (chosen || best_i != 0xffffffffu)) {\n"
+           "        // Sampled choice under the same rule: a draw among the timestamps\n"
+           "        // (and eot) when their mass wins, else among every allowed token.\n"
+           "        // The log-probability is the untempered one of the drawn token.\n"
+           "        const float inv_t = 1000.0f / float(max(p.mode >> 16u, 1u));\n"
+           "        float st_v = -INFINITY; uint st_i = 0xffffffffu; float ss_v = -INFINITY; uint ss_i = 0xffffffffu;\n"
+           "        for (uint b = 0u; b < partial_count; ++b) {\n"
+           "            const uint q = partial_count * 16u + b * 4u;\n"
+           "            uint id;\n"
+           "            id = as_type<uint>(partials[q + 1u]); if (id != 0xffffffffu) antfly_whisper_best_push(st_v, st_i, partials[q + 0u], id);\n"
+           "            id = as_type<uint>(partials[q + 3u]); if (id != 0xffffffffu) antfly_whisper_best_push(ss_v, ss_i, partials[q + 2u], id);\n"
+           "        }\n"
+           "        if (chosen) {\n"
+           "            const float lse_ts = (tsl_s <= 0.0f) ? -INFINITY : (tsl_m + log(tsl_s));\n"
+           "            float lse = lse_ts; tok = ss_i;\n"
+           "            if (eot_ok && eot_logit != -INFINITY) {\n"
+           "                const float hi = max(lse_ts, eot_logit); lse = hi + log(exp(lse_ts - hi) + exp(eot_logit - hi));\n"
+           "                if (eot_logit * inv_t + antfly_gumbel_noise(p.eot, p.reserved) >= ss_v) tok = p.eot;\n"
+           "            }\n"
+           "            lp = logits[tok] - lse;\n"
+           "        } else {\n"
+           "            tok = (ss_i != 0xffffffffu && (st_i == 0xffffffffu || ss_v > st_v)) ? ss_i : st_i;\n"
+           "            lp = logits[tok] - ((all_s <= 0.0f) ? -INFINITY : (all_m + log(all_s)));\n"
+           "        }\n"
+           "    }\n"
            "    output[14] = as_type<float>(tok); output[15] = lp;\n"
            "    token_out[p.token_slot] = tok;\n"
            "    // Advance the timestamp grammar so the next step's window is ready\n"
@@ -29580,7 +29636,7 @@ static void antfly_metal_load_pipeline_catalog(antfly_metal_decode_runtime *runt
             NSError *tile_error = nil;
             id<MTLLibrary> tile_library = [device newLibraryWithSource:[NSString stringWithUTF8String:antfly_tile_whisper_logits_partials_msl] options:nil error:&tile_error];
             id<MTLComputePipelineState> tile_pipeline = tile_library ? antfly_metal_make_pipeline(device, tile_library, @"antfly_tile_whisper_logits_partials") : nil;
-            if (tile_pipeline != nil) *slot = tile_pipeline;
+            if (tile_pipeline != nil) { *slot = tile_pipeline; runtime->whisper_logits_partials_generated = true; }
         }
     }
 }
@@ -63046,6 +63102,8 @@ typedef struct antfly_metal_whisper_logits_params_host {
     // fields above. Bit 1: choose the token on the device, write it to the
     // token buffer slot and advance the grammar state. Bit 2: timestamps
     // on (the timestamp-mass rule applies). Bit 3: eot may be chosen.
+    // Bit 4: the choice is a draw at the temperature held in bits 16 to 31
+    // (thousandths), with `reserved` the step's noise seed.
     uint32_t mode;
     uint32_t token_slot;
     uint32_t stats_slot;
@@ -63105,7 +63163,8 @@ int antfly_metal_decode_runtime_whisper_logits_stats_device(
         const size_t block_size = 1024u;
         const size_t block_count = ((size_t)params->out_dim + block_size - 1u) / block_size;
         if (block_count == 0 || block_count > UINT32_MAX) return -4;
-        const size_t partial_bytes = block_count * 16u * sizeof(float);
+        // Sixteen floats a block, then four a block for a sampled choice.
+        const size_t partial_bytes = block_count * 20u * sizeof(float);
         if (runtime->whisper_stats_partials_buffer == nil || runtime->whisper_stats_partials_capacity < partial_bytes) {
             id<MTLBuffer> partials = antfly_observe_metal_buffer([runtime->device newBufferWithLength:partial_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
             if (partials == nil) return -5;
@@ -63118,6 +63177,9 @@ int antfly_metal_decode_runtime_whisper_logits_stats_device(
             runtime->whisper_stats_buffer = stats;
         }
         if (params->stats_slot >= ANTFLY_METAL_WHISPER_STATS_SLOTS) return -3;
+        // A sampled choice needs the device choice, a temperature, and the
+        // partials kernel that writes the sampled candidates.
+        if ((params->mode & 16u) != 0u && ((params->mode & 2u) == 0u || (params->mode >> 16u) == 0u || runtime->whisper_logits_partials_generated)) return -3;
         if (antfly_metal_decode_runtime_ensure_whisper_grammar_buffer(runtime) != 0) return -5;
         if (antfly_metal_decode_runtime_ensure_whisper_token_buffer(runtime, (size_t)params->token_slot + 1u) != 0) return -5;
         id<MTLBuffer> suppress_buffer = runtime->whisper_stats_buffer;
@@ -63150,7 +63212,7 @@ int antfly_metal_decode_runtime_whisper_logits_stats_device(
         antfly_metal_set_compute_pipeline(encoder, (runtime->whisper_logits_partials_pipeline));
         antfly_metal_bind_three_buffers(encoder, logits_buffer, logits_offset, suppress_buffer, 0, runtime->whisper_stats_partials_buffer, 0, params, sizeof(*params));
         [encoder setBuffer:runtime->whisper_grammar_buffer offset:0 atIndex:4];
-        [encoder setThreadgroupMemoryLength:14u * 256u * sizeof(float) atIndex:0];
+        [encoder setThreadgroupMemoryLength:18u * 256u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(block_count, 1, 1), MTLSizeMake(256u, 1, 1));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
         antfly_metal_set_compute_pipeline(encoder, (runtime->whisper_logits_reduce_pipeline));

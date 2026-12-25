@@ -2832,6 +2832,48 @@ fn checkPlannedDecodeSteps(cb: ComputeBackend, reference: ComputeBackend) !void 
     std.debug.print("whisper plan: {d} segments, {d} nodes, {d} eager calls, {d} guided over {d} steps\n", .{ plan.stats.segments, plan.stats.nodes, plan.stats.eager_calls, plan.stats.guided_forwards, steps.len });
 }
 
+test "a rewound decode cache decodes another continuation as a fresh cache does" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkRewoundDecodeCache);
+}
+
+test "a rewound decode cache on Metal decodes another continuation as a fresh cache does" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(@import("../execution/testing/incremental_encoder_decoder.zig").populate, checkRewoundDecodeCache);
+}
+
+/// A retry keeps a window's decoder and decodes again from the last prompt
+/// token: the kept rows stay, the rows past them are overwritten.
+fn checkRewoundDecodeCache(cb: ComputeBackend, reference: ComputeBackend) !void {
+    _ = reference;
+    const a = std.testing.allocator;
+    const fixture = @import("../execution/testing/incremental_encoder_decoder.zig");
+    const config = fixture.config;
+    const encoder = [_]f32{ 0.2, 0.5, -0.1, 0.4, 0.3, -0.2, 0.7, 0.1 };
+    var fresh = try fixture.referenceCache(&cb, a, config, &encoder, 2);
+    defer fresh.deinit(&cb);
+    var reused = try fixture.referenceCache(&cb, a, config, &encoder, 2);
+    defer reused.deinit(&cb);
+    try std.testing.expect(reused.preallocated());
+    // A first attempt: the prompt {0, 1} and three tokens of its own.
+    for ([_][]const i64{ &.{ 0, 1 }, &.{2}, &.{3}, &.{2} }) |tokens| a.free(try decoderStepCachedLogits(&cb, a, config, tokens, &reused));
+    try std.testing.expectEqual(@as(usize, 5), reused.positions);
+    // The retry keeps the prompt's first row and decodes its last token
+    // again, then a different continuation.
+    reused.positions = 1;
+    const fresh_steps = [_][]const i64{ &.{ 0, 1 }, &.{3}, &.{0}, &.{1} };
+    const reused_steps = [_][]const i64{ &.{1}, &.{3}, &.{0}, &.{1} };
+    for (fresh_steps, reused_steps) |fresh_tokens, reused_tokens| {
+        const want = try decoderStepCachedLogits(&cb, a, config, fresh_tokens, &fresh);
+        defer a.free(want);
+        const got = try decoderStepCachedLogits(&cb, a, config, reused_tokens, &reused);
+        defer a.free(got);
+        try std.testing.expectEqual(want.len, got.len);
+        for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-4);
+    }
+    try std.testing.expectEqual(fresh.positions, reused.positions);
+}
+
 test "incremental canonical cache geometry bounds full encoder constructor and rejects overflow" {
     const config: Config = .{ .d_model = 64, .decoder_layers = 2, .decoder_attention_heads = 2, .decoder_ffn_dim = 128, .max_target_positions = 8, .vocab_size = 4 };
     const geometry = try CacheGeometry.init(config, 1024);

@@ -55053,6 +55053,64 @@ test "Metal model raw16 embedding cache separates F16 BF16 and revisions" {
     try Check.run(false, &provider, std.mem.sliceAsBytes(&words), .{ .value = value, .revision = 1 }, 2.0);
 }
 
+test "metal logits statistics draw the sampled choice the host mirror draws" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const timestamps = @import("../pipelines/whisper_timestamps.zig");
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    try std.testing.expect(setWhisperPipelinedFrames(&provider, true));
+    defer _ = setWhisperPipelinedFrames(&provider, false);
+    // Three blocks of the partials kernel: text below 2,400, eot 2,399,
+    // timestamps above; a near-flat row so the draw is spread widely.
+    const vocab = 2500;
+    var prng = std.Random.DefaultPrng.init(0x5a3d);
+    const random = prng.random();
+    var values: [vocab]f32 = undefined;
+    for (&values) |*value| value.* = random.float(f32) * 4 - 2;
+    var logits = try testDeviceTensorFromSlice(runtime, &values, &.{ 1, vocab });
+    defer logits.deinit();
+    const suppress = [_]i32{ 7, 1200 };
+    var agree: usize = 0;
+    var distinct = std.AutoHashMap(u32, void).init(std.testing.allocator);
+    defer distinct.deinit();
+    const trials = 48;
+    for (0..trials) |trial| {
+        // Every third trial lets the timestamp mass win, so the draw is
+        // among the timestamps and eot.
+        const heavy = trial % 3 == 2;
+        const ts_begin: u32 = if (heavy) 40 else 2400;
+        var mode = ops.whisper_logits_mode_choose | ops.whisper_logits_mode_timestamps | ops.whisper_logits_mode_eot_allowed | ops.whisperLogitsSampleMode(if (trial % 2 == 0) 0.6 else 1.0).?;
+        if (trial % 4 == 1) mode &= ~ops.whisper_logits_mode_eot_allowed;
+        const params = WhisperLogitsParams{ .out_dim = vocab, .suppress_count = suppress.len, .ts_begin = ts_begin, .text_allowed = 1, .ts_min = ts_begin, .ts_max = vocab, .eot = if (heavy) 39 else 2399, .probe_id = vocab, .mode = mode, .token_slot = 0, .stats_slot = 0, .reserved = timestamps.sampleSeed(3, trial) };
+        try beginFrame(runtime);
+        try std.testing.expect(try whisperLogitsStatsEncode(&provider, logits, &params, &suppress));
+        try submitFrame(runtime);
+        try waitFrame(runtime);
+        var stats: [16]f32 = undefined;
+        try std.testing.expect(whisperLogitsStatsRead(&provider, 0, &stats));
+        const token: u32 = @bitCast(stats[14]);
+        const host_params: ops.WhisperLogitsParams = @as(*const ops.WhisperLogitsParams, @ptrCast(&params)).*;
+        const expected = timestamps.sampleFromLogits(&values, host_params, &suppress).?;
+        try std.testing.expect(token < vocab and token != 7 and token != 1200);
+        if (heavy) try std.testing.expect(token >= 39);
+        try distinct.put(token, {});
+        // The device's log and the host's differ in the last bits, so a
+        // near tie between two perturbed values may resolve either way.
+        if (token == expected.token) {
+            agree += 1;
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected.logprob)), stats[15], 2e-3);
+        }
+    }
+    try std.testing.expect(agree >= trials - 2);
+    try std.testing.expect(distinct.count() >= trials / 2);
+    // Sampling without the device choice, or at no temperature, is declined.
+    const bad = WhisperLogitsParams{ .out_dim = vocab, .suppress_count = 0, .ts_begin = vocab, .text_allowed = 1, .ts_min = vocab, .ts_max = vocab, .eot = vocab, .probe_id = vocab, .mode = ops.whisper_logits_mode_sample | ops.whisper_logits_mode_choose };
+    try beginFrame(runtime);
+    try std.testing.expect(!try whisperLogitsStatsEncode(&provider, logits, &bad, &.{}));
+    try cancelFrame(runtime);
+}
+
 test "metal native device token lookup reads a 16-bit model table without an F32 copy" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();

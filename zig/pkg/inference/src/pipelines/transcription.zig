@@ -492,16 +492,33 @@ pub const TranscriptionPipeline = struct {
         const temperatures = [_]f32{ 0.0, 0.2, 0.4, 0.6, 0.8, 1.0 };
         var chosen: ?Attempt = null;
         defer if (chosen) |*attempt| attempt.deinit(allocator);
+        // One decoder serves every attempt at this window: a retry rewinds
+        // it to the end of the prompt instead of preparing another.
+        var window_decoder: WindowDecoder = .{};
+        defer window_decoder.deinit(allocator, &timing);
         for (temperatures, 0..) |temperature, attempt_index| {
             if (attempt_index > 0 and (!self.config.temperature_fallback or self.output_token_budget.remaining == 0)) break;
             observation.beginAttempt();
-            var attempt = try self.decodeAttempt(&owned_input, !self.config.temperature_fallback or attempt_index + 1 == temperatures.len, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, &device_waiter);
+            var attempt = try self.decodeAttempt(&window_decoder, &owned_input, !self.config.temperature_fallback or attempt_index + 1 == temperatures.len, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, &device_waiter);
             observation.completeAttempt();
             errdefer attempt.deinit(allocator);
+            // Diagnostic: treat each window's first N attempts as failing the
+            // guards, to exercise and time the retries on any recording.
             const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
-                attempt.avg_logprob < self.config.logprob_threshold;
+                attempt.avg_logprob < self.config.logprob_threshold or
+                attempt_index < (platform.env.getenvUsize("ANTFLY_WHISPER_FORCE_FALLBACK") orelse 0);
             replaceChosenAttempt(allocator, &chosen, attempt);
             if (!needs_fallback) break;
+        }
+        window_decoder.deinit(allocator, &timing);
+        if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_WINDOWS")) {
+            const tokens = chosen.?.generated.items;
+            std.debug.print("whisper_window: samples={d} context_s={d} prefix={d} tokens={d} temperature={d:.1} termination={s} tail=", .{ samples.len, context_seconds, prompt_prefix.len, tokens.len, chosen.?.temperature, @tagName(chosen.?.termination) });
+            const rules = self.timestampRules();
+            for (tokens[tokens.len -| 8..]) |token| {
+                if (rules.isTimestamp(token)) std.debug.print("<{d}ms> ", .{@as(i64, token - rules.timestamp_begin) * 20}) else std.debug.print("{d} ", .{token});
+            }
+            std.debug.print("\n", .{});
         }
         var result = try self.finishWindow(&chosen.?, windowDurationMs(samples.len, sample_rate, context_seconds), timing, self.output_token_budget.consumed - consumed_before);
         observation.accept(&result);
@@ -620,6 +637,40 @@ pub const TranscriptionPipeline = struct {
         chosen.* = next;
     }
 
+    /// The decoder one window's attempts share, with the prompt its cache
+    /// holds. Every attempt at a window decodes the same prompt, and the
+    /// language a prompt slot detects is an argmax, so a retry keeps the
+    /// cross-attention cache, the prepared weights and the prompt rows, and
+    /// decodes from the last prompt token. A decoder per attempt left each
+    /// one's prepared weight slots occupied until the window ended, and a
+    /// window that retried ran out of them.
+    const WindowDecoder = struct {
+        decoder: ?decoder_stage.Decoder = null,
+        prompt: std.ArrayListUnmanaged(i64) = .empty,
+        detected_language: ?[]const u8 = null,
+
+        fn deinit(self: *WindowDecoder, allocator: std.mem.Allocator, timing: *Timing) void {
+            if (self.decoder) |*decoder| {
+                const teardown_started = platform.time.monotonicNs();
+                decoder.deinit();
+                timing.setup_ns += platform.time.monotonicNs() -| teardown_started;
+            }
+            self.decoder = null;
+            self.prompt.deinit(allocator);
+            self.prompt = .empty;
+        }
+
+        /// The rows a retry keeps: all of the prompt but its last token,
+        /// whose step yields the first free token again. Null when this
+        /// decoder cannot rewind or holds no completed prompt.
+        fn rewind(self: *WindowDecoder, prompt_end: usize) ?usize {
+            const decoder = if (self.decoder) |*value| value else return null;
+            if (self.prompt.items.len != prompt_end or prompt_end < 2) return null;
+            const native = decoder.nativeDecoder() orelse return null;
+            return if (native.rewind(prompt_end - 1)) prompt_end - 1 else null;
+        }
+    };
+
     fn prepareDecoder(
         self: *TranscriptionPipeline,
         encoder: *const stage_runtime.EncoderOutputs,
@@ -662,6 +713,7 @@ pub const TranscriptionPipeline = struct {
 
     fn decodeAttempt(
         self: *TranscriptionPipeline,
+        window_decoder: *WindowDecoder,
         input: *RootInput.OwnedIncrementalInput,
         final_attempt: bool,
         enc_seq_len: usize,
@@ -714,14 +766,20 @@ pub const TranscriptionPipeline = struct {
         // exact same operation as later iterations. Dynamic slots stay pending.
         whisper_prompt.appendKnownForced(dec_ids, &dec_len, forced, &forced_index, offset);
         const initial_query_rows: ?usize = if (dec_len < max_len and !(dec_len >= prompt_end and self.output_token_budget.remaining == 0)) dec_len else null;
-        const setup_started = platform.time.monotonicNs();
-        var decoder_runtime = try self.prepareDecoder(&input.encoder, if (input.source) |*source| source else null, enc_seq_len, enc_mask, initial_query_rows, waiter);
-        timing.setup_ns += platform.time.monotonicNs() -| setup_started;
-        defer {
-            const teardown_started = platform.time.monotonicNs();
-            decoder_runtime.deinit();
-            timing.setup_ns += platform.time.monotonicNs() -| teardown_started;
+        var decoder_position: usize = 0;
+        if (window_decoder.rewind(prompt_end)) |kept| {
+            @memcpy(dec_ids[0..prompt_end], window_decoder.prompt.items);
+            dec_len = prompt_end;
+            forced_index = forced.len;
+            detected_language = window_decoder.detected_language;
+            decoder_position = kept;
+        } else {
+            window_decoder.deinit(allocator, timing);
+            const setup_started = platform.time.monotonicNs();
+            window_decoder.decoder = try self.prepareDecoder(&input.encoder, if (input.source) |*source| source else null, enc_seq_len, enc_mask, initial_query_rows, waiter);
+            timing.setup_ns += platform.time.monotonicNs() -| setup_started;
         }
+        const decoder_runtime = &window_decoder.decoder.?;
         if (self.memory_trace_model_key) |key| {
             const held: @import("../runtime/tier/memory.zig").AdmissionAmounts =
                 if (decoder_runtime.nativeDecoder()) |native| native.admittedRunAmounts() catch .{} else .{};
@@ -734,7 +792,13 @@ pub const TranscriptionPipeline = struct {
         const rules_active = self.config.timestamps and rules.timestamp_begin >= 0 and
             @as(usize, @intCast(rules.timestamp_begin)) < self.config.vocab_size;
 
-        var decoder_position: usize = 0;
+        // A sampled attempt draws on the device past its first free token,
+        // so it keeps the device statistics and the pipelined loop; the
+        // first free token is drawn on the host from the prompt's logits,
+        // which also carry the no-speech probe.
+        const sample_mode: ?u32 = if (temperature > 0) ops.whisperLogitsSampleMode(temperature) else null;
+
+        var first_step = true;
         var completed = false;
         var pipelined_offered = false;
         var termination: Termination = .context_limit;
@@ -755,7 +819,8 @@ pub const TranscriptionPipeline = struct {
                 generated_position == offset + 1;
 
             var stats_request: ?whisper_arch.StatsRequest = null;
-            if (decoder_runtime.nativeDecoder() != null and temperature == 0 and !dynamic_language_slot) {
+            const device_sampled = sample_mode != null and generated_position > prompt_end;
+            if (decoder_runtime.nativeDecoder() != null and (temperature == 0 or device_sampled) and !dynamic_language_slot) {
                 const free_text = generated_position >= prompt_end;
                 suppress_scratch.clearRetainingCapacity();
                 if (free_text) {
@@ -781,12 +846,20 @@ pub const TranscriptionPipeline = struct {
                     },
                     .suppress = suppress_scratch.items,
                 };
+                if (device_sampled) {
+                    var mode = ops.whisper_logits_mode_choose | sample_mode.?;
+                    if (rules_active) mode |= ops.whisper_logits_mode_timestamps;
+                    if (self.config.eos_token_id >= 0 and std.mem.indexOfScalar(i32, suppress_scratch.items, self.config.eos_token_id) == null) mode |= ops.whisper_logits_mode_eot_allowed;
+                    stats_request.?.params.mode = mode;
+                    stats_request.?.params.reserved = whisper_timestamps.sampleSeed(seed, generated_position);
+                }
             }
             // The initial prompt can already include every forced token. Its
             // forward pass fills KV and predicts the first free token together.
             const prefill_step = decoder_position == 0 or generated_position < prompt_end;
             var decoder_row = try decoder_runtime.step(dec_ids[0..dec_len], decoder_position, stats_request, self.batch_dispatch);
-            if (final_attempt and decoder_position == 0) input.retireAfterPrefill(&decoder_runtime);
+            if (final_attempt and first_step) input.retireAfterPrefill(decoder_runtime);
+            first_step = false;
             decoder_position = dec_len;
             defer decoder_row.deinit();
             const step_stats = decoder_row.stats;
@@ -800,7 +873,11 @@ pub const TranscriptionPipeline = struct {
 
             var best_token: i32 = undefined;
             if (step_stats) |*stats| {
-                if (generated_position >= prompt_end) {
+                if (device_sampled) {
+                    // The device drew the token; the statistics carry it.
+                    best_token = @intCast(whisper_timestamps.statsId(stats, whisper_timestamps.stats_choice_token) orelse 0);
+                    logprob_sum += stats[whisper_timestamps.stats_choice_logprob];
+                } else if (generated_position >= prompt_end) {
                     if (generated_position == prompt_end) no_speech_prob = whisper_timestamps.statsProbeProbability(stats);
                     const eot: u32 = if (self.config.eos_token_id >= 0) @intCast(self.config.eos_token_id) else 0;
                     var eot_allowed = self.config.eos_token_id >= 0;
@@ -857,6 +934,10 @@ pub const TranscriptionPipeline = struct {
                 }
             }
 
+            if (generated_position == prompt_end and window_decoder.prompt.items.len == 0) {
+                try window_decoder.prompt.appendSlice(allocator, dec_ids[0..prompt_end]);
+                window_decoder.detected_language = detected_language;
+            }
             dec_ids[dec_len] = best_token;
             dec_len += 1;
             if (generated_position >= prompt_end) try generated.append(allocator, best_token);
@@ -872,9 +953,9 @@ pub const TranscriptionPipeline = struct {
             // back as logits) and is offered once: anything the backend
             // declines leaves the loop on the synchronous path.
             if (decoder_runtime.nativeDecoder()) |decoder| {
-                if (temperature == 0 and step_stats != null and generated_position >= prompt_end and !pipelined_offered and dec_len < max_len and self.output_token_budget.remaining != 0) {
+                if ((temperature == 0 or device_sampled) and step_stats != null and generated_position >= prompt_end and !pipelined_offered and dec_len < max_len and self.output_token_budget.remaining != 0) {
                     pipelined_offered = true;
-                    switch (try self.decodePipelined(decoder, dec_ids, &dec_len, &generated, &suppress_scratch, rules, rules_active, &logprob_sum, timing)) {
+                    switch (try self.decodePipelined(decoder, dec_ids, &dec_len, &generated, &suppress_scratch, rules, rules_active, &logprob_sum, timing, if (device_sampled) .{ .mode = sample_mode.?, .attempt = seed } else null)) {
                         .declined => {},
                         .eos => {
                             termination = .eos;
@@ -929,6 +1010,7 @@ pub const TranscriptionPipeline = struct {
         rules_active: bool,
         logprob_sum: *f64,
         timing: *Timing,
+        sampled: ?PipelinedSampling,
     ) !PipelinedTermination {
         const allocator = self.allocator;
         const max_len = try self.output_token_budget.decodeEnd(dec_len.*, self.config.max_length);
@@ -950,7 +1032,8 @@ pub const TranscriptionPipeline = struct {
         var mode: u32 = ops.whisper_logits_mode_device_window | ops.whisper_logits_mode_choose;
         if (rules_active) mode |= ops.whisper_logits_mode_timestamps;
         if (eot_allowed) mode |= ops.whisper_logits_mode_eot_allowed;
-        const params = ops.WhisperLogitsParams{
+        if (sampled) |sampling| mode |= sampling.mode;
+        var params = ops.WhisperLogitsParams{
             .out_dim = @intCast(vocab),
             .suppress_count = @intCast(suppress_scratch.items.len),
             .ts_begin = if (rules_active) @intCast(rules.timestamp_begin) else @intCast(vocab),
@@ -964,6 +1047,8 @@ pub const TranscriptionPipeline = struct {
 
         // The first in-flight step embeds the token the host just chose.
         var step_started = platform.time.monotonicNs();
+        // Each step draws with its own seed, named by the position it fills.
+        if (sampled) |sampling| params.reserved = whisper_timestamps.sampleSeed(sampling.attempt, dec_len.*);
         if (!try stage.encodePrefix(dec_ids[0..dec_len.*], params, suppress_scratch.items)) return .declined;
         try stage.submit();
         var steps: usize = 0;
@@ -974,6 +1059,7 @@ pub const TranscriptionPipeline = struct {
             if (self.execution_control) |control| try control.update(.executing, @intCast(position), @intCast(self.config.max_length));
             // Encode the next step while this one runs; it reads the token
             // this step's choice kernel writes to `slot`.
+            if (sampled) |sampling| params.reserved = whisper_timestamps.sampleSeed(sampling.attempt, position + 1);
             const lookahead = if (position + 1 < max_len)
                 try stage.encodeLookahead(params, suppress_scratch.items)
             else
@@ -1006,6 +1092,10 @@ pub const TranscriptionPipeline = struct {
             try stage.submitLookahead();
         }
     }
+
+    /// A sampled attempt's draw inside the pipelined loop: the mode bits
+    /// of `ops.whisperLogitsSampleMode` and the attempt its seeds derive from.
+    const PipelinedSampling = struct { mode: u32, attempt: u64 };
 
     pub fn deinit(_: *TranscriptionPipeline) void {
         // Sessions and tokenizer are borrowed — caller manages their lifetime.
@@ -1157,7 +1247,7 @@ test "exhausted transcription fails before touching model resources" {
     try std.testing.expectError(error.InferenceOutputTokensExceeded, pipeline.transcribePcmConditioned(&.{0.1}, 16000, &.{}));
 }
 
-fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expected: ?PipelinedTermination, remaining: ?usize) !void {
+fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expected: ?PipelinedTermination, remaining: ?usize, sampled: ?TranscriptionPipeline.PipelinedSampling) !void {
     if (comptime !build_options.enable_native) return error.SkipZigTest;
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
@@ -1167,6 +1257,8 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
         fail_on_encode: usize,
         choice_token: i32,
         encodes: usize = 0,
+        modes: [4]u32 = @splat(0),
+        seeds: [4]u32 = @splat(0),
         submits: usize = 0,
         waits: usize = 0,
         active: bool = false,
@@ -1218,8 +1310,12 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
         fn deviceEmbedding(raw: *anyopaque, weight: ops.CT, _: usize, width: usize) !?ops.CT {
             return try get(raw).compute.computeBackend().embeddingLookup(weight, &.{1}, 1, width);
         }
-        fn encode(raw: *anyopaque, logits: ops.CT, _: *const ops.WhisperLogitsParams, _: []const i32) !bool {
+        fn encode(raw: *anyopaque, logits: ops.CT, params: *const ops.WhisperLogitsParams, _: []const i32) !bool {
             const self = get(raw);
+            if (self.encodes < self.modes.len) {
+                self.modes[self.encodes] = params.mode;
+                self.seeds[self.encodes] = params.reserved;
+            }
             // Numerical Native projection really completed before this callback;
             // frame callbacks only bound its asynchronous lifecycle for the test.
             const values = try self.compute.computeBackend().toFloat32(logits, std.testing.allocator);
@@ -1273,8 +1369,20 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
     var logprob: f64 = 0;
     var timing = Timing{};
     if (expected) |reason| {
-        const actual = try task.decodePipelined(&decoder, &tokens, &length, &generated, &suppressed, .{ .timestamp_begin = 4, .eot = 3, .no_timestamps = 4 }, false, &logprob, &timing);
+        const actual = try task.decodePipelined(&decoder, &tokens, &length, &generated, &suppressed, .{ .timestamp_begin = 4, .eot = 3, .no_timestamps = 4 }, false, &logprob, &timing, sampled);
         try std.testing.expectEqual(reason, actual);
+        // A sampled loop asks every step for a draw at its temperature
+        // under a seed of its own; a greedy loop asks for none.
+        for (probe.modes[0..@min(probe.encodes, probe.modes.len)], probe.seeds[0..@min(probe.encodes, probe.seeds.len)], 0..) |mode, step_seed, step| {
+            if (sampled) |sampling| {
+                try std.testing.expectEqual(sampling.mode, mode & (ops.whisper_logits_mode_sample | 0xffff_0000));
+                try std.testing.expect(mode & ops.whisper_logits_mode_choose != 0);
+                try std.testing.expectEqual(whisper_timestamps.sampleSeed(sampling.attempt, 2 + step), step_seed);
+            } else {
+                try std.testing.expectEqual(@as(u32, 0), mode & ops.whisper_logits_mode_sample);
+                try std.testing.expectEqual(@as(u32, 0), step_seed);
+            }
+        }
         try std.testing.expect(!probe.active and !probe.submitted);
         try std.testing.expectEqual(probe.submits, probe.waits);
         if (reason == .eos) {
@@ -1294,7 +1402,7 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
         }
         return;
     }
-    try std.testing.expectError(error.UnsupportedOperation, task.decodePipelined(&decoder, &tokens, &length, &generated, &suppressed, .{ .timestamp_begin = 4, .eot = 3, .no_timestamps = 4 }, false, &logprob, &timing));
+    try std.testing.expectError(error.UnsupportedOperation, task.decodePipelined(&decoder, &tokens, &length, &generated, &suppressed, .{ .timestamp_begin = 4, .eot = 3, .no_timestamps = 4 }, false, &logprob, &timing, sampled));
     try std.testing.expectEqual(fail_on_encode, probe.encodes);
     try std.testing.expect(!probe.active and !probe.submitted);
     try std.testing.expectEqual(@as(usize, 0), generated.items.len);
@@ -1306,10 +1414,10 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
 }
 
 test "transcription initial pipeline error cannot decline after actual decoder projection" {
-    try checkTranscriptionPendingFault(1, 1, null, null);
+    try checkTranscriptionPendingFault(1, 1, null, null, null);
 }
 test "transcription lookahead error cannot publish after actual decoder projection" {
-    try checkTranscriptionPendingFault(2, 1, null, null);
+    try checkTranscriptionPendingFault(2, 1, null, null, null);
 }
 
 test "transcription selected fallback cannot inherit previous attempt EOS termination" {
@@ -1334,13 +1442,19 @@ test "transcription selected fallback cannot inherit previous attempt EOS termin
 }
 
 test "transcription actual pipelined EOT and context limit have distinct termination evidence" {
-    try checkTranscriptionPendingFault(std.math.maxInt(usize), 3, .eos, null);
-    try checkTranscriptionPendingFault(std.math.maxInt(usize), 1, .context_limit, null);
+    try checkTranscriptionPendingFault(std.math.maxInt(usize), 3, .eos, null, null);
+    try checkTranscriptionPendingFault(std.math.maxInt(usize), 1, .context_limit, null, null);
+}
+
+test "transcription sampled attempt stays pipelined with a seed for every step" {
+    const sampling = TranscriptionPipeline.PipelinedSampling{ .mode = ops.whisperLogitsSampleMode(0.4).?, .attempt = 2 };
+    try checkTranscriptionPendingFault(std.math.maxInt(usize), 1, .context_limit, null, sampling);
+    try checkTranscriptionPendingFault(std.math.maxInt(usize), 3, .eos, null, sampling);
 }
 
 test "transcription actual last output budget slot can be EOS while a partial prefix reports exhaustion" {
-    try checkTranscriptionPendingFault(std.math.maxInt(usize), 3, .eos, 1);
-    try checkTranscriptionPendingFault(std.math.maxInt(usize), 1, .output_budget, 1);
+    try checkTranscriptionPendingFault(std.math.maxInt(usize), 3, .eos, 1, null);
+    try checkTranscriptionPendingFault(std.math.maxInt(usize), 1, .output_budget, 1, null);
 }
 
 const utf8_test_tokenizer =

@@ -5803,6 +5803,20 @@ pub const WhisperNativeDecoder = struct {
         return self.cache.positions;
     }
 
+    /// Keep the first `kept` cached rows and decode again from there: the
+    /// next step's tokens start at position `kept`. A preallocated cache
+    /// holds its rows in place, so the rows past `kept` are overwritten as
+    /// they are decoded and nothing is prepared or released. False when the
+    /// cache grows by concatenation, holds fewer rows, or would be empty (an
+    /// empty cache decodes its prompt in one pass the decoder may already
+    /// have retired).
+    pub fn rewind(self: *WhisperNativeDecoder, kept: usize) bool {
+        if (kept == 0 or kept > self.cache.positions or !self.cache.preallocated()) return false;
+        self.drain();
+        self.cache.positions = kept;
+        return true;
+    }
+
     pub fn deinit(self: *WhisperNativeDecoder) void {
         var trace = whisper_arch.SetupTrace.begin();
         defer trace.mark("teardown");

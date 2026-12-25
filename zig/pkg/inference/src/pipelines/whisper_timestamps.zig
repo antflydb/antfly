@@ -347,6 +347,84 @@ pub fn hostLogitsStats(logits: []const f32, params: ops.WhisperLogitsParams, sup
     return out;
 }
 
+/// Gumbel noise for element `index` of a row under a step seed: the best of
+/// value + noise over a row is a draw from softmax(values). Mirrors
+/// `antfly_gumbel_noise` in the device kernels.
+pub fn gumbelNoise(index: u32, seed: u32) f32 {
+    var h: u32 = (index *% 0x9E3779B1) ^ seed;
+    h ^= h >> 16;
+    h *%= 0x7feb352d;
+    h ^= h >> 15;
+    h *%= 0x846ca68b;
+    h ^= h >> 16;
+    const u = (@as(f32, @floatFromInt(h >> 8)) + 0.5) * (1.0 / 16777216.0);
+    return -@log(-@log(u));
+}
+
+/// The noise seed of one sampled step: distinct for every attempt and
+/// position, and never zero (zero means "not sampled" in the params).
+pub fn sampleSeed(attempt: u64, position: usize) u32 {
+    const mixed: u64 = std.hash.Wyhash.hash(attempt, std.mem.asBytes(&@as(u64, position)));
+    const seed: u32 = @truncate(mixed ^ (mixed >> 32));
+    return if (seed == 0) 1 else seed;
+}
+
+/// Host mirror of the device's sampled choice
+/// (`ops.whisper_logits_mode_sample`): the token `applyRules` followed by a
+/// draw from softmax(logits / temperature) would pick, with the draw made
+/// by Gumbel noise from `params.reserved`, and its untempered
+/// log-probability among the tokens the rules left.
+pub fn sampleFromLogits(logits: []const f32, params: ops.WhisperLogitsParams, suppress: []const i32) ?Choice {
+    const thousandths = params.mode >> 16;
+    if ((params.mode & ops.whisper_logits_mode_sample) == 0 or thousandths == 0) return null;
+    const inv_t: f32 = 1000.0 / @as(f32, @floatFromInt(thousandths));
+    const timestamps_on = (params.mode & ops.whisper_logits_mode_timestamps) != 0;
+    const eot_allowed = (params.mode & ops.whisper_logits_mode_eot_allowed) != 0;
+    const stats = hostLogitsStats(logits, params, suppress);
+    const n = @min(logits.len, params.out_dim);
+    var text: ?u32 = null;
+    var text_v: f32 = neg_inf;
+    var ts: ?u32 = null;
+    var ts_v: f32 = neg_inf;
+    for (logits[0..n], 0..) |v, idx| {
+        const i: u32 = @intCast(idx);
+        const is_ts = i >= params.ts_begin;
+        var allowed = i == params.eot or (if (is_ts) (i >= params.ts_min and i < params.ts_max) else params.text_allowed != 0);
+        if (allowed) for (suppress) |t| {
+            if (t >= 0 and @as(u32, @intCast(t)) == i) allowed = false;
+        };
+        if (!allowed) continue;
+        const perturbed = v * inv_t + gumbelNoise(i, params.reserved);
+        if (is_ts) {
+            if (ts == null or perturbed > ts_v) {
+                ts = i;
+                ts_v = perturbed;
+            }
+        } else if (text == null or perturbed > text_v) {
+            text = i;
+            text_v = perturbed;
+        }
+    }
+    const text_id = statsId(&stats, stats_text_id);
+    if (timestamps_on and ts != null) {
+        const lse_ts = statsLogSumExp(&stats, stats_ts_max, stats_ts_sum);
+        if (text_id == null or lse_ts > stats[stats_text_value]) {
+            const eot_logit = stats[stats_eot];
+            var lse = lse_ts;
+            var token = ts.?;
+            if (eot_allowed and eot_logit != neg_inf) {
+                const hi = @max(lse_ts, eot_logit);
+                lse = hi + @log(@exp(lse_ts - hi) + @exp(eot_logit - hi));
+                if (eot_logit * inv_t + gumbelNoise(params.eot, params.reserved) >= ts_v) token = params.eot;
+            }
+            return .{ .token = token, .logprob = @as(f64, logits[token]) - @as(f64, lse) };
+        }
+    }
+    if (statsId(&stats, stats_best_id) == null) return null;
+    const token = if (ts != null and (text == null or ts_v > text_v)) ts.? else text.?;
+    return .{ .token = token, .logprob = @as(f64, logits[token]) - @as(f64, statsLogSumExp(&stats, stats_all_max, stats_all_sum)) };
+}
+
 fn pushLse(m: *f32, s: *f64, v: f32) void {
     if (v > m.*) {
         s.* = s.* * @exp(@as(f64, m.* - v)) + 1;
@@ -676,6 +754,57 @@ test "device token choice matches applyRules and argmax" {
             try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected_probe)), statsProbeProbability(&stats), 1e-4);
         }
     }
+}
+
+test "sampled choice draws from the tempered distribution the rules leave" {
+    // Four text tokens, eot, then three timestamps; token 1 is suppressed.
+    const logits = [_]f32{ 1.0, 9.0, 0.0, 2.0, -1.0, -3.0, -2.5, -4.0 };
+    const suppress = [_]i32{1};
+    var params = ops.WhisperLogitsParams{ .out_dim = 8, .suppress_count = 1, .ts_begin = 5, .text_allowed = 1, .ts_min = 5, .ts_max = 8, .eot = 4, .probe_id = 8 };
+    params.mode = ops.whisper_logits_mode_choose | ops.whisper_logits_mode_timestamps | ops.whisper_logits_mode_eot_allowed | ops.whisperLogitsSampleMode(0.8).?;
+    var expected: [8]f64 = undefined;
+    var total: f64 = 0;
+    for (logits, 0..) |v, i| {
+        expected[i] = if (i == 1) 0 else @exp(@as(f64, v) / 0.8);
+        total += expected[i];
+    }
+    var lse: f64 = 0;
+    for (logits, 0..) |v, i| {
+        if (i != 1) lse += @exp(@as(f64, v));
+    }
+    var counts: [8]usize = @splat(0);
+    const draws: usize = 20000;
+    for (0..draws) |step| {
+        params.reserved = sampleSeed(7, step);
+        const choice = sampleFromLogits(&logits, params, &suppress).?;
+        counts[choice.token] += 1;
+        try std.testing.expectApproxEqAbs(@as(f64, logits[choice.token]) - @log(lse), choice.logprob, 1e-4);
+    }
+    try std.testing.expectEqual(@as(usize, 0), counts[1]);
+    for (counts, expected) |count, weight| {
+        const p = weight / total;
+        const observed = @as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(draws));
+        // Four standard deviations of a binomial proportion, plus slack.
+        try std.testing.expect(@abs(observed - p) < 4 * @sqrt(p * (1 - p) / @as(f64, @floatFromInt(draws))) + 0.002);
+    }
+
+    // Timestamp mass over the best text logit: the draw is among the
+    // timestamps and eot only, and its log-probability is over those.
+    const heavy = [_]f32{ 0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 3.0, 3.0 };
+    params.suppress_count = 0;
+    var seen_ts = false;
+    var seen_eot = false;
+    for (0..400) |step| {
+        params.reserved = sampleSeed(9, step);
+        const choice = sampleFromLogits(&heavy, params, &.{}).?;
+        try std.testing.expect(choice.token >= 4);
+        if (choice.token == 4) seen_eot = true else seen_ts = true;
+        const forced_lse = @log(3 * @exp(@as(f64, 3.0)) + @exp(@as(f64, 1.0)));
+        try std.testing.expectApproxEqAbs(@as(f64, heavy[choice.token]) - forced_lse, choice.logprob, 1e-4);
+    }
+    try std.testing.expect(seen_ts and seen_eot);
+    try std.testing.expect(sampleSeed(0, 0) != 0 and sampleSeed(3, 5) != sampleSeed(3, 6) and sampleSeed(3, 5) != sampleSeed(4, 5));
+    try std.testing.expectEqual(@as(?u32, null), ops.whisperLogitsSampleMode(0));
 }
 
 test "rule window with timestamps disabled allows everything" {
