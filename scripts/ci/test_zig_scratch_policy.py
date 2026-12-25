@@ -2341,6 +2341,9 @@ class HybridProofPolicy(unittest.TestCase):
         for name, expected in {
             "child.json": "203fed834d55b765f3590ab0f36c530492ff7154c53495a5d3a369f5d489afb6",
             "fk.json": "4c255c5bd84120c19a63aa7ab47464bbc2cc0bdaff065536ecb29e47db9be6b8",
+            "child-enrollment.batch": "923aa798b384f8c7186517c4e3e4b9582406fe09f4ff55b0edd6fa2c49034fad",
+            "fk-ack.batch": "944e9e68188e568ae49a4cec4bedf03073c66e4c19c286bbc28b5cbba63884f9",
+            "fk-enrollment.batch": "61c2204578d4c3db48d7d8e6e58b2fb89ea922e45d46434b93d7987c012329d6",
         }.items():
             with self.subTest(name=name):
                 self.assertEqual(

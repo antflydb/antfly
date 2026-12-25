@@ -27,11 +27,30 @@ included the original root State and verify functions, metadata incarnation
 module, enrollment and retirement contracts and publication Id and Digest
 aliases. It omitted unrelated filesystem and catalog code.
 
+## Committed entry fixtures
+
+The three `.batch` files exercise the v0.3.12 metadata transition and
+Raft committed entry encodings. They contain deterministic test data.
+To reproduce them from that commit, use the enrollment and ACK arms
+of `encodeTransitionCommand` in `metadata/storage/raft_apply_store.zig`
+and `encodeCommittedEntries` in `raft/state_machine/mod.zig`. The capture
+harness isolated those arms, their tags and the length and integer
+helpers. Each batch contains one normal entry at term 1.
+
+* `child-enrollment.batch` and `fk-enrollment.batch` each start a separate
+  test history at index 1. The payload of `apply_store_root_enrollment`
+  is the exact JSON object under `enrollment` in the corresponding vector.
+* `fk-ack.batch` contains `ack_initial_fk_retirement` at index 2. Its payload
+  is the original `ack` object wrapped in the single field `signed`.
+
 Run `zig build antfly-metadata-proof-policy-test -Dstrip=true -j1` from
-`zig/` to check decoding, verification, byte-for-byte reserialization,
-changed inputs and rejection by the current hybrid verifier. The metadata
-migration test also uses the child enrollment in a current snapshot and
-standby checkpoint. After replacing the physical root and cold reopening
-the catalog, it checks the released receipt and the two enrolled hybrid
-verifiers. Keep these bytes frozen. A production replay drill additionally needs an original
-signed log entry and the matching historical enrollment and policy.
+`zig/`. The child test replays the enrollment before upgrading it, exporting
+a standby checkpoint and replacing the root. After snapshot restore and cold
+reopen, it checks the released receipt and both enrolled hybrid verifiers.
+The FK test reopens between entries, verifies the historical signature
+against the retained enrollment and checks that the ACK cannot create
+retirement work without a matching cancellation. CI pins all five files.
+
+The tests create their initial catalogs with current code. A production
+replay drill still needs an archived log and the corresponding historical
+catalog, including its activation policy and retirement work indexes.

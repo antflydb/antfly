@@ -17889,13 +17889,17 @@ families. CI checks these independently of signing and verification round
 trips. The [v0.3.12 vectors](pkg/antfly/src/metadata/testdata/v0.3.12/README.md)
 capture initial-child and initial-FK signatures and store-root enrollments
 from the release's deterministic signing tests. The metadata migration
-test imports the released child enrollment, promotes it to ML-DSA-87,
+test replays the released child enrollment through committed apply,
+promotes it to ML-DSA-87,
 transfers it through a standby checkpoint and replaces the physical
 root. After snapshot restore and cold reopen, it checks the original
 receipt against its retained identity. It also verifies hybrid receipts
-for both roots and rejects swapped keys. These are current snapshots
-built from released test inputs. Historical archive qualification still
-needs original signed log entries and their matching enrollment state.
+for both roots and rejects swapped keys. A second test replays the FK
+enrollment and ACK with a cold reopen between batches. It verifies the
+historical signature and checks that a missing cancellation leaves both
+retirement indexes empty. These tests use v0.3.12 encoders with released
+test inputs and current catalogs. Historical archive qualification still
+needs a retained log and its original catalog and activation policy.
 
 Hosted initial-child receipts and managed-table rotation cutover,
 selection and cancellation use one [owner signer](pkg/antfly/src/metadata/owner_root_attestation.zig).

@@ -5694,6 +5694,68 @@ fn expectStandbyPolicyEffect(a: std.mem.Allocator, target: *ApplyStore, effect: 
     }
 }
 
+test "store root PQ migration pins authority for a released FK receipt across committed replay and cold reopen" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const group = group_ids.main_metadata_group_id;
+    const proofs = @import("../hybrid_proof.zig");
+    const fixture = try std.json.parseFromSliceLeaky(struct {
+        enrollment: store_root_enrollment.Request,
+        ack: fk_initial_retirement_auth.SignedReceipt,
+    }, a, @embedFile("../testdata/v0.3.12/fk.json"), .{});
+    try fixture.enrollment.validate();
+    const identity = fixture.enrollment.identity;
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/fk-replay", .{tmp.sub_path});
+    const enrollment_batch = @embedFile("../testdata/v0.3.12/fk-enrollment.batch");
+    const ack_batch = @embedFile("../testdata/v0.3.12/fk-ack.batch");
+    const decoded = try replication_apply.decodeCommittedEntries(a, ack_batch);
+    try std.testing.expectEqual(@as(usize, 1), decoded.len);
+    try std.testing.expectEqual(@as(u64, 2), decoded[0].index);
+    const command = (try decodeTransitionCommand(a, decoded[0].data)).?;
+    const request = try std.json.parseFromSliceLeaky(fk_initial_retirement_wire.AckRequest, a, command.ack_initial_fk_retirement, .{});
+    try request.validate(group);
+    try std.testing.expectEqualDeep(fixture.ack, request.signed);
+    {
+        var store = try ApplyStore.init(alloc, .{ .root_dir = path });
+        defer store.deinit();
+        try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = identity.metadata_incarnation });
+        try store.applyStandaloneCommand(group, .{ .register_store = .{
+            .store_id = identity.store_id,
+            .node_id = identity.node_id,
+            .reporter_incarnation = request.signed.receipt.reporter_incarnation,
+            .replica_root_incarnation = identity.root_incarnation,
+            .replica_root_public_key = identity.public_key,
+            .role = "data",
+        } });
+        try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 1, .entries_bytes = enrollment_batch });
+        try identity.requireEnrolled(a, try store.storeRootControlJson(a, group, .{ .enrollment_status = identity }));
+    }
+    {
+        var recovered = try ApplyStore.init(alloc, .{ .root_dir = path });
+        defer recovered.deinit();
+        // This catalog never published the cancellation. Historical signature
+        // validity cannot create work, even through committed log replay.
+        try recovered.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 2, .entries_bytes = ack_batch });
+        try std.testing.expectError(error.InitialFkRetirementPublicationChanged, recovered.storeRootControlJson(a, group, .{ .ack_status = request }));
+    }
+    var reopened = try ApplyStore.init(alloc, .{ .root_dir = path });
+    defer reopened.deinit();
+    var read = try reopened.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expectEqual(@as(u64, 2), try ApplyStore.unboundAppliedIndexTxn(&read, group));
+    try std.testing.expect(try proofs.retainedRootVerifier(a, &read, group, identity, false) == null);
+    try request.signed.verifyRetainedClassical(identity.public_key);
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, request.signed.verifyEnrolled(identity.public_key, null));
+    const replica = request.signed.receipt.ticket.replica;
+    var key: [256]u8 = undefined;
+    try std.testing.expectError(error.NotFound, read.get(try fk_initial_retirement.groupKey(&key, group, replica)));
+    try std.testing.expectError(error.NotFound, read.get(try fk_initial_retirement.storeKey(&key, group, replica)));
+}
+
 test "store root PQ migration pins authority across snapshot restore and refuses downgrade" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5731,7 +5793,12 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     try legacy.validate();
     try std.testing.expectError(error.StoreRootEnrollmentChanged, source.storeRootControlJson(a, group, .{ .preflight_enrollment = legacy }));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
-    try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, legacy, .{}) });
+    // Replay the released committed bytes without passing through the current
+    // JSON, transition or consensus encoders. An ignored command must fail
+    // the enrollment check, even when apply advances its durable index.
+    const released = @embedFile("../testdata/v0.3.12/child-enrollment.batch");
+    try source.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = 1, .entries_bytes = released });
+    try identity.requireEnrolled(a, try source.storeRootControlJson(a, group, .{ .enrollment_status = identity }));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.storeRootControlJson(a, group, .{ .enrollment_status = upgrade.identity }));
     const peer_seed: [32]u8 = @splat(32);
