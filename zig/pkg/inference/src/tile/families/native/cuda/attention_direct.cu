@@ -2454,3 +2454,48 @@ extern "C" __global__ void antfly_paged_values_f16_q4_c256_f32(ANTFLY_CUDA_PAGED
 }
 
 #endif
+
+// native-program:entry antfly_gqa_attention_decode_f16_staged_group_stage1_f32
+extern "C" __global__ void __launch_bounds__(256, 3) antfly_gqa_attention_decode_f16_staged_group_stage1_f32(
+    float* partial_acc,
+    float* partial_meta,
+    const float* q,
+    const unsigned char* k,
+    const unsigned char* v,
+    const unsigned int* block_table,
+    unsigned int kv_seq_len,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int query_position_offset,
+    unsigned int kv_position_offset,
+    unsigned int sliding_window,
+    unsigned int key_row_bytes,
+    unsigned int value_row_bytes,
+    unsigned int block_count,
+    unsigned int page_size_tokens,
+    unsigned int format,
+    unsigned int value_format,
+    unsigned int physical_token_capacity,
+    const unsigned int* decode_scalars,
+    unsigned int chunk_size,
+    unsigned int chunk_count
+) {
+    if (decode_scalars) {
+        kv_seq_len = decode_scalars[2];
+        query_position_offset = decode_scalars[1];
+        kv_position_offset = decode_scalars[4];
+    }
+    if (format != 2 || value_format != 2 || blockDim.x != 256 || num_kv_heads == 0 || num_heads % num_kv_heads ||
+        blockIdx.x >= num_kv_heads || blockIdx.y >= chunk_count || !chunk_size || (key_row_bytes | value_row_bytes) % 16) return;
+    const unsigned group = num_heads / num_kv_heads;
+    __shared__ AntflyStagedGroupDecodeShared shared;
+#define ANTFLY_STAGED_GROUP_STAGE1(D, G) antfly_gqa_attention_decode_f16_staged_group_stage1_body<D, G>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, physical_token_capacity, chunk_size, chunk_count, shared)
+    if (head_dim == 256 && group == 2) ANTFLY_STAGED_GROUP_STAGE1(256, 2);
+    else if (head_dim == 256 && group == 4) ANTFLY_STAGED_GROUP_STAGE1(256, 4);
+    else if (head_dim == 256 && group == 8) ANTFLY_STAGED_GROUP_STAGE1(256, 8);
+    else if (head_dim == 512 && group == 2) ANTFLY_STAGED_GROUP_STAGE1(512, 2);
+    else if (head_dim == 512 && group == 4) ANTFLY_STAGED_GROUP_STAGE1(512, 4);
+    else if (head_dim == 512 && group == 8) ANTFLY_STAGED_GROUP_STAGE1(512, 8);
+#undef ANTFLY_STAGED_GROUP_STAGE1
+}

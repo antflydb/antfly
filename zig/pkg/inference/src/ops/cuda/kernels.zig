@@ -3052,6 +3052,11 @@ pub const KernelModule = struct {
     paged_prefill_state: enum { cold, ready, disabled } = .disabled,
     gqa_prefill_flash_e4b_smem_functions: [2]driver_mod.CUfunction = .{ null, null },
     gqa_attention_decode_f16_warp_stage1_f32: driver_mod.CUfunction = null,
+    /// The staged KV-group schedule of the same split decode: one CTA per KV
+    /// head and chunk stages each key and value tile in shared memory once
+    /// for all of that KV head's query heads.
+    gqa_attention_decode_f16_staged_group_stage1_f32: driver_mod.CUfunction = null,
+    f16_staged_group_decode_enabled: bool = false,
     f16_gqa_warp_split_enabled: bool = false,
     f16_mqa_warp_split_enabled: bool = false,
     f16_gqa16_warp_split_enabled: bool = false,
@@ -4401,6 +4406,8 @@ pub const KernelModule = struct {
         loaded.gqa_score_prework_consumer_mode = gqa_score_prework_consumer_mode;
         loaded.gliner25_attention = gliner25_attention;
         loaded.f16_gqa_warp_split_enabled = ctx.info.compute_major == 8 and ctx.info.compute_minor == 9 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_E4B_F16_WARP_SPLIT", false);
+        // `cp.async` needs SM 8.0.
+        loaded.f16_staged_group_decode_enabled = ctx.info.compute_major >= 8 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F16_STAGED_GROUP_DECODE", true);
         return loaded;
     }
 
@@ -4506,6 +4513,7 @@ pub const KernelModule = struct {
             self.gqa_prefill_flash_e4b_smem_functions = .{ null, null };
             self.f16_gqa_warp_split_enabled = false;
             self.f16_mqa_warp_split_enabled = false;
+            self.f16_staged_group_decode_enabled = false;
             self.f16_warp_split_used = false;
             self.gliner25_attention = @splat(null);
         }
@@ -12403,6 +12411,21 @@ pub const KernelModule = struct {
             (head_dim == 256 or head_dim == 512) and format == 2 and value_format == 2;
     }
 
+    /// Whether a selected F16 warp split decode runs the staged KV-group
+    /// schedule: two, four or eight query heads to a KV head of width 256 or
+    /// 512, with at least 16 CTAs (a CTA per KV head and chunk). Fewer CTAs
+    /// leave the device idle and the per-head schedule's grid is wider. The
+    /// partials and stage two are the same.
+    pub fn f16StagedGroupDecodeSelected(self: *const KernelModule, num_heads: usize, num_kv_heads: usize, head_dim: usize, chunk_count: usize) bool {
+        if (!self.f16_staged_group_decode_enabled or self.gqa_attention_decode_f16_staged_group_stage1_f32 == null) return false;
+        if (num_kv_heads == 0 or num_heads % num_kv_heads != 0 or (head_dim != 256 and head_dim != 512)) return false;
+        if (num_kv_heads * chunk_count < staged_group_decode_min_ctas) return false;
+        const group = num_heads / num_kv_heads;
+        return group == 2 or group == 4 or group == 8;
+    }
+
+    pub const staged_group_decode_min_ctas: usize = 16;
+
     pub fn turbo3SplitDecodeEligible(self: *const KernelModule, num_kv_heads: usize, head_dim: usize, key_row_bytes: usize, base_key_row_bytes: ?usize) bool {
         return self.gqa_attention_decode_turbo3_split_stage1_f32 != null and
             self.gqa_attention_decode_turboquant_split_stage2_f32 != null and
@@ -12439,7 +12462,13 @@ pub const KernelModule = struct {
         chunk_count: usize,
     ) driver_mod.Error!bool {
         const warp_f16 = self.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, format, value_format);
-        const stage1 = if (warp_f16)
+        // The staged schedule copies 16-byte pieces of the rows and reads the
+        // query as F32 vectors.
+        const staged_group = warp_f16 and self.f16StagedGroupDecodeSelected(num_heads, num_kv_heads, head_dim, chunk_count) and
+            q.ptr % 16 == 0 and k.ptr % 16 == 0 and v.ptr % 16 == 0 and key_row_bytes % 16 == 0 and value_row_bytes % 16 == 0;
+        const stage1 = if (staged_group)
+            self.gqa_attention_decode_f16_staged_group_stage1_f32.?
+        else if (warp_f16)
             self.gqa_attention_decode_f16_warp_stage1_f32.?
         else if (format == 1)
             self.gqa_attention_decode_turbo3_split_stage1_f32 orelse return false
@@ -12488,10 +12517,10 @@ pub const KernelModule = struct {
             .chunk_count = try toU32(chunk_count),
         };
         var stage1_params = launch_abi.fieldsFor("TQ_SPLIT_STAGE1", &stage1_arguments);
-        try launch2d(stage1, ctx, num_heads, chunk_count, if (warp_f16 or head_dim <= 256) 256 else 512, &stage1_params);
+        try launch2d(stage1, ctx, if (staged_group) num_kv_heads else num_heads, chunk_count, if (warp_f16 or head_dim <= 256) 256 else 512, &stage1_params);
         if (warp_f16 and !self.f16_warp_split_used) {
             self.f16_warp_split_used = true;
-            std.log.info("cuda_f16_warp_split: status=active query_heads={d} kv_heads={d} head_dim={d}", .{ num_heads, num_kv_heads, head_dim });
+            std.log.info("cuda_f16_warp_split: status=active query_heads={d} kv_heads={d} head_dim={d} schedule={s}", .{ num_heads, num_kv_heads, head_dim, if (staged_group) "staged-group" else "warp" });
         }
 
         var dst_ptr = dst.ptr;
@@ -26492,6 +26521,32 @@ test "F16 warp split decode admits only independently enabled head groups" {
     module.gqa_attention_decode_turboquant_split_stage2_f32 = @ptrFromInt(1);
     module.gqa_attention_decode_f16_warp_stage1_f32 = null;
     try std.testing.expect(!module.f16WarpSplitSelected(8, 2, 256, 2, 2));
+}
+
+test "the staged KV-group F16 split decode takes two, four or eight query heads to a KV head on a wide enough grid" {
+    var module: KernelModule = undefined;
+    module.f16_staged_group_decode_enabled = true;
+    module.gqa_attention_decode_f16_staged_group_stage1_f32 = @ptrFromInt(1);
+    // A4B's sliding and global layers, E2B's, E4B's.
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(16, 8, 256, 16));
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(16, 2, 512, 128));
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(8, 1, 512, 128));
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(8, 2, 256, 8));
+    try std.testing.expect(module.f16StagedGroupDecodeSelected(8, 2, 512, 32));
+    // E2B's windowed layer and a short E2B request: eight CTAs keep the
+    // per-head grid of 64.
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 1, 256, 8));
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 1, 512, 8));
+    // Sixteen heads to one, one to one, and other widths keep the warp schedule.
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(16, 1, 512, 128));
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 8, 256, 128));
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 2, 128, 128));
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(8, 0, 256, 128));
+    module.f16_staged_group_decode_enabled = false;
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(16, 2, 512, 128));
+    module.f16_staged_group_decode_enabled = true;
+    module.gqa_attention_decode_f16_staged_group_stage1_f32 = null;
+    try std.testing.expect(!module.f16StagedGroupDecodeSelected(16, 2, 512, 128));
 }
 
 test "CUDA GQA request preserves dense scalar and physical paged preflight contracts" {

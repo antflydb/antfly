@@ -43914,6 +43914,128 @@ test "LightOnOCR3 CUDA query gate and row views retain released backing tensors"
     for (gate_row, 0..) |x, i| try std.testing.expectEqual(values[(heads + i / dim) * dim * 2 + dim + i % dim], x);
 }
 
+test "CUDA staged KV-group F16 split decode agrees with an F64 oracle over shuffled pages at several depths" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.testing.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    if (compute.kernels.gqa_attention_decode_f16_staged_group_stage1_f32 == null or
+        compute.kernels.gqa_attention_decode_f16_warp_stage1_f32 == null or
+        compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    const saved = .{ compute.kernels.f16_gqa_warp_split_enabled, compute.kernels.f16_mqa_warp_split_enabled, compute.kernels.f16_gqa16_warp_split_enabled, compute.kernels.f16_staged_group_decode_enabled };
+    defer {
+        compute.kernels.f16_gqa_warp_split_enabled = saved[0];
+        compute.kernels.f16_mqa_warp_split_enabled = saved[1];
+        compute.kernels.f16_gqa16_warp_split_enabled = saved[2];
+        compute.kernels.f16_staged_group_decode_enabled = saved[3];
+    }
+    compute.kernels.f16_gqa_warp_split_enabled = true;
+    compute.kernels.f16_mqa_warp_split_enabled = true;
+    compute.kernels.f16_gqa16_warp_split_enabled = true;
+    // Global and sliding layers of the three head groupings (A4B, E2B and
+    // E4B geometry), keys that end inside a tile, over shuffled pages with one
+    // page left unmapped, at depths that split into 24 to 128 chunks.
+    const Case = struct { heads: usize, kv_heads: usize, dim: usize, window: usize, keys: usize };
+    for ([_]Case{
+        .{ .heads = 16, .kv_heads = 2, .dim = 512, .window = 0, .keys = 3001 },
+        .{ .heads = 16, .kv_heads = 2, .dim = 512, .window = 0, .keys = 12007 },
+        .{ .heads = 16, .kv_heads = 8, .dim = 256, .window = 1024, .keys = 3001 },
+        .{ .heads = 8, .kv_heads = 1, .dim = 512, .window = 0, .keys = 4099 },
+        .{ .heads = 8, .kv_heads = 1, .dim = 512, .window = 0, .keys = 20003 },
+        .{ .heads = 8, .kv_heads = 2, .dim = 512, .window = 0, .keys = 9001 },
+        .{ .heads = 8, .kv_heads = 2, .dim = 256, .window = 512, .keys = 1037 },
+    }) |case| {
+        const capacity = std.mem.alignForward(usize, case.keys, 16);
+        const pages = capacity / 16;
+        const row = case.kv_heads * case.dim;
+        var prng = std.Random.DefaultPrng.init(case.keys * 31 + case.dim);
+        const random = prng.random();
+        const q = try a.alloc(f32, case.heads * case.dim);
+        defer a.free(q);
+        for (q) |*x| x.* = random.floatNorm(f32) * 2.5;
+        const k = try a.alloc(f16, capacity * row);
+        defer a.free(k);
+        const v = try a.alloc(f16, capacity * row);
+        defer a.free(v);
+        for (k, v) |*x, *y| {
+            x.* = @floatCast(random.floatNorm(f32));
+            y.* = @floatCast(random.floatNorm(f32));
+        }
+        const table = try a.alloc(u32, pages);
+        defer a.free(table);
+        for (table, 0..) |*entry, i| entry.* = @intCast(i);
+        random.shuffle(u32, table);
+        const missing_page: usize = (case.keys - 1) / 16 - 3;
+        table[missing_page] = @intCast(capacity);
+        var dq = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, q.len * 4);
+        defer dq.free(&compute.ctx);
+        var dk = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, k.len * 2);
+        defer dk.free(&compute.ctx);
+        var dv = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, v.len * 2);
+        defer dv.free(&compute.ctx);
+        var dt = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, table.len * 4);
+        defer dt.free(&compute.ctx);
+        try dq.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(q));
+        try dk.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(k));
+        try dv.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(v));
+        try dt.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(table));
+        const split = @import("runtime_policy.zig").SplitAttention.select(if (case.window != 0) @min(case.keys, case.window) else case.keys, 1, true, case.window != 0).?;
+        const chunk = split.chunk_size;
+        const partitions = split.chunk_count;
+        var acc = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, case.heads * partitions * case.dim * 4);
+        defer acc.free(&compute.ctx);
+        var meta = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, case.heads * partitions * 2 * 4);
+        defer meta.free(&compute.ctx);
+        var outputs: [2][]f32 = undefined;
+        for (&outputs, [_]bool{ true, false }) |*output, grouped| {
+            compute.kernels.f16_staged_group_decode_enabled = grouped;
+            try std.testing.expectEqual(grouped, compute.kernels.f16StagedGroupDecodeSelected(case.heads, case.kv_heads, case.dim, partitions));
+            var dst = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, q.len * 4);
+            defer dst.free(&compute.ctx);
+            try std.testing.expect(try compute.kernels.launchGqaAttentionDecodeTurboquantSplitF32(&compute.ctx, dst, acc, meta, dq, dk, dv, dt, q.len, case.keys, case.heads, case.kv_heads, case.dim, case.keys - 1, 0, case.window, row * 2, row * 2, pages, 16, 2, 2, capacity, .{}, chunk, partitions));
+            output.* = try a.alloc(f32, q.len);
+            try dst.copyToHost(&compute.ctx, std.mem.sliceAsBytes(output.*));
+        }
+        defer for (outputs) |output| a.free(output);
+        const first: usize = if (case.window != 0 and case.keys > case.window) case.keys - case.window else 0;
+        const scores = try a.alloc(f64, case.keys);
+        defer a.free(scores);
+        var worst = [2]f64{ 0, 0 };
+        for (0..case.heads) |head| {
+            const kv_head = head / (case.heads / case.kv_heads);
+            var maximum: f64 = -std.math.inf(f64);
+            for (first..case.keys) |token| {
+                if (token / 16 == missing_page) continue;
+                const physical = @as(usize, table[token / 16]) * 16 + token % 16;
+                var dot: f64 = 0;
+                for (0..case.dim) |d| dot += @as(f64, q[head * case.dim + d]) * @as(f64, @floatCast(k[physical * row + kv_head * case.dim + d]));
+                scores[token] = dot / @sqrt(@as(f64, @floatFromInt(case.dim)));
+                maximum = @max(maximum, scores[token]);
+            }
+            for (0..case.dim) |d| {
+                var numerator: f64 = 0;
+                var denominator: f64 = 0;
+                for (first..case.keys) |token| {
+                    if (token / 16 == missing_page) continue;
+                    const physical = @as(usize, table[token / 16]) * 16 + token % 16;
+                    const weight = @exp(scores[token] - maximum);
+                    numerator += weight * @as(f64, @floatCast(v[physical * row + kv_head * case.dim + d]));
+                    denominator += weight;
+                }
+                const expected = numerator / denominator;
+                for (outputs, &worst) |output, *err| err.* = @max(err.*, @abs(@as(f64, output[head * case.dim + d]) - expected));
+            }
+        }
+        // Both schedules keep F32 queries, probabilities and accumulators:
+        // within 1e-5 of F64 (the per-head schedule measured under 1e-6).
+        try std.testing.expect(worst[0] < 1e-5);
+        try std.testing.expect(worst[1] < 1e-5);
+    }
+}
+
 test "CUDA eager paged attention splits an oversubscribed block table and updates every suffix" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
