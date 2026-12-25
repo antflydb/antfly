@@ -118,4 +118,12 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     request.artifact_catalog.?.binding.effect_protocol = try cache.effectProtocolFor(a, .{ .enrichments = migrating }, previous, 15);
     try std.testing.expectEqual(inventory.retained_literal_protocol, request.artifact_catalog.?.binding.effect_protocol);
     try std.testing.expectEqual(protocol.batch_retained_literal_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
+    const multi =
+        \\{"type":"document_extraction","config":{"ocr":{"content_aware":true,"preserve_from":"units_v1","compare_with":["units_v2"]}}}
+    ;
+    const parallel_refs = try catalog.serializeCatalog(a, &.{.{ .name = "literal", .kind = .asset, .source_field = "pdf", .producer_json = multi }});
+    defer a.free(parallel_refs);
+    request.artifact_catalog.?.binding.effect_protocol = try cache.effectProtocolFor(a, .{ .enrichments = parallel_refs }, previous, 15);
+    try std.testing.expectEqual(inventory.multi_literal_protocol, request.artifact_catalog.?.binding.effect_protocol);
+    try std.testing.expectEqual(protocol.batch_multi_literal_protocol_version, runtime.DataServer.requiredRaftBatchProtocolVersion(request));
 }
