@@ -7868,9 +7868,9 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectEqualSlices(u8, &public, managed);
             } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedReadVerifierTxn(&txn, group, identity, activation));
             if (ProofPolicy.initial_fk_retirement.active(version)) {
-                const retirement = try store.initialFkRetirementAckVerifierTxn(&txn, group, identity);
+                const retirement = try store.requiredOwnerVerifierTxn(&txn, group, identity, .initial_fk_retirement);
                 try std.testing.expectEqualSlices(u8, &public, retirement);
-            } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.initialFkRetirementAckVerifierTxn(&txn, group, identity));
+            } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.requiredOwnerVerifierTxn(&txn, group, identity, .initial_fk_retirement));
             try std.testing.expect(try store.indexProofVerifierTxn(&txn, group, identity) == null);
         }
         const reporter: index_publication.RaftReporter = .{ .node_id = identity.node_id, .store_id = identity.store_id };
@@ -7913,7 +7913,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         activation.version = ProofPolicy.index_publication.version() - 1;
         try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.indexProofVerifierTxn(&txn, group, identity));
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.initialFkRetirementAckVerifierTxn(&txn, group, identity));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.requiredOwnerVerifierTxn(&txn, group, identity, .initial_fk_retirement));
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedReadVerifierTxn(&txn, group, identity, activation));
     }
 
@@ -26549,7 +26549,7 @@ pub const ApplyStore = struct {
                     _ = try self.storeRootPqKeyTxn(&txn, group_id, enrolled);
                     return std.json.Stringify.valueAlloc(alloc, identity, .{});
                 }
-                const ack_verifier = try self.initialFkRetirementAckVerifierTxn(&txn, group_id, identity);
+                const ack_verifier = try self.requiredOwnerVerifierTxn(&txn, group_id, identity, .initial_fk_retirement);
                 const request = control.authorized_page;
                 try request.verifyEnrolled(group_id, ack_verifier);
                 // The verifier borrows the transaction read buffer. Capture its
@@ -26858,7 +26858,7 @@ pub const ApplyStore = struct {
     // Negotiate with the registered reporter, then pin the requirement
     // across later reporter and root changes for the same store.
     const NativeBindingPolicy = struct {
-        public: ?*const StoreRootSigning.PqPublicKey = null,
+        public: *const StoreRootSigning.PqPublicKey,
         fk_generation: bool = false,
     };
 
@@ -26878,16 +26878,12 @@ pub const ApplyStore = struct {
         // enforces the activated minimum on every incoming native receipt.
         return .{
             .fk_generation = ProofPolicy.fk_generation.active(activation.version) and capability >= metadata_table_manager.native_fk_generation_pq_version,
-            .public = try decision.verifier(try self.storeRootPqKeyTxn(txn, group, enrolled)),
+            .public = try decision.requiredVerifier(try self.storeRootPqKeyTxn(txn, group, enrolled)),
         };
     }
 
-    fn stageSqlBindingProofTxn(txn: *docstore.DocStore.Txn, request: *const sql_relation_boot_wire.Request, verifier: ?*const StoreRootSigning.PqPublicKey) !void {
+    fn stageSqlBindingProofTxn(txn: *docstore.DocStore.Txn, request: *const sql_relation_boot_wire.Request, public: *const StoreRootSigning.PqPublicKey) !void {
         const proof = request.bindingProof() orelse return;
-        const public = verifier orelse {
-            if (proof.version != 1) return error.TableTopologyProtocolUpgradeRequired;
-            return;
-        };
         const signature = try request.decodeBindingSignature();
         try proof.verifyPq(public, &signature);
         var buf: [256]u8 = undefined;
@@ -27263,10 +27259,8 @@ pub const ApplyStore = struct {
         if (value) |record| current = try self.sqlRelationRegistrationCurrentTxn(&txn, group, record);
         if (current and query.binding_table == null and query.report_group == null and query.published_restore == null) {
             const policy = try self.sqlBindingPolicyTxn(&txn, group, value.?.identity);
-            if (policy.public) |public| {
-                const id = StoreRootSigning.pqKeyId(public);
-                return std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .record = value, .registration_current = true, .sql_binding_pq_key_id = id, .fk_generation_pq_key_id = if (policy.fk_generation) id else null }, .{});
-            }
+            const id = StoreRootSigning.pqKeyId(policy.public);
+            return std.json.Stringify.valueAlloc(alloc, sql_relation_boots.Observation{ .record = value, .registration_current = true, .sql_binding_pq_key_id = id, .fk_generation_pq_key_id = if (policy.fk_generation) id else null }, .{});
         }
         const initialized = try self.sqlRelationInitializedBindingTxn(alloc, &txn, group, query);
         var report_arena = std.heap.ArenaAllocator.init(alloc);
@@ -27934,7 +27928,7 @@ pub const ApplyStore = struct {
         const verifier = (try self.sqlBindingPolicyTxn(txn, group, request.identity)).public;
         // A first claim has no current boot from which to observe enrollment.
         // Challenge before proposal, and reject a raced legacy claim on apply.
-        if (request.command == .claim and verifier != null and request.boot_mldsa87 == null) return error.Forbidden;
+        if (request.command == .claim and request.boot_mldsa87 == null) return error.Forbidden;
         try request.verifyBootPq(verifier);
         try stageSqlBindingProofTxn(txn, &request, verifier);
         switch (request.command) {
@@ -27978,11 +27972,9 @@ pub const ApplyStore = struct {
                 _ = try sql_relation_boots.finishDrain(self.alloc, txn, group, value, Proof{ .native_instance = request.native_instance, .clean_digest = request.clean_digest });
             },
         }
-        if (verifier != null) {
-            var buf: [160]u8 = undefined;
-            const marker = try sql_binding_auth.floorKey(&buf, group, request.identity.store_id);
-            if (try stagingGet(txn, marker) == null) try txn.put(marker, &.{2});
-        }
+        var buf: [160]u8 = undefined;
+        const marker = try sql_binding_auth.floorKey(&buf, group, request.identity.store_id);
+        if (try stagingGet(txn, marker) == null) try txn.put(marker, &.{2});
     }
 
     /// Resolve a proposed managed table against a pinned metadata read.
@@ -31476,7 +31468,7 @@ pub const ApplyStore = struct {
     fn managedReadVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, activation: topology_protocol.Activation) !*const StoreRootSigning.PqPublicKey {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
         const decision = try ProofPolicy.managed_file.negotiate(activation.version, true, .hybrid);
-        return (try decision.verifier(try self.storeRootPqKeyTxn(txn, group, enrolled))) orelse error.StoreRootEnrollmentChanged;
+        return decision.requiredVerifier(try self.storeRootPqKeyTxn(txn, group, enrolled));
     }
 
     pub fn managedFileWorkPageJson(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.WorkRequest) ![]u8 {
@@ -32103,14 +32095,6 @@ pub const ApplyStore = struct {
         try txn.put(enrollment_key, encoded);
     }
 
-    /// Page negotiation and final apply use the same enrollment and durable
-    /// decoder floor. A stale page can never relax the decision at commit.
-    fn initialFkRetirementAckVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !*const StoreRootSigning.PqPublicKey {
-        _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.initial_fk_retirement.version());
-        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-        return (try enrolledKeyRowTxn(txn, group, enrolled)) orelse error.StoreRootEnrollmentChanged;
-    }
-
     fn applyInitialFkRetirementAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
         var parsed = try std.json.parseFromSlice(fk_initial_retirement_wire.AckRequest, self.alloc, bytes, .{});
         defer parsed.deinit();
@@ -32260,7 +32244,7 @@ pub const ApplyStore = struct {
         const ack_verifier = if (group_work.acked and store_work.acked and signed.mldsa87 == null)
             try self.negotiatedRootVerifierTxn(txn, metadata_group_id, identity, .initial_fk_retirement)
         else
-            try self.initialFkRetirementAckVerifierTxn(txn, metadata_group_id, identity);
+            try self.requiredOwnerVerifierTxn(txn, metadata_group_id, identity, .initial_fk_retirement);
         const disposition = try fk_initial_retirement_ack.validate(
             signed,
             cluster_incarnation,
@@ -99322,7 +99306,8 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     const unchanged = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, try store.sqlRelationBootJson(a, group, .{ .node = 1 }), .{});
     try std.testing.expectEqual(.ready, unchanged.record.?.phase);
     try drain.countersignBoot(&pq);
-    try std.testing.expectError(error.InvalidSqlRelationPersistence, drain.verifyBootPq(null));
+    const unrelated_public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(251))).public_key.toBytes();
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, drain.verifyBootPq(&unrelated_public));
     var spliced = claim;
     spliced.boot_mldsa87 = drain.boot_mldsa87;
     try std.testing.expectError(error.InvalidSqlRelationPersistence, store.sqlRelationBootPreflightJson(a, group, try std.json.Stringify.valueAlloc(a, spliced, .{})));

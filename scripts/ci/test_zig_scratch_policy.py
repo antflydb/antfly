@@ -1289,6 +1289,30 @@ class HybridProofPolicy(unittest.TestCase):
             replay.index("stageSqlBindingProofTxn("),
         )
 
+    def test_live_boot_and_managed_read_require_active_enrollment(self):
+        root = ROOT / "antfly/src/metadata"
+        store = (root / "storage/apply_store.zig").read_text()
+        for method, family in (
+            ("sqlBindingPolicyTxn", "sql_binding"),
+            ("managedReadVerifierTxn", "managed_file"),
+        ):
+            flow = function_flow(store, method)
+            decision = flow.index(f"constdecision=tryProofPolicy.{family}.negotiate(")
+            key = flow.index("decision.requiredVerifier(")
+            self.assertIn(",.hybrid);", flow[decision:key])
+            self.assertNotIn("decision.verifier(", flow)
+        boot = (root / "sql/relation_lifecycle/boot_wire.zig").read_text()
+        flow = function_flow(boot, "verifyBootPq")
+        self.assertIn("public:*constsigning.PqPublicKey", flow)
+        self.assertIn("Family.boot.require(public,&self.boot_mldsa87)", flow)
+        self.assertIn("tryself.bootMessage(evidence.keyId())", flow)
+        stage = function_flow(store, "stageSqlBindingProofTxn")
+        self.assertIn("public:*constStoreRootSigning.PqPublicKey", stage)
+        self.assertLess(
+            stage.index("tryproof.verifyPq(public,&signature)"),
+            stage.index("trytxn.put("),
+        )
+
     def test_command_inventory_distinguishes_writes_from_switch_arms(self):
         source = """
             fn submit() void {
@@ -1999,16 +2023,18 @@ class HybridProofPolicy(unittest.TestCase):
             "returnif(group_work.acked).already_ackedelse.newly_acked;}",
         )
         store = (root / "storage/apply_store.zig").read_text()
-        current = function_flow(store, "initialFkRetirementAckVerifierTxn")
+        self.assertIn(
+            "constack_verifier=tryself.requiredOwnerVerifierTxn(&txn,group_id,identity,.initial_fk_retirement);",
+            function_flow(store, "storeRootControlJson"),
+        )
+        current = function_flow(store, "requiredOwnerVerifierTxn")
         self.assertLess(
-            current.index(
-                "requireTopologyActivationTxn(txn,group,ProofPolicy.initial_fk_retirement.version())"
-            ),
+            current.index("requireTopologyActivationTxn(txn,group,policy.version())"),
             current.index("self.storeRootEnrollmentTxn(txn,group,identity)"),
         )
         self.assertTrue(
             current.endswith(
-                "return(tryenrolledKeyRowTxn(txn,group,enrolled))orelseerror.StoreRootEnrollmentChanged;}"
+                "return(tryenrolledKeyRowTxn(txn,group,enrolled))orelsereturnerror.StoreRootEnrollmentChanged;}"
             )
         )
 
@@ -2495,7 +2521,7 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertIn(
             "constack_verifier=if(group_work.ackedandstore_work.ackedandsigned.mldsa87==null)"
             "tryself.negotiatedRootVerifierTxn(txn,metadata_group_id,identity,.initial_fk_retirement)"
-            "elsetryself.initialFkRetirementAckVerifierTxn(txn,metadata_group_id,identity)",
+            "elsetryself.requiredOwnerVerifierTxn(txn,metadata_group_id,identity,.initial_fk_retirement)",
             function_flow(store, ack),
         )
 

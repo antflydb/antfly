@@ -140,8 +140,8 @@ pub const Request = struct {
 
     /// Called after parse has verified the classical signature. Only the
     /// verifier selected by the metadata transaction determines the policy.
-    pub fn verifyBootPq(self: *const Request, public: ?*const signing.PqPublicKey) !void {
-        const evidence = (detached.Family.boot.admit(public, &self.boot_mldsa87) catch return error.InvalidSqlRelationPersistence) orelse return;
+    pub fn verifyBootPq(self: *const Request, public: *const signing.PqPublicKey) !void {
+        const evidence = detached.Family.boot.require(public, &self.boot_mldsa87) catch return error.InvalidSqlRelationPersistence;
         evidence.verify(&try self.bootMessage(evidence.keyId())) catch return error.InvalidSqlRelationPersistence;
     }
 
@@ -299,7 +299,10 @@ test "SQL relation boot proof binds actual process action reporter root and clea
     defer a.free(historical);
     var replay = try Request.parse(a, historical);
     defer replay.deinit();
-    try replay.value.verifyBootPq(null);
+    // Decoding a released request cannot authorize it as a new boot.
+    try replay.value.verify();
+    const enrolled = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(29))).public_key.toBytes();
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, replay.value.verifyBootPq(&enrolled));
     try std.testing.expectError(error.Forbidden, Request.parseSubmission(a, historical));
     var changed = request;
     changed.native_instance = @splat(2);

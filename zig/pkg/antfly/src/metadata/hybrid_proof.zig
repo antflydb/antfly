@@ -91,11 +91,18 @@ pub const Policy = enum {
         enrolled,
         required,
 
+        /// A live writer may only use a decision made with the hybrid floor.
+        /// Historical readers can still select the optional verifier below.
+        pub fn requiredVerifier(self: Decision, public: ?*const keys.PqPublicKey) !*const keys.PqPublicKey {
+            if (self != .required) return error.TableTopologyProtocolUpgradeRequired;
+            return public orelse error.StoreRootEnrollmentChanged;
+        }
+
         pub fn verifier(self: Decision, public: ?*const keys.PqPublicKey) !?*const keys.PqPublicKey {
             return switch (self) {
                 .classical => null,
                 .enrolled => public,
-                .required => public orelse error.StoreRootEnrollmentChanged,
+                .required => try self.requiredVerifier(public),
             };
         }
     };
@@ -398,6 +405,12 @@ test "relational index publication and other enrolled proof policies preserve du
         const pinned = try policy.negotiate(activated, true, .hybrid);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, pinned.verifier(null));
         try std.testing.expect(try pinned.verifier(key) == key);
+        try std.testing.expect(try pinned.requiredVerifier(key) == key);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, pinned.requiredVerifier(null));
+        for ([_]Policy.Decision{ before, old_reporter, negotiated }) |historical| {
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, historical.requiredVerifier(key));
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, historical.requiredVerifier(null));
+        }
     }
 }
 
