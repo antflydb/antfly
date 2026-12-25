@@ -37,6 +37,7 @@ from test_hourly_statement import (
     alignment_counts,
     confirm_batch,
     enroll_local_owner,
+    execution_timings,
     failure_category,
     fence_profile,
     fold_profile,
@@ -570,7 +571,9 @@ def test_comparison_rejects_disk_pressure(monkeypatch):
         require_disk_headroom(".")
 
 
-def check_read(response, expected, active, exact, routes=None, *, proof=None, shards=0):
+def check_read(
+    response, expected, active, exact, routes=None, *, proof=None, shards=0, sample=None
+):
     if response.status_code != 200:
         if routes is not None:
             routes["failure_" + failure_category(response)] += 1
@@ -620,6 +623,10 @@ def check_read(response, expected, active, exact, routes=None, *, proof=None, sh
             )
     if routes is not None:
         routes[route or "unreported"] += 1
+    if sample is not None:
+        # Keep one reference until the client stops its latency clock.
+        # Avoid reparsing the response or timing the telemetry reduction.
+        sample.append(result)
     return "ok"
 
 
@@ -630,10 +637,179 @@ def route_rates(counts, elapsed_ns):
     return {key: count * 1e9 / elapsed_ns for key, count in counts.items()}
 
 
+def duration_bin_us(ns):
+    # Bound sparse phase histograms to at most 10k bins per decade.
+    # Return the lower edge. No bucket can straddle a strict target.
+    us = ns // 1_000
+    step = 1
+    while us >= 10_000 * step:
+        step *= 10
+    return us - us % step
+
+
+class NativePhases:
+    """One reader and route. No worker clocks are added to wall time."""
+
+    def __init__(self):
+        self.bins = defaultdict(Counter)
+        self.slowest = None
+        self.samples = 0
+        self.complete = 0
+        self.admission_counts = Counter()
+        self.slowest_admission = None
+
+    def observe(self, result, elapsed_ns, shards):
+        self.samples += 1
+        row = execution_timings(result)
+        if (
+            row.get("shards") != shards
+            or not row.get("admission_elapsed_ns")
+            or not row.get("execution_ns")
+            or row.get("worker_calls", 0) < shards
+        ):
+            return
+        self.complete += 1
+        for field in (
+            "attempts",
+            "alignment_repins",
+            "interval_repins",
+            "alignment_rounds",
+            "alignment_empty",
+            "alignment_replay_lag",
+            "alignment_floor",
+            "alignment_disjoint",
+            "fence_misses",
+            "prefix_misses",
+        ):
+            value = row.get("admission_" + field)
+            if value is not None:
+                self.admission_counts[field] += value
+        if row.get("admission_alignment_repins"):
+            self.admission_counts["reads_with_alignment"] += 1
+        # A partial CPU sum has no comparable denominator. Inline is a
+        # subset of total and a worker can execute on the caller thread.
+        if row.get("measured_calls") != row["worker_calls"]:
+            row.pop("worker_cpu_ns", None)
+            row.pop("inline_cpu_ns", None)
+        if not row.get("waves") or row.get("wave_tail_measured") != row["waves"]:
+            row.pop("wave_tail_cpu_ns", None)
+        for key in (
+            "admission_elapsed_ns",
+            "admission_route_ns",
+            "admission_admit_ns",
+            "admission_fence_ns",
+            "admission_pin_ns",
+            "admission_validate_ns",
+            "admission_visibility_ns",
+            "admission_replay_ns",
+            "admission_retry_sleep_ns",
+            "admission_alignment_backoff_ns",
+            "admission_capture_backoff_ns",
+            "execution_ns",
+            "merge_ns",
+            "wave_wall_ns",
+            "wave_tail_cpu_ns",
+            "worker_cpu_ns",
+            "inline_cpu_ns",
+            "worker_backend_lock_wait_ns",
+            "max_submit_to_start_ns",
+        ):
+            if key in row:
+                self.bins[key][duration_bin_us(row[key])] += 1
+        self.keep_admission(row)
+        if self.slowest is None or elapsed_ns > self.slowest["client_ns"]:
+            self.slowest = dict(row, client_ns=elapsed_ns)
+
+    def keep_admission(self, row):
+        if row and (
+            self.slowest_admission is None
+            or row["admission_elapsed_ns"]
+            > self.slowest_admission["admission_elapsed_ns"]
+        ):
+            self.slowest_admission = row
+
+    def merge(self, other):
+        self.keep_admission(other.slowest_admission)
+        self.admission_counts.update(other.admission_counts)
+        self.samples += other.samples
+        self.complete += other.complete
+        for key, bins in other.bins.items():
+            self.bins[key].update(bins)
+        if other.slowest and (
+            not self.slowest or other.slowest["client_ns"] > self.slowest["client_ns"]
+        ):
+            self.slowest = other.slowest
+
+    def report(self):
+        return {
+            "samples": self.samples,
+            "complete": self.complete,
+            "slowest": self.slowest,
+            "slowest_admission": self.slowest_admission,
+            "admission_counts": dict(self.admission_counts),
+            "milliseconds": {
+                key.removesuffix("_ns"): {
+                    "samples": bins.total(),
+                    "p99_ms": percentile_99_ms(bins) / 1_000,
+                }
+                for key, bins in self.bins.items()
+            },
+        }
+
+
+def test_native_phases_merge_partial_cpu_and_slowest_sample():
+    row = {
+        "shards": 2,
+        "worker_calls": 2,
+        "measured_calls": 2,
+        "worker_cpu_ns": 50_000_000,
+        "inline_cpu_ns": 1_000_000,
+        "waves": 1,
+        "wave_tail_measured": 1,
+        "wave_tail_cpu_ns": 9_000_000,
+        "admission": {
+            "elapsed_ns": 19_999_999,
+            "alignment_repins": 3,
+            "alignment_floor": 3,
+        },
+        "execution_ns": 60_000_000,
+        "slowest_shard": 7,
+        "query": "secret",
+    }
+    a, b = NativePhases(), NativePhases()
+    a.observe({"profile": {"execution_stats": row}}, 80_000_000, 2)
+    row.update(measured_calls=1, wave_tail_measured=0, slowest_shard=2)
+    row["admission"] = {"elapsed_ns": 1, "alignment_repins": 0}
+    b.observe({"profile": {"execution_stats": row}}, 90_000_000, 2)
+    b.observe({}, 99_000_000, 2)
+    a.merge(b)
+    report = a.report()
+    assert report["complete"] == 2 and report["samples"] == 3
+    assert report["slowest"]["slowest_shard"] == 2
+    assert report["slowest_admission"]["slowest_shard"] == 7
+    assert report["admission_counts"] == {
+        "alignment_repins": 3,
+        "reads_with_alignment": 1,
+        "alignment_floor": 3,
+    }
+    assert "secret" not in json.dumps(report)
+    assert report["milliseconds"]["worker_cpu"] == {"samples": 1, "p99_ms": 50}
+    for key in ("worker_cpu", "inline_cpu", "wave_tail_cpu"):
+        assert key + "_ns" not in report["slowest"]
+        assert report["milliseconds"][key]["samples"] == 1
+    for limit in (20, 50, 200, 250):
+        assert duration_bin_us(limit * 1_000_000 - 1) < limit * 1_000
+        assert duration_bin_us(limit * 1_000_000) == limit * 1_000
+
+
 def p99_observations(report):
-    """Diagnostic targets only. Keep correctness and host eligibility separate."""
+    """Use the same native admission evidence with or without verbose logging."""
     routes = report["latency_by_route"]
-    phases = report.get("read_phases", {}).get("milliseconds", {})
+    native = report.get("native_phases", {})
+    acquire = native.get("milliseconds", {}).get("admission_elapsed", {})
+    if native.get("complete") != native.get("samples"):
+        # A missing slow admission could otherwise make an incomplete sample pass.
+        acquire = {"samples": native.get("complete", 0)}
 
     def observation(limit, metric):
         value = metric.get("p99_ms")
@@ -645,13 +821,30 @@ def p99_observations(report):
         }
 
     return {
-        "acquisition": observation(20, phases.get("acquire", {})),
+        "acquisition": observation(20, acquire),
         "materialized": observation(50, routes.get("normal/materialized_temporal", {})),
         "exact": observation(200, routes.get("forced/scan", {})),
         "confirmed_commit": observation(
             250, {"p99_ms": report["write_p99_ms"], "count": report["batches"]}
         ),
     }
+
+
+def test_target_observations_require_complete_native_acquisition():
+    report = {
+        "latency_by_route": {},
+        "write_p99_ms": None,
+        "batches": 0,
+        "read_phases": {"milliseconds": {"acquire": {"samples": 1, "p99_ms": 999}}},
+        "native_phases": {
+            "samples": 2,
+            "complete": 2,
+            "milliseconds": {"admission_elapsed": {"samples": 2, "p99_ms": 19.99}},
+        },
+    }
+    assert p99_observations(report)["acquisition"]["below_target"] is True
+    report["native_phases"]["samples"] = 3
+    assert p99_observations(report)["acquisition"]["below_target"] is None
 
 
 def test_target_observations_keep_route_and_confirmation_boundaries():
@@ -789,7 +982,9 @@ def test_control_rejects_torn_bins_and_wrong_mode():
     )
     response = SimpleNamespace(status_code=200, json=lambda: result)
     expected = {"a": 1, "b": 1}
-    assert check_read(response, expected, False, False) == "ok"
+    capture = []
+    assert check_read(response, expected, False, False, sample=capture) == "ok"
+    assert capture == [result]
     assert check_read(response, expected, True, False) == "wrong_activation"
     assert check_read(response, expected, False, True) == "unexpected_exact_route"
     buckets[1]["key"] = "c"
@@ -945,6 +1140,7 @@ def test_hourly_comparison(stateful_api):
         exact = index == 3
         times, outcomes, routes = defaultdict(Counter), Counter(), Counter()
         completions = []
+        phases = defaultdict(NativePhases)
         with requests.Session() as client:
             client.auth = api.s.auth
             client.headers.update(api.s.headers)
@@ -963,15 +1159,18 @@ def test_hourly_comparison(stateful_api):
                     # a burst of catch-up traffic against a recovering owner.
                     slot = (time.monotonic_ns() - clock[0]) // period + 1
                 route = Counter()
+                sample = []
                 offset = data_path.stat().st_size
                 started = time.monotonic_ns()
                 try:
                     response = client.post(url, json=queries[exact], timeout=180)
-                    status = check_read(response, expected, active, exact, route)
+                    status = check_read(
+                        response, expected, active, exact, route, sample=sample
+                    )
                 except requests.RequestException as exc:
                     status = type(exc).__name__
                 finished = time.monotonic_ns()
-                ms = (finished - started + 999999) // 1000000
+                elapsed_ns = finished - started
                 if status != "ok" and len(failed_windows[index]) < 4:
                     failed_windows[index].append(
                         (started, finished, status, offset, data_path.stat().st_size)
@@ -980,9 +1179,11 @@ def test_hourly_comparison(stateful_api):
                 key = next(iter(route)) if status == "ok" else "failed"
                 if not isolated:
                     completions.append((finished, key if status == "ok" else None))
-                times[key][ms] += 1
+                if status == "ok":
+                    phases[key].observe(sample[0], elapsed_ns, shards)
+                times[key][duration_bin_us(elapsed_ns)] += 1
                 outcomes[status] += 1
-        return times, outcomes, routes, completions
+        return times, outcomes, routes, completions, phases
 
     compiler_overlap = {}
     sampler_ns = []
@@ -1034,7 +1235,7 @@ def test_hourly_comparison(stateful_api):
                 )
                 if stopped:
                     break
-                batches[(receipts[-1]["confirmed_ns"] + 999999) // 1000000] += 1
+                batches[duration_bin_us(receipts[-1]["confirmed_ns"])] += 1
                 if (i + 1) % 10 == 0 and i + 1 < rounds:
                     sample(i + 1)
         finally:
@@ -1063,9 +1264,14 @@ def test_hourly_comparison(stateful_api):
     route_counts = []
     window = Counter()
     verified = Counter()
+    native = NativePhases()
+    by_route = defaultdict(NativePhases)
     for i, future in enumerate(futures):
-        times, counts, routes, completions = future.result()
+        times, counts, routes, completions, phases = future.result()
         kind = "forced" if i == 3 else "normal"
+        for key, measurements in phases.items():
+            by_route[kind + "/" + key].merge(measurements)
+            native.merge(measurements)
         for finished, key in completions:
             if finished < writer_start:
                 window["before"] += 1
@@ -1105,6 +1311,9 @@ def test_hourly_comparison(stateful_api):
     scheduled = 4 * ((clock[1] - clock[0] + period - 1) // period) if period else None
     report = dict(
         fixture_cpu=cpu,
+        latency_bins="lower edges in microseconds, four significant digits",
+        native_phases=native.report(),
+        native_phases_by_route={k: v.report() for k, v in by_route.items()},
         scheduled=scheduled,
         completed=outcomes.total(),
         missed=scheduled - outcomes.total() if period else None,
@@ -1131,15 +1340,18 @@ def test_hourly_comparison(stateful_api):
         latency_by_route={
             key: dict(
                 count=bins.total(),
-                mean_ms=sum(ms * count for ms, count in bins.items()) / bins.total(),
-                p99_ms=percentile_99_ms(bins),
-                max_ms=max(bins),
+                mean_ms=sum(us * count for us, count in bins.items())
+                / bins.total()
+                / 1_000,
+                p99_ms=percentile_99_ms(bins) / 1_000,
+                max_ms=max(bins) / 1_000,
             )
             for key, bins in latency.items()
         },
         ack_p99_ms=percentile_99_ms(
-            Counter((r["ack_ns"] + 999999) // 1000000 for r in receipts)
+            Counter(duration_bin_us(r["ack_ns"]) for r in receipts)
         )
+        / 1_000
         if receipts
         else None,
         arm=arm,
@@ -1178,9 +1390,9 @@ def test_hourly_comparison(stateful_api):
         seconds=seconds,
         reads_s=sum(outcomes.values()) / seconds,
         correct_reads_s=outcomes["ok"] / seconds,
-        write_p99_ms=percentile_99_ms(batches) if batches else None,
-        normal_p99_ms=percentile_99_ms(normal) if normal else None,
-        scan_p99_ms=percentile_99_ms(scan) if scan else None,
+        write_p99_ms=percentile_99_ms(batches) / 1_000 if batches else None,
+        normal_p99_ms=percentile_99_ms(normal) / 1_000 if normal else None,
+        scan_p99_ms=percentile_99_ms(scan) / 1_000 if scan else None,
         load1=loads,
         competing_zig_by_batch=compiler_overlap,
         peak_rss_kib=max(rss),
@@ -1225,6 +1437,10 @@ def test_hourly_comparison(stateful_api):
         assert report["write_phases"].get("write_retirement_handoff"), report
     assert not isolated or outcomes.total() == 4 * rounds, report
     assert not active or advanced(*cuts), report
+    if arm == "fresh":
+        assert native.complete == native.samples == outcomes["ok"], report[
+            "native_phases"
+        ]
     assert not compiler_overlap, (
         f"Zig overlap invalidates timing comparison {compiler_overlap}"
     )

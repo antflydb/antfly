@@ -68,6 +68,17 @@ def comparable(load, previous, cpus):
     return max(loads) <= cpus / 2 and max(loads) - min(loads) <= cpus / 4
 
 
+def unmet_targets(metrics):
+    # Presence of a successful profile on one route cannot qualify another.
+    observations = metrics.get("p99_observations", {})
+    missing = []
+    for key in ("acquisition", "materialized", "exact", "confirmed_commit"):
+        observed = observations.get(key, {})
+        if not observed.get("samples") or observed.get("below_target") is not True:
+            missing.append(key)
+    return missing
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path, help="clean checkout of origin/main")
@@ -313,6 +324,15 @@ def main():
         if report.exists():
             metrics = json.loads(report.read_text())
             run["metrics"] = metrics
+            if arm == "fresh":
+                run["unmet_targets"] = unmet_targets(metrics)
+                if args.size == "release" and run["unmet_targets"]:
+                    print(
+                        "Missing or unmet fresh p99 targets",
+                        run["unmet_targets"],
+                        flush=True,
+                    )
+                    failed = True
             print(
                 {k: v for k, v in metrics.items() if k not in ("load1", "receipts")},
                 flush=True,
