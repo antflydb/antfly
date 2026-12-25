@@ -1588,6 +1588,54 @@ pub fn attentionBlockRows(heads: usize, rows: usize, keys: usize) usize {
 
 threadlocal var test_attention_block_bytes: ?usize = null;
 
+test "DiffusionGemma flash attention agrees with the materialized scores" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(a) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const cb = &compute.computeBackend();
+    var prng = std.Random.DefaultPrng.init(5);
+    const random = prng.random();
+    const rows = 41;
+    // DiffusionGemma's sliding (256-wide, 8 KV heads) and global (512-wide, 2 KV heads) geometry.
+    for ([_]usize{ 256, 512 }, [_]usize{ 8, 2 }) |dim, kv_heads| {
+        for ([_]usize{ rows, rows + 30, rows + 30 }, [_]?u32{ 0, 9, null }) |keys, window| {
+            const heads = 16;
+            const q_values = try a.alloc(f32, heads * rows * dim);
+            defer a.free(q_values);
+            const k_values = try a.alloc(f32, kv_heads * keys * dim);
+            defer a.free(k_values);
+            const v_values = try a.alloc(f32, kv_heads * keys * dim);
+            defer a.free(v_values);
+            // Unit-scale scores, as after DiffusionGemma's Q/K norms.
+            const spread = 1 / @sqrt(@as(f32, @floatFromInt(dim)));
+            for (q_values) |*x| x.* = random.floatNorm(f32) * spread;
+            for (k_values) |*x| x.* = random.floatNorm(f32);
+            for (v_values) |*x| x.* = random.floatNorm(f32);
+            const query = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(q_values, &.{ heads, rows, @intCast(dim) }));
+            defer cb.free(query);
+            const key = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(k_values, &.{ @intCast(kv_heads), @intCast(keys), @intCast(dim) }));
+            defer cb.free(key);
+            const value = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(v_values, &.{ @intCast(kv_heads), @intCast(keys), @intCast(dim) }));
+            defer cb.free(value);
+            const mask: ?CausalTextMask = if (window) |w| .{ .allocator = a, .window = w } else null;
+            const reference = try attendRows(cb, query, key, value, mask);
+            defer cb.free(reference);
+            const flash = try flashAttention(cb, query, key, value, window);
+            defer cb.free(flash);
+            const expected = try cb.toFloat32(reference, a);
+            defer a.free(expected);
+            const actual = try cb.toFloat32(flash, a);
+            defer a.free(actual);
+            var max_error: f32 = 0;
+            for (expected, actual) |e, v| max_error = @max(max_error, @abs(e - v));
+            std.debug.print("DiffusionGemma flash attention dim={d} keys={d} max difference {d}\n", .{ dim, keys, max_error });
+            // Both round the output to BF16; the reference also rounds probabilities.
+            try std.testing.expect(max_error < 0.03);
+        }
+    }
+}
+
 test "DiffusionGemma blocked attention matches one block bit for bit" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1653,8 +1701,9 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, ca
         k[0] <= 0 or @mod(q[0], k[0]) != 0 or k[1] < q[1] or k[2] != q[2]) return error.InvalidShape;
     const rows: usize = @intCast(q[1]);
     const keys: usize = @intCast(k[1]);
-    const block = attentionBlockRows(@intCast(q[0]), rows, keys);
     const vision = if (causal) |mask| mask.vision.starts.len != 0 else false;
+    if (!vision and cudaFlashAttention(cb)) return flashAttention(cb, query, key, value, if (causal) |mask| mask.window else null);
+    const block = attentionBlockRows(@intCast(q[0]), rows, keys);
     if (block >= rows or vision or cb.vtable.copyRows2D == null) return attendRows(cb, query, key, value, causal);
     const width: usize = @intCast(q[0] * q[2]);
     const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return error.UnsupportedBackendOp;
@@ -1682,6 +1731,56 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, ca
     const shaped = try cb.primReshape(output, &.{ q[1], q[0], q[2] });
     cb.free(output);
     return shaped;
+}
+
+/// `ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_ATTENTION=1`: text attention on the
+/// backend's streaming GQA kernel instead of materialized BF16 scores. Its
+/// probabilities stay in F32 and are never rounded to BF16, so it is not the
+/// qualified reference arithmetic; the output is rounded to BF16 as the
+/// reference product is.
+pub fn cudaFlashAttention(cb: *const ops.ComputeBackend) bool {
+    return cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_FLASH_ATTENTION");
+}
+
+/// `window` null: every query row sees every key (refinement over the
+/// prefix and canvas). Otherwise causal: row r sees keys up to
+/// `keys - rows + r`, the last `window` of them when nonzero.
+fn flashAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, window: ?u32) !CT {
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
+    const heads: usize = @intCast(q[0]);
+    const rows: usize = @intCast(q[1]);
+    const dim: usize = @intCast(q[2]);
+    const kv_heads: usize = @intCast(k[0]);
+    const keys: usize = @intCast(k[1]);
+    // The kernel divides scores by sqrt(dim); DiffusionGemma's scale is one.
+    const scaled_query = (try cb.multiplyScalar(query, @sqrt(@as(f32, @floatFromInt(dim))))) orelse return error.UnsupportedBackendOp;
+    defer cb.free(scaled_query);
+    const q_rows = try cb.primTranspose(scaled_query, &.{ 1, 0, 2 }, &q);
+    defer cb.free(q_rows);
+    const q_flat = try cb.primReshape(q_rows, &.{ q[1], q[0] * q[2] });
+    defer cb.free(q_flat);
+    var flat: [2]CT = undefined;
+    var made: usize = 0;
+    defer for (flat[0..made]) |tensor| cb.free(tensor);
+    for ([_]CT{ key, value }) |tensor| {
+        const by_row = try cb.primTranspose(tensor, &.{ 1, 0, 2 }, &k);
+        defer cb.free(by_row);
+        flat[made] = try cb.primReshape(by_row, &.{ k[1], k[0] * k[2] });
+        made += 1;
+    }
+    // A query placed after every key sees all of them.
+    const attention: ops.AttentionContext = .{
+        .total_sequence_len = if (window != null) keys else keys + rows,
+        .query_sequence_len = rows,
+        .kv_sequence_len = keys,
+        .sliding_window = window orelse 0,
+    };
+    const mixed = try cb.gqaPagedAttention(q_flat, flat[0], flat[1], null, attention, 1, heads, kv_heads, dim);
+    defer cb.free(mixed);
+    const rounded = try roundBf16(cb, mixed);
+    defer cb.free(rounded);
+    return cb.primReshape(rounded, &.{ q[1], q[0], q[2] });
 }
 
 fn attendRows(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
