@@ -2006,6 +2006,9 @@ typedef struct antfly_metal_decode_runtime {
     id<MTLBuffer> attention_split_partials_buffer;
     size_t attention_split_partials_capacity;
     uint8_t attention_1x_split_enabled;
+    // Fewest keys the split form takes; below it one threadgroup a head
+    // walks them all.
+    uint32_t attention_1x_split_min_keys;
     ANTFLY_METAL_PIPELINE_GROUP_4(ANTFLY_METAL_DECLARE_PIPELINE)
     id<MTLComputePipelineState> attention_f32_dense_sg_pipeline;
     id<MTLComputePipelineState> attention_f32_dense_sg_q16_pipeline;
@@ -42890,6 +42893,12 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
             runtime->attention_f32_decode_1x_hd64_split_stage_pipeline != nil &&
             runtime->attention_f32_decode_1x_hd64_split_reduce_pipeline != nil &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_ATTENTION_1X_SPLIT"));
+        runtime->attention_1x_split_min_keys = 256u;
+        {
+            const char *min_keys = getenv("ANTFLY_METAL_ATTENTION_1X_SPLIT_MIN_KEYS");
+            const long parsed = min_keys != NULL ? strtol(min_keys, NULL, 10) : 0;
+            if (parsed > 0 && parsed <= 2048) runtime->attention_1x_split_min_keys = (uint32_t)parsed;
+        }
         antfly_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_attention_f32_prefill_pipeline, antfly_metal_index_attention_f32_prefill_pipeline - antfly_metal_index_attention_f32_prefill_pipeline + 1u);
         runtime->attention_f32_dense_sg_pipeline =
             antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION"))
@@ -48796,7 +48805,7 @@ static bool antfly_metal_select_short_attention_schedule(antfly_metal_decode_run
     *schedule = (antfly_metal_short_attention_schedule){0};
     if (!runtime->attention_1x_hd64_enabled || dim != 64u || keys > ANTFLY_METAL_ATTENTION_SHORT_MAX_KEYS) return true;
     schedule->single_query = queries == 1u && runtime->attention_f32_decode_1x_hd64_pipeline != nil;
-    if (!runtime->attention_1x_split_enabled || keys < 256u) return true;
+    if (!runtime->attention_1x_split_enabled || keys < runtime->attention_1x_split_min_keys) return true;
     schedule->split = schedule->single_query;
     // A block of queries uses a distinct partials region per query. The
     // generic kernel walks every key on one thread per query head, which
