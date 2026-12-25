@@ -16,6 +16,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -659,30 +660,37 @@ func TestPrivateReviewCrop(t *testing.T) {
 }
 
 func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T) {
-	for _, count := range []int{100, 101, -1} {
+	for _, count := range []int{100, 101, -1, -2} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(b), "match_all") {
 				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
 				return
 			}
-			if count < 0 {
+			if count == -1 {
 				fmt.Fprint(w, `{"responses":[{"status":200,"errors":["partial"],"hits":{"hits":[]}}]}`)
 				return
 			}
 			var req struct {
-				Limit int
-				After []string `json:"search_after"`
+				Limit    int
+				After    []string `json:"search_after"`
+				Snapshot string   `json:"remote_snapshot"`
 			}
 			if json.Unmarshal(b, &req) != nil || req.Limit < 1 || req.Limit > 100 {
 				http.Error(w, "invalid hierarchy limit", 400)
 				return
 			}
 			if req.Limit == 1 {
-				if len(req.After) != 2 || req.After[0] != "pos100" || req.After[1] != "page:100" {
+				if count == -2 {
+					t.Error("continued without a retained snapshot")
+					http.Error(w, "no snapshot", 400)
+					return
+				}
+				if req.Snapshot != "pin" || len(req.After) != 2 || req.After[0] != "pos100" || req.After[1] != "page:100" {
 					t.Error("invalid continuation", req.After)
 				}
-				servePDFUnits(w, "source", []int{101}[:count-100])
+				hits := []any{map[string]string{"_id": "page:101"}}[:count-100]
+				json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "remote_snapshot": "pin", "hits": map[string]any{"hits": hits}}}})
 				return
 			}
 			hits := make([]any, 100)
@@ -690,7 +698,11 @@ func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T
 				hits[i] = map[string]any{"_sort": []string{fmt.Sprint("pos", i+1), fmt.Sprint("page:", i+1)}}
 			}
 			hits[0].(map[string]any)["_source"] = map[string]any{"provenance": map[string]any{"page_number": 1, "quality": map[string]any{"version": 1, "status": "accepted"}, "tasks": map[string]string{"ocr": "partial"}}}
-			fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":`)
+			snapshot := "pin"
+			if count == -2 {
+				snapshot = ""
+			}
+			fmt.Fprintf(w, `{"responses":[{"status":200,"remote_snapshot":%q,"hits":{"hits":`, snapshot)
 			json.NewEncoder(w).Encode(hits)
 			fmt.Fprint(w, `}}]}`)
 		}))
@@ -1097,5 +1109,43 @@ func TestDiscoverySplitsLargeAlternateEvidence(t *testing.T) {
 		if err != nil || strings.Contains(string(b), "private") || !strings.Contains(string(b), `"accepted":50`) || !strings.Contains(string(b), `"needs_review":1`) || !strings.Contains(string(b), `"ocr":"partial"`) {
 			t.Fatal(err, string(b))
 		}
+	}
+}
+
+func TestDiscoveryDropsPrivatePayloadBetweenWindows(t *testing.T) {
+	for _, corrected := range []bool{false, true} {
+		big := strings.Repeat("private", 65536)
+		call := 0
+		units, err := inventoryUnits(map[string]any{"fields": []string{"provenance.ocr_output_quality"}}, corrected, func(body map[string]any) ([]map[string]any, error) {
+			if body["limit"].(int) > 1 {
+				return nil, errCorpusResponseTooLarge
+			}
+			call++
+			if call > 2 {
+				return nil, nil
+			}
+			prov := map[string]any{"ocr_output_quality": big, "native_text_diagnostics": big, "grounded_page_json": big, "review_crop": "untrusted"}
+			if call == 2 {
+				prov["ocr_output_quality"] = `{"pdf_evidence":{"reader_output":"LABEL","review_crop":true}}`
+				prov["ocr_recovery"] = map[string]any{"route": "photo", "outcome": "review"}
+			}
+			return []map[string]any{{"_sort": []any{"pos", fmt.Sprint(call)}, "_source": map[string]any{"text": big, "provenance": prov}}}, nil
+		})
+		raw, _ := json.Marshal(units)
+		if err != nil || len(units) != 2 || len(raw) > 1024 || bytes.Contains(raw, []byte("private")) || bytes.Contains(raw, []byte("untrusted")) || !bytes.Contains(raw, []byte("LABEL")) {
+			t.Fatal(err, len(units), len(raw))
+		}
+	}
+}
+
+func TestDiscoveryRejectsRepeatedContinuation(t *testing.T) {
+	_, err := inventoryUnits(map[string]any{"fields": []string{"text"}}, true, func(body map[string]any) ([]map[string]any, error) {
+		if body["limit"].(int) > 1 {
+			return nil, errCorpusResponseTooLarge
+		}
+		return []map[string]any{{"_sort": []any{"position", "page:1"}}}, nil
+	})
+	if err == nil {
+		t.Fatal("counted the same page repeatedly")
 	}
 }

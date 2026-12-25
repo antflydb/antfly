@@ -51,7 +51,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	current := generation
 	text, baseline := "A B", "A B"
 	task, reason := "partial", "partial_review"
-	var hidden, interrupted, allowPreview, staleAlternate bool
+	var hidden, covered, interrupted, allowPreview, staleAlternate, liveAlternate bool
 	var legacy string
 	ledger := map[string]reviewEvent{}
 	var headKey, eventKey, changedEvent string
@@ -84,7 +84,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			}
 			name := strings.Split(path, "/artifacts/")[1]
 			m := map[string]any{"source_url": source, "source_fingerprint": "source-revision", "generation": current, "unit_count": 1, "route_type": "pdf", "_parent_doc_key": "pdf", "_artifact_name": name, "pdf_sha256": hash, "ocr_attempted_count": 1, "ocr_failed_count": 0, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
-			if hidden && name == correctedUnits {
+			if (hidden || covered) && name == correctedUnits {
 				m["ocr_attempted_count"] = 0
 			}
 			raw, _ := json.Marshal(m)
@@ -132,18 +132,23 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				if !slices.Contains(q.Fields, "provenance.ocr_recovery") {
 					t.Fatal("missing alternate receipt projection")
 				}
-				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"remote_snapshot":%q,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"ocr_retained","page_number":1,"ocr_attempted":true,"ocr_used":true,"extraction_status":"completed","tasks":{"ocr":"completed"},"quality":{"status":"accepted","reasons":[]},"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q}}}}]}}]}`, snapshot, producer, literal, source, hash, frame, reviewHash([]byte("alternate"))))
+				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"live_read":%t,"remote_snapshot":%q,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"ocr_retained","page_number":1,"ocr_attempted":true,"ocr_used":true,"extraction_status":"completed","tasks":{"ocr":"completed"},"quality":{"status":"accepted","reasons":[]},"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q}}}}]}}]}`, liveAlternate && q.Snapshot != "", snapshot, producer, literal, source, hash, frame, reviewHash([]byte("alternate"))))
 			}
 			if interrupted && producer == artifact {
 				const warning = `"provenance":{"extraction_warning":"private; region_recovery=InferenceCapacityUnavailable; region_calls=0",`
 				out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(warning), 1))
 			}
-			if hidden && producer == correctedUnits {
+			if (hidden || covered) && producer == correctedUnits {
 				const native = `"ocr_attempted":false,"native_text_diagnostics":{"policy":"page","semantic_coverage":"partial","has_nontext_visual":true,"invisible_runs":105,"source_run_count":106,"glyph_mappings":{"fallback":655}}`
 				data := bytes.Replace(out.(json.RawMessage), []byte(`"ocr_attempted":true`), []byte(native), 1)
 				data = bytes.Replace(data, []byte(`"tasks":{"ocr":"partial"}`), []byte(`"tasks":{"native_text":"completed","ocr":"not_applicable"}`), 1)
-				data = bytes.Replace(data, []byte(`"extraction_status":"completed_embedded_preferred"`), []byte(`"extraction_status":null`), 1)
-				out = json.RawMessage(bytes.Replace(data, []byte(`"status":"needs_review","reasons":["partial_review"]`), []byte(`"status":"accepted","reasons":[]`), 1))
+				status, quality := `"extraction_status":null`, `"status":"accepted","reasons":[]`
+				if covered {
+					status, quality = `"extraction_status":"skipped_covered"`, `"status":"needs_review","reasons":["literal_disagreement"]`
+					data = bytes.Replace(data, []byte(native), []byte(`"ocr_attempted":false,"native_text_diagnostics":{"policy":"page","semantic_coverage":"text_only"}`), 1)
+				}
+				data = bytes.Replace(data, []byte(`"extraction_status":"completed_embedded_preferred"`), []byte(status), 1)
+				out = json.RawMessage(bytes.Replace(data, []byte(`"status":"needs_review","reasons":["partial_review"]`), []byte(quality), 1))
 			}
 		case path == "/transactions/commit":
 			if auth != "Bearer writer" {
@@ -259,7 +264,9 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		baseline, secondary = text, text
 		legacy, staleAlternate = text, true
 		check("snapshot changed")
-		staleAlternate = false
+		staleAlternate, liveAlternate = false, true
+		check("snapshot changed")
+		liveAlternate = false
 		t.Run("extra machine text is not corroboration", func(t *testing.T) {
 			defer func() { text = baseline; allowPreview = false }()
 			text = baseline + " SN1904"
@@ -311,10 +318,11 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			}
 		}
 	})
-	for _, label := range []string{"dual baseline correction publication", "invisible text without OCR"} {
+	for _, label := range []string{"dual baseline correction publication", "invisible text without OCR", "covered native disagreement"} {
 		t.Run(label, func(t *testing.T) {
 			hidden = label == "invisible text without OCR"
-			defer func() { hidden = false }()
+			covered = label == "covered native disagreement"
+			defer func() { hidden, covered = false, false }()
 			artifact, route = correctedUnits, route+"_preserved"
 			defer func() {
 				pending = nil
@@ -323,6 +331,9 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 				artifact, route = "document_units_v3", strings.TrimSuffix(route, "_preserved")
 			}()
 			p := request(route, nil, 200)
+			if covered && (p.Binding == nil || p.Binding.Reason != "literal_disagreement") {
+				t.Fatalf("missing covered dispute: %+v", p.Binding)
+			}
 			if hidden && (p.Binding == nil || p.Binding.Reason != "unverified_text_layer") {
 				t.Fatalf("accepted hidden OCR: %+v", p.Binding)
 			}

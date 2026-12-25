@@ -408,6 +408,24 @@ func TestReviewCandidatesRequireMatchingReceiptAndRaster(t *testing.T) {
 	if full.reviewCandidates() == nil {
 		t.Fatal("missing valid full-page review")
 	}
+	// A barcode must be a whole identifier, even for older receipts.
+	// Preserve unconfirmed evidence for review without accepting it.
+	for _, tc := range []struct {
+		text, code                   string
+		confirmed, visible, disputed bool
+	}{
+		{"OPEN", "OPEN", true, true, false},
+		{"SN1234", "SN123", true, false, true},
+		{"ASN123", "SN123", true, false, true},
+		{"SN1234 SN123.", "SN123", true, true, false},
+		{"SN1234", "SN123", false, true, true},
+	} {
+		v := full
+		v.Grounding = strings.Replace(full.Grounding, `"text":"OPEN"`, fmt.Sprintf(`"text":%q,"detail":{"width":500,"height":900,"dpi":240,"rotation_ccw":0,"code128":%q,"corroborated":%t}`, tc.text, tc.code, tc.confirmed), 1)
+		if (v.reviewCandidates() != nil) != tc.visible || v.alternateDisagrees(tc.text) != tc.disputed {
+			t.Errorf("barcode receipt: %+v", tc)
+		}
+	}
 	full.Recovery.Calls = 2
 	crop.Recovery.Calls = 2
 	if full.reviewCandidates() == nil || crop.reviewCandidates() != nil {

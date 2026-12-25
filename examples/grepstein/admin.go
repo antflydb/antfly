@@ -717,23 +717,67 @@ func inventoryUnits(body map[string]any, corrected bool, query func(map[string]a
 			withGrounding = true
 			continue
 		}
-		if corrected {
-			for _, u := range page {
-				checkInventoryReading(object(u["_source"]))
+		// Process each response before advancing the cursor. In particular
+		// a retained transcript can embed the full displaced reading in
+		// ocr_output_quality. Do not accumulate that JSON across windows.
+		for _, u := range page {
+			if err := projectInventoryUnit(object(u["_source"]), corrected); err != nil {
+				return nil, err
 			}
 		}
 		units = append(units, page...)
-		if len(page) < limit || len(units) == window {
+		if len(page) < limit {
 			break
 		}
 		cursor, ok := page[len(page)-1]["_sort"].([]any)
 		if !ok || len(cursor) != 2 {
 			return nil, errors.New("missing inventory cursor")
 		}
+		pos, _ := cursor[0].(string)
+		key, _ := cursor[1].(string)
+		previous, _ := body["search_after"].([]any)
+		if pos == "" || key == "" || len(previous) == 2 && previous[0] == pos && previous[1] == key {
+			return nil, errors.New("invalid inventory continuation")
+		}
 		body["search_after"] = cursor
 		withGrounding = false
 	}
 	return units, nil
+}
+
+func projectInventoryUnit(src map[string]any, corrected bool) error {
+	prov := object(src["provenance"])
+	if prov == nil {
+		delete(src, "text")
+		return nil
+	}
+	crop := reviewCrop(prov)
+	delete(prov, "ocr_output_quality")
+	// Only copy the bounded, marked crop. Discard unsolicited projections.
+	prov["review_crop"] = crop
+	native := prov["native_text_diagnostics"]
+	delete(prov, "native_text_diagnostics")
+	if !corrected {
+		delete(src, "text")
+		delete(prov, "grounded_page_json")
+		return nil
+	}
+	checkInventoryReading(src)
+	quality := object(prov["quality"])
+	if native != nil && quality["version"] == float64(1) && quality["status"] == "accepted" && prov["method"] == "pdf_text" &&
+		prov["ocr_attempted"] == false && prov["ocr_used"] == false && (prov["extraction_status"] == nil || prov["extraction_status"] == "skipped_covered") &&
+		object(prov["tasks"])["ocr"] == "not_applicable" {
+		raw, err := json.Marshal(native)
+		var layer nativeLayer
+		if err != nil || json.Unmarshal(raw, &layer) != nil {
+			return errors.New("invalid native layer diagnostics")
+		}
+		if layer.unverified() {
+			quality["status"] = "needs_review"
+			quality["reasons"] = []string{"unverified_text_layer"}
+		}
+	}
+	return nil
 }
 
 func checkInventoryReading(src map[string]any) {
@@ -801,8 +845,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		if body["hierarchy"] != nil {
 			limit := body["limit"].(int)
 			pinned, _ := body["remote_snapshot"].(string)
-			if res.Live && (body["search_after"] != nil || len(res.Hits.Hits) == limit) ||
-				(body["remote_snapshot"] != nil || body["search_after"] != nil) && res.Snapshot != pinned {
+			if unitSnapshotChanged(pinned, res.Snapshot, res.Live, body["search_after"] != nil || len(res.Hits.Hits) == limit) {
 				return nil, errors.New("inventory snapshot changed")
 			}
 			if res.Snapshot != "" {
@@ -846,11 +889,6 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		// A full window may also be the final one. Probe just the next ID
 		// using the server's position cursor within the 100-unit limit.
 		if len(units) == 100 {
-			last, ok := units[99]["_sort"].([]any)
-			if !ok || len(last) != 2 {
-				return nil, errors.New("missing inventory cursor")
-			}
-			children["search_after"] = last
 			children["limit"] = 1
 			children["fields"] = []string{}
 			more, err := query(children)
@@ -873,21 +911,6 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if state == "" || quality["version"] != float64(1) {
 				state = "unknown"
 			}
-			// Apply the same pre-upgrade scan check as qualification. Keep
-			// diagnostics out of the response and the ordinary public query.
-			if p.units == correctedUnits && state == "accepted" && prov["method"] == "pdf_text" &&
-				prov["ocr_attempted"] == false && prov["ocr_used"] == false && prov["extraction_status"] == nil &&
-				object(prov["tasks"])["ocr"] == "not_applicable" && prov["native_text_diagnostics"] != nil {
-				raw, err := json.Marshal(prov["native_text_diagnostics"])
-				var layer nativeLayer
-				if err != nil || json.Unmarshal(raw, &layer) != nil {
-					return nil, errors.New("invalid native layer diagnostics")
-				}
-				if layer.unverified() {
-					state = "needs_review"
-					quality["reasons"] = []string{"unverified_text_layer"}
-				}
-			}
 			partial := prov["extraction_status"] == "failed_ocr" || object(prov["tasks"])["ocr"] == "partial"
 			counts[state]++
 			if !partial && (state == "accepted" || state == "recovered") {
@@ -897,7 +920,7 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			if page < 1 {
 				continue
 			}
-			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "recovery_interruption": discoveredInterruption(prov), "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": reviewCrop(prov)})
+			items = append(items, map[string]any{"id": id, "page": int(page) + max(0, int(first)-1), "version": src["version"], "tasks": prov["tasks"], "partial": partial, "status": state, "reasons": quality["reasons"], "warning": prov["extraction_warning"], "recovery_interruption": discoveredInterruption(prov), "reader_model": prov["reader_model"], "recovery": prov["ocr_recovery"], "review_crop": prov["review_crop"]})
 		}
 	}
 	if len(docs) < 4 {

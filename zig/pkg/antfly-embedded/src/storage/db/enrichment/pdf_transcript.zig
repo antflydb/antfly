@@ -74,7 +74,10 @@ pub const Edit = struct {
             page.native_text_diagnostics == null or !doc.hasMeaningfulOcrContent(page.text)) return false;
         if (std.mem.eql(u8, page.method, "reviewed_transcript"))
             return std.mem.eql(u8, page.extraction_status orelse "", "completed") and page.ocr_output_quality != null;
-        return std.mem.eql(u8, page.method, "pdf_text") and page.extraction_status == null and page.native_text_quality != null;
+        // Routing can explicitly retain a complete native text layer.
+        // The same digest and version guards apply to that source text.
+        return std.mem.eql(u8, page.method, "pdf_text") and page.native_text_quality != null and
+            (page.extraction_status == null or std.mem.eql(u8, page.extraction_status.?, "skipped_covered"));
     }
 
     // Borrowed for immediate serialization by the ordered PDF spool.
@@ -152,6 +155,16 @@ test "content aware OCR publishes only bound corrections and clears displaced sp
     defer a.free(native.ocr_output_quality.?);
     try std.testing.expect(!native.ocr_attempted and doc.pageTasks(native).?.ocr == .not_applicable);
     try std.testing.expect(Edit.editableNativePage(native));
+    saved.extraction_status = @constCast("skipped_covered");
+    saved.ocr_output_quality = @constCast("{\"comparison_disagreement\":true}");
+    try std.testing.expect(doc.pageQuality(saved).status == .needs_review);
+    const covered = try e.apply(a, saved);
+    defer a.free(covered.ocr_output_quality.?);
+    try std.testing.expect(!covered.ocr_attempted and doc.pageTasks(covered).?.ocr == .not_applicable);
+    saved.extraction_status = @constCast("skipped_blank");
+    try std.testing.expectError(invalid, e.apply(a, saved));
+    saved.extraction_status = null;
+    saved.ocr_output_quality = null;
     saved.native_text_diagnostics.?.invisible_runs = 2;
     try std.testing.expect(doc.pageQuality(saved).status != .needs_review);
     saved.native_text_diagnostics.?.invisible_runs = 105;

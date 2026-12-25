@@ -504,7 +504,10 @@ pub fn confirmsLiteral(a: std.mem.Allocator, unit: document.Unit, literal: []con
         const code = d.code128 orelse "";
         if (receipt.calls != 1 or d.width == 0 or d.height == 0 or d.width > 8192 or d.height > 8192 or d.dpi == 0 or d.dpi > 600 or
             d.rotation_ccw > 270 or d.rotation_ccw % 90 != 0 or code.len > 96 or
-            (d.corroborated and (code.len == 0 or std.mem.indexOf(u8, item.text, code) == null))) return false;
+            (d.corroborated and !recovery.containsCode(item.text, code))) return false;
+        // The reader may agree with a retained transcript yet miss an
+        // independently decoded identifier. Leave that conflict for review.
+        if (code.len != 0 and !d.corroborated) return false;
     }
     return sameLiteral(literal, item.text);
 }

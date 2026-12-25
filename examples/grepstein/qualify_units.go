@@ -109,6 +109,15 @@ func oversizedUnitResponse(err error) bool {
 	return errors.Is(err, errCorpusResponseTooLarge) || errors.As(err, &upstream) && upstream.StatusCode == http.StatusRequestEntityTooLarge
 }
 
+// One short response can stand alone. After requesting a retained
+// snapshot, reject live results even if they echo the requested token.
+func unitSnapshotChanged(pinned, returned string, live, continuing bool) bool {
+	if pinned != "" {
+		return live || returned != pinned
+	}
+	return continuing && (live || returned == "")
+}
+
 func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, export *recordExport, expectedAttempts int, requirePDFIdentity bool, failedPages []int, baseline *ocrInventory, review literalReview, visit func(int, string) error, comparisons ...comparisonSet) (int, error) {
 	var expectedPDF string
 	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && (unitsArtifact != corpusUnits || visit != nil) {
@@ -234,7 +243,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		if page.Status != 200 || hasQueryErrors(page.Errors) || page.Hits == nil || page.Hits.Hits == nil || len(page.Hits.Hits) > pageSize || (len(page.Error) > 0 && string(page.Error) != "null") {
 			return 0, fmt.Errorf("%s: native unit traversal is incomplete", id)
 		}
-		if page.Live && (cursor != nil || len(page.Hits.Hits) == pageSize) || (cursor != nil || snapshot != "") && page.Snapshot != snapshot {
+		if unitSnapshotChanged(snapshot, page.Snapshot, page.Live, cursor != nil || len(page.Hits.Hits) == pageSize) {
 			return 0, fmt.Errorf("%s: native unit snapshot changed", id)
 		}
 		snapshot = page.Snapshot
@@ -377,7 +386,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					native := p.Attempted != nil && !*p.Attempted && p.OCRUsed != nil && !*p.OCRUsed &&
 						p.Tasks.OCR == "not_applicable" && p.Tasks.Native == "completed" &&
 						strings.TrimSpace(text) != ""
-					if native && p.Method == "pdf_text" && p.Status == "" &&
+					// A covered route finished native extraction without invoking
+					// the reader. Its literal may still conflict with a frozen page.
+					if native && p.Method == "pdf_text" && (p.Status == "" || p.Status == "skipped_covered") &&
 						(p.Quality.Status == "needs_review" || p.Quality.Status == "accepted") {
 						nativeReview = true
 						if reason == "" && expectedPDF != "" && p.Native.unverified() {
@@ -480,7 +491,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			break
 		}
 		next := hits[len(hits)-1].Sort
-		if snapshot == "" || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
+		if len(next) != 2 || next[0] == "" || next[1] == "" || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
 			return 0, fmt.Errorf("%s: native unit traversal has no stable continuation", id)
 		}
 		cursor = next

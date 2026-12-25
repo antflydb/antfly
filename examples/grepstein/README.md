@@ -1696,9 +1696,10 @@ The comparison treats repeated words separately and can flag valid
 corrections. Inspect the original, verified transcript and citations before
 resolving a difference. A generated description or a pending reviewer
 suggestion cannot replace literal evidence. The check bounds each page at
-2 MiB and the retained baseline per worker at 8 MiB per source window.
-Only legacy v1 comparison pages may lack a page hash, and only when the
-manifest digest matches the pinned source or the new PDF digest independently
+2 MiB. Each worker retains up to 8 MiB of literal data per baseline per
+source window, or 16 MiB for the two frozen baselines of v3_preserved.
+Only legacy v1 and v2 comparison pages may lack a page hash, and only when
+the manifest digest matches the pinned source or the new PDF digest independently
 confirms the same generation-pinned, content-addressed GCS object. Missing
 digests permit comparison only. Never retain unbound legacy text. Repair missing candidate hashes
 before promotion. Keep the old physical indexes for rollback.
