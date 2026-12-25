@@ -17120,8 +17120,8 @@ pub const Node = struct {
             if (err == error.EmbeddingIdentityMismatch) return ctx.status(409).json(.{ .@"error" = "MODEL_IDENTITY_MISMATCH", .message = "embedding assets or recipe differ from the pinned index identity" });
             if (isInferenceExecutorContractError(err)) return inferenceExecutorContractFailureResponse(ctx, err);
             if (isEmbedRequestOptionError(err)) {
-                return ctx.status(if (err == error.EmbeddingInputTooLong) @as(u16, 413) else @as(u16, 400)).json(.{
-                    .@"error" = "INVALID_REQUEST",
+                return ctx.status(embedRequestOptionErrorStatus(err)).json(.{
+                    .@"error" = embedRequestOptionErrorCode(err),
                     .message = embedRequestOptionErrorMessage(err),
                 });
             }
@@ -46042,6 +46042,22 @@ fn isEmbedRequestOptionError(err: anyerror) bool {
         => true,
         else => false,
     };
+}
+
+/// A flat input past the token limit answers what a group and a per-item
+/// failure answer: 413 INPUT_TOO_LONG. It used to answer 413 INVALID_REQUEST.
+fn embedRequestOptionErrorStatus(err: anyerror) u16 {
+    return if (err == error.EmbeddingInputTooLong) 413 else 400;
+}
+fn embedRequestOptionErrorCode(err: anyerror) []const u8 {
+    return if (err == error.EmbeddingInputTooLong) "INPUT_TOO_LONG" else "INVALID_REQUEST";
+}
+
+test "a flat embedding input past the token limit answers 413 INPUT_TOO_LONG" {
+    try std.testing.expectEqual(@as(u16, 413), embedRequestOptionErrorStatus(error.EmbeddingInputTooLong));
+    try std.testing.expectEqualStrings("INPUT_TOO_LONG", embedRequestOptionErrorCode(error.EmbeddingInputTooLong));
+    try std.testing.expectEqual(@as(u16, 400), embedRequestOptionErrorStatus(error.InvalidEmbeddingDimensions));
+    try std.testing.expectEqualStrings("INVALID_REQUEST", embedRequestOptionErrorCode(error.InvalidEmbeddingDimensions));
 }
 
 fn embedRequestOptionErrorMessage(err: anyerror) []const u8 {
