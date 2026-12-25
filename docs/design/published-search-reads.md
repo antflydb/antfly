@@ -128,6 +128,25 @@ scope. Preserve existing Lite data and ordinary single-request reads.
   release and reacquisition. Run 1638 passed the commit, proposal and
   lost-reply disjoint QuePaxa cases with recovery isolation enabled.
 
+- Run 1639 passed 80 tests with the pending read projection treated
+  as a cache miss. Across 1640–1642 four clusters completed, while
+  three stopped on the initial write with `transaction_precommit_aborted`.
+  The traced failure showed no completed placement or participant
+  PREPARE. Cached transaction routing and Raft validation could both
+  reject a pending projection without asking the authority.
+- Run 1643 passed all 139 steps and 92 tests after closing both write
+  paths. Run 1644 passed five consecutive fresh three-voter Raft
+  clusters, including the first seed, cross-frontend histogram,
+  remote proposal, crash and revision-floor reads. Run 1645 passed
+  the synchronous, proposal and lost-reply cases on disjoint QuePaxa
+  groups. These are local regressions. Sustained qualification and
+  independent release-branch checks remain open.
+
+- Run 1646 completed 1,263 exact reads and 100 replacements on 16
+  shards with both pairs of final checks correct. Timing was rejected
+  because four external Zig processes were detected at every sample.
+  Run 1647 passed live and cold-restart reads at the acknowledged floor.
+
 ### Published admission design
 
 The HTTP default keeps the existing read barrier for legacy tables.
@@ -139,6 +158,14 @@ removes a minimum revision. A join companion, graph reader, continuation
 or explicit floor keeps its original admission requirements. A planner
 that declines the query restores the barrier outside the read activity
 and checks the route again before fallback.
+
+A cached pre-activation range cannot prove that the table is still
+pending. The outer session refreshes that projection before pinning
+readers. Its children cannot refresh independently. Likewise, a cached
+pending participant invalidates the entire transaction placement fast
+path. Raft decision checks then send the original complete route to
+metadata without claiming a verified revision. The authoritative view
+must still reject a missing timeline. No mutation or query is replayed.
 
 An owner can advertise support during ranked preparation. Use the same
 authenticated capture operation with an acknowledged capability bit.

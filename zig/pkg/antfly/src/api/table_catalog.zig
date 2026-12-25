@@ -761,6 +761,31 @@ test "retained read client search cohort confirms a newer pinned activation agai
         .free_routing_snapshot = Fixture.free,
         .acquire_routing_generation = Fixture.acquire,
     } };
+    {
+        var pending_tables = tables;
+        pending_tables[0].requires_statement_timeline = true;
+        pending_tables[0].statement_timeline = null;
+        const pending = try RoutingGeneration.create(alloc, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 16, .tables = &pending_tables, .ranges = &ranges }, .{});
+        defer pending.release();
+        fixture.cached = pending;
+        defer fixture = .{ .cached = cached, .live = live };
+        var refreshed = try RoutingSession.initForRoute(alloc, base, "docs", .all_ranges, null);
+        defer refreshed.deinit();
+        try std.testing.expect(refreshed.authoritative);
+        try std.testing.expect((try refreshed.tableRoutingView("docs", .{})).timeline_installed);
+        try std.testing.expectEqual(1, fixture.confirmations);
+
+        fixture.live = pending;
+        var blocked = try RoutingSession.initForRoute(alloc, base, "docs", .all_ranges, null);
+        defer blocked.deinit();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, blocked.tableRoutingView("docs", .{}));
+        try std.testing.expectEqual(2, fixture.confirmations);
+        fixture.live = live;
+        var child = try RoutingSession.initForRoute(alloc, blocked.catalog(), "docs", .all_ranges, null);
+        defer child.deinit();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, child.tableRoutingView("docs", .{}));
+        try std.testing.expectEqual(2, fixture.confirmations);
+    }
     const lineage = tables[0].statement_timeline.?.lineage;
     {
         var observed = try RoutingSession.initForRoute(alloc, base, "docs", .all_ranges, null);
@@ -1374,6 +1399,12 @@ pub const RoutingSession = struct {
         try budget.checkpoint();
         const table_index = self.table_indexes.get(table_name) orelse return false;
         const table = self.snapshot.value.tables[table_index];
+        // Activation changes visibility without moving a range. A positive
+        // range match in a pre-activation projection is still a cache miss.
+        // Only the outer session may replace it. Children keep their parent's
+        // generation and the normal fence checks reject pending access.
+        if (self.base.vtable != &vtable and table.requires_statement_timeline and
+            table.statement_timeline == null) return false;
         const ranges = if (self.table_range_refs.get(table.table_id)) |entry| entry.ranges else &.{};
         return switch (query) {
             .table => true,
@@ -2386,7 +2417,9 @@ pub fn validateRaftDecision(source: CatalogSource, table_name: []const u8, fence
         const generation = peek(catalog.ptr) orelse break :verified null;
         defer generation.release();
         const route = generationDecisionRoute(generation, table_name, fence.route.group_id, budget) catch |err| switch (err) {
-            error.TableNotFound, error.TopologyChanged => break :verified null,
+            // A pending projection cannot validate an active fence. Send
+            // the complete route to the authority without a revision hint.
+            error.TableNotFound, error.TopologyChanged, error.StorageReadTemporarilyUnavailable => break :verified null,
             else => return err,
         };
         if (route.catalog_revision != 0 and route.metadata_incarnation != null and route.metadata_group_id == fence.metadata_group_id and std.meta.eql(route.metadata_incarnation, fence.metadata_incarnation) and

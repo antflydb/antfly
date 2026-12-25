@@ -19,6 +19,7 @@ import os
 import re
 import time
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -36,6 +37,11 @@ def activation_errors(cluster):
         with path.open("rb") as stream:
             stream.seek(max(0, path.stat().st_size - 65536))
             for line in stream:
+                failure = re.search(rb"statement_failure phase=(\w+) cause=(\w+)", line)
+                if failure:
+                    counts[
+                        ("statement", *[x.decode("ascii") for x in failure.groups()])
+                    ] += 1
                 destination = re.search(
                     rb"statement destination (\w+)((?: \w+=(?:true|false|[0-9]+))+)",
                     line,
@@ -66,6 +72,19 @@ def activation_errors(cluster):
                         if match:
                             counts[(stage, match[1].decode("ascii"))] += 1
     return counts.most_common(12)
+
+
+def test_activation_diagnostics_distinguish_stale_route_from_activation(tmp_path):
+    path = tmp_path / "voter.log"
+    path.write_bytes(
+        b"statement activation deferred err=InvalidTimelineOwner\n"
+        b"statement_failure phase=span cause=StorageReadTemporarilyUnavailable table=private\n"
+    )
+    cluster = SimpleNamespace(metadata_log_paths=[], data_log_paths=[path])
+    assert dict(activation_errors(cluster)) == {
+        ("activation", "InvalidTimelineOwner"): 1,
+        ("statement", "span", "StorageReadTemporarilyUnavailable"): 1,
+    }
 
 
 def hourly_fixture(name):

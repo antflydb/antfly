@@ -5239,7 +5239,10 @@ fn admittedCachedRoutes(authority: table_catalog.CatalogSource, names: []const [
     id.requireIncarnation(bound) catch return null;
     for (names, checks) |name, *check| {
         const table = candidate.indexed.tableRoutingView(name, budget) catch |err| switch (err) {
-            error.TableNotFound => return null,
+            // The cached generation can predate activation even when all
+            // ranges match. Require a complete authoritative read before
+            // dispatching BEGIN or rejecting the placement.
+            error.TableNotFound, error.StorageReadTemporarilyUnavailable => return null,
             else => return err,
         };
         if (candidate.indexed.tableRanges(table.table_id).len == 0) return null;
@@ -8154,6 +8157,21 @@ fn implementationTests() type {
             try std.testing.expect(try admittedCachedRoutes(source, &.{ "docs", "missing" }, &checks, null, .{}) == null);
             try std.testing.expect(try admittedCachedRoutes(source, names, &checks, @splat(0xaa), .{}) == null);
             try std.testing.expectEqual(0, fixture.calls);
+            {
+                var pending_tables = tables;
+                pending_tables[1].requires_statement_timeline = true;
+                var pending = snapshot;
+                pending.tables = &pending_tables;
+                pending.change_token = metadata_api.CatalogRoutingChangeToken.fromSnapshot(pending);
+                const stale = try table_catalog.RoutingGeneration.create(std.testing.allocator, pending, .{});
+                defer stale.release();
+                fixture.generation = stale;
+                defer fixture.generation = g;
+                try std.testing.expect(try admittedCachedRoutes(source, names, &checks, null, .{}) == null);
+                try std.testing.expectEqual(0, fixture.calls);
+                try std.testing.expectEqual(1, stale.refs.load(.acquire));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, stale.indexed.tableRoutingView("audit", .{}));
+            }
             const exact = (try admittedCachedRoutes(source, names, &checks, @splat(0x11), .{})) orelse return error.TestUnexpectedResult;
             exact.release();
             try std.testing.expectEqual(1, fixture.calls);
