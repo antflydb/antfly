@@ -49,15 +49,15 @@ vllm_start() {
   export START_WAIT=900
   export VLLM_ARGS="--max-model-len $CTX --gpu-memory-utilization ${VLLM_SHARE:-0.4} --tensor-parallel-size 1 --limit-mm-per-prompt {\"image\":0} $VLLM_EXTRA"
   # Its start-up memory profile fails when another process frees memory meanwhile: try twice.
-  "$ref/server.sh" start inkling-vllm 18990 vllm "$M" || "$ref/server.sh" start inkling-vllm 18990 vllm "$M"
+  "$ref/server.sh" start inkling-vllm 28990 vllm "$M" || "$ref/server.sh" start inkling-vllm 28990 vllm "$M"
 }
 cmd=${1:?command}; shift
 case $cmd in
   ids)
     ref_kind=${1:-vllm}
     case $ref_kind in
-      vllm) vllm_start || exit 1; url=http://127.0.0.1:18990; served=inkling-vllm;;
-      llama) LLAMA_CTX=4096 "$ref/server.sh" start inkling-llama 18992 llama "${GGUF:?set GGUF}"; url=http://127.0.0.1:18992; served=llama;;
+      vllm) vllm_start || exit 1; url=http://127.0.0.1:28990; served=inkling-vllm;;
+      llama) LLAMA_CTX=4096 "$ref/server.sh" start inkling-llama 28992 llama "${GGUF:?set GGUF}"; url=http://127.0.0.1:28992; served=llama;;
     esac
     n=0
     for p in "What is the capital of France?" "Describe a lighthouse in two sentences."; do
@@ -71,16 +71,16 @@ case $cmd in
     kind=${1:?kind}; depths=${2:?paragraphs}; tokens=${3:?tokens}; reps=${4:?reps}; tag=${5:-$kind}
     case $kind in
       ours)
-        "$ref/server.sh" start inkling-ours 18991 ours x
-        arm="ours=ours=http://127.0.0.1:18991=thinkingmachines/Inkling-2-Mini=$(cat "$WORK/srv/inkling-ours.pid")"
+        "$ref/server.sh" start inkling-ours 28991 ours x
+        arm="ours=ours=http://127.0.0.1:28991=thinkingmachines/Inkling-2-Mini=$(cat "$WORK/srv/inkling-ours.pid")"
         body='{"ours":{"reasoning_effort":0}}'; name=inkling-ours;;
       vllm)
         vllm_start || exit 1
-        arm="vllm=vllm=http://127.0.0.1:18990=inkling-vllm=$(cat "$WORK/srv/inkling-vllm.pid")"
+        arm="vllm=vllm=http://127.0.0.1:28990=inkling-vllm=$(cat "$WORK/srv/inkling-vllm.pid")"
         body='{"vllm":{"chat_template_kwargs":{"reasoning_effort":0}}}'; name=inkling-vllm;;
       llama)
-        LLAMA_CTX=$CTX "$ref/server.sh" start inkling-llama 18992 llama "${GGUF:?set GGUF}"
-        arm="llama=llama=http://127.0.0.1:18992=x=$(cat "$WORK/srv/inkling-llama.pid")"
+        LLAMA_CTX=$CTX "$ref/server.sh" start inkling-llama 28992 llama "${GGUF:?set GGUF}"
+        arm="llama=llama=http://127.0.0.1:28992=x=$(cat "$WORK/srv/inkling-llama.pid")"
         body='{"llama":{"chat_template_kwargs":{"reasoning_effort":0}}}'; name=inkling-llama;;
       *) echo "unknown kind $kind" >&2; exit 2;;
     esac

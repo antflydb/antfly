@@ -45,28 +45,29 @@ store=$HOME/.antfly/inference/models
 case $kind in
   ours)
     om=${OURS_MODEL:-google/diffusiongemma-26B-A4B-it-bf16-gguf}
-    env=()
-    # The fork's GGUF carries no tokenizer our loader reads, and the store's
-    # GGUF directory has no tokenizer.json: serve from a model root of
-    # symlinks that adds the safetensors snapshot's tokenizer files.
+    # The fork's GGUF carries no tokenizer our loader reads and the store's
+    # GGUF directory has no tokenizer.json. The loader refuses artifacts
+    # outside the model root (symlinks out of it), so serve a sibling
+    # directory in the store of hard links: the GGUF and the safetensors
+    # snapshot's tokenizer files, no copies.
     if [ ! -e "$store/$om/tokenizer.json" ]; then
-      root=$WORK/models; mkdir -p "$root/$om"
-      for f in "$store/$om"/*; do ln -sfn "$f" "$root/$om/$(basename "$f")"; done
-      for f in tokenizer.json tokenizer_config.json; do
-        ln -sfn "$store/google/diffusiongemma-26B-A4B-it/$f" "$root/$om/$f"
+      served=$om-served; mkdir -p "$store/$served"
+      for f in "$store/$om"/*.gguf "$store/$om/model_manifest.json" \
+        "$store/google/diffusiongemma-26B-A4B-it/tokenizer.json" "$store/google/diffusiongemma-26B-A4B-it/tokenizer_config.json"; do
+        [ -e "$store/$served/$(basename "$f")" ] || ln "$f" "$store/$served/$(basename "$f")"
       done
-      env=(ANTFLY_INFERENCE_MODELS_DIR="$root")
+      om=$served
     fi
-    "$here/server.sh" start dg-ours 18993 ours x "${env[@]}"
-    arm="ours=ours=http://127.0.0.1:18993=$om=$(cat "$WORK/srv/dg-ours.pid")"
+    "$here/server.sh" start dg-ours 28993 ours x
+    arm="ours=ours=http://127.0.0.1:28993=$om=$(cat "$WORK/srv/dg-ours.pid")"
     body="{\"ours\":{\"ignore_eos\":$([ $eos = true ] && echo false || echo true)}}"; name=dg-ours;;
   vllm)
     export START_WAIT=1500
     export VLLM_ARGS="--max-model-len ${CTX:-40000} --gpu-memory-utilization ${VLLM_SHARE:-0.55} --tensor-parallel-size 1 --attention-backend TRITON_ATTN --generation-config vllm --hf-overrides {\"diffusion_sampler\":\"entropy_bound\",\"diffusion_entropy_bound\":0.1} --diffusion-config {\"canvas_length\":256} --limit-mm-per-prompt {\"image\":0} $VLLM_EXTRA"
     M=${MODEL:-$HOME/.antfly/inference/models/google/diffusiongemma-26B-A4B-it}
     # Its start-up memory profile fails when another process frees memory meanwhile: try twice.
-    "$here/server.sh" start dg-vllm 18994 vllm "$M" || "$here/server.sh" start dg-vllm 18994 vllm "$M" || exit 1
-    arm="vllm=vllm=http://127.0.0.1:18994=dg-vllm=$(cat "$WORK/srv/dg-vllm.pid")"
+    "$here/server.sh" start dg-vllm 28994 vllm "$M" || "$here/server.sh" start dg-vllm 28994 vllm "$M" || exit 1
+    arm="vllm=vllm=http://127.0.0.1:28994=dg-vllm=$(cat "$WORK/srv/dg-vllm.pid")"
     body="{\"vllm\":{\"ignore_eos\":$([ $eos = true ] && echo false || echo true)}}"; name=dg-vllm;;
   *) echo "unknown kind $kind" >&2; exit 2;;
 esac
