@@ -252,6 +252,7 @@ class StandaloneAuthServer:
         port: int,
         *,
         storage_engine: str | None = None,
+        file_keyring: Path | None = None,
         root_parent: Path | None = None,
         oauth: dict | list[dict] | None = None,
         identity: dict | list[dict] | None = None,
@@ -312,6 +313,8 @@ class StandaloneAuthServer:
                 command.extend(["--storage-engine", storage_engine])
                 if storage_engine == "lite":
                     command.extend(["--storage-path", str(root / "db.aflite")])
+            if file_keyring is not None:
+                command.extend(["--file-keyring", str(file_keyring)])
             self.command = tuple(command)
             self.proc: subprocess.Popen[str] | None = None
             setup.pop_all()
@@ -335,8 +338,8 @@ class StandaloneAuthServer:
         if not wait_for_server(
             self.api_url, allow_unauthorized=True, processes=[("server", self.proc)]
         ):
+            out = self.debug_logs()
             self.stop()
-            out = _read_log_tail(self.log_path)
             raise RuntimeError(
                 f"Auth standalone failed to start at {self.api_url}\n{out}"
             )
@@ -2884,3 +2887,267 @@ def test_standalone_oauth_discovery(
         assert status(new) == 200
         time.sleep(7.1)
         assert status(new) == 503
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_engine", ["local", "lite"])
+def test_standalone_ranked_grant_revocation(
+    tmp_path,
+    inference_reranker_server,
+    progressive_openai_embedder,
+    storage_engine,
+    record_property,
+):
+    """A regrant during reranking cannot release an earlier ranked page or graph."""
+    import shutil
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file() or (
+        storage_engine == "local" and not shutil.which(ISSUER_GO)
+    ):
+        pytest.skip("requires standalone Antfly and Go")
+    issuer = "https://id.example"
+    role = "role:engineering"
+    # The standalone runtime admits mapped identities only on local storage.
+    # Lite uses an independently revocable native bearer credential.
+    lite = storage_engine == "lite"
+    ring = None
+    if lite:
+        ring = tmp_path / "file-keyring.json"
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                {
+                    "active": "owner",
+                    "keys": [{"id": "owner", "key": os.urandom(32).hex()}],
+                }
+            )
+        )
+    server = StandaloneAuthServer(
+        binary,
+        "127.0.0.1",
+        find_free_port(),
+        storage_engine=storage_engine,
+        file_keyring=ring,
+        oauth=None
+        if lite
+        else {
+            "issuer": issuer,
+            "audience": "antfly",
+            "jwks_file": str(tmp_path / "oauth.jwks"),
+            "mappings": [{"group": "engineering", "role": role}],
+            "table_grants": [{"role": role, "table": "docs", "operation": "read"}],
+        },
+    )
+    model = inference_reranker_server
+    try:
+        admin = AuthApi(server.api_url, server)
+        admin.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+        admin.create_table("docs")
+        admin.post(
+            "/tables/docs/indexes/links",
+            {"type": "graph", "edge_types": [{"name": "cites", "field": "links"}]},
+        )
+        admin.put(
+            "/tables/docs/artifacts/dense/enrichment",
+            {
+                "kind": "embedding",
+                "field": "body",
+                "expected_dims": 3,
+                "producer": {
+                    "provider": "openai",
+                    "model": "text-embedding-3-small",
+                    "url": progressive_openai_embedder.url,
+                },
+            },
+        )
+        admin.post(
+            "/tables/docs/indexes/semantic",
+            {"type": "embeddings", "sources": [{"artifact": "dense"}]},
+        )
+        admin.batch_write(
+            "docs",
+            {
+                "sync_level": "enrichments",
+                "inserts": {
+                    "origin": {
+                        "body": "classified comet",
+                        "region": "west",
+                        "links": ["destination"],
+                    },
+                    "destination": {"body": "protected target", "region": "east"},
+                },
+            },
+        )
+        if lite:
+            with (server.root / "db.aflite").open("rb") as stream:
+                assert b"antfly/lite-file-key/aes256-gcm/v1" in stream.read(65536)
+            admin.post(
+                "/auth/v1/users/reader",
+                {
+                    "password": "reader",
+                    "initial_policies": [
+                        {"resource_type": "table", "resource": "docs", "type": "read"}
+                    ],
+                },
+            )
+            keys = "/auth/v1/users/reader/api-keys"
+            token = admin.post(keys, {"name": "reader"})["encoded"]
+            policy = "/auth/v1/users/reader/row-filters/docs"
+        else:
+            token = _oauth_fixture(tmp_path, issuer)
+            policy = f"/auth/v1/subjects/{role}/row-filters/docs"
+        reader = AuthApi(server.api_url, server)
+        reader.s.headers["Authorization"] = "Bearer " + token
+        path = "/tables/docs/query"
+        query = {
+            "full_text_search": {"field": "body", "match": "comet"},
+            "highlight": {"fields": ["body"]},
+            "aggregations": {
+                "regions": {"type": "terms", "field": "region", "size": 10}
+            },
+            "graph_queries": {
+                "walk": {
+                    "index": "links",
+                    "traverse": {
+                        "start": {"result_ref": "$query_results", "limit": 1},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                    },
+                }
+            },
+            "reranker": {
+                "provider": "antfly",
+                "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                "url": model.url,
+                "field": "body",
+            },
+            "profile": True,
+            "limit": 10,
+        }
+
+        def visible():
+            page = reader.post(path, query)["responses"][0]
+            assert page["profile"]["reranker"]["documents_reranked"] == 1
+            (hit,) = page["hits"]["hits"]
+            assert hit["_id"] == "origin" and hit["_highlights"]["body"]
+            assert page["aggregations"]["regions"]["buckets"][0]["key"] == "west"
+            assert [n["key"] for n in page["graph_results"]["walk"]["nodes"]] == [
+                "destination"
+            ]
+
+        def during_model(change, credential=token, *, provider=model, payload=query):
+            changed = threading.Event()
+
+            def before_reply(inputs=None):
+                if inputs is not None and payload["semantic_search"] not in inputs:
+                    return
+                provider.before_reply = None
+                change()
+                changed.set()
+
+            provider.before_reply = before_reply
+            response = reader.request_raw(
+                "POST",
+                path,
+                json=payload,
+                headers={"Authorization": "Bearer " + credential},
+            )
+            assert changed.is_set(), response.text
+            return response
+
+        def withheld(response):
+            assert response.status_code == 403, response.text
+            for marker in (
+                "classified",
+                "origin",
+                "destination",
+                "west",
+                '"hits"',
+                '"graph_results"',
+                '"_highlights"',
+                '"aggregations"',
+                '"profile"',
+            ):
+                assert marker not in response.text
+
+        def revoke_and_regrant():
+            admin.put(policy, {"term": {"region": "north"}})
+            # Observe effective revocation on a separate connection before regrant.
+            hidden = requests.get(
+                reader.url + "/tables/docs/documents/origin",
+                headers={"Authorization": "Bearer " + token},
+                timeout=10,
+            )
+            assert hidden.status_code == 404
+            admin.delete(policy)
+
+        def unrelated():
+            admin.put(
+                "/auth/v1/subjects/role:unrelated/row-filters/docs",
+                {"term": {"region": "north"}},
+            )
+
+        visible()
+        if not lite:
+            allowed = during_model(unrelated)
+            assert allowed.status_code == 200, allowed.text
+            assert allowed.json()["responses"][0]["hits"]["hits"][0]["_id"] == "origin"
+        withheld(during_model(revoke_and_regrant))
+        record_property("ranked_revocation", "rerank-regrant")
+        visible()
+
+        # A policy change in query embedding must also prevent sending
+        # the candidate documents to a downstream model.
+        semantic = {
+            **query,
+            "indexes": ["semantic"],
+            "semantic_search": "comet revision check",
+        }
+        before = model.requests_received
+        withheld(
+            during_model(
+                revoke_and_regrant,
+                provider=progressive_openai_embedder,
+                payload=semantic,
+            )
+        )
+        assert model.requests_received == before
+        record_property("ranked_revocation", "embedding-regrant")
+        page = reader.post(path, semantic)["responses"][0]
+        assert page["profile"]["reranker"]["documents_reranked"] > 0
+        assert model.requests_received > before
+
+        if lite:
+            temporary = admin.post(keys, {"name": "revoke"})
+            retired = temporary["encoded"]
+
+            def invalidate():
+                admin.delete(f"{keys}/{temporary['key_id']}")
+        else:
+            # Park only the last few seconds of the token's life inside the model.
+            retired = (tmp_path / "expiring.jwt").read_text()
+            expiry = json.loads(base64.urlsafe_b64decode(retired.split(".")[1] + "=="))[
+                "exp"
+            ]
+            time.sleep(max(0, expiry - time.time() - 4))
+
+            def invalidate():
+                time.sleep(max(0, expiry - time.time() + 0.1))
+
+        withheld(during_model(invalidate, retired))
+        before = model.requests_received
+        retry = reader.request_raw(
+            "POST", path, json=query, headers={"Authorization": "Bearer " + retired}
+        )
+        assert retry.status_code == 401, retry.text
+        assert model.requests_received == before
+        visible()
+        record_property(
+            "ranked_revocation",
+            "encrypted-lite-key-revoked" if lite else "mapped-token-expired",
+        )
+    finally:
+        progressive_openai_embedder.before_reply = None
+        model.before_reply = None
+        server.stop()

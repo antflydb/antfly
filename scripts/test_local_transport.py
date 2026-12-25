@@ -186,6 +186,15 @@ def results(path, names, *, volume=False):
                         )
                     ),
                 )
+        if name.startswith("test_auth.py::test_standalone_ranked_grant_revocation["):
+            props = ET.SubElement(case, "properties")
+            outcome = (
+                "mapped-token-expired"
+                if name.endswith("[local]")
+                else "encrypted-lite-key-revoked"
+            )
+            for step in ("rerank-regrant", "embedding-regrant", outcome):
+                ET.SubElement(props, "property", name="ranked_revocation", value=step)
         if name in local.ISSUER_TESTS:
             mode, policy, group, leaf, accepted = local.ISSUER_VARIANTS[
                 local.ISSUER_TESTS[name]
@@ -598,6 +607,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("tenant-fleet-recovery", 3, {"antfly", "tenant_sdk"}),
         ("tenant-chain-recovery", 4, {"antfly", "tenant_sdk"}),
         ("protected-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
+        ("ranked-grant-revocation", 2, {"antfly", "go"}),
         ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
         ("go-sdk-ingress", 4, {"antfly", "go_tls", "psql", "openssl", "haproxy"}),
         ("encrypted-native-archives", 4, {"antfly"}),
@@ -639,6 +649,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             "ANTFLY_RELEASED_LAKE_BIN",
             "ANTFLY_S3_TEST_TLS_PROXY",
         }.intersection(env)
+        assert ("ANTFLY_ISSUER_GO" in env) == ("go" in expected_tools)
         if focus == local.ISSUER_FOCUS:
             assert env["ANTFLY_ISSUER_PROXY"] == str(tools[2])
             assert env["ANTFLY_ISSUER_GO"] == str(tools[0].parent / "utility")
@@ -670,6 +681,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     local.TENANT_VOLUME_FOCUS,
                     local.GO_TLS_FOCUS,
                     local.ISSUER_FOCUS,
+                    local.RANKED_FOCUS,
                 )
                 else name
                 for name in expected
@@ -1550,4 +1562,25 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
     final.set("value", value.replace(field, replacement))
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="issuer"):
+        local.verify_results(path, matrix)
+
+
+@pytest.mark.parametrize("change", ["missing", "repeated", "swapped", "wrong-engine"])
+def test_ranked_revocation_requires_both_model_checks_and_credential(tmp_path, change):
+    path = tmp_path / "report.xml"
+    matrix = local.FOCUSED[local.RANKED_FOCUS]
+    suite = results(path, sorted(local.expected_cases(matrix)))
+    _, report = local.verify_results(path, matrix)
+    assert set(report["ranked_revocation"]) == {"local", "lite"}
+    props = suite[0].find("properties")
+    if change == "missing":
+        props.remove(props[0])
+    elif change == "repeated":
+        props.append(props[0])
+    elif change == "swapped":
+        props[0], props[1] = props[1], props[0]
+    else:
+        props[-1].set("value", suite[1].find("properties")[-1].get("value"))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="ranked revocation"):
         local.verify_results(path, matrix)

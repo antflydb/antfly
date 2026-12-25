@@ -100,6 +100,9 @@ TENANT_VOLUME_FOCUS = "mounted-tenant-recovery"
 OWNER_FOCUS = "encrypted-sql-owners"
 GO_TLS_FOCUS = "go-sdk-ingress"
 ISSUER_FOCUS = "oauth-issuer-tls"
+RANKED_FOCUS = "ranked-grant-revocation"
+RANKED_PROOFS = {"local": "mapped-token-expired", "lite": "encrypted-lite-key-revoked"}
+RANKED_CASE = "test_standalone_ranked_grant_revocation"
 DERIVED_FOCUS = "encrypted-derived-grants"
 RAFT_DERIVED_FOCUS = "encrypted-raft-derived-grants"
 QUEPAXA_DERIVED_FOCUS = "encrypted-quepaxa-derived-grants"
@@ -329,6 +332,7 @@ FOCUSED = {
     OWNER_FOCUS: {"test_sql_boot_enrollment": OWNER_CASES},
     GO_TLS_FOCUS: {"test_post_quantum_ingress": GO_TLS_CASES},
     ISSUER_FOCUS: {"test_auth": ISSUER_CASES},
+    RANKED_FOCUS: {"test_auth": {RANKED_CASE: tuple(RANKED_PROOFS)}},
     TENANT_VOLUME_FOCUS: {
         "test_tenant_failover": {
             "test_mounted_tenant_streamed_snapshot": tuple(TENANT_STORAGE_ROUTES),
@@ -1091,6 +1095,16 @@ def verify_results(path, matrix, *, require_volume=False):
                 "successor": successor,
                 "verified_directories": 6,
             }
+        if matrix == FOCUSED[RANKED_FOCUS]:
+            engine = name.rsplit("[", 1)[1].removesuffix("]")
+            checks = [
+                prop.get("value")
+                for prop in case.findall("./properties/property")
+                if prop.get("name") == "ranked_revocation"
+            ]
+            if checks != ["rerank-regrant", "embedding-regrant", RANKED_PROOFS[engine]]:
+                raise ValueError(f"invalid ranked revocation evidence: {name}")
+            timings.setdefault("ranked_revocation", {})[engine] = checks
         if issuer := issuer_measurements(case, name):
             timings.setdefault("issuer_tls", {})[ISSUER_TESTS[name]] = issuer
         timings.update(relay_measurements(case, name))
@@ -1252,6 +1266,8 @@ def qualify_focused(binary, focus, *, released=None, released_sha256=None, proxy
             ("psql", "ANTFLY_PSQL"),
             ("go_tls", "ANTFLY_GO_TLS_PROBE"),
         )
+    if focus == RANKED_FOCUS:
+        required = (("go", "ANTFLY_ISSUER_GO"),)
     if focus == ISSUER_FOCUS:
         tools["proxy"] = (proxy or OUT / "s3-tls-proxy").resolve(strict=True)
         required = (("go", "ANTFLY_ISSUER_GO"), ("openssl", "ANTFLY_PQ_OPENSSL"))

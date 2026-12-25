@@ -708,6 +708,25 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --foc
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus consensus-peer-tls
 ```
 
+To check grant changes during query embedding and reranking, use a
+packaged server and the local Go identity fixture.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --focus ranked-grant-revocation --binary zig/zig-out/bin/antfly \
+  > zig/zig-out/ranked-grant.json
+```
+
+The directory case uses a mapped OAuth role. The encrypted Lite case uses
+a native API key. Each test temporarily removes row access during the
+model call and confirms a fresh lookup cannot see the row. Restoring
+access must leave the original response blocked, including highlighted
+text, aggregates, profiles and the graph walk. Revocation during query
+embedding must also prevent a downstream reranker call. The tests separately
+check token expiry or key revocation while reranking, retry with the
+retired credential and verify that an authorized reader still succeeds.
+Both model services run on loopback.
+
 To qualify the OAuth issuer connection separately, build the relay with
 Go 1.27 or newer. The fixture also uses OpenSSL and the Go identity test issuer.
 
