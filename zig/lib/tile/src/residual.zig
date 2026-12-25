@@ -250,7 +250,7 @@ pub const metal_mix_source =
     \\    uint2 group [[threadgroup_position_in_grid]],
     \\    uint tid [[thread_index_in_threadgroup]]
     \\) {
-    \\    threadgroup float partial[4], scores[8], weights[8], mixed[4096];
+    \\    threadgroup float partial[4], scores[8], weights[8], mixed[4096], source_partials[64];
     \\    const uint row = group.x;
     \\    query += ulong(group.y) * p.width;
     \\    output += ulong(group.y) * p.rows * p.width * (p.normalize ? 2u : 4u);
@@ -262,6 +262,11 @@ pub const metal_mix_source =
     \\        return;
     \\    }
     \\    const float scale = rsqrt(float(p.width));
+    \\    // Every source's dot and square accumulate per thread before any
+    \\    // reduction, and the warp partials of all sources share one barrier.
+    \\    // Each value keeps `antfly_block_sum4`'s order, so the bits match a
+    \\    // reduction per source.
+    \\    float dots[8], squares[8];
     \\    for (uint source = 0; source < p.sources; ++source) {
     \\        const bool final = source + 1u == p.sources;
     \\        const device bfloat *buf = final ? last + base : blocks + ulong((p.block_indices >> (4u * source)) & 15u) * p.block_stride_rows * p.width + base;
@@ -271,11 +276,28 @@ pub const metal_mix_source =
     \\            dot = fma(x, query[column] * scale, dot);
     \\            square = fma(x, x, square);
     \\        }
-    \\        dot = antfly_residual_mix_reduce(dot, tid, partial);
-    \\        const float inv = rsqrt(antfly_residual_mix_reduce(square, tid, partial) / float(p.width) + p.epsilon);
-    \\        if (tid == 0u) {
-    \\            scores[source] = dot * inv;
-    \\            weights[source] = inv;
+    \\        dots[source] = dot;
+    \\        squares[source] = square;
+    \\    }
+    \\    const uint lane = tid % 32u;
+    \\    for (uint source = 0; source < p.sources; ++source) {
+    \\        const float dot = antfly_block_warp_sum(dots[source]);
+    \\        const float square = antfly_block_warp_sum(squares[source]);
+    \\        if (lane == 0u) {
+    \\            source_partials[source * 8u + tid / 32u] = dot;
+    \\            source_partials[source * 8u + 4u + tid / 32u] = square;
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (tid < 32u) {
+    \\        for (uint source = 0; source < p.sources; ++source) {
+    \\            const float dot = simd_broadcast(antfly_block_warp_sum(lane < 4u ? source_partials[source * 8u + lane] : 0.0f), 0);
+    \\            const float square = simd_broadcast(antfly_block_warp_sum(lane < 4u ? source_partials[source * 8u + 4u + lane] : 0.0f), 0);
+    \\            const float inv = rsqrt(square / float(p.width) + p.epsilon);
+    \\            if (tid == 0u) {
+    \\                scores[source] = dot * inv;
+    \\                weights[source] = inv;
+    \\            }
     \\        }
     \\    }
     \\    if (tid == 0u) {
