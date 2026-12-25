@@ -4346,17 +4346,31 @@ def backup_plan(voter_plan, tmp_path):
             "inventory_sha256": local["inventory_sha256"],
             "source": {"ref": ref},
             "sha256": digest,
+            "lite_probe_sha256": "ad" * 32 if ref == "daily" else "bd" * 32,
+            "lite_scan": dict(
+                file_id=f"{index:032x}",
+                sha256=f"{index:064x}",
+                documents=1,
+                cipher="aes256-gcm",
+                envelope_cipher="aes256-gcm",
+                wrapping_key_id=f"disposable-{index}",
+            ),
             "recovered_at": local["completed_at"],
             "restored": True,
             "cold_reopen": True,
             "data_verified": True,
         }
-        for ref in ("daily", "offline")
+        for index, ref in enumerate(("daily", "offline"), 1)
     ]
-    report = {"version": 1, "recovery_identity": "operator", "copies": copies}
+    report = {"version": 2, "recovery_identity": "operator", "copies": copies}
     path = tmp_path / "backup-recovery.json"
     plan.update(
-        version=5, backup_recovery={"path": path.name, "recovery_identity": "operator"}
+        version=5,
+        backup_recovery={
+            "path": path.name,
+            "recovery_identity": "operator",
+            "lite_probes": {"local": {"daily": "ad" * 32, "offline": "bd" * 32}},
+        },
     )
 
     def publish():
@@ -4450,10 +4464,10 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
 
     summary["version"] = 1 if fault == "downgrade" else 2
     pins = {}
+    del plan["backup_recovery"]["lite_probes"]
     plan["backup_recovery"]["native_primary_probes"] = {"local": pins}
     for index, row in enumerate(summary["copies"]):
-        if row["scope_id"] != "local":
-            continue
+        del row["lite_probe_sha256"], row["lite_scan"]
         row["inventory_sha256"] = local["inventory_sha256"]
         ref = row["source"]["ref"]
         if cross_copy and ref == "offline":
@@ -4605,10 +4619,23 @@ def test_lite_recovery_report_version_must_pin_integer_two(backup_plan, pin):
         evidence.reconcile(publish(), lambda: now)
 
 
+@pytest.mark.parametrize("digest", [None, False, "0" * 64, "af" * 31, "AB" * 32, []])
+def test_invalid_lite_canary_pin(backup_plan, digest):
+    plan, _, _, _, _, publish, now = backup_plan
+    plan["backup_recovery"]["lite_probes"]["local"]["daily"] = digest
+    with pytest.raises(ValueError, match="invalid Lite recovery probe"):
+        evidence.reconcile(publish(), lambda: now)
+
+
 @pytest.mark.parametrize(
     "fault",
     [
         None,
+        "unapproved",
+        "missing_pin",
+        "extra_pin",
+        "missing_commitment",
+        "swapped",
         "count",
         "missing",
         "unknown_field",
@@ -4624,17 +4651,23 @@ def test_local_lite_scan_matches_mirrors_before_manifest(backup_plan, fault):
     plan["backup_recovery"]["report_version"] = 2
     report["version"] = 2
     first, second = report["copies"]
-    for index, row in enumerate((first, second), start=1):
-        row["lite_scan"] = dict(
-            file_id=f"{index:032x}",
-            sha256=f"{index:064x}",
-            documents=1,
-            cipher="aes256-gcm",
-            envelope_cipher="aes256-gcm",
-            wrapping_key_id=f"disposable-{index}",
-        )
     scan = second["lite_scan"]
-    if fault == "count":
+    recovery = plan["backup_recovery"]
+    pins = recovery["lite_probes"]["local"]
+    if fault == "unapproved":
+        del recovery["lite_probes"]
+    elif fault == "missing_pin":
+        del pins["daily"]
+    elif fault == "extra_pin":
+        pins["expired"] = pins["daily"]
+    elif fault == "missing_commitment":
+        del second["lite_probe_sha256"]
+    elif fault == "swapped":
+        first["lite_probe_sha256"], second["lite_probe_sha256"] = (
+            second["lite_probe_sha256"],
+            first["lite_probe_sha256"],
+        )
+    elif fault == "count":
         scan["documents"] = 2
     elif fault == "missing":
         del second["lite_scan"]
@@ -4741,6 +4774,7 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
         for ref in ("daily", "offline")
     }
     recovery = plan["backup_recovery"]
+    del recovery["lite_probes"]
     recovery["managed_probes"] = {"local": pins}
     remote = reports["s3"]["copies"][0]
     tables = deepcopy(remote["managed_tables"])
@@ -4777,6 +4811,7 @@ def test_local_managed_recovery_binds_each_cold_read(backup_plan, tmp_path, faul
         voter["inventory_sha256"] = digest
     first, second = report["copies"]
     for row in (first, second):
+        del row["lite_probe_sha256"], row["lite_scan"]
         row.update(
             inventory_sha256=digest,
             managed_restore=dict(
@@ -4906,6 +4941,12 @@ def test_manifest_tracks_each_verified_backup_receipt(backup_plan, tmp_path, fmt
         for receipt in report["copies"]:
             if receipt["scope_id"] == "local":
                 receipt["inventory_sha256"] = digest
+                receipt["lite_scan"] = dict(
+                    report["copies"][0]["lite_scan"],
+                    sha256=receipt["sha256"],
+                    file_id="ef" * 16,
+                    wrapping_key_id="new",
+                )
 
     # Same digest and recovery report, distinct recovery events, reverse order.
     report["copies"][1]["recovered_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -4924,6 +4965,7 @@ def test_manifest_tracks_each_verified_backup_receipt(backup_plan, tmp_path, fmt
             "method": "backup_recovery",
             "report_sha256": plan["backup_recovery"]["sha256"],
             "recovered_at": receipt["recovered_at"],
+            "lite_restore": {"documents": 1},
         }
     assert not any(
         "backup_recovery" in row
@@ -5118,7 +5160,7 @@ def test_no_backups_is_not_a_recovery_drill(voter_plan):
 
 
 @pytest.mark.parametrize(
-    "fmt", ["aflite", "managed_afe", "native_primary_afe", "native_repository"]
+    "fmt", ["afe", "aflite", "managed_afe", "native_primary_afe", "native_repository"]
 )
 def test_backup_receipt_required_for_each_local_payload_format(fmt):
     # Exercise the receipt join independently of each format's inventory parser.
@@ -5161,15 +5203,13 @@ def test_backup_receipt_required_for_each_local_payload_format(fmt):
             pin, raw, {"local": (entry, report, None)}, now
         )
 
-    if fmt in ("managed_afe", "native_primary_afe"):
+    if fmt != "native_repository":
         with pytest.raises(ValueError, match="requires version 2"):
             check()
-    elif fmt == "native_repository":
+    else:
         # A generic success receipt cannot substitute for the native drill.
         with pytest.raises(ValueError, match="invalid backup recovery observation"):
             check()
-    else:
-        assert check() == {"status": "verified", "copy_count": 1}
     receipt["source"]["ref"] = "expired"
     with pytest.raises(ValueError, match="unexpected or duplicate"):
         check()
@@ -6020,6 +6060,11 @@ def test_snapshot_drill_without_any_archive_payload(snapshot_plan):
             doc[field] = []
         file.write_text(json.dumps(doc))
         pin["sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
+    path.write_text(json.dumps(plan))
+    # An empty scope cannot satisfy probes left over from a prior plan.
+    stale = evidence.reconcile(path, lambda: now)
+    assert stale["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
+    del plan["backup_recovery"]["lite_probes"]
     path.write_text(json.dumps(plan))
     result = evidence.reconcile(path, lambda: now)
     assert result["status"] == evidence.CLEAR
@@ -9875,7 +9920,7 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
     backup = tmp_path / "retained.afe"
     document = {"value": "known", "nested": [1, 2]}
     batch = tmp_path / "batch"
-    write(batch, {"inserts": {"record": document}})
+    write(batch, {"inserts": {"record": document, "other": document}})
     for command in (
         ("init", source),
         ("batch", source, "--file", batch),
@@ -9920,7 +9965,7 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
     )
     audit = json.loads(capsys.readouterr().out)
     assert audit["inventory_sha256"] == pin
-    assert next(c for c in audit["copies"] if c["format"] == "aflite")["documents"] == 1
+    assert next(c for c in audit["copies"] if c["format"] == "aflite")["documents"] == 2
     probes = {}
     for row in copies:
         probe = {
@@ -9950,7 +9995,7 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
     assert (
         scans[source.name]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     )
-    assert all(proof["documents"] == 1 for proof in scans.values())
+    assert all(proof["documents"] == 2 for proof in scans.values())
     assert scans[backup.name]["sha256"] != scans[mirror.name]["sha256"]
     recovery = tmp_path / "receipts.json"
     recovery.write_bytes(raw)
@@ -9975,6 +10020,17 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
         fleet_retiring_keys=[*voters["retiring_keys"], "archive"],
         backup_recovery={
             "report_version": 2,
+            "lite_probes": {
+                "archives": {
+                    ref: evidence.canonical_json_sha256(
+                        {
+                            "document_key": "record",
+                            "document_sha256": document_digest(document),
+                        }
+                    )
+                    for ref in probes
+                }
+            },
             "path": "archives/receipts.json",
             "sha256": hashlib.sha256(raw).hexdigest(),
             "recovery_identity": "isolated",
@@ -10058,6 +10114,26 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
     assert progress["status"] == evidence.PROGRESS, progress
     assert progress["retained_dependency"] is True
     assert "archive" in progress["retirement_blockers"]["keys"]
+    # All three cold reads succeed against a different key with the same
+    # value. Re-pinning the entire receipt cannot change the approved probe.
+    for probe in probes.values():
+        probe["document_key"] = "other"
+    write(plan, config)
+    assert local.main(args) == 0
+    alternate = capsys.readouterr().out.encode()
+    assert len(json.loads(alternate)["copies"]) == 3
+    recovery.write_bytes(alternate)
+    approved["backup_recovery"]["sha256"] = hashlib.sha256(alternate).hexdigest()
+    denied = evidence.reconcile(
+        publish(rolling), lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    assert denied["status"] == evidence.UNVERIFIED
+    assert "pinned canary" in denied["fleet"]["backup_recovery"]["reason"]
+    assert "dependency_manifest" not in denied
+    for probe in probes.values():
+        probe["document_key"] = "record"
+    write(plan, config)
+
     # An operator can pin a newly generated digest. The independent
     # snapshot and mirror bindings must still agree across the fleet.
     for fault in (
@@ -13860,6 +13936,7 @@ def test_tenant_recovery_requires_exact_chain_receipt(backup_plan, tmp_path, seg
 
     assert check()["status"] == evidence.UNVERIFIED
     receipt = dict(report["copies"][0], source={"ref": "tenant"})
+    del receipt["lite_scan"], receipt["lite_probe_sha256"]
     report["copies"].append(receipt)
     assert check()["status"] == evidence.UNVERIFIED
     receipt["sha256"] = pin["sha256"]
@@ -17111,7 +17188,9 @@ def test_azure_retirement_cold_restore(backup_plan, tmp_path, fault):
         item["report_sha256"] = hashlib.sha256(
             json.dumps(reports[item["id"]]).encode()
         ).hexdigest()
-    if fault != "legacy":
+    if fault == "legacy":
+        recovery["version"] = 1
+    else:
         plan["backup_recovery"]["report_version"] = recovery["version"] = 2
         for i, row in enumerate(recovery["copies"][:2], 1):
             row["lite_scan"] = {
@@ -17385,6 +17464,16 @@ def test_azure_retirement_packaged_archive_mirror(tmp_path):
             "scopes": [scope],
             "backup_recovery": {
                 "path": "receipt",
+                "lite_probes": {
+                    "local": {
+                        "mirror": canonical_json_sha256(
+                            {
+                                "document_key": probe["document_key"],
+                                "document_sha256": probe["document_sha256"],
+                            }
+                        )
+                    }
+                },
                 "sha256": save("receipt", receipt),
                 "report_version": 2,
                 "recovery_identity": "operator",

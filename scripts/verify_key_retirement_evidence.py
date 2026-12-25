@@ -85,7 +85,7 @@ from recovery.archives import (
     archive_bindings,
     lite_scan_bindings,
     local_managed_bindings,
-    managed_probes,
+    local_probes,
     managed_table_inventory,
     match_archive_payload,
     reconcile_archive_restores,
@@ -715,13 +715,11 @@ def read_plan(raw, base):
             ):
                 raise ValueError("invalid backup recovery report version")
             fields.add("report_version")
-        if (
-            name == "backup_recovery"
-            and isinstance(recovery, dict)
-            and "managed_probes" in recovery
-        ):
-            fields.add("managed_probes")
-            managed_probes(recovery)
+        if name == "backup_recovery" and isinstance(recovery, dict):
+            for field in ("managed_probes", "lite_probes"):
+                if field in recovery:
+                    fields.add(field)
+                    local_probes(recovery, field)
         if (
             name == "backup_recovery"
             and isinstance(recovery, dict)
@@ -2959,7 +2957,8 @@ def match_backup_recovery(
     recovery, raw, reports, now, *, allow_empty=False, sources=None, rolling=False
 ):
     """Require a restore for every audited backup, even byte-identical copies."""
-    managed_pins = managed_probes(recovery)
+    managed_pins = local_probes(recovery, "managed_probes")
+    lite_pins = local_probes(recovery, "lite_probes")
     versions = (
         (2,)
         if "report_version" in recovery
@@ -3033,6 +3032,7 @@ def match_backup_recovery(
         and not native
         and not primary
         and not managed_pins
+        and not lite_pins
         and allow_empty
     ):
         return {"status": "not_applicable", "copy_count": 0}
@@ -3096,8 +3096,13 @@ def match_backup_recovery(
             expected_fields = fields | {"managed_restore"}
             pin = managed_pins.pop((row["scope_id"], local["ref"]), None)
             bindings = local_managed_bindings(row.get("managed_restore"), local, pin)
-        elif version == 2 and fmt in ("afe", "aflite"):
-            expected_fields = fields | {"lite_scan"}
+        elif fmt in ("afe", "aflite"):
+            if version != 2:
+                raise ValueError("Lite backup recovery requires version 2 receipts")
+            expected_fields = fields | {"lite_scan", "lite_probe_sha256"}
+            pin = lite_pins.pop((row["scope_id"], local["ref"]), None)
+            if pin is None or row.get("lite_probe_sha256") != pin:
+                raise ValueError("Lite restore differs from pinned canary")
             proof = row.get("lite_scan")
             scan_fields = {
                 "file_id",
@@ -3160,8 +3165,8 @@ def match_backup_recovery(
             for key, value in retained_bindings(*scope):
                 if key in scans and scans[key] != value:
                     raise ValueError("local recovery differs from retained evidence")
-    if managed_pins:
-        raise ValueError("unexpected managed recovery pins")
+    if lite_pins or managed_pins:
+        raise ValueError("unexpected local recovery pins")
     if native or primary:
         raise ValueError("unexpected native recovery pins")
     if sources is None and not current_generations(observed):

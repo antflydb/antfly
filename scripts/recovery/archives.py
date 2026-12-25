@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 from .authority import managed_inputs
+from .evidence import canonical_json_sha256
 from .native import native_report
 
 from .key_dependency import (
@@ -328,25 +329,39 @@ def validate_managed_probe(pin, *, minimum=1):
         raise ValueError("invalid managed recovery probe count")
 
 
-def managed_probes(recovery):
+def lite_probe_digest(document_key, document_sha256):
+    """Commit to the canary key and expected value without publishing either."""
+    if not valid_source_pin(document_sha256):
+        raise ValueError("invalid Lite document digest")
+    return canonical_json_sha256(
+        {"document_key": document_key, "document_sha256": document_sha256}
+    )
+
+
+def local_probes(recovery, field):
     """Index trusted local probe requirements independently of restore receipts."""
-    if "managed_probes" not in recovery:
+    if field not in recovery:
         return {}
-    scopes = recovery["managed_probes"]
+    scopes = recovery[field]
+    kind = "managed" if field == "managed_probes" else "Lite"
     if not isinstance(scopes, dict) or not scopes:
-        raise ValueError("invalid managed recovery scopes")
+        raise ValueError(f"invalid {kind} recovery scopes")
     pins = {}
     for scope, entries in scopes.items():
         if not valid_name(scope) or not isinstance(entries, dict) or not entries:
-            raise ValueError("invalid managed recovery scope")
+            raise ValueError(f"invalid {kind} recovery scope")
         for ref, pin in entries.items():
-            if (
-                not valid_name(ref)
-                or not isinstance(pin, dict)
-                or pin.keys() != {"managed_checks_sha256", "probe_count"}
-            ):
-                raise ValueError("invalid managed recovery probe")
-            validate_managed_probe(pin)
+            if not valid_name(ref):
+                raise ValueError(f"invalid {kind} recovery reference")
+            if field == "managed_probes":
+                if not isinstance(pin, dict) or pin.keys() != {
+                    "managed_checks_sha256",
+                    "probe_count",
+                }:
+                    raise ValueError("invalid managed recovery probe")
+                validate_managed_probe(pin)
+            elif not valid_source_pin(pin):
+                raise ValueError("invalid Lite recovery probe")
             pins[scope, ref] = pin
     return pins
 

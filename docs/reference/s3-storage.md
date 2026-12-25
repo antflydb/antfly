@@ -1635,37 +1635,17 @@ into an isolated target using the designated recovery identity. Restart
 the target from its restored storage and read known data. Record success
 only after checking the data against an independent expectation. Pin the
 completed report separately from the voter report. Its path is relative
-to the plan. For new local drills, add `"report_version": 2` inside
-`backup_recovery` to require the full Lite scan observations described
-below. Rolling plans with backup recovery and any retained local backup
-require version 2 even without the pin. A version 1 summary then blocks
-both restart progress and final retirement. Non-rolling plans without
-the pin can still replay the following version 1 receipt. Cloud-only
-drills can use an empty local summary with independent provider reports.
-
-```json
-{
-  "version": 1,
-  "recovery_identity": "tenant-a-recovery",
-  "copies": [
-    {
-      "scope_id": "data-local",
-      "inventory_sha256": "<SHA-256 of the local inventory>",
-      "source": {"ref": "retained-portable:1"},
-      "sha256": "<SHA-256 of the retained archive>",
-      "recovered_at": "2026-12-14T13:40:00Z",
-      "restored": true,
-      "cold_reopen": true,
-      "data_verified": true
-    }
-  ]
-}
-```
+to the plan. Use `"report_version": 2` in `backup_recovery` for local
+drills. Local Lite files, portable Lite backups, managed archives and
+native primary archives require version 2 evidence even without an
+explicit version pin. Rolling plans require version 2 for every local
+backup. Regenerate older flag-only receipts. For a cloud-only drill,
+use an empty local summary alongside the pinned provider reports.
 
 List only local copies in the summary. S3 requires a pinned restore
 report for each audited object version even outside a rolling rotation.
-For local copies, supply the
-inventory reference and digest for every retained `afe`, `managed_afe`,
+For local copies, supply the inventory reference and digest for every
+retained `afe`, `managed_afe`,
 `native_primary_afe`, `aflite` and `native_repository` entry. One repository
 receipt covers a full restore from the named manifest and uses the
 manifest digest. Include separate observations for byte-identical
@@ -1905,7 +1885,49 @@ The drill checks the table inventory and a protected read per managed
 table after reopening.
 
 The local drill reads a version 1 **plan** and emits a version 2 **report**.
-Keep each local `afe` and `aflite` row's `lite_scan` intact. It contains
+Each local `afe` and `aflite` row includes `lite_probe_sha256` and
+`lite_scan`. Keep both intact. In the fleet plan, pin the approved
+canary for each copy under `backup_recovery.lite_probes`, indexed by
+scope ID and inventory reference. For the drill above, the field has
+this shape.
+
+```json
+{
+  "lite_probes": {
+    "data-local": {
+      "nightly": "<approved canary SHA-256>",
+      "snapshot": "<approved canary SHA-256>"
+    }
+  }
+}
+```
+
+Compute each pin from the trusted probe before the drill. Hash the
+compact, sorted, ASCII-escaped JSON object containing only
+`document_key` and `document_sha256`. From the repository root, this
+example prints the pins for the approved Lite probes in the sample plan.
+
+```sh
+PYTHONPATH=scripts python3 - <<'PYTHON'
+import json
+from pathlib import Path
+from recovery.archives import lite_probe_digest
+
+plan = json.loads(Path("local-drill.json").read_bytes())
+pins = {}
+for scope, entry in plan["scopes"].items():
+    pins[scope] = {
+        ref: lite_probe_digest(probe["document_key"], probe["document_sha256"])
+        for ref, probe in entry["probes"].items()
+    }
+print(json.dumps({"lite_probes": pins}, indent=2))
+PYTHON
+```
+
+Use a non-sensitive canary. A digest can reveal predictable inputs
+through guessing. Missing, extra or mismatched pins block verification.
+
+The `lite_scan` object contains
 the destination file digest, file identity, page and envelope ciphers,
 wrapping key ID, document count and the inspector's key descriptor when
 available. A scope pinned to `key_dependency_version: 1` requires the

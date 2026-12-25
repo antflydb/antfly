@@ -19,7 +19,6 @@
 import argparse
 import hashlib
 import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -31,6 +30,7 @@ from types import SimpleNamespace
 
 from recovery.authority import read_pinned
 from recovery.archives import (
+    lite_probe_digest,
     managed_table_inventory,
     valid_lite_recovery,
     validate_managed_restore,
@@ -73,6 +73,7 @@ class PreparedCopy:
     source: Path
     pins: tuple
     archive: ArchiveRecovery | None
+    lite_probe_sha256: str | None
 
 
 def restore_snapshot(args, source, work, authority):
@@ -133,10 +134,9 @@ def prepare_copy(options, copy, source, probe):
     require_fields(probe, fields)
     if not all(isinstance(v, str) and v.strip() for v in probe.values()):
         raise ValueError("invalid probe")
-    if fmt != "managed_afe" and not re.fullmatch(
-        "[0-9a-f]{64}", probe["document_sha256"]
-    ):
-        raise ValueError("invalid document digest")
+    canary = None
+    if fmt != "managed_afe":
+        canary = lite_probe_digest(probe["document_key"], probe["document_sha256"])
     base = options.plan.absolute().parent
     args = SimpleNamespace(
         antfly=options.antfly,
@@ -164,7 +164,9 @@ def prepare_copy(options, copy, source, probe):
             raise VerificationError("managed tables differ from inventory")
         pins = archive.observed
         args = archive.args
-    return PreparedCopy(args, source, (source_generation, staging, *pins), archive)
+    return PreparedCopy(
+        args, source, (source_generation, staging, *pins), archive, canary
+    )
 
 
 def recover_copy(options, prepared, observed):
@@ -319,6 +321,7 @@ def verify(options):
         else:
             if not valid_lite_recovery(scan):
                 raise VerificationError("missing or invalid Lite recovery scan")
+            row["lite_probe_sha256"] = prepared.lite_probe_sha256
             row["lite_scan"] = scan
         row["recovered_at"] = audit_timestamp()
     if not rows or not current_generations(observed):
