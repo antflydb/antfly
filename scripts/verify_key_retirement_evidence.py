@@ -79,6 +79,7 @@ from recovery import (
     managed,
     raft_rotation,
     tenant_backups,
+    tenant_restore,
     voter_rotation,
 )
 from recovery.archives import (
@@ -719,7 +720,7 @@ def read_plan(raw, base):
                 raise ValueError("invalid backup recovery report version")
             fields.add("report_version")
         if name == "backup_recovery" and isinstance(recovery, dict):
-            for field in ("managed_probes", "lite_probes"):
+            for field in ("managed_probes", "lite_probes", "tenant_probes"):
                 if field in recovery:
                     fields.add(field)
                     local_probes(recovery, field)
@@ -799,6 +800,7 @@ class FleetEvidence:
         self.cipher_unknown = []
         self.azure_mirrors = None
         self.azure_downloads = {}
+        self.tenant_chains = {}
         self.pending_generations = {}
         self.archive_components = {} if index_archives else None
         self.native_members = []
@@ -1948,6 +1950,11 @@ def match_tenant_backups(entry, report, sources, fleet):
     for pin, components, identity in tenant_backups.verify_chains(pins, sources):
         if pin["ref"] in refs:
             raise ValueError("tenant backup collides with local inventory")
+        fleet.tenant_chains[pin["ref"]] = dict(
+            members={c.role: c.member for c in components},
+            base_rows=identity.base_rows,
+            end_after=identity.end_after,
+        )
         for component in components:
             binding = identity if component.role == "segment" else identity[:-1]
             # Tenant streams have their own framing. A digest reported as
@@ -2971,12 +2978,14 @@ def match_backup_recovery(
 ):
     """Require a restore for every audited backup, even byte-identical copies."""
     managed_pins = local_probes(recovery, "managed_probes")
+    tenant_pins = local_probes(recovery, "tenant_probes")
     lite_pins = local_probes(recovery, "lite_probes")
     versions = (
         (2,)
         if "report_version" in recovery
         or "native_primary_probes" in recovery
         or managed_pins
+        or tenant_pins
         else (1, 2)
     )
     version, copies = recovery_document(recovery, raw, versions=versions)
@@ -3048,6 +3057,7 @@ def match_backup_recovery(
         and not native
         and not primary
         and not managed_pins
+        and not tenant_pins
         and not lite_pins
         and allow_empty
     ):
@@ -3074,9 +3084,17 @@ def match_backup_recovery(
         manifest = local if fmt == "native_repository" else None
         expected_fields = fields
         bindings = ()
+        tenant_summary = None
         primary_summary = None
         if manifest:
             expected_fields = fields | {"native_report_sha256"}
+        elif fmt == tenant_backups.TENANT_SNAPSHOT:
+            expected_fields = fields | {"tenant_restore"}
+            tenant_summary = tenant_restore.verify_restore(
+                row.get("tenant_restore"),
+                reports[row["scope_id"]][2].tenant_chains[local["ref"]],
+                tenant_pins.pop((row["scope_id"], local["ref"]), None),
+            )
         elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
             if version != 2:
                 raise ValueError("native primary recovery requires version 2 receipts")
@@ -3170,6 +3188,7 @@ def match_backup_recovery(
                 row["recovered_at"],
                 native_restore=native_restore,
                 native_primary_restore=primary_summary,
+                tenant_restore=tenant_summary,
                 managed_restore=row.get("managed_restore"),
                 lite_scan=row.get("lite_scan"),
             )
@@ -3181,7 +3200,7 @@ def match_backup_recovery(
             for key, value in retained_bindings(*scope):
                 if key in scans and scans[key] != value:
                     raise ValueError("local recovery differs from retained evidence")
-    if lite_pins or managed_pins:
+    if lite_pins or managed_pins or tenant_pins:
         raise ValueError("unexpected local recovery pins")
     if native or primary:
         raise ValueError("unexpected native recovery pins")

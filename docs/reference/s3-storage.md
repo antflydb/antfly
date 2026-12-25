@@ -1502,7 +1502,30 @@ a fresh checkpoint sequence.
 For each tenant chain in `tenant_backups`, restore the base and its
 optional increment together. In the version 2 report, use the local
 inventory digest, the chain reference as `source.ref` and the pinned
-SDK inventory digest as `sha256`. Include this report even when the
+SDK inventory digest as `sha256`.
+
+Before the drill, pin `backup_recovery.tenant_probes[scope_id][ref]` in
+the trusted plan. Include `voters` (all destination data and metadata
+process names), `row_count` and `rows_sha256`. Compute the expected result
+from the source at the terminal cursor, using a fixed projection and
+unique sort order. Use `recovery.tenant_restore.row_summary(rows)` on
+both sides. It hashes each compact, sorted-key, ASCII JSON row with
+SHA-256, then hashes the concatenated binary digests in order. For an
+empty table use the SHA-256 of zero bytes. An increment can delete rows,
+so its final count must be measured independently.
+
+Add `tenant_restore` to each tenant receipt. Its `members` maps `base`
+and, when present, `segment` to their file SHA-256 digests. Set
+`end_after` to the applied terminal cursor. Collect `before` and `after`
+with `recovery.tenant_restore.observe_rows(processes, read)` on either
+side of a full destination restart. Each observation includes the two
+row summary fields and a `processes` map from voter name to unique process
+incarnation ID. Use IDs that cannot repeat across hosts or restarts.
+The operator must independently verify the destination identity and
+collect these observations from live processes. The fleet manifest
+publishes only counts from this evidence.
+
+Include this report even when the
 local audit lists only directory keys. A verified empty tenant root,
 confirmed local destructions and empty cloud prefixes require no backup
 drill. Live disks and volumes alone require no snapshot drill. The verifier

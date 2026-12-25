@@ -21,6 +21,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from typing import NamedTuple
 
 from recovery.evidence import file_generation, unique_fields
 from recovery.key_dependency import KeyDependency, TENANT_SNAPSHOT
@@ -163,6 +164,15 @@ def cursor(value):
     return value["scope"], value["after"]
 
 
+class ChainIdentity(NamedTuple):
+    tenant_id: str
+    source_table: str
+    scope: str
+    base_after: int
+    base_rows: int
+    end_after: int
+
+
 def verify_chains(pins, sources):
     verified_files = {}
     for pin in pins:
@@ -245,7 +255,7 @@ def _verify(pin, sources, verified_files):
                 ciphers=frozenset({report["cipher"]}),
             )
         )
-    return components, (
+    return components, ChainIdentity(
         report["tenant_id"],
         report["source_table"],
         scope,

@@ -235,6 +235,16 @@ def string_set(values):
     return result
 
 
+def process_ids(processes, roster=None):
+    """Require distinct process incarnations for every expected voter."""
+    if not isinstance(processes, dict) or not processes:
+        raise ValueError("missing recovery roster")
+    if roster is not None and processes.keys() != roster:
+        raise ValueError("incomplete recovery roster")
+    string_set(list(processes))
+    return string_set(list(processes.values()))
+
+
 def file_generation(info):
     """Identify the file generation through verification, ignoring access time."""
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
@@ -730,6 +740,7 @@ class RecoveryReceiptIndex:
         *,
         native_restore=None,
         native_primary_restore=None,
+        tenant_restore=None,
         managed_restore=None,
         lite_scan=None,
     ):
@@ -741,6 +752,8 @@ class RecoveryReceiptIndex:
         }
         if native_restore is not None:
             row["backup_recovery"]["native_restore"] = native_restore
+        if tenant_restore is not None:
+            row["backup_recovery"]["tenant_restore"] = tenant_restore
         if native_primary_restore is not None:
             row["backup_recovery"]["native_primary_restore"] = native_primary_restore
         # Keep temporary wrapping keys and probe contents out of the manifest.

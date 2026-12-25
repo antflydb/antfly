@@ -7064,6 +7064,7 @@ def test_rolling_tenant_only_backup_requires_drill(rolling_plan, tmp_path, segme
         cold_reopen=True,
         data_verified=True,
     )
+    probes, receipt["tenant_restore"] = tenant_drill(tmp_path, pin)
     path = tmp_path / "tenant-recovery.json"
     plan["version"] = 5
 
@@ -7074,6 +7075,7 @@ def test_rolling_tenant_only_backup_requires_drill(rolling_plan, tmp_path, segme
         path.write_bytes(raw)
         plan["backup_recovery"] = dict(
             path=path.name,
+            tenant_probes=probes,
             recovery_identity="operator",
             sha256=hashlib.sha256(raw).hexdigest(),
         )
@@ -14026,6 +14028,58 @@ def test_tenant_inventory_fails_closed(inventories, tmp_path, fault):
     assert "dependency_manifest" not in result
 
 
+def tenant_drill(root, pin):
+    report = json.loads((root / pin["inventory"]).read_bytes())
+    rows = [[i] for i in range(14 if "segment" in report else 12)]
+    probe = dict(voters=["data", "meta"], **evidence.tenant_restore.row_summary(rows))
+    proof = dict(
+        members={k: report[k]["sha256"] for k in ("base", "segment") if k in report},
+        end_after=report["end"]["after"],
+        before=evidence.tenant_restore.observe_rows(
+            lambda: dict(data="a", meta="b"), lambda: iter(rows)
+        ),
+        after=evidence.tenant_restore.observe_rows(
+            lambda: dict(data="c", meta="d"), lambda: iter(rows)
+        ),
+    )
+    return {"local": {pin["ref"]: probe}}, proof
+
+
+def test_tenant_empty_recovery_requires_empty_commitment_and_matching_base():
+    restore = evidence.tenant_restore
+    members = {"base": "ab" * 32}
+    chain = dict(members=members, base_rows=0, end_after=0)
+    pin = dict(voters=["data"], row_count=0, rows_sha256=hashlib.sha256().hexdigest())
+    proof = dict(
+        members=members,
+        end_after=0,
+        before=restore.observe_rows(lambda: dict(data="a"), lambda: []),
+        after=restore.observe_rows(lambda: dict(data="b"), lambda: []),
+    )
+    assert restore.verify_restore(proof, chain, pin)["row_count"] == 0
+    with pytest.raises(ValueError):
+        restore.verify_restore(proof, dict(chain, base_rows=1), pin)
+    for change in (
+        dict(row_count=False),
+        dict(rows_sha256="ab" * 32),
+        dict(voters=[]),
+        dict(voters=["data", "data"]),
+    ):
+        with pytest.raises(ValueError):
+            restore.validate_probe(dict(pin, **change))
+
+
+def test_tenant_read_checks_processes_after_last_row():
+    roster = dict(data="a")
+
+    def rows():
+        yield ["document"]
+        roster["data"] = "b"
+
+    with pytest.raises(ValueError, match="changed"):
+        evidence.tenant_restore.observe_rows(lambda: roster, rows)
+
+
 @pytest.mark.parametrize("segment", [True, False])
 def test_tenant_recovery_requires_exact_chain_receipt(backup_plan, tmp_path, segment):
     plan, _, _, report, _, publish, now = backup_plan
@@ -14040,6 +14094,32 @@ def test_tenant_recovery_requires_exact_chain_receipt(backup_plan, tmp_path, seg
     report["copies"].append(receipt)
     assert check()["status"] == evidence.UNVERIFIED
     receipt["sha256"] = pin["sha256"]
+    assert check()["status"] == evidence.UNVERIFIED
+    probes, proof = tenant_drill(tmp_path, pin)
+    receipt["tenant_restore"] = proof
+    assert check()["status"] == evidence.UNVERIFIED
+    plan["backup_recovery"]["tenant_probes"] = probes
+    for bad in (
+        None,
+        dict(proof, members={"base": "aa" * 32}),
+        dict(proof, end_after=0),
+        dict(proof, after=dict(proof["after"], processes={"data": "c"})),
+        dict(proof, after=dict(proof["after"], processes={"data": "b", "meta": "a"})),
+        dict(proof, before=dict(proof["before"], row_count=True)),
+        dict(
+            proof,
+            before=dict(proof["before"], rows_sha256="aa" * 32),
+            after=dict(proof["after"], rows_sha256="aa" * 32),
+        ),
+    ):
+        receipt["tenant_restore"] = bad
+        blocked = check()
+        assert blocked["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in blocked
+    receipt["tenant_restore"] = proof
+    probes["local"]["other"] = probes["local"]["tenant"]
+    assert check()["status"] == evidence.UNVERIFIED
+    del probes["local"]["other"]
     result = check()
     assert result["status"] != evidence.UNVERIFIED
     local = next(
@@ -14049,6 +14129,11 @@ def test_tenant_recovery_requires_exact_chain_receipt(backup_plan, tmp_path, seg
         r for r in local["resources"] if r["resource"].get("ref") == "tenant"
     )
     assert resource["backup_recovery"]["method"] == "backup_recovery"
+    assert resource["backup_recovery"]["tenant_restore"] == dict(
+        row_count=14 if segment else 12,
+        member_count=2 if segment else 1,
+        restarted_processes=2,
+    )
 
 
 @pytest.mark.parametrize(

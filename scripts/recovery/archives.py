@@ -26,6 +26,7 @@ from pathlib import Path
 from .authority import managed_inputs
 from .evidence import canonical_json_sha256
 from .native import native_report
+from .tenant_restore import validate_probe as validate_tenant_probe
 
 from .key_dependency import (
     ARCHIVE_CIPHERS,
@@ -355,7 +356,11 @@ def local_probes(recovery, field):
     if field not in recovery:
         return {}
     scopes = recovery[field]
-    kind = "managed" if field == "managed_probes" else "Lite"
+    kind = {
+        "managed_probes": "managed",
+        "lite_probes": "Lite",
+        "tenant_probes": "tenant",
+    }[field]
     if not isinstance(scopes, dict) or not scopes:
         raise ValueError(f"invalid {kind} recovery scopes")
     pins = {}
@@ -372,6 +377,8 @@ def local_probes(recovery, field):
                 }:
                     raise ValueError("invalid managed recovery probe")
                 validate_managed_probe(pin)
+            elif field == "tenant_probes":
+                validate_tenant_probe(pin)
             elif not valid_source_pin(pin):
                 raise ValueError("invalid Lite recovery probe")
             pins[scope, ref] = pin

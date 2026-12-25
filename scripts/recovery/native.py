@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .evidence import canonical_json_sha256 as document_digest
-from .evidence import string_set, timestamp, unique_fields
+from .evidence import process_ids, string_set, timestamp, unique_fields
 from .generations import recovery_generation, scratch_environment
 from .key_dependency import require_descriptors, valid_source_pin
 from .manifest_trust import match_trust, policy_binding, trust_pin
@@ -157,12 +157,6 @@ def generation_digest(members, *, blobs=()):
         )
         digest.update(b"\n")
     return digest.hexdigest()
-
-
-def process_ids(processes, roster):
-    if not isinstance(processes, dict) or processes.keys() != roster:
-        raise ValueError("incomplete native recovery roster")
-    return string_set(list(processes.values()))
 
 
 def observe(voters, read, document_key, roster, *prior, same_as=None):
