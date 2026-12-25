@@ -741,6 +741,61 @@ test "GLiDE CUDA compact attention preserves KV groups and query tile tails" {
     try checkCompactAttention(&compute, 8193);
 }
 
+test "GLiDE CUDA dense GQA past 8,192 keys takes the cuDNN flash graph" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    compute.glide.cuda = true;
+    if (compute.cublaslt == null or compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    // Decider fell to the tiled kernel here: 4.5x the publisher's graph at 38,912 tokens.
+    const n = 16384;
+    const heads = 16;
+    const ranges = try a.alloc(u32, n * 6);
+    defer a.free(ranges);
+    const pos = try a.alloc(i32, n);
+    defer a.free(pos);
+    for (0..n) |i| {
+        @memcpy(ranges[i * 6 ..][0..6], &[_]u32{ 0, n, 0, 0, 0, 0 });
+        pos[i] = @intCast(i);
+    }
+    // Zero queries weigh every key equally: each head returns its KV group's mean value.
+    const values = try a.alloc(f32, n * 4 * 256);
+    defer a.free(values);
+    for (values, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i / 256 % 4 + 1)) / 4 + (if (i / (4 * 256) % 2 == 0) @as(f32, 0.5) else -0.5);
+    const v = try cb.fromFloat32Shape(values, &.{ n, 4 * 256 });
+    defer cb.free(v);
+    @memset(values, 0);
+    const k = try cb.fromFloat32Shape(values, &.{ n, 4 * 256 });
+    defer cb.free(k);
+    const zeros = try a.alloc(f32, n * heads * 256);
+    defer a.free(zeros);
+    @memset(zeros, 0);
+    const q = try cb.fromFloat32Shape(zeros, &.{ n, heads * 256 });
+    defer cb.free(q);
+    const req = ops.SegmentAttentionGrouped{ .visibility = .{
+        .ranges = ranges,
+        .query_positions = pos,
+        .key_positions = pos,
+        .queries = n,
+        .keys = n,
+        .num_heads = heads,
+        .head_dim = 256,
+    }, .num_kv_heads = 4, .score_scale = 0.0625 };
+    const before = compute.stats.launch_attention;
+    const result = (try glideSegmentAttentionGrouped(&compute, q, k, v, &req)).?;
+    defer cb.free(result);
+    if (compute.embedding_gemma2.cudnn) |*module| std.debug.print("GLiDE long dense GQA cuDNN stats {any}\n", .{module.stats_});
+    try std.testing.expectEqual(before + 1, compute.stats.launch_attention);
+    const actual = try cb.toFloat32(result, a);
+    defer a.free(actual);
+    for (actual, 0..) |got, i| {
+        const group: f32 = @floatFromInt(i / 256 % heads / (heads / 4));
+        try std.testing.expectApproxEqAbs((group + 1) / 4, got, 2e-3);
+    }
+}
+
 test "GLiDE CUDA packed dense GQA keeps segments separate under both workspace limits" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
