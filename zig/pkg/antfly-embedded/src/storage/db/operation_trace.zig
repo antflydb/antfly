@@ -340,3 +340,33 @@ test "execution separates queue and serial waves including missing tail CPU" {
     try std.testing.expectEqual(1, stats.wave_tail_measured);
     try std.testing.expectEqual(7, stats.longest_wave_last_shard.?);
 }
+
+// Match the fixed wire format produced by the public error constructors.
+// Never serialize a path, a message, a header or an untrusted JSON field.
+fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []const u8) []const u8 {
+    inline for (@typeInfo(UnavailableReason).@"enum".field_names) |name| {
+        if (std.mem.startsWith(u8, body, "{\"code\":\"" ++ name ++ "\",")) return name;
+    }
+    inline for (.{ "query_timeout", "committed_repair_unavailable", "changefeed_unavailable" }) |name| {
+        if (std.mem.startsWith(u8, body, "{\"code\":\"" ++ name ++ "\",") or
+            std.mem.eql(u8, body, "{\"error\":\"" ++ name ++ "\"}")) return name;
+    }
+    if (std.mem.eql(u8, body, "group leader unavailable")) return "group_leader_unavailable";
+    if (std.mem.eql(u8, body, "retained read owner unavailable")) return "retained_owner_unavailable";
+    if (std.mem.eql(u8, body, "request body capacity exhausted")) return "request_capacity_exhausted";
+    if (std.mem.eql(u8, body, "request deadline exceeded")) return "deadline_exceeded";
+    return if (status == 504) "unclassified_timeout" else "unclassified_unavailable";
+}
+
+pub fn observeResponse(comptime UnavailableReason: type, surface: enum { direct, linked, hosted, host_auth }, status: u16, body: []const u8) void {
+    if (status != 503 and status != 504) return;
+    metrics.httpFailure(status);
+    std.log.scoped(.execution).warn("{{\"event\":\"availability_failure\",\"surface\":\"{s}\",\"status\":{d},\"cause\":\"{s}\"}}", .{ @tagName(surface), status, availabilityCause(UnavailableReason, status, body) });
+}
+
+test "execution separates queue diagnostics from redacted availability causes" {
+    try std.testing.expectEqualStrings("index_rebuilding", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"index_rebuilding\",\"message\":\"untrusted\"}"));
+    try std.testing.expectEqualStrings("query_timeout", availabilityCause(enum { index_rebuilding }, 504, "{\"code\":\"query_timeout\",\"retryable\":true}"));
+    try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"index_rebuilding_private\",\"query\":\"secret\"}"));
+    try std.testing.expectEqualStrings("unclassified_timeout", availabilityCause(enum { index_rebuilding }, 504, "secret"));
+}

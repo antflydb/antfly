@@ -1413,12 +1413,16 @@ pub const AntflyApiHandler = struct {
         try self.api_server.reachRequestLifecycle(.ingress, null);
         try establishExecutionDeadlines(ctx);
         if (!std.mem.eql(u8, http_server_mod.stripApiPrefix(ctx.request.uri.path), "/sql")) {
-            if (try self.admitCompletion(ctx)) |response| return response;
+            if (try self.admitCompletion(ctx)) |response| {
+                query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .direct, response.status.code, response.body orelse "");
+                return response;
+            }
         }
         var response = next.call(ctx) catch |err| try mapIngressError(ctx, err);
         errdefer response.deinit();
         try self.completeSQLResponse(ctx, &response);
         try self.api_server.reachRequestLifecycle(.response_ready, null);
+        query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .direct, response.status.code, response.body orelse "");
         return response;
     }
 
@@ -1848,6 +1852,7 @@ pub const AntflyApiHandler = struct {
         var response = self.dispatchLinkedRouteOwned(ctx, route_handler) catch |err| try mapIngressError(ctx, err);
         errdefer response.deinit();
         try self.completeSQLResponse(ctx, &response);
+        query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .linked, response.status.code, response.body orelse "");
         return response;
     }
 
@@ -1888,7 +1893,9 @@ pub const AntflyApiHandler = struct {
         legacy_accepted.* = ctx.header(internal_service_auth.header_name) == null and
             self.api_server.cfg.internal_service_accept_legacy_unauthenticated and
             requiresInternalServicePrincipal(ctx.request.uri.path);
-        return self.internalServiceAuthRejection(ctx);
+        const response = try self.internalServiceAuthRejection(ctx);
+        if (response) |rejected| query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .host_auth, rejected.status.code, rejected.body orelse "");
+        return response;
     }
 
     fn hotStandbyMutationRejection(self: *AntflyApiHandler, ctx: *httpx.Context) !?httpx.Response {

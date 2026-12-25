@@ -408,6 +408,7 @@ pub const HttpHandler = struct {
         // Batch responses carry durable WAL acceptance, including pending
         // publication. Never replace them with a pre-commit timeout response.
         if (route != .table_batch) try guard.context.ensureActive();
+        query_contract.operation_trace.observeResponse(public_table_http.QueryTemporarilyUnavailableReason, .hosted, response.status, response.body);
         return response;
     }
 

@@ -65,8 +65,22 @@ pub fn scanned(rows: u64) void {
     _ = Scanned.get().fetchAdd(rows, .monotonic);
 }
 
+const HttpFailures = @import("operation_state.zig").shared("antfly_http_failures_v1", [2]Counter, @splat(.init(0)), false);
+pub fn httpFailure(status: u16) void {
+    const i: usize = switch (status) {
+        503 => 0,
+        504 => 1,
+        else => return,
+    };
+    _ = HttpFailures.get()[i].fetchAdd(1, .monotonic);
+}
+
 pub fn writePrometheus(writer: *std.Io.Writer) !void {
     try writeCollection(writer, Operations.get());
+    try writer.writeAll("# HELP antfly_http_availability_failures_total Completed API responses with status 503 or 504.\n# TYPE antfly_http_availability_failures_total counter\n");
+    for (HttpFailures.get(), 503..) |*counter, status| {
+        try writer.print("antfly_http_availability_failures_total{{status=\"{d}\"}} {d}\n", .{ status, counter.load(.monotonic) });
+    }
     try writer.print("# HELP antfly_temporal_rows_scanned_total Physical document rows visited by exact histogram scans including failed scans.\n# TYPE antfly_temporal_rows_scanned_total counter\nantfly_temporal_rows_scanned_total {d}\n", .{Scanned.get().load(.monotonic)});
     try writer.print("# HELP antfly_flight_dropped_total Recorder events discarded under contention.\n# TYPE antfly_flight_dropped_total counter\nantfly_flight_dropped_total {d}\n", .{@import("flight.zig").recorder().dropped.load(.monotonic)});
 }
