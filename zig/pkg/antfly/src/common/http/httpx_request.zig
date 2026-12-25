@@ -53,7 +53,8 @@ pub fn requestOptions(req: common.HttpRequest, headers: []const [2][]const u8) h
             }.mark,
         } else null,
         .headers = headers,
-        .body = if (req.body.len == 0) null else req.body,
+        // Both executors join their transport tasks before returning.
+        .borrowed_body = if (req.body.len == 0) null else req.body,
         .timeout_ms = if (req.timeout_ms) |timeout_ms| timeout_ms else null,
         .cancellation = if (req.cancellation) |cancellation| blk: {
             const token = cancellation.token();
@@ -71,4 +72,91 @@ pub fn requestMethod(method: common.Method) httpx.Method {
         .DELETE => .DELETE,
         .PATCH => .PATCH,
     };
+}
+
+/// Headers belong to the HTTPX response. Copy them before detaching the
+/// body so allocation failure leaves the original response intact.
+pub fn takeResponse(alloc: std.mem.Allocator, response: *httpx.Response) !common.HttpResponse {
+    const content_type = if (response.contentType()) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (content_type) |value| alloc.free(value);
+
+    var header_count: usize = 0;
+    for (response.headers.iterator()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
+        header_count += 1;
+    }
+    const headers: []common.Header = if (header_count > 0)
+        try alloc.alloc(common.Header, header_count)
+    else
+        @constCast((&[_]common.Header{})[0..]);
+    var copied_headers: usize = 0;
+    errdefer {
+        for (headers[0..copied_headers]) |*header| header.deinit(alloc);
+        if (header_count > 0) alloc.free(headers);
+    }
+    for (response.headers.iterator()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
+        const owned_name = try alloc.dupe(u8, header.name);
+        errdefer alloc.free(owned_name);
+        headers[copied_headers] = .{
+            .name = owned_name,
+            .value = try alloc.dupe(u8, header.value),
+        };
+        copied_headers += 1;
+    }
+
+    return .{
+        .status = response.status.code,
+        .content_type = content_type,
+        .headers = headers,
+        .body = try response.takeBodyAlloc(alloc),
+    };
+}
+
+test "HTTPX frame bodies borrow request bytes and transfer matching response storage" {
+    const a = std.testing.allocator;
+    const frame = try a.alloc(u8, 1 << 20);
+    @memset(frame, 71);
+    var source = httpx.Response.init(a, 200);
+    defer source.deinit();
+    source.body = frame;
+    source.body_owned = true;
+    try source.headers.set("Content-Type", "application/octet-stream");
+    try source.headers.set("X-Index", "57");
+    const options = requestOptions(.{ .uri = "http://peer", .method = .POST, .body = frame }, &.{});
+    try std.testing.expect(options.body == null);
+    try std.testing.expect(options.borrowed_body.?.ptr == frame.ptr);
+    var result = try takeResponse(a, &source);
+    defer result.deinit(a);
+    try std.testing.expect(result.body.ptr == frame.ptr);
+    try std.testing.expect(source.body == null);
+    try std.testing.expectEqualStrings("application/octet-stream", result.content_type.?);
+    try std.testing.expectEqualStrings("57", result.header("X-Index").?);
+}
+
+test "HTTPX frame bodies retain source ownership on response allocation failure" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const a = std.testing.allocator;
+            var source = httpx.Response.init(a, 503);
+            defer source.deinit();
+            try source.headers.set("Content-Type", "application/json");
+            try source.headers.set("Retry-After", "1");
+            source.body = try a.dupe(u8, "{}");
+            source.body_owned = true;
+            var result = takeResponse(alloc, &source) catch |err| {
+                try std.testing.expect(source.body_owned);
+                try std.testing.expectEqualStrings("{}", source.body.?);
+                return err;
+            };
+            defer result.deinit(alloc);
+            try std.testing.expectEqual(503, result.status);
+            try std.testing.expectEqualStrings("1", result.header("retry-after").?);
+            try std.testing.expectEqualStrings("{}", result.body);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

@@ -390,7 +390,13 @@ pub const StdHttpExecutor = struct {
         if (serialize) try self.resolved_client_mutex.lock(io);
         defer if (serialize) self.resolved_client_mutex.unlock(io);
 
-        var local_client = httpx.Client.initWithConfig(std.heap.page_allocator, io, resolvedClientConfig(self.cfg));
+        var config = resolvedClientConfig(self.cfg);
+        // Peer RPCs allocate frames from the executor's long-lived allocator.
+        // Collect those bodies directly there. Keep scratch buffers out of
+        // unrelated callers' arenas and never mutate a shared client.
+        if (self.alloc.ptr == alloc.ptr and self.alloc.vtable == alloc.vtable)
+            config.http1_response_body_allocator = alloc;
+        var local_client = httpx.Client.initWithConfig(std.heap.page_allocator, io, config);
         defer if (!self.cfg.keep_alive) local_client.deinit();
         const client = if (self.cfg.keep_alive) &self.resolved_client else &local_client;
 
@@ -402,47 +408,7 @@ pub const StdHttpExecutor = struct {
         var response = try client.request(wire.requestMethod(req.method), req.uri, options);
         defer response.deinit();
 
-        const content_type = if (response.contentType()) |value|
-            try alloc.dupe(u8, value)
-        else
-            null;
-        errdefer if (content_type) |value| alloc.free(value);
-
-        var header_count: usize = 0;
-        for (response.headers.iterator()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
-            header_count += 1;
-        }
-        const headers: []common.Header = if (header_count > 0)
-            try alloc.alloc(common.Header, header_count)
-        else
-            @constCast((&[_]common.Header{})[0..]);
-        var copied_headers: usize = 0;
-        errdefer {
-            for (headers[0..copied_headers]) |*header| header.deinit(alloc);
-            if (header_count > 0) alloc.free(headers);
-        }
-        for (response.headers.iterator()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
-            const owned_name = try alloc.dupe(u8, header.name);
-            errdefer alloc.free(owned_name);
-            headers[copied_headers] = .{
-                .name = owned_name,
-                .value = try alloc.dupe(u8, header.value),
-            };
-            copied_headers += 1;
-        }
-
-        const body = if (response.body) |value|
-            if (value.len > 0) try alloc.dupe(u8, value) else @constCast((&[_]u8{})[0..])
-        else
-            @constCast((&[_]u8{})[0..]);
-        return .{
-            .status = response.status.code,
-            .content_type = content_type,
-            .headers = headers,
-            .body = body,
-        };
+        return wire.takeResponse(alloc, &response);
     }
 
     fn resolvedClientConfig(cfg: StdHttpExecutorConfig) httpx.ClientConfig {
