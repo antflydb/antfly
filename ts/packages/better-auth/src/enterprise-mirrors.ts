@@ -17,14 +17,14 @@ import type { AuthContext } from "@better-auth/core";
 import type { DBTransactionAdapter } from "better-auth";
 import {
   addEviction,
-  compactReferences,
   completeJobs,
   dueJobs,
   type Entry,
+  editIndexes,
+  type IndexEdit,
   type Job,
   pooled,
   readEntries,
-  references,
   saveProgress,
   stageCacheJobs,
 } from "./enterprise-evictions.js";
@@ -71,7 +71,7 @@ async function live(ctx: AuthContext, tokens: string[], verify = false) {
 
 // One read/modify/write per owner in a page. A missing row on replay may
 // mean logout or expiry while the publisher was unavailable.
-async function publish(ctx: AuthContext, cache: Cache, entries: Entry[]) {
+async function publish(ctx: AuthContext, cache: Cache, entries: Entry[], replay: boolean) {
   const tokens = entries.map(([, token]) => token);
   const rows = await live(ctx, tokens);
   const byToken = new Map(rows.map((row) => [row.token, row]));
@@ -89,7 +89,7 @@ async function publish(ctx: AuthContext, cache: Cache, entries: Entry[]) {
     }
   }
   const users = grouped.size
-    ? await ctx.adapter.findMany<{ id: string }>({
+    ? await ctx.adapter.findMany<{ id: string; antflyProfileVersion?: string | null }>({
         model: "user",
         where: [{ field: "id", operator: "in", value: [...grouped.keys()] }],
         limit: grouped.size,
@@ -105,43 +105,27 @@ async function publish(ctx: AuthContext, cache: Cache, entries: Entry[]) {
       }
     }
   });
-  // Update removed owners first, including the previous owner of a moved session.
-  await pooled(stale, stale.size, async ([owner, keys]) => {
-    try {
-      await compactReferences(cache, owner, keys);
-    } catch {
-      for (const key of keys) failed.add(key);
-    }
-  });
-  await pooled(grouped, grouped.size, async ([owner, group]) => {
-    try {
-      if (!owners.has(owner)) throw new Error("Missing session user");
-      const refs = await references(cache, owner);
-      const now = Date.now();
-      const updated = new Map<string, { token: string; expiresAt: number }>();
-      for (const ref of refs) if (ref.expiresAt > now) updated.set(ref.token, ref);
-      let dirty = updated.size !== refs.length;
-      for (const { token, expiresAt } of group) {
-        const deadline = expiresAt.getTime();
-        if (deadline > now && updated.get(token)?.expiresAt !== deadline) {
-          updated.set(token, { token, expiresAt: deadline });
-          dirty = true;
-        }
-      }
-      // A profile-only change does not need to serialize or replace the
-      // owner's entire active index. Keep the token write independent.
-      if (!dirty) return;
-      const sorted = [...updated.values()].sort((a, b) => a.expiresAt - b.expiresAt);
-      const ttl = Math.ceil(((sorted.at(-1)?.expiresAt ?? now) - now) / 1000);
-      if (ttl > 0) await cache.set(`active-sessions-${owner}`, JSON.stringify(sorted), ttl);
-    } catch {
+  const edits = new Map<string, IndexEdit>();
+  for (const [owner, remove] of stale) edits.set(owner, { remove });
+  for (const [owner, group] of grouped) {
+    if (!owners.has(owner)) {
       for (const row of group) failed.add(row.token);
+      continue;
     }
-  });
+    edits.set(owner, {
+      ...edits.get(owner),
+      add: group.map((row) => ({ token: row.token, expiresAt: row.expiresAt.getTime() })),
+    });
+  }
+  for (const owner of await editIndexes(ctx, cache, edits, replay)) {
+    for (const row of grouped.get(owner) ?? []) failed.add(row.token);
+    for (const key of stale.get(owner) ?? []) failed.add(key);
+  }
   // An index failure must not prevent refreshing an existing cache entry.
   await pooled(rows, rows.length, async ({ antflySessionVersion: _, ...session }) => {
-    const user = owners.get(session.userId);
-    if (!user) return;
+    const owner = owners.get(session.userId);
+    if (!owner) return;
+    const { antflyProfileVersion: _version, ...user } = owner;
     try {
       const ttl = Math.ceil((session.expiresAt.getTime() - Date.now()) / 1000);
       if (ttl > 0) await cache.set(session.token, JSON.stringify({ session, user }), ttl);
@@ -154,11 +138,25 @@ async function publish(ctx: AuthContext, cache: Cache, entries: Entry[]) {
   // against the shared database so a delayed writer repairs an overlapping
   // commit even when the other publisher was on a different replica.
   const current = new Map((await live(ctx, tokens, true)).map((row) => [row.token, row]));
+  // A user update can race a session write without touching any session
+  // columns. Compare an opaque profile revision, even for same-ms updates.
+  const profiles = owners.size
+    ? await ctx.adapter.findMany<{ id: string; antflyProfileVersion?: string | null }>({
+        model: "user",
+        where: [{ field: "id", operator: "in", value: [...owners.keys()] }],
+        select: ["id", "antflyProfileVersion"],
+        limit: owners.size,
+      })
+    : [];
+  const versions = new Map(profiles.map((r) => [r.id, r.antflyProfileVersion]));
   const changed = new Set<string>();
   for (const token of tokens) {
     const before = byToken.get(token);
     const after = current.get(token);
     if (
+      (before &&
+        (!versions.has(before.userId) ||
+          versions.get(before.userId) !== owners.get(before.userId)?.antflyProfileVersion)) ||
       before?.id !== after?.id ||
       before?.userId !== after?.userId ||
       before?.antflySessionVersion !== after?.antflySessionVersion
@@ -182,7 +180,7 @@ async function drain(ctx: AuthContext, jobs: Job[], retry: boolean) {
         // Bound immediate reconciliation under continuous writes. Persist the
         // unresolved keys for the next maintenance pass.
         for (let n = 0; batch.length && n < 3; n++) {
-          const result = await publish(ctx, cache, batch);
+          const result = await publish(ctx, cache, batch, retry);
           for (const token of result.failed) failed.add(token);
           batch = batch.filter(([, token]) => result.changed.has(token) && !failed.has(token));
         }

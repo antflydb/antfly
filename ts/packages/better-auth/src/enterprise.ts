@@ -833,6 +833,8 @@ export function antflyEnterprise(options: EnterpriseOptions) {
       ): T {
         // Every write fences both cache publication and logout, even when
         // the timestamp is unchanged or several updates share a millisecond.
+        if (cache && input.model === "user")
+          return { ...input, update: { ...input.update, antflyProfileVersion: nonce() } };
         if (input.model !== "session") return input;
         return { ...input, update: { ...input.update, antflySessionVersion: nonce() } };
       }
@@ -897,6 +899,23 @@ export function antflyEnterprise(options: EnterpriseOptions) {
   const plugin = {
     id: "antfly-enterprise",
     schema: {
+      user: {
+        fields: {
+          antflyProfileVersion: { type: "string", required: false, input: false, returned: false },
+        },
+      },
+      // Separate from user so index changes never touch profile updatedAt.
+      antflySessionIndex: {
+        fields: {
+          userId: {
+            type: "string",
+            required: true,
+            unique: true,
+            references: { model: "user", field: "id", onDelete: "cascade" },
+          },
+          version: { type: "string", required: true },
+        },
+      },
       session: {
         fields: {
           // Nullable for sessions created before the migration. Association

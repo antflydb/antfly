@@ -1531,7 +1531,8 @@ it("compacts the cache index once across retries and isolates a failed owner's j
   };
   state.cacheGets = 0;
   await expect(bridge.maintain()).rejects.toThrow("maintenance pending");
-  expect(state.cacheGets).toBe(2);
+  // The owner whose only token failed deletion needs no index read.
+  expect(state.cacheGets).toBe(1);
   expect(jobs()).toBe(1);
   expect(tokens.some((token) => cache.has(token))).toBe(false);
   expect(cache.has(session.token)).toBe(true);
@@ -2898,7 +2899,7 @@ it.each([
   expect(seen).toEqual([[prior.token]]);
   expect(await api.listSessions(first)).toHaveLength(2);
 });
-it("reads each committed batch of owners once and verifies publication in bulk", async () => {
+it("verifies committed batches of owners and sessions in bulk", async () => {
   const { ctx, api, first, database, cache } = await sessionFixture({
     secondary: true,
     preserve: false,
@@ -2921,7 +2922,7 @@ it("reads each committed batch of owners once and verifies publication in bulk",
     for (let i = 0; i < 100; i++) await api.createSession(first);
   });
   expect({ owners, rows, indexes, keys: cache.size }).toEqual({
-    owners: 1,
+    owners: 2,
     rows: 2,
     indexes: 1,
     keys: 101,
@@ -3024,4 +3025,143 @@ it("leaves a current active index untouched for a profile-only update", async ()
   };
   await api.updateSession(row.token, { userAgent: "profile-only" });
   expect(keys).toEqual([row.token]);
+});
+it.each([
+  { preserve: true, logout: false },
+  { preserve: false, logout: false },
+  { preserve: true, logout: true },
+  { preserve: false, logout: true },
+])("reconciles competing index edits with preserve=$preserve logout=$logout", async ({
+  preserve,
+  logout,
+}) => {
+  const { api, first, database, cache, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve },
+    false,
+    "bridge-first"
+  );
+  const index = `active-sessions-${first}`;
+  let signal!: () => void, resume!: () => void;
+  const entered = new Promise<void>((r) => {
+    signal = r;
+  });
+  const release = new Promise<void>((r) => {
+    resume = r;
+  });
+  let pause = true;
+  const storage = options.secondaryStorage;
+  if (!storage) throw new Error("missing cache");
+  const other = (
+    await betterAuth({
+      ...options,
+      secondaryStorage: {
+        ...storage,
+        get: async (key: string) => {
+          const val = await storage.get(key);
+          if (key === index && pause) {
+            pause = false;
+            signal();
+            await release;
+          }
+          return val;
+        },
+      },
+      plugins: [makeBridge().plugin],
+    }).$context
+  ).internalAdapter;
+  // Race both lazy index creation and compaction of an established index.
+  const existing = logout ? await api.createSession(first) : undefined;
+  const slow = existing ? other.deleteSession(existing.token) : other.createSession(first);
+  await entered;
+  try {
+    await api.createSession(first);
+  } finally {
+    resume();
+    await slow;
+  }
+  const live = database
+    .prepare("SELECT token FROM session WHERE expiresAt>? ORDER BY token")
+    .all(new Date().toISOString())
+    .map((row) => row.token);
+  expect(live).toHaveLength(logout ? 1 : 2);
+  expect(
+    JSON.parse(cache.get(index) ?? "[]")
+      .map((ref: { token: string }) => ref.token)
+      .sort()
+  ).toEqual(live);
+  expect(
+    (await api.listSessions(first))
+      .filter((row) => row.expiresAt > new Date())
+      .map((row) => row.token)
+      .sort()
+  ).toEqual(live);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toEqual([]);
+});
+
+it("recovers an interrupted index update from live rows on a fresh worker", async () => {
+  const { api, first, database, cache, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const kept = await api.createSession(first);
+  const removed = await api.createSession(first);
+  await api.deleteSession(removed.token);
+  database.exec(
+    "CREATE TRIGGER stop_revision BEFORE UPDATE ON antflySessionIndex BEGIN SELECT RAISE(ABORT, 'temporarily unavailable'); END"
+  );
+  const recent = await api.createSession(first);
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toHaveLength(1);
+  database.exec("DROP TRIGGER stop_revision");
+  const index = `active-sessions-${first}`;
+  cache.set(index, JSON.stringify([{ token: removed.token, expiresAt: Date.now() + 60000 }]));
+  const bridge = makeBridge();
+  await betterAuth({ ...options, plugins: [bridge.plugin] }).$context;
+  await bridge.maintain();
+  expect(
+    JSON.parse(cache.get(index) ?? "[]")
+      .map((ref: { token: string }) => ref.token)
+      .sort()
+  ).toEqual([kept.token, recent.token].sort());
+  expect(database.prepare("SELECT id FROM antflySessionCleanup").all()).toEqual([]);
+});
+
+it("reconciles a delayed session publication with a committed user profile", async () => {
+  const { api, first, database, cache, state, options, makeBridge } = await sessionFixture(
+    { secondary: true, preserve: true },
+    false,
+    "bridge-first"
+  );
+  const other = (await betterAuth({ ...options, plugins: [makeBridge().plugin] }).$context)
+    .internalAdapter;
+  const row = await api.createSession(first);
+  let signal!: () => void, resume!: () => void;
+  const entered = new Promise<void>((r) => {
+    signal = r;
+  });
+  const release = new Promise<void>((r) => {
+    resume = r;
+  });
+  state.onRead = async (key) => {
+    if (key !== `active-sessions-${first}`) return;
+    state.onRead = undefined;
+    signal();
+    await release;
+  };
+  const slow = other.updateSession(row.token, { userAgent: "new" });
+  await entered;
+  let updated: string;
+  try {
+    await api.updateUser(first, { name: "updated" });
+    updated = JSON.parse(cache.get(row.token) ?? "{}")?.user?.name;
+  } finally {
+    resume();
+    await slow;
+  }
+  expect({
+    updated,
+    db: database.prepare("SELECT name FROM user").get()?.name,
+    cached: JSON.parse(cache.get(row.token) ?? "{}")?.user?.name,
+    pending: database.prepare("SELECT count(*) n FROM antflySessionCleanup").get()?.n,
+  }).toEqual({ updated: "updated", db: "updated", cached: "updated", pending: 0 });
 });

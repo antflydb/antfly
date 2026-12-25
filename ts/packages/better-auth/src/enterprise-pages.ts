@@ -78,3 +78,61 @@ export async function* childPages<
     }
   }
 }
+
+// The adapter has no compound cursor. Seek by expiration for the common
+// case, and use an ID cursor only within a timestamp that straddles a
+// boundary. This avoids walking preserved history or skipping tied rows.
+export async function* livePages<T extends { id: string; expiresAt: Date }>(
+  tx: DBTransactionAdapter,
+  userId: string,
+  now: Date,
+  size: number,
+  select?: string[]
+): AsyncGenerator<T[]> {
+  const owner = { field: "userId", value: userId };
+  let after = now;
+  for (;;) {
+    const rows = await tx.findMany<T>({
+      model: "session",
+      where: [owner, { field: "expiresAt", operator: "gt", value: after }],
+      sortBy: { field: "expiresAt", direction: "asc" },
+      limit: size + 1,
+      select,
+    });
+    rows.sort(
+      (a, b) =>
+        a.expiresAt.getTime() - b.expiresAt.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    );
+    if (rows.length <= size) {
+      if (rows.length) yield rows;
+      return;
+    }
+    const last = rows[size - 1];
+    const extra = rows[size];
+    if (!last || !extra) throw new Error("Invalid session page");
+    after = last.expiresAt;
+    if (extra.expiresAt.getTime() !== after.getTime()) {
+      yield rows.slice(0, size);
+      continue;
+    }
+    const before = rows.filter((r) => r.expiresAt < after);
+    if (before.length) yield before;
+    let cursor: string | undefined;
+    for (;;) {
+      const tied: T[] = await tx.findMany<T>({
+        model: "session",
+        where: [
+          owner,
+          { field: "expiresAt", value: after },
+          ...(cursor ? [{ field: "id", operator: "gt" as const, value: cursor }] : []),
+        ],
+        sortBy: { field: "id", direction: "asc" },
+        limit: size,
+        select,
+      });
+      if (tied.length) yield tied;
+      if (tied.length < size) break;
+      cursor = tied[tied.length - 1]?.id;
+    }
+  }
+}

@@ -13,9 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { randomUUID } from "node:crypto";
 import type { AuthContext } from "@better-auth/core";
 import type { DBTransactionAdapter } from "better-auth";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
+import { livePages } from "./enterprise-pages.js";
 
 type Cache = NonNullable<AuthContext["secondaryStorage"]>;
 type Reference = { token: string; expiresAt: number };
@@ -103,19 +105,123 @@ export async function pooled<T>(
   await Promise.all(Array.from({ length: Math.min(cacheConcurrency, size) }, worker));
 }
 
-export async function compactReferences(cache: Cache, userId: string, removed: Set<string>) {
-  const index = `active-sessions-${userId}`;
-  const refs = await references(cache, userId);
-  const now = Date.now();
-  let latest = 0;
-  const kept = refs.filter((ref) => {
-    if (removed.has(ref.token) || ref.expiresAt <= now) return false;
-    latest = Math.max(latest, ref.expiresAt);
-    return true;
+type IndexRow = { userId: string; version: string };
+export type IndexEdit = { remove?: Set<string>; add?: Reference[] };
+const indexModel = "antflySessionIndex";
+
+async function versions(ctx: AuthContext, owners: string[]) {
+  const rows = await ctx.adapter.findMany<IndexRow>({
+    model: indexModel,
+    where: [{ field: "userId", operator: "in", value: owners }],
+    limit: owners.length,
   });
-  if (kept.length === refs.length) return;
-  if (!kept.length) await cache.delete(index);
-  else await cache.set(index, JSON.stringify(kept), Math.ceil((latest - now) / 1000));
+  return new Map(rows.map((r) => [r.userId, r.version]));
+}
+
+// The cache has no conditional writes. Sample a database fence before the
+// cache read, then advance it conditionally AFTER writing. Two workers that
+// read the same index cannot both finish without one rebuilding it. A fresh
+// nonce is shared only by owners in this batch and is never reused.
+export async function editIndexes(
+  ctx: AuthContext,
+  cache: Cache,
+  edits: Map<string, IndexEdit>,
+  replay: boolean
+) {
+  const failed = new Set<string>();
+  const ids = [...edits.keys()];
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    let pending = ids.slice(offset, offset + 100);
+    for (let attempt = 0; pending.length && attempt < 3; attempt++) {
+      const before = await versions(ctx, pending);
+      const changed: string[] = [];
+      const fresh: string[] = [];
+      const rebuild = replay || attempt > 0;
+      await pooled(pending, pending.length, async (owner) => {
+        try {
+          const edit = edits.get(owner);
+          if (!edit) throw new Error("Missing session index change");
+          const refs = await references(cache, owner);
+          const now = Date.now();
+          const merged = new Map<string, Reference>();
+          if (rebuild) {
+            // Replays may resume between the cache write and the CAS.
+            // Seek directly into the live range, even in preserve mode.
+            for await (const page of livePages<{ id: string; token: string; expiresAt: Date }>(
+              ctx.adapter,
+              owner,
+              new Date(now),
+              256,
+              ["id", "token", "expiresAt"]
+            )) {
+              for (const row of page)
+                merged.set(row.token, { token: row.token, expiresAt: row.expiresAt.getTime() });
+            }
+          } else {
+            for (const ref of refs)
+              if (ref.expiresAt > now && !edit.remove?.has(ref.token)) merged.set(ref.token, ref);
+            for (const ref of edit.add ?? []) if (ref.expiresAt > now) merged.set(ref.token, ref);
+            if (
+              merged.size === refs.length &&
+              refs.every((r) => merged.get(r.token)?.expiresAt === r.expiresAt)
+            )
+              return;
+          }
+          const sorted = [...merged.values()].sort((a, b) => a.expiresAt - b.expiresAt);
+          const ttl = Math.ceil(((sorted.at(-1)?.expiresAt ?? 0) - Date.now()) / 1000);
+          if (ttl > 0) await cache.set(`active-sessions-${owner}`, JSON.stringify(sorted), ttl);
+          else await cache.delete(`active-sessions-${owner}`);
+          (before.has(owner) ? changed : fresh).push(owner);
+        } catch {
+          failed.add(owner);
+        }
+      });
+      pending = [];
+      const version = randomUUID();
+      if (changed.length) {
+        const count = await ctx.adapter.updateMany({
+          model: indexModel,
+          where: [
+            { field: "userId", operator: "in", value: changed },
+            {
+              field: "version",
+              operator: "in",
+              value: [...new Set(before.values())],
+            },
+          ],
+          update: { version },
+        });
+        if (count !== changed.length) {
+          const current = await versions(ctx, changed);
+          pending = changed.filter((id) => current.get(id) !== version);
+        }
+      }
+      if (fresh.length) {
+        // First publication races on a unique key. Deleted users have no
+        // fence to create and no future logins to merge.
+        const unknown = fresh.filter((id) => !edits.get(id)?.add);
+        const existing = fresh.filter((id) => edits.get(id)?.add).map((id) => ({ id }));
+        if (unknown.length)
+          existing.push(
+            ...(await ctx.adapter.findMany<{ id: string }>({
+              model: "user",
+              where: [{ field: "id", operator: "in", value: unknown }],
+              select: ["id"],
+              limit: unknown.length,
+            }))
+          );
+        await pooled(existing, existing.length, async ({ id }) => {
+          try {
+            await ctx.adapter.create({ model: indexModel, data: { userId: id, version } });
+          } catch {
+            pending.push(id);
+          }
+        });
+      }
+    }
+    for (const id of pending) failed.add(id);
+  }
+  return failed;
 }
 
 // A maintenance worker and the committing request can overlap. A stale
@@ -200,7 +306,7 @@ async function resolveOwners(
 
 // Combine jobs before deleting keys. An owner may span several pages and
 // independently scheduled jobs can overlap.
-async function evict(cache: Cache, jobs: Job[]) {
+async function evict(ctx: AuthContext, cache: Cache, jobs: Job[], retry: boolean) {
   const byOwner: Evictions = new Map();
   const tokens = new Set<string>();
   for (const job of jobs) {
@@ -219,17 +325,12 @@ async function evict(cache: Cache, jobs: Job[]) {
       failed.add(token);
     }
   });
-  const indexes = new Set<string>();
-  await pooled(byOwner, byOwner.size, async ([owner, removed]) => {
+  const edits = new Map<string, IndexEdit>();
+  for (const [owner, removed] of byOwner) {
     for (const token of removed) if (failed.has(token)) removed.delete(token);
-    try {
-      // Reread once after the deletions so concurrent logins are retained.
-      await compactReferences(cache, owner, removed);
-    } catch {
-      indexes.add(owner);
-    }
-  });
-
+    if (removed.size) edits.set(owner, { remove: removed });
+  }
+  const indexes = await editIndexes(ctx, cache, edits, retry);
   return { failed, indexes };
 }
 
@@ -258,7 +359,7 @@ async function drain(ctx: AuthContext, cache: Cache, jobs: Job[], retry: boolean
     for (const [owner, token] of job.entries) if (owner === null) unknown.set(token, undefined);
   }
   if (unknown.size) await resolveOwners(ctx, cache, jobs, unknown);
-  const { failed, indexes } = await evict(cache, jobs);
+  const { failed, indexes } = await evict(ctx, cache, jobs, retry);
 
   const done: string[] = [];
   for (const job of jobs) {
