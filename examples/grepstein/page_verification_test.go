@@ -208,6 +208,9 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 	})}
 	h := reviewHandler(table, client)
 	type preview struct {
+		Differences map[string]struct {
+			Changes []struct{ Before, After *string }
+		}
 		Pending   bool              `json:"publication_pending"`
 		Displaced bool              `json:"correction_displaced"`
 		Binding   *pageVerification `json:"verification"`
@@ -257,6 +260,25 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		legacy, staleAlternate = text, true
 		check("snapshot changed")
 		staleAlternate = false
+		t.Run("extra machine text is not corroboration", func(t *testing.T) {
+			defer func() { text = baseline; allowPreview = false }()
+			text = baseline + " SN1904"
+			legacy = text
+			check("incomplete literal")
+			allowPreview = true
+			p := request(route, nil, 200)
+			if p.Binding == nil || p.Binding.Change != "literal_disagreement" {
+				t.Fatal("unreviewed additions allowed")
+			}
+			for _, name := range []string{"v1", "v2"} {
+				changes := p.Differences[name].Changes
+				if len(changes) != 1 || changes[0].Before != nil || changes[0].After == nil || *changes[0].After != "SN1904" {
+					t.Errorf("missing private diff for %s", name)
+				}
+			}
+			cmd := reviewCommand{Action: "verify", Version: version, Row: "42", Verification: p.Binding}
+			request(route, &cmd, 400)
+		})
 		for _, tc := range []struct {
 			alternate string
 			conflict  bool
@@ -514,6 +536,17 @@ func TestAlternateLiteralComparison(t *testing.T) {
 		g := alternateEvidence{Recovery: recoveryReceipt{Outcome: outcome, Route: "quality_retry", Calls: 1}}
 		if !g.alternateDisagrees("text") {
 			t.Fatalf("accepted unverified %s", outcome)
+		}
+	}
+}
+
+func TestFrozenLiteralSpacing(t *testing.T) {
+	if !sameFrozenLiteral("Open weekdays  \r\nAB1234", "Open  weekdays\nAB1234") {
+		t.Fatal("ordinary spacing")
+	}
+	for _, pair := range [][2]string{{"Open\nAB1234", "Open\n← →\nAB1234"}, {"A|B", "A| B"}, {"A\nB", "A B"}, {"SN002", "sn002"}} {
+		if sameFrozenLiteral(pair[0], pair[1]) {
+			t.Errorf("missed %q", pair)
 		}
 	}
 }

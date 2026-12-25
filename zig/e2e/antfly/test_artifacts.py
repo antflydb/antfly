@@ -1011,7 +1011,9 @@ def test_pdf_transcript_edit_republishes_without_reader(
     assert server.stats()["png_requests"] == reads
 
 
-@pytest.mark.parametrize("alternate_result", ["matching", "stamp", "transcript"])
+@pytest.mark.parametrize(
+    "alternate_result", ["matching", "stamp", "transcript", "compare"]
+)
 def test_pdf_grounded_review_resumes_with_frozen_literal(
     stateful_api, pdf_ocr_e2e_server, alternate_result
 ):
@@ -1059,6 +1061,29 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
     assert before
     initial_calls = server.stats()["png_requests"]
     assert initial_calls == 1
+    if alternate_result == "compare":
+        # A plausible but incorrect superset must never supply candidate text.
+        extra = "units_unqualified"
+        server.whole_page_text = original + " SN9999"
+        install(extra)
+        result = api.post(
+            _table_artifact_path(table, extra) + "/reprocess",
+            {"selection": "incomplete", "exact_key": "pdf", "limit": 1},
+        )
+        assert result["reprocessed"] == 1
+
+        def frozen_ready():
+            try:
+                record = api.get(
+                    _document_artifact_path(table, "pdf", extra) + "?detail=raw"
+                )
+            except requests.HTTPError:
+                return False
+            return record.get("merge_status") == "converged"
+
+        assert wait_until(frozen_ready, timeout_s=60)
+        assert server.stats()["png_requests"] == 2
+        initial_calls += 1
     server.whole_page_text = f"![text](10,10,990,990) {stamp}"
     server.recovery_model = alternate
     # One successful primary, then two interrupted attempts at the same slot.
@@ -1069,7 +1094,11 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
         candidate,
         content_aware=True,
         prompt="grounding",
-        preserve_from=DOCUMENT_UNITS_ARTIFACT,
+        **(
+            {"compare_with": [extra, DOCUMENT_UNITS_ARTIFACT]}
+            if alternate_result == "compare"
+            else {"preserve_from": DOCUMENT_UNITS_ARTIFACT}
+        ),
         recovery_model=alternate,
     )
     endpoint = _table_artifact_path(table, candidate) + "/reprocess"
@@ -1094,6 +1123,7 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
             # The primary and frozen transcript agree on the stamp in every
             # case. The alternate may contradict only the body of the page.
             server.whole_page_text = {
+                "compare": "Office schedule AB12345679",
                 "matching": "Open  weekdays from nine until five\n← →\n" + stamp,
                 "stamp": "Office schedule AB12345679",
                 "transcript": "Open weekends from noon until six\n" + stamp,
@@ -1122,6 +1152,19 @@ def test_pdf_grounded_review_resumes_with_frozen_literal(
         },
     )
     page = response["responses"][0]["hits"]["hits"][0]["_source"]
+    if alternate_result == "compare":
+        assert page["text"].strip() == stamp
+        proof = page["provenance"]
+        assert proof["method"] != "ocr_retained"
+        assert proof["quality"]["status"] == "needs_review"
+        detail = json.loads(proof["ocr_output_quality"])
+        assert detail["comparison_disagreement"]
+        checks = detail["literal_comparisons"]
+        assert [r["artifact"] for r in checks] == [extra, DOCUMENT_UNITS_ARTIFACT]
+        assert all(r["result"] == "differs" and r["unit_fingerprint"] for r in checks)
+        assert "SN9999" not in json.dumps(page)
+        assert server.stats()["png_requests"] == initial_calls + 4
+        return
     assert page["text"] == original
     provenance = page["provenance"]
     assert provenance["method"] == "ocr_retained"

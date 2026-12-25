@@ -23191,7 +23191,7 @@ const ExtractionReprocess = struct {
     // Review continues an interrupted grounding pass. Only a metadata
     // repair is forbidden to consult or replace the literal transcript.
     fn needsLiteralReference(self: @This(), config: document_extraction_mod.Config) bool {
-        return !self.digest_only and config.preserve_from.len != 0;
+        return !self.digest_only and (config.preserve_from.len != 0 or config.compare_with.len != 0);
     }
 
     // Even an all-failed publication can contain searchable native text.
@@ -24177,13 +24177,27 @@ fn processDocumentExtractionAsset(
     if (reprocess.digest_only and previous_state.unit_descriptors.len != published.digest_pages) return error.OcrResumeRequiresFullReprocess;
     if (resume_pdf and (previous_state.recovered_from_store_scan or published.retained_ocr == null or previous_state.unit_descriptors.len == 0))
         return error.OcrResumeRequiresFullReprocess;
-    var reference = if (source_is_pdf and reprocess.needsLiteralReference(config) and !repair_retained and retained_route == null)
+    const load_references = source_is_pdf and reprocess.needsLiteralReference(config) and !repair_retained and retained_route == null;
+    var reference = if (load_references and config.preserve_from.len != 0)
         try LiteralReference.load(runtime, collection_alloc, request.doc_key, artifact_name, config.preserve_from, source_url, pdf_sha256)
     else
         null;
     defer if (reference) |*ref| ref.deinit(collection_alloc);
+    // Witnesses can veto acceptance, never supply text. Pin all manifests
+    // before extraction. No document-sized buffers of witness bodies.
+    var witnesses: [document_extraction_mod.Config.max_comparisons]LiteralReference = undefined;
+    var pinned: usize = 0;
+    defer for (witnesses[0..pinned]) |*ref| ref.deinit(collection_alloc);
+    if (load_references) {
+        if (config.compare_with.len > witnesses.len) return error.InvalidDocumentExtractionConfig;
+        for (config.compare_with) |name| {
+            witnesses[pinned] = try LiteralReference.load(runtime, collection_alloc, request.doc_key, artifact_name, name, source_url, pdf_sha256);
+            pinned += 1;
+        }
+    }
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
         .literal_reference = if (reference) |*ref| ref else null,
+        .literal_witnesses = witnesses[0..pinned],
         .review_selection_version = published.review_selection_version,
         .remaining_review = if (reprocess.review_only) published.quality.selected(reprocess.review_mask) else 0,
         .review_mask = reprocess.review_mask,
@@ -32713,6 +32727,13 @@ const LiteralReference = struct {
         return .{ .name = name, .generation = h.generation, .manifest_key = key, .witness = hash(raw), .count = count, .state = state };
     }
 
+    fn advance(self: *@This(), page: ?u32) !usize {
+        if (self.visited >= self.count or (page orelse return error.OcrEvidenceRegression) != self.visited + 1) return error.OcrEvidenceRegression;
+        const index = self.visited;
+        self.visited += 1;
+        return index;
+    }
+
     fn verify(self: *const @This(), runtime: *EnrichmentRuntime, a: Allocator) !void {
         if (self.visited != self.count) return error.OcrEvidenceRegression;
         const raw = try storeGetOptionalWithAllocator(runtime, a, self.manifest_key, false) orelse return error.OcrEvidenceRegression;
@@ -32725,6 +32746,56 @@ const LiteralReference = struct {
         if (self.state) |state| state.deinit();
     }
 };
+
+const LiteralComparison = struct {
+    artifact: []const u8,
+    generation: u64,
+    unit_fingerprint: ?[]const u8 = null,
+    result: enum { unavailable, matches, differs } = .unavailable,
+};
+
+// A match is a diagnostic, not a vote for publication. The reader's own
+// quality and recovery checks still apply. A superset can add an invented
+// name, number or negation, so ordered containment is insufficient here.
+fn compareLiteralWitness(old: document_extraction_mod.Unit, current: document_extraction_mod.Unit, digest: [64]u8) !@FieldType(LiteralComparison, "result") {
+    const doc = document_extraction_mod;
+    if (old.page_number == null or old.page_number != current.page_number or !std.mem.eql(u8, old.unit_id, current.unit_id) or
+        !std.mem.eql(u8, old.unit_type, "page") or !std.mem.eql(u8, current.unit_type, "page") or
+        !std.meta.eql(old.page_bbox, current.page_bbox) or !doc.sameRotation(old.page_rotation, current.page_rotation)) return error.OcrEvidenceRegression;
+    const hash = old.source_sha256 orelse return .unavailable;
+    if (!std.mem.eql(u8, hash, &digest)) return error.OcrEvidenceRegression;
+    if (!doc.validRecoveryGeometry(old) or std.mem.startsWith(u8, old.method, "visual_") or
+        std.mem.eql(u8, old.extraction_status orelse "", "failed_ocr") or pdf_evidence.hasFigure(old.text)) return .unavailable;
+    if (!std.mem.eql(u8, old.tables_json orelse "", current.tables_json orelse "")) return .differs;
+    return if (grounded_page.sameFrozenLiteral(old.text, current.text)) .matches else .differs;
+}
+
+// Only small binding receipts are serialized. No comparison text reaches
+// the searchable unit, chunks, citations, public response or next reader.
+fn recordLiteralComparisons(a: Allocator, unit: *document_extraction_mod.Unit, receipts: []const LiteralComparison) !void {
+    var base: []const u8 = unit.ocr_output_quality orelse "{}";
+    // A recovery retry may carry the prior quality envelope. Replace its
+    // top-level receipts in place of stacking duplicate JSON keys.
+    if (std.mem.indexOf(u8, base, "\"literal_comparisons\"") != null) {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, base, .{ .parse_numbers = false });
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.OcrEvidenceRegression;
+        _ = parsed.value.object.orderedRemove("literal_comparisons");
+        _ = parsed.value.object.orderedRemove("comparison_disagreement");
+        base = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    }
+    if (base.len < 2 or base[0] != '{' or base[base.len - 1] != '}') return error.OcrEvidenceRegression;
+    const conflict = for (receipts) |receipt| {
+        if (receipt.result != .matches) break true;
+    } else false;
+    const raw = try std.json.Stringify.valueAlloc(a, receipts, .{});
+    defer a.free(raw);
+    unit.ocr_output_quality = try std.mem.concat(a, u8, &.{
+        base[0 .. base.len - 1],                                     if (base.len > 2) "," else "",
+        "\"literal_comparisons\":",                                  raw,
+        if (conflict) ",\"comparison_disagreement\":true}" else "}",
+    });
+}
 
 const LiteralSelection = enum { migration, review };
 
@@ -32856,6 +32927,7 @@ fn readOrderedExtractionUnit(runtime: *EnrichmentRuntime, a: Allocator, token: *
 
 const RuntimeDocumentExtractionCollectContext = struct {
     literal_reference: ?*LiteralReference = null,
+    literal_witnesses: []LiteralReference = &.{},
     overlays: std.AutoHashMapUnmanaged(u32, *const @import("../artifact_seeds.zig").ExtractionUnit) = .empty,
     quality_counts: document_extraction_mod.QualityCounts = .{},
     recovery_ready: ?bool = null,
@@ -33332,6 +33404,32 @@ const RuntimeDocumentExtractionCollectContext = struct {
         owns_cloned = false;
     }
 
+    fn shouldCompare(self: *@This(), unit: *const document_extraction_mod.Unit, generated: bool) bool {
+        return (generated or self.resume_units.len == 0) and
+            !std.mem.eql(u8, unit.method, "reviewed_transcript") and
+            !(@hasField(document_extraction_mod.Unit, "page_review") and unit.page_review != null) and
+            !std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr");
+    }
+
+    fn compareWitnesses(self: *@This(), scratch: Allocator, unit: *document_extraction_mod.Unit, compare: bool, primary: ?LiteralComparison) !void {
+        var receipts: [document_extraction_mod.Config.max_comparisons + 1]LiteralComparison = undefined;
+        for (self.literal_witnesses, 0..) |*reference, i| {
+            const index = try reference.advance(unit.page_number);
+            if (!compare) continue;
+            receipts[i] = .{ .artifact = reference.name, .generation = reference.generation };
+            const state = reference.state orelse continue;
+            const descriptor = state.value.unit_descriptors[index];
+            var witness = try self.readBoundPage(reference.name, descriptor, unit, true) orelse return error.OcrEvidenceRegression;
+            defer witness.deinit();
+            receipts[i].unit_fingerprint = descriptor.fingerprint;
+            receipts[i].result = try compareLiteralWitness(witness.unit, unit.*, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression);
+        }
+        if (!compare) return;
+        const n = self.literal_witnesses.len;
+        if (primary) |receipt| receipts[n] = receipt;
+        try recordLiteralComparisons(scratch, unit, receipts[0 .. n + @as(usize, @intFromBool(primary != null))]);
+    }
+
     fn finalizeUnit(self: *@This(), original: *document_extraction_mod.Unit, generated: bool) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -33343,20 +33441,33 @@ const RuntimeDocumentExtractionCollectContext = struct {
         var previous: ?@import("document_unit_payload.zig").Owned = null;
         defer if (previous) |*page| page.deinit();
         var retained: document_extraction_mod.Unit = undefined;
-        const unit = if (self.literal_reference) |reference| chosen: {
-            if (reference.visited >= reference.count or (candidate.page_number orelse return error.OcrEvidenceRegression) != reference.visited + 1) return error.OcrEvidenceRegression;
-            const index = reference.visited;
-            reference.visited += 1;
-            if (!generated or !candidate.ocr_attempted) break :chosen candidate;
-            // Unselected pages are counted above but never read from the
-            // reference. A review can only reconcile a completed crop attempt.
-            if (self.review_only and (candidate.ocr_recovery == null or candidate.grounded_page_json == null)) break :chosen candidate;
+        const compare = self.literal_witnesses.len != 0 and self.shouldCompare(candidate, generated);
+        var primary: ?LiteralComparison = null;
+        const selected = if (self.literal_reference) |reference| chosen: {
+            const index = try reference.advance(candidate.page_number);
+            const preserve = generated and candidate.ocr_attempted and
+                (!self.review_only or (candidate.ocr_recovery != null and candidate.grounded_page_json != null));
+            if (!preserve and !compare) break :chosen candidate;
+            if (compare) primary = .{ .artifact = reference.name, .generation = reference.generation };
             const state = reference.state orelse break :chosen candidate;
             const descriptor = state.value.unit_descriptors[index];
             previous = try self.readBoundPage(reference.name, descriptor, candidate, true) orelse return error.OcrEvidenceRegression;
+            // When preservation is requested, compare the original model
+            // output with the fallback before selecting either one.
+            if (primary) |*receipt| {
+                receipt.unit_fingerprint = descriptor.fingerprint;
+                receipt.result = try compareLiteralWitness(previous.?.unit, candidate.*, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression);
+            }
+            if (!preserve) break :chosen candidate;
             retained = try retainLiteral(arena.allocator(), if (self.review_only) .review else .migration, previous.?.unit, candidate.*, reference.name, reference.generation, descriptor.fingerprint, self.fresh_pdf_sha256 orelse return error.OcrEvidenceRegression) orelse break :chosen candidate;
             break :chosen &retained;
         } else candidate;
+        var compared: document_extraction_mod.Unit = undefined;
+        const unit = if (self.literal_witnesses.len != 0) blk: {
+            compared = selected.*;
+            try self.compareWitnesses(arena.allocator(), &compared, compare, primary);
+            break :blk &compared;
+        } else selected;
         unit.char_start = std.math.cast(u32, self.resolved_char_cursor) orelse return error.DocumentExtractionOffsetOverflow;
         self.resolved_char_cursor = std.math.add(usize, self.resolved_char_cursor, unit.text.len) catch
             return error.DocumentExtractionOffsetOverflow;
@@ -33434,6 +33545,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
         try self.flushPendingGeneratedText();
         if (self.compared != self.comparison_units.len) return error.OcrEvidenceRegression;
         if (self.literal_reference) |reference| try reference.verify(self.runtime, self.alloc);
+        for (self.literal_witnesses) |*reference| try reference.verify(self.runtime, self.alloc);
         // The coordinator borrows the prepared document's immutable metadata.
         self.releasePdfCoordinator();
     }
@@ -66645,6 +66757,46 @@ test "content aware OCR replays retained grid geometry without guessing cell con
         if (after.ambiguous_table.len != 0) try std.testing.expect(document_extraction_mod.pageTasks(unit).?.ocr == .partial);
         std.debug.print("grid {s} previous={d} localized={d} uncertain={d} planned={d}\n", .{ row.id, before.missing.len, after.missing.len, after.ambiguous_table.len, if (plan) |p| p.count else 0 });
     }
+}
+
+test "content aware OCR comparison never imports unverified literal evidence" {
+    const doc = document_extraction_mod;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const digest: [64]u8 = @splat('a');
+    var prior: doc.Unit = .{ .unit_type = @constCast("page"), .unit_id = @constCast("page:1"), .page_number = 1, .page_bbox = .{ 0, 0, 700, 600 }, .page_rotation = 90, .method = @constCast("ocr_text"), .source_sha256 = @constCast(&digest), .ocr_attempted = true, .ocr_used = true, .extraction_status = @constCast("completed"), .text = @constCast("Open weekdays from nine until five\nABCD00000012"), .ocr_output_quality = @constCast("{}"), .reader_model = @constCast("old") };
+    try std.testing.expect(grounded_page.sameFrozenLiteral("A B  \r\nC", "A  B\nC"));
+    const cases = [_][2][]const u8{
+        .{ "A\nB", "A\n← →\nB" },
+        .{ "A|B", "A| B" },
+        .{ "A | 30 | 22", "A | 22 | 30" },
+        .{ "To [REDACTED]", "To [REDACTED] Jane" },
+        .{ "December 23", "December 28" },
+        .{ "Drive 146GB", "Drive 14668" },
+        .{ "Badge SN104", "Badge SN104 EXTRA" },
+        .{ "Envelope", "Envelope Note" },
+        .{ "[ ] Checkbox", "[x] Checkbox" },
+    };
+    for (cases) |pair| {
+        var current = prior;
+        current.text = @constCast(pair[0]);
+        prior.text = @constCast(pair[1]);
+        const result = try compareLiteralWitness(prior, current, digest);
+        try std.testing.expect(result == .differs);
+        const receipt = LiteralComparison{ .artifact = "secondary", .generation = 1, .result = result };
+        try recordLiteralComparisons(a, &current, &.{receipt});
+        try std.testing.expectEqualStrings(pair[0], current.text);
+        try std.testing.expect(doc.pageQuality(current).status == .needs_review);
+        try std.testing.expect(std.mem.indexOf(u8, current.ocr_output_quality.?, pair[1]) == null);
+        try recordLiteralComparisons(a, &current, &.{.{ .artifact = "secondary", .generation = 2, .result = .matches }});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, current.ocr_output_quality.?, "literal_comparisons"));
+        try std.testing.expect(std.mem.indexOf(u8, current.ocr_output_quality.?, "comparison_disagreement") == null);
+        try std.testing.expectError(error.OcrEvidenceRegression, compareLiteralWitness(prior, current, @splat('b')));
+        try std.testing.expect(try compareLiteralWitness(current, current, digest) == .matches);
+    }
+    prior.source_sha256 = null;
+    try std.testing.expect(try compareLiteralWitness(prior, prior, digest) == .unavailable);
 }
 
 test "content aware OCR retains a verified literal without contaminating grounding or signing off a disagreement" {

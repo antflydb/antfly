@@ -523,6 +523,16 @@ fn nextLine(text: *[]const u8) ?[]const u8 {
 // Permit a standalone navigation ornament added by the alternate on a
 // sign, never a missing token from the retained text or an inline arrow.
 fn sameLiteral(literal: []const u8, suggestion: []const u8) bool {
+    return matchLiteral(literal, suggestion, true);
+}
+
+pub fn sameFrozenLiteral(left: []const u8, right: []const u8) bool {
+    if (std.mem.eql(u8, left, right)) return true;
+    if (std.mem.indexOfAny(u8, left, "|\t<") != null or std.mem.indexOfAny(u8, right, "|\t<") != null) return false;
+    return matchLiteral(left, right, false);
+}
+
+fn matchLiteral(literal: []const u8, suggestion: []const u8, allow_ornament: bool) bool {
     const structured = std.mem.indexOfAny(u8, literal, "|\t<") != null or std.mem.indexOfAny(u8, suggestion, "|\t<") != null;
     var left = literal;
     var right = suggestion;
@@ -530,7 +540,7 @@ fn sameLiteral(literal: []const u8, suggestion: []const u8) bool {
     var compared = false;
     var ornament = false;
     while (nextLine(&right)) |other| {
-        if (!structured and compared and !ornament and std.mem.eql(u8, other, "← →") and !std.mem.eql(u8, line, other)) {
+        if (allow_ornament and !structured and compared and !ornament and std.mem.eql(u8, other, "← →") and !std.mem.eql(u8, line, other)) {
             ornament = true;
             continue;
         }

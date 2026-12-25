@@ -22242,6 +22242,8 @@ pub const DataServer = struct {
             if (onlineMergeRaftBatchRequiresArtifactBarrier(req) and try command.catalogs.hasGraph())
                 required = @max(required, @import("../common/data_raft_protocol.zig").batch_active_graph_merge_protocol_version);
         }
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.multi_literal_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_multi_literal_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.retained_literal_protocol))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_retained_literal_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.content_aware_ocr_protocol))

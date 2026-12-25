@@ -19593,6 +19593,8 @@ export interface components {
             content_aware?: boolean;
             /** @description Frozen PDF producer to preserve verified literal OCR during a grounded migration. Requires a pinned reader. Disagreements require review. */
             preserve_from?: string;
+            /** @description Frozen PDF producers used only to flag literal disagreements during pinned grounded OCR. No text is copied from these producers. Keep the optional preservation producer separate. */
+            compare_with?: string[];
             recovery_render?: components["schemas"]["DocumentExtractionRenderConfig"];
         };
         /** @description Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN. */

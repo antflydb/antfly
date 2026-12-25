@@ -146,6 +146,16 @@ func (g alternateEvidence) alternateDisagrees(text string) bool {
 // and every token in the frozen reading. Only the alternate may add one
 // isolated navigation ornament between matching, unstructured lines.
 func sameLiteral(text, suggestion string) bool {
+	return matchLiteral(text, suggestion, true)
+}
+
+// Frozen transcripts are peers. Even a new arrow can be evidence. Ignore
+// ordinary spacing in prose, but require exact bytes for structured text.
+func sameFrozenLiteral(text, other string) bool {
+	return text == other || !strings.ContainsAny(text, "|\t<") && !strings.ContainsAny(other, "|\t<") && matchLiteral(text, other, false)
+}
+
+func matchLiteral(text, suggestion string, allowOrnament bool) bool {
 	structured := strings.ContainsAny(text, "|\t<") || strings.ContainsAny(suggestion, "|\t<")
 	next := func(s *string) string {
 		for *s != "" {
@@ -163,7 +173,7 @@ func sameLiteral(text, suggestion string) bool {
 		if a == "" || b == "" {
 			return compared && a == b
 		}
-		if !structured && compared && !ornament && b == "← →" && a != b {
+		if allowOrnament && !structured && compared && !ornament && b == "← →" && a != b {
 			ornament = true
 			b = next(&suggestion)
 		}

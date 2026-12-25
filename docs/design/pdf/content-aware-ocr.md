@@ -272,6 +272,40 @@ then verify page text and citations against the saved baseline.
 
 ### Frozen literal evidence during a PDF migration
 
+For frozen readings without authority to supply text, set
+`ocr.compare_with` to one through four distinct physical producer names
+on a pinned, content-aware grounded reader. For example, a candidate
+can compare its fresh page against both previous generations.
+
+```json
+{
+  "content_aware": true,
+  "prompt": "grounding",
+  "compare_with": ["document_units_v1", "document_units_v2"]
+}
+```
+
+This fragment supplements the pinned reader configuration. Comparison
+order never determines precedence. The collector binds each manifest for
+the current document, loads comparison pages one at a time, and records
+only the producer, generation, available unit fingerprint and outcome in
+`ocr_output_quality.literal_comparisons`. It does not import sibling text.
+A match requires the same words, case, signs and nonempty lines, allowing
+ordinary spacing in prose. Tables and structured text must match exactly.
+A difference or unavailable
+evidence keeps otherwise successful readings under review. Existing
+failures, recovery reasons and human decisions keep their own status.
+A match cannot establish correctness. Two readers can make the same mistake.
+
+Only use the separate `preserve_from` option if the named producer is
+authorized to supply fallback text to the candidate. When both options
+are set, the original model output is checked against the fallback and
+the selected text against the comparison producers. Repeating a name
+across roles is an error. Protocol 28 gates the comparison recipe. The
+operator must freeze all source and comparison producers across the
+migration and revalidate them at cutover. These checks do not create
+a corpus-wide snapshot.
+
 An isolated grounded producer can set `ocr.preserve_from` to the physical
 name of a frozen plain OCR producer. This is a migration input. Pin a
 reader, enable `content_aware` and request `grounding`. The name is part
@@ -378,7 +412,7 @@ suggestion remains private and requires review.
 ### Whole-page transcript repair
 
 Read the current PDF manifest, unit and source row version. For a pinned
-content-aware reader using `recovery_render` or `preserve_from`,
+content-aware reader using `recovery_render`, `compare_with` or `preserve_from`,
 submit a seed-only transform with the observed row
 version in the batch predicate or the transaction read set. Use the same
 transaction to append the authenticated decision to a private journal.
