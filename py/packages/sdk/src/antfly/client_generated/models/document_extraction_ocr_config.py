@@ -55,8 +55,8 @@ class DocumentExtractionOcrConfig:
                 requires `model`; Apple uses Vision text recognition and accepts no model, credentials, or prompt.
             content_aware (bool | Unset): Opt in to conservative PDF text detection before automatic OCR. Skip verified
                 blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
-            preserve_from (str | Unset): Frozen PDF producer to preserve verified literal OCR during a grounded
-                migration. Requires a pinned reader. Disagreements require review.
+            preserve_from (str | Unset): Frozen PDF producer to preserve verified literal OCR during a grounded migration.
+                Requires a pinned reader. Disagreements require review.
             recovery_render (DocumentExtractionRenderConfig | Unset): How PDF pages are rasterized for OCR.
     """
 
@@ -154,6 +154,7 @@ class DocumentExtractionOcrConfig:
             field_dict["preserve_from"] = preserve_from
         if recovery_render is not UNSET:
             field_dict["recovery_render"] = recovery_render
+
         return field_dict
 
     @classmethod

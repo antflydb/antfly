@@ -1124,6 +1124,9 @@ pub const Status = enum(u32) {
     schema_in_use = 1170,
     sql_array_subscript_error = 1171,
     sql_invalid_text_representation = 1172,
+    invalid_azure_url = 1173,
+    azure_connection_not_found_or_out_of_scope = 1174,
+    ambiguous_azure_connection = 1175,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
