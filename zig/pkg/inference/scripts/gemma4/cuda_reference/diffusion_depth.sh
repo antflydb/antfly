@@ -18,6 +18,14 @@
 # checkpoint: one warm server at a time through depth_bench.py.
 #
 #   diffusion_depth.sh <ours|vllm> <paragraphs csv> <tokens> <reps> [tag]
+#   diffusion_depth.sh cli <paragraphs csv> <tokens> <reps> [tag]
+#
+# `cli` runs our `generate` command, a fresh process a request, on the same
+# prompts: only it selects the resident BF16 text path on a GB10 (device
+# expert banks and sampling); the server's session does not. Each run writes
+# its --json-timing to $WORK/cli-<tag>-<paragraphs>-<rep>.json (request_ns is
+# the request after the load, first_commit_ns from the start) and prints a
+# CLI line.
 #
 # A request's first text is its first committed 256-token block, so
 # depth_bench's prefill column is the time to the first commit and the whole
@@ -42,6 +50,23 @@ mkdir -p "$WORK"
 kind=${1:?kind}; depths=${2:?paragraphs}; tokens=${3:?tokens}; reps=${4:?reps}; tag=${5:-$kind}
 eos=false; [ "${EOS:-0}" = 1 ] && eos=true
 store=$HOME/.antfly/inference/models
+if [ "$kind" = cli ]; then
+  om=${OURS_MODEL:-google/diffusiongemma-26B-A4B-it-bf16-gguf}
+  [ -e "$store/$om/tokenizer.json" ] || om=$om-served
+  nonce=${DEPTH_NONCE:-1000}
+  for depth in ${depths//,/ }; do
+    for rep in $(seq "$reps"); do
+      f=$WORK/cli-$tag-$depth-$rep
+      python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import prompts; sys.stdout.write("Run %s. " % sys.argv[3] + prompts.deep(int(sys.argv[2])))' "$here" "$depth" "$nonce" > "$f.txt"
+      nonce=$((nonce + 1))
+      eos_flag=--ignore-eos; [ $eos = true ] && eos_flag=
+      "${ANTFLY_BIN:?set ANTFLY_BIN}" generate "$store/$om" --prompt-file "$f.txt" --backend cuda --max-tokens "$tokens" $eos_flag \
+        --json-timing "$f.json" > "$f.out" 2>&1
+      echo "CLI $depth rep=$rep rc=$? $(cat "$f.json" 2>/dev/null || tail -2 "$f.out")"
+    done
+  done
+  exit 0
+fi
 case $kind in
   ours)
     om=${OURS_MODEL:-google/diffusiongemma-26B-A4B-it-bf16-gguf}
