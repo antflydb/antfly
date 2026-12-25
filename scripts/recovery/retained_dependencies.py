@@ -516,9 +516,13 @@ def s3_dependencies(copy, check_ciphers):
         "tables",
         "ordinary_tables",
         "managed_tables",
-        "recovery_profile",
     }:
         raise ValueError("invalid S3 archive format evidence")
+    if "recovery_profile" in copy and (
+        not isinstance(copy["recovery_profile"], str)
+        or not copy["recovery_profile"].strip()
+    ):
+        raise ValueError("invalid S3 recovery profile")
     dependencies = retained_dependencies(archive, check_ciphers)
     provider = KeyDependency(fmt, "s3_kms", copy["kms_key_arn"], copy["version_id"])
     return RetainedDependencies(

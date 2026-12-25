@@ -94,6 +94,8 @@ def test_provider_download_requires_exact_private_file(tmp_path, fault):
         "profiles",
         "antfly",
         "during_authentication",
+        "keyrings",
+        "historical",
         "during_head",
         "inventory",
     ],
@@ -129,10 +131,22 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
         sha256="0" * 64,
         kms_key_arn=key,
     )
-    if changed != "mount":
+    keyrings = tmp_path / "keyrings"
+    (tmp_path / "historical").write_bytes(b"previous")
+    keyrings.write_text(json.dumps({"managed": {"keyring": "historical"}}))
+    if changed in ("keyrings", "historical"):
+        copy.update(format="afe", recovery_profile="managed")
+    elif changed != "mount":
         copy.update(format="managed_afe", tables=["docs"], recovery_profile="managed")
     scope = dict(bucket="backups", bucket_owner="123456789012", prefix="vault/")
-    inventory.write_text(json.dumps(dict(version=1, copies=[copy], **scope)))
+    copies = [copy]
+    if changed in ("keyrings", "historical"):
+        # Select the same name from both registries. Caching by name
+        # alone would reuse the managed authority for the older AFE.
+        copies.insert(
+            0, dict(copy, version_id="v2", format="managed_afe", tables=["docs"])
+        )
+    inventory.write_text(json.dumps(dict(version=1, copies=copies, **scope)))
     args = SimpleNamespace(
         **scope,
         timeout_seconds=30,
@@ -140,6 +154,7 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
         retiring_archive_cipher=[],
         archive_keyring=mount,
         managed_recovery_profiles=profiles,
+        keyring_profiles=keyrings,
         inventory=inventory,
         bucket_key_arn=key,
         region="us-west-2",
@@ -165,7 +180,10 @@ def test_s3_retirement_pins_authority_before_listing(tmp_path, monkeypatch, chan
     def listing(*args):
         if changed not in ("during_authentication", "during_head"):
             rotate(changed)
-        return {("vault/copy", "v1"): (True, 1, "etag")}, {}
+        return {
+            ("vault/copy", row["version_id"]): (row == copies[0], 1, "etag")
+            for row in copies
+        }, {}
 
     def download(*args, download, listing_etag):
         assert changed == "during_authentication"

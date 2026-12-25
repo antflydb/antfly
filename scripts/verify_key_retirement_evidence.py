@@ -1962,7 +1962,7 @@ def match_inventory(
             if not re.fullmatch("[0-9a-f]{32}", row["object_id"]):
                 raise ValueError("invalid S3 archive stream identity")
             actual[identity] = {field: row[field] for field in expected[identity]}
-            for field in ("format", "ordinary_tables"):
+            for field in ("format", "ordinary_tables", "recovery_profile"):
                 if field in row and field not in expected[identity]:
                     raise ValueError("unexpected S3 inventory metadata")
     if actual != expected:

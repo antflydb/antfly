@@ -9471,6 +9471,30 @@ def test_fleet_pins_individual_restore_receipts_before_first_audit(
     assert "changed before reading" in audited["reason"]
 
 
+@pytest.mark.parametrize("change", ["matching", "missing", "extra", "swapped", "blank"])
+def test_s3_version_profile_must_match_inventory(pinned_s3_versions, tmp_path, change):
+    plan, reports, _, verify = pinned_s3_versions
+    entry = next(s for s in plan["scopes"] if s["audit"] == evidence.S3)
+    path = tmp_path / entry["inventory"]
+    inventory = json.loads(path.read_bytes())
+    audit = reports["s3"]
+    profile = " " if change == "blank" else "historical"
+    if change != "extra":
+        inventory["copies"][0]["recovery_profile"] = profile
+    if change != "missing":
+        audit["copies"][int(change == "swapped")]["recovery_profile"] = profile
+    path.write_text(json.dumps(inventory))
+    entry["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    result = verify()
+    if change == "matching":
+        assert len(manifest_scopes(result)["s3"]["resources"]) >= 2
+    else:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+
+
 def test_manifest_links_identical_s3_versions_by_location(pinned_s3_versions):
     plan, _, receipts, verify = pinned_s3_versions
     entry = next(s for s in plan["scopes"] if s["audit"] == evidence.S3)

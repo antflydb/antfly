@@ -1739,9 +1739,9 @@ class AwsEncryptionTest(unittest.TestCase):
             family = "projects/my-project/locations/us/keyRings/r/cryptoKeys/archive"
             archive_id = family + "/cryptoKeyVersions/7"
 
-            def new_keyring(name):
+            def new_keyring(name, key_id=None):
                 path = root / f"{name}.json"
-                name = archive_id if name == "archive" else name
+                name = key_id or name
                 path.touch(mode=0o600)
                 path.write_text(
                     json.dumps(
@@ -1753,9 +1753,12 @@ class AwsEncryptionTest(unittest.TestCase):
                 )
                 return path
 
-            writer, archive_keyring, file_keyring = map(
-                new_keyring, ("writer", "archive", "destination")
-            )
+            writer = new_keyring("writer")
+            archive_keyring = new_keyring("archive", archive_id)
+            file_keyring = new_keyring("destination")
+            previous = root / "previous.afe"
+            previous_id = family + "/cryptoKeyVersions/6"
+            previous_keyring = new_keyring("previous", previous_id)
             source = root / "source.aflite"
             backup = root / "retained.afe"
             replacement = root / "replacement.afe"
@@ -1771,11 +1774,11 @@ class AwsEncryptionTest(unittest.TestCase):
                         "--out",
                         path,
                         "--keyring",
-                        archive_keyring,
+                        previous_keyring if path == previous else archive_keyring,
                         "--cipher",
                         "aes256-gcm",
                     )
-                    for path in (backup, replacement)
+                    for path in (backup, replacement, previous)
                 ),
             ):
                 subprocess.run(
@@ -1795,7 +1798,9 @@ class AwsEncryptionTest(unittest.TestCase):
             substitute = replacement.read_bytes()
             self.assertNotEqual(retained, substitute)
             digest = hashlib.sha256(retained).hexdigest()
-            for path in (source, writer, backup, replacement, write):
+            historical = previous.read_bytes()
+            self.assertEqual(len(historical), len(retained))
+            for path in (source, writer, backup, replacement, write, previous):
                 path.unlink()
 
             def run(
@@ -2264,6 +2269,46 @@ class AwsEncryptionTest(unittest.TestCase):
                 message = output.call_args.args[0]
                 self.assertNotIn(marker, message)
                 return status, json.loads(message), downloads
+
+            keyrings = root / "keyrings.json"
+            keyrings.write_text(
+                json.dumps({"historical": {"keyring": previous_keyring.name}})
+            )
+            separate = [
+                dict(
+                    entries["v/1+"],
+                    recovery_profile="historical",
+                    sha256=hashlib.sha256(historical).hexdigest(),
+                ),
+                entries["v2"],
+            ]
+            status, report, downloads = retire(
+                "--retiring-key",
+                previous_id,
+                "--keyring-profiles",
+                str(keyrings),
+                copies=separate,
+                old_bytes=historical,
+            )
+            self.assertEqual((status, downloads), (1, ["v/1+", "v2"]))
+            self.assertEqual(
+                [row["required_retiring_keys"] for row in report["copies"]],
+                [[previous_id], []],
+            )
+            self.assertEqual(report["copies"][0]["recovery_profile"], "historical")
+            # A named keyring must never fall back to the default, even
+            # when that default could successfully open both versions.
+            status, report, downloads = retire(
+                "--retiring-key",
+                previous_id,
+                copies=[
+                    dict(entries["v/1+"], recovery_profile="unknown"),
+                    entries["v2"],
+                ],
+            )
+            self.assertEqual(
+                (status, report, downloads), (2, {"status": "unverified"}, [])
+            )
 
             foreign_region = current_key.replace("us-west-2", "us-east-1")
             for options, copies in (

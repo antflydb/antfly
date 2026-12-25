@@ -470,6 +470,26 @@ retirement. For GCS this comparison uses live generations. For S3 it
 includes the latest delete markers. Retained versions behind a marker
 continue to count toward recovery key dependencies.
 
+An ordinary AFE version can select its own application keyring. For
+example, set `"recovery_profile": "previous"` on a historical version
+and pass `--keyring-profiles /mount/recovery/keyrings.json` with this
+trusted file alongside the mounted keyrings.
+
+```json
+{
+  "previous": {"keyring": "previous.json"},
+  "current": {"keyring": "current.json"}
+}
+```
+
+Paths resolve relative to the profile file. Each unprofiled ordinary
+version uses `--archive-keyring`. A missing named profile stops the
+audit before downloads. The auditor pins all selected keyrings before
+listing versions. Fleet reconciliation compares the profile name for
+each object key and version ID with the approved inventory. The
+authenticated archive determines the wrapping key dependency. Profile
+names do not identify keys.
+
 Use an Antfly CLI that reports the authenticated `payload_format`. For
 an embedded archive containing managed tables, add `"format": "managed_afe"`,
 `tables` with all managed table names, `ordinary_tables` with any ordinary
@@ -478,8 +498,8 @@ The profile comes from an independently trusted JSON file passed as
 `--managed-recovery-profiles`. Each named profile supplies
 `archive_keyring`, `options` and `operator_secret` file paths, absolute
 or relative to the profile file. Run the managed audit with a compatible
-`antfly_embedded` SDK and native library. Supply `--archive-keyring`
-when the inventory includes ordinary AFE entries.
+`antfly_embedded` SDK and native library. Managed and ordinary
+profiles use separate registries, even when they share a name.
 [Managed archive recovery profiles](backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
 The audit profile needs permission to inspect bucket encryption and

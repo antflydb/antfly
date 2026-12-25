@@ -212,15 +212,20 @@ def s3_retirement_inventory(raw, args):
         if not isinstance(copy, dict) or not required <= copy.keys():
             raise VerificationError("invalid S3 retirement inventory entry")
         fmt = copy.get("format", "afe")
+        if "recovery_profile" in copy and (
+            not isinstance(copy["recovery_profile"], str)
+            or not copy["recovery_profile"].strip()
+        ):
+            raise VerificationError("invalid S3 recovery profile")
         if fmt == "managed_afe":
             required |= {"format", "tables", "recovery_profile"}
-            if not required <= copy.keys() <= required | {"ordinary_tables"} or (
-                not isinstance(copy["recovery_profile"], str)
-                or not copy["recovery_profile"].strip()
-            ):
+            if not required <= copy.keys() <= required | {"ordinary_tables"}:
                 raise VerificationError("invalid S3 managed archive inventory entry")
             managed_table_inventory(copy)
-        elif fmt != "afe" or not copy.keys() <= required | {"format"}:
+        elif fmt != "afe" or not copy.keys() <= required | {
+            "format",
+            "recovery_profile",
+        }:
             raise VerificationError("invalid S3 retirement inventory entry")
         ref = s3_version_ref(args.prefix, copy["object_key"], copy["version_id"])
         if (

@@ -950,26 +950,41 @@ def verify_s3_retirement(audit, recover, args):
             {"archive_keyring", "options", "operator_secret"},
         )
         observed.append(profile_generation)
+    keyrings = {}
+    if getattr(args, "keyring_profiles", None) is not None:
+        keyrings, keyring_generation = load_recovery_profiles(
+            args.keyring_profiles, {"keyring"}
+        )
+        observed.append(keyring_generation)
     # Pin each distinct authority before listing any version. A mount can
     # rotate while an earlier copy is downloading or before the first GET.
     authorities = {}
     for copy in copies.values():
         name = copy.get("recovery_profile")
-        if name in authorities:
+        managed = copy.get("format") == "managed_afe"
+        if (managed, name) in authorities:
             continue
-        if name is not None and name not in profiles:
-            raise VerificationError("missing S3 managed archive recovery profile")
-        profile = profiles.get(name)
-        keyring = profile["archive_keyring"] if profile else args.archive_keyring
-        if keyring is None:
-            raise VerificationError("missing S3 archive keyring for ordinary copies")
-        resolved, pins = archive_authority(keyring, profile)
-        if profile:
+        if managed:
+            if name not in profiles:
+                raise VerificationError("missing S3 managed archive recovery profile")
+            profile = profiles[name]
+            resolved, pins = archive_authority(profile["archive_keyring"], profile)
             pins.append(profile_generation)
+        elif name is not None:
+            if name not in keyrings:
+                raise VerificationError("missing S3 archive keyring profile")
+            resolved, pins = archive_authority(keyrings[name]["keyring"])
+            pins.append(keyring_generation)
+        else:
+            if args.archive_keyring is None:
+                raise VerificationError(
+                    "missing S3 archive keyring for ordinary copies"
+                )
+            resolved, pins = archive_authority(args.archive_keyring)
         pins.extend(source.pins)
         observed.extend(pins)
         pins.extend(cli_pins)
-        authorities[name] = resolved, pins
+        authorities[managed, name] = resolved, pins
     scope = ["--bucket", args.bucket, "--expected-bucket-owner", args.bucket_owner]
     targets = RetirementTargets(args.retiring_key)
 
@@ -1014,8 +1029,8 @@ def verify_s3_retirement(audit, recover, args):
                     "listed archive size differs from the inventory"
                 )
             name = copy.get("recovery_profile")
-            managed = name is not None
-            recovery_keyring, pins = authorities[name]
+            managed = copy.get("format") == "managed_afe"
+            recovery_keyring, pins = authorities[managed, name]
             # The keyring or scratch mount may change between HEAD and GET.
             # Check only this version's authority, independent of fleet size.
             acquisition = (*pins, staging, work_pin)
@@ -1581,6 +1596,11 @@ def main(argv=None):
     ):
         retirement.add_argument("--" + flag, required=True)
     retirement.add_argument("--archive-keyring")
+    retirement.add_argument(
+        "--keyring-profiles",
+        type=Path,
+        help="Trusted JSON map of named keyrings for ordinary AFE versions",
+    )
     retirement.add_argument("--managed-recovery-profiles", type=Path)
     retirement.add_argument("--retiring-key", action="append", default=[])
     retirement.add_argument(
