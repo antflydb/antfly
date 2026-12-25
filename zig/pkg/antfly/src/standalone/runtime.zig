@@ -630,6 +630,7 @@ const ResolvedPaths = struct {
 };
 
 const StandaloneHealthSource = struct {
+    oauth_metrics: ?@import("../api/oauth.zig").Verifier = null,
     data_server: *antfly.data.runtime.DataServer,
     unified_api_ready: *const std.atomic.Value(bool),
     supervisor: *const antfly.common.runtime_lifecycle.RuntimeSupervisor,
@@ -681,6 +682,13 @@ const StandaloneHealthSource = struct {
         const self: *StandaloneHealthSource = @ptrCast(@alignCast(ptr));
         var data_health = antfly.data.runtime.HealthSource{ .data_server = self.data_server };
         try data_health.metricsWriter().writeMetrics(writer);
+        if (self.oauth_metrics) |keys| {
+            const report = antfly.common.health_server.appendPromMetric;
+            try report(writer, "antfly_oauth_admissions_total", "counter", "Successful OAuth admissions", keys.count("accepted"));
+            try report(writer, "antfly_oauth_denials_total", "counter", "Failed OAuth admissions", keys.count("rejected"));
+            try report(writer, "antfly_oauth_jwks_refresh_total", "counter", "Successful OAuth signing key downloads", keys.count("successes"));
+            try report(writer, "antfly_oauth_jwks_errors_total", "counter", "Failed OAuth signing key downloads", keys.count("failures"));
+        }
         try antfly.common.health_server.appendPromMetric(writer, "antfly_runtime_supervisor_state", "gauge", "Runtime supervisor phase (0 starting, 1 ready, 2 quiescing, 3 failed, 4 stopped)", @backingInt(self.supervisor.currentState()));
         try antfly.common.health_server.appendPromMetric(writer, "antfly_runtime_supervisor_cancelled", "gauge", "Whether process-level runtime cancellation has been requested", @intFromBool(self.supervisor.token().isCancelled()));
 
@@ -7504,6 +7512,21 @@ pub fn runFromIterator(
     try ensureDirPath(setup_io.io(), resolved.auth_store_root_dir);
 
     const auth_enabled = resolveAuthEnabled(cli, if (loaded_config) |*cfg| cfg else null);
+    const oauth = @import("../api/oauth.zig");
+    var oauth_arena = std.heap.ArenaAllocator.init(alloc);
+    defer oauth_arena.deinit();
+    const oauth_alloc = oauth_arena.allocator();
+    const oauth_verifier: ?oauth.Verifier = if (try resolveRuntimeSecretValue(oauth_alloc, &secret_store, "antfly.oauth.config")) |raw| blk: {
+        if (!auth_enabled or storage_engine != .local) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try oauth.Verifier.parse(oauth_alloc, setup_io.io(), raw, antfly.public_api.http_server.fetchOAuthKeys);
+    } else null;
+    const identity_config = if (try resolveRuntimeSecretValue(oauth_alloc, &secret_store, "antfly.identity.config")) |raw| blk: {
+        if (!auth_enabled or storage_engine != .local) return error.InvalidConfig;
+        if (loaded_config) |*cfg| if (cfg.tenant_isolation != null) return error.InvalidConfig;
+        break :blk try @import("../api/identity_store.zig").Config.parse(oauth_alloc, raw);
+    } else null;
+    if (oauth_verifier) |verifier| try @import("../api/identity_store.zig").validate(verifier, identity_config);
     const trusted_principal_secret = try resolveRuntimeSecretValue(alloc, &secret_store, "antfly.trusted_principal.secret");
     defer if (trusted_principal_secret) |value| alloc.free(value);
     const trusted_principal_issuer = try resolveRuntimeSecretValue(alloc, &secret_store, "antfly.trusted_principal.issuer");
@@ -8267,6 +8290,8 @@ pub fn runFromIterator(
             .auth_enabled = effective_auth_enabled,
             .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
             .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
+            .oauth_verifier = oauth_verifier,
+            .identity_config = identity_config,
             .trusted_principal_secret = trusted_principal_secret,
             .trusted_principal_issuer = trusted_principal_issuer,
             .chatgpt = if (chatgpt) |*manager| manager else null,
@@ -8587,6 +8612,7 @@ pub fn runFromIterator(
     });
     defer http_runtime.deinit();
     var standalone_health = StandaloneHealthSource{
+        .oauth_metrics = oauth_verifier,
         .data_server = &data_server,
         .unified_api_ready = &unified_api_ready,
         .supervisor = &supervisor,

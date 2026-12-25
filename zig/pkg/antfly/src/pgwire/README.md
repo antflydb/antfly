@@ -158,7 +158,10 @@ Trusted-only listeners do not require a native UserManager or bootstrap admin.
 Native password sessions still require independently configured native users.
 After authentication, renewable sessions advertise the private ParameterStatus
 `antfly_trusted_principal_refresh=1`. A protected gateway may send a subsequent
-PasswordMessage containing a replacement signed JWT. Renewal is serialized
+PasswordMessage containing a replacement signed JWT. The 256 KiB limit on
+signed gateway tokens applies to login and renewal, including during replication.
+The framing terminator is counted separately. Ordinary passwords remain limited
+to 4 KiB. Renewal is serialized
 between protocol operations, emits no response, and preserves prepared portals
 and transaction ownership. The authenticated subject cannot change. Password
 sessions cannot use this extension. Gateways must prevent client injection of

@@ -107,7 +107,7 @@ pub const Coordinator = struct {
         const io = self.server.embedding_provider_runtime.io;
         phase.* = .source;
         const instance = try self.server.sql_connection_admission.executionInstance(io);
-        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = scope.principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").actor(self.server, self.identity.*) };
+        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = scope.principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").lockActor(self.server, self.identity.*) };
         var native: producer.NativePort = .{ .server = self.server, .context = self.context };
         for (0..8) |_| {
             phase.* = .executing;
@@ -170,7 +170,7 @@ pub const Coordinator = struct {
         const producer = @import("command_producer.zig");
         const io = self.server.embedding_provider_runtime.io;
         const instance = try self.server.sql_connection_admission.executionInstance(io);
-        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = scope.principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").actor(self.server, self.identity.*) };
+        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = scope.principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").lockActor(self.server, self.identity.*) };
         var native: producer.NativePort = .{ .server = self.server, .context = self.context };
         while (true) {
             stage = .command;
@@ -232,7 +232,7 @@ pub const Coordinator = struct {
         const io = self.server.embedding_provider_runtime.io;
         const principal = http.transactionPrincipal(self.identity.*) orelse "";
         const instance = try self.server.sql_connection_admission.executionInstance(io);
-        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").actor(self.server, self.identity.*) };
+        const frame: @import("advisory_execution.zig").Frame = .{ .source = store, .connection = connection, .principal = principal, .instance = instance, .fence = fence.*, .actor = try @import("../recovery/authorization_recovery.zig").lockActor(self.server, self.identity.*) };
         var native: producer.NativePort = .{ .server = self.server, .context = self.context };
         for (0..8) |_| {
             try frame.requireExecuting(self.server.alloc, platform_time.realtimeNs() / std.time.ns_per_ms);

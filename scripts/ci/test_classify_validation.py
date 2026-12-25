@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -36,6 +35,18 @@ class ClassifyValidationTests(unittest.TestCase):
             "py/packages/sdk/src/antfly/client.py",
             "ts/packages/sdk/src/client.ts",
             "go/pkg/sdk/client.go",
+            "go/pkg/identity/storage.go",
+            "zig/pkg/antfly/src/api/oauth.zig",
+            "zig/pkg/antfly/src/oauth_limits.zig",
+            "zig/pkg/antfly/src/api/fixtures/oauth.jwks",
+            "zig/pkg/antfly/src/api/fixtures/oauth.jwt",
+            "zig/pkg/antfly/src/usermgr/identity_catalog.zig",
+            "zig/pkg/antfly/src/usermgr/identity_state.zig",
+            "zig/pkg/antfly/src/identity_test.zig",
+            "zig/pkg/antfly/src/usermgr/identity_credentials.zig",
+            "zig/pkg/antfly/src/api/identity_store.zig",
+            "docs/design/enterprise-identity.openapi.yaml",
+            "scripts/ci/check_identity_contract.py",
             "rs/crates/sdk/src/lib.rs",
             "openapi.yaml",
         ):
