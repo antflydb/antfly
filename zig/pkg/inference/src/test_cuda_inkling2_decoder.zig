@@ -427,7 +427,7 @@ fn verifyLongGreedyReplay(allocator: std.mem.Allocator, model: *decoder.Decoder)
     const min_position = @import("ops/cuda/paged_relative_attention.zig").shared_decode_replay_min_position;
     const prefix = min_position - 1;
     const limit = min_position + 48;
-    const chunk_rows = decoder.preferredPrefillRows(limit, true);
+    const chunk_rows = @min(decoder.preferredPrefillRows(limit, true), limit);
     const tokens = try allocator.alloc(u32, prefix);
     defer allocator.free(tokens);
     for (tokens, 0..) |*token, i| token.* = head_tokens[i % head_tokens.len];
@@ -896,7 +896,8 @@ test "CUDA Q8 block attention projections restore, project, segment and batch" {
     defer dense.deinit(&ctx);
     var prng = std.Random.DefaultPrng.init(0x51ab);
     const random = prng.random();
-    for ([_][2]u32{ .{ 2304, 1032 }, .{ 3072, 1024 } }) |shape| {
+    // Both shapes leave at least 1,024 rows past the sliced offset.
+    for ([_][2]u32{ .{ 2304, 1032 }, .{ 3072, 1040 } }) |shape| {
         const k = shape[0];
         const n = shape[1];
         const elements = @as(usize, k) * n;
@@ -1054,7 +1055,7 @@ test "CUDA Inkling 2 Q8 block attention keeps one weight copy and follows the BF
         try std.testing.expect(max_delta < 2.0);
         // Prefill restores the BF16 products for its GEMMs.
         var prefill: decoder.Request = undefined;
-        try prefill.initWithPrefill(allocator, &model, head_tokens.len, 16);
+        try prefill.initWithPrefill(allocator, &model, head_tokens.len, 8);
         defer prefill.deinit() catch @panic("unable to drain Inkling Q8 attention prefill");
         prefill.use_dense = true;
         try prefill.appendTokens(head_tokens[0 .. head_tokens.len - 1]);
