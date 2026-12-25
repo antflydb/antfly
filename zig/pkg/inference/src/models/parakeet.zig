@@ -327,6 +327,86 @@ pub const Vocab = struct {
         out.deinit(allocator);
         return result;
     }
+
+    /// A decoded token and the span of audio it was emitted over.
+    pub const TimedId = struct { id: u32, start_ms: u64, end_ms: u64 };
+
+    /// A word of a decoded text as bytes `[start, end)` of it, with the
+    /// time of its first token and the latest end of its tokens.
+    pub const WordSpan = struct { start: usize, end: usize, start_ms: u64, end_ms: u64 };
+
+    pub const Timed = struct {
+        text: []u8,
+        words: []WordSpan,
+
+        pub fn deinit(self: *Timed, allocator: std.mem.Allocator) void {
+            allocator.free(self.text);
+            allocator.free(self.words);
+        }
+    };
+
+    /// `decode` with the time of every word. A punctuation mark takes no
+    /// time of its own and ends where the token before it ends, as in the
+    /// reference's TDT timestamps. `words` is empty when the text had to
+    /// be repaired to valid UTF-8, which moves its bytes.
+    pub fn decodeTimed(self: *const Vocab, allocator: std.mem.Allocator, tokens: []const TimedId) !Timed {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(allocator);
+        // The token each byte of `out` came from.
+        var source: std.ArrayListUnmanaged(u32) = .empty;
+        defer source.deinit(allocator);
+        const times = try allocator.alloc([2]u64, tokens.len);
+        defer allocator.free(times);
+        var previous_end: ?u64 = null;
+        for (tokens, 0..) |token, index| {
+            times[index] = .{ token.start_ms, @max(token.start_ms, token.end_ms) };
+            const id = token.id;
+            if (id >= self.pieces.len or self.special[id]) continue;
+            const piece = self.pieces[id];
+            const before = out.items.len;
+            append: {
+                if (piece.len == 6 and std.mem.startsWith(u8, piece, "<0x") and piece[5] == '>') {
+                    if (std.fmt.parseInt(u8, piece[3..5], 16)) |byte| {
+                        try out.append(allocator, byte);
+                        break :append;
+                    } else |_| {}
+                }
+                var rest = piece;
+                while (std.mem.indexOf(u8, rest, "\u{2581}")) |at| {
+                    try out.appendSlice(allocator, rest[0..at]);
+                    try out.append(allocator, ' ');
+                    rest = rest[at + "\u{2581}".len ..];
+                }
+                try out.appendSlice(allocator, rest);
+            }
+            try source.appendNTimes(allocator, @intCast(index), out.items.len - before);
+            const mark = std.mem.trim(u8, out.items[before..], " ");
+            if (mark.len == 1 and std.mem.indexOfScalar(u8, "?'-:,%/.!", mark[0]) != null) {
+                if (previous_end) |end| times[index] = .{ end, end };
+            }
+            previous_end = times[index][1];
+        }
+        const trimmed = std.mem.trim(u8, out.items, " ");
+        if (!std.unicode.utf8ValidateSlice(trimmed)) {
+            return .{ .text = try std.fmt.allocPrint(allocator, "{f}", .{std.unicode.fmtUtf8(trimmed)}), .words = try allocator.alloc(WordSpan, 0) };
+        }
+        const offset = @intFromPtr(trimmed.ptr) - @intFromPtr(out.items.ptr);
+        var words: std.ArrayListUnmanaged(WordSpan) = .empty;
+        errdefer words.deinit(allocator);
+        var at: usize = 0;
+        while (at < trimmed.len) {
+            while (at < trimmed.len and trimmed[at] == ' ') at += 1;
+            if (at == trimmed.len) break;
+            const start = at;
+            const first = times[source.items[offset + at]];
+            var end_ms = first[1];
+            while (at < trimmed.len and trimmed[at] != ' ') : (at += 1) end_ms = @max(end_ms, times[source.items[offset + at]][1]);
+            try words.append(allocator, .{ .start = start, .end = at, .start_ms = first[0], .end_ms = end_ms });
+        }
+        const text = try allocator.dupe(u8, trimmed);
+        errdefer allocator.free(text);
+        return .{ .text = text, .words = try words.toOwnedSlice(allocator) };
+    }
 };
 
 test "parakeet config parses TDT and CTC layouts" {
@@ -367,6 +447,43 @@ test "parakeet vocab decodes metaspace pieces, byte fallback and skips specials"
     const repaired = try byte_vocab.decode(a, &.{ 0, 1, 0 });
     defer a.free(repaired);
     try std.testing.expectEqualStrings("é�", repaired);
+}
+
+test "parakeet vocab times each word by its tokens and gives punctuation no time" {
+    const a = std.testing.allocator;
+    var vocab = try Vocab.parse(a,
+        \\{"model":{"type":"BPE","vocab":{"<unk>":0,"\u2581hel":1,"lo":2,"\u2581world":3,",":4,".":5,"\u2581":6,"<0xC3>":7}},
+        \\ "added_tokens":[{"id":0,"content":"<unk>","special":true}]}
+    );
+    defer vocab.deinit();
+    // "hello, world." with a special token and a bare word mark between.
+    var timed = try vocab.decodeTimed(a, &.{
+        .{ .id = 1, .start_ms = 160, .end_ms = 320 },
+        .{ .id = 2, .start_ms = 320, .end_ms = 480 },
+        .{ .id = 4, .start_ms = 480, .end_ms = 800 },
+        .{ .id = 0, .start_ms = 800, .end_ms = 880 },
+        .{ .id = 6, .start_ms = 1200, .end_ms = 1200 },
+        .{ .id = 3, .start_ms = 1280, .end_ms = 1600 },
+        .{ .id = 5, .start_ms = 1600, .end_ms = 2400 },
+    });
+    defer timed.deinit(a);
+    try std.testing.expectEqualStrings("hello,  world.", timed.text);
+    try std.testing.expectEqual(@as(usize, 2), timed.words.len);
+    try std.testing.expectEqualStrings("hello,", timed.text[timed.words[0].start..timed.words[0].end]);
+    try std.testing.expectEqual(@as(u64, 160), timed.words[0].start_ms);
+    try std.testing.expectEqual(@as(u64, 480), timed.words[0].end_ms);
+    try std.testing.expectEqualStrings("world.", timed.text[timed.words[1].start..timed.words[1].end]);
+    try std.testing.expectEqual(@as(u64, 1280), timed.words[1].start_ms);
+    try std.testing.expectEqual(@as(u64, 1600), timed.words[1].end_ms);
+    // The same ids decode to the same text without times.
+    const plain = try vocab.decode(a, &.{ 1, 2, 4, 0, 6, 3, 5 });
+    defer a.free(plain);
+    try std.testing.expectEqualStrings(plain, timed.text);
+    // Repaired text keeps no word spans.
+    var repaired = try vocab.decodeTimed(a, &.{.{ .id = 7, .start_ms = 0, .end_ms = 80 }});
+    defer repaired.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), repaired.words.len);
+    try std.testing.expectEqualStrings("\u{FFFD}", repaired.text);
 }
 
 test "parakeet rejects invalid vocabulary and feature dimensions" {

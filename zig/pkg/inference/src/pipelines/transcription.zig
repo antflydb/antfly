@@ -95,6 +95,19 @@ pub const TimedSegment = struct {
     granularity: whisper_timestamps.Granularity = .window,
     start_ms: u64,
     end_ms: u64,
+    /// Measured word clocks, when the recognizer times its tokens. Empty
+    /// for a recognizer that times phrases only; word spans are then
+    /// estimated from the phrase (`whisper_timestamps.splitWords`).
+    words: []const TimedWord = &.{},
+};
+
+/// A word as bytes `[start, end)` of its segment's text, with its clock
+/// relative to the window.
+pub const TimedWord = struct {
+    start: usize,
+    end: usize,
+    start_ms: u64,
+    end_ms: u64,
 };
 
 /// Wall-clock breakdown of one window, for the timing log and benchmarks.
@@ -271,7 +284,10 @@ pub const TranscribeResult = struct {
     pub fn deinit(self: *TranscribeResult) void {
         self.allocator.free(self.text);
         if (self.language) |l| self.allocator.free(l);
-        for (self.segments) |segment| self.allocator.free(segment.text);
+        for (self.segments) |segment| {
+            self.allocator.free(segment.text);
+            self.allocator.free(segment.words);
+        }
         self.allocator.free(self.segments);
         self.allocator.free(self.tokens);
     }

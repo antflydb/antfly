@@ -571,12 +571,17 @@ pub const Model = struct {
 
     pub const Result = struct {
         text: []u8,
+        /// Every word of `text` with the time its tokens were emitted
+        /// over, in milliseconds from the first sample. Empty when a
+        /// chunk's text had to be repaired to valid UTF-8.
+        words: []parakeet.Vocab.WordSpan = &.{},
         timing: parakeet_arch.Timing,
         audio_seconds: f64,
         tokens: usize,
 
         pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
             allocator.free(self.text);
+            allocator.free(self.words);
         }
     };
 
@@ -655,6 +660,10 @@ pub const Model = struct {
         const overlap = self.encodeAhead(options.encode_ahead);
         var text: std.ArrayListUnmanaged(u8) = .empty;
         errdefer text.deinit(allocator);
+        var words: std.ArrayListUnmanaged(parakeet.Vocab.WordSpan) = .empty;
+        errdefer words.deinit(allocator);
+        var words_complete = true;
+        const frame_ms = parakeet_arch.frameSeconds(self.config) * 1000.0;
         var timing = parakeet_arch.Timing{};
         var token_count: usize = 0;
         // The next chunk's forward, made while the chunk before it decoded.
@@ -741,17 +750,29 @@ pub const Model = struct {
             timing.predictor_ns += transcript.timing.predictor_ns;
             timing.sections.add(transcript.timing.sections);
             token_count += transcript.tokens.len;
-            const ids = try allocator.alloc(u32, transcript.tokens.len);
-            defer allocator.free(ids);
-            for (ids, transcript.tokens) |*id, token| id.* = token.id;
-            const piece_text = try self.vocab.decode(allocator, ids);
-            defer allocator.free(piece_text);
-            if (piece_text.len == 0) continue;
+            const timed_ids = try allocator.alloc(parakeet.Vocab.TimedId, transcript.tokens.len);
+            defer allocator.free(timed_ids);
+            const piece_ms = @as(f64, @floatFromInt(start)) * 1000.0 / @as(f64, @floatFromInt(rate));
+            for (timed_ids, transcript.tokens) |*timed, token| timed.* = .{
+                .id = token.id,
+                .start_ms = @intFromFloat(piece_ms + @as(f64, @floatFromInt(token.frame)) * frame_ms),
+                .end_ms = @intFromFloat(piece_ms + @as(f64, @floatFromInt(token.frame + token.duration)) * frame_ms),
+            };
+            var decoded = try self.vocab.decodeTimed(allocator, timed_ids);
+            defer decoded.deinit(allocator);
+            if (decoded.text.len == 0) continue;
             if (text.items.len > 0) try text.append(allocator, ' ');
-            try text.appendSlice(allocator, piece_text);
+            if (decoded.words.len == 0) words_complete = false;
+            try words.ensureUnusedCapacity(allocator, decoded.words.len);
+            for (decoded.words) |word| words.appendAssumeCapacity(.{ .start = text.items.len + word.start, .end = text.items.len + word.end, .start_ms = word.start_ms, .end_ms = word.end_ms });
+            try text.appendSlice(allocator, decoded.text);
         }
+        if (!words_complete) words.clearRetainingCapacity();
+        const owned_words = try words.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_words);
         return .{
             .text = try text.toOwnedSlice(allocator),
+            .words = owned_words,
             .timing = timing,
             .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(rate)),
             .tokens = token_count,

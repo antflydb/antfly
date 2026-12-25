@@ -27411,6 +27411,7 @@ pub const Node = struct {
                     .control = control,
                     .tokens_remaining = limit,
                     .max_decode_working_bytes = max_decode_working_bytes,
+                    .timestamps = timestamps,
                 } };
             }
             const cache = self.prompt_cache orelse return error.WhisperPromptCacheUnavailable;
