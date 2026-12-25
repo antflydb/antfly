@@ -41,6 +41,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import cycle
 from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qs, quote, urlsplit
@@ -2955,7 +2956,12 @@ class ThreeByThreeBackupCluster:
             ):
                 self._enroll_root_internally(proof)
             elif self.backend == "quepaxa":
-                _enroll_store_root_once(requests, self.data_api_urls[0], proof)
+                # All data gateways observe the same catalog. An ambiguous
+                # submission permits only status reads on subsequent routes.
+                routes = cycle(self.data_api_urls)
+                _enroll_store_root_once(
+                    requests, None, proof, resolve_api_url=lambda _: next(routes)
+                )
             else:
                 _enroll_store_root_once(
                     requests,
@@ -4841,6 +4847,57 @@ def test_store_root_enrollment_pins_catalog_before_signing(backend):
     assert cluster.catalog_incarnation == "approved"
     cluster._store_root_proof.assert_called_once_with(4, "approved")
     cluster._enroll_root_internally.assert_called_once()
+
+
+@pytest.mark.parametrize("outcome", ["confirmed", "wrong_key", "forbidden"])
+def test_quepaxa_enrollment_observes_other_gateways_without_resubmitting(
+    monkeypatch, outcome
+):
+    from unittest.mock import Mock
+
+    identity = dict(metadata_incarnation="approved", node_id=4, pq_key_id="aa" * 32)
+    proof = dict(identity=identity, signature="signed")
+    cluster = Mock(
+        backend="quepaxa",
+        catalog_incarnation="approved",
+        data_node_ids=[4],
+        auth_enabled=True,
+        assert_processes_alive=Mock(),
+        data_api_urls=["http://one", "http://two", "http://three"],
+    )
+    cluster._store_root_proof.return_value = proof
+
+    def response(code, body):
+        reply = requests.Response()
+        reply.status_code = code
+        reply._content = json.dumps(body).encode()
+        return reply
+
+    cluster.metadata_snapshot_response.return_value = response(
+        200, dict(status=dict(metadata_incarnation="approved"))
+    )
+    observed = (
+        dict(identity, pq_key_id="bb" * 32) if outcome == "wrong_key" else identity
+    )
+    post = Mock(
+        side_effect=[
+            requests.Timeout(),
+            requests.ConnectionError(),
+            response(403 if outcome == "forbidden" else 200, observed),
+        ]
+    )
+    monkeypatch.setattr(requests, "post", post)
+    if outcome == "confirmed":
+        ThreeByThreeBackupCluster._enroll_store_roots(cluster)
+    else:
+        with pytest.raises(AssertionError):
+            ThreeByThreeBackupCluster._enroll_store_roots(cluster)
+    assert [(call.args[0], call.kwargs["json"]) for call in post.call_args_list] == [
+        ("http://one/store-roots/enroll", proof),
+        ("http://two/store-roots/enrollment-status", identity),
+        ("http://three/store-roots/enrollment-status", identity),
+    ]
+    cluster._store_root_proof.assert_called_once_with(4, "approved")
 
 
 @pytest.mark.parametrize("status", [200, 403])
