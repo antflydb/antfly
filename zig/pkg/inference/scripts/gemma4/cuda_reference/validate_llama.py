@@ -22,7 +22,9 @@
 Each arm is one environment for our binary (`name=X=1` for none); the first
 arm is the baseline the others are also compared with. A llama-server for the
 same GGUF must be listening on <llama-port> (server.sh). The default set is 13
-prompts of 31 to 3,481 tokens; PROMPTSET=short is 16 short questions. For each
+prompts of 31 to 3,481 tokens; PROMPTSET=short is 16 short questions and
+PROMPTSET=deep:172,2845 the depths of depth_bench.py (prompts.deep; start
+llama-server with LLAMA_CTX at least the deepest). For each
 prompt and arm it prints where the 64 greedy tokens first differ from
 llama.cpp's and from the baseline's, with our logit margin between the two
 choices at that step (a prefill of prompt + common prefix), and the largest
@@ -89,6 +91,11 @@ if os.environ.get("PROMPTSET") == "short":
         "Continue this text: " + LC[7000:7400],
     ]
     prompts = [("s%02d" % i, q) for i, q in enumerate(qs)]
+if os.environ.get("PROMPTSET", "").startswith("deep:"):
+    prompts = [
+        ("d%s" % k, shared_prompts.deep(int(k)))
+        for k in os.environ["PROMPTSET"][5:].split(",")
+    ]
 if os.environ.get("ONLY"):
     prompts = [p for p in prompts if p[0] in os.environ["ONLY"].split(",")]
 
@@ -146,7 +153,7 @@ def post(path, body):
                 json.dumps(body).encode(),
                 {"Content-Type": "application/json"},
             ),
-            timeout=600,
+            timeout=7200,
         ).read()
     )
 

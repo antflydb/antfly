@@ -34,6 +34,16 @@ LONG = (
     " ".join([PARAGRAPH] * 75)
     + "\n\nSummarize the history of Paris described above in a few sentences."
 )
+
+
+def deep(paragraphs):
+    """LONG with `paragraphs` copies of the paragraph, about 46 tokens each: the depths of depth_bench.py."""
+    return (
+        " ".join([PARAGRAPH] * paragraphs)
+        + "\n\nSummarize the history of Paris described above in a few sentences."
+    )
+
+
 SHORT = "Write a detailed 500 word essay about the history of Paris."
 # Request lengths by name: prompt tokens are 31, 198, 801 and 3,481 on E4B.
 BY_LENGTH = {"15": SHORT, "200": LONG[:880], "800": LONG[:3800], "3000": LONG}

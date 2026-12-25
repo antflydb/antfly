@@ -17,8 +17,10 @@
 # Start or stop one warm server for the comparisons in this directory.
 #
 #   server.sh start <name> <port> ours x [ENV=V]...     # $ANTFLY_BIN run, models from the model store
-#   server.sh start <name> <port> llama <model.gguf>    # $LLAMA_BIN/llama-server -ngl 99 -c 8192 -np 1
+#   server.sh start <name> <port> llama <model.gguf>    # $LLAMA_BIN/llama-server -ngl 99 -c ${LLAMA_CTX:-8192} -np 1
 #   server.sh stop <name>
+#
+# LLAMA_CTX is llama-server's context (default 8192).
 #
 # RUN_ARGS adds arguments to our server, e.g. RUN_ARGS="--config chunks.json"
 # with {"inference":{"generation_batching":{"max_idle_prefill_chunk_size":512}}}.
@@ -47,7 +49,7 @@ LLAMA_BIN=${LLAMA_BIN:-$HOME/ref/llama.cpp-build/bin}
 if [ "$kind" = ours ]; then
   env "$@" setsid nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port "$port" --max-loaded-models 1 $RUN_ARGS > "$D/$name.log" 2>&1 &
 else
-  LD_LIBRARY_PATH=$LLAMA_BIN setsid nohup "$LLAMA_BIN/llama-server" -m "$gguf" -ngl 99 -c 8192 --port "$port" --host 127.0.0.1 --no-webui -np 1 > "$D/$name.log" 2>&1 &
+  LD_LIBRARY_PATH=$LLAMA_BIN setsid nohup "$LLAMA_BIN/llama-server" -m "$gguf" -ngl 99 -c "${LLAMA_CTX:-8192}" --port "$port" --host 127.0.0.1 --no-webui -np 1 > "$D/$name.log" 2>&1 &
 fi
 echo $! > "$pidfile"
 for i in $(seq 180); do

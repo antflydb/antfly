@@ -3006,6 +3006,206 @@ What is left:
 - The host table default has run only on the GB10. A discrete device
   reads it across the bus on every gather; that latency is not measured.
 
+### Gemma 4 at maximum context on CUDA, 2026-12-24
+
+The rows above stop at 3,481 prompt tokens. These go to the context
+window. GB10, ReleaseFast, warm servers, llama.cpp v1.2.0 started with
+`-c` at the model's window. A depth is `prompts.deep(n)`, the paragraph
+of the 3,481-token prompt repeated (46 tokens each). Each request streams
+65 greedy tokens (`scripts/gemma4/cuda_reference/depth_bench.py`): the
+time to the first token is the prefill, the rest over 64 is a decode step
+at that depth, ours, llama.cpp, ours in turn. Device MiB is the
+`nvidia-smi` peak of the server's processes during the request and RSS
+the peak resident set, both sampled twice a second.
+
+The device was not ours alone: another tenant's job held 30 to 90% of it
+through every run (`others=` in the script's output), except for a gap
+in which the second build's E2B rows at 3,481 and 7,943 tokens ran. Times
+are about twice the idle ones (3,481 tokens: 331 against 373 ms here,
+171 against 180 above) and compare only within a row.
+
+**The limits.**
+
+| Model | Window | Our server | llama.cpp |
+|-------|--------|------------|-----------|
+| E2B | 131,072 | 130,901 prompt tokens served; the next depth (131,138 by llama.cpp's count) refused with 400 | 130,908 served; 131,138 refused with 400 |
+| E4B | 131,072 | the same | the same |
+| A4B | 262,144 | 15,905 served; 31,775 refused with 507 | 262,008 served |
+
+- The window is the GGUF's `gemma4.context_length`. Our server refuses a
+  prompt longer than the window less the requested output
+  (`nativeGenerationPromptTokenLimit`), llama.cpp one longer than `-c`.
+  Nothing else bounds E2B or E4B: the KV pool grows by pages and prefill
+  runs as 1,024-row chunks at any depth.
+- A4B's bound is memory admission. Its KV is reserved at the pool's
+  packed geometry, every one of 30 layers at 8 KV heads of width 512:
+  491,520 bytes a token, 15.65 GB for the 31,775-token request, against
+  the resident workspace's 8 GiB of KV (`limit=workspace_kv`), so the
+  longest request is about 17,400 tokens. `--kv-budget-mb 24000` does not
+  raise that limit. The device grows by 0.47 MiB a token as measured
+  (16,420 MiB after 3,485 tokens, 22,266 after 15,905), so the whole
+  window would take 129 GB on a 121 GB machine. llama.cpp holds 19,881
+  MiB at `-c 262144`: full history for the global layers, the window for
+  the others.
+
+**The build before** (bd54e4eb52, whose CUDA paths are 35335e0ae2's).
+Six of our requests and three of llama.cpp's a row; prefill s, decode ms
+a token, whole request s, device MiB, RSS MiB:
+
+| Model | Prompt tokens | Prefill | Decode | Request | Device | RSS |
+|-------|---------------|---------|--------|---------|--------|-----|
+| E2B | 3,481 | 0.33 / 0.37 | 18.4 / 20.4 | 1.50 / 1.67 | 2,142 / 2,623 | 2,700 / 3,102 |
+| E2B | 7,943 | 0.88 / 0.83 | 24.1 / 20.9 | 2.43 / 2.16 | 2,562 / 2,623 | 3,015 / 3,280 |
+| E2B | 15,901 | 2.16 / 1.80 | 26.3 / 21.5 | 3.84 / 3.17 | 3,009 / 2,623 | 3,573 / 3,593 |
+| E2B | 31,771 | 5.92 / 4.32 | 30.5 / 23.3 | 7.86 / 5.81 | 3,591 / 2,623 | 4,672 / 4,152 |
+| E2B | 63,511 | 18.1 / 11.6 | 38.1 / 27.5 | 20.5 / 13.3 | 4,755 / 2,623 | 6,855 / 5,218 |
+| E2B | 130,901 | 67.6 / 38.7 | 59.6 / 36.4 | 71.4 / 41.0 | 7,314 / 2,623 | 11,476 / 7,243 |
+| E4B | 3,481 | 0.92 / 1.12 | 35.9 / 39.1 | 3.23 / 3.60 | 4,217 / 5,345 | 3,423 / 3,909 |
+| E4B | 7,943 | 2.15 / 2.29 | 41.2 / 39.8 | 4.79 / 4.84 | 4,736 / 5,345 | 4,170 / 4,405 |
+| E4B | 15,901 | 4.80 / 4.68 | 42.8 / 41.9 | 7.60 / 7.37 | 5,365 / 5,345 | 5,489 / 5,234 |
+| E4B | 31,771 | 11.4 / 10.1 | 45.7 / 41.7 | 14.3 / 12.7 | 6,183 / 5,345 | 8,109 / 6,698 |
+| E4B | 63,511 | 31.0 / 24.0 | 56.8 / 49.5 | 34.6 / 27.2 | 7,929 / 5,345 | 13,332 / 9,443 |
+| E4B | 130,901 | 99.6 / 67.9 | 79.2 / 65.8 | 104.6 / 72.1 | 11,920 / 5,345 | 24,406 / 11,962 |
+| A4B | 3,485 | 1.46 / 1.80 | 21.0 / 21.5 | 2.79 / 3.20 | 16,420 / 19,881 | 2,287 / 3,592 |
+| A4B | 7,947 | 11.4 / 3.90 | 26.6 / 23.2 | 13.1 / 5.38 | 18,737 / 19,881 | 4,381 / 5,789 |
+| A4B | 15,905 | 44.9 / 7.73 | 35.7 / 23.9 | 47.2 / 9.26 | 22,266 / 19,881 | 8,117 / 8,394 |
+| A4B | 31,775 | 507 / 17.1 | / 26.8 | / 18.8 | / 19,881 | / 10,285 |
+| A4B | 63,518 | / 40.4 | / 30.2 | / 42.3 | / 19,881 | / 6,014 |
+| A4B | 130,908 | / 122.5 | / 42.8 | / 125.3 | / 19,881 | / 10,387 |
+| A4B | 262,008 | / 362.9 | / 57.4 | / 366.5 | / 19,881 | / 10,480 |
+
+Each cell is ours / llama.cpp. llama.cpp's device number does not move
+because `-c` allocates the window's cache at load (1,783, 3,305 and
+14,673 MiB at `-c 8192`). llama.cpp's A4B rows from 63,518 tokens ran
+without our server, the last two while a release build compiled.
+
+Everything past 4,096 tokens was behind except E4B's prefill to 7,943.
+Five causes:
+
+1. **Decode left the captured graph.** `gemma4RequestReplayCapacity`
+   admitted a request of at most 4,096 tokens in all; a longer one
+   decoded launch by launch. That is the step between the first two rows
+   of each model (E2B 18.4 to 24.1 ms a token).
+2. **A host mirror of the KV cache.** The request's `KvStorageRuntime`
+   allocated and cleared host bytes for every page at the pool's packed
+   geometry, though the device write hook owns the numbers: 69 KB a token
+   on E2B, 165 on E4B, 470 on A4B (the heap of a 31,771-token E2B run was
+   4.5 GB). The CLI asked for demand-paged mirrors, but only from 1 MiB
+   of keys a page, and an E2B page is 245 KB.
+3. **Prefill attention over the whole history.** At 63,511 tokens E2B's
+   prefill is 18.6 s, 16.0 of it the flash attention kernel
+   (`attn_gqa`). A block of
+   `cuda_gqa_flash_prefill_f16_sm89.cuh` takes one query head and 64 query
+   rows and streams every visible key and value through shared memory, so
+   a 1,024-row chunk of a global layer reads the layer's keys and values
+   128 times on E2B (8 query heads on one KV head). llama.cpp's kernel
+   (`fattn-mma-f16.cuh`) takes the query heads of a KV head in one block
+   (`ncols2`). The split between the global and the windowed layers was
+   not measured. The term is
+   quadratic: our prefill is 1.07 times llama.cpp's at 7,943 tokens, 1.37
+   at 31,771 and 1.75 at 130,901 on E2B, and 0.94, 1.13 and 1.47 on E4B.
+4. **A4B's flash kernel stops at 4,096 keys.** The 16-head instance of
+   the same template has `kMaxKvTokens = 4096`. Of the 120 prefill
+   attention launches of a 7,947-token prompt, the 60 of the first two
+   chunks are flash and the 60 of the last two take `prefill-mma`: 10.3 s
+   of the 11.2 s prefill. Past that the request is quadratic in a slow
+   kernel, 44.9 s at 15,905 tokens against llama.cpp's 7.7.
+5. **Full history for windowed layers.** CUDA keeps every position of
+   the sliding-window layers (`capacityPolicy` gives the split ring to
+   Metal's whole-model route only). At 130,901 tokens that is the
+   difference from llama.cpp: E2B's cache is 2.4 GB where llama.cpp's for
+   the whole window is 0.8, E4B's 7.0 GB against 2.0. A4B's is 0.47 MiB
+   a token, the pool's packed geometry for every layer, where
+   llama.cpp's for 262,144 tokens is 5.2 GB.
+
+**Two of them fixed.** The replay capacity reaches the largest Gemma 4
+window (262,144 tokens), and a CUDA pool's host mirror pages are mapped
+and left untouched from 64 KiB of keys a page (`poolPlan`). Reserving
+the request's cache once also lowered the device peak. Same layout as
+the table above; four of ours and two of llama.cpp's a row to 31,771
+tokens, six and three past it:
+
+| Model | Prompt tokens | Prefill | Decode | Request | Device | RSS |
+|-------|---------------|---------|--------|---------|--------|-----|
+| E2B | 3,481 | 0.26 / 0.30 | 12.2 / 15.9 | 1.04 / 1.32 | 2,142 / 2,623 | 2,470 / 3,061 |
+| E2B | 7,943 | 0.39 / 0.40 | 9.1 / 9.3 | 0.98 / 1.00 | 2,434 / 2,623 | 2,470 / 3,171 |
+| E2B | 15,901 | 2.12 / 1.39 | 22.4 / 18.4 | 3.55 / 2.56 | 2,730 / 2,623 | 2,470 / 3,366 |
+| E2B | 31,771 | 5.98 / 4.55 | 27.1 / 25.6 | 7.72 / 6.18 | 3,013 / 2,623 | 2,474 / 3,707 |
+| E2B | 63,511 | 18.6 / 12.2 | 36.0 / 30.2 | 20.9 / 14.2 | 3,096 / 2,623 | 2,474 / 3,883 |
+| E2B | 130,901 | 67.4 / 39.0 | 54.3 / 40.0 | 70.9 / 41.6 | 4,568 / 2,623 | 2,474 / 5,910 |
+| E4B | 3,481 | 0.91 / 1.05 | 34.7 / 36.8 | 3.14 / 3.40 | 4,217 / 5,345 | 2,845 / 3,791 |
+| E4B | 7,943 | 2.15 / 2.33 | 36.0 / 37.5 | 4.47 / 4.72 | 4,738 / 5,345 | 2,850 / 4,098 |
+| E4B | 15,901 | 3.56 / 2.81 | 20.5 / 29.1 | 4.86 / 4.67 | 5,365 / 5,345 | 2,850 / 4,612 |
+| E4B | 31,771 | 11.9 / 10.7 | 45.0 / 44.8 | 14.8 / 13.5 | 6,189 / 5,345 | 2,853 / 5,504 |
+| E4B | 63,511 | 32.6 / 25.7 | 56.8 / 53.8 | 36.3 / 29.1 | 7,369 / 5,345 | 2,853 / 5,862 |
+| E4B | 130,901 | 104.6 / 72.3 | 81.0 / 71.8 | 109.8 / 76.9 | 11,403 / 5,345 | 2,859 / 11,195 |
+| A4B | 3,485 | 2.00 / 2.66 | 33.1 / 36.2 | 4.12 / 4.98 | 16,420 / 19,881 | 644 / 2,921 |
+| A4B | 7,947 | 17.4 / 5.75 | 34.9 / 36.5 | 19.7 / 8.09 | 17,380 / 19,881 | 646 / 4,356 |
+| A4B | 15,905 | 69.8 / 9.01 | 46.2 / 27.9 | 72.8 / 10.8 | 19,100 / 19,881 | 646 / 6,042 |
+
+The other tenant's share moved between and inside these rows (the two
+E2B rows at 3,481 and 7,943 tokens ran in its gap, and E4B's at 15,901
+saw it fall from 73 to 34% across our four requests), so only the ratio
+inside a row carries. What the rows show:
+
+- Decode is ahead of llama.cpp to 7,943 tokens on all three models and
+  level on E4B at 31,771. Past that it is behind on E2B at every depth
+  (1.22, 1.06, 1.19 and 1.36 times llama.cpp's step from 15,901 tokens)
+  and on E4B from 63,511 (1.06 and 1.13). A4B's step at 15,905 tokens is
+  1.66 times llama.cpp's, and was 1.49 before: replay did not help that
+  row. The remaining term is the decode attention itself: with replay
+  off, 15.6 of an E2B step's 34.8 ms at 63,511 tokens are
+  `gqa_attention`. `SplitAttention.select` holds 128 chunks a head, so a
+  chunk is 1,024 keys at the window.
+- Resident memory no longer grows with the prompt: 2,474 MiB against
+  11,476 on E2B and 2,859 against 24,406 on E4B at 130,901 tokens, under
+  llama.cpp's at every depth.
+- Device memory at the window is 4,568 MiB against 2,623 on E2B and
+  11,403 against 5,345 on E4B (7,314 and 11,920 before): cause 5. It is
+  inside 15% of llama.cpp's to 31,771 tokens on E2B and to 15,901 on E4B.
+- Prefill is unchanged: causes 3 and 4.
+
+**Outputs.** `validate_llama.py` with `PROMPTSET=deep:` (64 greedy
+tokens from our prompt ids, llama.cpp fed the same ids), second build,
+replay on and off:
+
+| Model | Prompt tokens | Against llama.cpp | First-token top 1, top 5, logit error |
+|-------|---------------|-------------------|----------------------------------------|
+| E2B | 7,935 | same to 57, where we emit end-of-turn | yes, 5 of 5, 0.133 |
+| E2B | 31,763 | 64 of 64 | yes, 5 of 5, 0.128 |
+| E2B | 130,893 | same to 63, end-of-turn | yes, 5 of 5, 0.119 |
+| E4B | 7,935 | 64 of 64 | yes, 5 of 5, 0.159 |
+| E4B | 31,763 | same to 62, end-of-turn | yes, 5 of 5, 0.110 |
+| E4B | 130,893 | differs at 53, our margin 0.174 | yes, 4 of 5, 0.204 |
+| A4B | 3,477 | same to 55, end-of-turn | yes, 5 of 5, 1.634 |
+| A4B | 7,939 | same to 53, end-of-turn | yes, 4 of 5, 0.979 |
+| A4B | 15,897 | same to 63, end-of-turn | yes, 5 of 5, 0.697 |
+
+Replay on and off give the same 64 tokens on all nine, and the three
+E2B prompts the same tokens as the build before. E2B's first-token
+logits at 31,763 tokens move by 0.10 with the replay's reservation (not
+at 7,935 or 130,893, and not on E4B or A4B) and are the previous
+build's with replay off.
+
+What is left, in the order it costs:
+
+- **A4B past 4,096 keys.** The 16-head flash instance needs the bound
+  the 8-head one has on the GB10 (131,072), which is a change to the
+  renderer's template and its images, and A4B needs its window: 262,144.
+  Until then A4B is 3 to 8 times behind from 7,947 tokens.
+- **A4B's cache geometry and its 8 GiB.** Per-layer widths and a window
+  ring for the sliding layers are what take llama.cpp's cache for the
+  window to 5.2 GB. Neither is in the CUDA device storage.
+- **The key and value traffic of global prefill attention** on E2B and
+  E4B: one block for the query heads of a KV head, as llama.cpp's kernel
+  does.
+- **A window ring for the sliding layers' cache** on CUDA, which is the
+  device memory past 31,771 tokens.
+- **Decode attention past 16k keys**: more than 128 chunks a head, or
+  the `lib/tile` decode schedule, which Gemma 4's widths do not take on
+  CUDA.
+- These rows want repeating on an idle device.
+
 ## EmbeddingGemma 2, LightOnOCR-3 and Whisper against their references on Metal, 2026-12-22
 
 One M4 Max (36 GB, shared with other tenants; load average 3 to 6 during

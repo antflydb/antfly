@@ -37,7 +37,7 @@ def post(path, body):
                 json.dumps(body).encode(),
                 {"Content-Type": "application/json"},
             ),
-            timeout=600,
+            timeout=7200,
         ).read()
     )
 
