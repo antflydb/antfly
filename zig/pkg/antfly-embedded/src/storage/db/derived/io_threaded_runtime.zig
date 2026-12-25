@@ -1330,6 +1330,12 @@ fn workerMain(worker: *Worker) void {
         const applied_sequence_advanced = caught_up_sequence > worker.applied_sequence;
         if (applied_sequence_advanced) {
             worker.applied_sequence = caught_up_sequence;
+            // Use the current target under the runtime lock. A new write
+            // during publication may have overtaken the dispatched window.
+            if (worker.kind.kind == .dense_vector) {
+                if (runtime.backlog.resource_manager) |manager|
+                    manager.noteDenseReplayAdvance(caught_up_sequence, worker.target_sequence);
+            }
         }
         if (persisted and caught_up_sequence > worker.persisted_sequence) {
             worker.persisted_sequence = caught_up_sequence;

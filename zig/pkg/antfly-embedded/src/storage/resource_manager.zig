@@ -1582,6 +1582,8 @@ pub const ResourceManager = struct {
     dense_aggregate_admission: bool = false,
     dense_scan_rotation: bool = false,
     post_ingest_reclaim: bool = true,
+    post_replay_reclaim: bool = false,
+    replay_trim_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
     post_ingest_read_trim: bool = false,
     read_trim_epoch: u64 = 0,
     read_trim_left: u64 = 0,
@@ -1780,6 +1782,7 @@ pub const ResourceManager = struct {
             .rss_trim = builtin.os.tag == .linux and dense_perf.enabled("ANTFLY_EXPERIMENT_RSS_TRIM"),
             .post_ingest_read_trim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_INGEST_READ_TRIM"),
             .post_ingest_reclaim = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_POST_INGEST_RECLAIM", true),
+            .post_replay_reclaim = dense_perf.enabled("ANTFLY_EXPERIMENT_POST_REPLAY_RECLAIM"),
             .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
             .dense_scan_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_WINDOWS"),
             .dense_phase_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_PHASE_ADMISSION"),
@@ -2148,12 +2151,26 @@ pub const ResourceManager = struct {
     const trim_retry_ns = 100 * std.time.ns_per_ms;
     const trim_chunk_bytes = 256 * 1024;
 
+    /// An idle pass can finish between replay windows. Once the dense
+    /// worker actually reaches its observed target, give retained buffers
+    /// one more opportunity to retire. This notification is lock-free and
+    /// never runs reclaimers or publishes a foreground write deadline.
+    pub fn noteDenseReplayAdvance(self: *ResourceManager, through: u64, target: u64) void {
+        if (!self.post_replay_reclaim or !self.post_ingest_reclaim or target == 0 or through < target) return;
+        _ = self.replay_trim_epoch.fetchMax(platform_time.monotonicNs(), .release);
+    }
+
+    fn trimEpoch(self: *const ResourceManager) u64 {
+        const write = self.foreground_write_quiet_until_ns.load(.acquire);
+        return if (self.post_replay_reclaim) @max(write, self.replay_trim_epoch.load(.acquire)) else write;
+    }
+
     // Cache pressure can outlive all physical LSM debt. Keep the scheduler
     // armed until the manager finishes this write epoch. Status polls never
     // take the trim lock or touch the owner registry.
     pub fn nextTrimDelayNs(self: *const ResourceManager) ?u64 {
         if (!self.post_ingest_reclaim or self.physical_maintenance_stopping.load(.acquire)) return null;
-        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        const epoch = self.trimEpoch();
         if (epoch == 0 or self.trimmed_write_epoch.load(.acquire) >= epoch) return null;
         const due = @max(epoch +| trim_idle_ns, self.trim_resume_ns.load(.acquire));
         const now = platform_time.monotonicNs();
@@ -2170,7 +2187,7 @@ pub const ResourceManager = struct {
     }
 
     fn trimAfterIngestAt(self: *ResourceManager, now: u64) u64 {
-        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        const epoch = self.trimEpoch();
         if (epoch == 0 or now -| epoch < trim_idle_ns or
             self.trimmed_write_epoch.load(.acquire) >= epoch or
             now < self.trim_resume_ns.load(.acquire) or !self.trim_lock.tryLock()) return 0;
@@ -2189,6 +2206,17 @@ pub const ResourceManager = struct {
             // Continue in a later turn only if this one made progress.
             if (freed >= trim_step_bytes) return freed;
         }
+        // Ordinary admission normally keeps the LSM below its soft limit.
+        // After a replay drain, use the existing read-safe cold-block
+        // budget even when queries leave a gap between maintenance ticks.
+        // Both paths consume the same finite allowance, including refills.
+        if (self.post_replay_reclaim and self.post_ingest_read_trim and
+            self.replay_trim_epoch.load(.acquire) == epoch and !self.trimBusy(epoch))
+        {
+            if (freed != 0) return freed;
+            const cold = self.trimColdBlocksLocked(epoch, now);
+            if (cold != 0 or self.read_trim_left != 0) return cold;
+        }
         if (!self.trimBusy(epoch)) self.trimmed_write_epoch.store(epoch, .release);
         return freed;
     }
@@ -2203,7 +2231,7 @@ pub const ResourceManager = struct {
         if (self.physical_maintenance_stopping.load(.acquire)) return .trim_busy;
         if (self.storage_io.readPressure()) return .trim_io;
         if (self.foreground_write_sessions.load(.acquire) != 0 or
-            self.foreground_write_quiet_until_ns.load(.acquire) != epoch) return .trim_recent_write;
+            self.trimEpoch() != epoch) return .trim_recent_write;
         if (self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0) return .trim_replay;
         return null;
     }
@@ -2252,7 +2280,7 @@ pub const ResourceManager = struct {
     // can evict at most one eighth of the LSM soft budget, in cold-block
     // batches, until anonymous RSS falls below the low watermark.
     fn trimForAnonymousAt(self: *ResourceManager, now: u64, injected_anon: ?u64) u64 {
-        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        const epoch = self.trimEpoch();
         const ledger = &self.lifetimes;
         if (now -| epoch < trim_idle_ns) return ledger.skip(.trim_recent_write);
         if (self.trimBlocker(epoch)) |reason| return ledger.skip(reason);
@@ -2320,7 +2348,7 @@ pub const ResourceManager = struct {
     }
 
     fn trimDuringQueriesAt(self: *ResourceManager, now: u64) u64 {
-        const epoch = self.foreground_write_quiet_until_ns.load(.acquire);
+        const epoch = self.trimEpoch();
         if (epoch == 0 or now -| epoch < trim_idle_ns or
             self.trimmed_write_epoch.load(.acquire) >= epoch or
             now < self.trim_resume_ns.load(.acquire) or !self.trim_lock.tryLock()) return 0;
@@ -2331,6 +2359,10 @@ pub const ResourceManager = struct {
             .query, .query_quiet => {},
             else => return 0,
         }
+        return self.trimColdBlocksLocked(epoch, now);
+    }
+
+    fn trimColdBlocksLocked(self: *ResourceManager, epoch: u64, now: u64) u64 {
         const slice = Slice.lsm_block_table_cache;
         if (self.read_trim_epoch != epoch) {
             lockAtomic(&self.mutex);
@@ -2365,7 +2397,7 @@ pub const ResourceManager = struct {
         return self.physical_maintenance_stopping.load(.acquire) or
             self.maintenancePressure() != .idle or
             self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0 or
-            self.foreground_write_quiet_until_ns.load(.acquire) != epoch;
+            self.trimEpoch() != epoch;
     }
 
     const Trim = struct {
@@ -7054,6 +7086,78 @@ test "post-ingest trim wakes without LSM debt and yields between owner lock acqu
     try std.testing.expectEqual(1, owner.calls);
     try std.testing.expect(manager.nextTrimDelayNs().? > 0);
     manager.post_ingest_reclaim = false;
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+}
+
+test "post-ingest trim shares one cold block budget across idle and active serving after replay" {
+    const Owner = struct {
+        manager: *ResourceManager,
+        bytes: u64 = 0,
+        fn unsafe(_: *anyopaque, _: u64) u64 {
+            @panic("cold eviction must protect the active working set");
+        }
+        fn cold(raw: *anyopaque, target: u64, _: u64) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.manager.observeUsage(.lsm_block_table_cache, &self.bytes, self.bytes - target);
+            return target;
+        }
+    };
+    const step = ResourceManager.read_trim_step;
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.slices[sliceIndex(.lsm_block_table_cache)].budget.soft_limit_bytes = 16 * step;
+    manager.post_ingest_reclaim = true;
+    manager.post_replay_reclaim = true;
+    manager.post_ingest_read_trim = true;
+    var owner = Owner{ .manager = &manager };
+    const key = try manager.registerReclaimerWithOptions(.lsm_block_table_cache, &owner, Owner.unsafe, .{ .trim_during_reads = Owner.cold });
+    defer manager.unregisterReclaimer(key);
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 16 * step);
+    defer manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 0);
+    manager.noteDenseReplayAdvance(15, 15);
+    const due = manager.trimEpoch() + ResourceManager.trim_idle_ns;
+    try std.testing.expectEqual(step, manager.trimAfterIngestAt(due));
+    manager.observeUsage(.lsm_block_table_cache, &owner.bytes, 16 * step);
+    manager.beginForegroundQuery();
+    try std.testing.expectEqual(step, manager.trimDuringQueriesAt(due + ResourceManager.trim_retry_ns));
+    manager.finishForegroundQuery();
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    try std.testing.expectEqual(0, manager.trimAfterIngestAt(due + 2 * ResourceManager.trim_retry_ns));
+    try std.testing.expectEqual(15 * step, owner.bytes);
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+}
+
+test "post-ingest trim rearms on dense convergence without manufacturing a write" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.post_ingest_reclaim = true;
+    manager.post_replay_reclaim = false;
+    manager.foreground_write_quiet_until_ns.store(1, .release);
+    manager.trimmed_write_epoch.store(1, .release);
+    manager.noteDenseReplayAdvance(20, 20);
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+    manager.post_replay_reclaim = true;
+    manager.noteDenseReplayAdvance(20, 21);
+    try std.testing.expectEqual(null, manager.nextTrimDelayNs());
+    manager.noteDenseReplayAdvance(21, 21);
+    const epoch = manager.trimEpoch();
+    try std.testing.expect(epoch > 1);
+    try std.testing.expectEqual(1, manager.foreground_write_quiet_until_ns.load(.acquire));
+    try std.testing.expect(manager.nextTrimDelayNs() != null);
+    const due = epoch + ResourceManager.trim_idle_ns;
+    _ = manager.trimAfterIngestAt(due - 1);
+    try std.testing.expectEqual(1, manager.trimmed_write_epoch.load(.acquire));
+    manager.beginForegroundQuery();
+    _ = manager.trimAfterIngestAt(due);
+    manager.finishForegroundQuery();
+    try std.testing.expectEqual(1, manager.trimmed_write_epoch.load(.acquire));
+    manager.foreground_query_quiet_until_ns.store(0, .release);
+    manager.beginLatencySensitiveDerivedReplay();
+    _ = manager.trimAfterIngestAt(due);
+    try std.testing.expectEqual(1, manager.trimmed_write_epoch.load(.acquire));
+    manager.finishLatencySensitiveDerivedReplay();
+    _ = manager.trimAfterIngestAt(due);
+    try std.testing.expectEqual(epoch, manager.trimmed_write_epoch.load(.acquire));
     try std.testing.expectEqual(null, manager.nextTrimDelayNs());
 }
 
